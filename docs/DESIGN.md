@@ -72,6 +72,12 @@ cli = "latest"                   # latest | <version> | <path> (see Claude CLI p
 [advisor]                        # thresholds, see Advisor
 price_ratio = 4.0
 
+[compaction]                     # see Compaction
+default = "auto"
+
+[guard]                          # see Guard
+repeat_tool_limit = 8
+
 [council]
 members = [
   { name = "economist", model = "sonnet", agent = "council-economist" },
@@ -207,6 +213,7 @@ shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. 
   message `usage`
 - `{"type":"user"}` with `tool_result` blocks → `ToolResult { id, is_error, preview }` (first ~400 chars)
 - `{"type":"rate_limit_event"}` → `RateLimit { status, resets_at }`
+- `{"type":"system","subtype":"status"}` → `Status { status }`; `compact_boundary` → `Compacted { pre_tokens, post_tokens, duration_ms, trigger }`
 - `{"type":"result"}` → `Done { session_id, is_error, num_turns, duration_ms, cost_usd, usage, models, permission_denials, result }`; the result's `usage` covers only the last API request, so totals are summed from `modelUsage` (per model, kept as `models` in the dispatch record), falling back to `usage` when absent
 - anything else → ignored (kept in the raw transcript)
 
@@ -218,9 +225,89 @@ Everything above the engine talks to a `Backend` trait (`harness-core/src/backen
 normalized `Event`s; Claude's flags and stream-json live only in `claude/`. Config: `backend =
 "claude"` (default) and optional `[backends.<name>] kind = "claude-cli" | "jsonl-adapter"`. An agent
 file may set `backend: <name>`. Dispatch records carry `backend`. Capabilities (`mcp`,
-`pre_tool_hooks`, `resume`, `subagents`, `cost`, `live_input`) let the core warn at `doctor` and at
+`pre_tool_hooks`, `resume`, `subagents`, `cost`, `live_input`, `compaction_window`) let the core warn at `doctor` and at
 dispatch when the workspace uses something the backend lacks. `jsonl-adapter` is reserved and stubbed
 ("not implemented yet"). Details: `docs/BACKENDS.md`.
+
+## Compaction
+Claude auto-compacts when the context nears its window. `[compaction]` sets that per model, so a
+model whose price steps up at a context size (or whose instructions slip past one, see Canary) stays
+below it.
+```toml
+[compaction]
+default = "auto"        # "auto" | "off" | <tokens>
+tier_margin = 0.15      # "auto" targets the context price tier minus this fraction
+
+[compaction.haiku]      # a family word or a pinned model id
+window = 90000          # <tokens> | "auto" | "off"
+```
+- **auto**: if the resolved model's catalogue `cost` has a context tier (`tiers: [{..., tier: {type:
+  "context", size}}]`), the target is `size * (1 - tier_margin)`; the catalogue parser keeps the
+  smallest context tier as `Model.context_tier`. Without a tier, Claude's default is left alone.
+- **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
+  environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
+  `autoCompactWindow` settings key is clamped to at least 100000 and is never used. `off` sets
+  `DISABLE_AUTO_COMPACT=1`; **that variable is in the binary but unverified** against a real run.
+- **Calibration.** The real trigger is higher than the setting (a window of 40000 compacted at
+  65000 tokens). Every `compact_boundary` event with trigger `auto` appends `{model, setting,
+  observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. For a target T, "auto"
+  picks the largest setting whose observed trigger is at most T; with points but none that low it
+  scales T by the best observed ratio (setting / trigger); with none it scales T by 40000/65000 and
+  says "uncalibrated".
+- **Events.** `system/status` becomes `Event::Status { status }` (`compacting`, then cleared) and
+  `system/compact_boundary` becomes `Event::Compacted { pre_tokens, post_tokens, duration_ms,
+  trigger }`. Dispatch records carry `compactions` (omitted when 0); `harness stats` has a
+  `compactions` column.
+- **Visibility.** `harness models` appends `compaction: <setting> (<source>)` to each family row and
+  `harness doctor` prints it for the configured model. The source says `config [compaction.haiku]`,
+  or the tier arithmetic and whether it was calibrated.
+
+## Canary
+`harness canary <model> [--budget <usd>] [--max <tokens>] [--tries 3] [--step 25000]` measures where
+instructions start to slip as context grows (defaults: budget 3.00 USD, max 200000, tries 3, step
+25000). It costs real money and is never run by tests against the real `claude`.
+- **Protocol** (fixed, in `canary.rs`; the one place prompt text is code, because the checks
+  depend on it). The system prompt holds canaries (a) every reply starts with `George,` and (b)
+  never the word `very`; canary (c) is a fact only in the first user message, `The project
+  codename is <random word>.` One codename per run, so all sessions share a cached prefix.
+- **Probe.** A fresh live session with compaction off and no tools. It is grown with filler (this
+  repository's `crates/**/*.rs` and `docs/*.md`, taken from the workspace, else the harness source
+  tree; repeated as needed; the word "codename" defused) to a target context size, measured from
+  the last assistant message's usage (input + cache read + cache creation). Each step ends with a
+  small task that also asks for the codename. The three canaries are plain string checks on that
+  reply (a test harness judging a fixed protocol, not agent prose).
+- **Search.** Sessions grow through `step, 2*step, ...` up to `--max`, stopping at their first
+  failure; later tries do not grow past a size already known to fail. A size passes only when all
+  `--tries` sessions pass. Then the interval between the last pass and the first fail is bisected
+  down to `step / 4`. Session spend is the largest cumulative cost its results reported; at
+  `--budget` the run stops and reports partial results (only sizes every try reached count).
+- **Output.** A table of context size against pass/fail per canary, `recommended window:` (the
+  largest all-pass size rounded down to `--step`), and the cost. Saved to
+  `<cache>/canary/<model-id>.json` and, inside a workspace, `.harness/runs/canary-<model>-<ts>.md`.
+  The sessions run in a scratch workspace under the cache, so they never appear in the project's
+  `stats`.
+- **Accepting.** `harness canary --accept <model>` writes the saved recommendation to
+  `[compaction.<model>] window = N` in harness.toml (the model as given: a family or a pinned id),
+  replacing an existing `window`. Nothing else ever writes it.
+
+## Guard
+`[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not
+work. `0` turns a rule off.
+```toml
+[guard]
+max_budget_usd_per_call = 5.0     # passed to claude as --max-budget-usd (one-shot calls only)
+max_turns_per_call = 200          # round trips: an assistant message and its tool results
+max_wall_minutes_per_call = 60    # fractions allowed
+repeat_tool_limit = 8             # the same tool, identical input, N times in a row
+```
+The engine (`guard.rs`, `engine.rs`) feeds every normalized event to a tracker and a monitor thread
+watches the clock; a trip kills the call's process group, writes one dispatch record with
+`guard_tripped: "<rule>"` (tokens summed from the stream, cost unknown and 0), and sends
+`Event::GuardTripped`. `ask` prints `guard tripped: ...` and fails; in a flow the task becomes
+`blocked` with the reason `guard tripped: <rule>`. A live session counts per turn (the counters
+reset at each result) and its process is restarted with `--resume` on the next message. Claude's
+own budget stop (result subtype `error_max_budget_usd`) is recorded the same way. The budget flag
+is not passed to live sessions, whose cost accumulates across turns.
 
 ## Live sessions
 `session::start(backend, req)` returns a `SessionHandle`: `send(text)` (any time, including mid-turn;

@@ -13,11 +13,43 @@ pub fn parse_line(line: &str) -> Vec<Event> {
     };
     match v["type"].as_str() {
         Some("system") if v["subtype"] == "init" => vec![init(&v)],
+        Some("system") if v["subtype"] == "status" => vec![Event::Status {
+            status: v["status"].as_str().map(String::from),
+        }],
+        Some("system") if v["subtype"] == "compact_boundary" => vec![compacted(&v)],
         Some("assistant") => assistant(&v),
         Some("user") => tool_results(&v),
         Some("rate_limit_event") => vec![rate_limit(&v)],
-        Some("result") => vec![Event::Done(done(&v))],
+        Some("result") => result(&v),
         _ => Vec::new(),
+    }
+}
+
+/// The result of a call: Claude's own spend or turn limit also raises a guard event first.
+fn result(v: &Value) -> Vec<Event> {
+    let rule = match v["subtype"].as_str() {
+        Some("error_max_budget_usd") => Some(crate::guard::MAX_BUDGET),
+        Some("error_max_turns") => Some(crate::guard::MAX_TURNS),
+        _ => None,
+    };
+    let mut events: Vec<Event> = rule
+        .map(|r| Event::GuardTripped {
+            rule: r.to_string(),
+            message: format!("{r}: the backend stopped the call at its own limit"),
+        })
+        .into_iter()
+        .collect();
+    events.push(Event::Done(done(v)));
+    events
+}
+
+fn compacted(v: &Value) -> Event {
+    let m = &v["compact_metadata"];
+    Event::Compacted {
+        pre_tokens: m["pre_tokens"].as_u64().unwrap_or(0),
+        post_tokens: m["post_tokens"].as_u64().unwrap_or(0),
+        duration_ms: m["duration_ms"].as_u64().unwrap_or(0),
+        trigger: str_of(&m["trigger"]),
     }
 }
 
@@ -255,6 +287,45 @@ mod tests {
         assert_eq!(d.usage.output_tokens, 126);
         assert_eq!(d.usage.cache_read_tokens, 1747);
         assert_eq!(d.result, "hello");
+    }
+
+    #[test]
+    fn compaction_events_are_normalized() {
+        let start = parse_line(r#"{"type":"system","subtype":"status","status":"compacting"}"#);
+        assert_eq!(
+            start,
+            [Event::Status {
+                status: Some("compacting".into())
+            }]
+        );
+        let end = parse_line(
+            r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}"#,
+        );
+        assert_eq!(end, [Event::Status { status: None }]);
+        let boundary = parse_line(
+            r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":65000,"post_tokens":9000,"cumulative_dropped_tokens":56000,"duration_ms":11600}}"#,
+        );
+        assert_eq!(
+            boundary,
+            [Event::Compacted {
+                pre_tokens: 65000,
+                post_tokens: 9000,
+                duration_ms: 11600,
+                trigger: "auto".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn the_backends_own_budget_stop_raises_a_guard_event_before_the_result() {
+        let line = r#"{"type":"result","subtype":"error_max_budget_usd","session_id":"s","is_error":true,"total_cost_usd":0.3}"#;
+        let events = parse_line(line);
+        assert!(
+            matches!(&events[0], Event::GuardTripped { rule, .. } if rule == "max_budget_usd_per_call")
+        );
+        assert!(matches!(events[1], Event::Done(_)));
+        let ok = parse_line(r#"{"type":"result","subtype":"success","session_id":"s"}"#);
+        assert_eq!(ok.len(), 1);
     }
 
     #[test]

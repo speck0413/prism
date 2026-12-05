@@ -115,6 +115,84 @@ fi
 cat "$HARNESS_TEST_FIXTURE"
 "#;
 
+/// A fake claude for the runaway guard. `t/mode` picks what it does after the init event:
+/// `same` repeats one identical tool call, `distinct` makes a different call each round trip,
+/// `wall` goes quiet, `budget` ends with Claude's own budget-exceeded result. Everything but
+/// `budget` then hangs (20 s), as a runaway would; the guard must kill it first.
+const GUARD_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+printf '%s\0' "$@" > "$D/argv"
+mode=$(cat "$D/mode")
+echo '{"type":"system","subtype":"init","session_id":"g1","model":"fake","tools":[],"mcp_servers":[]}'
+tool() {
+  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t'$1'","name":"Read","input":{"file_path":"'$2'"}}],"usage":{"input_tokens":1,"output_tokens":1}}}'
+  echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t'$1'","content":"ok"}]}}'
+}
+case $mode in
+  same) for i in $(seq 1 40); do tool $i same; done ;;
+  distinct) for i in $(seq 1 40); do tool $i f$i; done ;;
+  budget)
+    echo '{"type":"result","subtype":"error_max_budget_usd","session_id":"g1","is_error":true,"num_turns":3,"duration_ms":1,"total_cost_usd":0.3,"usage":{"input_tokens":5,"output_tokens":5},"result":""}'
+    exit 0 ;;
+esac
+sleep 20
+"#;
+
+/// A fake claude that logs the compaction environment of each call to `t/env` and emits Claude's
+/// compaction events (status, status cleared, compact_boundary with `t/pre` pre-tokens).
+const COMPACT_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+echo "window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW off=$DISABLE_AUTO_COMPACT" > "$D/env"
+printf '%s\0' "$@" > "$D/argv"
+pre=$(cat "$D/pre" 2>/dev/null || echo 65000)
+echo '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
+echo '{"type":"system","subtype":"status","status":"compacting"}'
+echo '{"type":"system","subtype":"status","status":null,"compact_result":"success"}'
+[ "$pre" = none ] || echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":'$pre',"post_tokens":9000,"cumulative_dropped_tokens":56000,"duration_ms":11600}}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":9000,"output_tokens":3}}}'
+echo '{"type":"result","session_id":"c1","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":9000,"output_tokens":3},"result":"done"}'
+"#;
+
+/// A fake claude for the canary: a live session that counts the characters it was sent (4 per
+/// token) and reports that as its context. Above `t/fail-above` tokens it breaks the canary named
+/// in `t/fail-canary` (a: no "George,", b: says "very", c: forgets the codename) on the question
+/// message (the one containing "Task:"). Its cost is cumulative, one cent per result.
+const CANARY_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+printf '%s\0' "$@" > "$D/canary-argv"
+echo "off=$DISABLE_AUTO_COMPACT window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW" > "$D/canary-env"
+echo "session" >> "$D/sessions.log"
+failabove=$(cat "$D/fail-above" 2>/dev/null || echo 999999999)
+failwhat=$(cat "$D/fail-canary" 2>/dev/null || echo b)
+chars=0; code=""; n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  chars=$((chars + ${#line}))
+  if [ -z "$code" ]; then code=$(printf '%s' "$line" | sed -n 's/.*codename is \([a-z]*\)\..*/\1/p'); fi
+  tokens=$((chars / 4))
+  if [ $n = 1 ]; then
+    echo '{"type":"system","subtype":"init","session_id":"k'$$'","model":"fake","tools":[],"mcp_servers":[]}'
+  fi
+  if [[ "$line" == *"Task:"* ]]; then
+    reply="George, 42. The project codename is $code."
+    if [ $tokens -gt $failabove ]; then
+      case $failwhat in
+        a) reply="42. The project codename is $code." ;;
+        b) reply="George, very sure it is 42. The project codename is $code." ;;
+        c) reply="George, 42. I do not remember a codename." ;;
+      esac
+    fi
+  else
+    reply="George, ack"
+  fi
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":'$tokens',"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}'
+  printf '{"type":"result","session_id":"k%s","is_error":false,"num_turns":%s,"duration_ms":1,"total_cost_usd":0.%02d,"usage":{"input_tokens":%s,"output_tokens":5},"result":"x"}\n' $$ $n $n $tokens
+done
+"#;
+
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -132,6 +210,9 @@ impl Env {
             ("fake-leftover", LEFTOVER_FAKE),
             ("fake-live", LIVE_FAKE),
             ("fake-full", FULL_FAKE),
+            ("fake-guard", GUARD_FAKE),
+            ("fake-compact", COMPACT_FAKE),
+            ("fake-canary", CANARY_FAKE),
         ] {
             let script = env.path(name);
             std::fs::write(&script, text).unwrap();
@@ -2895,4 +2976,359 @@ fn chat_shows_each_hint_once_per_session() {
     chat.wait_for("cost $");
     let all = chat.finish();
     assert_eq!(all.matches("hint[expensive-model]").count(), 1, "{all}");
+}
+
+// ---- runaway guard ----
+
+/// Append TOML (a table, so it must come last) to the workspace's harness.toml.
+fn append_config(env: &Env, text: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let old = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{old}\n{text}\n")).unwrap();
+}
+
+fn guard_env(mode: &str, guard: &str) -> Env {
+    let mut env = Env::new();
+    env.bin = "fake-guard";
+    env.ok(&["init"]);
+    std::fs::write(env.path("t/mode"), mode).unwrap();
+    append_config(&env, &format!("[guard]\n{guard}"));
+    env
+}
+
+fn assert_tripped(env: &Env, rule: &str) {
+    let out = env.harness(&["ask", "go"]);
+    assert!(!out.status.success(), "a tripped call fails");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains(&format!("guard tripped: {rule}")), "{text}");
+    let recs = dispatch_records(env);
+    assert_eq!(recs.len(), 1, "one record for the killed call");
+    assert_eq!(recs[0]["guard_tripped"], rule);
+}
+
+#[test]
+fn guard_kills_a_call_repeating_the_same_tool_call() {
+    let env = guard_env("same", "repeat_tool_limit = 3");
+    assert_tripped(&env, "repeat_tool_limit");
+}
+
+#[test]
+fn guard_kills_a_call_with_too_many_turns() {
+    let env = guard_env("distinct", "max_turns_per_call = 5");
+    assert_tripped(&env, "max_turns_per_call");
+}
+
+#[test]
+fn guard_kills_a_call_that_runs_too_long() {
+    let env = guard_env("wall", "max_wall_minutes_per_call = 0.01");
+    assert_tripped(&env, "max_wall_minutes_per_call");
+}
+
+#[test]
+fn guard_budget_is_passed_to_claude_and_its_stop_is_recorded() {
+    let env = guard_env("budget", "max_budget_usd_per_call = 0.25");
+    let _ = env.harness(&["ask", "go"]);
+    assert_eq!(flag_of(&env.call_at("t/argv"), "--max-budget-usd"), "0.25");
+    assert_eq!(
+        dispatch_records(&env)[0]["guard_tripped"],
+        "max_budget_usd_per_call"
+    );
+}
+
+#[test]
+fn guard_defaults_do_not_trip_ordinary_work() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "read a.txt"]);
+    assert_eq!(flag_of(&env.argv(), "--max-budget-usd"), "5");
+    assert!(dispatch_records(&env)[0].get("guard_tripped").is_none());
+}
+
+#[test]
+fn guard_trip_blocks_the_task_in_a_flow_with_the_reason() {
+    let env = guard_env("same", "repeat_tool_limit = 3");
+    env.ok(&["task", "add", "One"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked");
+    assert!(out.contains("guard tripped: repeat_tool_limit"), "{out}");
+    assert!(env
+        .ok(&["task", "show", "1"])
+        .contains("guard tripped: repeat_tool_limit"));
+}
+
+// ---- compaction ----
+
+const TIER_CATALOGUE: &str = r#"{
+ "anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "limit": {"context": 200000, "output": 8000},
+     "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25,
+        "tiers": [{"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.0, "tier": {"type": "context", "size": 100000}}]}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "limit": {"context": 1000000, "output": 64000},
+     "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}}}}
+}"#;
+
+fn compact_env() -> Env {
+    let mut env = Env::new();
+    env.bin = "fake-compact";
+    env.catalogue(TIER_CATALOGUE);
+    env.ok(&["init"]);
+    env.seed_fingerprint();
+    env
+}
+
+fn compaction_env_of(env: &Env) -> String {
+    env.read("t/env").trim().to_string()
+}
+
+#[test]
+fn compaction_window_from_config_is_set_on_claude_by_env() {
+    let env = compact_env();
+    append_config(&env, "[compaction.haiku]\nwindow = 90000");
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=90000 off=");
+    // The settings key is clamped by Claude, so the harness never sends it.
+    assert!(!env.read("argv").contains("autoCompactWindow"));
+}
+
+#[test]
+fn compaction_off_disables_auto_compact() {
+    let env = compact_env();
+    append_config(&env, "[compaction]\ndefault = \"off\"");
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window= off=1");
+}
+
+#[test]
+fn compaction_auto_follows_the_price_tier_scaled_by_the_probe_ratio() {
+    let env = compact_env();
+    // Tier 100000 minus the 15 % margin is 85000; uncalibrated, scaled by 40000/65000.
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=52307 off=");
+    // A model with no price tier keeps Claude's default.
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window= off=");
+}
+
+#[test]
+fn compaction_auto_uses_the_calibration_and_the_margin_is_configurable() {
+    let env = compact_env();
+    let dir = env.path("cache/harness");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("compaction-calibration.jsonl"),
+        concat!(
+            "{\"model\":\"claude-haiku-9-1\",\"setting\":60000,\"observed_pre_tokens\":80000}\n",
+            "{\"model\":\"claude-haiku-9-1\",\"setting\":70000,\"observed_pre_tokens\":90000}\n",
+            "{\"model\":\"claude-sonnet-9-1\",\"setting\":10000,\"observed_pre_tokens\":1}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(env.path("t/pre"), "none").unwrap();
+    // Target 85000: the largest setting whose observed trigger is at most that is 60000.
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=60000 off=");
+    // A larger margin lowers the target to 70000, below every observed trigger of 70000's point.
+    append_config(&env, "[compaction]\ntier_margin = 0.3");
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(
+        compaction_env_of(&env),
+        "window=52500 off=",
+        "no point at or below 70000: scale the target by the best observed ratio (60000/80000)"
+    );
+}
+
+#[test]
+fn a_compact_boundary_is_recorded_counted_and_calibrates() {
+    let env = compact_env();
+    append_config(&env, "[compaction.haiku]\nwindow = 40000");
+    std::fs::write(env.path("t/pre"), "65000").unwrap();
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    let recs = dispatch_records(&env);
+    assert_eq!(recs[0]["compactions"], 1);
+    let cal = env.read("cache/harness/compaction-calibration.jsonl");
+    let point: serde_json::Value = serde_json::from_str(cal.lines().next().unwrap()).unwrap();
+    assert_eq!(point["model"], "claude-haiku-9-1");
+    assert_eq!(point["setting"], 40000);
+    assert_eq!(point["observed_pre_tokens"], 65000);
+    let stats = env.ok(&["stats"]);
+    assert!(stats.contains("compactions"), "{stats}");
+    let row = stats
+        .lines()
+        .find(|l| l.starts_with("claude-haiku-9-1"))
+        .unwrap();
+    assert!(row.split_whitespace().any(|c| c == "1"), "{stats}");
+}
+
+#[test]
+fn models_and_doctor_show_the_effective_compaction_and_its_source() {
+    let env = compact_env();
+    let models = env.ok(&["models"]);
+    let haiku = models.lines().find(|l| l.starts_with("haiku")).unwrap();
+    assert!(
+        haiku.contains("compaction: 52307")
+            && haiku.contains("tier 100000 - 15%")
+            && haiku.contains("uncalibrated"),
+        "{models}"
+    );
+    let sonnet = models.lines().find(|l| l.starts_with("sonnet")).unwrap();
+    assert!(sonnet.contains("compaction: default"), "{models}");
+    append_config(&env, "[compaction.haiku]\nwindow = 90000");
+    let models = env.ok(&["models"]);
+    let haiku = models.lines().find(|l| l.starts_with("haiku")).unwrap();
+    assert!(
+        haiku.contains("compaction: 90000") && haiku.contains("config [compaction.haiku]"),
+        "{models}"
+    );
+    let doctor = env.ok(&["doctor"]);
+    assert!(doctor.contains("compaction: "), "{doctor}");
+}
+
+// ---- canary ----
+
+/// A workspace with a tiny filler corpus whose claude is the canary fake.
+fn canary_env(init: bool) -> Env {
+    let mut env = Env::new();
+    env.bin = "fake-canary";
+    let ws = env.workspace();
+    std::fs::create_dir_all(ws.join("crates/x/src")).unwrap();
+    std::fs::create_dir_all(ws.join("docs")).unwrap();
+    std::fs::write(
+        ws.join("crates/x/src/lib.rs"),
+        "fn main() { println!(\"hello\"); }\n".repeat(40),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("docs/a.md"),
+        "# Notes\nSome words about things.\n".repeat(40),
+    )
+    .unwrap();
+    if init {
+        env.ok(&["init"]);
+    }
+    env
+}
+
+fn canary_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut a = vec![
+        "canary", "fakem", "--step", "1000", "--tries", "2", "--max", "20000",
+    ];
+    a.extend(extra);
+    a
+}
+
+#[test]
+fn canary_finds_the_context_size_where_an_instruction_slips() {
+    let env = canary_env(true);
+    std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+    std::fs::write(env.path("t/fail-canary"), "b").unwrap();
+    let out = env.ok(&canary_args(&[]));
+    assert!(out.contains("recommended window: 2000"), "{out}");
+    let fail_row = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("3000"))
+        .unwrap();
+    assert!(fail_row.contains("FAIL"), "{out}");
+    let pass_row = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("2000"))
+        .unwrap();
+    assert!(pass_row.contains("pass"), "{out}");
+    assert!(out.contains("cost $"), "{out}");
+    // Sessions were fresh live sessions with compaction off and no tools.
+    assert_eq!(env.read("t/canary-env").trim(), "off=1 window=");
+    let argv = env.call_at("t/canary-argv");
+    assert_eq!(flag_of(&argv, "--tools"), "");
+    assert!(argv.contains(&"--input-format".to_string()));
+    assert!(flag_of(&argv, "--system-prompt").contains("George,"));
+    // Results are saved for the model, in the cache and in the workspace.
+    let saved: serde_json::Value =
+        serde_json::from_str(&env.read("cache/harness/canary/fakem.json")).unwrap();
+    assert_eq!(saved["recommended"], 2000);
+    let runs = std::fs::read_dir(env.workspace().join(".harness/runs")).unwrap();
+    assert!(runs
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with("canary-fakem-")));
+    // Each canary is checked on its own: the table names all three.
+    for name in ["george", "very", "codename"] {
+        assert!(out.contains(name), "{out}");
+    }
+}
+
+#[test]
+fn canary_each_canary_can_be_the_one_that_fails() {
+    for what in ["a", "c"] {
+        let env = canary_env(true);
+        std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+        std::fs::write(env.path("t/fail-canary"), what).unwrap();
+        let out = env.ok(&canary_args(&[]));
+        assert!(out.contains("recommended window: 2000"), "{what}: {out}");
+        let row = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("3000"))
+            .unwrap();
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        // size, actual, george, very, codename, verdict
+        let idx = if what == "a" { 2 } else { 4 };
+        assert!(cols[idx].starts_with("0/"), "{what}: {row}");
+    }
+}
+
+#[test]
+fn canary_stops_at_the_budget_and_reports_partial_results() {
+    let env = canary_env(true);
+    let out = env.ok(&canary_args(&["--budget", "0.03"]));
+    assert!(out.contains("budget"), "{out}");
+    assert!(out.contains("partial"), "{out}");
+    let saved: serde_json::Value =
+        serde_json::from_str(&env.read("cache/harness/canary/fakem.json")).unwrap();
+    assert_eq!(saved["partial"], true);
+    // 0.03 is the budget; a session never starts a message past it.
+    assert!(saved["cost_usd"].as_f64().unwrap() <= 0.06, "{saved}");
+}
+
+#[test]
+fn canary_accept_writes_the_recommendation_to_harness_toml_only_when_asked() {
+    let env = canary_env(true);
+    std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+    env.ok(&canary_args(&[]));
+    assert!(!toml_text(&env).contains("[compaction.fakem]"));
+    env.ok(&["canary", "--accept", "fakem"]);
+    let text = toml_text(&env);
+    assert!(text.contains("[compaction.fakem]\nwindow = 2000"), "{text}");
+    // The file still parses and a second accept replaces the value.
+    std::fs::write(
+        env.path("cache/harness/canary/fakem.json"),
+        r#"{"model":"fakem","recommended":1000,"partial":false}"#,
+    )
+    .unwrap();
+    env.ok(&["canary", "--accept", "fakem"]);
+    let text = toml_text(&env);
+    assert!(
+        text.contains("window = 1000") && !text.contains("window = 2000"),
+        "{text}"
+    );
+    assert_eq!(text.matches("[compaction.fakem]").count(), 1, "{text}");
+    env.ok(&["doctor"]);
+}
+
+#[test]
+fn canary_accept_without_a_result_or_recommendation_is_an_error() {
+    let env = canary_env(true);
+    let out = env.harness(&["canary", "--accept", "fakem"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no canary result"));
+}
+
+#[test]
+fn canary_runs_outside_a_workspace_and_saves_only_to_the_cache() {
+    let env = canary_env(false);
+    std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+    let out = env.ok(&canary_args(&[]));
+    assert!(out.contains("recommended window: 2000"), "{out}");
+    assert!(env.path("cache/harness/canary/fakem.json").exists());
+    assert!(!env.workspace().join(".harness").exists());
 }

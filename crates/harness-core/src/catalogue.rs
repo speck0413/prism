@@ -29,6 +29,8 @@ pub struct Model {
     pub output: Option<f64>,
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
+    /// Smallest context size at which the price steps up (`cost.tiers[].tier`), if any.
+    pub context_tier: Option<u64>,
 }
 
 /// All providers' models.
@@ -61,6 +63,7 @@ impl Catalogue {
                     output: m["cost"]["output"].as_f64(),
                     cache_read: m["cost"]["cache_read"].as_f64(),
                     cache_write: m["cost"]["cache_write"].as_f64(),
+                    context_tier: crate::compaction::context_tier(&m["cost"]),
                 })
                 .collect();
             list.sort_by(|a, b| a.id.cmp(&b.id));

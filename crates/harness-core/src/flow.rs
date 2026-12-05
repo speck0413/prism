@@ -248,6 +248,9 @@ impl Run<'_> {
             if !out.session_id.is_empty() {
                 sessions.insert(st.id.clone(), out.session_id.clone());
             }
+            if let Some(rule) = out.guard_tripped {
+                return Ok(Step::Blocked(format!("guard tripped: {rule}")));
+            }
             if let Some(e) = out.error {
                 return Ok(Step::Blocked(format!("claude call failed: {e}")));
             }

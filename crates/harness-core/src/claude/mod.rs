@@ -11,6 +11,7 @@ use crate::backend::{
     Backend, CallSpec, Capabilities, Probe, Runtime, SessionRequest, TranscriptParser, TurnHandle,
     TurnRequest,
 };
+use crate::compaction::Compaction;
 use crate::engine::{self, ProcessSpec, TurnOutcome};
 use crate::session::SessionHandle;
 use anyhow::Result;
@@ -25,6 +26,12 @@ pub const PROVIDER: &str = "anthropic";
 /// Nothing is remembered unless the user asks (`harness remember`).
 const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
+/// Verified (claude 2.1.333): sets the context size at which auto-compaction fires, roughly. The
+/// `autoCompactWindow` settings key is clamped to at least 100000, so it is never used.
+const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// Unverified: found in the binary, not yet seen to work.
+const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
+
 const ELIDED: &str = "<elided>";
 
 /// Environment for the process: no auto memory, and the session id when the call resumes one, so
@@ -33,6 +40,12 @@ fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
     let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
     if let Some(id) = &spec.resume {
         env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
+    }
+    match spec.compaction {
+        Compaction::Default => {}
+        Compaction::Window(n) => env.push((COMPACT_WINDOW_ENV.to_string(), n.to_string())),
+        // Present in the claude binary but not verified against a real run (see DESIGN.md).
+        Compaction::Off => env.push((COMPACT_OFF_ENV.to_string(), "1".to_string())),
     }
     env
 }
@@ -75,6 +88,11 @@ impl ClaudeCli {
             meta: spec.meta.clone(),
             ext: spec.ext.clone(),
             parse: parse::parse_line,
+            guard: spec.guard.clone(),
+            window: match spec.compaction {
+                Compaction::Window(n) => Some(n),
+                _ => None,
+            },
         }
     }
 
@@ -116,6 +134,7 @@ impl Backend for ClaudeCli {
             subagents: true,
             cost: true,
             live_input: true,
+            compaction_window: true,
         }
     }
 
@@ -230,6 +249,13 @@ fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
     if let Some(id) = &spec.resume {
         a.extend([s("--resume"), s(id)]);
     }
+    // A live session's cost accumulates over many turns, so only one-shot calls carry the limit.
+    if !live && spec.guard.max_budget_usd_per_call > 0.0 {
+        a.extend([
+            s("--max-budget-usd"),
+            spec.guard.max_budget_usd_per_call.to_string(),
+        ]);
+    }
     a
 }
 
@@ -295,6 +321,8 @@ mod tests {
             meta: Meta::default(),
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
+            compaction: Default::default(),
+            guard: Default::default(),
         }
     }
 
@@ -331,6 +359,8 @@ mod tests {
             "Bash(git diff:*)",
             "Bash(ls:*)",
             "Bash(rg:*)",
+            "--max-budget-usd",
+            "5",
         ];
         assert_eq!(argv, expected);
     }
@@ -406,6 +436,32 @@ mod tests {
         if std::env::var(BIN_ENV).is_err() {
             assert_eq!(binary(), "claude");
         }
+    }
+
+    #[test]
+    fn budget_flag_follows_the_guard_and_is_left_off_live_sessions() {
+        let mut s = spec();
+        s.guard.max_budget_usd_per_call = 0.25;
+        let a = argv(&s, Some("hi"), false);
+        assert_eq!(a[pos(&a, "--max-budget-usd") + 1], "0.25");
+        assert!(!argv(&s, None, true).contains(&"--max-budget-usd".to_string()));
+        s.guard.max_budget_usd_per_call = 0.0;
+        assert!(!argv(&s, Some("hi"), false).contains(&"--max-budget-usd".to_string()));
+    }
+
+    #[test]
+    fn compaction_is_applied_by_environment_variable_only() {
+        let mut s = spec();
+        let has = |s: &CallSpec, k: &str| process_env(s).iter().any(|(n, _)| n == k);
+        assert!(!has(&s, COMPACT_WINDOW_ENV) && !has(&s, COMPACT_OFF_ENV));
+        s.compaction = Compaction::Window(90_000);
+        assert!(process_env(&s).contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
+        s.compaction = Compaction::Off;
+        assert!(process_env(&s).contains(&(COMPACT_OFF_ENV.into(), "1".into())));
+        assert!(!has(&s, COMPACT_WINDOW_ENV));
+        assert!(!argv(&s, Some("hi"), false)
+            .iter()
+            .any(|a| a.contains("autoCompact")));
     }
 
     #[test]

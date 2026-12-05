@@ -31,7 +31,7 @@ pub trait Backend: Send + Sync {
     fn probe(&self, model: &str) -> Probe;          // fingerprint probe (see DESIGN.md)
     fn transcript_parser(&self) -> Option<TranscriptParser>; // lets the advisor read raw transcripts
 }
-pub struct Capabilities { mcp, pre_tool_hooks, resume, subagents, cost, live_input: bool }
+pub struct Capabilities { mcp, pre_tool_hooks, resume, subagents, cost, live_input, compaction_window: bool }
 ```
 `TurnRequest { spec: CallSpec, prompt }`; `CallSpec` is backend-neutral (model, system prompt, tools,
 allowlist, permission mode, MCP config path, subagents, resume id, labels, the loaded `Extensions`,
@@ -59,6 +59,9 @@ fallback (mid-turn messages become the next turn).
 {"type":"rate_limit","status":"allowed","resets_at":1796900400}
 {"type":"done","session_id":"s1","is_error":false,"num_turns":2,"duration_ms":900,"cost_usd":0.01,
  "usage":{"input_tokens":10,"output_tokens":5},"permission_denials":[],"result":"hello"}
+{"type":"status","status":"compacting"}
+{"type":"compacted","pre_tokens":65000,"post_tokens":9000,"duration_ms":11600,"trigger":"auto"}
+{"type":"guard_tripped","rule":"max_budget_usd_per_call","message":"..."}
 {"type":"error","message":"something failed"}
 ```
 A turn ends with exactly one `done` (or an `error`).

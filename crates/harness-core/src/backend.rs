@@ -35,6 +35,8 @@ pub struct Capabilities {
     pub cost: bool,
     /// Accepts further user messages while a turn is running.
     pub live_input: bool,
+    /// Can set the context size at which it auto-compacts (or turn auto-compaction off).
+    pub compaction_window: bool,
 }
 
 /// Turns one line of a raw transcript into events.
@@ -86,6 +88,10 @@ pub struct CallSpec {
     /// Set when extensions have `pre_tool` handlers and the backend supports pre-tool hooks:
     /// the backend arranges for `<this binary> hook pre_tool` to be run before each tool call.
     pub hook_exe: Option<PathBuf>,
+    /// Auto-compaction asked of the backend (only set when it has `compaction_window`).
+    pub compaction: crate::compaction::Compaction,
+    /// Runaway-guard limits; the engine enforces them and the backend passes on what it can.
+    pub guard: crate::guard::GuardConfig,
 }
 
 /// One prompt, one answer.

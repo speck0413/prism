@@ -24,6 +24,7 @@ pub struct Row {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cost_usd: f64,
+    pub compactions: u64,
 }
 
 impl Row {
@@ -34,6 +35,7 @@ impl Row {
         self.cache_read_tokens += other.cache_read_tokens;
         self.cache_creation_tokens += other.cache_creation_tokens;
         self.cost_usd += other.cost_usd;
+        self.compactions += other.compactions;
     }
 }
 
@@ -86,6 +88,7 @@ fn record_row(r: &DispatchRecord) -> Row {
         cache_read_tokens: r.cache_read_tokens,
         cache_creation_tokens: r.cache_creation_tokens,
         cost_usd: r.cost_usd,
+        compactions: r.compactions,
     }
 }
 
@@ -142,6 +145,8 @@ mod tests {
             is_error: false,
             permission_denials: vec![],
             transcript: String::new(),
+            compactions: 0,
+            guard_tripped: None,
         }
     }
 
@@ -166,6 +171,7 @@ mod tests {
         assert_eq!(rows[0].key, "haiku");
         assert_eq!(rows[0].calls, 2);
         assert_eq!(rows[0].cache_creation_tokens, 80);
+        assert_eq!(rows[0].compactions, 0);
         assert_eq!(total.calls, 3);
         assert_eq!(total.input_tokens, 30);
         assert_eq!(total.output_tokens, 60);

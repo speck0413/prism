@@ -68,6 +68,9 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness models                                families: newest model, context, prices, pins, availability
     harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)
     harness models unpin [FAMILY] [--role AGENT]  back to the family
+    harness canary <model> [--budget USD] [--max TOKENS] [--tries 3] [--step 25000]
+                                                  find the context size where instructions slip (costs money)
+    harness canary --accept <model>               write the saved recommendation to [compaction.<model>]
     harness fingerprint                           probe input tokens per call; report drift versus the last CLI version
     harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
     harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]

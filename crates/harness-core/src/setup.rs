@@ -2,6 +2,7 @@
 
 use crate::agents::{self, Agent};
 use crate::backend::{self, Backend, CallSpec, SessionRequest, TurnRequest};
+use crate::compaction;
 use crate::config::Config;
 use crate::context;
 use crate::engine::Meta;
@@ -100,6 +101,9 @@ impl Setup {
         let mut retry = req.clone();
         retry.spec.model = next.id;
         retry.spec.family = next.family;
+        retry.spec.compaction = self
+            .compaction_for(&retry.spec.backend, &retry.spec.model)
+            .compaction;
         Some(retry)
     }
 
@@ -140,9 +144,34 @@ impl Setup {
             meta: o.meta,
             ext: self.ext.clone(),
             hook_exe: None,
+            compaction: Default::default(),
+            guard: self.config.guard.clone(),
         };
+        spec.compaction = self.compaction_for(&spec.backend, &spec.model).compaction;
         self.attach_mcp(ws, &mut spec, o.enabled_mcp);
         spec
+    }
+
+    /// The compaction setting for `model` on `backend` and where it came from. `Default` when the
+    /// backend cannot set a window.
+    pub fn compaction_for(&self, backend: &str, model: &str) -> compaction::Effective {
+        let can = self
+            .backend(Some(backend))
+            .is_ok_and(|b| b.capabilities().compaction_window);
+        if !can {
+            return compaction::Effective {
+                compaction: compaction::Compaction::Default,
+                source: format!("backend {backend} has no compaction window"),
+            };
+        }
+        let entry = backend::provider_of(&self.config, backend)
+            .and_then(|p| self.models.catalogue().find(p, model));
+        compaction::effective(
+            &self.config.compaction,
+            model,
+            entry,
+            &compaction::points(model),
+        )
     }
 
     /// Attach the `mcp.json` servers in `names` (and the extension tools server, when extensions
@@ -216,6 +245,7 @@ impl Setup {
         if turn.model != spec.model {
             let r = self.resolve_model(&spec.backend, &turn.model);
             (spec.model, spec.family) = (r.id, r.family);
+            spec.compaction = self.compaction_for(&spec.backend, &spec.model).compaction;
         }
         spec.tools = turn.tools;
         TurnRequest {

@@ -124,6 +124,26 @@ enum Command {
         #[command(subcommand)]
         command: Option<ModelsCommand>,
     },
+    /// Find the context size where a model starts to ignore instructions (costs money; see --budget)
+    Canary {
+        /// A family word or model id
+        model: String,
+        /// Stop when the sessions have cost this many USD
+        #[arg(long, default_value_t = 3.0)]
+        budget: f64,
+        /// Largest context to try, in tokens
+        #[arg(long, default_value_t = 200_000)]
+        max: u64,
+        /// Sessions that must all pass at each size
+        #[arg(long, default_value_t = 3)]
+        tries: usize,
+        /// Distance between sizes, in tokens
+        #[arg(long, default_value_t = 25_000)]
+        step: u64,
+        /// Write the saved recommendation to [compaction.<model>] in harness.toml (runs nothing)
+        #[arg(long)]
+        accept: bool,
+    },
     /// Probe how many input tokens the CLI sends per call and report drift versus the last version
     Fingerprint,
     /// Recommendations from the recorded runs (recommend only; nothing is changed)
@@ -416,6 +436,14 @@ fn main() -> Result<()> {
                 commands::models_unpin(family.as_deref(), role.as_deref())
             }
         },
+        Some(Command::Canary {
+            model,
+            budget,
+            max,
+            tries,
+            step,
+            accept,
+        }) => commands::canary(&model, accept, budget, max, tries, step),
         Some(Command::Fingerprint) => commands::fingerprint_run(),
         Some(Command::Advise { since }) => commands::advise(since.as_deref()),
         Some(Command::Remember { fact }) => commands::remember(&fact),

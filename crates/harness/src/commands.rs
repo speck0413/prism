@@ -120,6 +120,21 @@ pub fn doctor() -> Result<()> {
         }
     );
     println!(
+        "{} [{}]",
+        setup
+            .compaction_for(&req.spec.backend, &req.spec.model)
+            .describe(),
+        req.spec.model
+    );
+    let g = &setup.config.guard;
+    println!(
+        "guard: budget ${} turns {} wall {} min repeat {} (0 = off)",
+        g.max_budget_usd_per_call,
+        g.max_turns_per_call,
+        g.max_wall_minutes_per_call,
+        g.repeat_tool_limit
+    );
+    println!(
         "catalogue: {}",
         catalogue::url(&setup.config.models.catalogue_url)
     );
@@ -194,6 +209,9 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     if let Some(done) = &outcome.done {
         println!("{}", summary(done));
     }
+    if let Some(rule) = outcome.guard_tripped {
+        bail!("guard tripped: {rule}");
+    }
     match outcome.error {
         Some(e) => bail!(e),
         None => Ok(()),
@@ -221,6 +239,15 @@ pub(crate) fn render_event(event: &Event) -> Option<String> {
             let args: String = input.to_string().chars().take(NOTICE_CHARS).collect();
             Some(format!("[{name}] {args}"))
         }
+        Event::GuardTripped { message, .. } => Some(format!("guard tripped: {message}")),
+        Event::Compacted {
+            pre_tokens,
+            post_tokens,
+            duration_ms,
+            ..
+        } => Some(format!(
+            "[compacted] {pre_tokens} -> {post_tokens} tokens in {duration_ms} ms"
+        )),
         _ => None,
     }
 }
@@ -938,7 +965,7 @@ pub fn models_list() -> Result<()> {
             .collect();
         let price = |p: Option<f64>| p.map_or("-".to_string(), |v| format!("{v}"));
         println!(
-            "{family}\t{}\tcontext {}\t$/M in {} out {} cache read {} write {}\tpinned: {}\t{}",
+            "{family}\t{}\tcontext {}\t$/M in {} out {} cache read {} write {}\tpinned: {}\t{}\t{}",
             m.id,
             m.context,
             price(m.input),
@@ -954,7 +981,10 @@ pub fn models_list() -> Result<()> {
                 Some(true) => "available",
                 Some(false) => "unavailable",
                 None => "availability unknown",
-            }
+            },
+            setup
+                .compaction_for(&setup.config.backend, &m.id)
+                .describe()
         );
     }
     let bad = catalogue::unavailable();
@@ -1004,6 +1034,94 @@ pub fn fingerprint_run() -> Result<()> {
     Ok(())
 }
 
+/// `canary <model>`: find where instructions start to slip as context grows, or with `--accept`
+/// write the saved recommendation to harness.toml.
+pub fn canary(
+    model: &str,
+    accept: bool,
+    budget: f64,
+    max: u64,
+    tries: usize,
+    step: u64,
+) -> Result<()> {
+    use harness_core::canary as cn;
+    let cwd = std::env::current_dir()?;
+    let ws = Workspace::find(&cwd).ok();
+    let config = match &ws {
+        Some(w) => Config::load(w)?,
+        None => Config::default(),
+    };
+    let models = models::Models::new(&config);
+    let setup = Setup {
+        system_prompt: cn::system_prompt(),
+        agents: vec![],
+        ext: Extensions::none(),
+        models,
+        config,
+    };
+    let backend_name = setup.config.backend.clone();
+    let id = setup.resolve_model(&backend_name, model).id;
+    if accept {
+        let report = cn::load(&id)?;
+        let Some(window) = report.recommended else {
+            bail!("the canary result for {id} has no recommended window; nothing to accept");
+        };
+        let ws = ws.context("--accept writes harness.toml; run it inside a workspace")?;
+        let path = ws.config_path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let new = harness_core::compaction::set_window(&text, model, window);
+        Config::parse(&new).context("the edited harness.toml would not parse; nothing written")?;
+        std::fs::write(&path, new)?;
+        println!(
+            "wrote [compaction.{model}] window = {window} to {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    let backend = setup.backend(None)?;
+    if !backend.capabilities().compaction_window {
+        bail!("backend {backend_name} cannot turn auto-compaction off, so a canary run would not be clean");
+    }
+    let scratch = Workspace::at(catalogue::cache_dir().join("canary").join("ws"));
+    std::fs::create_dir_all(&scratch.root)?;
+    let mut request = setup.session(
+        &scratch,
+        Overrides {
+            model: Some(&id),
+            tools: Some(&[]),
+            ..Overrides::default()
+        },
+    );
+    request.spec.compaction = harness_core::compaction::Compaction::Off;
+    request.spec.allow.clear();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let corpus = cn::corpus(&[ws.as_ref().map_or(cwd.clone(), |w| w.root.clone()), repo])?;
+    let codename = cn::random_codename();
+    let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget);
+    let params = cn::Params {
+        model: id.clone(),
+        step,
+        tries,
+        max,
+        budget_usd: budget,
+    };
+    let report = cn::search(&mut prober, &params, &mut |l| eprintln!("{l}"))?;
+    print!("{}", cn::summary(&report));
+    let saved = cn::save(&report)?;
+    println!("saved {}", saved.display());
+    if let Some(w) = &ws {
+        let name = format!("canary-{id}-{}.md", report.ts.replace(':', "-"));
+        let path = w.runs_dir().join(name);
+        std::fs::create_dir_all(w.runs_dir())?;
+        std::fs::write(&path, cn::markdown(&report))?;
+        println!("saved {}", path.display());
+    }
+    if report.recommended.is_some() {
+        println!("to use it: harness canary --accept {model}");
+    }
+    Ok(())
+}
+
 pub fn advise(since: Option<&str>) -> Result<()> {
     let ws = workspace()?;
     let setup = Setup::load(&ws)?;
@@ -1021,8 +1139,8 @@ pub fn stats(by: GroupBy, since: Option<&str>) -> Result<()> {
     let records = stats::load(&workspace()?, since)?;
     let (rows, total) = stats::aggregate(&records, by);
     println!(
-        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10}",
-        "key", "calls", "input", "output", "cache read", "cache write", "cost usd"
+        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10} {:>11}",
+        "key", "calls", "input", "output", "cache read", "cache write", "cost usd", "compactions"
     );
     for row in rows.iter().chain([&total]) {
         print_row(row);
@@ -1032,14 +1150,15 @@ pub fn stats(by: GroupBy, since: Option<&str>) -> Result<()> {
 
 fn print_row(r: &Row) {
     println!(
-        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10.4}",
+        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10.4} {:>11}",
         r.key,
         r.calls,
         r.input_tokens,
         r.output_tokens,
         r.cache_read_tokens,
         r.cache_creation_tokens,
-        r.cost_usd
+        r.cost_usd,
+        r.compactions
     );
 }
 

@@ -22,6 +22,8 @@ pub struct Config {
     pub context: ContextConfig,
     pub models: ModelsConfig,
     pub advisor: AdvisorConfig,
+    pub compaction: crate::compaction::CompactionConfig,
+    pub guard: crate::guard::GuardConfig,
 }
 
 /// `[models]`: where the model catalogue comes from.
@@ -137,6 +139,8 @@ impl Default for Config {
             context: ContextConfig::default(),
             models: ModelsConfig::default(),
             advisor: AdvisorConfig::default(),
+            compaction: Default::default(),
+            guard: Default::default(),
         }
     }
 }
@@ -233,6 +237,25 @@ mod tests {
             (5, 8000)
         );
         assert_eq!(c.models.catalogue_url, "u");
+    }
+
+    #[test]
+    fn compaction_and_guard_defaults_and_overrides() {
+        let d = Config::default();
+        assert_eq!(d.compaction.default, crate::compaction::Window::Auto);
+        assert_eq!(d.compaction.tier_margin, 0.15);
+        assert_eq!(d.guard.max_turns_per_call, 200);
+        let c = Config::parse(
+            "[compaction]\ntier_margin = 0.1\n[compaction.haiku]\nwindow = 90000\n[guard]\nrepeat_tool_limit = 3",
+        )
+        .unwrap();
+        assert_eq!(c.compaction.tier_margin, 0.1);
+        assert_eq!(
+            c.compaction.models["haiku"].window,
+            crate::compaction::Window::Tokens(90000)
+        );
+        assert_eq!(c.guard.repeat_tool_limit, 3);
+        assert_eq!(c.guard.max_budget_usd_per_call, 5.0);
     }
 
     #[test]

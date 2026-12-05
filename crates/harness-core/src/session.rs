@@ -286,6 +286,8 @@ mod tests {
                 meta: Meta::default(),
                 ext: crate::ext::Extensions::none(),
                 hook_exe: None,
+                compaction: Default::default(),
+                guard: Default::default(),
             },
         }
     }

@@ -100,6 +100,27 @@ pub enum Event {
         resets_at: Option<u64>,
     },
     Done(Done),
+    /// The backend's state changed, e.g. `compacting`; `None` when the state was cleared.
+    Status {
+        #[serde(default)]
+        status: Option<String>,
+    },
+    /// The conversation was compacted to stay under the context window.
+    Compacted {
+        pre_tokens: u64,
+        post_tokens: u64,
+        #[serde(default)]
+        duration_ms: u64,
+        /// `auto` or `manual`.
+        #[serde(default)]
+        trigger: String,
+    },
+    /// A runaway-guard rule stopped the call (raised by the engine, or by the backend when its own
+    /// limit was hit). `rule` is the `[guard]` key; `message` is the line to show.
+    GuardTripped {
+        rule: String,
+        message: String,
+    },
     /// Raised by the engine, never parsed from the stream (e.g. non-zero exit).
     Error {
         message: String,

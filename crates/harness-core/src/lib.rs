@@ -4,8 +4,10 @@
 pub mod advisor;
 pub mod agents;
 pub mod backend;
+pub mod canary;
 pub mod catalogue;
 pub mod claude;
+pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod council;
@@ -16,6 +18,7 @@ pub mod ext;
 pub mod fingerprint;
 pub mod flow;
 pub mod frontmatter;
+pub mod guard;
 pub mod init;
 pub mod mcp;
 pub mod memory;

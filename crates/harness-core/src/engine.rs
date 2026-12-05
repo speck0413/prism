@@ -3,7 +3,8 @@
 
 use crate::backend::{Backend, TurnHandle, TurnRequest};
 use crate::ext::Extensions;
-use crate::stream::{Done, Event, ModelUsage};
+use crate::guard::{GuardConfig, Tracker};
+use crate::stream::{Done, Event, ModelUsage, Usage};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,10 @@ pub struct ProcessSpec {
     pub ext: Extensions,
     /// Turns one stdout line into normalized events.
     pub parse: fn(&str) -> Vec<Event>,
+    /// Runaway-guard limits for the call.
+    pub guard: GuardConfig,
+    /// The auto-compaction window the process was started with, for calibration.
+    pub window: Option<u64>,
 }
 
 /// The collected result of a blocking turn.
@@ -92,6 +97,8 @@ pub struct TurnOutcome {
     pub text: String,
     pub done: Option<Done>,
     pub error: Option<String>,
+    /// The `[guard]` rule that stopped the call, if one did.
+    pub guard_tripped: Option<String>,
 }
 
 /// One line of `runs/dispatches.jsonl`.
@@ -123,6 +130,16 @@ pub struct DispatchRecord {
     pub is_error: bool,
     pub permission_denials: Vec<serde_json::Value>,
     pub transcript: String,
+    /// Auto-compactions during the call.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compactions: u64,
+    /// The `[guard]` rule that stopped the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_tripped: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// State shared between a live session's controller thread and its stdout reader.
@@ -203,12 +220,25 @@ fn spawn(
     let result_at = Arc::new(Mutex::new(None));
     let reaped = Arc::new(AtomicBool::new(false));
     let one_shot = live.is_none();
-    let (monitored, seen, flag) = (child.clone(), result_at.clone(), reaped.clone());
-    thread::spawn(move || reap_group(&monitored, &seen, &flag, one_shot));
+    // A one-shot call's clock starts now; a live session's starts with the turn's first line.
+    let watch = Watch {
+        trip: Arc::new(Mutex::new(None)),
+        turn_start: Arc::new(Mutex::new(one_shot.then(Instant::now))),
+        wall: spec.guard.wall(),
+        wall_message: spec.guard.wall_message(),
+    };
+    let (monitored, seen, flag, w) = (
+        child.clone(),
+        result_at.clone(),
+        reaped.clone(),
+        watch.clone(),
+    );
+    thread::spawn(move || reap_group(&monitored, &seen, &flag, one_shot, &w));
     let reader = thread::spawn(move || {
         let end = Ending {
             result_at: &result_at,
             reaped: &reaped,
+            watch: &watch,
         };
         pump(&waiter, stdout, stderr_reader, spec, tx, live, end)
     });
@@ -236,6 +266,7 @@ pub fn run_turn(
                 outcome.done = Some(d);
             }
             Event::Error { message } => outcome.error = Some(message),
+            Event::GuardTripped { rule, .. } => outcome.guard_tripped = Some(rule),
             _ => {}
         }
     }
@@ -250,6 +281,7 @@ fn reap_group(
     result_at: &Mutex<Option<Instant>>,
     reaped: &AtomicBool,
     one_shot: bool,
+    watch: &Watch,
 ) {
     let grace = kill_grace();
     let pgid = match child.lock() {
@@ -266,6 +298,12 @@ fn reap_group(
             kill_group(pgid);
             return;
         }
+        let started = watch.turn_start.lock().ok().and_then(|g| *g);
+        if let (Some(limit), Some(t)) = (watch.wall, started) {
+            if t.elapsed() >= limit && watch.trip(crate::guard::MAX_WALL, &watch.wall_message) {
+                kill_now(child);
+            }
+        }
         let seen = result_at.lock().ok().and_then(|g| *g);
         if one_shot && seen.is_some_and(|t| t.elapsed() >= grace) {
             reaped.store(true, Ordering::SeqCst);
@@ -275,8 +313,46 @@ fn reap_group(
     }
 }
 
+/// Guard state shared by the reader and the monitor thread.
+#[derive(Clone)]
+struct Watch {
+    /// The rule that stopped the call, with its message; set once.
+    trip: Arc<Mutex<Option<(String, String)>>>,
+    /// When the current turn's clock started (`None` while a live session is idle).
+    turn_start: Arc<Mutex<Option<Instant>>>,
+    wall: Option<Duration>,
+    wall_message: String,
+}
+
+impl Watch {
+    /// Record a trip; true for the first one.
+    fn trip(&self, rule: &str, message: &str) -> bool {
+        match self.trip.lock() {
+            Ok(mut t) if t.is_none() => {
+                *t = Some((rule.to_string(), message.to_string()));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn tripped(&self) -> Option<(String, String)> {
+        self.trip.lock().ok().and_then(|t| t.clone())
+    }
+}
+
+/// Kill the backend and everything it started, now.
+fn kill_now(child: &Mutex<Child>) {
+    if let Ok(mut c) = child.lock() {
+        let id = c.id();
+        let _ = c.kill();
+        kill_group(id);
+    }
+}
+
 /// What the monitor thread tells the reader about how the process ended.
 struct Ending<'a> {
+    watch: &'a Watch,
     result_at: &'a Mutex<Option<Instant>>,
     /// The harness killed the lingering process after its result: not a failure.
     reaped: &'a AtomicBool,
@@ -295,9 +371,16 @@ fn pump(
     let name = spec.backend.clone();
     let parse = spec.parse;
     let ext = spec.ext.clone();
+    let watch = end.watch;
+    let mut tracker = Tracker::new(spec.guard.clone());
     let mut rec = Recorder::new(spec);
     let mut got_result = false;
-    for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+    'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+        if live.is_some() {
+            if let Ok(mut t) = watch.turn_start.lock() {
+                t.get_or_insert_with(Instant::now);
+            }
+        }
         let events = parse(&line);
         if let Err(e) = rec.observe(&line, &events) {
             let _ = tx.send(Event::Error {
@@ -314,8 +397,33 @@ fn pump(
                     t.get_or_insert_with(Instant::now);
                 }
             }
+            let trip = tracker.observe(&event);
+            if matches!(event, Event::Done(_)) && live.is_some() {
+                if let Ok(mut t) = watch.turn_start.lock() {
+                    *t = None;
+                }
+            }
             ext.fire_event(&event);
             let _ = tx.send(event);
+            if let Some(trip) = trip {
+                // The call is cut off here; whatever the process still prints is not recorded.
+                if watch.trip(trip.rule, &trip.message) {
+                    kill_now(child);
+                }
+                break 'lines;
+            }
+        }
+    }
+    let tripped = watch.tripped();
+    if let Some((rule, message)) = &tripped {
+        // A call whose result already arrived has its record; the guard only reports it.
+        if !(got_result && live.is_none()) {
+            let started = watch.turn_start.lock().ok().and_then(|t| *t);
+            rec.finish_tripped(rule, tracker.turns(), started);
+            let _ = tx.send(Event::GuardTripped {
+                rule: rule.clone(),
+                message: message.clone(),
+            });
         }
     }
     let status = wait(child);
@@ -327,7 +435,7 @@ fn pump(
         .as_ref()
         .map_or(!got_result, |l| l.busy.load(Ordering::SeqCst));
     let failure = match status {
-        _ if killed => None,
+        _ if killed || tripped.is_some() => None,
         _ if got_result && end.reaped.load(Ordering::SeqCst) => None,
         Ok(s) if s.success() => mid_turn.then(|| format!("{name} ended without a result")),
         Ok(s) => Some(format!("{name} exited with {s}: {}", tail(&stderr))),
@@ -383,6 +491,10 @@ struct Recorder {
     session_id: Option<String>,
     model: Option<String>,
     tool_counts: BTreeMap<String, u64>,
+    compactions: u64,
+    guard: Option<String>,
+    /// Sum of the assistant messages' usage so far: stands in for a result that never came.
+    usage: Usage,
 }
 
 impl Recorder {
@@ -394,6 +506,9 @@ impl Recorder {
             session_id: None,
             model: None,
             tool_counts: BTreeMap::new(),
+            compactions: 0,
+            guard: None,
+            usage: Usage::default(),
         }
     }
 
@@ -410,6 +525,24 @@ impl Recorder {
                 }
                 Event::ToolUse { name, .. } => {
                     *self.tool_counts.entry(name.clone()).or_insert(0) += 1
+                }
+                Event::Usage(u) => {
+                    self.usage.input_tokens += u.input_tokens;
+                    self.usage.output_tokens += u.output_tokens;
+                    self.usage.cache_read_tokens += u.cache_read_tokens;
+                    self.usage.cache_creation_tokens += u.cache_creation_tokens;
+                }
+                Event::GuardTripped { rule, .. } => self.guard = Some(rule.clone()),
+                Event::Compacted {
+                    pre_tokens,
+                    trigger,
+                    ..
+                } => {
+                    self.compactions += 1;
+                    if let (Some(window), "auto") = (self.spec.window, trigger.as_str()) {
+                        let model = self.model.as_deref().unwrap_or(&self.spec.model);
+                        crate::compaction::record(model, window, *pre_tokens);
+                    }
                 }
                 Event::Done(d) => {
                     self.session_id.get_or_insert_with(|| d.session_id.clone());
@@ -450,6 +583,24 @@ impl Recorder {
         Ok(())
     }
 
+    /// Write the record of a call the guard cut off: no result arrived, so the totals are what the
+    /// stream showed (token usage summed over its messages, cost unknown and recorded as 0).
+    fn finish_tripped(&mut self, rule: &str, turns: u64, started: Option<Instant>) {
+        self.guard = Some(rule.to_string());
+        let done = Done {
+            session_id: self
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            is_error: true,
+            num_turns: turns,
+            duration_ms: started.map_or(0, |t| t.elapsed().as_millis() as u64),
+            usage: self.usage,
+            ..Done::default()
+        };
+        let _ = self.finish(&done);
+    }
+
     /// Write the record for a result and start counting afresh.
     fn finish(&mut self, done: &Done) -> Result<()> {
         let id = &done.session_id;
@@ -466,6 +617,8 @@ impl Recorder {
                 .unwrap_or_else(|| self.spec.model.clone()),
             duration_ms: done.duration_ms,
             num_turns: done.num_turns,
+            compactions: std::mem::take(&mut self.compactions),
+            guard_tripped: self.guard.take(),
             input_tokens: done.usage.input_tokens,
             output_tokens: done.usage.output_tokens,
             cache_read_tokens: done.usage.cache_read_tokens,
@@ -477,6 +630,7 @@ impl Recorder {
             permission_denials: done.permission_denials.clone(),
             transcript: format!(".harness/runs/transcripts/{id}.jsonl"),
         };
+        self.usage = Usage::default();
         append_record(&self.spec.ws, &record)?;
         self.spec.ext.fire_after_turn(&record);
         Ok(())
@@ -546,6 +700,8 @@ mod tests {
             meta,
             ext: Extensions::none(),
             parse: crate::claude::parse::parse_line,
+            guard: GuardConfig::default(),
+            window: None,
         }
     }
 
