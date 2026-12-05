@@ -143,6 +143,9 @@ enum Command {
         /// Write the saved recommendation to [compaction.<model>] in harness.toml (runs nothing)
         #[arg(long)]
         accept: bool,
+        /// Harder: rules arrive mid-conversation, context grows through Read results, with distractors
+        #[arg(long)]
+        hard: bool,
     },
     /// Probe how many input tokens the CLI sends per call and report drift versus the last version
     Fingerprint,
@@ -445,7 +448,8 @@ fn main() -> Result<()> {
             tries,
             step,
             accept,
-        }) => commands::canary(&model, accept, budget, max, tries, step),
+            hard,
+        }) => commands::canary(&model, accept, hard, budget, max, tries, step),
         Some(Command::Fingerprint) => commands::fingerprint_run(),
         Some(Command::Advise { since }) => commands::advise(since.as_deref()),
         Some(Command::Remember { fact }) => commands::remember(&fact),
