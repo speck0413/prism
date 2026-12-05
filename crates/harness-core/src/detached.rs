@@ -17,11 +17,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The heartbeat is refreshed this often (seconds).
-pub const HEARTBEAT_SECS: u64 = 2;
-/// A session whose heartbeat is older than this is stale (seconds).
-pub const STALE_SECS: u64 = 10;
-
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,9 +79,17 @@ impl State {
             task: None,
         }
     }
-    pub fn is_stale(&self) -> bool {
-        !self.status.is_over() && now().saturating_sub(self.heartbeat) > STALE_SECS
+    /// No heartbeat for more than `[detached] stale_secs`.
+    pub fn is_stale(&self, cfg: &crate::config::DetachedConfig) -> bool {
+        !self.status.is_over() && now().saturating_sub(self.heartbeat) > cfg.stale_secs
     }
+}
+
+/// The workspace's `[detached]` settings (defaults when the config cannot be read).
+pub fn settings(ws: &Workspace) -> crate::config::DetachedConfig {
+    crate::config::Config::load(ws)
+        .map(|c| c.detached)
+        .unwrap_or_default()
 }
 
 /// `.harness/runs/live`.
@@ -329,10 +332,10 @@ mod tests {
     #[test]
     fn stale_means_old_heartbeat_and_not_over() {
         let mut s = State::new("a", "m");
-        assert!(!s.is_stale());
+        assert!(!s.is_stale(&crate::config::DetachedConfig::default()));
         s.heartbeat -= 100;
-        assert!(s.is_stale());
+        assert!(s.is_stale(&crate::config::DetachedConfig::default()));
         s.status = Status::Stopped;
-        assert!(!s.is_stale());
+        assert!(!s.is_stale(&crate::config::DetachedConfig::default()));
     }
 }

@@ -40,7 +40,7 @@ pub fn actor(agent_or_role: &str) -> &str {
 pub fn event(kind: &str) -> &str {
     match kind {
         "attempt_started" => "started",
-        "signal" => "finished",
+        "signal" => "reported",
         "check" => "checked",
         "transition" => "moved",
         "human_note" => "left a note",

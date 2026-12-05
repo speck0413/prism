@@ -12,8 +12,6 @@ use std::time::{Duration, SystemTime};
 pub const DEFAULT_URL: &str = "https://models.dev/api.json";
 /// Overrides `[models] catalogue_url` (tests point it at a `file://` fixture).
 pub const URL_ENV: &str = "HARNESS_CATALOGUE_URL";
-/// How long a fetched copy is used before fetching again.
-pub const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const FETCH_TIMEOUT_SECS: &str = "30";
 
 /// One model of a provider. Prices are USD per million tokens.
@@ -164,11 +162,11 @@ pub struct Loaded {
 /// Load the catalogue: the cached copy while it is under a day old and from the same URL;
 /// otherwise fetch (a `file://` URL is always re-read) and cache. On any error the last copy is
 /// used with a warning; with no copy the catalogue is empty (model families then pass through).
-pub fn load(configured_url: &str, force: bool) -> Loaded {
-    load_in(&cache_dir(), &url(configured_url), force)
+pub fn load(configured_url: &str, ttl: Duration, force: bool) -> Loaded {
+    load_in(&cache_dir(), &url(configured_url), ttl, force)
 }
 
-fn load_in(dir: &Path, url: &str, force: bool) -> Loaded {
+fn load_in(dir: &Path, url: &str, ttl: Duration, force: bool) -> Loaded {
     let (data, stamp) = (dir.join("catalogue.json"), dir.join("catalogue.url"));
     let cached = || -> Option<Catalogue> {
         std::fs::read_to_string(&data)
@@ -180,7 +178,7 @@ fn load_in(dir: &Path, url: &str, force: bool) -> Loaded {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok());
-    let fresh = same_url && age.is_some_and(|a| a < TTL) && !url.starts_with("file://") && !force;
+    let fresh = same_url && age.is_some_and(|a| a < ttl) && !url.starts_with("file://") && !force;
     if fresh {
         if let Some(catalogue) = cached() {
             return Loaded {
@@ -272,6 +270,8 @@ pub fn mark(id: &str, available: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// The default `[models] catalogue_ttl_hours`.
+    const TTL: Duration = Duration::from_secs(24 * 60 * 60);
     use super::*;
 
     const SAMPLE: &str = r#"{"p":{"models":{
@@ -319,13 +319,13 @@ mod tests {
         std::fs::write(&good, SAMPLE).unwrap();
         let cache = tmp.path().join("cache");
         let url = format!("file://{}", good.display());
-        let first = load_in(&cache, &url, false);
+        let first = load_in(&cache, &url, TTL, false);
         assert!(first.warning.is_none());
         assert_eq!(first.catalogue.models("p").len(), 3);
-        let second = load_in(&cache, "file:///nonexistent/c.json", false);
+        let second = load_in(&cache, "file:///nonexistent/c.json", TTL, false);
         assert_eq!(second.catalogue.models("p").len(), 3);
         assert!(second.warning.unwrap().contains("last copy"));
-        let none = load_in(&tmp.path().join("empty"), "file:///nonexistent", false);
+        let none = load_in(&tmp.path().join("empty"), "file:///nonexistent", TTL, false);
         assert!(none.catalogue.is_empty() && none.warning.is_some());
     }
 }

@@ -24,6 +24,11 @@ pub struct GuardConfig {
     pub max_wall_minutes_per_call: f64,
     /// The same tool with identical input this many times in a row.
     pub repeat_tool_limit: usize,
+    /// Seconds a one-shot call's process may linger after its result before its process group
+    /// is killed (`$HARNESS_KILL_GRACE_MS` overrides, for tests).
+    pub kill_grace_secs: u64,
+    /// How many last lines of a failed process's stderr an error message shows.
+    pub stderr_tail_lines: usize,
 }
 
 impl Default for GuardConfig {
@@ -33,6 +38,8 @@ impl Default for GuardConfig {
             max_turns_per_call: 200,
             max_wall_minutes_per_call: 60.0,
             repeat_tool_limit: 8,
+            kill_grace_secs: 10,
+            stderr_tail_lines: 20,
         }
     }
 }

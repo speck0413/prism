@@ -18,17 +18,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const STDERR_TAIL_LINES: usize = 20;
 const WAIT_POLL: Duration = Duration::from_millis(5);
 /// How long a one-shot turn's process may linger after its result event before the harness kills
-/// the process group it started (`$HARNESS_KILL_GRACE_MS` overrides, for tests).
-const KILL_GRACE: Duration = Duration::from_secs(10);
-
-fn kill_grace() -> Duration {
+/// the process group it started (`[guard] kill_grace_secs`; `$HARNESS_KILL_GRACE_MS` overrides,
+/// for tests).
+fn kill_grace(guard: &GuardConfig) -> Duration {
     std::env::var("HARNESS_KILL_GRACE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .map_or(KILL_GRACE, Duration::from_millis)
+        .map_or(
+            Duration::from_secs(guard.kill_grace_secs),
+            Duration::from_millis,
+        )
 }
 
 /// Kill the process group the harness started for a call: the backend and anything it left
@@ -267,6 +268,7 @@ fn spawn(
         turn_start: Arc::new(Mutex::new(one_shot.then(Instant::now))),
         wall: spec.guard.wall(),
         wall_message: spec.guard.wall_message(),
+        grace: kill_grace(&spec.guard),
     };
     let (monitored, seen, flag, w) = (
         child.clone(),
@@ -344,7 +346,7 @@ fn reap_group(
     one_shot: bool,
     watch: &Watch,
 ) {
-    let grace = kill_grace();
+    let grace = watch.grace;
     let pgid = match child.lock() {
         Ok(c) => c.id(),
         Err(_) => return,
@@ -385,6 +387,7 @@ struct Watch {
     turn_start: Arc<Mutex<Option<Instant>>>,
     wall: Option<Duration>,
     wall_message: String,
+    grace: Duration,
 }
 
 impl Watch {
@@ -435,6 +438,7 @@ fn pump(
     let parse = spec.parse;
     let ext = spec.ext.clone();
     let watch = end.watch;
+    let tail_lines = spec.guard.stderr_tail_lines;
     let mut tracker = Tracker::new(spec.guard.clone());
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
@@ -506,7 +510,10 @@ fn pump(
         _ if killed || tripped.is_some() => None,
         _ if got_result && end.reaped.load(Ordering::SeqCst) => None,
         Ok(s) if s.success() => mid_turn.then(|| format!("{name} ended without a result")),
-        Ok(s) => Some(format!("{name} exited with {s}: {}", tail(&stderr))),
+        Ok(s) => Some(format!(
+            "{name} exited with {s}: {}",
+            tail(&stderr, tail_lines)
+        )),
         Err(e) => Some(format!("waiting for {name}: {e}")),
     };
     if let Some(live) = &live {
@@ -551,9 +558,9 @@ fn wait(child: &Mutex<Child>) -> std::io::Result<std::process::ExitStatus> {
     }
 }
 
-fn tail(stderr: &str) -> String {
+fn tail(stderr: &str, keep: usize) -> String {
     let lines: Vec<&str> = stderr.lines().collect();
-    lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..].join("\n")
+    lines[lines.len().saturating_sub(keep)..].join("\n")
 }
 
 /// Accumulates transcript lines, tool counts and the result of the call in progress; writes one

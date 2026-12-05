@@ -204,11 +204,11 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
     tasks::add(&ws, "Login page", "Users can sign in.", "tdd").unwrap();
     click(&mut h, "Board");
     wait_until(&mut h, "queued card", |h| {
-        has(h, "Task 1: Login page, Not started")
+        has(h, "Task 1: Login page, To do")
     });
     let card = h.state().painted_card(1).unwrap();
     assert_eq!(card.column, "todo");
-    assert_eq!(card.status_word, "Not started");
+    assert_eq!(card.status_word, "To do");
     assert_eq!(card.border, theme::tokens(h.ctx.theme()).border_strong);
     shot_both(&mut h, "30-board-queued");
 
@@ -271,14 +271,12 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
     let mut h = open_main(&env);
     tasks::add(&ws, "Login page", "", "tdd").unwrap();
     click(&mut h, "Board");
-    wait_until(&mut h, "card", |h| {
-        has(h, "Task 1: Login page, Not started")
-    });
+    wait_until(&mut h, "card", |h| has(h, "Task 1: Login page, To do"));
     // Let the card finish sliding into place before aiming at it.
     for _ in 0..40 {
         h.step();
     }
-    click_secondary(&mut h, "Task 1: Login page, Not started");
+    click_secondary(&mut h, "Task 1: Login page, To do");
     // Every action is listed. One that cannot apply is dimmed, not hidden (UX-07).
     for item in [
         "Open details",
@@ -317,7 +315,7 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
         "{entries:?}"
     );
     // The thread is a live message board.
-    click_secondary(&mut h, "Task 1: Login page, Not started");
+    click_secondary(&mut h, "Task 1: Login page, To do");
     click(&mut h, "Status and history");
     wait_until(&mut h, "history", |h| has(h, "keep it small"));
     thread::append(
@@ -494,9 +492,7 @@ fn a_phone_width_window_gets_a_bottom_nav_and_still_reaches_every_view() {
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
     tasks::add(&env.ws(), "Login page", "", "tdd").unwrap();
     click(&mut h, "Board phone tab");
-    wait_until(&mut h, "board", |h| {
-        has(h, "Task 1: Login page, Not started")
-    });
+    wait_until(&mut h, "board", |h| has(h, "Task 1: Login page, To do"));
     shot_both(&mut h, "90-phone-board");
     click(&mut h, "Dashboard phone tab");
     wait_until(&mut h, "dashboard", |h| {

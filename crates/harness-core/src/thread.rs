@@ -210,9 +210,10 @@ pub fn take_pending(ws: &Workspace, id: u32) -> Vec<Entry> {
 /// A live or detached session working on the task: bound with `session start --task`, not over
 /// and not stale.
 pub fn active_session(ws: &Workspace, id: u32) -> Option<detached::State> {
+    let cfg = detached::settings(ws);
     detached::list(ws)
         .into_iter()
-        .find(|s| s.task == Some(id) && !s.status.is_over() && !s.is_stale())
+        .find(|s| s.task == Some(id) && !s.status.is_over() && !s.is_stale(&cfg))
 }
 
 /// An owner note as the model reads it (`prompts/owner-feedback.md`).

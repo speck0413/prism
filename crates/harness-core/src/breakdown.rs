@@ -16,9 +16,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// How long a stdio MCP server gets to list its tools.
-const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// The probe's user message ("ok") counted in its input, in tokens.
 const PROBE_USER_TOKENS: u64 = 1;
 
@@ -290,7 +287,12 @@ fn mcp_servers(ws: &Workspace, setup: &Setup, names: &[String]) -> Vec<McpServer
                         .collect(),
                 )
             } else {
-                crate::mcp::list_tools(ws, name, MCP_LIST_TIMEOUT).ok()
+                crate::mcp::list_tools(
+                    ws,
+                    name,
+                    Duration::from_secs(setup.config.context.mcp_list_timeout_secs),
+                )
+                .ok()
             };
             McpServer {
                 name: name.clone(),

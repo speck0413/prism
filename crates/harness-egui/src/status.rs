@@ -6,6 +6,7 @@ use crate::icons::Icon;
 use crate::theme::{StatusColors, Tokens};
 use harness_core::board::{Card, Color, Status};
 use harness_core::dashboard::{Colour, Reason, State};
+use harness_core::words::step;
 
 pub fn colors(t: &Tokens, c: Color) -> StatusColors {
     match c {
@@ -48,12 +49,12 @@ pub fn status_icon(s: Status, waiting_for_human: bool) -> Icon {
 /// The word on a card: what the task is doing, in plain words.
 pub fn card_word(c: &Card) -> String {
     match c.status {
-        Status::Done => "Done".into(),
-        Status::InProgress if c.waiting_for_human => "Waiting for you".into(),
-        Status::InProgress => harness_core::words::step(&c.state).to_string(),
-        Status::Failed if c.state == "blocked" => "Blocked".into(),
+        Status::Done => step("done").into(),
+        Status::InProgress if c.waiting_for_human => step("approve").into(),
+        Status::InProgress => step(&c.state).to_string(),
+        Status::Failed if c.state == "blocked" => step("blocked").into(),
         Status::Failed => "Failed".into(),
-        Status::Queued => "Not started".into(),
+        Status::Queued => step("todo").into(),
     }
 }
 
@@ -121,13 +122,11 @@ pub fn column_titles(ids: &[String], kinds: &[String]) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(i, id)| match id.as_str() {
-            "todo" => "To do".to_string(),
-            "blocked" => "Blocked".to_string(),
-            "done" => "Done".to_string(),
+            "todo" | "blocked" | "done" => step(id).to_string(),
             // The column where the person decides is named for the person (HS-20).
-            _ if kinds.get(i).is_some_and(|k| k == "human") => "Waiting for you".to_string(),
+            _ if kinds.get(i).is_some_and(|k| k == "human") => step("approve").to_string(),
             other => {
-                let w = harness_core::words::step(other);
+                let w = step(other);
                 if w == other {
                     readable(other)
                 } else {

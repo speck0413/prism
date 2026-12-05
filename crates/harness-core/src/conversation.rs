@@ -11,8 +11,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Default length of a tool result preview, in characters.
-pub const PREVIEW_CHARS: usize = 200;
 const INPUT_CHARS: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -52,8 +50,10 @@ pub struct Turn {
     pub transcript: String,
 }
 
+/// The turns of a task, tool results cut to `[ui] preview_chars`.
 pub fn for_task(ws: &Workspace, id: u32) -> Result<Vec<Turn>> {
-    for_task_with(ws, id, PREVIEW_CHARS)
+    let preview = crate::config::Config::load(ws)?.ui.preview_chars;
+    for_task_with(ws, id, preview)
 }
 
 /// Like [`for_task`] with another preview length (`usize::MAX` keeps what the transcript parser

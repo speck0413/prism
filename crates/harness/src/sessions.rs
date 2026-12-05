@@ -214,7 +214,14 @@ pub fn serve(id: &str, model: Option<String>, task: Option<u32>) -> Result<()> {
         Ok((control, events, model_name)) => {
             touch(&state, |s| s.model = model_name);
             persist(&paths, &state);
-            hold(&paths, &log, &state, control, events)
+            hold(
+                &paths,
+                &log,
+                &state,
+                detached::settings(&ws).heartbeat_secs,
+                control,
+                events,
+            )
         }
         Err(e) => {
             let _ = log.lock().unwrap().append(&Event::Error {
@@ -251,6 +258,7 @@ fn hold(
     paths: &Paths,
     log: &Arc<Mutex<EventLog>>,
     state: &Arc<Mutex<State>>,
+    heartbeat_secs: u64,
     control: session::SessionControl,
     events: mpsc::Receiver<Event>,
 ) -> Result<()> {
@@ -315,7 +323,7 @@ fn hold(
                 _ => {}
             }
         }
-        if beat.elapsed() >= Duration::from_secs(detached::HEARTBEAT_SECS) {
+        if beat.elapsed() >= Duration::from_secs(heartbeat_secs) {
             beat = Instant::now();
             touch(state, |s| s.heartbeat = detached::now());
             persist(paths, state);
@@ -328,8 +336,9 @@ fn hold(
 /// One line per session: id, status, live|stale, heartbeat age in seconds, start time.
 pub fn list() -> Result<()> {
     let ws = workspace()?;
+    let cfg = detached::settings(&ws);
     for s in detached::list(&ws) {
-        let stale = if s.is_stale() { "stale" } else { "live" };
+        let stale = if s.is_stale(&cfg) { "stale" } else { "live" };
         println!(
             "{}\t{}\t{}\t{}s\t{}",
             s.id,
@@ -353,7 +362,7 @@ pub fn stop(id: &str) -> Result<()> {
         println!("session {id} is already {}", st.status.name());
         return Ok(());
     }
-    if st.is_stale() {
+    if st.is_stale(&detached::settings(&ws)) {
         st.status = Status::Stopped;
         st.updated = detached::now();
         paths.write_state(&st)?;

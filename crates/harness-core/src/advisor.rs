@@ -15,9 +15,6 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-/// How many recent sessions the transcript rules read.
-const SCAN_SESSIONS: usize = 50;
-
 /// One recommendation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hint {
@@ -55,7 +52,7 @@ pub fn advise(
 ) -> Result<Vec<Hint>> {
     let a = &config.advisor;
     let records = stats::load(ws, since)?;
-    let sessions = recent_sessions(&records, SCAN_SESSIONS);
+    let sessions = recent_sessions(&records, a.scan_sessions);
     let transcripts = read_transcripts(ws, config, &sessions);
     let mut out = Vec::new();
     expensive_for_tiny_turns(config, models, &records, &mut out);

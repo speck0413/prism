@@ -304,9 +304,10 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         .find(|r| r.peak_context_tokens > 0)
         .map(|r| (r.peak_context_tokens * 100 / window).min(100) as u8);
 
+    let detached_cfg = detached::settings(&ws);
     let sessions: Vec<detached::State> = detached::list(&ws)
         .into_iter()
-        .filter(|d| !d.status.is_over() && !d.is_stale())
+        .filter(|d| !d.status.is_over() && !d.is_stale(&detached_cfg))
         .collect();
     let dispatching = thread::dispatching_now(&ws);
     let live = !dispatching.is_empty()

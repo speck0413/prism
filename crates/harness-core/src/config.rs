@@ -28,6 +28,7 @@ pub struct Config {
     pub auto: AutoConfig,
     pub ui: UiConfig,
     pub design: DesignConfig,
+    pub detached: DetachedConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -42,6 +43,10 @@ pub struct FlowConfig {
     pub auto_approve: bool,
     /// How many last lines of a failed check's output the next attempt is shown.
     pub tail_lines: usize,
+    /// A workflow state without its own `max_attempts` gets this many.
+    pub default_max_attempts: u32,
+    /// A command state without its own `timeout` gets this many seconds.
+    pub default_check_timeout_secs: u64,
 }
 
 impl Default for FlowConfig {
@@ -51,6 +56,8 @@ impl Default for FlowConfig {
             redteam_model: String::new(),
             auto_approve: false,
             tail_lines: 40,
+            default_max_attempts: 2,
+            default_check_timeout_secs: 600,
         }
     }
 }
@@ -87,12 +94,42 @@ impl Default for AutoConfig {
 }
 
 /// `[ui]`: what front ends show.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// Show model lists, pickers and model columns (default off: auto mode picks the model).
     /// The TUI and egui read it through [`Config::show_models`].
     pub show_models: bool,
+    /// Characters of a tool result shown in a conversation view.
+    pub preview_chars: usize,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            show_models: false,
+            preview_chars: 200,
+        }
+    }
+}
+
+/// `[detached]`: how background sessions show they are alive.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct DetachedConfig {
+    /// A session refreshes its heartbeat this often (seconds).
+    pub heartbeat_secs: u64,
+    /// A session whose heartbeat is older than this is stale (seconds).
+    pub stale_secs: u64,
+}
+
+impl Default for DetachedConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_secs: 2,
+            stale_secs: 10,
+        }
+    }
 }
 
 /// `[design]`: what kind of UI the project builds (written by `harness init`, yours to change).
@@ -109,12 +146,15 @@ pub struct DesignConfig {
 pub struct ModelsConfig {
     /// Overridden by `$HARNESS_CATALOGUE_URL`.
     pub catalogue_url: String,
+    /// Hours a cached catalogue is used before it is fetched again.
+    pub catalogue_ttl_hours: u64,
 }
 
 impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
             catalogue_url: crate::catalogue::DEFAULT_URL.into(),
+            catalogue_ttl_hours: 24,
         }
     }
 }
@@ -123,6 +163,8 @@ impl Default for ModelsConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AdvisorConfig {
+    /// How many recent sessions `harness advise` reads transcripts of.
+    pub scan_sessions: usize,
     /// Tiny turns on one model before the price rule fires.
     pub tiny_turn_min_count: usize,
     /// A turn is tiny below this many output tokens (and with no tool calls).
@@ -157,6 +199,7 @@ pub struct AdvisorConfig {
 impl Default for AdvisorConfig {
     fn default() -> Self {
         Self {
+            scan_sessions: 50,
             tiny_turn_min_count: 3,
             tiny_turn_max_output_tokens: 300,
             price_ratio: 4.0,
@@ -183,12 +226,15 @@ impl Default for AdvisorConfig {
 pub struct ContextConfig {
     /// Rules files and memory up to this many characters stay in the prompt.
     pub inline_max_chars: usize,
+    /// Seconds `harness breakdown` waits for an MCP server to list its tools.
+    pub mcp_list_timeout_secs: u64,
 }
 
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             inline_max_chars: 2000,
+            mcp_list_timeout_secs: 5,
         }
     }
 }
@@ -252,6 +298,7 @@ impl Default for Config {
             auto: AutoConfig::default(),
             ui: UiConfig::default(),
             design: DesignConfig::default(),
+            detached: DetachedConfig::default(),
         }
     }
 }
@@ -332,6 +379,13 @@ mod tests {
         assert_eq!(parsed.auto, d.auto);
         assert_eq!(parsed.ui, d.ui);
         assert_eq!(parsed.models, d.models);
+        assert_eq!(parsed.detached, d.detached);
+        // Nothing else in the template differs from the code's defaults either.
+        let mut whole = parsed.clone();
+        whole.council = None;
+        whole.checks.clear();
+        whole.backends.clear(); // the template spells out the built-in claude entry
+        assert_eq!(whole, d);
         assert_eq!(parsed.backend, d.backend);
         assert_eq!(parsed.model, d.model);
         assert_eq!(parsed.permission_mode, d.permission_mode);
@@ -346,6 +400,7 @@ mod tests {
             ("auto", format!("{:?}", d.auto)),
             ("ui", format!("{:?}", d.ui)),
             ("models", format!("{:?}", d.models)),
+            ("detached", format!("{:?}", d.detached)),
         ];
         for (section, debug) in sections {
             let body = template

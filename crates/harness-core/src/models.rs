@@ -8,6 +8,7 @@ use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 /// A model setting after resolution.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,9 +22,15 @@ pub struct Resolved {
     pub known: bool,
 }
 
+/// `[models] catalogue_ttl_hours` as a duration.
+fn ttl_of(config: &Config) -> Duration {
+    Duration::from_secs(config.models.catalogue_ttl_hours.saturating_mul(3600))
+}
+
 /// The catalogue plus the lazily learned availability, loaded on first use.
 pub struct Models {
     url: String,
+    ttl: Duration,
     loaded: OnceLock<Loaded>,
     warned: Mutex<HashSet<String>>,
 }
@@ -33,6 +40,7 @@ impl Models {
     pub fn new(config: &Config) -> Self {
         Self {
             url: config.models.catalogue_url.clone(),
+            ttl: ttl_of(config),
             loaded: OnceLock::new(),
             warned: Mutex::new(HashSet::new()),
         }
@@ -42,6 +50,7 @@ impl Models {
     pub fn with_catalogue(catalogue: Catalogue) -> Self {
         let m = Self {
             url: String::new(),
+            ttl: ttl_of(&Config::default()),
             loaded: OnceLock::new(),
             warned: Mutex::new(HashSet::new()),
         };
@@ -54,7 +63,7 @@ impl Models {
 
     fn loaded(&self) -> &Loaded {
         self.loaded.get_or_init(|| {
-            let l = catalogue::load(&self.url, false);
+            let l = catalogue::load(&self.url, self.ttl, false);
             if let Some(w) = &l.warning {
                 eprintln!("warning: {w}");
             }
@@ -64,7 +73,7 @@ impl Models {
 
     /// Fetch the catalogue again now, ignoring the cache age. Returns a warning if it failed.
     pub fn refreshed(config: &Config) -> (Self, Option<String>) {
-        let l = catalogue::load(&config.models.catalogue_url, true);
+        let l = catalogue::load(&config.models.catalogue_url, ttl_of(config), true);
         let warning = l.warning.clone();
         let m = Self::with_catalogue(l.catalogue);
         (m, warning)

@@ -1,14 +1,15 @@
 //! Workflows: `.harness/workflows/<name>.toml`, a list of states a task moves through.
 
 use crate::agents;
-use crate::config::Config;
+use crate::config::{Config, FlowConfig};
 use crate::workspace::{check_name, Workspace};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-pub const DEFAULT_MAX_ATTEMPTS: u32 = 2;
-pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 600;
+/// A state that did not set `max_attempts` / `timeout`: replaced by `[flow]` defaults on load.
+const UNSET_ATTEMPTS: u32 = u32::MAX;
+const UNSET_TIMEOUT: u64 = u64::MAX;
 
 /// What a state does. `Ext` is a kind an extension registered (`h.step`).
 #[derive(Debug, Clone, PartialEq)]
@@ -88,20 +89,20 @@ pub struct State {
     #[serde(default = "pass")]
     pub expect: Expect,
     pub on_fail: Option<String>,
-    #[serde(default = "two")]
+    #[serde(default = "unset_attempts")]
     pub max_attempts: u32,
-    #[serde(default = "ten_minutes")]
+    #[serde(default = "unset_timeout")]
     pub timeout: u64,
 }
 
 fn pass() -> Expect {
     Expect::Pass
 }
-fn two() -> u32 {
-    DEFAULT_MAX_ATTEMPTS
+fn unset_attempts() -> u32 {
+    UNSET_ATTEMPTS
 }
-fn ten_minutes() -> u64 {
-    DEFAULT_CHECK_TIMEOUT_SECS
+fn unset_timeout() -> u64 {
+    UNSET_TIMEOUT
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -141,7 +142,8 @@ pub fn load(ws: &Workspace, name: &str, ext_kinds: &[String]) -> Result<Workflow
         .with_context(|| format!("reading workflow {name} ({})", path.display()))?;
     let config = Config::load(ws)?;
     let known: Vec<String> = agents::list(ws)?.into_iter().map(|a| a.name).collect();
-    parse(&text, &config.checks, &known, ext_kinds).with_context(|| path.display().to_string())
+    parse(&text, &config.checks, &config.flow, &known, ext_kinds)
+        .with_context(|| path.display().to_string())
 }
 
 /// Like [`load`], for readers that only look at the states (the advisor): a state kind an
@@ -168,6 +170,7 @@ pub fn load_lenient(ws: &Workspace, name: &str) -> Result<Workflow> {
 pub fn parse(
     text: &str,
     checks: &BTreeMap<String, String>,
+    flow: &FlowConfig,
     agents: &[String],
     ext_kinds: &[String],
 ) -> Result<Workflow> {
@@ -180,6 +183,12 @@ pub fn parse(
         let s = &mut rest[0];
         if earlier.iter().any(|e| e.id == s.id) {
             bail!("duplicate state {}", s.id);
+        }
+        if s.max_attempts == UNSET_ATTEMPTS {
+            s.max_attempts = flow.default_max_attempts;
+        }
+        if s.timeout == UNSET_TIMEOUT {
+            s.timeout = flow.default_check_timeout_secs;
         }
         if s.max_attempts == 0 {
             bail!("state {}: max_attempts must be at least 1", s.id);
@@ -281,7 +290,13 @@ mod tests {
         vec!["a".into()]
     }
     fn p(text: &str) -> Result<Workflow> {
-        parse(text, &checks(), &agents(), &["lint".to_string()])
+        parse(
+            text,
+            &checks(),
+            &FlowConfig::default(),
+            &agents(),
+            &["lint".to_string()],
+        )
     }
 
     #[test]
@@ -318,6 +333,7 @@ mod tests {
         let wf = parse(
             "name='w'\n[[state]]\nid='a'\nkind='agent'\nagent='a'\nui_check='{{checks.ui}}'\n",
             &c,
+            &FlowConfig::default(),
             &agents(),
             &[],
         )

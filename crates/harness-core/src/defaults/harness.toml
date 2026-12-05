@@ -8,6 +8,7 @@ tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
 inline_max_chars = 2000       # rules files and memory up to this size stay in the prompt; larger items are loaded on demand
+mcp_list_timeout_secs = 5     # `harness breakdown` waits this long for an MCP server to list its tools
 
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
@@ -21,6 +22,8 @@ red_model = ""                   # the tdd-red role (writes the failing test)
 redteam_model = ""               # the red-team and milestone-red-team roles
 auto_approve = false             # UNSAFE, for unattended benchmark runs only: human states pass without a human
 tail_lines = 40                  # how many last lines of a failed check's output the next attempt is shown
+default_max_attempts = 2         # a workflow state without its own max_attempts gets this many
+default_check_timeout_secs = 600 # a command state without its own timeout gets this many seconds
 
 [auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
 floor = "haiku"                  # cheapest family; a task with no model: starts here
@@ -31,6 +34,11 @@ floor_min_review = "light"       # a task whose implementer runs on the floor mo
 
 [ui]
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
+preview_chars = 200              # characters of a tool result shown in a conversation view
+
+[detached]                       # background sessions (`harness session`)
+heartbeat_secs = 2               # a session refreshes its heartbeat this often
+stale_secs = 10                  # a session whose heartbeat is older than this is stale
 
 [compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
 default = "auto"                 # auto | off | a token count
@@ -42,6 +50,8 @@ max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit
 max_turns_per_call = 200         # round trips (an assistant message and its tool results) in one call
 max_wall_minutes_per_call = 60.0 # wall-clock minutes of one call
 repeat_tool_limit = 8            # the same tool with the same input this many times in a row
+kill_grace_secs = 10             # a one-shot call's process may linger this long after its result, then its process group is killed
+stderr_tail_lines = 20           # how many last lines of a failed process's stderr an error shows
 
 [council]
 members = [
@@ -51,12 +61,14 @@ members = [
 chair = { model = "opus", agent = "council-chair" }
 
 [models]
-catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; cached 24 h; $HARNESS_CATALOGUE_URL overrides
+catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; $HARNESS_CATALOGUE_URL overrides
+catalogue_ttl_hours = 24         # a cached catalogue is used this long before it is fetched again
 
 [backends.claude]
 cli = "latest"                # latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path
 
 [advisor]                     # thresholds of `harness advise` and the hints in chat (recommend only)
+scan_sessions = 50               # how many recent sessions the transcript rules read
 tiny_turn_min_count = 3
 tiny_turn_max_output_tokens = 300
 price_ratio = 4.0
