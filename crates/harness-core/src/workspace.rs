@@ -53,6 +53,15 @@ impl Workspace {
     pub fn mcp_path(&self) -> PathBuf {
         self.dir().join("mcp.json")
     }
+    pub fn design_dir(&self) -> PathBuf {
+        self.dir().join("design")
+    }
+    pub fn context_log_path(&self) -> PathBuf {
+        self.runs_dir().join("context.jsonl")
+    }
+    pub fn mcp_requests_dir(&self) -> PathBuf {
+        self.runs_dir().join("mcp-requests")
+    }
     pub fn extensions_dir(&self) -> PathBuf {
         self.dir().join("extensions")
     }

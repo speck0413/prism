@@ -279,6 +279,7 @@ mod tests {
                 allow: vec![],
                 permission_mode: "p".into(),
                 mcp_config: None,
+                enabled_mcp: vec![],
                 agents: vec![],
                 resume: None,
                 meta: Meta::default(),

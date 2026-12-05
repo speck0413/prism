@@ -97,8 +97,8 @@ Host API (`h.*` and `ctx.*`):
 - **Tools:** `harness mcp-serve` is a minimal MCP stdio server (newline-delimited JSON-RPC 2.0:
   `initialize`, `ping`, `tools/list`, `tools/call`; protocol version `2025-11-25`, or the client's
   version when it is one of 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05). When any extension
-  defines a tool and the backend has the `mcp` capability, the call's MCP config is the workspace
-  `mcp.json` plus `{"harness": {"command": "<harness exe>", "args": ["mcp-serve"], "env":
+  defines a tool and the backend has the `mcp` capability, the call's MCP config is the servers of `mcp.json` enabled for the session (none by default, see
+  Context in DESIGN.md) plus `{"harness": {"command": "<harness exe>", "args": ["mcp-serve"], "env":
   {"HARNESS_WORKSPACE": "<root>"}}}`, written to `.harness/runs/mcp-merged.json` (`mcp.json` is
   never modified; a server named `harness` there is replaced). `mcp__harness` is added to the
   call's allowed tools so the model can use them in headless mode. Tool failures are returned as

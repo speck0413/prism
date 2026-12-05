@@ -19,6 +19,23 @@ pub struct Config {
     pub tools: Vec<String>,
     pub checks: BTreeMap<String, String>,
     pub council: Option<Council>,
+    pub context: ContextConfig,
+}
+
+/// `[context]`: what stays in the system prompt and what is loaded on demand.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    /// Rules files and memory up to this many characters stay in the prompt.
+    pub inline_max_chars: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            inline_max_chars: 2000,
+        }
+    }
 }
 
 /// Council members plus the chair that merges their answers.
@@ -55,6 +72,7 @@ impl Default for Config {
             tools: strings(&["Read", "Edit", "Write", "Bash"]),
             checks: BTreeMap::new(),
             council: None,
+            context: ContextConfig::default(),
         }
     }
 }
@@ -124,6 +142,15 @@ mod tests {
         .unwrap();
         assert_eq!(c.backend, "x");
         assert_eq!(c.backends["x"].command, ["a", "b"]);
+    }
+
+    #[test]
+    fn context_defaults_and_overrides() {
+        assert_eq!(Config::default().context.inline_max_chars, 2000);
+        let c = Config::parse("[context]\ninline_max_chars = 5").unwrap();
+        assert_eq!(c.context.inline_max_chars, 5);
+        let shipped = Config::parse(include_str!("defaults/harness.toml")).unwrap();
+        assert_eq!(shipped.context, ContextConfig::default());
     }
 
     #[test]

@@ -44,6 +44,7 @@ content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
+  echo "$line" >> "$D/raw.log"
   if [ $inited = 0 ]; then
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
     inited=1
@@ -161,6 +162,14 @@ impl Env {
     /// The argv of the Nth fake call.
     fn call(&self, n: u32) -> Vec<String> {
         let raw = std::fs::read_to_string(self.path(&format!("t/argv.{n}"))).unwrap();
+        let mut parts: Vec<String> = raw.split('\0').map(String::from).collect();
+        parts.pop();
+        parts
+    }
+
+    /// The argv logged in `file` (relative to the temp dir) by a fake.
+    fn call_at(&self, file: &str) -> Vec<String> {
+        let raw = std::fs::read_to_string(self.path(file)).unwrap();
         let mut parts: Vec<String> = raw.split('\0').map(String::from).collect();
         parts.pop();
         parts
@@ -346,14 +355,15 @@ fn setup_commands_change_the_call_and_doctor_reports_it() {
 
     let doctor = env.ok(&["doctor"]);
     assert!(doctor.contains("9.9.9 (fake)"), "{doctor}");
-    assert!(doctor.contains("--mcp-config"), "{doctor}");
+    // MCP servers are attached only when enabled for a session.
+    assert!(!doctor.contains("--mcp-config"), "{doctor}");
     assert!(doctor.contains("--agents"), "{doctor}");
     assert!(doctor.contains("mcp servers: fs"), "{doctor}");
     assert!(doctor.contains("-p <elided>"), "{doctor}");
 
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
-    assert!(argv.contains(&"--mcp-config".to_string()));
+    assert!(!argv.contains(&"--mcp-config".to_string()));
     let tools = argv.iter().position(|a| a == "--tools").unwrap();
     assert_eq!(argv[tools + 1], "Read,Edit,Write,Bash,Agent");
 
@@ -441,9 +451,13 @@ fn init_writes_default_workflow_agents_and_e2e_check() {
         let text = std::fs::read_to_string(h.join(format!("agents/{name}.md"))).unwrap();
         let body = text.split("---\n").nth(2).unwrap().trim();
         assert!(body.lines().count() <= 8, "{name} is too long");
-        assert!(
-            body.ends_with("End your reply with one line: SIGNAL: pass|fail|blocked <short note>")
-        );
+        let last = if ["tdd-red", "implementer", "red-team"].contains(&name) {
+            assert!(body.contains("Block only when a requirement is too ambiguous to test."));
+            "End your reply with one line: SIGNAL: pass|fail|blocked <short note; list assumptions you made>"
+        } else {
+            "End your reply with one line: SIGNAL: pass|fail|blocked <short note>"
+        };
+        assert!(body.ends_with(last), "{name}");
     }
     // Workflow roles are not offered to Claude as subagents.
     assert!(env.ok(&["doctor"]).contains("agents: none"));
@@ -785,7 +799,7 @@ fn memory_is_written_only_on_request_and_reaches_the_prompt() {
     let argv = env.argv();
     let sys = flag_of(&argv, "--system-prompt");
     assert!(
-        sys.contains("<memory>\n- use tabs\n- ship on fridays\n</memory>\n<cwd>"),
+        sys.contains("<memory>\n- use tabs\n- ship on fridays\n</memory>\n"),
         "{sys}"
     );
 
@@ -842,7 +856,7 @@ fn unknown_backend_name_is_an_error() {
 fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
     let env = Env::new();
     env.ok(&["init"]);
-    env.ok(&["mcp", "add", "fs", "--", "npx", "server"]);
+    env.ok(&["agent", "new", "reviewer", "--description", "d"]);
     set_config(
         &env,
         "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"my-adapter\", \"--json\"]\n",
@@ -850,7 +864,7 @@ fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
     let doctor = env.ok(&["doctor"]);
     assert!(doctor.contains("backend: mine (jsonl-adapter)"), "{doctor}");
     assert!(
-        doctor.contains("warning") && doctor.contains("MCP"),
+        doctor.contains("warning") && doctor.contains("subagents"),
         "{doctor}"
     );
     let out = env.harness(&["ask", "hi"]);
@@ -1409,7 +1423,8 @@ fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
     assert!(path.ends_with(".harness/runs/mcp-merged.json"), "{path}");
     let merged: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(merged["mcpServers"]["fs"]["command"], "npx");
+    // Servers in mcp.json are not attached unless enabled.
+    assert!(merged["mcpServers"].get("fs").is_none(), "{merged}");
     let me = &merged["mcpServers"]["harness"];
     assert_eq!(me["args"], serde_json::json!(["mcp-serve"]));
     assert!(me["command"].as_str().unwrap().ends_with("harness"), "{me}");
@@ -1545,4 +1560,279 @@ fn doctor_warns_when_the_backend_lacks_mcp_or_hooks_for_extensions() {
         doctor.contains("pre_tool handlers but backend mine has no pre-tool hooks"),
         "{doctor}"
     );
+}
+
+fn system_prompt(env: &Env) -> String {
+    flag_of(&env.argv(), "--system-prompt").to_string()
+}
+
+fn add_server(env: &Env) {
+    env.ok(&["mcp", "add", "fs", "--", "npx", "server"]);
+}
+
+#[test]
+fn the_default_prompt_lists_design_guides_and_loads_nothing_else() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "hi"]);
+    let sys = system_prompt(&env);
+    assert!(
+        sys.contains(
+            "Load an item with `harness ctx load <name>` when the task needs it.\n- design:ui: "
+        ),
+        "{sys}"
+    );
+    assert!(sys.contains("\n- design:markdown: "), "{sys}");
+    assert!(sys.contains("\n- design:egui: "), "{sys}");
+    assert!(sys.contains("- Never claim something works unless you checked it."));
+    assert!(!sys.contains("{{"));
+    // The call may load items through Bash.
+    assert!(env.argv().contains(&"Bash(harness ctx load:*)".to_string()));
+}
+
+#[test]
+fn skills_rules_memory_and_servers_are_listed_and_loaded_on_demand() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["skill", "new", "deploy", "--description", "How to deploy"]);
+    add_server(&env);
+    let ws = env.workspace();
+    std::fs::write(ws.join("AGENTS.md"), "x".repeat(2001)).unwrap();
+    std::fs::write(ws.join("CLAUDE.md"), "short claude rules").unwrap();
+    env.ok(&["remember", "use tabs"]);
+
+    let list = env.ok(&["ctx", "list"]);
+    assert!(
+        list.starts_with("Load an item with `harness ctx load <name>` when the task needs it.\n"),
+        "{list}"
+    );
+    assert!(list.contains("- skill:deploy: How to deploy\n"), "{list}");
+    assert!(list.contains("- rules:AGENTS.md: "), "{list}");
+    assert!(list.contains("- mcp:fs: "), "{list}");
+    // Small rules and memory stay inline, so they are not in the manifest.
+    assert!(
+        !list.contains("rules:CLAUDE.md") && !list.contains("- memory:"),
+        "{list}"
+    );
+
+    env.ok(&["ask", "hi"]);
+    let sys = system_prompt(&env);
+    assert!(
+        sys.contains("<file path=\"CLAUDE.md\">\nshort claude rules\n</file>"),
+        "{sys}"
+    );
+    assert!(sys.contains("<memory>\n- use tabs\n</memory>"), "{sys}");
+    assert!(!sys.contains(&"x".repeat(2001)));
+    assert!(sys.contains("- rules:AGENTS.md: "), "{sys}");
+
+    assert!(env
+        .ok(&["ctx", "load", "skill:deploy"])
+        .contains("description: How to deploy"));
+    assert_eq!(
+        env.ok(&["ctx", "load", "rules:CLAUDE.md"]),
+        "short claude rules"
+    );
+    assert_eq!(env.ok(&["ctx", "load", "memory"]), "- use tabs\n");
+    let out = env.harness(&["ctx", "load", "skill:nope"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("skill:deploy"));
+}
+
+#[test]
+fn a_raised_inline_limit_moves_large_rules_into_the_prompt() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let set = |n: u32| {
+        let cfg = env.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let text: Vec<String> = text
+            .lines()
+            .map(|l| match l.starts_with("inline_max_chars") {
+                true => format!("inline_max_chars = {n}"),
+                false => l.to_string(),
+            })
+            .collect();
+        let text = text.join("\n");
+        std::fs::write(&cfg, text).unwrap();
+    };
+    set(10);
+    std::fs::write(env.workspace().join("AGENTS.md"), "twelve chars").unwrap();
+    let list = env.ok(&["ctx", "list"]);
+    assert!(list.contains("- rules:AGENTS.md: "), "{list}");
+    set(12);
+    assert!(!env.ok(&["ctx", "list"]).contains("rules:AGENTS.md"));
+}
+
+#[test]
+fn every_load_is_logged_with_the_session_id() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ctx", "load", "design:ui"]);
+    let log = env.ws_file(".harness/runs/context.jsonl");
+    let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["item"], "design:ui");
+    assert_eq!(rec["session_id"], "");
+    assert!(rec["bytes"].as_u64().unwrap() > 1000);
+    assert!(rec["ts"].as_str().unwrap().ends_with('Z'));
+
+    // A resumed call tells its children which session they run under.
+    let env = Env::flow("true");
+    env.hook(1, "harness ctx load design:egui > /dev/null");
+    env.ok(&["ask", "hi", "--resume", "sess-0"]);
+    let log = env.ws_file(".harness/runs/context.jsonl");
+    let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["item"], "design:egui");
+    assert_eq!(rec["session_id"], "sess-0");
+}
+
+#[test]
+fn design_guides_are_built_in_and_a_workspace_file_wins() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let ui = env.ok(&["ctx", "load", "design:ui"]);
+    for id in ["UI-01", "UI-50", "UI-99"] {
+        assert!(ui.contains(&format!("**{id}**")), "{id}");
+    }
+    let lower = ui.to_lowercase();
+    for word in ["prism", "slice"] {
+        assert!(!lower.contains(word), "{word}");
+    }
+    assert!(env
+        .ok(&["ctx", "load", "design:markdown"])
+        .contains("**MD-01**"));
+    let egui = env.ok(&["ctx", "load", "design:egui"]);
+    assert!(
+        egui.contains("window_fill") && egui.contains("F3F4F7"),
+        "{egui}"
+    );
+    assert!(egui.lines().count() <= 200);
+
+    let dir = env.workspace().join(".harness/design");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ui.md"), "my own guide\n").unwrap();
+    std::fs::write(dir.join("brand.md"), "brand colours\n").unwrap();
+    assert_eq!(env.ok(&["ctx", "load", "design:ui"]), "my own guide\n");
+    assert_eq!(env.ok(&["ctx", "load", "design:brand"]), "brand colours\n");
+    assert!(env.ok(&["ctx", "list"]).contains("- design:brand: "));
+}
+
+#[test]
+fn no_mcp_server_is_attached_until_the_agent_asks_and_ask_resumes_once() {
+    let env = Env::flow("true");
+    add_server(&env);
+    env.ok(&["mcp", "add-http", "web", "https://x.test/mcp"]);
+    // The agent loads the server through Bash during its first turn.
+    env.hook(1, "harness ctx load mcp:fs > \"$HARNESS_TEST_DIR/answer\"");
+    env.ok(&["ask", "hi"]);
+    assert_eq!(env.calls(), 2);
+    assert!(!env.call(1).contains(&"--mcp-config".to_string()));
+    assert_eq!(
+        env.read("t/answer"),
+        "mcp:fs will be enabled; end your turn and you will be resumed with it.\n"
+    );
+    let second = env.call(2);
+    assert_eq!(flag_of(&second, "--resume"), "sess-1");
+    assert_eq!(prompt_of(&second), "mcp:fs is now enabled; continue.");
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(flag_of(&second, "--mcp-config")).unwrap())
+            .unwrap();
+    let servers = cfg["mcpServers"].as_object().unwrap();
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["fs"]);
+    assert!(env
+        .ws_file(".harness/runs/context.jsonl")
+        .contains("mcp:fs"));
+    // The request was consumed: the next ask does not resume.
+    env.ok(&["ask", "again"]);
+    assert_eq!(env.calls(), 3);
+}
+
+#[test]
+fn asking_for_an_unknown_server_fails_for_the_agent() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let out = env.harness(&["ctx", "load", "mcp:ghost"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ghost"));
+    assert!(!env.workspace().join(".harness/runs/mcp-requests").exists());
+}
+
+#[test]
+fn workflow_dispatches_resume_with_a_requested_server() {
+    let env = Env::flow("true");
+    add_server(&env);
+    env.hook(1, "harness ctx load mcp:fs > /dev/null");
+    env.reply(1, "ok");
+    env.ok(&["plan", "do it"]);
+    assert_eq!(env.calls(), 2);
+    let second = env.call(2);
+    assert_eq!(prompt_of(&second), "mcp:fs is now enabled; continue.");
+    assert_eq!(flag_of(&second, "--resume"), "sess-1");
+    assert!(flag_of(&second, "--mcp-config").contains("mcp-enabled-fs"));
+    assert!(second.contains(&"Bash(harness task add:*)".to_string()));
+}
+
+#[test]
+fn chat_forces_items_into_the_next_message() {
+    let env = Env::live();
+    env.ok(&["skill", "new", "deploy", "--description", "How to deploy"]);
+    env.ok(&["remember", "use tabs"]);
+    let mut chat = env.chat(&[]);
+    chat.send("/skill:deploy");
+    chat.wait_for("skill:deploy will be added");
+    chat.send("/memory");
+    chat.wait_for("memory will be added");
+    chat.send("go");
+    chat.wait_for("session live-1");
+    chat.send("/skill:ghost");
+    chat.wait_for("error:");
+    chat.finish();
+    let order = env.read("t/order.log");
+    assert!(order.starts_with("recv:<context name="), "{order}");
+    assert_eq!(order.matches("recv:").count(), 1, "{order}");
+    let raw = env.read("t/raw.log");
+    let skill = raw.find("skill:deploy").expect(&raw);
+    let memory = raw.find("name=\\\"memory").expect(&raw);
+    assert!(skill < memory && raw.find("use tabs").unwrap() < raw.rfind("go").unwrap());
+}
+
+#[test]
+fn chat_mcp_command_restarts_the_session_with_resume_and_the_server() {
+    let env = Env::live();
+    add_server(&env);
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    chat.wait_for("session live-1");
+    chat.send("/mcp:fs");
+    chat.wait_for("one uncached turn");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    assert_eq!(env.read("t/starts").trim(), "2");
+    let first = env.call_at("t/argv.1");
+    assert!(!first.contains(&"--mcp-config".to_string()));
+    let second = env.call_at("t/argv.2");
+    assert_eq!(flag_of(&second, "--resume"), "live-1");
+    assert!(flag_of(&second, "--mcp-config").contains("mcp-enabled-fs"));
+    let bad = env.chat(&[]);
+    let mut bad = bad;
+    bad.send("/mcp:ghost");
+    bad.wait_for("error:");
+    bad.finish();
+}
+
+#[test]
+fn chat_resumes_with_the_server_the_agent_asked_for() {
+    let env = Env::live();
+    add_server(&env);
+    // The request exists before the first turn ends, as if the agent had loaded the server.
+    env.ok(&["ctx", "load", "mcp:fs"]);
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo mcp:fs is now enabled; continue.");
+    chat.finish();
+    assert_eq!(env.read("t/starts").trim(), "2");
+    let second = env.call_at("t/argv.2");
+    assert_eq!(flag_of(&second, "--resume"), "live-1");
+    assert!(flag_of(&second, "--mcp-config").contains("mcp-enabled-fs"));
 }

@@ -17,6 +17,39 @@ pub fn read(ws: &Workspace) -> Result<Value> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// `mcp.json` reduced to the servers in `names` (other top-level fields are kept).
+pub fn only(ws: &Workspace, names: &[String]) -> Result<Value> {
+    let mut value = read(ws)?;
+    servers_mut(&mut value)?.retain(|k, _| names.contains(k));
+    Ok(value)
+}
+
+/// A config file holding just the servers in `names`, under `.harness/runs/`; `None` when empty.
+pub fn enabled_config(ws: &Workspace, names: &[String]) -> Result<Option<std::path::PathBuf>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let value = only(ws, names)?;
+    let path = ws
+        .runs_dir()
+        .join(format!("mcp-enabled-{}.json", names.join("+")));
+    write_if_changed(&path, &value)?;
+    Ok(Some(path))
+}
+
+/// Write `value` to `path` atomically, unless the file already has exactly that content.
+pub fn write_if_changed(path: &std::path::Path, value: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()) {
+        let dir = path.parent().context("config path has no parent")?;
+        std::fs::create_dir_all(dir)?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
 /// Write `mcp.json` pretty-printed.
 pub fn write(ws: &Workspace, value: &Value) -> Result<()> {
     let path = ws.mcp_path();

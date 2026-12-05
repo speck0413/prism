@@ -5,6 +5,11 @@ A lean, workspace-scoped coding harness around the Claude Code CLI, written in R
 only from `<workspace>/.harness/`, and records every call (tokens, cache, cost, tools). See
 `docs/DESIGN.md` for the full design.
 
+Context is lazy: the system prompt carries a manifest of skills, rules, memory, design guides and MCP
+servers, and the agent loads an item with `harness ctx load <name>` when it needs it. MCP servers are
+attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
+`design:egui`) can be overridden per workspace in `.harness/design/`. See `docs/DESIGN.md`.
+
 Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
 tasks, workflows, the flow runner, the planner and the council retrospective.
 
@@ -23,12 +28,16 @@ Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different bi
     harness doctor                                backend, capability warnings, workspace, prompt size, argv, MCP, skills, agents
     harness ask <prompt> [--resume ID] [--model M]  stream one turn; prints session, tokens, cost
     harness chat [--resume ID] [--model M]        live chat: type while the agent works (lines sent mid-turn print [queued]);
-                                                  /remember FACT, /interrupt, /quit
+                                                  /remember FACT, /interrupt, /quit, /reload,
+                                                  /skill:NAME /rules:FILE /design:NAME /memory (add to next message),
+                                                  /mcp:NAME (attach an MCP server; restarts the session with resume)
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
     harness memory [--numbered]                   print memory.md      harness forget N   remove line N
+    harness ctx list                              print the manifest (one "- name: description" line per item)
+    harness ctx load NAME                         print an item (skill:N, rules:FILE, memory, design:N); mcp:N asks to enable that server
     harness mcp add NAME [--env K=V]... -- CMD [ARGS]...
     harness mcp add-http NAME URL
-    harness mcp list | rm NAME
+    harness mcp list | rm NAME                    servers are listed in the manifest; none is attached by default
     harness agent new NAME --description D [--model M] [--tools a,b]
     harness agent list
     harness skill new NAME --description D

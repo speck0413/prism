@@ -5,6 +5,7 @@ pub mod agents;
 pub mod backend;
 pub mod claude;
 pub mod config;
+pub mod context;
 pub mod council;
 pub mod dispatch;
 pub mod engine;

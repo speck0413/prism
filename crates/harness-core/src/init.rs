@@ -99,7 +99,7 @@ mod tests {
             "{\"mcpServers\":{}}"
         );
         let system = std::fs::read_to_string(h.join("prompts/system.md")).unwrap();
-        assert!(system.contains("{{project_context}}"));
+        assert!(system.contains("{{context}}"));
         assert!(std::fs::read_to_string(h.join("harness.toml"))
             .unwrap()
             .contains("permission_mode"));

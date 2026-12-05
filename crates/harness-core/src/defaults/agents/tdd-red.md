@@ -11,4 +11,5 @@ Do not mock the app's own code.
 Build only the scaffolding needed to run the test.
 Run it and confirm it fails for the right reason.
 Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
-End your reply with one line: SIGNAL: pass|fail|blocked <short note>
+Block only when a requirement is too ambiguous to test.
+End your reply with one line: SIGNAL: pass|fail|blocked <short note; list assumptions you made>

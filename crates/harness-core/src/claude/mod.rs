@@ -19,6 +19,16 @@ const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
 const ELIDED: &str = "<elided>";
 
+/// Environment for the process: no auto memory, and the session id when the call resumes one, so
+/// `harness ctx load` can tell which session asked.
+fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
+    let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
+    if let Some(id) = &spec.resume {
+        env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
+    }
+    env
+}
+
 /// The `claude` binary to run: `$HARNESS_CLAUDE_BIN` or `claude` on PATH.
 pub fn binary() -> String {
     std::env::var(BIN_ENV).unwrap_or_else(|_| "claude".to_string())
@@ -44,7 +54,7 @@ impl ClaudeCli {
             backend: self.name.clone(),
             binary: self.binary.clone(),
             argv,
-            env: vec![(NO_AUTO_MEMORY.0.into(), NO_AUTO_MEMORY.1.into())],
+            env: process_env(spec),
             model: spec.model.clone(),
             meta: spec.meta.clone(),
             ext: spec.ext.clone(),
@@ -200,6 +210,7 @@ mod tests {
             .to_vec(),
             permission_mode: "acceptEdits".into(),
             mcp_config: None,
+            enabled_mcp: vec![],
             agents: vec![],
             resume: None,
             meta: Meta::default(),

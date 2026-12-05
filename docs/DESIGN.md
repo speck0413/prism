@@ -36,12 +36,15 @@ crates/harness-egui        bin `harness-gui`: egui front end over the same core
 ```
 harness.toml               model, permission mode, allowlist, check commands, council
 prompts/system.md          system prompt (pi-derived, templated)
-mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}
+mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
+design/<name>.md           design guide overrides or additions (see Design guides)
 skills/<name>/SKILL.md     skills (frontmatter: name, description)
 agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools)
 workflows/<name>.toml      state machines
 tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated) + body
 runs/dispatches.jsonl      one record per Claude call (gitignored)
+runs/context.jsonl         one record per context load: ts, session_id, item, bytes (gitignored)
+runs/mcp-requests/<name>.json  pending "attach this MCP server" requests (gitignored)
 runs/transcripts/<session>.jsonl  raw stream-json per call (gitignored)
 retros/<date>.md           council retrospectives
 ```
@@ -53,6 +56,9 @@ model = "sonnet"                 # passed to --model (haiku|sonnet|opus or a ful
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
 tools = ["Read", "Edit", "Write", "Bash"]
+
+[context]
+inline_max_chars = 2000          # rules files and memory up to this size stay in the prompt
 
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
@@ -73,11 +79,11 @@ One process per turn: `claude -p <prompt>` with:
 --system-prompt <rendered .harness/prompts/system.md>
 --tools <comma list>                     (+ "Agent" only when .harness/agents has subagents)
 --setting-sources ""                     (no user/project/local settings, CLAUDE.md, skills, plugins)
---strict-mcp-config --mcp-config <.harness/mcp.json>   (only when the file has servers;
+--strict-mcp-config --mcp-config <file>  (only servers enabled for the session, see Context;
                                            otherwise --strict-mcp-config alone)
 --disable-slash-commands
 --permission-mode <permission_mode>
---allowedTools <allow...>                (when non-empty)
+--allowedTools <allow...>                (config allow + `Bash(harness ctx load:*)`)
 --agents <json>                          (when subagents exist)
 --resume <session_id>                    (follow-up turns in a chat)
 ```
@@ -126,11 +132,12 @@ the line-mode REPL over this; the TUI will use the same handle.
 Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
 `harness remember "<fact>"` appends `- <fact>` to `.harness/memory.md`; `harness memory` prints it;
 `harness forget <n>` removes line n; `/remember <fact>` in `harness chat` does the same without
-sending it to the model. The prompt template's `{{memory}}` becomes `<memory>...</memory>` (dropped
-when empty); it is read when a session or turn starts.
+sending it to the model. Memory is a context item (`memory`): inline as `<memory>...</memory>` when
+it is at most `[context] inline_max_chars`, else loaded on demand. It is read when a session or turn
+starts.
 
 ## System prompt (pi-derived default, `prompts/system.md`)
-Templated with `{{tools}}`, `{{project_context}}`, `{{skills}}`, `{{memory}}`, `{{cwd}}`. Empty sections are dropped.
+Templated with `{{tools}}`, `{{context}}`, `{{cwd}}`. Empty sections are dropped.
 ```
 You are a coding assistant running inside harness, a coding agent harness. Help users inspect files, run commands, and modify code.
 
@@ -142,20 +149,79 @@ You are a coding assistant running inside harness, a coding agent harness. Help 
 - Use bash for file operations like ls, rg, find
 - Be concise in your responses
 - Show file paths clearly when working with files
+- Question the user's assumptions and say plainly when you disagree or know a better way.
+- Do not guess at unclear requirements: ask. When nobody can answer (unattended run), state the assumption you made.
+- Never claim something works unless you checked it.
 </rules>
-{{project_context}}
-{{skills}}
-{{memory}}
+{{context}}
 <cwd>{{cwd}}</cwd>
 ```
 - `{{tools}}`: one `- Name: snippet` line per enabled built-in tool (Read: "Read file contents",
   Bash: "Execute bash commands (ls, grep, find, etc.)", Edit: "Make surgical edits to files (find exact
   text and replace)", Write: "Create or overwrite files", Agent: "Delegate a task to a subagent").
-- `{{project_context}}`: `<project_context>` with `AGENTS.md` and/or `CLAUDE.md` from the workspace root
-  only.
-- `{{skills}}`: pi-style index, only when skills exist:
-  `<available_skills>` with one `<skill><name/><description/><location/></skill>` each, preceded by
-  "Read a skill's file when the task matches its description."
+- `{{context}}`: see Context (lazy). A template from before this placeholder (`{{project_context}}`,
+  `{{skills}}`, `{{memory}}`) still renders: the first old placeholder receives the section, the others
+  are dropped.
+- Default size with no skills, rules or memory: 1061 characters (512 before phase 5a; the manifest of the
+  three design guides and the three rules lines account for the difference).
+
+## Context (lazy)
+Every context item is loaded only when needed. The system prompt carries at most a compact manifest.
+Items, each with a name and a one-line description:
+
+| Name | Source |
+|---|---|
+| `skill:<name>` | `.harness/skills/<name>/SKILL.md` (description from its frontmatter) |
+| `rules:AGENTS.md`, `rules:CLAUDE.md` | workspace root only |
+| `memory` | `.harness/memory.md` |
+| `design:<name>` | built-in guides and `.harness/design/<name>.md` (see Design guides) |
+| `mcp:<name>` | servers in `.harness/mcp.json` |
+
+Inline exceptions: rules files and memory at most `[context] inline_max_chars` characters (default
+2000) stay in the prompt (`<project_context>`, `<memory>`); larger ones go into the manifest. The
+manifest is one line, "Load an item with `harness ctx load <name>` when the task needs it.", then one
+`- <name>: <description>` line per item. With no items the section is dropped.
+
+- `harness ctx list` prints the manifest. `harness ctx load <name>` prints the item's content, so the
+  agent loads it through Bash. The CLI adds `Bash(harness ctx load:*)` to the allow list and puts its own
+  directory first on `PATH` (as `plan` does) so `harness` resolves for the child.
+- Every load appends `{ts, session_id, item, bytes}` to `.harness/runs/context.jsonl`. `session_id` comes
+  from `HARNESS_SESSION`, which the Claude backend sets when a call resumes a session (empty on the first
+  turn of a new session). The advisor will read this log later.
+- **MCP servers** are attached only when enabled for the session. The user forces one with `/mcp:<name>`
+  in chat. The agent asks by running `harness ctx load mcp:<name>`; that prints "mcp:<name> will be
+  enabled; end your turn and you will be resumed with it." and writes `runs/mcp-requests/<name>.json`
+  (name, session_id, ts). When the turn ends the core takes the requests that belong to the session (or
+  were made before its id was known):
+  - `chat` restarts the session with `--resume` and the server attached and prints one line saying this
+    costs one uncached turn. For a request from the agent it then sends "mcp:<name> is now enabled;
+    continue."; for `/mcp:<name>` it waits for the next message.
+  - `ask` and workflow dispatches (`flow`, `plan`, `retro`) run exactly one more turn with `--resume`, the
+    server attached and that continuation message.
+  - Only `claude/` knows the flags involved. Extension tools stay auto-attached as before.
+- **Forcing in chat:** `/skill:<name>`, `/rules:<file>`, `/design:<name>` and `/memory` put that item's
+  content into the next user message, wrapped in `<context name="...">...</context>` (and logged as a load).
+
+## Anti-sycophancy
+The default system prompt's rules carry three lines: question the user's assumptions and say plainly when
+you disagree or know a better way; do not guess at unclear requirements, ask, and when nobody can answer
+(an unattended run) state the assumption you made; never claim something works unless you checked it.
+The default workflow roles `tdd-red`, `implementer` and `red-team` end with `SIGNAL: pass|fail|blocked
+<short note; list assumptions you made>` and are told to block only when a requirement is too ambiguous to
+test, so an unattended run records what it assumed instead of stopping or guessing silently.
+
+## Design guides
+Three built-in context items, embedded with `include_str!` from `harness-core/src/defaults/design/`:
+- `design:ui`: the GUI rules (ids `UI-nn`): principles, tokens, layout, phone, components, status colours,
+  typography, accessibility, wording, motion, light/dark.
+- `design:markdown`: rules for editing and showing markdown (ids `MD-nn`).
+- `design:egui`: the same guide translated for egui: every colour, size, radius and type token (light and
+  dark) mapped to `Visuals`/`Style` values, then which rules carry over, which become egui-specific and
+  which do not apply, with reasons.
+
+`.harness/design/<name>.md` overrides the built-in guide of the same name (the workspace file wins) and a
+new name adds an item. Rule ids are kept so findings can cite them. The guides drop only instructions
+that belong to a particular build pipeline; the rules themselves are unchanged.
 
 ## Subagents
 `.harness/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.

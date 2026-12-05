@@ -2,16 +2,17 @@
 
 use anyhow::{bail, Context, Result};
 use harness_core::backend::TurnRequest;
-use harness_core::dispatch::{dispatch, Call};
-use harness_core::engine::{self, Meta};
+use harness_core::config::Config;
+use harness_core::dispatch::{self, dispatch, Call};
+use harness_core::engine::Meta;
 use harness_core::ext::{self, Extensions, Turn};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
 use harness_core::workspace::Workspace;
 use harness_core::{
-    agents, backend, council, flow, init as core_init, mcp, memory, session, skills, tasks,
-    workflow,
+    agents, backend, context, council, flow, init as core_init, mcp, memory, session, skills,
+    tasks, workflow,
 };
 
 const ELIDED: &str = "<elided>";
@@ -24,6 +25,13 @@ fn load_extensions(ws: &Workspace) -> Extensions {
         eprintln!("warning: {e}; skipped");
     }
     ext
+}
+
+/// Load the workspace setup, with `harness` resolving to this binary for the agent's Bash calls
+/// (`harness ctx load`, `harness task add`).
+fn load_setup(ws: &Workspace) -> Result<Setup> {
+    context::expose_binary_on_path()?;
+    Setup::load(ws)
 }
 
 fn workspace() -> Result<Workspace> {
@@ -43,7 +51,7 @@ pub fn init() -> Result<()> {
 
 pub fn doctor() -> Result<()> {
     let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+    let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;
     let name = backend.name();
     println!(
@@ -100,7 +108,7 @@ fn print_list(title: &str, items: impl Iterator<Item = String>) {
 
 pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Result<()> {
     let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+    let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;
     let req = setup.turn(
         &ws,
@@ -112,7 +120,7 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
         },
     );
     backend::preflight(backend.as_ref(), &req.spec)?;
-    let outcome = engine::run_turn(backend.as_ref(), &req, print_event)?;
+    let outcome = dispatch::run_with_mcp(&ws, &setup, backend.as_ref(), &req, print_event)?;
     if let Some(done) = &outcome.done {
         println!("{}", summary(done));
     }
@@ -146,40 +154,132 @@ fn print_event(event: &Event) {
     }
 }
 
-/// A line-mode chat: type while the agent works; lines sent mid-turn are queued.
-/// `/remember <fact>` saves a memory without sending it, `/interrupt` aborts the running turn,
-/// `/quit` (or end of input) finishes outstanding work and exits.
-pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
-    let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+/// What the chat's threads tell its main loop.
+enum Msg {
+    Line(String),
+    Eof,
+    /// The agent asked for these MCP servers and ended its turn.
+    Mcp(Vec<String>),
+}
+
+/// A running session plus the thread printing its events.
+struct Live {
+    control: session::SessionControl,
+    printer: std::thread::JoinHandle<()>,
+}
+
+/// The id of the session so far, shared with the printer thread.
+type SessionId = std::sync::Arc<std::sync::Mutex<String>>;
+
+fn start_live(
+    ws: &Workspace,
+    setup: &Setup,
+    overrides: Overrides,
+    tx: std::sync::mpsc::Sender<Msg>,
+    sid: SessionId,
+) -> Result<(Live, String, Vec<String>)> {
     let backend = setup.backend(None)?;
-    let req = setup.session(
-        &ws,
-        Overrides {
-            model: model.as_deref(),
-            resume: resume.as_deref(),
-            ..Overrides::default()
-        },
-    );
+    let req = setup.session(ws, overrides);
     backend::preflight(backend.as_ref(), &req.spec)?;
     let (model, tools) = (req.spec.model.clone(), req.spec.tools.clone());
     let (control, events) = session::start(&backend, &req)?.into_parts();
+    let ws = ws.clone();
     let printer = std::thread::spawn(move || {
         for event in events {
             match &event {
-                Event::Done(d) => println!("{}", summary(d)),
+                Event::Init { session_id, .. } => *sid.lock().unwrap() = session_id.clone(),
+                Event::Done(d) => {
+                    *sid.lock().unwrap() = d.session_id.clone();
+                    println!("{}", summary(d));
+                    let asked = context::take_mcp_requests(&ws, &d.session_id);
+                    if !asked.is_empty() {
+                        let _ = tx.send(Msg::Mcp(asked));
+                    }
+                }
                 Event::Error { message } => println!("error: {message}"),
                 other => print_event(other),
             }
         }
     });
-    for line in std::io::stdin().lines() {
-        let line = line?;
+    Ok((Live { control, printer }, model, tools))
+}
+
+/// A line-mode chat: type while the agent works; lines sent mid-turn are queued.
+/// `/remember <fact>` saves a memory without sending it, `/interrupt` aborts the running turn,
+/// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` put that item into the next message,
+/// `/mcp:NAME` attaches an MCP server (the session restarts and resumes),
+/// `/quit` (or end of input) finishes outstanding work and exits.
+pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sid: SessionId =
+        std::sync::Arc::new(std::sync::Mutex::new(resume.clone().unwrap_or_default()));
+    let mut enabled: Vec<String> = Vec::new();
+    let (mut live, model, tools) = start_live(
+        &ws,
+        &setup,
+        Overrides {
+            model: model.as_deref(),
+            resume: resume.as_deref(),
+            ..Overrides::default()
+        },
+        tx.clone(),
+        sid.clone(),
+    )?;
+    let lines = tx.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if lines.send(Msg::Line(line)).is_err() {
+                return;
+            }
+        }
+        let _ = lines.send(Msg::Eof);
+    });
+    // Items the user forced with /skill:, /rules:, /design:, /memory, for the next message.
+    let mut forced: Vec<String> = Vec::new();
+    // Servers enabled so far restart the session; `continue_with` is sent to the new one.
+    let restart =
+        |live: Live, enabled: &[String], tx: std::sync::mpsc::Sender<Msg>| -> Result<Live> {
+            live.control.close();
+            let _ = live.printer.join();
+            let id = sid.lock().unwrap().clone();
+            let resume = (!id.is_empty()).then_some(id);
+            println!(
+                "attaching {}: the session restarts, which costs one uncached turn",
+                enabled.join(", ")
+            );
+            let (live, _, _) = start_live(
+                &ws,
+                &setup,
+                Overrides {
+                    model: Some(&model),
+                    resume: resume.as_deref(),
+                    enabled_mcp: enabled,
+                    ..Overrides::default()
+                },
+                tx,
+                sid.clone(),
+            )?;
+            Ok(live)
+        };
+    for msg in rx {
+        let line = match msg {
+            Msg::Eof => break,
+            Msg::Mcp(names) => {
+                add_all(&mut enabled, &names);
+                live = restart(live, &enabled, tx.clone())?;
+                live.control.send(&context::mcp_continuation(&names))?;
+                continue;
+            }
+            Msg::Line(line) => line,
+        };
         let line = line.trim();
         if line == "/quit" {
             break;
         } else if line == "/interrupt" {
-            control.interrupt();
+            live.control.interrupt();
             println!("[interrupted]");
         } else if let Some(fact) = line.strip_prefix("/remember ") {
             match memory::add(&ws, fact) {
@@ -191,6 +291,23 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
                 println!("warning: {e}; skipped");
             }
             println!("reloaded {} extension file(s)", setup.ext.list().len());
+        } else if let Some(name) = line.strip_prefix("/mcp:") {
+            match context::server_exists(&ws, name) {
+                Ok(()) => {
+                    add_all(&mut enabled, &[name.to_string()]);
+                    live = restart(live, &enabled, tx.clone())?;
+                }
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if let Some(item) = forced_item(line) {
+            match context::load(&ws, &item) {
+                Ok(text) => {
+                    let _ = context::record_load(&ws, &item, text.len());
+                    println!("{item} will be added to your next message");
+                    forced.push(context::wrap(&item, &text));
+                }
+                Err(e) => println!("error: {e:#}"),
+            }
         } else if let Some((name, args)) = extension_command(&setup.ext, line) {
             match setup.ext.run_command(name, args) {
                 Ok(text) if text.is_empty() => {}
@@ -205,14 +322,36 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
                 tools: tools.clone(),
             };
             setup.ext.fire_before_turn(&mut turn);
-            if control.send(&turn.prompt)? == session::Delivery::Queued {
+            if !forced.is_empty() {
+                forced.push(std::mem::take(&mut turn.prompt));
+                turn.prompt = std::mem::take(&mut forced).join("\n\n");
+            }
+            if live.control.send(&turn.prompt)? == session::Delivery::Queued {
                 println!("[queued]");
             }
         }
     }
-    control.close();
-    let _ = printer.join();
+    live.control.close();
+    let _ = live.printer.join();
     Ok(())
+}
+
+/// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` name the item to force.
+fn forced_item(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('/')?;
+    let forced = rest == "memory"
+        || ["skill:", "rules:", "design:"]
+            .iter()
+            .any(|p| rest.starts_with(p));
+    forced.then(|| rest.to_string())
+}
+
+fn add_all(enabled: &mut Vec<String>, names: &[String]) {
+    for n in names {
+        if !enabled.contains(n) {
+            enabled.push(n.clone());
+        }
+    }
 }
 
 /// `/name args` where `name` is a command an extension registered.
@@ -220,6 +359,26 @@ fn extension_command<'a>(ext: &Extensions, line: &'a str) -> Option<(&'a str, &'
     let rest = line.strip_prefix('/')?;
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     ext.has_command(name).then_some((name, args.trim()))
+}
+
+pub fn ctx_list() -> Result<()> {
+    let ws = workspace()?;
+    let text = context::manifest(&ws, &Config::load(&ws)?)?;
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+pub fn ctx_load(name: &str) -> Result<()> {
+    let ws = workspace()?;
+    let text = match name.strip_prefix("mcp:") {
+        Some(server) => context::request_mcp(&ws, server)? + "\n",
+        None => context::load(&ws, name)?,
+    };
+    context::record_load(&ws, name, text.len())?;
+    print!("{text}");
+    Ok(())
 }
 
 pub fn remember(fact: &str) -> Result<()> {
@@ -422,7 +581,7 @@ pub fn task_reject(id: &str, note: &str) -> Result<()> {
 
 pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
     let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+    let setup = load_setup(&ws)?;
     let mut log = |line: &str| println!("{line}");
     match (id, all) {
         (Some(id), false) => {
@@ -436,19 +595,11 @@ pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
 
 pub fn plan(request: &str) -> Result<()> {
     let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+    let setup = load_setup(&ws)?;
     let planner = agents::list(&ws)?
         .into_iter()
         .find(|a| a.name == "planner")
         .context("no .harness/agents/planner.md; run `harness init`")?;
-    // The planner calls `harness task add`; make sure that resolves to this binary.
-    if let Some(dir) = std::env::current_exe()?.parent() {
-        let mut paths = vec![dir.to_path_buf()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        std::env::set_var("PATH", std::env::join_paths(paths)?);
-    }
     let call = Call {
         prompt: format!("{}\n\nRequest: {request}\n", planner.prompt),
         meta: Meta {
@@ -469,7 +620,7 @@ pub fn plan(request: &str) -> Result<()> {
 
 pub fn retro(since: Option<&str>) -> Result<()> {
     let ws = workspace()?;
-    let setup = Setup::load(&ws)?;
+    let setup = load_setup(&ws)?;
     let path = council::retro(&ws, &setup, since, &mut |l| println!("{l}"))?;
     println!("wrote {}", path.display());
     Ok(())

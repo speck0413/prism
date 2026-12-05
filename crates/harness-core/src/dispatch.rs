@@ -1,9 +1,10 @@
 //! One call for a workflow role: the agent file picks model, tools and backend.
 
 use crate::agents::Agent;
-use crate::backend::preflight;
+use crate::backend::{preflight, Backend, TurnRequest};
 use crate::engine::{self, Meta, TurnOutcome};
 use crate::setup::{Overrides, Setup};
+use crate::stream::Event;
 use crate::workspace::Workspace;
 use anyhow::Result;
 
@@ -33,11 +34,31 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
             model: model.as_deref(),
             tools: tools.as_deref(),
             extra_allow: &call.extra_allow,
+            enabled_mcp: &[],
             resume: call.resume.as_deref(),
             meta: call.meta,
             backend: backend_name.as_deref(),
         },
     );
     preflight(backend.as_ref(), &req.spec)?;
-    engine::run_turn(backend.as_ref(), &req, |_| {})
+    run_with_mcp(ws, setup, backend.as_ref(), &req, |_| {})
+}
+
+/// Run a turn; when the agent asked for MCP servers (`harness ctx load mcp:<name>`) and ended its
+/// turn, run one more turn that resumes the session with those servers attached. The returned
+/// outcome has both turns' text and the last turn's result.
+pub fn run_with_mcp(
+    ws: &Workspace,
+    setup: &Setup,
+    backend: &dyn Backend,
+    req: &TurnRequest,
+    mut on_event: impl FnMut(&Event),
+) -> Result<TurnOutcome> {
+    let first = engine::run_turn(backend, req, &mut on_event)?;
+    let Some(next) = setup.mcp_resume(ws, req, &first.session_id) else {
+        return Ok(first);
+    };
+    let mut second = engine::run_turn(backend, &next, on_event)?;
+    second.text = format!("{}\n{}", first.text, second.text);
+    Ok(second)
 }

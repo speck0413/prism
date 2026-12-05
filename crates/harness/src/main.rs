@@ -51,6 +51,9 @@ enum Command {
     },
     /// Remove line N of .harness/memory.md
     Forget { n: usize },
+    /// Lazy context: list the items an agent can load, or load one
+    #[command(subcommand)]
+    Ctx(CtxCommand),
     /// Manage MCP servers in .harness/mcp.json
     #[command(subcommand)]
     Mcp(McpCommand),
@@ -90,6 +93,15 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum CtxCommand {
+    /// Print the manifest: one `- name: description` line per item
+    List,
+    /// Print an item's content (skill:NAME, rules:FILE, memory, design:NAME); mcp:NAME asks for
+    /// that MCP server to be enabled for the session
+    Load { name: String },
 }
 
 #[derive(Subcommand)]
@@ -235,6 +247,10 @@ fn main() -> Result<()> {
             McpCommand::AddHttp { name, url } => commands::mcp_add_http(&name, &url),
             McpCommand::List => commands::mcp_list(),
             McpCommand::Rm { name } => commands::mcp_rm(&name),
+        },
+        Some(Command::Ctx(c)) => match c {
+            CtxCommand::List => commands::ctx_list(),
+            CtxCommand::Load { name } => commands::ctx_load(&name),
         },
         Some(Command::Ext(c)) => match c {
             ExtCommand::New { name } => commands::ext_new(&name),

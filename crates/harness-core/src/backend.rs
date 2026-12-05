@@ -48,8 +48,10 @@ pub struct CallSpec {
     pub tools: Vec<String>,
     pub allow: Vec<String>,
     pub permission_mode: String,
-    /// Set only when `mcp.json` has at least one server.
+    /// Set only when MCP servers are enabled for this call (or extensions define tools).
     pub mcp_config: Option<PathBuf>,
+    /// The `mcp.json` servers enabled for this session (none by default).
+    pub enabled_mcp: Vec<String>,
     pub agents: Vec<Agent>,
     /// Continue this session.
     pub resume: Option<String>,

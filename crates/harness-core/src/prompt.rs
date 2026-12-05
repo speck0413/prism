@@ -1,34 +1,41 @@
 //! Rendering `.harness/prompts/system.md`.
 
 use crate::config::Config;
-use crate::skills::Skill;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use std::path::Path;
 
-/// Files read from the workspace root for `{{project_context}}`.
-const CONTEXT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// Placeholders of earlier templates; they now share the one `{{context}}` section.
+const LEGACY: [&str; 3] = ["{{project_context}}", "{{skills}}", "{{memory}}"];
 
 /// Everything the template placeholders are filled from.
 pub struct PromptParts<'a> {
     pub tools: &'a [String],
-    /// `(relative path, contents)` of each project context file.
-    pub project_files: &'a [(String, String)],
-    pub skills: &'a [Skill],
-    /// Contents of `memory.md`.
-    pub memory: &'a str,
+    /// The rendered context section (inline rules and memory, then the manifest).
+    pub context: &'a str,
     pub cwd: &'a Path,
 }
 
 /// Fill the placeholders in `template` and drop the blank lines empty sections leave behind.
 pub fn render(template: &str, ctx: &PromptParts) -> String {
-    let filled = template
+    let mut filled = template
         .replace("{{tools}}", &tools_block(ctx.tools))
-        .replace("{{project_context}}", &project_block(ctx.project_files))
-        .replace("{{skills}}", &skills_block(ctx.skills))
-        .replace("{{memory}}", &memory_block(ctx.memory))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
-    collapse_blank_lines(&filled)
+    // A template from before `{{context}}` still gets its context, at its first old placeholder.
+    if !filled.contains("{{context}}") {
+        if let Some(old) = LEGACY.iter().find(|p| filled.contains(**p)) {
+            filled = filled.replacen(old, "{{context}}", 1);
+        }
+    }
+    // A placeholder with nothing to show takes its whole line with it.
+    let empty = |text: String, ph: &str| text.replace(&format!("{ph}\n"), "").replace(ph, "");
+    for old in LEGACY {
+        filled = empty(filled, old);
+    }
+    if ctx.context.is_empty() {
+        filled = empty(filled, "{{context}}");
+    }
+    collapse_blank_lines(&filled.replace("{{context}}", ctx.context))
 }
 
 /// Load the template and workspace state, then render.
@@ -37,30 +44,13 @@ pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Re
     let template =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let tools = config.effective_tools(has_agents);
-    let project_files = read_project_files(ws)?;
-    let skills = crate::skills::list(ws)?;
-    let memory = crate::memory::read(ws)?;
+    let context = crate::context::section(ws, config)?;
     let ctx = PromptParts {
         tools: &tools,
-        project_files: &project_files,
-        skills: &skills,
-        memory: &memory,
+        context: &context,
         cwd: &ws.root,
     };
     Ok(render(&template, &ctx))
-}
-
-fn read_project_files(ws: &Workspace) -> Result<Vec<(String, String)>> {
-    let mut files = Vec::new();
-    for name in CONTEXT_FILES {
-        let path = ws.root.join(name);
-        if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            files.push((name.to_string(), text));
-        }
-    }
-    Ok(files)
 }
 
 fn snippet(tool: &str) -> Option<&'static str> {
@@ -82,47 +72,6 @@ fn tools_block(tools: &[String]) -> String {
     tools.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
-fn project_block(files: &[(String, String)]) -> String {
-    if files.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("<project_context>\n");
-    for (path, text) in files {
-        out.push_str(&format!(
-            "<file path=\"{path}\">\n{}\n</file>\n",
-            text.trim_end()
-        ));
-    }
-    out.push_str("</project_context>");
-    out
-}
-
-fn memory_block(memory: &str) -> String {
-    if memory.trim().is_empty() {
-        return String::new();
-    }
-    format!("<memory>\n{}\n</memory>", memory.trim_end())
-}
-
-fn skills_block(skills: &[Skill]) -> String {
-    if skills.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from(
-        "Read a skill's file when the task matches its description.\n<available_skills>\n",
-    );
-    for s in skills {
-        out.push_str(&format!(
-            "<skill>\n<name>{}</name>\n<description>{}</description>\n<location>{}</location>\n</skill>\n",
-            s.name,
-            s.description,
-            s.path.display()
-        ));
-    }
-    out.push_str("</available_skills>");
-    out
-}
-
 fn collapse_blank_lines(text: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for line in text.lines() {
@@ -140,7 +89,6 @@ fn collapse_blank_lines(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     const TEMPLATE: &str = include_str!("defaults/system.md");
 
@@ -148,16 +96,10 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    fn ctx<'a>(
-        tools: &'a [String],
-        files: &'a [(String, String)],
-        skills: &'a [Skill],
-    ) -> PromptParts<'a> {
+    fn parts<'a>(tools: &'a [String], context: &'a str) -> PromptParts<'a> {
         PromptParts {
             tools,
-            project_files: files,
-            skills,
-            memory: "",
+            context,
             cwd: Path::new("/w"),
         }
     }
@@ -165,57 +107,47 @@ mod tests {
     #[test]
     fn minimal_render_has_no_blank_runs_or_placeholders() {
         let t = tools(&["Read", "Bash"]);
-        let out = render(TEMPLATE, &ctx(&t, &[], &[]));
+        let out = render(TEMPLATE, &parts(&t, ""));
         assert!(out.contains("- Read: Read file contents\n- Bash: Execute bash commands"));
-        assert!(out.ends_with("<cwd>/w</cwd>"));
+        assert!(out.ends_with("</rules>\n<cwd>/w</cwd>"), "{out}");
         assert!(!out.contains("{{"));
         assert!(!out.contains("\n\n\n"));
-        assert!(!out.contains("project_context"));
-        assert!(!out.contains("available_skills"));
     }
 
     #[test]
-    fn memory_section_only_when_there_is_memory() {
+    fn rules_carry_the_anti_sycophancy_lines() {
         let t = tools(&["Read"]);
-        let mut c = ctx(&t, &[], &[]);
-        c.memory = "- use tabs\n";
-        let out = render(TEMPLATE, &c);
+        let out = render(TEMPLATE, &parts(&t, ""));
+        for line in [
+            "- Question the user's assumptions and say plainly when you disagree or know a better way.",
+            "- Do not guess at unclear requirements: ask. When nobody can answer (unattended run), state the assumption you made.",
+            "- Never claim something works unless you checked it.",
+        ] {
+            assert!(out.contains(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn context_section_sits_between_rules_and_cwd() {
+        let t = tools(&["Read"]);
+        let out = render(TEMPLATE, &parts(&t, "<memory>\nx\n</memory>"));
         assert!(
-            out.contains("<memory>\n- use tabs\n</memory>\n<cwd>"),
+            out.contains("</rules>\n<memory>\nx\n</memory>\n<cwd>/w</cwd>"),
             "{out}"
         );
-        c.memory = "\n";
-        assert!(!render(TEMPLATE, &c).contains("memory"));
     }
 
     #[test]
-    fn project_context_wraps_each_file() {
+    fn an_old_template_still_gets_its_context_once() {
         let t = tools(&["Read"]);
-        let files = vec![("AGENTS.md".to_string(), "be nice\n".to_string())];
-        let out = render(TEMPLATE, &ctx(&t, &files, &[]));
-        assert!(out.contains(
-            "<project_context>\n<file path=\"AGENTS.md\">\nbe nice\n</file>\n</project_context>"
-        ));
+        let old = "{{tools}}\n{{project_context}}\n{{skills}}\n{{memory}}\n{{cwd}}";
+        let out = render(old, &parts(&t, "CTX"));
+        assert_eq!(out.matches("CTX").count(), 1, "{out}");
+        assert!(!out.contains("{{"));
     }
 
     #[test]
-    fn skills_index_lists_name_description_location() {
-        let t = tools(&["Read"]);
-        let skills = vec![Skill {
-            name: "deploy".into(),
-            description: "How to deploy".into(),
-            path: PathBuf::from("/w/.harness/skills/deploy/SKILL.md"),
-        }];
-        let out = render(TEMPLATE, &ctx(&t, &[], &skills));
-        assert!(out.contains(
-            "Read a skill's file when the task matches its description.\n<available_skills>"
-        ));
-        assert!(out.contains("<name>deploy</name>"));
-        assert!(out.contains("<location>/w/.harness/skills/deploy/SKILL.md</location>"));
-    }
-
-    #[test]
-    fn workspace_render_reads_root_context_files_only() {
+    fn workspace_render_inlines_small_rules_and_lists_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         crate::init::init(tmp.path()).unwrap();
         std::fs::write(tmp.path().join("CLAUDE.md"), "root rules").unwrap();
@@ -223,8 +155,9 @@ mod tests {
         std::fs::write(tmp.path().join("sub/AGENTS.md"), "nested").unwrap();
         let ws = Workspace::at(tmp.path());
         let out = render_workspace(&ws, &Config::default(), true).unwrap();
-        assert!(out.contains("<file path=\"CLAUDE.md\">"));
+        assert!(out.contains("<file path=\"CLAUDE.md\">\nroot rules"));
         assert!(!out.contains("nested"));
         assert!(out.contains("- Agent: Delegate a task to a subagent"));
+        assert!(out.contains("- design:ui: "));
     }
 }

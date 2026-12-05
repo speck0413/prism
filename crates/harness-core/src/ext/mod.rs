@@ -490,8 +490,8 @@ pub fn new_extension(ws: &Workspace, name: &str) -> Result<PathBuf> {
 /// The MCP config for a call when extensions define tools: the workspace `mcp.json` plus a
 /// `harness` server running `<exe> mcp-serve`, written to `.harness/runs/mcp-merged.json`.
 /// The user's `mcp.json` is never modified; an entry named `harness` there is replaced.
-pub fn merged_mcp(ws: &Workspace, exe: &std::path::Path) -> Result<PathBuf> {
-    let mut value = crate::mcp::read(ws)?;
+pub fn merged_mcp(ws: &Workspace, exe: &std::path::Path, enabled: &[String]) -> Result<PathBuf> {
+    let mut value = crate::mcp::only(ws, enabled)?;
     let servers = value
         .as_object_mut()
         .ok_or_else(|| anyhow!("mcp.json is not an object"))?
@@ -505,13 +505,12 @@ pub fn merged_mcp(ws: &Workspace, exe: &std::path::Path) -> Result<PathBuf> {
             json!({"command": exe, "args": ["mcp-serve"],
                    "env": {"HARNESS_WORKSPACE": ws.root}}),
         );
-    let path = ws.runs_dir().join("mcp-merged.json");
-    let text = serde_json::to_string_pretty(&value)? + "\n";
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-        std::fs::create_dir_all(ws.runs_dir())?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
-    }
+    let file = if enabled.is_empty() {
+        "mcp-merged.json".to_string()
+    } else {
+        format!("mcp-merged-{}.json", enabled.join("+"))
+    };
+    let path = ws.runs_dir().join(file);
+    crate::mcp::write_if_changed(&path, &value)?;
     Ok(path)
 }

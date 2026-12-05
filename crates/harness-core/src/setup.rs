@@ -3,22 +3,23 @@
 use crate::agents::{self, Agent};
 use crate::backend::{self, Backend, CallSpec, SessionRequest, TurnRequest};
 use crate::config::Config;
+use crate::context;
 use crate::engine::Meta;
 use crate::ext::{self, Extensions, Turn};
 use crate::mcp;
 use crate::prompt;
 use crate::workspace::Workspace;
 use anyhow::Result;
-use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Always allowed: how the agent loads a context item.
+const CTX_LOAD_ALLOW: &str = "Bash(harness ctx load:*)";
 
 /// Workspace state needed to build a call.
 pub struct Setup {
     pub config: Config,
     pub system_prompt: String,
     pub agents: Vec<Agent>,
-    /// Set only when `mcp.json` has at least one server.
-    pub mcp_config: Option<PathBuf>,
     pub ext: Extensions,
 }
 
@@ -28,6 +29,8 @@ pub struct Overrides<'a> {
     pub model: Option<&'a str>,
     pub tools: Option<&'a [String]>,
     pub extra_allow: &'a [String],
+    /// `mcp.json` servers to attach; none are attached by default.
+    pub enabled_mcp: &'a [String],
     pub resume: Option<&'a str>,
     pub meta: Meta,
     /// Beats `backend` in `harness.toml`.
@@ -43,7 +46,6 @@ impl Setup {
             .filter(|a| a.subagent)
             .collect();
         let system_prompt = prompt::render_workspace(ws, &config, !agents.is_empty())?;
-        let mcp_config = (!mcp::list(ws)?.is_empty()).then(|| ws.mcp_path());
         let (ext, errors) = Extensions::load(ws);
         for e in errors {
             eprintln!("warning: {e}; skipped");
@@ -52,7 +54,6 @@ impl Setup {
             config,
             system_prompt,
             agents,
-            mcp_config,
             ext,
         })
     }
@@ -76,24 +77,9 @@ impl Setup {
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
         let mut allow = self.config.allow.clone();
+        allow.push(CTX_LOAD_ALLOW.into());
         allow.extend(o.extra_allow.iter().cloned());
-        let caps = self
-            .backend(o.backend)
-            .map(|b| b.capabilities())
-            .unwrap_or_default();
-        let exe = std::env::current_exe().ok();
-        let mut mcp_config = self.mcp_config.clone();
-        if let (Some(exe), true, true) = (&exe, caps.mcp, !self.ext.tools().is_empty()) {
-            match ext::merged_mcp(ws, exe) {
-                Ok(path) => {
-                    mcp_config = Some(path);
-                    allow.push("mcp__harness".into());
-                }
-                Err(e) => eprintln!("warning: extension tools unavailable: {e:#}"),
-            }
-        }
-        let hook_exe = exe.filter(|_| caps.pre_tool_hooks && self.ext.has_pre_tool());
-        CallSpec {
+        let mut spec = CallSpec {
             ws: ws.clone(),
             backend: self.backend_name(o.backend).to_string(),
             model: self.model(o.model),
@@ -104,13 +90,75 @@ impl Setup {
             ),
             allow,
             permission_mode: self.config.permission_mode.clone(),
-            mcp_config,
+            mcp_config: None,
+            enabled_mcp: Vec::new(),
             agents: self.agents.clone(),
             resume: o.resume.map(String::from),
             meta: o.meta,
             ext: self.ext.clone(),
-            hook_exe,
+            hook_exe: None,
+        };
+        self.attach_mcp(ws, &mut spec, o.enabled_mcp);
+        spec
+    }
+
+    /// Attach the `mcp.json` servers in `names` (and the extension tools server, when extensions
+    /// define tools) to `spec`, and arrange the pre-tool hook.
+    pub fn attach_mcp(&self, ws: &Workspace, spec: &mut CallSpec, names: &[String]) {
+        for n in names {
+            if !spec.enabled_mcp.contains(n) {
+                spec.enabled_mcp.push(n.clone());
+            }
         }
+        spec.enabled_mcp.sort();
+        let caps = self
+            .backend(Some(&spec.backend))
+            .map(|b| b.capabilities())
+            .unwrap_or_default();
+        let exe = std::env::current_exe().ok();
+        let enabled = spec.enabled_mcp.clone();
+        spec.allow.retain(|a| a != "mcp__harness");
+        spec.mcp_config = match mcp::enabled_config(ws, &enabled) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("warning: MCP servers unavailable: {e:#}");
+                None
+            }
+        };
+        if let (Some(exe), true, true) = (&exe, caps.mcp, !self.ext.tools().is_empty()) {
+            match ext::merged_mcp(ws, exe, &enabled) {
+                Ok(path) => {
+                    spec.mcp_config = Some(path);
+                    spec.allow.push("mcp__harness".into());
+                }
+                Err(e) => eprintln!("warning: extension tools unavailable: {e:#}"),
+            }
+        }
+        spec.hook_exe = exe.filter(|_| caps.pre_tool_hooks && self.ext.has_pre_tool());
+    }
+
+    /// The request that continues `outcome`'s session after the MCP servers the agent asked for
+    /// were attached; `None` when it asked for none or the backend cannot resume.
+    pub fn mcp_resume(
+        &self,
+        ws: &Workspace,
+        req: &TurnRequest,
+        session_id: &str,
+    ) -> Option<TurnRequest> {
+        let can_resume = self
+            .backend(Some(&req.spec.backend))
+            .is_ok_and(|b| b.capabilities().resume);
+        let names = context::take_mcp_requests(ws, session_id);
+        if names.is_empty() || !can_resume || session_id.is_empty() {
+            return None;
+        }
+        let mut spec = req.spec.clone();
+        spec.resume = Some(session_id.to_string());
+        self.attach_mcp(ws, &mut spec, &names);
+        Some(TurnRequest {
+            spec,
+            prompt: context::mcp_continuation(&names),
+        })
     }
 
     /// A one-shot call; `before_turn` handlers may edit its prompt, model and tools.

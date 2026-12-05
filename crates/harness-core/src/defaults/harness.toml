@@ -3,6 +3,9 @@ permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted 
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
 tools = ["Read", "Edit", "Write", "Bash"]
 
+[context]
+inline_max_chars = 2000       # rules files and memory up to this size stay in the prompt; larger items are loaded on demand
+
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
 e2e = "npx playwright test"      # end-to-end check used by the default tdd workflow
