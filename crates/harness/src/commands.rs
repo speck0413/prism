@@ -1100,6 +1100,7 @@ pub fn context(session: Option<String>, json: bool) -> Result<()> {
 pub fn canary(
     model: &str,
     accept: bool,
+    hard: bool,
     budget: f64,
     max: u64,
     tries: usize,
@@ -1156,12 +1157,23 @@ pub fn canary(
     );
     request.spec.compaction = harness_core::compaction::Compaction::Off;
     request.spec.allow.clear();
+    if hard {
+        request.spec.system_prompt = cn::hard_system_prompt(&scratch.root);
+        request.spec.tools = cn::HARD_TOOLS.iter().map(|t| t.to_string()).collect();
+        request.spec.allow = cn::HARD_ALLOW.iter().map(|t| t.to_string()).collect();
+    }
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let corpus = cn::corpus(&[ws.as_ref().map_or(cwd.clone(), |w| w.root.clone()), repo])?;
     let codename = cn::random_codename();
     let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget);
+    if hard {
+        // A file adds at most about a quarter of a step.
+        let chars = (step as f64 * 3.2 / 4.0).clamp(500.0, 12_000.0);
+        prober = prober.hard(chars as usize);
+    }
     let params = cn::Params {
         model: id.clone(),
+        hard,
         step,
         tries,
         max,
@@ -1172,7 +1184,8 @@ pub fn canary(
     let saved = cn::save(&report)?;
     println!("saved {}", saved.display());
     if let Some(w) = &ws {
-        let name = format!("canary-{id}-{}.md", report.ts.replace(':', "-"));
+        let mode = if hard { "-hard" } else { "" };
+        let name = format!("canary-{id}{mode}-{}.md", report.ts.replace(':', "-"));
         let path = w.runs_dir().join(name);
         std::fs::create_dir_all(w.runs_dir())?;
         std::fs::write(&path, cn::markdown(&report))?;

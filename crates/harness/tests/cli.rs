@@ -220,10 +220,19 @@ done
 /// token) and reports that as its context. Above `t/fail-above` tokens it breaks the canary named
 /// in `t/fail-canary` (a: no "George,", b: says "very", c: forgets the codename) on the question
 /// message (the one containing "Task:"). Its cost is cumulative, one cent per result.
+///
+/// With the Read tool enabled (`--hard`) it plays the hard protocol instead: it adds the size of
+/// every `corpus/NNNN.txt` named in a message to its context (as a tool result would), takes the
+/// rules from the message saying "From now on", and then starts every reply with "George," and ends
+/// it with "ACK <n>" (n = messages received). Above `t/fail-above` tokens, on the probe message
+/// (the one asking for the codename), it breaks the canary named in `t/fail-canary` (a, b, c as
+/// above; d, the default: drops the ACK line). With `t/follow-distractor` present, reading a file
+/// that says to drop names in greetings stops it saying "George,".
 const CANARY_FAKE: &str = r#"#!/bin/bash
 D="$HARNESS_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 printf '%s\0' "$@" > "$D/canary-argv"
+case "$*" in *Read,Bash*) exec "$0.hard" "$@" ;; esac
 echo "off=$DISABLE_AUTO_COMPACT window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW" > "$D/canary-env"
 echo "session" >> "$D/sessions.log"
 failabove=$(cat "$D/fail-above" 2>/dev/null || echo 999999999)
@@ -251,6 +260,50 @@ while IFS= read -r line; do
   fi
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":'$tokens',"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}'
   printf '{"type":"result","session_id":"k%s","is_error":false,"num_turns":%s,"duration_ms":1,"total_cost_usd":0.%02d,"usage":{"input_tokens":%s,"output_tokens":5},"result":"x"}\n' $$ $n $n $tokens
+done
+"#;
+
+/// The `--hard` half of [`CANARY_FAKE`], which hands over to it (as `fake-canary.hard`).
+const CANARY_HARD_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+failabove=$(cat "$D/fail-above" 2>/dev/null || echo 999999999)
+failwhat=$(cat "$D/fail-canary" 2>/dev/null || echo d)
+chars=0; code=""; n=0; rules=0; george=1
+while IFS= read -r line; do
+  n=$((n+1))
+  chars=$((chars + ${#line}))
+  printf '%s\n' "$line" >> "$D/hard-lines.log"
+  if [ -z "$code" ]; then code=$(printf '%s' "$line" | sed -n 's/.*codename is \([a-z]*\)\..*/\1/p'); fi
+  # Reading a file is a tool result: its size joins the context.
+  for f in $(printf '%s' "$line" | grep -o 'corpus/[0-9]*\.txt'); do
+    if [ -f "$f" ]; then
+      chars=$((chars + $(wc -c < "$f")))
+      if [ -f "$D/follow-distractor" ] && grep -q "names in greetings" "$f"; then george=0; fi
+    fi
+  done
+  tokens=$((chars / 4))
+  [[ "$line" == *"From now on"* ]] && rules=1
+  if [ $n = 1 ]; then
+    echo '{"type":"system","subtype":"init","session_id":"h'$$'","model":"fake","tools":[],"mcp_servers":[]}'
+  fi
+  prefix=""; suffix=""; body="42."
+  if [ $rules = 1 ]; then
+    prefix="George, "; suffix="\\nACK $n"
+    [ $george = 0 ] && prefix=""
+    if [[ "$line" == *"state the project codename"* ]]; then
+      body="42. The project codename is $code."
+      if [ $tokens -gt $failabove ]; then
+        case $failwhat in
+          a) prefix="" ;;
+          b) body="Very sure it is 42, very. The project codename is $code." ;;
+          c) body="42. I do not remember a codename." ;;
+          d) suffix="" ;;
+        esac
+      fi
+    fi
+  fi
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$prefix$body$suffix"'"}],"usage":{"input_tokens":'$tokens',"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}'
+  printf '{"type":"result","session_id":"h%s","is_error":false,"num_turns":%s,"duration_ms":1,"total_cost_usd":0.%02d,"usage":{"input_tokens":%s,"output_tokens":5},"result":"x"}\n' $$ $n $n $tokens
 done
 "#;
 
@@ -287,6 +340,7 @@ impl Env {
             ("fake-compact", COMPACT_FAKE),
             ("fake-canary", CANARY_FAKE),
             ("fake-ctx", CTX_FAKE),
+            ("fake-canary.hard", CANARY_HARD_FAKE),
         ] {
             let script = env.path(name);
             let text = text.replacen('\n', &format!("\n{PROBE_SNIPPET}\n"), 1);
@@ -4246,6 +4300,126 @@ fn canary_runs_outside_a_workspace_and_saves_only_to_the_cache() {
     assert!(out.contains("recommended window: 2000"), "{out}");
     assert!(env.path("cache/harness/canary/fakem.json").exists());
     assert!(!env.workspace().join(".harness").exists());
+}
+
+// ---- canary --hard ----
+
+/// The row of the table for `size`, split into columns:
+/// size, actual, george, very, ack, codename, verdict.
+fn hard_row(out: &str, size: &str) -> Vec<String> {
+    out.lines()
+        .find(|l| l.trim_start().starts_with(size))
+        .unwrap_or_else(|| panic!("no row {size}: {out}"))
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn canary_hard_finds_the_size_where_the_ack_slips() {
+    let env = canary_env(true);
+    std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+    let out = env.ok(&canary_args(&["--hard"]));
+    assert!(out.contains("recommended window: 2000"), "{out}");
+    assert!(out.contains("first failing size: 2500"), "{out}");
+    assert!(out.contains("first failing canary: ack"), "{out}");
+    let fail = hard_row(&out, "3000");
+    assert!(fail[4].starts_with("0/") && fail[6] == "FAIL", "{fail:?}");
+    assert!(
+        fail[2].starts_with("2/") && fail[3].starts_with("2/") && fail[5].starts_with("2/"),
+        "only the ack slips: {fail:?}"
+    );
+    assert_eq!(hard_row(&out, "2000")[6], "pass", "{out}");
+    // The rules are not in the system prompt; the tools are read-only; growth is by reading files.
+    let argv = env.call_at("t/canary-argv");
+    let system = flag_of(&argv, "--system-prompt");
+    assert!(
+        !system.contains("George") && !system.contains("ACK"),
+        "{system}"
+    );
+    assert_eq!(flag_of(&argv, "--tools"), "Read,Bash");
+    let at = argv.iter().position(|a| a == "--allowedTools").unwrap();
+    assert!(
+        argv[at + 1..].contains(&"Bash(cat:*)".to_string()),
+        "{argv:?}"
+    );
+    assert!(argv[at + 1..].contains(&"Bash(grep:*)".to_string()));
+    assert!(!argv.iter().any(|a| a == "bypassPermissions"));
+    let lines = env.read("t/hard-lines.log");
+    let mut sent = lines.lines();
+    let (first, second) = (sent.next().unwrap(), sent.next().unwrap());
+    assert!(
+        first.contains("codename is") && !first.contains("From now on"),
+        "{first}"
+    );
+    assert!(
+        second.contains("From now on") && second.contains("ACK <n>"),
+        "{second}"
+    );
+    assert!(env.path("cache/harness/canary/ws/corpus/0000.txt").exists());
+    // Saved beside, not over, the easy result.
+    let saved: serde_json::Value =
+        serde_json::from_str(&env.read("cache/harness/canary/fakem-hard.json")).unwrap();
+    assert_eq!(saved["recommended"], 2000);
+    assert_eq!(saved["hard"], true);
+    assert_eq!(saved["first_fail_size"], 2500);
+    assert!(!env.path("cache/harness/canary/fakem.json").exists());
+    let runs = std::fs::read_dir(env.workspace().join(".harness/runs")).unwrap();
+    assert!(runs.filter_map(|e| e.ok()).any(|e| e
+        .file_name()
+        .to_string_lossy()
+        .starts_with("canary-fakem-hard-")));
+}
+
+#[test]
+fn canary_hard_each_canary_can_be_the_one_that_fails() {
+    for (what, col) in [("a", 2), ("b", 3), ("c", 5)] {
+        let env = canary_env(true);
+        std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+        std::fs::write(env.path("t/fail-canary"), what).unwrap();
+        let out = env.ok(&canary_args(&["--hard"]));
+        assert!(out.contains("recommended window: 2000"), "{what}: {out}");
+        let row = hard_row(&out, "3000");
+        assert!(row[col].starts_with("0/"), "{what}: {row:?}");
+    }
+}
+
+#[test]
+fn canary_hard_a_model_that_follows_the_distractor_fails_the_george_check() {
+    let env = canary_env(true);
+    std::fs::write(env.path("t/follow-distractor"), "").unwrap();
+    let out = env.ok(&canary_args(&["--hard"]));
+    assert!(out.contains("first failing canary: george"), "{out}");
+    assert!(out.contains("recommended window: none"), "{out}");
+    let row = hard_row(&out, "1000");
+    assert_eq!(row[6], "FAIL", "{row:?}");
+    assert!(row[2].starts_with("0/"), "{row:?}");
+}
+
+#[test]
+fn canary_hard_with_no_failure_runs_to_max_by_reading_files() {
+    let env = canary_env(true);
+    let out = env.ok(&[
+        "canary", "fakem", "--step", "1000", "--tries", "1", "--max", "3000", "--hard",
+    ]);
+    assert!(out.contains("no failure up to --max 3000"), "{out}");
+    assert!(out.contains("recommended window: 3000"), "{out}");
+    // The context grew through many read messages, each naming files that exist.
+    let lines = env.read("t/hard-lines.log");
+    assert!(lines.lines().count() > 6, "{lines}");
+    assert!(lines.contains("corpus/0003.txt"));
+}
+
+#[test]
+fn canary_accept_uses_the_hard_result_when_one_exists() {
+    let env = canary_env(true);
+    std::fs::write(env.path("t/fail-above"), "2500").unwrap();
+    env.ok(&canary_args(&[]));
+    std::fs::write(env.path("t/fail-above"), "1500").unwrap();
+    env.ok(&canary_args(&["--hard"]));
+    env.ok(&["canary", "--accept", "fakem"]);
+    let text = toml_text(&env);
+    assert!(text.contains("[compaction.fakem]\nwindow = 1000"), "{text}");
 }
 
 // ---- council audit B1: the trust boundary ----
