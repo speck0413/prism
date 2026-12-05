@@ -1223,6 +1223,12 @@ pub fn canary(
     };
     let backend_name = setup.config.backend.clone();
     let id = setup.resolve_model(&backend_name, model).id;
+    let entry = harness_core::backend::provider_of(&setup.config, &backend_name)
+        .and_then(|p| setup.models.catalogue().find(p, &id));
+    let (max, note) = cn::cap_max(max, entry, setup.config.canary.headroom_tokens);
+    if let (Some(note), false) = (note, accept) {
+        println!("{note}");
+    }
     if accept {
         let report = cn::load(&id)?;
         let Some(window) = report.recommended else {

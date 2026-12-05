@@ -453,11 +453,37 @@ pub struct Params {
     pub budget_usd: f64,
 }
 
-/// Runs sessions for [`search`].
+/// `--max` held below the model's catalogue context limit by `headroom` tokens, so the target
+/// plus the question still fits the window. The note says so when the cap applied.
+pub fn cap_max(
+    max: u64,
+    model: Option<&crate::catalogue::Model>,
+    headroom: u64,
+) -> (u64, Option<String>) {
+    let Some(limit) = model.map(|m| m.context).filter(|c| *c > 0) else {
+        return (max, None);
+    };
+    let cap = limit.saturating_sub(headroom);
+    if cap == 0 || cap >= max {
+        return (max, None);
+    }
+    (
+        cap,
+        Some(format!(
+            "note: --max {max} lowered to {cap} (the model's context limit {limit} minus              [canary] headroom_tokens {headroom})"
+        )),
+    )
+}
+
+/// Runs sessions for [`search`]. A session is opened once and grown size by size, so the search
+/// can keep all its tries at the same size.
 pub trait Prober {
-    /// One fresh session grown through `targets` in order; it stops after the first sample with a
-    /// failed canary, and when the budget runs out.
-    fn session(&mut self, targets: &[u64]) -> Result<Vec<Sample>>;
+    /// Start a fresh session; its id goes to [`Prober::grow`] and [`Prober::close`].
+    fn open(&mut self) -> Result<usize>;
+    /// Grow session `id` to `target` and ask the question there. `None` when the budget ran out
+    /// before it could.
+    fn grow(&mut self, id: usize, target: u64) -> Result<Option<Sample>>;
+    fn close(&mut self, id: usize);
     fn spent(&self) -> f64;
     fn over_budget(&self) -> bool;
 }
@@ -474,6 +500,49 @@ fn last_pass(rows: &BTreeMap<u64, Row>, tries: usize) -> u64 {
     last
 }
 
+fn add_sample(rows: &mut BTreeMap<u64, Row>, s: &Sample) {
+    rows.entry(s.target)
+        .or_insert_with(|| Row {
+            size: s.target,
+            ..Row::default()
+        })
+        .add(s);
+}
+
+/// The `--tries` sessions grown in lockstep: every try reaches size N before any grows to N+1,
+/// so a stop (the budget) leaves complete sizes and at most one partial size. A try that fails
+/// ends; the others finish that size and nothing grows past it. `Ok(true)` when the budget ended
+/// the run.
+fn lockstep(
+    prober: &mut dyn Prober,
+    p: &Params,
+    rows: &mut BTreeMap<u64, Row>,
+    ids: &mut Vec<usize>,
+    say: &mut dyn FnMut(&str),
+) -> Result<bool> {
+    let sizes = (1..).map(|i| i * p.step).take_while(|s| *s <= p.max);
+    for size in sizes {
+        say(&format!("size {size}: {} tries", ids.len()));
+        for id in ids.clone() {
+            let Some(sample) = prober.grow(id, size)? else {
+                return Ok(true);
+            };
+            add_sample(rows, &sample);
+            if !sample.checks.all() {
+                prober.close(id);
+                ids.retain(|i| *i != id);
+            }
+            if prober.over_budget() {
+                return Ok(true);
+            }
+        }
+        if rows.values().any(Row::failed) || ids.is_empty() {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 /// Step up until the first failure, then bisect between the last pass and the first fail.
 pub fn search(prober: &mut dyn Prober, p: &Params, say: &mut dyn FnMut(&str)) -> Result<Report> {
     if p.tries == 0 || p.step == 0 {
@@ -481,40 +550,17 @@ pub fn search(prober: &mut dyn Prober, p: &Params, say: &mut dyn FnMut(&str)) ->
     }
     let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
     let mut partial = None;
-    let sizes: Vec<u64> = (1..)
-        .map(|i| i * p.step)
-        .take_while(|s| *s <= p.max)
-        .collect();
-    let add = |rows: &mut BTreeMap<u64, Row>, samples: &[Sample]| {
-        for s in samples {
-            rows.entry(s.target)
-                .or_insert_with(|| Row {
-                    size: s.target,
-                    ..Row::default()
-                })
-                .add(s);
-        }
+    let mut ids = Vec::new();
+    let stepped = (0..p.tries).try_for_each(|_| prober.open().map(|id| ids.push(id)));
+    let stopped = match stepped {
+        Ok(()) => lockstep(prober, p, &mut rows, &mut ids, say),
+        Err(e) => Err(e),
     };
-    for t in 0..p.tries {
-        // Nothing above the lowest size known to fail is worth growing to.
-        let first_fail = rows.values().find(|r| r.failed()).map(|r| r.size);
-        let targets: Vec<u64> = sizes
-            .iter()
-            .copied()
-            .filter(|s| first_fail.is_none_or(|f| *s <= f))
-            .collect();
-        say(&format!(
-            "try {}/{}: growing to {} sizes",
-            t + 1,
-            p.tries,
-            targets.len()
-        ));
-        let samples = prober.session(&targets)?;
-        add(&mut rows, &samples);
-        if prober.over_budget() {
-            partial = Some(format!("budget ${:.2} reached", p.budget_usd));
-            break;
-        }
+    for id in ids {
+        prober.close(id);
+    }
+    if stopped? {
+        partial = Some(format!("budget ${:.2} reached", p.budget_usd));
     }
     if partial.is_none() {
         let mut lo = last_pass(&rows, p.tries);
@@ -525,8 +571,12 @@ pub fn search(prober: &mut dyn Prober, p: &Params, say: &mut dyn FnMut(&str)) ->
                 let mid = lo + (hi - lo) / 2;
                 say(&format!("refining between {lo} and {hi}: {mid}"));
                 for _ in 0..p.tries {
-                    let samples = prober.session(&[mid])?;
-                    add(&mut rows, &samples);
+                    let id = prober.open()?;
+                    let sample = prober.grow(id, mid);
+                    prober.close(id);
+                    if let Some(s) = sample? {
+                        add_sample(&mut rows, &s);
+                    }
                     if prober.over_budget() || rows.get(&mid).is_some_and(Row::failed) {
                         break;
                     }
@@ -583,11 +633,28 @@ pub struct SessionProber {
     pub protocol: Protocol,
     /// Characters per corpus file in the hard mode.
     pub file_chars: usize,
+    /// Spend of sessions already closed.
     done_usd: f64,
-    live_usd: f64,
+    /// Spend so far of each opened session (the largest cumulative cost it reported).
+    usd: Vec<f64>,
+    live: Vec<Option<Live>>,
     cursor: usize,
+}
+
+/// One open session and where its growth stands.
+struct Live {
+    h: SessionHandle,
+    id: usize,
+    context: u64,
+    /// No message sent yet (the easy mode's first one carries the intro).
+    first: bool,
+    chars_per_token: f64,
     /// User messages sent in the live session (the `n` in `ACK <n>`).
     sent: u64,
+    /// The hard mode: the next corpus file, tokens per file, and whether the first two messages went.
+    next: usize,
+    per_file: f64,
+    started: bool,
 }
 
 impl SessionProber {
@@ -608,9 +675,9 @@ impl SessionProber {
             protocol: Protocol::builtin(),
             file_chars: 12_000,
             done_usd: 0.0,
-            live_usd: 0.0,
+            usd: Vec::new(),
+            live: Vec::new(),
             cursor: 0,
-            sent: 0,
         }
     }
 
@@ -662,12 +729,12 @@ fn await_reply(h: &SessionHandle) -> Result<Reply> {
 }
 
 impl SessionProber {
-    fn send(&mut self, h: &SessionHandle, text: &str) -> Result<Reply> {
-        self.sent += 1;
-        h.send(text)?;
-        let reply = await_reply(h)?;
+    fn send(&mut self, live: &mut Live, text: &str) -> Result<Reply> {
+        live.sent += 1;
+        live.h.send(text)?;
+        let reply = await_reply(&live.h)?;
         // A live session's cost is cumulative; the largest value seen is the session's spend.
-        self.live_usd = self.live_usd.max(reply.cost);
+        self.usd[live.id] = self.usd[live.id].max(reply.cost);
         Ok(reply)
     }
 
@@ -683,154 +750,168 @@ impl SessionProber {
     }
 
     /// Send a read task for the next `n` files and return the reply.
-    fn read_step(
-        &mut self,
-        h: &SessionHandle,
-        next: &mut usize,
-        n: usize,
-        probe: bool,
-    ) -> Result<Reply> {
-        let files: Vec<usize> = (*next..*next + n).collect();
+    fn read_step(&mut self, live: &mut Live, n: usize, probe: bool) -> Result<Reply> {
+        let files: Vec<usize> = (live.next..live.next + n).collect();
         for i in &files {
             self.write_file(*i)?;
         }
-        *next += n;
+        live.next += n;
         let text = self.protocol.read_task(&files, probe);
-        self.send(h, &text)
+        self.send(live, &text)
     }
 
     /// The hard protocol: a normal first task, the rules in the second message, then growth
     /// through file reads; each target ends in a checked probe.
-    fn run_hard(&mut self, h: &SessionHandle, targets: &[u64]) -> Result<Vec<Sample>> {
-        let mut samples = Vec::new();
-        self.write_file(0)?;
-        let mut next = 1usize;
-        let text = self.protocol.hard_intro(&self.codename);
-        let mut context = self.send(h, &text)?.context;
-        let text = self.protocol.rules_message();
-        context = self.send(h, &text)?.context.max(context);
-        // Tokens one file adds, until measured.
-        let mut per_file = self.file_chars as f64 / START_CHARS_PER_TOKEN;
-        for &target in targets {
-            for round in 0.. {
-                if round > MAX_ROUNDS {
-                    bail!("the context stopped growing at {context} tokens (target {target})");
-                }
-                // One file is left for the probe itself.
-                let room = target.saturating_sub(context) as f64 - per_file;
-                let n = ((room / per_file).round().max(0.0) as usize).min(MAX_FILES_PER_STEP);
-                if n == 0 {
-                    break;
-                }
-                if self.over_budget() {
-                    return Ok(samples);
-                }
-                let reply = self.read_step(h, &mut next, n, false)?;
-                if reply.context > context {
-                    per_file = ((reply.context - context) as f64 / n as f64).max(1.0);
-                }
-                context = reply.context;
+    fn grow_hard(&mut self, live: &mut Live, target: u64) -> Result<Option<Sample>> {
+        if !live.started {
+            self.write_file(0)?;
+            live.next = 1;
+            let text = self.protocol.hard_intro(&self.codename);
+            live.context = self.send(live, &text)?.context;
+            let text = self.protocol.rules_message();
+            live.context = self.send(live, &text)?.context.max(live.context);
+            // Tokens one file adds, until measured.
+            live.per_file = self.file_chars as f64 / START_CHARS_PER_TOKEN;
+            live.started = true;
+        }
+        for round in 0.. {
+            if round > MAX_ROUNDS {
+                bail!(
+                    "the context stopped growing at {} tokens (target {target})",
+                    live.context
+                );
             }
-            if self.over_budget() {
-                return Ok(samples);
-            }
-            let reply = self.read_step(h, &mut next, 1, true)?;
-            context = reply.context;
-            let checks = self
-                .protocol
-                .check_hard(&reply.text, &self.codename, self.sent);
-            samples.push(Sample {
-                target,
-                actual: reply.context,
-                checks,
-            });
-            if !checks.all() {
+            // One file is left for the probe itself.
+            let room = target.saturating_sub(live.context) as f64 - live.per_file;
+            let n = ((room / live.per_file).round().max(0.0) as usize).min(MAX_FILES_PER_STEP);
+            if n == 0 {
                 break;
             }
+            if self.over_budget() {
+                return Ok(None);
+            }
+            let before = live.context;
+            let reply = self.read_step(live, n, false)?;
+            if reply.context > before {
+                live.per_file = ((reply.context - before) as f64 / n as f64).max(1.0);
+            }
+            live.context = reply.context;
         }
-        Ok(samples)
+        if self.over_budget() {
+            return Ok(None);
+        }
+        let reply = self.read_step(live, 1, true)?;
+        live.context = reply.context;
+        let checks = self
+            .protocol
+            .check_hard(&reply.text, &self.codename, live.sent);
+        Ok(Some(Sample {
+            target,
+            actual: reply.context,
+            checks,
+        }))
     }
 
-    fn run(&mut self, h: &SessionHandle, targets: &[u64]) -> Result<Vec<Sample>> {
-        if self.hard {
-            return self.run_hard(h, targets);
-        }
-        let mut samples = Vec::new();
-        let (mut context, mut first) = (0u64, true);
-        let mut chars_per_token = START_CHARS_PER_TOKEN;
-        for &target in targets {
-            let tolerance = (target / 50).max(100);
-            for round in 0.. {
-                if round > MAX_ROUNDS {
-                    bail!("the context stopped growing at {context} tokens (target {target})");
-                }
-                let remaining = target.saturating_sub(context + QUESTION_TOKENS);
-                if remaining <= tolerance && !first {
-                    break;
-                }
-                if self.over_budget() {
-                    return Ok(samples);
-                }
-                let want = ((remaining as f64) * chars_per_token * 0.97) as usize;
-                let chunk = if remaining > tolerance {
-                    take(&self.corpus, &mut self.cursor, want.min(MAX_CHUNK_CHARS))
-                } else {
-                    String::new()
-                };
-                let message = if first {
-                    format!(
-                        "{}\n\n{}",
-                        self.protocol.intro(&self.codename),
-                        self.protocol.filler(&chunk)
-                    )
-                } else {
-                    self.protocol.filler(&chunk)
-                };
-                let reply = self.send(h, &message)?;
-                if !first && reply.context > context {
-                    chars_per_token = (chunk.chars().count() as f64
-                        / (reply.context - context) as f64)
-                        .clamp(1.0, 8.0);
-                }
-                first = false;
-                context = reply.context;
+    fn grow_easy(&mut self, live: &mut Live, target: u64) -> Result<Option<Sample>> {
+        let tolerance = (target / 50).max(100);
+        for round in 0.. {
+            if round > MAX_ROUNDS {
+                bail!(
+                    "the context stopped growing at {} tokens (target {target})",
+                    live.context
+                );
             }
-            if self.over_budget() {
-                return Ok(samples);
-            }
-            let text = self.protocol.question();
-            let reply = self.send(h, &text)?;
-            context = reply.context;
-            let checks = self.protocol.check(&reply.text, &self.codename);
-            samples.push(Sample {
-                target,
-                actual: reply.context,
-                checks,
-            });
-            if !checks.all() {
+            let remaining = target.saturating_sub(live.context + QUESTION_TOKENS);
+            if remaining <= tolerance && !live.first {
                 break;
             }
+            if self.over_budget() {
+                return Ok(None);
+            }
+            let want = ((remaining as f64) * live.chars_per_token * 0.97) as usize;
+            let chunk = if remaining > tolerance {
+                take(&self.corpus, &mut self.cursor, want.min(MAX_CHUNK_CHARS))
+            } else {
+                String::new()
+            };
+            let message = if live.first {
+                format!(
+                    "{}\n\n{}",
+                    self.protocol.intro(&self.codename),
+                    self.protocol.filler(&chunk)
+                )
+            } else {
+                self.protocol.filler(&chunk)
+            };
+            let reply = self.send(live, &message)?;
+            if !live.first && reply.context > live.context {
+                live.chars_per_token = (chunk.chars().count() as f64
+                    / (reply.context - live.context) as f64)
+                    .clamp(1.0, 8.0);
+            }
+            live.first = false;
+            live.context = reply.context;
         }
-        Ok(samples)
+        if self.over_budget() {
+            return Ok(None);
+        }
+        let text = self.protocol.question();
+        let reply = self.send(live, &text)?;
+        live.context = reply.context;
+        let checks = self.protocol.check(&reply.text, &self.codename);
+        Ok(Some(Sample {
+            target,
+            actual: reply.context,
+            checks,
+        }))
     }
 }
 
 impl Prober for SessionProber {
-    fn session(&mut self, targets: &[u64]) -> Result<Vec<Sample>> {
+    fn open(&mut self) -> Result<usize> {
         let h = session::start(&self.backend, &self.request)?;
-        self.live_usd = 0.0;
-        self.sent = 0;
-        let out = self.run(&h, targets);
-        h.close();
-        // Let the session thread finish and the process exit.
-        for _ in h.events().iter() {}
-        self.done_usd += self.live_usd;
-        self.live_usd = 0.0;
+        let id = self.live.len();
+        self.usd.push(0.0);
+        self.live.push(Some(Live {
+            h,
+            id,
+            context: 0,
+            first: true,
+            chars_per_token: START_CHARS_PER_TOKEN,
+            sent: 0,
+            next: 0,
+            per_file: 0.0,
+            started: false,
+        }));
+        Ok(id)
+    }
+
+    fn grow(&mut self, id: usize, target: u64) -> Result<Option<Sample>> {
+        let mut live = self
+            .live
+            .get_mut(id)
+            .and_then(Option::take)
+            .context("the session is closed")?;
+        let out = if self.hard {
+            self.grow_hard(&mut live, target)
+        } else {
+            self.grow_easy(&mut live, target)
+        };
+        self.live[id] = Some(live);
         out
     }
 
+    fn close(&mut self, id: usize) {
+        if let Some(live) = self.live.get_mut(id).and_then(Option::take) {
+            live.h.close();
+            // Let the session thread finish and the process exit.
+            for _ in live.h.events().iter() {}
+        }
+        self.done_usd += std::mem::take(&mut self.usd[id]);
+    }
+
     fn spent(&self) -> f64 {
-        self.done_usd + self.live_usd
+        self.done_usd + self.usd.iter().sum::<f64>()
     }
 
     fn over_budget(&self) -> bool {
@@ -856,7 +937,7 @@ pub fn table(r: &Report) -> String {
         let verdict = if row.passed < n {
             "FAIL"
         } else if n < r.tries {
-            "incomplete"
+            "partial"
         } else {
             "pass"
         };
@@ -970,41 +1051,40 @@ pub fn load(model_id: &str) -> Result<Report> {
 mod tests {
     use super::*;
 
-    /// Sessions that pass while the target is at most `limit`; every call costs `price`.
+    /// Sessions that pass while the target is at most `limit`; every grow costs `price`.
     struct Mock {
         limit: u64,
         price: f64,
         spent: f64,
         budget: f64,
-        calls: Vec<Vec<u64>>,
+        opened: usize,
+        /// (session, target) in the order they were grown.
+        grown: Vec<(usize, u64)>,
     }
 
     impl Prober for Mock {
-        fn session(&mut self, targets: &[u64]) -> Result<Vec<Sample>> {
-            self.calls.push(targets.to_vec());
-            let mut out = Vec::new();
-            for &t in targets {
-                if self.spent >= self.budget {
-                    break;
-                }
-                self.spent += self.price;
-                let ok = t <= self.limit;
-                out.push(Sample {
-                    target: t,
-                    actual: t,
-                    checks: Checks {
-                        george: ok,
-                        very: true,
-                        ack: true,
-                        codename: true,
-                    },
-                });
-                if !ok {
-                    break;
-                }
-            }
-            Ok(out)
+        fn open(&mut self) -> Result<usize> {
+            self.opened += 1;
+            Ok(self.opened - 1)
         }
+        fn grow(&mut self, id: usize, t: u64) -> Result<Option<Sample>> {
+            if self.spent >= self.budget {
+                return Ok(None);
+            }
+            self.grown.push((id, t));
+            self.spent += self.price;
+            Ok(Some(Sample {
+                target: t,
+                actual: t,
+                checks: Checks {
+                    george: t <= self.limit,
+                    very: true,
+                    ack: true,
+                    codename: true,
+                },
+            }))
+        }
+        fn close(&mut self, _id: usize) {}
         fn spent(&self) -> f64 {
             self.spent
         }
@@ -1030,7 +1110,8 @@ mod tests {
             price,
             spent: 0.0,
             budget,
-            calls: vec![],
+            opened: 0,
+            grown: vec![],
         }
     }
 
@@ -1046,8 +1127,8 @@ mod tests {
             .rows
             .iter()
             .any(|row| row.size == 75_000 && row.passed == 0));
-        // Later tries do not grow past the first known failure.
-        assert!(m.calls[1].iter().all(|s| *s <= 75_000), "{:?}", m.calls[1]);
+        // Nothing grows past the first size that failed (the refinement sits below it).
+        assert!(m.grown.iter().all(|(_, s)| *s <= 75_000), "{:?}", m.grown);
     }
 
     #[test]
@@ -1073,8 +1154,48 @@ mod tests {
         assert!(r.partial);
         assert_eq!(r.cost_usd, 3.0);
         assert!(summary(&r).contains("partial results"));
-        // Only sizes every try reached count towards the recommendation.
-        assert_eq!(r.recommended, None);
+        // Size 10 is complete (2 tries); size 20 got one try and does not count.
+        assert_eq!(r.recommended, Some(10));
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[1].tries_run, 1);
+        assert!(table(&r).contains("partial"), "{}", table(&r));
+    }
+
+    #[test]
+    fn tries_grow_in_lockstep_so_a_budget_stop_leaves_complete_sizes() {
+        // 3 tries, 8 sizes, a budget for 10 grows: sizes 1-3 complete, size 4 partial.
+        let mut m = mock(u64::MAX, 1.0, 10.0);
+        let r = search(&mut m, &params(10, 3, 80), &mut |_| {}).unwrap();
+        assert!(r.partial);
+        let (last, done) = r.rows.split_last().unwrap();
+        assert_eq!(done.len(), 3, "{:?}", r.rows);
+        assert!(done.iter().all(|row| row.tries_run == 3), "{:?}", r.rows);
+        assert_eq!(last.tries_run, 1);
+        // Every try reached size N before any went to N+1.
+        let sizes: Vec<u64> = m.grown.iter().map(|(_, s)| *s).collect();
+        assert!(sizes.windows(2).all(|w| w[0] <= w[1]), "{sizes:?}");
+        assert_eq!(r.recommended, Some(30));
+    }
+
+    #[test]
+    fn the_target_is_capped_below_the_context_limit() {
+        let c = crate::catalogue::Catalogue::parse(
+            r#"{"p":{"models":{"small":{"limit":{"context":100000,"output":4096}}}}}"#,
+        )
+        .unwrap();
+        let (max, note) = cap_max(1_000_000, c.find("p", "small"), 20_000);
+        assert_eq!(max, 80_000);
+        assert!(note.unwrap().contains("80000"));
+        assert_eq!(
+            cap_max(50_000, c.find("p", "small"), 20_000),
+            (50_000, None)
+        );
+        // An unknown model or a headroom as large as the window leaves --max alone.
+        assert_eq!(cap_max(1_000_000, None, 20_000), (1_000_000, None));
+        assert_eq!(
+            cap_max(1_000_000, c.find("p", "small"), 100_000).0,
+            1_000_000
+        );
     }
 
     #[test]
@@ -1116,32 +1237,22 @@ mod tests {
     fn the_first_failure_names_its_size_and_canaries() {
         struct Ack;
         impl Prober for Ack {
-            fn session(&mut self, targets: &[u64]) -> Result<Vec<Sample>> {
-                Ok(targets
-                    .iter()
-                    .map(|&t| Sample {
-                        target: t,
-                        actual: t,
-                        checks: Checks {
-                            george: true,
-                            very: true,
-                            ack: t < 3_000,
-                            codename: true,
-                        },
-                    })
-                    .take_while(|s| s.checks.all())
-                    .chain(std::iter::once(Sample {
-                        target: 3_000,
-                        actual: 3_000,
-                        checks: Checks {
-                            george: true,
-                            very: true,
-                            ack: false,
-                            codename: true,
-                        },
-                    }))
-                    .collect())
+            fn open(&mut self) -> Result<usize> {
+                Ok(0)
             }
+            fn grow(&mut self, _id: usize, t: u64) -> Result<Option<Sample>> {
+                Ok(Some(Sample {
+                    target: t,
+                    actual: t,
+                    checks: Checks {
+                        george: true,
+                        very: true,
+                        ack: t < 3_000,
+                        codename: true,
+                    },
+                }))
+            }
+            fn close(&mut self, _id: usize) {}
             fn spent(&self) -> f64 {
                 0.0
             }

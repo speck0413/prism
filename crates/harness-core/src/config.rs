@@ -20,6 +20,7 @@ pub struct Config {
     pub checks: BTreeMap<String, String>,
     pub council: Option<Council>,
     pub context: ContextConfig,
+    pub canary: CanaryConfig,
     pub models: ModelsConfig,
     pub advisor: AdvisorConfig,
     pub compaction: crate::compaction::CompactionConfig,
@@ -263,6 +264,23 @@ impl Default for ContextConfig {
     }
 }
 
+/// `[canary]`: limits for `harness canary`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CanaryConfig {
+    /// `--max` is capped at the model's catalogue context limit minus this many tokens (room for
+    /// the question and the reply).
+    pub headroom_tokens: u64,
+}
+
+impl Default for CanaryConfig {
+    fn default() -> Self {
+        Self {
+            headroom_tokens: 20_000,
+        }
+    }
+}
+
 /// Council members plus the chair that merges their answers.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Council {
@@ -314,6 +332,7 @@ impl Default for Config {
             checks: BTreeMap::new(),
             council: None,
             context: ContextConfig::default(),
+            canary: CanaryConfig::default(),
             models: ModelsConfig::default(),
             advisor: AdvisorConfig::default(),
             compaction: Default::default(),
@@ -512,6 +531,14 @@ mod tests {
         assert_eq!(c.context.inline_max_chars, 5);
         let shipped = Config::parse(include_str!("defaults/harness.toml")).unwrap();
         assert_eq!(shipped.context, ContextConfig::default());
+        assert_eq!(shipped.canary, CanaryConfig::default());
+        assert_eq!(
+            Config::parse("[canary]\nheadroom_tokens = 5")
+                .unwrap()
+                .canary
+                .headroom_tokens,
+            5
+        );
         assert_eq!(shipped.advisor, AdvisorConfig::default());
         assert_eq!(shipped.models, ModelsConfig::default());
         assert_eq!(shipped.backends["claude"].cli.as_deref(), Some("latest"));

@@ -68,6 +68,9 @@ tools = ["Read", "Edit", "Write", "Bash"]
 [context]
 inline_max_chars = 2000          # rules files and memory up to this size stay in the prompt
 
+[canary]
+# headroom_tokens = 20000        # `harness canary --max` is capped at the model's context limit minus this
+
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
 ui = "harness ui-check"          # extra check for `ui: true` tasks (web projects); delete the line to turn it off
@@ -401,11 +404,16 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   the last assistant message's usage (input + cache read + cache creation). Each step ends with a
   small task that also asks for the codename. The three canaries are plain string checks on that
   reply (a test harness judging a fixed protocol, not agent prose).
-- **Search.** Sessions grow through `step, 2*step, ...` up to `--max`, stopping at their first
-  failure; later tries do not grow past a size already known to fail. A size passes only when all
-  `--tries` sessions pass. Then the interval between the last pass and the first fail is bisected
-  down to `step / 4`. Session spend is the largest cumulative cost its results reported; at
-  `--budget` the run stops and reports partial results (only sizes every try reached count).
+- **Search.** The `--tries` sessions grow in lockstep through `step, 2*step, ...` up to `--max`:
+  every try reaches size N before any grows to N+1, so a budget stop leaves only complete sizes plus
+  at most one partial size (marked `partial` in the table). A session stops at its first failure;
+  nothing grows past the first size that failed. A size passes only when all `--tries` sessions
+  pass. Then the interval between the last pass and the first fail is bisected down to `step / 4`.
+  Session spend is the largest cumulative cost its results reported; at `--budget` the run stops and
+  reports partial results (only complete sizes count).
+- **Target cap.** `--max` is capped at the model's catalogue context limit minus `[canary]
+  headroom_tokens` (default 20000), so the target plus the question fits the window; a note is
+  printed when the cap applies.
 - **Output.** A table of context size against pass/fail per canary, `recommended window:` (the
   largest all-pass size rounded down to `--step`), and the cost. Saved to
   `<cache>/canary/<model-id>.json` and, inside a workspace, `.harness/runs/canary-<model>-<ts>.md`.
