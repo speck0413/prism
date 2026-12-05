@@ -227,8 +227,11 @@ with the pairing code and certificate pin as a second lock. Example on a tailnet
     harness remote chat tls://100.64.1.2:7443/srv/app
     harness remote sessions tls://100.64.1.2:7443/~/app    # ~/ paths: tls://HOST:PORT/~/app
 
-`harness serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. A
-wildcard address (`0.0.0.0`, `::`) is refused unless `--allow-public` is also given. It prints the
+`harness serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. The
+address is canonicalised first (so `[::ffff:0.0.0.0]` is the wildcard it is), and only private
+addresses are accepted: loopback, RFC 1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64.0.0/10
+(tailnets), link-local, and IPv6 unique-local `fc00::/7`. The wildcard (`0.0.0.0`, `::`) and any
+public address are refused unless `--allow-public` is also given. It prints the
 certificate's SHA-256 fingerprint and, when no client is paired yet (or with `--pair`; or Enter on a
 terminal), a pairing code. `harness serve --list-clients` shows the paired clients; `harness serve
 --revoke NAME` removes one (new connections are refused at once and open ones end within a few
@@ -259,9 +262,23 @@ seconds; there is no need to restart the server). `remote check`, `init`, `chat`
   inside TLS to a server whose certificate is already pinned.
 - **Later connections** pin-check the certificate, then send `{"auth":"token","name":...,"token":...}`
   as the first line; only after it is accepted do any JSON-RPC lines flow. Anything else first gets
-  `authentication required` and the connection ends. Failed attempts are counted per address: five
-  failures in a minute lock that address out for a minute. Unauthenticated connections are cut off
-  after 10 s, lines before authentication are limited to 4 KiB, and at most 64 connections are open.
+  one generic error (`authentication failed`, or `pairing failed` on the pairing path) and the
+  connection ends; the reason is only in the server's log, so a stranger cannot tell whether a code
+  is active. Failures are counted per address (IPv6 per /64): five failures in a minute lock that
+  address out for a minute. A failed or timed-out TLS handshake counts as a failure too; a pairing
+  client that merely goes quiet mid-exchange does not. One 10 s deadline covers the TLS handshake and
+  authentication together, lines before authentication are limited to 4 KiB, and at most 64
+  authenticated connections are open. Connections that have not authenticated are budgeted apart:
+  4 per address and 16 in total. `harness remote pair` asks for the code before it connects, so a
+  slow typist never runs into that deadline.
+- **Pairing messages are checked before they cost anything**: the SPAKE2 message must be 33 bytes of
+  hex and a valid point before an attempt is used, so junk from a stranger cannot burn the code.
+  The code is cleared only once a client has been added.
+- **The client list** (`serve-clients.json`) is changed under a file lock, through a uniquely named
+  temporary file, so `--revoke` and concurrent pairings never undo each other. If the file exists
+  but cannot be parsed, `serve`, pairing and `--revoke` refuse to run (and never overwrite it)
+  until you fix or move it; connections fail closed meanwhile. The same applies to `remote-tls.json`
+  on the client.
 - The key exchange is classical (X25519, P-256); the `ring` provider has no post-quantum groups.
 
 ### Threat model
@@ -270,6 +287,11 @@ What it protects against, assuming the pairing code was typed from the server's 
 - **Impostor servers** (DNS or routing tricks): the pinned fingerprint must match exactly.
 - **Man in the middle at pairing time**: the PAKE is bound to the certificate and the TLS session.
 - **Guessing the code**: 5 attempts, 10 minutes, one use, plus the per-address lockout.
+- **Exposing the port by accident**: only private addresses can be listened on without
+  `--allow-public` (see above).
+- **Idle-socket floods from one address**: pre-authentication connections are capped (4 per
+  address, 16 in total), cut off after 10 s and counted toward the lockout; paired clients are
+  counted apart and keep their own 64 slots.
 - **Unknown clients**: nothing runs, not even `hello`, before authentication.
 
 What it does **not** protect against:
@@ -279,6 +301,17 @@ What it does **not** protect against:
   `--revoke` it. Keep the file private, keep the disk encrypted, and revoke a lost laptop at once.
 - **Someone who sees the pairing code on your screen** (or shoulder-surfs it) within its 10 minutes
   and reaches the port before you do. Pair promptly, on a network you control.
+- **Anyone who can reach the port can deny pairing** by connecting enough times (the lockout and
+  caps limit the rate, they do not stop it), and a flood from at least four addresses can fill the
+  16 pre-authentication slots for a while. Clients already paired are unaffected once connected.
+  Addresses behind one NAT, proxy or `ssh -L` share one lockout bucket.
+- **Revocation does not reach into what already runs**: requests in flight finish, and detached
+  sessions and `run` jobs that a revoked client started keep running; stop them with
+  `harness remote stop` or locally.
+- **Traffic recorded today and decrypted by a future quantum computer** (classical key exchange),
+  which would reveal a token that stays valid until revoked; rotate by revoking and pairing again.
+  The `spake2` crate has not been independently audited.
+- The pairing code is printed to stdout; when `serve` runs as a service it lands in the journal.
 - **Exposure to the internet.** There is no CA and no revocation list for certificates, and a
   denial-of-service from many addresses is not prevented. Do not publish the port.
 - **A server whose state directory is stolen**: the private key lets an impostor pose as that

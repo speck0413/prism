@@ -267,11 +267,7 @@ fn an_expired_code_is_refused() {
     std::thread::sleep(std::time::Duration::from_millis(1600));
     let o = r.pair(&s.addr, &s.code.clone().unwrap(), "laptop");
     assert!(!o.status.success());
-    assert!(
-        text(&o).contains("no pairing code is active"),
-        "{}",
-        text(&o)
-    );
+    assert!(text(&o).contains("pairing failed"), "{}", text(&o));
     assert!(!r.server_clients().contains("laptop"));
 }
 
@@ -359,7 +355,7 @@ fn five_failed_authentications_lock_the_address_out() {
 #[test]
 fn a_wildcard_bind_is_refused_unless_allowed() {
     let r = Rig::new();
-    for l in ["0.0.0.0:0", "[::]:0"] {
+    for l in ["0.0.0.0:0", "[::]:0", "[::ffff:0.0.0.0]:0", "203.0.113.5:0"] {
         let o = r
             .command(&r.sstate(), &["serve", "--listen", l])
             .output()
@@ -403,13 +399,10 @@ fn a_client_that_never_paired_cannot_run_anything() {
     }
 }
 
-/// A raw TLS client that trusts any certificate (the test is about the server's own gate): with no
-/// authentication line, an rpc request gets no answer.
-#[test]
-fn the_server_answers_no_method_before_authentication() {
+/// A raw TLS client that trusts any certificate (the tests below are about the server's own gate).
+mod raw {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use std::io::Read;
     use std::sync::Arc;
 
     #[derive(Debug)]
@@ -449,27 +442,141 @@ fn the_server_answers_no_method_before_authentication() {
         }
     }
 
+    pub type Tls = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+
+    /// A TCP connection to `addr` that leaves from 127.0.0.2 (so the server sees another address
+    /// than for the harness client, which leaves from 127.0.0.1). `None` where the OS cannot.
+    pub fn from_other_address(addr: &str) -> Option<std::net::TcpStream> {
+        use std::os::fd::FromRawFd;
+        let dst: std::net::SocketAddrV4 = addr.parse().ok()?;
+        let sa = |ip: std::net::Ipv4Addr, port: u16| libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(ip).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        // SAFETY: plain socket calls on a descriptor owned here; on success it is handed to a
+        // TcpStream, which closes it.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                return None;
+            }
+            let (src, to) = (
+                sa("127.0.0.2".parse().unwrap(), 0),
+                sa(*dst.ip(), dst.port()),
+            );
+            if libc::bind(fd, (&raw const src).cast(), len) != 0
+                || libc::connect(fd, (&raw const to).cast(), len) != 0
+            {
+                libc::close(fd);
+                return None;
+            }
+            Some(std::net::TcpStream::from_raw_fd(fd))
+        }
+    }
+
+    pub fn connect(addr: &str) -> Tls {
+        connect_with(std::net::TcpStream::connect(addr).unwrap())
+    }
+
+    pub fn connect_with(sock: std::net::TcpStream) -> Tls {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Any))
+            .with_no_client_auth();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("harness").unwrap())
+                .unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        rustls::StreamOwned::new(conn, sock)
+    }
+}
+
+/// With no authentication line, an rpc request gets no answer.
+#[test]
+fn the_server_answers_no_method_before_authentication() {
+    use std::io::Read;
     let r = Rig::new();
     let s = r.serve("127.0.0.1:0", &[]);
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Any))
-        .with_no_client_auth();
-    let conn =
-        rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("harness").unwrap())
-            .unwrap();
-    let sock = std::net::TcpStream::connect(&s.addr).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .unwrap();
-    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let mut tls = raw::connect(&s.addr);
     let hello = r#"{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":1}}"#;
     writeln!(tls, "{hello}").unwrap();
     let mut got = String::new();
     let _ = tls.read_to_string(&mut got);
     assert!(!got.contains("\"result\""), "answered before auth: {got}");
-    assert!(got.contains("authentication required"), "{got}");
+    assert!(got.contains("authentication failed"), "{got}");
+}
+
+/// Strangers sending junk pairing lines neither use up the code's attempts nor learn anything
+/// about it. Five junk lines (from 127.0.0.2) lock their own address out; the real client, at
+/// 127.0.0.1, then pairs with the full five attempts still there.
+#[test]
+fn junk_pairing_lines_do_not_use_up_attempts() {
+    use std::io::Read;
+    let r = Rig::new();
+    let s = r.serve("127.0.0.1:0", &[]);
+    let code = s.code.clone().unwrap();
+    for junk in ["zz", "", &"ab".repeat(40), &"00".repeat(33), "0"] {
+        let Some(sock) = raw::from_other_address(&s.addr) else {
+            eprintln!("skipped: cannot bind 127.0.0.2 on this OS");
+            return;
+        };
+        let mut tls = raw::connect_with(sock);
+        writeln!(tls, r#"{{"auth":"pair","name":"x","msg":"{junk}"}}"#).unwrap();
+        let mut got = String::new();
+        let _ = tls.read_to_string(&mut got);
+        assert!(got.contains("pairing failed"), "{got}");
+        assert!(!got.contains("active") && !got.contains("expired"), "{got}");
+    }
+    let o = r.pair(&s.addr, &code, "laptop");
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+/// A slow human: the code is typed after the server's pre-authentication window has passed.
+#[test]
+fn pairing_works_when_the_code_is_typed_slowly() {
+    let r = Rig::new();
+    let s = r.serve("127.0.0.1:0", &[]);
+    let mut child = r
+        .command(&r.cstate(), &["remote", "pair", &s.addr, "--name", "slow"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(12));
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", s.code.clone().unwrap()).unwrap();
+    drop(stdin);
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+/// Idle sockets from one address (more than it may hold, so the extra ones are dropped; held open
+/// meanwhile) do not keep a client at another address from pairing.
+#[test]
+fn idle_connections_from_one_address_do_not_shut_out_another() {
+    let r = Rig::new();
+    let s = r.serve("127.0.0.1:0", &[]);
+    let mut idle = vec![];
+    for _ in 0..12 {
+        let Some(sock) = raw::from_other_address(&s.addr) else {
+            eprintln!("skipped: cannot bind 127.0.0.2 on this OS");
+            return;
+        };
+        idle.push(sock);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let o = r.pair(&s.addr, &s.code.clone().unwrap(), "laptop");
+    assert!(o.status.success(), "{}", text(&o));
+    drop(idle);
 }

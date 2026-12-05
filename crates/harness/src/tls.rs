@@ -50,7 +50,17 @@ const MAX_FAILS: u32 = 5;
 const LOCKOUT: Duration = Duration::from_secs(60);
 /// How long a connection may take to finish TLS and authenticate.
 const AUTH_WINDOW: Duration = Duration::from_secs(10);
+/// Authenticated connections open at once.
 const MAX_CONNECTIONS: usize = 64;
+/// Connections that have not authenticated yet: in total, and from one address.
+const MAX_PREAUTH: usize = 16;
+const MAX_PREAUTH_PER_IP: usize = 4;
+/// Addresses (IPv6: /64 networks) the failure limiter remembers.
+const MAX_TRACKED: usize = 4096;
+/// The only thing an unauthenticated peer is ever told: the same words whatever went wrong, so a
+/// refusal never reveals whether a code is active, a name exists or a token was close.
+const PAIR_FAILED: &str = "pairing failed";
+const AUTH_FAILED: &str = "authentication failed";
 /// The longest line accepted before authentication.
 const MAX_AUTH_LINE: u64 = 4096;
 const POLL: Duration = Duration::from_millis(20);
@@ -164,23 +174,72 @@ fn dir() -> PathBuf {
     harness_core::registry::state_dir()
 }
 
-/// Write a file only the owner can read, atomically (a private temp file, then a rename).
+/// Write a file only the owner can read, atomically: a private temp file with a name no other
+/// writer uses (created with `create_new`), then a rename.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp{}-{}", std::process::id(), hex(&random(8)?)));
+    let tmp = path.with_file_name(name);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut f = opts
         .open(&tmp)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    let done = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(anyhow::Error::from);
     drop(f);
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    let done = done.and_then(|()| {
+        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Run `f` holding an exclusive lock (`<file>.lock`, an OS file lock: released when the process
+/// dies), so that read-modify-write cycles of one state file never interleave, in this process or
+/// across processes.
+fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(name))
+        .with_context(|| format!("locking {}", path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    let out = f();
+    let _ = lock.unlock();
+    out
+}
+
+/// A JSON state file: absent is empty; present but unreadable or unparseable is an error, never
+/// silently replaced.
+fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| {
+            anyhow!(
+                "{} exists but cannot be parsed ({e}). Refusing to continue, so nothing is overwritten: fix or move the file",
+                path.display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(anyhow!("cannot read {}: {e}", path.display())),
+    }
 }
 
 struct Identity_ {
@@ -204,6 +263,18 @@ fn load_identity() -> Result<Identity_> {
         write_private(&key_file, key_pem.as_bytes())?;
         write_private(&cert_file, cert_pem.as_bytes())?;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is readable by other users (mode {:o}); run `chmod 600` on it, as ssh requires for its keys",
+                key_file.display(),
+                mode & 0o777
+            );
+        }
+    }
     Ok(Identity_ {
         cert: CertificateDer::from_pem_file(&cert_file)
             .with_context(|| format!("reading {}", cert_file.display()))?,
@@ -212,7 +283,7 @@ fn load_identity() -> Result<Identity_> {
     })
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct ClientRec {
     name: String,
     /// SHA-256 of the client's token, hex. The token itself is never stored here.
@@ -229,40 +300,60 @@ mod clients {
         dir().join("serve-clients.json")
     }
 
-    pub fn list() -> Vec<ClientRec> {
-        std::fs::read_to_string(file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// The list, or an error when the file exists and is damaged.
+    pub fn try_list() -> Result<Vec<ClientRec>> {
+        read_state(&file())
     }
 
-    fn save(all: &[ClientRec]) -> Result<()> {
-        write_private(&file(), serde_json::to_string_pretty(all)?.as_bytes())
+    /// For authentication: a damaged file authenticates nobody (fails closed).
+    pub fn list() -> Vec<ClientRec> {
+        try_list().unwrap_or_default()
+    }
+
+    pub fn has(name: &str) -> bool {
+        list().iter().any(|c| c.name == name)
     }
 
     pub fn add(name: &str, token: &str) -> Result<()> {
-        let mut all = list();
-        if all.iter().any(|c| c.name == name) {
-            bail!("a client named {name:?} is already paired; revoke it first or pair with another --name");
-        }
-        all.push(ClientRec {
-            name: name.to_string(),
-            token_sha256: sha256_hex(token.as_bytes()),
-            created: now_secs(),
-        });
-        save(&all)
+        add_in(&file(), name, token)
     }
 
     pub fn revoke(name: &str) -> Result<bool> {
-        let mut all = list();
-        let before = all.len();
-        all.retain(|c| c.name != name);
-        save(&all)?;
-        Ok(all.len() != before)
+        revoke_in(&file(), name)
+    }
+
+    pub(super) fn add_in(path: &Path, name: &str, token: &str) -> Result<()> {
+        locked(path, || {
+            let mut all: Vec<ClientRec> = read_state(path)?;
+            if all.iter().any(|c| c.name == name) {
+                bail!("a client named {name:?} is already paired; revoke it first or pair with another --name");
+            }
+            all.push(ClientRec {
+                name: name.to_string(),
+                token_sha256: sha256_hex(token.as_bytes()),
+                created: now_secs(),
+            });
+            write_private(path, serde_json::to_string_pretty(&all)?.as_bytes())
+        })
+    }
+
+    /// Whether a client was removed; the file is written only then.
+    pub(super) fn revoke_in(path: &Path, name: &str) -> Result<bool> {
+        locked(path, || {
+            let mut all: Vec<ClientRec> = read_state(path)?;
+            let before = all.len();
+            all.retain(|c| c.name != name);
+            if all.len() == before {
+                return Ok(false);
+            }
+            write_private(path, serde_json::to_string_pretty(&all)?.as_bytes())?;
+            Ok(true)
+        })
     }
 
     /// Whether `token` is the one paired for `name`. Both sides of the comparison are hashes of
-    /// fixed length, compared in constant time; an unknown name costs the same as a wrong token.
+    /// fixed length, compared in constant time; an unknown name is compared against a dummy hash,
+    /// so it costs the same as a wrong token.
     pub fn check(name: &str, token: &str) -> bool {
         let given = sha256_hex(token.as_bytes());
         let mut ok = false;
@@ -272,6 +363,9 @@ mod clients {
                 found = true;
                 ok = same(&c.token_sha256, &given);
             }
+        }
+        if !found {
+            let _ = same(&given, &given);
         }
         found && ok
     }
@@ -294,21 +388,20 @@ mod pins {
         dir().join("remote-tls.json")
     }
 
-    fn read() -> BTreeMap<String, Pinned> {
-        std::fs::read_to_string(file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    fn read() -> Result<BTreeMap<String, Pinned>> {
+        read_state(&file())
     }
 
     pub fn load(addr: &str) -> Option<Pinned> {
-        read().get(&addr.to_lowercase()).cloned()
+        read().ok()?.get(&addr.to_lowercase()).cloned()
     }
 
     pub fn save(addr: &str, p: Pinned) -> Result<()> {
-        let mut all = read();
-        all.insert(addr.to_lowercase(), p);
-        write_private(&file(), serde_json::to_string_pretty(&all)?.as_bytes())
+        locked(&file(), || {
+            let mut all = read()?;
+            all.insert(addr.to_lowercase(), p);
+            write_private(&file(), serde_json::to_string_pretty(&all)?.as_bytes())
+        })
     }
 }
 
@@ -550,7 +643,9 @@ fn read_json(r: &mut impl BufRead) -> Result<Value> {
 }
 
 fn send_json(w: &mut impl Write, v: &Value) -> Result<()> {
-    writeln!(w, "{v}")?;
+    let mut line = v.to_string().into_bytes();
+    line.push(b'\n');
+    w.write_all(&line)?;
     w.flush()?;
     Ok(())
 }
@@ -558,6 +653,8 @@ fn send_json(w: &mut impl Write, v: &Value) -> Result<()> {
 fn tcp(sock: &TcpStream) -> Result<()> {
     sock.set_nodelay(true).ok();
     sock.set_read_timeout(Some(POLL))?;
+    // A peer that stops reading must not pin a writer for ever.
+    sock.set_write_timeout(Some(Duration::from_secs(30)))?;
     Ok(())
 }
 
@@ -663,11 +760,8 @@ pub fn pair(addr: &str, name: Option<&str>) -> Result<()> {
     if !valid_name(&name) {
         bail!("a client name is 1 to 32 letters, digits, '-', '_' or '.', not {name:?}");
     }
-    let o = open(addr, None)?;
-    eprintln!(
-        "connected to {addr} (TLS 1.3); server certificate sha256 {}",
-        o.fingerprint
-    );
+    // The code is read before connecting: the server gives a connection only a few seconds to
+    // authenticate, and a person types slowly.
     eprint!("Pairing code shown by the server: ");
     std::io::stderr().flush().ok();
     let mut typed = String::new();
@@ -676,6 +770,11 @@ pub fn pair(addr: &str, name: Option<&str>) -> Result<()> {
     if code.len() != CODE_LEN {
         bail!("a pairing code is {CODE_LEN} characters, like ABCD-EFGH");
     }
+    let o = open(addr, None)?;
+    eprintln!(
+        "connected to {addr} (TLS 1.3); server certificate sha256 {}",
+        o.fingerprint
+    );
     let (id_a, id_b) = pake_identities(&name, &o.fingerprint, &o.exporter);
     let (state, msg) = Spake2::<Ed25519Group>::start_a(
         &Password::new(code.as_bytes()),
@@ -773,8 +872,18 @@ struct Limiter {
     fails: HashMap<IpAddr, (u32, Instant)>,
 }
 
+/// What the limiter counts by: IPv4-mapped addresses as IPv4, IPv6 by its /64 (one network hands
+/// out unlimited addresses).
+fn bucket(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        v4 => v4,
+    }
+}
+
 impl Limiter {
     fn blocked(&mut self, ip: IpAddr) -> bool {
+        let ip = bucket(ip);
         match self.fails.get(&ip) {
             Some((n, at)) if at.elapsed() < LOCKOUT => *n >= MAX_FAILS,
             Some(_) => {
@@ -786,8 +895,20 @@ impl Limiter {
     }
 
     fn fail(&mut self, ip: IpAddr) {
-        if self.fails.len() > 4096 {
+        let ip = bucket(ip);
+        if self.fails.len() >= MAX_TRACKED && !self.fails.contains_key(&ip) {
             self.fails.retain(|_, (_, at)| at.elapsed() < LOCKOUT);
+            if self.fails.len() >= MAX_TRACKED {
+                // Still full of live entries: forget the oldest.
+                if let Some(old) = self
+                    .fails
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| *k)
+                {
+                    self.fails.remove(&old);
+                }
+            }
         }
         let e = self.fails.entry(ip).or_insert((0, Instant::now()));
         if e.1.elapsed() >= LOCKOUT {
@@ -799,11 +920,112 @@ impl Limiter {
     }
 }
 
+/// Connections that have not authenticated yet, in total and per address, so idle sockets from one
+/// place cannot crowd out everybody else.
+#[derive(Default)]
+struct Admission {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl Admission {
+    fn enter(&mut self, ip: IpAddr, max_total: usize, max_ip: usize) -> bool {
+        let n = self.per_ip.entry(bucket(ip)).or_insert(0);
+        if self.total >= max_total || *n >= max_ip {
+            return false;
+        }
+        *n += 1;
+        self.total += 1;
+        true
+    }
+
+    fn leave(&mut self, ip: IpAddr) {
+        let key = bucket(ip);
+        if let Some(n) = self.per_ip.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_ip.remove(&key);
+            }
+            self.total -= 1;
+        }
+    }
+}
+
+/// A pre-authentication slot, given back when dropped (or when the connection authenticates).
+struct PreSlot {
+    server: Arc<Server>,
+    ip: IpAddr,
+    held: bool,
+}
+
+impl PreSlot {
+    fn enter(server: &Arc<Server>, ip: IpAddr) -> Option<Self> {
+        let ok = server
+            .pre
+            .lock()
+            .unwrap()
+            .enter(ip, MAX_PREAUTH, MAX_PREAUTH_PER_IP);
+        ok.then(|| Self {
+            server: server.clone(),
+            ip,
+            held: true,
+        })
+    }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.held) {
+            self.server.pre.lock().unwrap().leave(self.ip);
+        }
+    }
+}
+
+impl Drop for PreSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// An authenticated connection, counted until dropped (also when its thread panics).
+struct Live(Arc<Server>);
+
+impl Live {
+    fn enter(server: &Arc<Server>) -> Option<Self> {
+        let n = server.active.fetch_add(1, Ordering::SeqCst);
+        let guard = Self(server.clone());
+        (n < MAX_CONNECTIONS).then_some(guard)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Why a connection was turned away: `public` is all the peer is told, `detail` goes to the log.
+struct Refused {
+    public: &'static str,
+    detail: anyhow::Error,
+    /// Whether it counts toward the address lockout.
+    count: bool,
+}
+
+impl Refused {
+    fn new(public: &'static str, detail: impl Into<anyhow::Error>) -> Self {
+        Self {
+            public,
+            detail: detail.into(),
+            count: true,
+        }
+    }
+}
+
 struct Server {
     config: Arc<ServerConfig>,
     fingerprint: String,
     pairing: Mutex<Option<Pairing>>,
     limiter: Mutex<Limiter>,
+    pre: Mutex<Admission>,
     active: AtomicUsize,
     ttl: Duration,
 }
@@ -817,6 +1039,14 @@ impl Server {
             attempts_left: CODE_ATTEMPTS,
         });
         Ok(code)
+    }
+
+    /// The code if one could be tried now, without using up an attempt.
+    fn peek_code(&self) -> Option<String> {
+        let g = self.pairing.lock().unwrap();
+        g.as_ref()
+            .filter(|p| Instant::now() <= p.expires && p.attempts_left > 0)
+            .map(|p| p.code.clone())
     }
 
     /// Use up one attempt; the code if one may be tried now.
@@ -848,13 +1078,34 @@ pub struct ServeOptions {
     pub pair: bool,
 }
 
-/// Refuse a wildcard bind unless it was asked for by name.
+/// Addresses that are not the open internet: loopback, RFC 1918 private, CGNAT 100.64.0.0/10
+/// (tailnets), link-local, and IPv6 unique-local (fc00::/7). Expects a canonical address.
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Only private addresses may be listened on, unless `--allow-public` says otherwise. The address
+/// is canonicalised first, so `[::ffff:0.0.0.0]` is the wildcard it really is.
 fn check_listen(listen: &str, allow_public: bool) -> Result<SocketAddr> {
     let addr: SocketAddr = listen
         .parse()
         .map_err(|_| anyhow!("--listen takes ADDRESS:PORT with a numeric address, like 100.64.0.1:7443 or 127.0.0.1:7443, not {listen:?}"))?;
-    if addr.ip().is_unspecified() && !allow_public {
-        bail!("refusing to listen on {addr}: that is every network interface, public ones included. Listen on one private address (a tailnet address such as 100.x.y.z:7443, or 127.0.0.1) or, if you really mean it, add --allow-public");
+    let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    if !allow_public && !is_private_ip(addr.ip()) {
+        bail!("refusing to listen on {addr}: that is every network interface or a public address. Listen on one private address (loopback, a LAN address, a tailnet address such as 100.x.y.z:7443, or an IPv6 fc00::/7 address) or, if you really mean it, add --allow-public");
     }
     Ok(addr)
 }
@@ -863,7 +1114,7 @@ fn check_listen(listen: &str, allow_public: bool) -> Result<SocketAddr> {
 pub fn list_clients() -> Result<()> {
     let id = load_identity()?;
     println!("certificate sha256 {}", fingerprint(&id.cert));
-    let all = clients::list();
+    let all = clients::try_list()?;
     if all.is_empty() {
         println!("no paired clients");
     }
@@ -887,6 +1138,8 @@ pub fn revoke(name: &str) -> Result<()> {
 /// `harness serve`: listen, print the certificate fingerprint and a pairing code, answer clients.
 pub fn serve(opts: &ServeOptions) -> Result<()> {
     let addr = check_listen(&opts.listen, opts.allow_public)?;
+    // A damaged client list stops the server: it would otherwise look empty and be overwritten.
+    let paired = clients::try_list()?;
     let id = load_identity()?;
     let ttl = std::env::var("HARNESS_PAIR_TTL_SECS")
         .ok()
@@ -897,6 +1150,7 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
         fingerprint: fingerprint(&id.cert),
         pairing: Mutex::new(None),
         limiter: Mutex::new(Limiter::default()),
+        pre: Mutex::new(Admission::default()),
         active: AtomicUsize::new(0),
         ttl,
     });
@@ -915,7 +1169,7 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
         );
         Ok(())
     }
-    if opts.pair || clients::list().is_empty() {
+    if opts.pair || paired.is_empty() {
         announce(&server)?;
     } else {
         println!("no pairing code is active; press Enter here, or restart with --pair, to get one");
@@ -931,33 +1185,37 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
     for sock in listener.incoming() {
         let Ok(sock) = sock else { continue };
         let Ok(peer) = sock.peer_addr() else { continue };
-        if server.limiter.lock().unwrap().blocked(peer.ip())
-            || server.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS
-        {
+        let ip = peer.ip();
+        if server.limiter.lock().unwrap().blocked(ip) {
             continue;
         }
+        let Some(slot) = PreSlot::enter(&server, ip) else {
+            continue;
+        };
         let server = server.clone();
-        server.active.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&server, sock, peer.ip()) {
-                eprintln!("connection from {}: {e:#}", peer.ip());
+            if let Err(e) = handle(&server, sock, ip, slot) {
+                eprintln!("connection from {ip}: {e:#}");
             }
-            server.active.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
 }
 
-fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr) -> Result<()> {
+fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr, mut slot: PreSlot) -> Result<()> {
     tcp(&sock)?;
+    // One deadline covers the TLS handshake and authentication.
+    let gate = Gate::new();
     let mut conn = ServerConnection::new(server.config.clone())?;
     let mut hs_sock = sock.try_clone()?;
-    handshake(&mut conn, &mut hs_sock, Instant::now() + AUTH_WINDOW)?;
+    if let Err(e) = handshake(&mut conn, &mut hs_sock, gate.until) {
+        server.fail(ip);
+        return Err(e);
+    }
     let exporter = conn
         .export_keying_material([0u8; 32], EXPORTER_LABEL, None)
         .map_err(|e| anyhow!("{e}"))?
         .to_vec();
-    let gate = Gate::new();
     let (mut reader, mut writer, mut close) = pipe(
         StreamOwned::new(conn, sock.try_clone()?),
         sock,
@@ -971,12 +1229,19 @@ fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr) -> Result<()> {
             close();
             return Ok(());
         }
-        Err(e) => {
-            server.fail(ip);
-            let _ = send_json(&mut writer, &json!({ "ok": false, "error": e.to_string() }));
+        Err(r) => {
+            if r.count {
+                server.fail(ip);
+            }
+            let _ = send_json(&mut writer, &json!({ "ok": false, "error": r.public }));
             close();
-            return Err(e);
+            return Err(r.detail);
         }
+    };
+    slot.release();
+    let Some(_live) = Live::enter(server) else {
+        close();
+        bail!("too many open connections");
     };
     gate.open.store(true, Ordering::SeqCst);
     // End the connection when the client is revoked (or re-paired) while it is open.
@@ -1008,34 +1273,35 @@ fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr) -> Result<()> {
 }
 
 /// The first line of a connection. `Ok(Some(name))`: a client authenticated, go on with rpc.
-/// `Ok(None)`: a pairing finished and the connection is done. `Err`: refused (counts as a failure).
+/// `Ok(None)`: a pairing finished and the connection is done. `Err`: refused.
 fn authenticate<S: Read + Write>(
     server: &Server,
     reader: &mut BufReader<PipeReader<S>>,
     writer: &mut PipeWriter<S>,
     first: Result<Value>,
     exporter: &[u8],
-) -> Result<Option<String>> {
-    let first = first?;
+) -> Result<Option<String>, Refused> {
+    let first = first.map_err(|e| Refused::new(AUTH_FAILED, e))?;
     let name = first["name"].as_str().unwrap_or("");
     if !valid_name(name) {
-        bail!("authentication required");
+        return Err(Refused::new(AUTH_FAILED, anyhow!("no valid client name")));
     }
     match first["auth"].as_str() {
         Some("token") => {
             let token = first["token"].as_str().unwrap_or("");
             if clients::check(name, token) {
-                send_json(writer, &json!({ "ok": true }))?;
+                send_json(writer, &json!({ "ok": true }))
+                    .map_err(|e| Refused::new(AUTH_FAILED, e))?;
                 Ok(Some(name.to_string()))
             } else {
-                bail!("authentication failed")
+                Err(Refused::new(AUTH_FAILED, anyhow!("wrong name or token")))
             }
         }
         Some("pair") => {
             pair_server(server, reader, writer, &first, name, exporter)?;
             Ok(None)
         }
-        _ => bail!("authentication required"),
+        _ => Err(Refused::new(AUTH_FAILED, anyhow!("no auth method"))),
     }
 }
 
@@ -1046,39 +1312,58 @@ fn pair_server<S: Read + Write>(
     first: &Value,
     name: &str,
     exporter: &[u8],
-) -> Result<()> {
-    let Some(code) = server.take_attempt() else {
-        bail!("no pairing code is active (none was issued, it expired, or it ran out of attempts)");
-    };
+) -> Result<(), Refused> {
+    let no = |why: &str| Refused::new(PAIR_FAILED, anyhow!("{why}"));
+    // Everything that costs nothing is checked before an attempt is used up: a junk message from a
+    // stranger must not burn the code.
     let msg = first["msg"]
         .as_str()
         .and_then(unhex)
-        .ok_or_else(|| anyhow!("bad pairing message"))?;
+        .filter(|m| m.len() == 33)
+        .ok_or_else(|| no("bad pairing message"))?;
+    let code = server.peek_code().ok_or_else(|| {
+        no("no pairing code is active (none issued, expired, or out of attempts)")
+    })?;
+    if clients::has(name) {
+        return Err(no("a client with that name is already paired"));
+    }
     let (id_a, id_b) = pake_identities(name, &server.fingerprint, exporter);
     let (state, mine) = Spake2::<Ed25519Group>::start_b(
         &Password::new(code.as_bytes()),
         &Identity::new(&id_a),
         &Identity::new(&id_b),
     );
-    let key = state
-        .finish(&msg)
-        .map_err(|_| anyhow!("bad pairing message"))?;
+    let key = state.finish(&msg).map_err(|_| no("bad pairing message"))?;
+    // A well-formed attempt: now it costs one.
+    match server.take_attempt() {
+        Some(c) if same(&c, &code) => {}
+        _ => return Err(no("the pairing code changed or ran out of attempts")),
+    }
     send_json(
         writer,
         &json!({ "msg": hex(&mine), "confirm": hex(&tag(&key, b"harness server confirm")) }),
-    )?;
-    let reply = read_json(reader).map_err(|_| anyhow!("pairing code was wrong"))?;
+    )
+    .map_err(|e| Refused::new(PAIR_FAILED, e))?;
+    let reply = read_json(reader).map_err(|e| {
+        // A client that went quiet mid-pairing is slow, not guessing.
+        let slow = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|x| x.kind() == std::io::ErrorKind::TimedOut);
+        let mut r = Refused::new(PAIR_FAILED, e);
+        r.count = !slow;
+        r
+    })?;
     let confirm = reply["confirm"]
         .as_str()
         .and_then(unhex)
         .unwrap_or_default();
     if !tag_ok(&key, b"harness client confirm", &confirm) {
-        bail!("pairing code was wrong");
+        return Err(no("pairing code was wrong"));
     }
-    // The code is spent whatever happens next.
+    clients::add(name, &token_from_key(&key)).map_err(|e| Refused::new(PAIR_FAILED, e))?;
+    // The code is spent once it has paired a client.
     *server.pairing.lock().unwrap() = None;
-    clients::add(name, &token_from_key(&key))?;
-    send_json(writer, &json!({ "ok": true }))?;
+    send_json(writer, &json!({ "ok": true })).map_err(|e| Refused::new(PAIR_FAILED, e))?;
     println!("paired client {name}");
     Ok(())
 }
@@ -1100,13 +1385,167 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_binds_need_allow_public() {
-        assert!(check_listen("0.0.0.0:7443", false).is_err());
-        assert!(check_listen("[::]:7443", false).is_err());
-        assert!(check_listen("0.0.0.0:7443", true).is_ok());
-        assert!(check_listen("127.0.0.1:7443", false).is_ok());
-        assert!(check_listen("100.64.1.2:7443", false).is_ok());
-        assert!(check_listen("localhost:7443", false).is_err());
+    fn listen_addresses_are_private_unless_allow_public() {
+        for ok in [
+            "127.0.0.1:7443",
+            "[::1]:7443",
+            "[::ffff:127.0.0.1]:7443",
+            "10.1.2.3:7443",
+            "172.16.0.9:7443",
+            "192.168.68.71:7443",
+            "100.64.1.2:7443",
+            "100.127.255.254:7443",
+            "169.254.1.1:7443",
+            "[fe80::1]:7443",
+            "[fd00::1]:7443",
+            "[fc12::1]:7443",
+        ] {
+            assert!(check_listen(ok, false).is_ok(), "{ok} should be allowed");
+        }
+        for bad in [
+            "0.0.0.0:7443",
+            "[::]:7443",
+            "[::ffff:0.0.0.0]:7443",
+            "[::ffff:8.8.8.8]:7443",
+            "8.8.8.8:7443",
+            "203.0.113.5:7443",
+            "100.63.255.255:7443",
+            "100.128.0.1:7443",
+            "172.32.0.1:7443",
+            "[2001:db8::1]:7443",
+            "[fe00::1]:7443",
+            "localhost:7443",
+        ] {
+            assert!(check_listen(bad, false).is_err(), "{bad} should be refused");
+        }
+        for any in ["0.0.0.0:7443", "[::ffff:0.0.0.0]:7443", "8.8.8.8:7443"] {
+            assert!(check_listen(any, true).is_ok(), "{any} with --allow-public");
+        }
+        assert_eq!(
+            check_listen("[::ffff:127.0.0.1]:1", false).unwrap().ip(),
+            "127.0.0.1".parse::<IpAddr>().unwrap(),
+            "the address is canonicalised"
+        );
+    }
+
+    #[test]
+    fn preauth_slots_are_capped_per_address_and_in_total() {
+        let mut a = Admission::default();
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        for _ in 0..MAX_PREAUTH_PER_IP {
+            assert!(a.enter(ip, MAX_PREAUTH, MAX_PREAUTH_PER_IP));
+        }
+        assert!(!a.enter(ip, MAX_PREAUTH, MAX_PREAUTH_PER_IP), "per address");
+        assert!(
+            a.enter(other, MAX_PREAUTH, MAX_PREAUTH_PER_IP),
+            "another address is not shut out"
+        );
+        a.leave(ip);
+        assert!(
+            a.enter(ip, MAX_PREAUTH, MAX_PREAUTH_PER_IP),
+            "a slot given back is reusable"
+        );
+        // The global cap: filled by many addresses (the residual risk: it takes at least
+        // MAX_PREAUTH / MAX_PREAUTH_PER_IP distinct source addresses).
+        let mut full = Admission::default();
+        for i in 0..MAX_PREAUTH {
+            let ip: IpAddr = format!("10.1.{}.1", i / MAX_PREAUTH_PER_IP)
+                .parse()
+                .unwrap();
+            assert!(full.enter(ip, MAX_PREAUTH, MAX_PREAUTH_PER_IP));
+        }
+        assert!(!full.enter("10.9.9.9".parse().unwrap(), MAX_PREAUTH, MAX_PREAUTH_PER_IP));
+    }
+
+    #[test]
+    fn ipv6_is_limited_by_network_and_the_limiter_is_bounded() {
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let mut l = Limiter::default();
+        for _ in 0..MAX_FAILS {
+            l.fail(a);
+        }
+        assert!(l.blocked(b), "one /64 shares a bucket");
+        let mut l = Limiter::default();
+        for i in 0..(MAX_TRACKED as u32 + 50) {
+            l.fail(IpAddr::from(std::net::Ipv4Addr::from(i + 0x0a00_0000)));
+        }
+        assert!(l.fails.len() <= MAX_TRACKED);
+    }
+
+    fn state_file() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("serve-clients.json");
+        (d, f)
+    }
+
+    #[test]
+    fn concurrent_adds_and_revokes_lose_nothing() {
+        let (_d, f) = state_file();
+        for i in 0..20 {
+            clients::add_in(&f, &format!("old{i}"), "t").unwrap();
+        }
+        let mut threads = vec![];
+        for i in 0..20 {
+            let g = f.clone();
+            threads.push(std::thread::spawn(move || {
+                clients::add_in(&g, &format!("new{i}"), "t").unwrap();
+            }));
+            let f = f.clone();
+            threads.push(std::thread::spawn(move || {
+                // The even ones are really revoked, the odd ones do not exist.
+                let name = if i % 2 == 0 {
+                    format!("old{i}")
+                } else {
+                    format!("none{i}")
+                };
+                assert_eq!(clients::revoke_in(&f, &name).unwrap(), i % 2 == 0);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let all: Vec<ClientRec> = read_state(&f).unwrap();
+        let mut names: Vec<_> = all.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        let mut want: Vec<_> = (0..20).map(|i| format!("new{i}")).collect();
+        want.extend((0..20).filter(|i| i % 2 == 1).map(|i| format!("old{i}")));
+        want.sort();
+        assert_eq!(names, want);
+        let leftovers: Vec<_> = std::fs::read_dir(f.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_corrupt_client_file_is_never_overwritten() {
+        let (_d, f) = state_file();
+        std::fs::write(&f, "{ not json").unwrap();
+        for e in [
+            clients::add_in(&f, "a", "t").unwrap_err(),
+            clients::revoke_in(&f, "a").unwrap_err(),
+            read_state::<Vec<ClientRec>>(&f).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("cannot be parsed"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn revoking_an_unknown_name_does_not_write() {
+        let (_d, f) = state_file();
+        assert!(!clients::revoke_in(&f, "nobody").unwrap());
+        assert!(!f.exists(), "nothing to save, nothing saved");
+        clients::add_in(&f, "a", "t").unwrap();
+        let before = std::fs::read_to_string(&f).unwrap();
+        assert!(!clients::revoke_in(&f, "b").unwrap());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), before);
+        assert!(clients::revoke_in(&f, "a").unwrap());
     }
 
     #[test]
@@ -1151,6 +1590,7 @@ mod tests {
             fingerprint: String::new(),
             pairing: Mutex::new(None),
             limiter: Mutex::new(Limiter::default()),
+            pre: Mutex::new(Admission::default()),
             active: AtomicUsize::new(0),
             ttl: Duration::from_secs(60),
         };

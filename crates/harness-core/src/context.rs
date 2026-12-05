@@ -477,6 +477,14 @@ fn msg(ws: &Workspace, key: &str, vars: &[(&str, &str)]) -> String {
 /// Make `harness` resolve to this binary for the processes started from here on.
 pub fn expose_binary_on_path() -> Result<()> {
     if let Some(dir) = std::env::current_exe()?.parent() {
+        // Once is enough: a long-lived `harness serve` calls this for every request.
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        if std::env::split_paths(&current)
+            .next()
+            .is_some_and(|first| first == dir)
+        {
+            return Ok(());
+        }
         let mut paths = vec![dir.to_path_buf()];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
