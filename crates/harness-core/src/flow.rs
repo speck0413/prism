@@ -4,11 +4,12 @@ use crate::agents::{self, Agent};
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
+use crate::milestone::{self, Group, Review};
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
 use crate::thread::{self, Kind as Tk};
 use crate::trust;
-use crate::workflow::{self, Expect, Kind, State, Workflow};
+use crate::workflow::{self, Expect, Kind, Scope, Session, State, Workflow};
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -153,6 +154,14 @@ struct Run<'a> {
     task: Task,
     /// Hashes of the files a `freeze` state recorded (the tests red wrote).
     frozen: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// Set when the run is a group review rather than one task's walk.
+    group: Option<GroupCtx>,
+}
+
+/// What a group review's prompt is built from.
+struct GroupCtx {
+    group: Group,
+    base: Option<String>,
 }
 
 /// Run one task from its current state until it is done, blocked or waiting for a human.
@@ -195,7 +204,9 @@ pub fn run_task(
         agents: agents::list(ws)?,
         task,
         frozen: Default::default(),
+        group: None,
     };
+    milestone::start(ws, &run.task)?;
     run.walk(start, log)
 }
 
@@ -246,7 +257,7 @@ impl Run<'_> {
                     if let Some(patterns) = &st.freeze {
                         *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
                     }
-                    if idx + 1 == self.wf.states.len() {
+                    if idx + 1 == self.wf.task_len() {
                         move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
                         return Ok(Outcome::Done);
                     }
@@ -351,16 +362,34 @@ impl Run<'_> {
                 .iter()
                 .find(|a| a.name == name)
                 .with_context(|| format!("unknown agent {name}"))?;
+            // A retry resumes the state's own session; `session = "continue"` starts from the
+            // previous state's.
+            let resume = sessions.get(&st.id).cloned().or_else(|| {
+                let prev = self.wf.index(&st.id)?.checked_sub(1)?;
+                (st.session == Session::Continue)
+                    .then(|| sessions.get(&self.wf.states[prev].id).cloned())
+                    .flatten()
+            });
+            let ui_cmd = st.ui_check.as_ref().filter(|_| self.task.ui);
+            let mut extra_allow: Vec<String> = [&st.check, &st.precheck, &ui_cmd.cloned()]
+                .into_iter()
+                .flatten()
+                // The agent may run exactly the commands that judge it, nothing broader.
+                .map(|c| format!("Bash({c}:*)"))
+                .collect();
+            if self.group.is_some() {
+                extra_allow.extend(
+                    ["harness task add", "harness task move", "harness design"]
+                        .map(|c| format!("Bash({c}:*)")),
+                );
+            }
+            #[allow(clippy::needless_update)] // keeps compiling when `Call` grows a field
             let call = Call {
                 prompt: self.prompt(st, feedback),
-                // The agent may run exactly the commands that judge it, nothing broader.
-                extra_allow: [&st.check, &st.precheck]
-                    .into_iter()
-                    .flatten()
-                    .map(|c| format!("Bash({c}:*)"))
-                    .collect(),
+                extra_allow,
                 agent: Some(agent.clone()),
-                resume: sessions.get(&st.id).cloned(),
+                model: self.model_override(&agent.name),
+                resume,
                 meta: Meta {
                     task: Some(format!("{:04}", self.task.id)),
                     state: Some(st.id.clone()),
@@ -450,7 +479,9 @@ impl Run<'_> {
             }
         }
         let Some(cmd) = &st.check else {
-            return Ok(Step::Pass(note));
+            return Ok(self
+                .ui_gate(st, attempt, &note)?
+                .unwrap_or(Step::Pass(note)));
         };
         // The agent may have changed `[checks]` or the workflow while it worked.
         if let Err(why) = self.setup.gates.verify(self.ws) {
@@ -483,6 +514,9 @@ impl Run<'_> {
         let result = run_check(self.ws, cmd, &log, timeout)?;
         self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
         if check_ok(st.expect, result) {
+            if let Some(fail) = self.ui_gate(st, attempt, &note)? {
+                return Ok(fail);
+            }
             return match flagged {
                 Some(n) if st.signal_fails => Ok(Step::Fail(format!("The agent reported: {n}"))),
                 _ => Ok(Step::Pass(note)),
@@ -491,6 +525,43 @@ impl Run<'_> {
         Ok(Step::Fail(check_feedback(
             self.ws, "check", cmd, st.expect, result, &log, &note,
         )))
+    }
+
+    /// `[flow] red_model` / `redteam_model` for the roles they name.
+    fn model_override(&self, agent: &str) -> Option<String> {
+        let f = &self.setup.config.flow;
+        let m = match agent {
+            "tdd-red" => &f.red_model,
+            "red-team" | "milestone-red-team" => &f.redteam_model,
+            _ => return None,
+        };
+        (!m.is_empty()).then(|| m.clone())
+    }
+
+    /// The ui check, for a task marked `ui: true`; `Some(Step::Fail)` when it fails.
+    fn ui_gate(&self, st: &State, attempt: u32, note: &str) -> Result<Option<Step>> {
+        let (true, Some(cmd)) = (self.task.ui, &st.ui_check) else {
+            return Ok(None);
+        };
+        let log = self
+            .ws
+            .checks_dir()
+            .join(format!("{:04}-{}-{attempt}-ui.log", self.task.id, st.id));
+        let timeout = Duration::from_secs(st.timeout);
+        let result = run_check(self.ws, cmd, &log, timeout)?;
+        self.record_check(st, attempt, "ui check", cmd, Expect::Pass, result, &log);
+        if check_ok(Expect::Pass, result) {
+            return Ok(None);
+        }
+        Ok(Some(Step::Fail(check_feedback(
+            self.ws,
+            "ui check",
+            cmd,
+            Expect::Pass,
+            result,
+            &log,
+            note,
+        ))))
     }
 
     /// A `check` thread entry: the exit code, the log's path and its last lines.
@@ -548,15 +619,70 @@ impl Run<'_> {
 
     fn prompt(&self, st: &State, feedback: &str) -> String {
         let t = &self.task;
-        let mut p = format!(
-            "Task {:04}: {}\n{}\n\nState: {}\n",
-            t.id, t.title, t.body, st.id
-        );
+        let mut p = match &self.group {
+            Some(g) => self.group_prompt(g, st),
+            None => String::new(),
+        };
+        if p.is_empty() {
+            p = format!(
+                "Task {:04}: {}\n{}\n\nState: {}\n",
+                t.id, t.title, t.body, st.id
+            );
+            if t.ui {
+                p.push_str(&format!(
+                    "\nUI task. Rules to follow (the full guide: `harness ctx load design:ui`):\n{}\n",
+                    crate::context::ui_card(self.ws).trim_end()
+                ));
+            }
+        }
         if let Some(check) = &st.check {
             p.push_str(&format!("Check: {check}\n"));
         }
         if !feedback.is_empty() {
             p.push_str(&format!("\nFeedback from the last attempt:\n{feedback}\n"));
+        }
+        p
+    }
+
+    /// The review prompt of a group: its tasks, the base commit, the level and the flags for fix
+    /// tasks. The state's own `Check:` line is added by the caller.
+    fn group_prompt(&self, g: &GroupCtx, st: &State) -> String {
+        let group = &g.group;
+        let mut p = format!(
+            "Review group {}: {} task(s). Review: {}. UI: {}.\nState: {}\n",
+            group.key,
+            group.tasks.len(),
+            group.level().word(),
+            if group.ui() { "yes" } else { "no" },
+            st.id
+        );
+        match &g.base {
+            Some(b) => p.push_str(&format!(
+                "Base commit: {b}. Changes since the group began: `git diff {b}` (and `git status` for new files).\n"
+            )),
+            None => p.push_str("No git base was recorded: read the tasks' files directly.\n"),
+        }
+        let first = &group.tasks[0];
+        let flags = if group.tasks.iter().any(|t| t.review_group.is_some()) {
+            match &first.milestone {
+                Some(m) => format!("--milestone {m} --review-group {}", group.key),
+                None => format!("--review-group {}", group.key),
+            }
+        } else {
+            format!("--milestone {}", group.key)
+        };
+        p.push_str(&format!("Fix task flags: {flags}\n\nTasks:\n"));
+        for t in &group.tasks {
+            p.push_str(&format!("- {:04} {} ({})\n", t.id, t.title, t.workflow));
+            if !t.body.is_empty() {
+                p.push_str(&format!("{}\n", t.body));
+            }
+        }
+        if group.ui() {
+            p.push_str(&format!(
+                "\nUI rules (the full guide: `harness ctx load design:ui`):\n{}\n",
+                crate::context::ui_card(self.ws).trim_end()
+            ));
         }
         p
     }
@@ -590,12 +716,156 @@ fn check_feedback(
     )
 }
 
-/// Run every unfinished task in id order; stop at the first blocked or human-gated one.
-pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Result<()> {
-    for t in tasks::list(ws)? {
-        if t.state == DONE {
+/// What a group's review decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReviewOutcome {
+    Reviewed,
+    /// The review asked for changes and the group has tasks to do again.
+    Reopened,
+    Blocked(String),
+    RateLimited,
+}
+
+/// The next group whose review is due, or a group whose review is stuck.
+enum Next {
+    Review(Group, String),
+    Stuck(String, String),
+}
+
+/// A group is due when all its tasks are done, its level is not `none`, one of its tasks'
+/// workflows has a milestone-scoped state, and it has not passed review yet.
+fn next_review(ws: &Workspace, setup: &Setup) -> Result<Option<Next>> {
+    let kinds = setup.ext.step_kinds();
+    for group in milestone::groups(&tasks::list(ws)?) {
+        if !group.done() || group.level() == Review::None {
             continue;
         }
+        let record = milestone::load(ws, &group.key);
+        if record.reviewed {
+            continue;
+        }
+        let mut wf_name = None;
+        for t in &group.tasks {
+            if workflow::load(ws, &t.workflow, &kinds)?
+                .group_state()
+                .is_some()
+            {
+                wf_name = Some(t.workflow.clone());
+                break;
+            }
+        }
+        let Some(wf_name) = wf_name else { continue };
+        if let Some(note) = record.blocked {
+            return Ok(Some(Next::Stuck(group.key, note)));
+        }
+        return Ok(Some(Next::Review(group, wf_name)));
+    }
+    Ok(None)
+}
+
+/// Run one review of a group (the milestone-scoped state of `wf_name`): one agent call that sees
+/// the group's tasks and the diff since its first task started. A `changes_needed` reply with
+/// tasks created or reopened by the agent sends the group back to work; the review runs again
+/// when they are done, up to the state's `max_attempts` rounds.
+pub fn run_review(
+    ws: &Workspace,
+    setup: &Setup,
+    group: &Group,
+    wf_name: &str,
+    log: &mut dyn FnMut(&str),
+) -> Result<ReviewOutcome> {
+    let wf = workflow::load(ws, wf_name, &setup.ext.step_kinds())?;
+    let st = wf
+        .group_state()
+        .cloned()
+        .with_context(|| format!("workflow {wf_name} has no milestone state"))?;
+    let mut record = milestone::load(ws, &group.key);
+    let attempt = record.rounds + 1;
+    let blocked = |record: &mut milestone::Record, note: String| -> Result<ReviewOutcome> {
+        record.blocked = Some(note.clone());
+        milestone::save(ws, &group.key, record)?;
+        Ok(ReviewOutcome::Blocked(note))
+    };
+    if attempt > st.max_attempts {
+        let note = format!("the review asked for changes {} times", record.rounds);
+        return blocked(&mut record, note);
+    }
+    let run = Run {
+        ws,
+        setup,
+        wf,
+        agents: agents::list(ws)?,
+        task: group.carrier().clone(),
+        frozen: Default::default(),
+        group: Some(GroupCtx {
+            group: group.clone(),
+            base: record.base.clone(),
+        }),
+    };
+    log(&format!("review of {}: attempt {attempt}", group.key));
+    match run.attempt(&st, attempt, "", &mut HashMap::new())? {
+        Step::Pass(_) => {
+            record.reviewed = true;
+            milestone::save(ws, &group.key, &record)?;
+            log(&format!("review of {} passed", group.key));
+            Ok(ReviewOutcome::Reviewed)
+        }
+        Step::Fail(text) => {
+            record.rounds += 1;
+            let open = milestone::groups(&tasks::list(ws)?)
+                .into_iter()
+                .find(|g| g.key == group.key)
+                .map_or(0, |g| g.tasks.iter().filter(|t| t.state != DONE).count());
+            if open == 0 {
+                let first = text.lines().next().unwrap_or_default();
+                let note = format!("changes needed but no fix task was created ({first})");
+                return blocked(&mut record, note);
+            }
+            milestone::save(ws, &group.key, &record)?;
+            log(&format!(
+                "review of {}: changes needed; {open} task(s) to do",
+                group.key
+            ));
+            Ok(ReviewOutcome::Reopened)
+        }
+        Step::Blocked(note) => blocked(&mut record, note),
+        Step::RateLimited(_) => Ok(ReviewOutcome::RateLimited),
+    }
+}
+
+/// Run every unfinished task in id order; stop at the first blocked or human-gated one. When the
+/// last task of a review group is done, its review runs before the next task.
+pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Result<()> {
+    loop {
+        match next_review(ws, setup)? {
+            Some(Next::Stuck(key, note)) => {
+                log(&format!("stopped: review of {key} is blocked: {note}"));
+                return Ok(());
+            }
+            Some(Next::Review(group, wf)) => match run_review(ws, setup, &group, &wf, log)? {
+                ReviewOutcome::Reviewed | ReviewOutcome::Reopened => continue,
+                ReviewOutcome::Blocked(note) => {
+                    log(&format!(
+                        "stopped: review of {} is blocked: {note}",
+                        group.key
+                    ));
+                    return Ok(());
+                }
+                ReviewOutcome::RateLimited => {
+                    log(&format!(
+                        "stopped: rate limited in the review of {}",
+                        group.key
+                    ));
+                    return Ok(());
+                }
+            },
+            None => {}
+        }
+        let all = tasks::list(ws)?;
+        let Some(t) = all.iter().find(|t| t.state != DONE) else {
+            log("all tasks done");
+            return Ok(());
+        };
         if t.state == BLOCKED {
             log(&format!("stopped: task {} is blocked", t.id));
             return Ok(());
@@ -605,8 +875,6 @@ pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Resu
             return Ok(());
         }
     }
-    log("all tasks done");
-    Ok(())
 }
 
 fn human_state(ws: &Workspace, ext: &Extensions, id: u32) -> Result<(Task, Workflow, usize)> {
@@ -621,7 +889,11 @@ fn human_state(ws: &Workspace, ext: &Extensions, id: u32) -> Result<(Task, Workf
 /// Move a task waiting in a human state on to the next state, or to done.
 pub fn approve(ws: &Workspace, ext: &Extensions, id: u32, note: &str) -> Result<Task> {
     let (_, wf, i) = human_state(ws, ext, id)?;
-    let to = wf.states.get(i + 1).map_or(DONE, |s| s.id.as_str());
+    let to = wf
+        .states
+        .get(i + 1)
+        .filter(|s| s.scope == Scope::Task)
+        .map_or(DONE, |s| s.id.as_str());
     move_task(ws, ext, id, to, note)
 }
 

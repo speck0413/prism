@@ -376,7 +376,40 @@ impl Env {
         let text = std::fs::read_to_string(&cfg).unwrap();
         let text = text.replace("npx playwright test --list", "true");
         std::fs::write(&cfg, text.replace("npx playwright test", e2e)).unwrap();
+        // The older flow tests drive the per-task red team and the approval gate: that is `full`.
+        let wfs = env.workspace().join(".harness/workflows");
+        std::fs::copy(wfs.join("full.toml"), wfs.join("standard.toml")).unwrap();
         env
+    }
+
+    /// Like `flow`, but with the shipped tiers untouched (quick, standard, full).
+    fn tiers(e2e: &str) -> Self {
+        let mut env = Self::new();
+        env.bin = "fake-flow";
+        env.init_plain();
+        let cfg = env.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let text = text.replace("npx playwright test --list", "true");
+        std::fs::write(&cfg, text.replace("npx playwright test", e2e)).unwrap();
+        env
+    }
+
+    /// A git repository in the workspace with one commit; returns its HEAD.
+    fn git_init(&self) -> String {
+        let ws = self.workspace();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&ws)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["rev-parse", "HEAD"])
     }
 
     /// Set `key` under `[checks]` in the workspace's harness.toml (replacing the default).
@@ -983,7 +1016,7 @@ fn task_commands_keep_markdown_files_with_history() {
         .workspace()
         .join(".harness/tasks/0001-add-a-login-form.md");
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains("id: 0001\ntitle: Add a login: form\nstate: todo\nworkflow: tdd"));
+    assert!(text.contains("id: 0001\ntitle: Add a login: form\nstate: todo\nworkflow: standard"));
     assert!(text.contains("User can sign in."));
 
     env.ok(&["task", "move", "1", "red", "--note", "go"]);
@@ -1029,7 +1062,10 @@ fn init_writes_default_workflow_agents_and_e2e_check() {
     ] {
         let text = std::fs::read_to_string(h.join(format!("agents/{name}.md"))).unwrap();
         let body = text.split("---\n").nth(2).unwrap().trim();
-        assert!(body.lines().count() <= 8, "{name} is too long");
+        assert!(
+            body.lines().count() <= if name == "planner" { 12 } else { 8 },
+            "{name} is too long"
+        );
         let last = if ["tdd-red", "implementer", "red-team"].contains(&name) {
             assert!(body.contains("Block only when a requirement is too ambiguous to test."));
             "End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>"
@@ -5408,4 +5444,667 @@ fn run_now_starts_a_flow_run_and_returns_before_it_ends() {
     assert_eq!(env.calls(), 3);
     let out = std::fs::read_to_string(log).unwrap();
     assert!(out.contains("waiting for approval"), "{out}");
+}
+
+// ---- flow tiers, session continue, review groups, UI gates ----
+
+fn dispatch_tags(env: &Env) -> Vec<String> {
+    dispatch_records(env)
+        .iter()
+        .map(|r| {
+            format!(
+                "{}/{}",
+                r["task"].as_str().unwrap(),
+                r["agent"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// A workflow whose per-task state is cheap and whose review state runs once per group.
+fn group_workflow(env: &Env) {
+    std::fs::write(
+        env.workspace().join(".harness/workflows/g.toml"),
+        "name='g'\n[[state]]\nid='implement'\nkind='agent'\nagent='implementer'\ncheck='true'\n\
+         [[state]]\nid='review'\nkind='agent'\nagent='milestone-red-team'\nscope='milestone'\n\
+         check='true'\nsignal_fails=true\nmax_attempts=2\n",
+    )
+    .unwrap();
+}
+
+fn add_g(env: &Env, title: &str, extra: &[&str]) {
+    let mut args = vec!["task", "add", title, "--workflow", "g"];
+    args.extend_from_slice(extra);
+    env.ok(&args);
+}
+
+#[test]
+fn init_ships_tiers_rubric_planner_prompt_allow_list_and_flow_config() {
+    let env = Env::new();
+    env.init_plain();
+    let h = env.workspace().join(".harness");
+    for wf in ["quick", "standard", "full", "tdd"] {
+        assert!(h.join(format!("workflows/{wf}.toml")).is_file(), "{wf}");
+    }
+    let quick = std::fs::read_to_string(h.join("workflows/quick.toml")).unwrap();
+    assert_eq!(quick.matches("[[state]]").count(), 1, "{quick}");
+    assert!(quick.contains("agent = \"implementer\"") && quick.contains("{{checks.e2e}}"));
+    let standard = std::fs::read_to_string(h.join("workflows/standard.toml")).unwrap();
+    assert!(standard.contains("session = \"continue\""), "{standard}");
+    assert!(
+        !standard.contains("agent = \"red-team\""),
+        "no per-task red team"
+    );
+    let full = std::fs::read_to_string(h.join("workflows/full.toml")).unwrap();
+    assert!(full.contains("agent = \"red-team\"") && full.contains("kind = \"human\""));
+
+    let planner = std::fs::read_to_string(h.join("agents/planner.md")).unwrap();
+    let body = planner.split("---\n").nth(2).unwrap().trim();
+    assert!(body.lines().count() <= 12, "{body}");
+    assert!(body.contains("rubric:flow"), "{body}");
+    assert!(planner.contains("model: sonnet"));
+
+    let rubric = env.ok(&["ctx", "load", "rubric:flow"]);
+    assert!(
+        rubric.contains("to be tuned by the flow-ladder benchmark"),
+        "{rubric}"
+    );
+    for word in ["quick", "standard", "full", "review_group", "ui"] {
+        assert!(rubric.contains(word), "{word}: {rubric}");
+    }
+    assert!(h.join("prompts/flow-rubric.md").is_file());
+    std::fs::write(h.join("prompts/flow-rubric.md"), "mine").unwrap();
+    assert_eq!(env.ok(&["ctx", "load", "rubric:flow"]).trim(), "mine");
+    env.ok(&["init"]);
+    assert_eq!(
+        std::fs::read_to_string(h.join("prompts/flow-rubric.md")).unwrap(),
+        "mine"
+    );
+
+    let cfg = std::fs::read_to_string(h.join("harness.toml")).unwrap();
+    assert!(
+        cfg.contains("red_model = \"\"") && cfg.contains("redteam_model = \"\""),
+        "{cfg}"
+    );
+    let doctor = env.ok(&["doctor"]);
+    let allow = doctor.lines().find(|l| l.starts_with("allow:")).unwrap();
+    for rule in [
+        "Bash(mkdir:*)",
+        "Bash(git add:*)",
+        "Bash(git commit:*)",
+        "Bash(git log:*)",
+    ] {
+        assert!(allow.contains(rule), "{rule}: {allow}");
+    }
+    assert!(
+        !allow.contains("python") && !allow.contains("node"),
+        "{allow}"
+    );
+}
+
+#[test]
+fn quick_is_one_implement_state_with_no_gate() {
+    let env = Env::tiers("test -f built");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--body",
+        "It works.",
+    ]);
+    env.hook(1, "touch built");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done", "{out}");
+    assert_eq!(env.calls(), 1);
+    assert!(prompt_of(&env.call(1)).contains("State: implement"));
+    assert_eq!(dispatch_tags(&env), ["0001/implementer"]);
+}
+
+#[test]
+fn standard_green_resumes_reds_session_and_the_frozen_tests_still_hold() {
+    let env = Env::tiers("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    assert!(env
+        .ok(&["task", "show", "1"])
+        .contains("workflow: standard"));
+    env.hook(1, "mkdir -p e2e; echo a > e2e/a.test.js");
+    env.hook(2, "echo changed > e2e/a.test.js; touch built");
+    env.hook(3, "echo a > e2e/a.test.js");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done", "{out}");
+    assert_eq!(env.calls(), 3);
+    assert!(!env.call(1).contains(&"--resume".to_string()));
+    assert_eq!(
+        flag_of(&env.call(2), "--resume"),
+        "sess-1",
+        "green continues red's session"
+    );
+    assert!(prompt_of(&env.call(3)).contains("tests that the red step wrote"));
+    assert_eq!(flag_of(&env.call(3), "--resume"), "sess-2");
+    assert_eq!(
+        dispatch_tags(&env),
+        ["0001/tdd-red", "0001/implementer", "0001/implementer"]
+    );
+}
+
+#[test]
+fn session_continue_is_rejected_where_there_is_nothing_to_continue() {
+    let env = Env::tiers("true");
+    let wf = env.workspace().join(".harness/workflows/bad.toml");
+    std::fs::write(
+        &wf,
+        "name='bad'\n[[state]]\nid='a'\nkind='agent'\nagent='planner'\nsession='continue'\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "X", "--workflow", "bad"]);
+    let out = env.harness(&["flow", "run", "1"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("session"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_group_of_three_tasks_gets_one_review_call_with_the_base_and_the_task_list() {
+    let env = Env::tiers("true");
+    let base = env.git_init();
+    group_workflow(&env);
+    for t in ["One", "Two", "Three"] {
+        add_g(
+            &env,
+            t,
+            &["--milestone", "m1", "--body", &format!("{t} works.")],
+        );
+    }
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 4, "{out}");
+    assert_eq!(
+        dispatch_tags(&env),
+        [
+            "0001/implementer",
+            "0002/implementer",
+            "0003/implementer",
+            "0003/milestone-red-team"
+        ]
+    );
+    let p = prompt_of(&env.call(4)).to_string();
+    for needle in [
+        "m1",
+        "0001",
+        "0002",
+        "0003",
+        "Three works.",
+        &base,
+        "git diff",
+        "Review: light",
+    ] {
+        assert!(p.contains(needle), "{needle}: {p}");
+    }
+    assert_eq!(env.task_state("0003"), "done");
+    let rec = env.ws_file(".harness/runs/milestones/m1.json");
+    assert!(
+        rec.contains(&base) && rec.contains("\"reviewed\":true"),
+        "{rec}"
+    );
+    // Nothing runs a second time.
+    let again = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 4, "{again}");
+}
+
+#[test]
+fn review_none_skips_the_red_team_and_a_single_task_run_never_reviews() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    for t in ["One", "Two"] {
+        add_g(&env, t, &["--milestone", "m1", "--review", "none"]);
+    }
+    env.ok(&["flow", "--help"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    assert!(!dispatch_tags(&env).iter().any(|t| t.contains("red-team")));
+
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.calls(), 1, "only --all runs the review");
+}
+
+#[test]
+fn review_groups_split_a_milestone_and_the_full_level_reaches_the_prompt() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(
+        &env,
+        "One",
+        &[
+            "--milestone",
+            "m1",
+            "--review-group",
+            "a",
+            "--review",
+            "full",
+        ],
+    );
+    add_g(&env, "Two", &["--milestone", "m1", "--review-group", "a"]);
+    add_g(&env, "Three", &["--milestone", "m1", "--review-group", "b"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(
+        dispatch_tags(&env),
+        [
+            "0001/implementer",
+            "0002/implementer",
+            "0002/milestone-red-team",
+            "0003/implementer",
+            "0003/milestone-red-team"
+        ]
+    );
+    assert!(prompt_of(&env.call(3)).contains("Review: full"));
+    assert!(prompt_of(&env.call(5)).contains("Review: light"));
+    assert!(
+        !prompt_of(&env.call(3)).contains("Three"),
+        "group b is not in group a's review"
+    );
+}
+
+#[test]
+fn changes_needed_with_a_fix_task_reruns_the_review_after_the_fix() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1"]);
+    add_g(&env, "Two", &["--milestone", "m1"]);
+    env.hook(3, "harness task add 'Fix empty name' --workflow g --milestone m1 --body 'Empty name crashes.'");
+    env.reply(3, "SIGNAL: changes_needed empty name crashes");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(
+        dispatch_tags(&env),
+        [
+            "0001/implementer",
+            "0002/implementer",
+            "0002/milestone-red-team",
+            "0003/implementer",
+            "0003/milestone-red-team"
+        ],
+        "{out}"
+    );
+    let p = prompt_of(&env.call(3)).to_string();
+    assert!(
+        p.contains("--milestone m1"),
+        "the agent is told the flags for fix tasks: {p}"
+    );
+    assert!(env.ok(&["task", "show", "3"]).contains("milestone: m1"));
+    assert_eq!(env.task_state("0003"), "done");
+    assert!(out.contains("all tasks done"), "{out}");
+}
+
+#[test]
+fn changes_needed_without_a_fix_task_blocks_the_group_and_stops_the_run() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1"]);
+    add_g(&env, "Other", &[]);
+    env.reply(2, "SIGNAL: changes_needed it is broken");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert!(out.contains("review of m1 is blocked"), "{out}");
+    assert_eq!(env.task_state("0002"), "todo");
+    let again = env.ok(&["flow", "run", "--all"]);
+    assert!(again.contains("review of m1 is blocked"), "{again}");
+    assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn task_frontmatter_keeps_milestone_group_review_and_ui_and_rejects_bad_values() {
+    let env = Env::tiers("true");
+    env.ok(&[
+        "task",
+        "add",
+        "Shown",
+        "--milestone",
+        "m1",
+        "--review-group",
+        "g1",
+        "--review",
+        "full",
+        "--ui",
+    ]);
+    let shown = env.ok(&["task", "show", "1"]);
+    for line in [
+        "milestone: m1",
+        "review_group: g1",
+        "review: full",
+        "ui: true",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    assert!(!env
+        .harness(&["task", "add", "Bad", "--review", "sometimes"])
+        .status
+        .success());
+    env.ok(&["task", "add", "Plain"]);
+    let plain = env.ok(&["task", "show", "2"]);
+    assert!(
+        !plain.contains("milestone:") && !plain.contains("ui:"),
+        "{plain}"
+    );
+}
+
+#[test]
+fn plan_flow_forces_the_tier_of_the_tasks_the_planner_adds() {
+    let env = Env::tiers("true");
+    env.hook(
+        1,
+        "harness task add 'A' --workflow full; harness task add 'B'",
+    );
+    env.ok(&["plan", "build it", "--flow", "quick"]);
+    let list = env.ok(&["task", "list"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+    for id in ["1", "2"] {
+        assert!(env.ok(&["task", "show", id]).contains("workflow: quick"));
+    }
+    assert!(prompt_of(&env.call(1)).contains("quick"));
+
+    let env = Env::tiers("true");
+    env.hook(1, "harness task add 'A' --workflow full");
+    env.ok(&["plan", "build it"]);
+    assert!(
+        env.ok(&["task", "show", "1"]).contains("workflow: full"),
+        "auto keeps the planner's pick"
+    );
+    assert!(!env
+        .harness(&["plan", "x", "--flow", "huge"])
+        .status
+        .success());
+    assert!(env.calls() == 1);
+}
+
+#[test]
+fn flow_models_override_the_red_and_review_roles_only_when_set() {
+    let env = Env::tiers("test -f built");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("red_model = \"\"", "red_model = \"haiku\"")
+            .replace("redteam_model = \"\"", "redteam_model = \"opus\""),
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "haiku");
+    assert_eq!(flag_of(&env.call(2), "--model"), "sonnet");
+
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("redteam_model = \"\"", "redteam_model = \"opus\""),
+    )
+    .unwrap();
+    add_g(&env, "One", &["--milestone", "m1"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "sonnet");
+    assert_eq!(flag_of(&env.call(2), "--model"), "opus");
+}
+
+#[test]
+fn ui_tasks_get_the_quick_card_inline_and_others_do_not() {
+    let env = Env::tiers("true");
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&["task", "add", "Backend", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "--all"]);
+    let ui = prompt_of(&env.call(1)).to_string();
+    assert!(ui.contains("UI-10") && ui.contains("UI-33"), "{ui}");
+    assert!(ui.contains("design:ui"), "points at the full guide: {ui}");
+    assert!(ui.lines().count() < 80, "the card is short");
+    assert!(
+        !ui.contains("UI-11 (must) Set type"),
+        "only the card, not the guide"
+    );
+    assert!(
+        !prompt_of(&env.call(2)).contains("UI-10"),
+        "{}",
+        prompt_of(&env.call(2))
+    );
+}
+
+#[test]
+fn an_egui_project_gets_the_egui_card_and_a_workspace_card_wins() {
+    let env = Env::tiers("true");
+    std::fs::write(
+        env.workspace().join("Cargo.toml"),
+        "[dependencies]\neframe = \"0.31\"\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&["flow", "run", "1"]);
+    let p = prompt_of(&env.call(1)).to_string();
+    assert!(p.contains("theme.rs") && p.contains("Color32"), "{p}");
+
+    std::fs::create_dir_all(env.workspace().join(".harness/design")).unwrap();
+    std::fs::write(
+        env.workspace().join(".harness/design/egui-card.md"),
+        "MY CARD UI-77",
+    )
+    .unwrap();
+    env.ok(&["task", "move", "1", "todo"]);
+    env.ok(&["flow", "run", "1"]);
+    assert!(prompt_of(&env.call(2)).contains("MY CARD UI-77"));
+}
+
+#[test]
+fn the_ui_check_gates_ui_tasks_in_standard_and_full_only_when_configured() {
+    let env = Env::tiers("test -f built");
+    env.set_check("ui", "echo run >> ui.log; test -f clean");
+    env.ok(&["task", "add", "Screen", "--ui"]);
+    env.ok(&["task", "add", "Backend", "--workflow", "quick"]);
+    env.hook(2, "touch built");
+    env.hook(3, "touch clean");
+    let out = env.ok(&["flow", "run", "--all"]);
+    // red, green (ui check fails), green again (passes); then the plain task is not gated.
+    assert_eq!(env.task_state("0001"), "done", "{out}");
+    assert_eq!(env.task_state("0002"), "done", "{out}");
+    let retry = prompt_of(&env.call(3)).to_string();
+    assert!(
+        retry.contains("ui check") && retry.contains("exited 1"),
+        "{retry}"
+    );
+    assert_eq!(
+        env.ws_file("ui.log").lines().count(),
+        2,
+        "twice for the ui task, never for the other"
+    );
+
+    // Without a [checks] ui entry nothing is gated and the workflow still loads.
+    let env = Env::tiers("test -f built");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.lines()
+            .filter(|l| !l.starts_with("ui ="))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Screen", "--ui"]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    let full =
+        std::fs::read_to_string(env.workspace().join(".harness/workflows/full.toml")).unwrap();
+    assert!(full.contains("ui_check"));
+}
+
+#[test]
+fn init_adds_the_ui_check_for_web_projects_only() {
+    let env = Env::new();
+    env.init_plain();
+    assert!(env
+        .ws_file(".harness/harness.toml")
+        .contains("ui = \"harness ui-check\""));
+    let rust = Env::new();
+    std::fs::write(rust.workspace().join("Cargo.toml"), "").unwrap();
+    rust.init_plain();
+    assert!(!rust.ws_file(".harness/harness.toml").contains("ui-check"));
+}
+
+fn ui_check(files: &[(&str, &str)], args: &[&str]) -> (bool, String) {
+    let env = Env::new();
+    for (name, text) in files {
+        let path = env.workspace().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let mut argv = vec!["ui-check"];
+    argv.extend_from_slice(args);
+    let out = env.harness(&argv);
+    (
+        out.status.success(),
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out)),
+    )
+}
+
+#[test]
+fn ui_check_reports_each_rule_with_file_line_and_id() {
+    let css = "a { color: #ff0000; }\n\
+               b { background: rgba(0,0,0,.5); }\n\
+               c { border: 1px solid red; }\n\
+               d { font-size: 11px; }\n\
+               e { font: 600 10px/16px sans-serif; }\n\
+               f { outline: none; }\n\
+               g { text-transform: uppercase; }\n\
+               @import url(https://fonts.example/x.css);\n";
+    let (ok, out) = ui_check(&[("src/app.css", css)], &["src"]);
+    assert!(!ok, "{out}");
+    for (line, rule) in [
+        (1, "UI-10"),
+        (2, "UI-10"),
+        (3, "UI-10"),
+        (4, "UI-11"),
+        (5, "UI-11"),
+        (6, "UI-72"),
+        (7, "UI-81"),
+        (8, "UI-17"),
+    ] {
+        assert!(
+            out.contains(&format!("src/app.css:{line}: [{rule}]")),
+            "{line} {rule}: {out}"
+        );
+    }
+}
+
+#[test]
+fn ui_check_finds_inline_colours_remote_assets_and_viewport_problems() {
+    let jsx = "const a = <div style={{ color: 'red' }} />;\n\
+               const b = <div style=\"background: #fff\" />;\n\
+               el.style.backgroundColor = x;\n\
+               el.style.setProperty('--pen', v);\n";
+    let html = "<html><head><link rel=\"stylesheet\" href=\"https://cdn.example/a.css\">\n\
+                <meta name=\"viewport\" content=\"width=device-width, user-scalable=no\"></head></html>";
+    let (ok, out) = ui_check(
+        &[("src/app.jsx", jsx), ("index.html", html)],
+        &["src", "index.html"],
+    );
+    assert!(!ok, "{out}");
+    assert!(out.contains("src/app.jsx:1: [UI-15]"), "{out}");
+    assert!(out.contains("src/app.jsx:2: [UI-15]"), "{out}");
+    assert!(out.contains("src/app.jsx:3: [UI-15]"), "{out}");
+    assert!(
+        !out.contains("src/app.jsx:4:"),
+        "custom properties are allowed: {out}"
+    );
+    assert!(out.contains("index.html:1: [UI-17]"), "{out}");
+    assert!(out.contains("[UI-36]") && out.contains("zooming"), "{out}");
+    let (_, missing) = ui_check(
+        &[("index.html", "<html><head></head></html>")],
+        &["index.html"],
+    );
+    assert!(
+        missing.contains("[UI-36]") && missing.contains("no <meta name=\"viewport\">"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn ui_check_passes_clean_files_ignores_lookalikes_and_allows_colours_in_the_theme() {
+    let css = "#main { color: var(--ui-text-primary); font: var(--ui-type-body); }\n\
+               a:focus-visible { outline: 2px solid var(--ui-accent-fg); }\n\
+               /* color: #ff0000; font-size: 9px */\n\
+               .x { font-size: 1rem; }\n";
+    let js = "const c = document.querySelector('#count'); // color: red\nclass A { #n = 1; }\n";
+    let html = "<html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\"></head><body><a href=\"#top\">up</a></body></html>";
+    let theme = "src/theme/tokens.css";
+    let (ok, out) = ui_check(
+        &[
+            ("src/app.css", css),
+            ("src/app.js", js),
+            ("index.html", html),
+            (theme, ":root { --ui-primary: #2458D3; }\n"),
+        ],
+        &["src", "index.html"],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("passed"), "{out}");
+    // A tiny font is wrong even inside the theme folder.
+    let (ok, out) = ui_check(&[(theme, "a { font-size: 10px; }\n")], &["src"]);
+    assert!(!ok && out.contains("UI-11"), "{out}");
+}
+
+#[test]
+fn ui_check_without_paths_finds_src_and_root_html_and_says_when_there_is_nothing() {
+    let (ok, out) = ui_check(&[("src/a.css", "a{color:#fff}\n")], &[]);
+    assert!(!ok && out.contains("src/a.css:1: [UI-10]"), "{out}");
+    let (ok, out) = ui_check(&[("README.md", "x")], &[]);
+    assert!(
+        ok && out.contains("pass paths"),
+        "nothing to check passes: {out}"
+    );
+}
+
+#[test]
+fn design_prints_tokens_and_the_screenshot_helper() {
+    let env = Env::new();
+    env.init_plain();
+    let tokens = env.ok(&["design", "tokens"]);
+    assert!(
+        tokens.contains("--ui-surface-app") && tokens.contains("--ui-status-"),
+        "{}",
+        &tokens[..200]
+    );
+    assert!(!tokens.contains("--prism-"));
+    // The tokens obey the rules of the check that ships with them (they are the theme file).
+    let (ok, out) = ui_check(&[("src/theme/tokens.css", &tokens)], &["src"]);
+    assert!(ok, "{out}");
+    let shots = env.ok(&["design", "shots"]);
+    assert!(
+        shots.contains("1440") && shots.contains("390") && shots.contains("screenshot"),
+        "{shots}"
+    );
+    // Reading the helper changes nothing in the project.
+    assert!(!env.workspace().join("src").exists());
+}
+
+#[test]
+fn the_review_prompt_of_a_ui_group_carries_the_card_and_the_screenshot_instructions() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(
+        &env,
+        "Screen",
+        &["--milestone", "m1", "--ui", "--review", "full"],
+    );
+    env.ok(&["flow", "run", "--all"]);
+    let p = prompt_of(&env.call(2)).to_string();
+    assert!(p.contains("UI: yes") && p.contains("Review: full"), "{p}");
+    assert!(
+        p.contains("UI-10"),
+        "the card rides in the review prompt: {p}"
+    );
+    let agent = env.ws_file(".harness/agents/milestone-red-team.md");
+    for word in ["harness design shots", "1440", "390", "rule id"] {
+        assert!(agent.contains(word), "{word}: {agent}");
+    }
 }

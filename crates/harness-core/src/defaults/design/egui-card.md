@@ -1,0 +1,15 @@
+UI card for egui (condensed from design:egui, which has the same rule ids as design:ui; full guides: `harness ctx load design:ui` and `design:egui`). Cite the rule id (UI-nn) in every review finding.
+
+1. Colours, sizes, radii and shadows are `Visuals`/`Style` values set once in `theme.rs`. No `Color32` literal anywhere else. (UI-10, UI-14, UI-15)
+2. Text uses the named text styles; nothing under 12 px. (UI-11, UI-66)
+3. One module per feature, one `fn` per shared widget. Do not restyle `Visuals` or another feature's widgets. (UI-18, UI-59)
+4. One primary button per screen. Buttons are verbs in sentence case. (UI-01, UI-40, UI-81)
+5. Every view has four states: empty, loading, error, content. (UI-05, UI-48 to UI-50)
+6. An action that takes time disables its button and shows a spinner and an "-ing" label within 100 ms. (UI-41)
+7. Errors appear next to the control that failed, in plain words, with one thing to do. Never in a toast. (UI-50)
+8. Status is an icon and a word in one of the six status colours. (UI-60, UI-61)
+9. Pick the width class from `ctx.screen_rect().width()` (phone below 600): touch targets at least 44 px, nothing that needs hover or a right-click. (UI-29, UI-33, UI-34)
+10. Everything works from the keyboard, the focus ring (`selection.stroke`) is never removed, every widget has an AccessKit name. (UI-70 to UI-72)
+11. No internal ids, file paths, error codes or developer words in the default UI. (UI-83)
+12. Both themes (`ThemePreference::System`); never assume a light or dark background. (UI-94, UI-96)
+13. Tests find widgets by AccessKit label and role (`egui_kittest`), never by reworded text. (UI-99)

@@ -1,0 +1,11 @@
+name = "quick"
+description = "implement with an end-to-end test; no red team, no human gate"
+
+[[state]]
+id = "implement"
+kind = "agent"
+agent = "implementer"
+check = "{{checks.e2e}}"
+expect = "pass"
+ui_check = "{{checks.ui}}"
+max_attempts = 3

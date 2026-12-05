@@ -24,6 +24,17 @@ pub struct Config {
     pub advisor: AdvisorConfig,
     pub compaction: crate::compaction::CompactionConfig,
     pub guard: crate::guard::GuardConfig,
+    pub flow: FlowConfig,
+}
+
+/// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct FlowConfig {
+    /// Model for the `tdd-red` role.
+    pub red_model: String,
+    /// Model for the `red-team` and `milestone-red-team` roles.
+    pub redteam_model: String,
 }
 
 /// `[models]`: where the model catalogue comes from.
@@ -148,6 +159,11 @@ impl Default for Config {
                 "Bash(pwd:*)",
                 "Bash(echo:*)",
                 "Bash(sed -n:*)",
+                // small writes agents need: folders and git bookkeeping (no interpreters)
+                "Bash(mkdir:*)",
+                "Bash(git add:*)",
+                "Bash(git commit:*)",
+                "Bash(git log:*)",
             ]),
             tools: strings(&["Read", "Edit", "Write", "Bash"]),
             checks: BTreeMap::new(),
@@ -157,6 +173,7 @@ impl Default for Config {
             advisor: AdvisorConfig::default(),
             compaction: Default::default(),
             guard: Default::default(),
+            flow: FlowConfig::default(),
         }
     }
 }

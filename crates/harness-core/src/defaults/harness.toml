@@ -1,7 +1,8 @@
 model = "sonnet"                 # a family (haiku|sonnet|opus|...) floats to the newest model of it; a full id is pinned (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
-         "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)"]   # the last nine are read-only
+         "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)",
+         "Bash(mkdir:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git log:*)"]   # nine read-only, then four small writes; no python3 or other interpreter: it would run anything
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
@@ -12,6 +13,11 @@ test = "cargo test"              # used by workflows as {{checks.test}}
 e2e = "npx playwright test"      # end-to-end check used by the default tdd workflow
 e2e_list = "npx playwright test --list"   # must exit 0 in red: the tests are found (a missing runner is not a red)
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; green and red-team may not change them
+ui = "harness ui-check"          # extra check on tasks marked ui: true (web projects); delete the line to turn the gate off
+
+[flow]                           # model overrides for two workflow roles; empty = the agent file's model
+red_model = ""                   # the tdd-red role (writes the failing test)
+redteam_model = ""               # the red-team and milestone-red-team roles
 
 [council]
 members = [

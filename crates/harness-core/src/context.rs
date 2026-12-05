@@ -43,6 +43,29 @@ const DESIGN: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The condensed UI rules put in front of agents working on a `ui: true` task, and the files
+/// `harness design` prints.
+const UI_CARD: &str = include_str!("defaults/design/ui-card.md");
+const EGUI_CARD: &str = include_str!("defaults/design/egui-card.md");
+pub const UI_TOKENS: &str = include_str!("defaults/design/tokens.css");
+pub const UI_SHOTS: &str = include_str!("defaults/design/ui-shots.spec.ts");
+/// The flow rubric the planner loads (`rubric:flow`); `.harness/prompts/flow-rubric.md` wins.
+pub const FLOW_RUBRIC: &str = include_str!("defaults/prompts/flow-rubric.md");
+
+/// The UI card for the project: the egui one when `Cargo.toml` names egui or eframe, else the
+/// web one. A `.harness/design/<name>.md` file with the card's name replaces the built-in text.
+pub fn ui_card(ws: &Workspace) -> String {
+    let egui = std::fs::read_to_string(ws.root.join("Cargo.toml"))
+        .is_ok_and(|t| t.contains("eframe") || t.contains("egui"));
+    let (name, built_in) = if egui {
+        ("egui-card", EGUI_CARD)
+    } else {
+        ("ui-card", UI_CARD)
+    };
+    std::fs::read_to_string(ws.design_dir().join(format!("{name}.md")))
+        .unwrap_or_else(|_| built_in.to_string())
+}
+
 /// The preface line of the manifest.
 const PREFACE: &str = "Load an item with `harness ctx load <name>` when the task needs it.";
 
@@ -290,6 +313,10 @@ pub fn load(ws: &Workspace, name: &str) -> Result<String> {
             .map(|s| std::fs::read_to_string(&s.path))
             .transpose()?,
         "design" => design(ws, rest).ok(),
+        "rubric" if rest == "flow" => Some(
+            std::fs::read_to_string(ws.dir().join("prompts/flow-rubric.md"))
+                .unwrap_or_else(|_| FLOW_RUBRIC.to_string()),
+        ),
         "thread" => {
             let id = crate::tasks::parse_id(rest)?;
             crate::tasks::get(ws, id)?;

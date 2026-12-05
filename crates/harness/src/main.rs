@@ -1,6 +1,7 @@
 //! `harness` command line.
 
 mod commands;
+mod flowcmds;
 mod remote;
 mod sessions;
 
@@ -121,7 +122,28 @@ enum Command {
         watch: bool,
     },
     /// Have the planner agent split a request into tasks
-    Plan { request: String },
+    Plan {
+        request: String,
+        /// Force every task's workflow tier instead of letting the planner choose
+        #[arg(long, default_value = "auto", value_parser = ["auto", "quick", "standard", "full"])]
+        flow: String,
+    },
+    /// Lint CSS, HTML and scripts against the UI guide's machine-checkable rules (UI-10, 11, 15, 17, 36, 72, 81)
+    UiCheck {
+        /// Files or folders (default: ui/src or src, and the .html files in the root)
+        paths: Vec<std::path::PathBuf>,
+        /// A folder whose files may hold colours (default: any `theme` folder, tokens.* files)
+        #[arg(long)]
+        theme: Option<std::path::PathBuf>,
+        /// Smallest allowed font size in px
+        #[arg(long, default_value_t = harness_core::uicheck::DEFAULT_FLOOR)]
+        floor: f64,
+    },
+    /// Print a file of the UI guide's kit: `tokens` (tokens.css) or `shots` (the screenshot spec)
+    Design {
+        #[arg(value_parser = ["tokens", "shots"])]
+        what: String,
+    },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
     Retro {
         /// Only runs on or after this date (YYYY-MM-DD)
@@ -346,8 +368,20 @@ enum TaskCommand {
         title: String,
         #[arg(long, default_value = "")]
         body: String,
-        #[arg(long, default_value = "tdd")]
+        #[arg(long, default_value = "standard")]
         workflow: String,
+        /// The slice of work this task belongs to (the default review group)
+        #[arg(long)]
+        milestone: Option<String>,
+        /// Tasks with the same name are reviewed together
+        #[arg(long)]
+        review_group: Option<String>,
+        /// none, light or full (default light)
+        #[arg(long)]
+        review: Option<String>,
+        /// The task changes something a user sees: it gets the UI card and the ui check
+        #[arg(long)]
+        ui: bool,
     },
     /// List tasks
     List {
@@ -531,7 +565,21 @@ fn main() -> Result<()> {
                 title,
                 body,
                 workflow,
-            } => commands::task_add(&title, &body, &workflow),
+                milestone,
+                review_group,
+                review,
+                ui,
+            } => commands::task_add(
+                &title,
+                &body,
+                &workflow,
+                harness_core::tasks::Extras {
+                    milestone,
+                    review_group,
+                    review,
+                    ui,
+                },
+            ),
             TaskCommand::List { state } => commands::task_list(state.as_deref()),
             TaskCommand::Show { id } => commands::task_show(&id),
             TaskCommand::Move { id, state, note } => commands::task_move(&id, &state, &note),
@@ -543,7 +591,16 @@ fn main() -> Result<()> {
         },
         Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
         Some(Command::Board { json, watch }) => commands::board_show(json, watch),
-        Some(Command::Plan { request }) => commands::plan(&request),
+        Some(Command::Plan { request, flow }) => commands::plan(&request, &flow),
+        Some(Command::UiCheck {
+            paths,
+            theme,
+            floor,
+        }) => flowcmds::ui_check(paths, theme, floor),
+        Some(Command::Design { what }) => {
+            flowcmds::design(&what);
+            Ok(())
+        }
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
     }

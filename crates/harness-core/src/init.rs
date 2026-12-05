@@ -6,8 +6,13 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
-const TDD: &str = include_str!("defaults/workflows/tdd.toml");
-const AGENTS: [(&str, &str); 9] = [
+const WORKFLOWS: [(&str, &str); 4] = [
+    ("quick", include_str!("defaults/workflows/quick.toml")),
+    ("standard", include_str!("defaults/workflows/standard.toml")),
+    ("full", include_str!("defaults/workflows/full.toml")),
+    ("tdd", include_str!("defaults/workflows/tdd.toml")),
+];
+const AGENTS: [(&str, &str); 10] = [
     ("planner", include_str!("defaults/agents/planner.md")),
     ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
     (
@@ -15,6 +20,10 @@ const AGENTS: [(&str, &str); 9] = [
         include_str!("defaults/agents/implementer.md"),
     ),
     ("red-team", include_str!("defaults/agents/red-team.md")),
+    (
+        "milestone-red-team",
+        include_str!("defaults/agents/milestone-red-team.md"),
+    ),
     (
         "council-economist",
         include_str!("defaults/agents/council-economist.md"),
@@ -46,7 +55,18 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
     write_new(&ws.system_prompt_path(), SYSTEM, &mut created)?;
     write_new(&ws.mcp_path(), MCP, &mut created)?;
     write_new(&ws.dir().join(".gitignore"), GITIGNORE, &mut created)?;
-    write_new(&ws.workflows_dir().join("tdd.toml"), TDD, &mut created)?;
+    for (name, text) in WORKFLOWS {
+        write_new(
+            &ws.workflows_dir().join(format!("{name}.toml")),
+            text,
+            &mut created,
+        )?;
+    }
+    write_new(
+        &ws.dir().join("prompts/flow-rubric.md"),
+        crate::context::FLOW_RUBRIC,
+        &mut created,
+    )?;
     for (name, text) in AGENTS {
         write_new(
             &ws.agents_dir().join(format!("{name}.md")),
@@ -84,11 +104,13 @@ fn config_for(root: &Path) -> String {
     } else {
         None
     };
+    let web = fit.is_none() || has("package.json");
     let Some([e2e, list, glob]) = fit else {
         return CONFIG.to_string();
     };
     CONFIG
         .lines()
+        .filter(|l| web || !l.starts_with("ui = "))
         .map(|l| {
             if l.starts_with("e2e = ") {
                 format!("e2e = \"{e2e}\"")

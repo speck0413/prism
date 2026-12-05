@@ -21,6 +21,15 @@ pub struct Task {
     pub updated: String,
     /// `compaction:` frontmatter, as written (`<tokens>`, `auto` or `off`).
     pub compaction: Option<String>,
+    /// `milestone:` frontmatter: the slice of work this task belongs to (set by the planner).
+    pub milestone: Option<String>,
+    /// `review_group:` frontmatter: tasks sharing a name are reviewed together; without one the
+    /// milestone is the group.
+    pub review_group: Option<String>,
+    /// `review:` frontmatter, `none|light|full`; unset means light.
+    pub review: Option<String>,
+    /// `ui: true`: the task changes something a user sees (it gets the UI card and the ui check).
+    pub ui: bool,
     /// Text above `## History`.
     pub body: String,
     /// Lines under `## History`.
@@ -33,8 +42,20 @@ impl Task {
             "---\nid: {:04}\ntitle: {}\nstate: {}\nworkflow: {}\ncreated: {}\nupdated: {}\n---\n\n",
             self.id, self.title, self.state, self.workflow, self.created, self.updated
         );
-        if let Some(c) = &self.compaction {
-            text = text.replacen("\n---\n", &format!("\ncompaction: {c}\n---\n"), 1);
+        let mut extra = String::new();
+        for (key, value) in [
+            ("compaction", self.compaction.as_deref()),
+            ("milestone", self.milestone.as_deref()),
+            ("review_group", self.review_group.as_deref()),
+            ("review", self.review.as_deref()),
+            ("ui", self.ui.then_some("true")),
+        ] {
+            if let Some(v) = value {
+                extra.push_str(&format!("\n{key}: {v}"));
+            }
+        }
+        if !extra.is_empty() {
+            text = text.replacen("\n---\n", &format!("{extra}\n---\n"), 1);
         }
         if !self.body.is_empty() {
             text.push_str(&format!("{}\n\n", self.body));
@@ -60,6 +81,10 @@ impl Task {
             created: get("created")?,
             updated: get("updated")?,
             compaction: f.get("compaction").filter(|c| !c.is_empty()).cloned(),
+            milestone: f.get("milestone").filter(|c| !c.is_empty()).cloned(),
+            review_group: f.get("review_group").filter(|c| !c.is_empty()).cloned(),
+            review: f.get("review").filter(|c| !c.is_empty()).cloned(),
+            ui: f.get("ui").is_some_and(|v| v == "true"),
             body: body.trim().to_string(),
             history: history
                 .lines()
@@ -123,7 +148,37 @@ pub fn get(ws: &Workspace, id: u32) -> Result<Task> {
         .with_context(|| format!("no task {id}"))
 }
 
+/// The optional fields of a new task.
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    pub milestone: Option<String>,
+    pub review_group: Option<String>,
+    pub review: Option<String>,
+    pub ui: bool,
+}
+
 pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Task> {
+    add_with(ws, title, body, workflow, &Extras::default())
+}
+
+pub fn add_with(
+    ws: &Workspace,
+    title: &str,
+    body: &str,
+    workflow: &str,
+    extras: &Extras,
+) -> Result<Task> {
+    for name in [&extras.milestone, &extras.review_group]
+        .into_iter()
+        .flatten()
+    {
+        check_name(name)?;
+    }
+    if let Some(r) = &extras.review {
+        if !["none", "light", "full"].contains(&r.as_str()) {
+            bail!("review must be none, light or full, not {r:?}");
+        }
+    }
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         bail!("task title is empty");
@@ -138,11 +193,24 @@ pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Ta
         created: now.clone(),
         updated: now,
         compaction: None,
+        milestone: extras.milestone.clone(),
+        review_group: extras.review_group.clone(),
+        review: extras.review.clone(),
+        ui: extras.ui,
         body: body.trim().to_string(),
         history: Vec::new(),
     };
     save(ws, &task)?;
     Ok(task)
+}
+
+/// Change a task's workflow (the planner's `--flow` forces one).
+pub fn set_workflow(ws: &Workspace, id: u32, workflow: &str) -> Result<Task> {
+    check_name(workflow)?;
+    let mut t = get(ws, id)?;
+    t.workflow = workflow.into();
+    save(ws, &t)?;
+    Ok(t)
 }
 
 /// Set the state, stamp `updated` and append a history line.
@@ -200,6 +268,10 @@ mod tests {
             created: "c".into(),
             updated: "u".into(),
             compaction: Some("off".into()),
+            milestone: Some("m1".into()),
+            review_group: Some("g".into()),
+            review: Some("full".into()),
+            ui: true,
             body: "line one\n\nline two".into(),
             history: vec!["- t todo -> red: x".into()],
         };

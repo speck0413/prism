@@ -1,0 +1,37 @@
+name = "full"
+description = "red -> green -> red team -> human approval, per task (security, payments, data loss, concurrency, core modules)"
+
+[[state]]
+id = "red"
+kind = "agent"
+agent = "tdd-red"
+precheck = "{{checks.e2e_list}}"
+check = "{{checks.e2e}}"
+expect = "fail"
+freeze = "{{checks.test_glob}}"
+
+[[state]]
+id = "green"
+kind = "agent"
+agent = "implementer"
+check = "{{checks.e2e}}"
+expect = "pass"
+ui_check = "{{checks.ui}}"
+frozen = true
+max_attempts = 3
+
+[[state]]
+id = "redteam"
+kind = "agent"
+agent = "red-team"
+check = "{{checks.e2e}}"
+expect = "pass"
+ui_check = "{{checks.ui}}"
+frozen = true
+signal_fails = true
+on_fail = "green"
+
+[[state]]
+id = "approve"
+kind = "human"
+on_fail = "green"

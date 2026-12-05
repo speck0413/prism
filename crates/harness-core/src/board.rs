@@ -89,7 +89,11 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
             continue;
         }
         let wf = workflow::load_lenient(ws, &name).ok();
-        for s in wf.iter().flat_map(|w| &w.states) {
+        for s in wf
+            .iter()
+            .flat_map(|w| &w.states)
+            .filter(|s| s.scope == workflow::Scope::Task)
+        {
             if !columns.iter().any(|c| c.id == s.id) {
                 columns.push(Column {
                     id: s.id.clone(),

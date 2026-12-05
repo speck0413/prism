@@ -39,12 +39,15 @@ crates/harness-egui        bin `harness-gui`: egui front end over the same core
 ```
 harness.toml               model, permission mode, allowlist, check commands, council
 prompts/system.md          system prompt (pi-derived, templated)
+prompts/flow-rubric.md     the planner's rubric for tier, review and ui (context item `rubric:flow`)
 mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
 design/<name>.md           design guide overrides or additions (see Design guides)
 skills/<name>/SKILL.md     skills (frontmatter: name, description)
 agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools, backend, compaction)
 workflows/<name>.toml      state machines
-tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated, compaction?) + body
+tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated, compaction?, milestone?,
+                           review_group?, review?, ui?) + body
+runs/milestones/<group>.json  review group memory: base commit, rounds, reviewed, blocked (gitignored)
 runs/dispatches.jsonl      one record per Claude call (gitignored)
 runs/context.jsonl         one record per context load: ts, session_id, item, bytes (gitignored)
 runs/mcp-requests/<name>.json  pending "attach this MCP server" requests (gitignored)
@@ -66,7 +69,8 @@ inline_max_chars = 2000          # rules files and memory up to this size stay i
 
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
-e2e = "npx playwright test"      # the default tdd workflow's check, {{checks.e2e}}; `harness init` writes
+ui = "harness ui-check"          # extra check for `ui: true` tasks (web projects); delete the line to turn it off
+e2e = "npx playwright test"      # the tiers' check, {{checks.e2e}}; `harness init` writes
                                  # one that fits the project it finds (Cargo.toml, package.json, pytest)
 e2e_list = "npx playwright test --list"   # red's precheck: the tests are found
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; later states may not change them
@@ -579,7 +583,7 @@ zero-padded integers. CLI: `harness task add|list|show|move|rm`.
 
 ## Workflows (state machines)
 ```toml
-name = "tdd"
+name = "full"        # the shipped tiers are described below; this is `full`
 description = "red -> green -> red team -> human approval"
 
 [[state]]
@@ -632,6 +636,99 @@ The old words stay accepted: `pass` is `done`, `fail` is `changes_needed`. (A re
 and checks are judged by exit code only; the agent gets the path to the saved output, not a digest.
 A task's frontmatter `state` is the source of truth; transitions are appended to the task body under
 `## History`.
+
+### Tiers, session continue, review groups
+
+`harness init` writes four workflows (never overwriting a file):
+
+| file | states | use |
+|---|---|---|
+| `quick.toml` | `implement` (the implementer writes the change and at least one e2e test that drives the real entry point; check `{{checks.e2e}}` must pass) | one behaviour, few files, no persistent data, no security surface |
+| `standard.toml` | `red`, `green` in ONE session, then a group `review` (milestone scope) | the default |
+| `full.toml` | `red`, `green`, `redteam` per task, `approve` (a human) | security, payments, data loss, concurrency, a core shared module |
+| `tdd.toml` | the same as `full` | deprecated; kept so existing tasks keep running. Use a tier |
+
+The default of `harness task add --workflow` is `standard`. Workspaces made before the tiers need
+`harness init` again to get the new files. No tier except `full` has a human gate (D7); a plan runs
+through with `flow run --all`.
+
+**`session = "continue"`** (state field). The state's first attempt resumes the previous state's
+session instead of starting one (green carries on from red, which already knows the code and the
+test). Retries of the state resume its own session as before. It is valid only on an agent state
+that directly follows another agent state. The frozen-test hashing is unchanged: red `freeze`s the
+test files, green is `frozen = true`.
+
+**`scope = "milestone"`** (state field). Such a state runs once per review group, not per task, and
+comes last in the file; it takes no `on_fail`, `freeze` or `frozen`. A task's walk ends before it.
+A task's group is its `review_group`, else its `milestone` (frontmatter, set by the planner with
+`harness task add --milestone M --review-group G --review none|light|full`); a task with neither
+is in no group and is never reviewed that way. The group's level is the highest `review` among its
+tasks (unset is `light`).
+- `none`: the review is skipped. `light`: one red-team pass over the group's combined diff, with
+  screenshots only if the group is UI. `full`: also a hard try-to-break-it pass, and for UI work
+  the screenshot and rule-id review below.
+- **When it runs.** `harness flow run --all` runs the review as soon as the last task of a group is
+  done (before the next task); `flow run ID` never does. One call per group, however many tasks.
+  The workflow that supplies the state is the first among the group's tasks' workflows that has one
+  (`quick` and `full` have none, so a group of only those is not reviewed).
+- **What the agent sees.** The prompt (`milestone-red-team` role) lists the group's tasks with their
+  acceptance lines, the level, `UI: yes|no`, the base commit and `git diff <base>` (the agent also
+  runs `git status` for new files, because `git diff` does not show untracked ones). The base is
+  `git rev-parse HEAD`, recorded in `runs/milestones/<group>.json` when the group's first task
+  starts; with no git repository there is no base and the agent reads the files.
+- **Changes needed.** The agent creates fix tasks with `harness task add ... --workflow quick` and
+  the flags the prompt gives (`--milestone M`, `--review-group G`), or reopens a task with
+  `harness task move ID todo --note ...`, then replies `changes_needed`. The harness counts a round
+  and `run --all` carries on with the open tasks; when they are done the review runs again, up to
+  the state's `max_attempts` rounds. A `changes_needed` (or a failed check) with no open task in the
+  group, a blocked reply, or too many rounds, blocks the group: `run --all` stops with "review of G
+  is blocked" until the file `runs/milestones/G.json` is deleted or its `blocked` field removed.
+- `[flow] red_model` and `redteam_model` (default empty) override the model of the `tdd-red` role and
+  of the `red-team` / `milestone-red-team` roles; other roles take theirs from the agent file. Every
+  default model stays `sonnet`: the flow-ladder benchmark decides.
+
+**Planner and rubric.** The planner plans the fewest tasks that each deliver user-visible behaviour,
+prefers larger coherent tasks, groups them into milestones, and sets `--workflow`, `--review`,
+`--review-group` and `--ui` per task with `.harness/prompts/flow-rubric.md`. The rubric is a context item
+loaded on demand (`harness ctx load rubric:flow`; the workspace file wins over the built-in text; it is
+not in the manifest, because only the planner needs it and it names it). Every threshold in it is marked
+"to be tuned by the flow-ladder benchmark". `harness plan --flow quick|standard|full|auto` forces the
+tier of every task the planner adds (`auto`, the default, keeps its choice).
+
+**UI tasks.** `ui: true` (planner: `--ui`) marks a task that changes anything a user sees.
+- Every dispatch on it carries the guide's short card inline (`defaults/design/ui-card.md`, the
+  guide's Quick card; `egui-card.md` when `Cargo.toml` names egui or eframe; `.harness/design/ui-card.md`
+  or `egui-card.md` replaces them). The full guide stays lazy as `design:ui`. Red-team findings start with
+  the broken rule id.
+- State field `ui_check = "{{checks.ui}}"` (set on `implement`, `green`, and `full`'s `redteam`) runs an
+  extra check after `check`, only for `ui: true` tasks; its failure is an ordinary failed attempt. With no
+  `[checks] ui` entry the gate is off (the workflow still loads). `harness init` writes
+  `ui = "harness ui-check"` for web projects (not for Cargo or Python projects).
+- `harness ui-check [paths]` is a deterministic lint ported from the owner's `check-ui-style.mjs`,
+  with no regex library. Ported rules: UI-10 colour literals (hex, `rgb()`/`hsl()`/`hwb()`/`lab()`/`lch()`/
+  `oklab()`/`oklch()`/`color-mix()`, colour names in colour declarations) outside a theme folder or
+  `tokens.*`/`theme.*` file; UI-11 font size under 12 px (px, rem, em, pt, %, size words, the `font`
+  shorthand; applies in the theme folder too); UI-15 colour in an inline style (`style="..."`,
+  `style={{...}}`, `el.style.color =`, `setProperty`, `setAttribute('style')`); UI-17 remote font,
+  stylesheet, script or image; UI-36 missing or zoom-disabling viewport meta in an `.html` page; UI-72
+  `outline: none|0`; UI-81 `text-transform: uppercase`. Not ported: the allow-list file
+  (`scripts/ui-style-allowlist.json`) and the `--src`/`--html` defaults tied to PRISM's layout (paths are
+  arguments; with none it takes the first of `ui/src`, `src`, `app`, `public`, `static`, `web` and the
+  root `.html` files, and with nothing to look at it passes); the `--prism-*` token names became `--ui-*`.
+  Options: `--theme DIR`, `--floor PX`. Exit 1 with `file:line: [UI-nn] message` lines on stderr.
+- `harness design tokens > src/theme/tokens.css` prints the guide's token file (the guide's tokens with the
+  `--ui-` prefix, light and dark); `init` does not write it, and a project copies it only when it has none.
+- **UI review.** For a UI group at level `full`, the `milestone-red-team` agent runs
+  `harness design shots > e2e/ui-shots.spec.ts` (a small Playwright spec; `harness design shots` just prints it)
+  and then the project's e2e command on that file with `UI_SHOTS_PATHS=/,/route`. It saves 1440 px and 390 px
+  full-page screenshots under `.harness/runs/shots/`, looks at them, judges them against the card and
+  replies `changes_needed` with the rule ids broken, each as a fix task. This needs Playwright; the
+  review prompt otherwise falls back to the e2e tests.
+
+**Allow list.** The defaults add `Bash(mkdir:*)`, `Bash(git add:*)`, `Bash(git commit:*)` and
+`Bash(git log:*)` (agents were denied them about 50 times per benchmark run). No `python3`, `node` or other
+general interpreter: with one allowed, any command is one `python3 -c` away, so the allow list would no
+longer mean anything. A project that needs a script adds that exact script command to `allow` itself.
 
 ### Testing stance: end-to-end first
 The default workflow and agent prompts target **integration / end-to-end tests that drive the real

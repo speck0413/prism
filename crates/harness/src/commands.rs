@@ -842,8 +842,8 @@ pub fn skill_list() -> Result<()> {
     Ok(())
 }
 
-pub fn task_add(title: &str, body: &str, workflow: &str) -> Result<()> {
-    let t = tasks::add(&workspace()?, title, body, workflow)?;
+pub fn task_add(title: &str, body: &str, workflow: &str, extras: tasks::Extras) -> Result<()> {
+    let t = tasks::add_with(&workspace()?, title, body, workflow, &extras)?;
     println!("added task {:04}: {}", t.id, t.title);
     Ok(())
 }
@@ -975,15 +975,23 @@ pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
     }
 }
 
-pub fn plan(request: &str) -> Result<()> {
+pub fn plan(request: &str, flow: &str) -> Result<()> {
     let ws = workspace()?;
+    if flow != "auto" && !ws.workflows_dir().join(format!("{flow}.toml")).is_file() {
+        bail!("no workflow {flow}: run `harness init` to add the tiers");
+    }
+    let before = tasks::list(&ws)?.last().map_or(0, |t| t.id);
     let setup = load_setup(&ws)?;
     let planner = agents::list(&ws)?
         .into_iter()
         .find(|a| a.name == "planner")
         .context("no .harness/agents/planner.md; run `harness init`")?;
     let call = Call {
-        prompt: format!("Request: {request}\n"),
+        prompt: if flow == "auto" {
+            format!("Request: {request}\n")
+        } else {
+            format!("Request: {request}\nUse --workflow {flow} for every task.\n")
+        },
         meta: Meta {
             agent: Some(planner.name.clone()),
             ..Meta::default()
@@ -995,6 +1003,11 @@ pub fn plan(request: &str) -> Result<()> {
     let out = dispatch(&ws, &setup, call)?;
     if let Some(e) = out.error {
         bail!(e);
+    }
+    if flow != "auto" {
+        for t in tasks::list(&ws)?.into_iter().filter(|t| t.id > before) {
+            tasks::set_workflow(&ws, t.id, flow)?;
+        }
     }
     println!("{}", out.text.trim());
     task_list(Some(tasks::TODO))

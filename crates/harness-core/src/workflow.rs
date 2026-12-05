@@ -37,6 +37,29 @@ pub enum Expect {
     Fail,
 }
 
+/// Which session a state's agent starts in.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Session {
+    /// A new session (a retry of the same state still resumes that state's own session).
+    #[default]
+    Fresh,
+    /// Resume the previous state's session instead of starting a new one.
+    Continue,
+}
+
+/// How often a state runs.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Once per task.
+    #[default]
+    Task,
+    /// Once per review group (a milestone, or the tasks sharing a `review_group`), after every
+    /// task of the group is done. Such states come last in the file.
+    Milestone,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct State {
     pub id: String,
@@ -55,6 +78,13 @@ pub struct State {
     /// A `changes_needed` signal fails the state even when its check passes (a reviewer's say).
     #[serde(default)]
     pub signal_fails: bool,
+    #[serde(default)]
+    pub session: Session,
+    #[serde(default)]
+    pub scope: Scope,
+    /// An extra check for tasks marked `ui: true`; it must pass after `check`. With a
+    /// `{{checks.x}}` that the workspace does not define, the gate is simply off.
+    pub ui_check: Option<String>,
     #[serde(default = "pass")]
     pub expect: Expect,
     pub on_fail: Option<String>,
@@ -86,6 +116,19 @@ pub struct Workflow {
 impl Workflow {
     pub fn index(&self, id: &str) -> Option<usize> {
         self.states.iter().position(|s| s.id == id)
+    }
+
+    /// How many states each task walks (the milestone-scoped ones come after them).
+    pub fn task_len(&self) -> usize {
+        self.states
+            .iter()
+            .position(|s| s.scope == Scope::Milestone)
+            .unwrap_or(self.states.len())
+    }
+
+    /// The state that reviews a group of tasks, when the workflow has one.
+    pub fn group_state(&self) -> Option<&State> {
+        self.states.iter().find(|s| s.scope == Scope::Milestone)
     }
 }
 
@@ -153,12 +196,50 @@ pub fn parse(
             (Kind::Command, _, None) => bail!("state {}: command state needs `check`", s.id),
             _ => {}
         }
+        if s.session == Session::Continue {
+            let ok = earlier.last().is_some_and(|p| {
+                p.kind == Kind::Agent && p.scope == Scope::Task && s.kind == Kind::Agent
+            });
+            if !ok || s.scope != Scope::Task {
+                bail!(
+                    "state {}: session = \"continue\" needs an agent state right after another agent state",
+                    s.id
+                );
+            }
+        }
+        if s.scope == Scope::Milestone {
+            if !matches!(s.kind, Kind::Agent | Kind::Command)
+                || s.on_fail.is_some()
+                || s.frozen
+                || s.freeze.is_some()
+            {
+                bail!(
+                    "state {}: a milestone state is an agent or command state with no on_fail, freeze or frozen",
+                    s.id
+                );
+            }
+        } else if earlier.iter().any(|e| e.scope == Scope::Milestone) {
+            bail!(
+                "state {}: a task state cannot follow a milestone state",
+                s.id
+            );
+        }
         if let Some(target) = &s.on_fail {
             if !earlier.iter().any(|e| &e.id == target) {
                 bail!("state {}: on_fail {target} is not an earlier state", s.id);
             }
         }
-        for field in [&mut s.check, &mut s.precheck, &mut s.freeze] {
+        if s.ui_check.as_deref().map(str::trim) == Some("{{checks.ui}}")
+            && !checks.contains_key("ui")
+        {
+            s.ui_check = None;
+        }
+        for field in [
+            &mut s.check,
+            &mut s.precheck,
+            &mut s.freeze,
+            &mut s.ui_check,
+        ] {
             if let Some(text) = field {
                 *field = Some(fill(text, checks).with_context(|| format!("state {}", s.id))?);
             }
@@ -217,6 +298,34 @@ mod tests {
     }
 
     #[test]
+    fn session_continue_scope_and_ui_check_parse() {
+        let wf = p("name='w'\n[[state]]\nid='a'\nkind='agent'\nagent='a'\n\
+             [[state]]\nid='b'\nkind='agent'\nagent='a'\nsession='continue'\nui_check='{{checks.ui}}'\n\
+             [[state]]\nid='r'\nkind='agent'\nagent='a'\nscope='milestone'\n")
+        .unwrap();
+        assert_eq!(wf.states[0].session, Session::Fresh);
+        assert_eq!(wf.states[1].session, Session::Continue);
+        assert_eq!(
+            wf.states[1].ui_check, None,
+            "no [checks] ui: the gate is off"
+        );
+        assert_eq!(
+            (wf.task_len(), wf.group_state().unwrap().id.as_str()),
+            (2, "r")
+        );
+        let mut c = checks();
+        c.insert("ui".into(), "harness ui-check".into());
+        let wf = parse(
+            "name='w'\n[[state]]\nid='a'\nkind='agent'\nagent='a'\nui_check='{{checks.ui}}'\n",
+            &c,
+            &agents(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(wf.states[0].ui_check.as_deref(), Some("harness ui-check"));
+    }
+
+    #[test]
     fn extension_kinds_are_valid_only_when_registered() {
         let ok = p("name='w'\n[[state]]\nid='x'\nkind='lint'\n").unwrap();
         assert_eq!(ok.states[0].kind, Kind::Ext("lint".into()));
@@ -248,6 +357,22 @@ mod tests {
             (
                 format!("{head}[[state]]\nid='c'\nkind='command'\n"),
                 "check",
+            ),
+            (
+                "name='w'\n[[state]]\nid='x'\nkind='agent'\nagent='a'\nsession='continue'\n".into(),
+                "continue",
+            ),
+            (
+                format!("{head}[[state]]\nid='h'\nkind='human'\n[[state]]\nid='y'\nkind='agent'\nagent='a'\nsession='continue'\n"),
+                "continue",
+            ),
+            (
+                format!("{head}[[state]]\nid='m'\nkind='agent'\nagent='a'\nscope='milestone'\non_fail='x'\n"),
+                "milestone",
+            ),
+            (
+                format!("{head}[[state]]\nid='m'\nkind='agent'\nagent='a'\nscope='milestone'\n[[state]]\nid='z'\nkind='agent'\nagent='a'\n"),
+                "follow a milestone",
             ),
         ] {
             let err = format!("{:#}", p(&text).unwrap_err());

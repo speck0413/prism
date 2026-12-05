@@ -1,5 +1,5 @@
 name = "tdd"
-description = "red -> green -> red team -> human approval"
+description = "deprecated, the same as full (red -> green -> red team -> human approval); use quick, standard or full"
 
 [[state]]
 id = "red"

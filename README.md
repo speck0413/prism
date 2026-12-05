@@ -29,6 +29,15 @@ shows what fills a session's window, as a panel the TUI and egui can render from
 Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
 tasks, workflows, the flow runner, the planner and the council retrospective.
 
+## Workflow tiers
+
+`harness init` writes `quick` (one agent, one e2e test), `standard` (red then green in one session, one
+red-team review per group of tasks; the default) and `full` (red, green, a red team per task, human approval);
+`tdd` is a deprecated name for `full`. The planner picks a tier per task with `.harness/prompts/flow-rubric.md`
+(edit it; thresholds are placeholders for the flow-ladder benchmark), groups tasks into milestones and review groups,
+and marks tasks that change what a user sees with `--ui`: those get the UI card in their prompts and the
+`harness ui-check` gate. See docs/DESIGN.md, "Tiers, session continue, review groups".
+
 ## Remote development
 Sessions can run detached (`harness session start`, `harness chat --detached`) and on another machine
 over SSH (`harness remote chat HOST:PATH`): the session keeps running when you disconnect and
@@ -70,14 +79,16 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness agent list
     harness skill new NAME --description D
     harness skill list
-    harness task add TITLE [--body T] [--workflow tdd]   task list [--state S] | show ID | rm ID
+    harness task add TITLE [--body T] [--workflow standard] [--milestone M] [--review-group G] [--review none|light|full] [--ui]   task list [--state S] | show ID | rm ID
     harness task move ID STATE [--note N]         task approve ID [--note N] | reject ID --note N
     harness task thread ID [--follow] [--json]    the task's message board: attempts, signals, checks, transitions, notes
     harness task note ID TEXT                     owner feedback: into a session working on the task, else its next dispatch
     harness board [--json] [--watch]              kanban: a column per workflow state, a card per task (green done, yellow
                                                   in progress, red failed/blocked, grey queued); --watch prints on every change
-    harness flow run ID | --all                   run tasks through their workflow (red/green/redteam/approve)
-    harness plan REQUEST                          planner agent splits a request into tasks
+    harness flow run ID | --all                   run tasks through their workflow; --all also runs each review group's red team once its last task is done
+    harness plan REQUEST [--flow quick|standard|full|auto]   planner splits a request into tasks (--flow forces the tier)
+    harness ui-check [PATHS] [--theme DIR] [--floor PX]      UI style lint (UI-10/11/15/17/36/72/81); exit 1 on findings
+    harness design tokens | shots                 print the UI guide's tokens.css / the Playwright screenshot spec
     harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
     harness models                                families: newest model, context, prices, pins, availability
     harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)
