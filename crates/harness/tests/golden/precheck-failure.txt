@@ -1,6 +1,6 @@
 === call 1 ===
 Write the smallest failing end-to-end test that drives the real app as a user would, for this task's acceptance.
-Do not mock the app's own code.
+Do not mock the app's own code; start it on a free port (port 0), never a fixed one. Find controls by role and the exact labels the brief or acceptance names (getByRole, getByLabel), never by invented ids.
 Build only the scaffolding needed to run the test.
 Run it and confirm it fails for the right reason.
 Done means your new test exists and fails for the right reason.
@@ -18,7 +18,7 @@ Check: true
 The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 === call 2 ===
 Write the smallest failing end-to-end test that drives the real app as a user would, for this task's acceptance.
-Do not mock the app's own code.
+Do not mock the app's own code; start it on a free port (port 0), never a fixed one. Find controls by role and the exact labels the brief or acceptance names (getByRole, getByLabel), never by invented ids.
 Build only the scaffolding needed to run the test.
 Run it and confirm it fails for the right reason.
 Done means your new test exists and fails for the right reason.

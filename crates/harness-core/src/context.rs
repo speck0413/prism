@@ -53,6 +53,21 @@ pub const UI_TOKENS: &str = include_str!("defaults/design/tokens.css");
 pub const UI_BASE: &str = include_str!("defaults/design/base.css");
 pub const UI_SHELL: &str = include_str!("defaults/design/shell.html");
 pub const UI_SHOTS: &str = include_str!("defaults/design/ui-shots.spec.ts");
+/// The screenshot spec for the routes `paths` (a comma list such as `/,/settings`); `/` when empty.
+pub fn ui_shots(paths: &str) -> Result<String> {
+    let paths = if paths.trim().is_empty() {
+        "/"
+    } else {
+        paths.trim()
+    };
+    if !paths
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/,_.-:?=&#%~".contains(c))
+    {
+        bail!("--paths takes routes such as /,/settings");
+    }
+    Ok(UI_SHOTS.replace("__PATHS__", paths))
+}
 /// The built-in text of the design guide `name` (`ui`, `markdown`, `egui`, `usability`).
 pub fn builtin_design(name: &str) -> Option<&'static str> {
     DESIGN.iter().find(|(n, _)| *n == name).map(|d| d.1)

@@ -7,7 +7,7 @@ The check `test -f built` exited 1 (expected exit 0).
 Full output: .harness/runs/checks/0001-implement-1.log
 Last 40 lines:
 
-[handoff] flow: escalated haiku → sonnet after: check failed
+[handoff] flow: first capability failure on this model (check failed): retried with the feedback before any escalation
 [attempt_started] flow: implement attempt 2
 [signal] implementer: ok
 [check] flow: 

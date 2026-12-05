@@ -141,9 +141,49 @@ pub enum Outcome {
 enum Step {
     RateLimited(Option<u64>),
     Pass(String),
-    /// The feedback for the next attempt, and a short reason for the thread.
-    Fail(String, String),
+    /// The feedback for the next attempt, a short reason for the thread, and what kind of
+    /// failure it was.
+    Fail(String, String, Cause),
     Blocked(String),
+}
+
+/// Why an attempt failed, for the escalation policy. A capability failure means the model could
+/// not do the work; a mechanical one is a lint finding, a frozen-test edit, a permission denial,
+/// a timeout or a port clash, which the same model fixes when it is told the exact error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Capability,
+    /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`,
+    /// `port clash`).
+    Mechanical(&'static str),
+}
+
+/// Words in a check's output that mean two processes wanted one port.
+const PORT_CLASH: [&str; 4] = [
+    "eaddrinuse",
+    "address already in use",
+    "address in use",
+    "port is already in use",
+];
+
+/// The cause of a failed check: a timeout, a port clash in its last lines, a permission denial
+/// during the attempt, or else the model's own work.
+fn cause_of_check(result: CheckResult, log: &Path, tail_lines: usize, denied: bool) -> Cause {
+    if result == CheckResult::TimedOut {
+        return Cause::Mechanical("timeout");
+    }
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(tail_lines)..]
+        .join("\n")
+        .to_lowercase();
+    if PORT_CLASH.iter().any(|m| tail.contains(m)) {
+        return Cause::Mechanical("port clash");
+    }
+    if denied {
+        return Cause::Mechanical("permission denial");
+    }
+    Cause::Capability
 }
 
 struct Run<'a> {
@@ -234,6 +274,8 @@ impl Run<'_> {
         let mut sessions: HashMap<String, String> = HashMap::new();
         let mut feedback = String::new();
         let mut note = String::new();
+        // Capability failures on the task's current model since it was last escalated.
+        let mut strikes = 0u32;
         loop {
             let st = self.wf.states[idx].clone();
             self.enter(&st.id, &note)?;
@@ -327,7 +369,7 @@ impl Run<'_> {
                         resets_at,
                     });
                 }
-                Step::Fail(text, reason) => {
+                Step::Fail(text, reason, cause) => {
                     log(&format!("task {}: {} failed", self.task.id, st.id));
                     thread::record(
                         self.ws,
@@ -345,7 +387,7 @@ impl Run<'_> {
                         let why = format!("{} failed {attempt} times", st.id);
                         return self.block(&st.id, why, log);
                     }
-                    self.escalate(&st, &reason, log);
+                    self.maybe_escalate(&st, &reason, cause, &mut strikes, log);
                     if let Some(target) = &st.on_fail {
                         idx = self.wf.index(target).context("on_fail")?;
                     }
@@ -384,6 +426,7 @@ impl Run<'_> {
     ) -> Result<Step> {
         let mut note = self.say("note_check_passed", &[]);
         let mut flagged = None;
+        let mut denied = false;
         if let Kind::Ext(kind) = &st.kind {
             if let Err(why) = self.setup.gates.verify(self.ws) {
                 return Ok(Step::Blocked(why));
@@ -394,6 +437,7 @@ impl Run<'_> {
                     return Ok(Step::Fail(
                         self.say("step_failed", &[("kind", kind)]),
                         self.say("reason_step_failed", &[("kind", kind)]),
+                        Cause::Capability,
                     ))
                 }
                 Ok(StepResult::Blocked) => return Ok(Step::Blocked(format!("{kind} blocked"))),
@@ -449,7 +493,7 @@ impl Run<'_> {
             };
             #[allow(clippy::needless_update)] // keeps compiling when `Call` grows a field
             let call = Call {
-                prompt: self.prompt(st, feedback),
+                prompt: self.prompt(st, feedback, attempt),
                 extra_allow,
                 agent: Some(agent.clone()),
                 model: model.clone(),
@@ -484,6 +528,10 @@ impl Run<'_> {
                     .borrow_mut()
                     .insert(st.id.clone(), model.clone());
             }
+            denied = out
+                .done
+                .as_ref()
+                .is_some_and(|d| !d.permission_denials.is_empty());
             if let Some(rule) = out.guard_tripped {
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
             }
@@ -533,6 +581,7 @@ impl Run<'_> {
                     return Ok(Step::Fail(
                         self.say("agent_reported", &[("note", &n)]),
                         self.say("reason_changes_needed", &[("note", &n)]),
+                        Cause::Capability,
                     ))
                 }
                 // With a check, the exit code decides; the signal only carries the note.
@@ -556,6 +605,7 @@ impl Run<'_> {
                             &[("files", &changed.join(", "))],
                         ),
                         self.say("reason_frozen", &[]),
+                        Cause::Mechanical("frozen tests"),
                     ));
                 }
             }
@@ -585,6 +635,7 @@ impl Run<'_> {
                 return Ok(Step::Fail(
                     self.feedback("precheck", pre, Expect::Pass, result, &plog, &note),
                     self.say("reason_precheck_failed", &[]),
+                    self.cause_of(result, &plog, denied),
                 ));
             }
         }
@@ -598,6 +649,7 @@ impl Run<'_> {
                 Some(n) if st.signal_fails => Ok(Step::Fail(
                     self.say("agent_reported", &[("note", &n)]),
                     self.say("reason_changes_needed", &[("note", &n)]),
+                    Cause::Capability,
                 )),
                 _ => Ok(Step::Pass(note)),
             };
@@ -605,7 +657,12 @@ impl Run<'_> {
         Ok(Step::Fail(
             self.feedback("check", cmd, st.expect, result, &log, &note),
             self.say("reason_check_failed", &[]),
+            self.cause_of(result, &log, denied),
         ))
+    }
+
+    fn cause_of(&self, result: CheckResult, log: &Path, denied: bool) -> Cause {
+        cause_of_check(result, log, self.setup.config.flow.tail_lines, denied)
     }
 
     fn agent_of(&self, st: &State) -> Option<&Agent> {
@@ -715,18 +772,58 @@ impl Run<'_> {
         );
     }
 
-    /// After a failed attempt that a next attempt follows: move the task's model one rung up
-    /// (never past the ceiling), once, and note it in the thread. Only when the failed state, or
-    /// the state it sends the task back to, runs on the task's auto model.
-    fn escalate(&self, st: &State, reason: &str, log: &mut dyn FnMut(&str)) {
+    /// The escalation policy (`[flow] escalation`). `capability` (the default) moves the model up
+    /// only when a capability failure repeats on the same model after a retry with the feedback;
+    /// mechanical failures (see [`Cause`]) are retried on the same model and never escalate.
+    /// `any` escalates after every failure; `never` keeps the model. The reasoning is recorded.
+    fn maybe_escalate(
+        &self,
+        st: &State,
+        reason: &str,
+        cause: Cause,
+        strikes: &mut u32,
+        log: &mut dyn FnMut(&str),
+    ) {
+        if !self.escalation_applies(st) {
+            return;
+        }
+        let policy = self.setup.config.flow.escalation.as_str();
+        let held = |key: &str, vars: &[(&str, &str)]| {
+            let text = self.say(key, vars);
+            log_note(self, &text);
+        };
+        match (policy, cause) {
+            ("any", _) => self.escalate(st, reason, log),
+            ("never", _) => held("escalation_off", &[]),
+            (_, Cause::Mechanical(kind)) => held("escalation_mechanical", &[("kind", kind)]),
+            (_, Cause::Capability) => {
+                *strikes += 1;
+                if *strikes >= 2 {
+                    *strikes = 0;
+                    self.escalate(st, reason, log);
+                } else {
+                    held("escalation_retry", &[("reason", reason)]);
+                }
+            }
+        }
+    }
+
+    fn escalation_applies(&self, st: &State) -> bool {
         let back = st
             .on_fail
             .as_deref()
             .and_then(|t| self.wf.index(t))
             .map(|i| &self.wf.states[i]);
-        if self.group.is_some()
-            || !(self.role_is_auto(st) || back.is_some_and(|b| self.role_is_auto(b)))
-        {
+        self.group.is_none()
+            && (self.role_is_auto(st) || back.is_some_and(|b| self.role_is_auto(b)))
+            && self.auto.borrow().is_some()
+    }
+
+    /// After a failed attempt that a next attempt follows: move the task's model one rung up
+    /// (never past the ceiling), once, and note it in the thread. Only when the failed state, or
+    /// the state it sends the task back to, runs on the task's auto model.
+    fn escalate(&self, st: &State, reason: &str, log: &mut dyn FnMut(&str)) {
+        if !self.escalation_applies(st) {
             return;
         }
         let mut slot = self.auto.borrow_mut();
@@ -781,6 +878,7 @@ impl Run<'_> {
         Ok(Some(Step::Fail(
             self.feedback("ui check", cmd, Expect::Pass, result, &log, note),
             self.say("reason_ui_check_failed", &[]),
+            Cause::Mechanical("ui check"),
         )))
     }
 
@@ -890,11 +988,11 @@ impl Run<'_> {
 
     /// The call's prompt (`prompts/state.md`): the task or group block, the check, and what the
     /// last attempt got wrong.
-    fn prompt(&self, st: &State, feedback: &str) -> String {
+    fn prompt(&self, st: &State, feedback: &str, attempt: u32) -> String {
         let t = &self.task;
         let ui_card = self.task.ui.then(|| crate::context::ui_card(self.ws));
         let block = match &self.group {
-            Some(g) => self.group_prompt(g, st),
+            Some(g) => self.group_prompt(g, st, attempt),
             None => crate::templates::text(
                 Some(self.ws),
                 "task",
@@ -920,10 +1018,10 @@ impl Run<'_> {
 
     /// The review block of a group (`prompts/review-group.md`): its tasks, the base commit, the
     /// level and the flags for fix tasks. The state's own check line is added by the caller.
-    fn group_prompt(&self, g: &GroupCtx, st: &State) -> String {
+    fn group_prompt(&self, g: &GroupCtx, st: &State, attempt: u32) -> String {
         let group = &g.group;
         let first = &group.tasks[0];
-        let flags = if group.tasks.iter().any(|t| t.review_group.is_some()) {
+        let mut flags = if group.tasks.iter().any(|t| t.review_group.is_some()) {
             match &first.milestone {
                 Some(m) => format!("--milestone {m} --review-group {}", group.key),
                 None => format!("--review-group {}", group.key),
@@ -931,6 +1029,10 @@ impl Run<'_> {
         } else {
             format!("--milestone {}", group.key)
         };
+        // A fix task for a UI group is a UI task: it gets the card and the ui check.
+        if group.ui() {
+            flags.push_str(" --ui");
+        }
         let tasks: Vec<String> = group
             .tasks
             .iter()
@@ -957,6 +1059,8 @@ impl Run<'_> {
                 ("level", group.level().word()),
                 ("ui", if group.ui() { "yes" } else { "" }),
                 ("state", &st.id),
+                ("round", &attempt.to_string()),
+                ("rounds", &st.max_attempts.to_string()),
                 ("base", g.base.as_deref().unwrap_or_default()),
                 ("flags", &flags),
                 ("tasks", &tasks.join("\n")),
@@ -964,6 +1068,86 @@ impl Run<'_> {
             ],
         )
     }
+}
+
+/// One review round's fix tasks (the new `todo` tasks of the group) become one combined task, so
+/// a review is one batch of work, not one task per finding. The originals are removed.
+fn batch_fixes(
+    ws: &Workspace,
+    setup: &Setup,
+    group: &Group,
+    after: u32,
+    round: u32,
+    log: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let fixes: Vec<Task> = tasks::list(ws)?
+        .into_iter()
+        .filter(|t| {
+            t.id > after && t.state == TODO && milestone::key(t) == Some(group.key.as_str())
+        })
+        .collect();
+    if fixes.len() < 2 {
+        return Ok(());
+    }
+    let first = &fixes[0];
+    let body = fixes
+        .iter()
+        .map(|t| format!("{}\n{}", t.title, t.body).trim().to_string())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let model = fixes
+        .iter()
+        .find_map(|t| t.model.clone())
+        .or_else(|| Some(setup.config.auto.review_floor.clone()));
+    let extras = tasks::Extras {
+        milestone: first.milestone.clone(),
+        review_group: first.review_group.clone(),
+        review: first.review.clone(),
+        ui: fixes.iter().any(|t| t.ui),
+        model,
+        ..tasks::Extras::default()
+    };
+    let title = crate::templates::message(
+        Some(ws),
+        "review_fixes_title",
+        &[("round", &round.to_string())],
+    );
+    let combined = tasks::add_with(ws, &title, &body, &first.workflow, &extras)?;
+    let ids: Vec<String> = fixes.iter().map(|t| format!("{:04}", t.id)).collect();
+    for t in &fixes {
+        tasks::remove(ws, t.id)?;
+    }
+    thread::record(
+        ws,
+        combined.id,
+        Tk::Handoff,
+        "flow",
+        &crate::templates::message(
+            Some(ws),
+            "review_fixes_batched",
+            &[("tasks", &ids.join(", "))],
+        ),
+        serde_json::json!({ "batched": ids }),
+    );
+    log(&format!(
+        "review of {}: {} fix tasks combined into {:04}",
+        group.key,
+        fixes.len(),
+        combined.id
+    ));
+    Ok(())
+}
+
+/// A flow note in the task's thread.
+fn log_note(run: &Run, text: &str) {
+    thread::record(
+        run.ws,
+        run.task.id,
+        Tk::Handoff,
+        "flow",
+        text,
+        serde_json::json!({ "escalation_held": true }),
+    );
 }
 
 /// What an agent sees after a failed check: exit code, log path and the last lines. Nothing else.
@@ -1106,6 +1290,7 @@ pub fn run_review(
         session_models: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
+    let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);
     match run.attempt(&st, attempt, "", &mut HashMap::new())? {
         Step::Pass(_) => {
             record.reviewed = true;
@@ -1113,8 +1298,9 @@ pub fn run_review(
             log(&format!("review of {} passed", group.key));
             Ok(ReviewOutcome::Reviewed)
         }
-        Step::Fail(text, _) => {
+        Step::Fail(text, _, _) => {
             record.rounds += 1;
+            batch_fixes(ws, setup, group, last_id, record.rounds, log)?;
             let open = milestone::groups(&tasks::list(ws)?)
                 .into_iter()
                 .find(|g| g.key == group.key)
@@ -1298,6 +1484,32 @@ mod tests {
             assert_eq!(s, Signal::Malformed, "{t}");
             assert!(why.starts_with("malformed signal"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_failure_is_mechanical_for_timeouts_port_clashes_and_denials_else_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("c.log");
+        std::fs::write(
+            &log,
+            "1 failing\nError: listen EADDRINUSE: address already in use :::4319\n",
+        )
+        .unwrap();
+        let fail = CheckResult::Exit(1);
+        assert_eq!(
+            cause_of_check(fail, &log, 40, false),
+            Cause::Mechanical("port clash")
+        );
+        assert_eq!(
+            cause_of_check(CheckResult::TimedOut, &log, 40, false),
+            Cause::Mechanical("timeout")
+        );
+        std::fs::write(&log, "expected 3, got 4\n").unwrap();
+        assert_eq!(cause_of_check(fail, &log, 40, false), Cause::Capability);
+        assert_eq!(
+            cause_of_check(fail, &log, 40, true),
+            Cause::Mechanical("permission denial")
+        );
     }
 
     #[test]

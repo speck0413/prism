@@ -19,6 +19,7 @@ pub mod context;
 pub mod conversation;
 pub mod council;
 pub mod dashboard;
+pub mod design;
 pub mod detached;
 pub mod dispatch;
 pub mod edit;

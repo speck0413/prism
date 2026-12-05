@@ -6366,12 +6366,14 @@ fn a_failed_check_escalates_the_next_attempt_one_rung_by_price_in_a_fresh_sessio
         "--model",
         "haiku",
     ]);
-    env.hook(2, "touch built");
+    env.hook(3, "touch built");
     env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "done");
-    assert_eq!(env.calls(), 2);
+    assert_eq!(env.calls(), 3);
     assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
-    let second = env.call(2);
+    // the first capability failure is retried on the same model, with the feedback
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-haiku-9-1");
+    let second = env.call(3);
     assert_eq!(flag_of(&second, "--model"), "claude-sonnet-9-1");
     assert!(
         !second.contains(&"--resume".to_string()),
@@ -6385,11 +6387,12 @@ fn a_failed_check_escalates_the_next_attempt_one_rung_by_price_in_a_fresh_sessio
     );
     let recs = dispatch_records(&env);
     assert!(recs[0].get("escalated_from").is_none());
-    assert_eq!(recs[1]["escalated_from"], "haiku");
+    assert!(recs[1].get("escalated_from").is_none());
+    assert_eq!(recs[2]["escalated_from"], "haiku");
     let out = env.ok(&["stats", "--by", "escalation"]);
     let row = |k: &str| out.lines().find(|l| l.starts_with(k)).unwrap().to_string();
     assert!(row("from haiku").contains(" 1 "), "{out}");
-    assert!(row("none").contains(" 1 "), "{out}");
+    assert!(row("none").contains(" 2 "), "{out}");
 }
 
 #[test]
@@ -6423,7 +6426,7 @@ fn escalation_never_passes_the_ceiling_and_the_session_is_kept() {
 }
 
 #[test]
-fn every_failure_escalates_once_until_the_ceiling() {
+fn a_repeated_capability_failure_escalates_one_rung_at_a_time() {
     let env = auto_env("false");
     env.ok(&[
         "task",
@@ -6435,26 +6438,26 @@ fn every_failure_escalates_once_until_the_ceiling() {
         "haiku",
     ]);
     env.ok(&["flow", "run", "1"]);
-    // quick allows 3 attempts: haiku, sonnet, opus; then blocked.
+    // quick allows 3 attempts: a capability failure repeats on haiku, then sonnet; blocked.
     assert_eq!(env.task_state("0001"), "blocked");
     let models: Vec<String> = (1..=3)
         .map(|n| flag_of(&env.call(n), "--model").to_string())
         .collect();
     assert_eq!(
         models,
-        ["claude-haiku-9-1", "claude-sonnet-9-1", "claude-opus-9-1"]
+        ["claude-haiku-9-1", "claude-haiku-9-1", "claude-sonnet-9-1"]
     );
     assert_eq!(
         handoffs(&env, "1")
             .iter()
             .filter(|t| t.starts_with("escalated"))
             .count(),
-        2
+        1
     );
 }
 
 #[test]
-fn a_reviewer_that_wants_changes_escalates_the_implementer_and_reviews_run_on_at_least_sonnet() {
+fn a_reviewers_first_complaint_is_retried_on_the_same_model_and_reviews_run_on_at_least_sonnet() {
     let env = auto_env("test -f built");
     let wfs = env.workspace().join(".harness/workflows");
     std::fs::copy(wfs.join("full.toml"), wfs.join("standard.toml")).unwrap();
@@ -6462,19 +6465,23 @@ fn a_reviewer_that_wants_changes_escalates_the_implementer_and_reviews_run_on_at
     env.hook(2, "touch built");
     env.reply(3, "SIGNAL: changes_needed empty name crashes");
     env.ok(&["flow", "run", "1"]);
-    // red, green, redteam (changes needed) -> green, redteam
+    // red, green, redteam (changes needed) -> green, redteam: a reviewer's first complaint is
+    // retried on the same model.
     assert_eq!(env.calls(), 5);
     let model = |n| flag_of(&env.call(n), "--model").to_string();
     assert_eq!(model(1), "claude-haiku-9-1");
     assert_eq!(model(2), "claude-haiku-9-1");
     assert_eq!(model(3), "claude-sonnet-9-1", "review: max(task, sonnet)");
-    assert_eq!(model(4), "claude-sonnet-9-1", "escalated");
-    assert!(!env.call(4).contains(&"--resume".to_string()));
+    assert_eq!(
+        model(4),
+        "claude-haiku-9-1",
+        "first failure: same-model retry"
+    );
     assert_eq!(model(5), "claude-sonnet-9-1");
     let h = handoffs(&env, "1");
+    assert!(h.iter().all(|t| !t.starts_with("escalated")), "{h:?}");
     assert!(
-        h.iter()
-            .any(|t| t.contains("escalated haiku \u{2192} sonnet after: changes_needed")),
+        h.iter().any(|t| t.contains("first capability failure")),
         "{h:?}"
     );
     assert_eq!(env.task_state("0001"), "approve");
@@ -7720,4 +7727,295 @@ fn an_edited_template_is_what_the_next_dispatch_sends() {
     assert!(p.contains("The owner wrote: use sqlite"), "{p}");
     assert!(p.ends_with("Look at thread 0001."), "{p}");
     assert!(!p.contains("Owner feedback") && !p.contains("harness ctx load thread"));
+}
+
+// ---- triage of a real benchmark run: UI detection, own commands, escalation policy, batching ----
+
+#[test]
+fn plan_looks_again_for_a_ui_when_init_found_none_and_records_it_in_the_thread() {
+    let env = Env::flow("true");
+    assert!(
+        env.ws_file(".harness/harness.toml")
+            .contains("[design]\nui = \"none\"")
+            || env
+                .ws_file(".harness/harness.toml")
+                .contains("ui = \"none\"")
+    );
+    env.hook(
+        1,
+        "harness task add 'Notes app' --body 'Opens in the browser.'",
+    );
+    env.ok(&[
+        "plan",
+        "build a markdown notes app that runs in the browser",
+    ]);
+    let cfg = env.ws_file(".harness/harness.toml");
+    assert!(cfg.contains("ui = \"web\""), "{cfg}");
+    assert!(cfg.contains("ui = \"harness ui-check\""), "{cfg}");
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter().any(|t| t.contains("design ui none \u{2192} web")),
+        "{h:?}"
+    );
+    // the planner may run `harness design`
+    assert!(env.call(1).contains(&"Bash(harness design:*)".to_string()));
+}
+
+#[test]
+fn plan_reads_the_ui_guide_and_a_none_without_signs_stays_none() {
+    let env = Env::flow("true");
+    env.hook(1, "true");
+    env.ok(&["plan", "write a parser"]);
+    assert!(env
+        .ws_file(".harness/harness.toml")
+        .contains("ui = \"none\""));
+    std::fs::create_dir_all(env.workspace().join("docs")).unwrap();
+    std::fs::write(env.workspace().join("docs/ui-guide.md"), "# GUI rules\n").unwrap();
+    env.hook(2, "true");
+    env.ok(&["plan", "write a parser"]);
+    assert!(env
+        .ws_file(".harness/harness.toml")
+        .contains("ui = \"web\""));
+}
+
+#[test]
+fn design_set_ui_updates_the_config_and_the_planner_is_told_to_use_it() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "First"]);
+    env.ok(&["design", "set-ui", "egui"]);
+    let cfg = env.ws_file(".harness/harness.toml");
+    assert!(
+        cfg.contains("[design]") && cfg.contains("ui = \"egui\""),
+        "{cfg}"
+    );
+    assert!(cfg.contains("ui = \"harness ui-check\""), "{cfg}");
+    assert!(!env.harness(&["design", "set-ui", "tui"]).status.success());
+    let h = handoffs(&env, "1");
+    assert!(h.iter().any(|t| t.contains("none \u{2192} egui")), "{h:?}");
+    assert!(env
+        .ws_file(".harness/agents/planner.md")
+        .contains("harness design set-ui web|web-react|egui|none"));
+}
+
+#[test]
+fn design_shots_takes_its_routes_as_a_flag_not_an_env_var() {
+    let env = Env::flow("true");
+    let out = env.ok(&["design", "shots", "--paths", "/,/settings"]);
+    assert!(out.contains("'/,/settings'"), "{out}");
+    assert!(
+        !out.contains("UI_SHOTS_PATHS") && !out.contains("__PATHS__"),
+        "{out}"
+    );
+    assert!(!env
+        .harness(&["design", "shots", "--paths", "/;rm"])
+        .status
+        .success());
+    let red_team = env.ws_file(".harness/agents/milestone-red-team.md");
+    assert!(red_team.contains("harness design shots --paths"));
+    assert!(!red_team.contains("UI_SHOTS_PATHS"));
+}
+
+#[test]
+fn the_harnesss_own_commands_are_allowed_whatever_the_users_allow_list_says() {
+    let env = Env::new();
+    env.init_plain();
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let start = text.find("allow = [").unwrap();
+    let end = start + text[start..].find("]\n").unwrap() + 2;
+    let narrow = format!(
+        "{}allow = [\"Bash(ls:*)\"]\n{}",
+        &text[..start],
+        &text[end..]
+    );
+    std::fs::write(&cfg, narrow).unwrap();
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    for want in [
+        "Bash(ls:*)",
+        "Bash(harness ctx load:*)",
+        "Bash(harness task add:*)",
+        "Bash(harness design:*)",
+        "Bash(harness ui-check:*)",
+    ] {
+        assert!(argv.contains(&want.to_string()), "{want}: {argv:?}");
+    }
+    assert!(
+        !argv.contains(&"Bash(harness:*)".to_string()),
+        "narrow patterns only"
+    );
+}
+
+fn set_escalation(env: &Env, how: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace(
+            "escalation = \"capability\"",
+            &format!("escalation = \"{how}\""),
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_ui_check_failure_is_mechanical_retried_on_the_same_model_and_never_escalates() {
+    let env = auto_env("true");
+    env.set_check("ui", "test -f uiok");
+    env.ok(&[
+        "task",
+        "add",
+        "Screen",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+        "--ui",
+    ]);
+    env.hook(2, "touch uiok");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-haiku-9-1");
+    assert!(
+        prompt_of(&env.call(2)).contains("ui check"),
+        "the exact error is shown"
+    );
+    let h = handoffs(&env, "1");
+    assert!(h.iter().all(|t| !t.starts_with("escalated")), "{h:?}");
+    assert!(
+        h.iter()
+            .any(|t| t.contains("ui check failure is mechanical")),
+        "{h:?}"
+    );
+}
+
+#[test]
+fn a_port_clash_is_mechanical_and_so_are_repeated_ones() {
+    let env = auto_env("test -f built || { echo 'Error: listen EADDRINUSE: address already in use :::4319'; exit 1; }");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(3, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    for n in 1..=3 {
+        assert_eq!(
+            flag_of(&env.call(n), "--model"),
+            "claude-haiku-9-1",
+            "call {n}"
+        );
+    }
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t.contains("port clash failure is mechanical")),
+        "{h:?}"
+    );
+    assert!(h.iter().all(|t| !t.starts_with("escalated")), "{h:?}");
+}
+
+#[test]
+fn the_escalation_switch_restores_every_failure_or_turns_it_off() {
+    let env = auto_env("test -f built");
+    set_escalation(&env, "any");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+
+    let env = auto_env("false");
+    set_escalation(&env, "never");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.ok(&["flow", "run", "1"]);
+    for n in 1..=3 {
+        assert_eq!(flag_of(&env.call(n), "--model"), "claude-haiku-9-1");
+    }
+}
+
+#[test]
+fn the_red_prompt_asks_for_free_ports_and_the_briefs_labels_and_the_implementer_never_edits_frozen_tests(
+) {
+    let env = Env::new();
+    env.init_plain();
+    let red = env.ws_file(".harness/agents/tdd-red.md");
+    assert!(red.contains("free port (port 0)"), "{red}");
+    assert!(
+        red.contains("getByRole") && red.contains("getByLabel"),
+        "{red}"
+    );
+    assert!(red.contains("never by invented ids"), "{red}");
+    let imp = env.ws_file(".harness/agents/implementer.md");
+    assert!(imp.contains("never edit a frozen test"), "{imp}");
+}
+
+#[test]
+fn a_review_that_files_several_fix_tasks_gets_one_combined_task() {
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1", "--ui"]);
+    env.hook(
+        2,
+        "harness task add 'Dark theme' --workflow g --milestone m1 --body 'UI-94 gutter.'; \
+         harness task add 'Touch targets' --workflow g --milestone m1 --ui --body 'UI-36 44px.'",
+    );
+    env.reply(2, "SIGNAL: changes_needed two problems");
+    let out = env.ok(&["flow", "run", "--all"]);
+    let list = env.ok(&["task", "list"]);
+    assert_eq!(list.lines().count(), 2, "{list}");
+    let fix = env.ok(&["task", "show", "4"]);
+    assert!(fix.contains("Review fixes, round 1"), "{fix}");
+    assert!(
+        fix.contains("UI-94 gutter.") && fix.contains("UI-36 44px."),
+        "{fix}"
+    );
+    assert!(
+        fix.contains("ui: true") && fix.contains("milestone: m1"),
+        "{fix}"
+    );
+    assert!(
+        handoffs(&env, "4").iter().any(|t| t.contains("0002, 0003")),
+        "{out}"
+    );
+    assert_eq!(env.task_state("0004"), "done", "{out}");
+    let p = prompt_of(&env.call(2)).to_string();
+    assert!(
+        p.contains("--milestone m1 --ui"),
+        "UI groups get --ui fix tasks: {p}"
+    );
+    assert!(p.contains("Review round 1 of 2"), "{p}");
+}
+
+#[test]
+fn a_quick_ui_task_runs_the_ui_check() {
+    let env = Env::tiers("true");
+    env.set_check("ui", "echo run >> ui.log; test -f clean");
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.hook(1, "touch clean");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.ws_file("ui.log").lines().count(), 1);
 }
