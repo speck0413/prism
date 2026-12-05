@@ -14,7 +14,7 @@ Sizes
 
 Shell (workspace)
 7. Top: 40 tab row (mark, switcher, tabs, Ctrl+K search 300 x 28, bell, theme), 60 command row of icon+label commands in named groups with 12 px group labels. Body: sidebar 240 with a segmented toggle and a 28 px tree, tabbed main area (30 px tabs), detail panel 340, bottom panel with 34 px tabs, 22 px icon-first status bar. A 64 px status header shows only while work runs or needs the person. (UI-22, UI-24, UI-47)
-8. Ribbon tab: 34 high, selected one filled with the app surface and a 2 px accent underline; contextual tabs are usage-tinted. Pressed toggles: action-selected fill + 1 px running border. (UI-24, UI-54)
+8. Ribbon tab: 34 high, selected one filled with the app surface and a 2 px accent underline; contextual tabs are usage-tinted. Pressed toggles: action-selected fill + 1 px primary border. (UI-24, UI-54)
 
 Components
 9. One primary button per screen; quiet accent-text buttons for secondary actions ("Cancel", "Open the app"); danger only to confirm. Buttons are verbs in sentence case. (UI-01, UI-40, UI-81)
@@ -37,8 +37,8 @@ Start from the kit
 House style (must; full text in `design:ui`, HS-nn)
 - HS-01 Dense like PRISM's real app: 13 px text, 12 px captions, 24-32 px rows, 28 px compact controls, spacing 4/8/12/16, no big page headings.
 - HS-02 Every main screen, welcome and empty states included, sits in the PRISM frame: tab row with Ctrl+K, ribbon, sidebar, tabbed main, bottom panel, status bar.
-- HS-10 Status: green done, yellow in progress or waiting for approval, red failed or blocked, grey queued or idle; 3-4 px edge + icon + word.
-- HS-11 "Needs you" is its own state: solid badge naming the reason, tinted card, sorted first.
+- HS-10 Status: green done, yellow running or in progress, red failed, blocked or needs you (waiting for approval), grey queued or idle; 3-4 px edge + icon + word.
+- HS-11 "Needs you" is red like failed, told apart only by a solid badge naming the reason; tinted card, sorted first. No other colour.
 - HS-20 Plain words ("Writing tests", "Waiting for you"); never `tdd-red`, `0001`, `human_note`.
 - HS-21 Models, raw config and logs hidden by default (model reads "Auto"; "Details" toggle).
 - HS-30 Content spans the window; no centred fixed column, no split preview.

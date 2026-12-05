@@ -179,12 +179,12 @@ React + MUI: `Button` (`variant="contained"` only for the one primary), `TextFie
 
   | Token name | Means | Typical words |
   |---|---|---|
-  | `needsYou` | The person must act before things continue | "Needs you", "Needs a password", "Check this" |
-  | `waiting` | Idle, paused, not started, waiting on something that is not the person | "Not started", "Paused", "Queued" |
+  | `needsYou` | The person must act before things continue, including waiting for approval (red, like `error`; told apart by a badge naming the reason, and sorted first) | "Needs you", "Needs a password", "Check this" |
+  | `waiting` | Grey: idle, paused, not started, waiting on something that is not the person | "Not started", "Paused", "Queued" |
   | `usage` | Held by a limit that lifts by itself (a quota, a cool-down, a locked resource) | "Out of usage", "Cooling down" |
-  | `ok` | Done, saved, found, connected | "Saved", "Done", "Connected" |
-  | `error` | Failed, not usable | "Failed", "Not found", "Offline" |
-  | `running` | Work in motion | "Exporting", "Syncing", "Cutting" |
+  | `ok` | Green: done, saved, found, connected | "Saved", "Done", "Connected" |
+  | `error` | Red: failed, not usable | "Failed", "Not found", "Offline" |
+  | `running` | Yellow (amber in dark): work in motion, in progress | "Exporting", "Syncing", "Cutting" |
 
 - **UI-61** (must, review) A status is always an icon and a word; the colour reinforces it. One icon per status, the same everywhere.
 - **UI-62** (must, review) Use the five roles as named: `fg` for status text and icons on any surface; `bg` + `border` for a tinted chip or box; `solid` + `on-solid` for a bar, a left edge or a strong button. Set `data-status="<name>"` on a `ui-chip`, `ui-card`, `ui-status` or `ui-progress` and the class picks the roles.
@@ -291,12 +291,13 @@ the one fix:
 ### Status colours and attention
 - HS-10 (must) Task and work status colours:
   - green: done
-  - yellow (amber in dark mode): in progress, including waiting for approval
-  - red: failed or blocked
+  - yellow (amber in dark mode): running or in progress
+  - red: failed, blocked, or needs you (waiting for approval)
   - grey: queued or idle
   The colour is a 3–4 px left border or edge, plus an icon and a status word. Colour is never the only signal.
 - HS-11 (must) "Needs you" is its own state, never just a colour. It gets a solid badge that names
-  the reason (approval, sign in, reconnect, guard stopped it, question), and a tinted card.
+  the reason (approval, sign in, reconnect, guard stopped it, question), and a tinted card. It is red,
+  the same as failed; the badge is the only difference, and no other colour marks it.
   Anything that needs the user sorts first.
 
 ### Words and what to show

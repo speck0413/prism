@@ -13,7 +13,7 @@ export type ResolvedThemeMode = 'light' | 'dark';
 // Six values per mode. Rules:
 //   contrast on main  >= 4.5:1      contrast on hover >= 4.5:1
 //   fg on surface.paper and on soft >= 4.5:1
-// Do not use an amber, red or green that reads as a status (needsYou, error, ok).
+// Do not use a yellow, red or green that reads as a status (running, needsYou, error, ok).
 // `initTheme()` writes these onto :root, over the defaults in tokens.css.
 // =================================================================================================
 export interface Accent {
@@ -93,12 +93,12 @@ export const UI_TOKENS: Record<ResolvedThemeMode, UiTokens> = {
     primary: { main: ACCENT.light.main, hover: ACCENT.light.hover, contrastText: ACCENT.light.contrast },
     accent: { fg: ACCENT.light.fg, soft: ACCENT.light.soft },
     status: {
-      needsYou: { fg: '#8A4B00', bg: '#FFF1D6', border: '#E9B44C', solid: '#B45309', onSolid: '#FFFFFF' },
+      needsYou: { fg: '#B3261E', bg: '#FDE7E4', border: '#F0A8A0', solid: '#B3261E', onSolid: '#FFFFFF' },
       waiting: { fg: '#4A5362', bg: '#ECEEF2', border: '#C5CAD3', solid: '#586172', onSolid: '#FFFFFF' },
       usage: { fg: '#6B35C2', bg: '#F1E9FD', border: '#C9B1F2', solid: '#6B35C2', onSolid: '#FFFFFF' },
       ok: { fg: '#17693F', bg: '#E1F4E9', border: '#9AD3B3', solid: '#1A7F4B', onSolid: '#FFFFFF' },
       error: { fg: '#B3261E', bg: '#FDE7E4', border: '#F0A8A0', solid: '#B3261E', onSolid: '#FFFFFF' },
-      running: { fg: '#1D49B3', bg: '#E4ECFC', border: '#A9C0F3', solid: '#2458D3', onSolid: '#FFFFFF' },
+      running: { fg: '#8A4B00', bg: '#FFF1D6', border: '#E9B44C', solid: '#B45309', onSolid: '#FFFFFF' },
     },
     scrim: 'rgba(20, 24, 33, 0.42)',
     elevation: {
@@ -117,12 +117,12 @@ export const UI_TOKENS: Record<ResolvedThemeMode, UiTokens> = {
     primary: { main: ACCENT.dark.main, hover: ACCENT.dark.hover, contrastText: ACCENT.dark.contrast },
     accent: { fg: ACCENT.dark.fg, soft: ACCENT.dark.soft },
     status: {
-      needsYou: { fg: '#FFC66B', bg: '#3A2A0C', border: '#7A5718', solid: '#F2A93B', onSolid: '#1B1300' },
+      needsYou: { fg: '#FF9A8D', bg: '#3B1714', border: '#8A3129', solid: '#E5594B', onSolid: '#1F0503' },
       waiting: { fg: '#B4BCC9', bg: '#262A32', border: '#434A57', solid: '#8791A1', onSolid: '#14161A' },
       usage: { fg: '#C9AEFF', bg: '#2B2142', border: '#5B4691', solid: '#A583F5', onSolid: '#160B33' },
       ok: { fg: '#6FD9A4', bg: '#12301F', border: '#256B45', solid: '#3BB67A', onSolid: '#05210F' },
       error: { fg: '#FF9A8D', bg: '#3B1714', border: '#8A3129', solid: '#E5594B', onSolid: '#1F0503' },
-      running: { fg: '#8FB0FF', bg: '#1B2747', border: '#34509A', solid: '#3564DB', onSolid: '#FFFFFF' },
+      running: { fg: '#FFC66B', bg: '#3A2A0C', border: '#7A5718', solid: '#F2A93B', onSolid: '#1B1300' },
     },
     scrim: 'rgba(0, 0, 0, 0.6)',
     elevation: {

@@ -99,12 +99,12 @@ pub const LIGHT: Tokens = Tokens {
     accent_fg: rgb(0x1D49B3),
     accent_soft: rgb(0xE4ECFC),
     statuses: [
-        status(0x8A4B00, 0xFFF1D6, 0xE9B44C, 0xB45309, 0xFFFFFF),
+        status(0xB3261E, 0xFDE7E4, 0xF0A8A0, 0xB3261E, 0xFFFFFF),
         status(0x4A5362, 0xECEEF2, 0xC5CAD3, 0x586172, 0xFFFFFF),
         status(0x6B35C2, 0xF1E9FD, 0xC9B1F2, 0x6B35C2, 0xFFFFFF),
         status(0x17693F, 0xE1F4E9, 0x9AD3B3, 0x1A7F4B, 0xFFFFFF),
         status(0xB3261E, 0xFDE7E4, 0xF0A8A0, 0xB3261E, 0xFFFFFF),
-        status(0x1D49B3, 0xE4ECFC, 0xA9C0F3, 0x2458D3, 0xFFFFFF),
+        status(0x8A4B00, 0xFFF1D6, 0xE9B44C, 0xB45309, 0xFFFFFF),
     ],
 };
 
@@ -126,12 +126,12 @@ pub const DARK: Tokens = Tokens {
     accent_fg: rgb(0x8FB0FF),
     accent_soft: rgb(0x1B2747),
     statuses: [
-        status(0xFFC66B, 0x3A2A0C, 0x7A5718, 0xF2A93B, 0x1B1300),
+        status(0xFF9A8D, 0x3B1714, 0x8A3129, 0xE5594B, 0x1F0503),
         status(0xB4BCC9, 0x262A32, 0x434A57, 0x8791A1, 0x14161A),
         status(0xC9AEFF, 0x2B2142, 0x5B4691, 0xA583F5, 0x160B33),
         status(0x6FD9A4, 0x12301F, 0x256B45, 0x3BB67A, 0x05210F),
         status(0xFF9A8D, 0x3B1714, 0x8A3129, 0xE5594B, 0x1F0503),
-        status(0x8FB0FF, 0x1B2747, 0x34509A, 0x3564DB, 0xFFFFFF),
+        status(0xFFC66B, 0x3A2A0C, 0x7A5718, 0xF2A93B, 0x1B1300),
     ],
 };
 
@@ -222,7 +222,7 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.override_text_color = None;
     v.weak_text_color = Some(t.text_secondary);
     v.hyperlink_color = t.accent_fg;
-    v.warn_fg_color = t.status(Status::NeedsYou).fg;
+    v.warn_fg_color = t.status(Status::Running).fg;
     v.error_fg_color = t.status(Status::Error).fg;
     v.window_stroke = Stroke::new(1.0, t.border_hairline);
     v.window_corner_radius = CornerRadius::same(RADIUS_DIALOG);

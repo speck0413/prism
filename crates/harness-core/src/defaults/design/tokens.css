@@ -32,10 +32,10 @@
   --ui-accent-soft: #E4ECFC;
   --ui-action-selected: #DCE6FB;
   /* Status: fg text and icon, bg tinted fill, border, solid bar or strong button, on-solid text on solid */
-  --ui-status-needs-you-fg: #8A4B00;
-  --ui-status-needs-you-bg: #FFF1D6;
-  --ui-status-needs-you-border: #E9B44C;
-  --ui-status-needs-you-solid: #B45309;
+  --ui-status-needs-you-fg: #B3261E;
+  --ui-status-needs-you-bg: #FDE7E4;
+  --ui-status-needs-you-border: #F0A8A0;
+  --ui-status-needs-you-solid: #B3261E;
   --ui-status-needs-you-on-solid: #FFFFFF;
   --ui-status-waiting-fg: #4A5362;
   --ui-status-waiting-bg: #ECEEF2;
@@ -57,10 +57,10 @@
   --ui-status-error-border: #F0A8A0;
   --ui-status-error-solid: #B3261E;
   --ui-status-error-on-solid: #FFFFFF;
-  --ui-status-running-fg: #1D49B3;
-  --ui-status-running-bg: #E4ECFC;
-  --ui-status-running-border: #A9C0F3;
-  --ui-status-running-solid: #2458D3;
+  --ui-status-running-fg: #8A4B00;
+  --ui-status-running-bg: #FFF1D6;
+  --ui-status-running-border: #E9B44C;
+  --ui-status-running-solid: #B45309;
   --ui-status-running-on-solid: #FFFFFF;
   /* Scrim and elevation */
   --ui-scrim: rgba(20, 24, 33, 0.42);
@@ -163,11 +163,11 @@
     --ui-accent-soft: #1B2747;
     --ui-action-selected: #26365C;
     /* Status: fg text and icon, bg tinted fill, border, solid bar or strong button, on-solid text on solid */
-    --ui-status-needs-you-fg: #FFC66B;
-    --ui-status-needs-you-bg: #3A2A0C;
-    --ui-status-needs-you-border: #7A5718;
-    --ui-status-needs-you-solid: #F2A93B;
-    --ui-status-needs-you-on-solid: #1B1300;
+    --ui-status-needs-you-fg: #FF9A8D;
+    --ui-status-needs-you-bg: #3B1714;
+    --ui-status-needs-you-border: #8A3129;
+    --ui-status-needs-you-solid: #E5594B;
+    --ui-status-needs-you-on-solid: #1F0503;
     --ui-status-waiting-fg: #B4BCC9;
     --ui-status-waiting-bg: #262A32;
     --ui-status-waiting-border: #434A57;
@@ -188,11 +188,11 @@
     --ui-status-error-border: #8A3129;
     --ui-status-error-solid: #E5594B;
     --ui-status-error-on-solid: #1F0503;
-    --ui-status-running-fg: #8FB0FF;
-    --ui-status-running-bg: #1B2747;
-    --ui-status-running-border: #34509A;
-    --ui-status-running-solid: #3564DB;
-    --ui-status-running-on-solid: #FFFFFF;
+    --ui-status-running-fg: #FFC66B;
+    --ui-status-running-bg: #3A2A0C;
+    --ui-status-running-border: #7A5718;
+    --ui-status-running-solid: #F2A93B;
+    --ui-status-running-on-solid: #1B1300;
     /* Scrim and elevation */
     --ui-scrim: rgba(0, 0, 0, 0.6);
     --ui-elevation-1: 0 1px 2px rgba(0, 0, 0, 0.4);
@@ -224,11 +224,11 @@
   --ui-accent-soft: #1B2747;
   --ui-action-selected: #26365C;
   /* Status: fg text and icon, bg tinted fill, border, solid bar or strong button, on-solid text on solid */
-  --ui-status-needs-you-fg: #FFC66B;
-  --ui-status-needs-you-bg: #3A2A0C;
-  --ui-status-needs-you-border: #7A5718;
-  --ui-status-needs-you-solid: #F2A93B;
-  --ui-status-needs-you-on-solid: #1B1300;
+  --ui-status-needs-you-fg: #FF9A8D;
+  --ui-status-needs-you-bg: #3B1714;
+  --ui-status-needs-you-border: #8A3129;
+  --ui-status-needs-you-solid: #E5594B;
+  --ui-status-needs-you-on-solid: #1F0503;
   --ui-status-waiting-fg: #B4BCC9;
   --ui-status-waiting-bg: #262A32;
   --ui-status-waiting-border: #434A57;
@@ -249,11 +249,11 @@
   --ui-status-error-border: #8A3129;
   --ui-status-error-solid: #E5594B;
   --ui-status-error-on-solid: #1F0503;
-  --ui-status-running-fg: #8FB0FF;
-  --ui-status-running-bg: #1B2747;
-  --ui-status-running-border: #34509A;
-  --ui-status-running-solid: #3564DB;
-  --ui-status-running-on-solid: #FFFFFF;
+  --ui-status-running-fg: #FFC66B;
+  --ui-status-running-bg: #3A2A0C;
+  --ui-status-running-border: #7A5718;
+  --ui-status-running-solid: #F2A93B;
+  --ui-status-running-on-solid: #1B1300;
   /* Scrim and elevation */
   --ui-scrim: rgba(0, 0, 0, 0.6);
   --ui-elevation-1: 0 1px 2px rgba(0, 0, 0, 0.4);

@@ -79,14 +79,14 @@ Status (`fg / bg / border / solid / on_solid`), one `StatusColors` per status an
 
 | Status | Light | Dark |
 |---|---|---|
-| needs_you | 8A4B00 FFF1D6 E9B44C B45309 FFFFFF | FFC66B 3A2A0C 7A5718 F2A93B 1B1300 |
+| needs_you | B3261E FDE7E4 F0A8A0 B3261E FFFFFF | FF9A8D 3B1714 8A3129 E5594B 1F0503 |
 | waiting | 4A5362 ECEEF2 C5CAD3 586172 FFFFFF | B4BCC9 262A32 434A57 8791A1 14161A |
 | usage | 6B35C2 F1E9FD C9B1F2 6B35C2 FFFFFF | C9AEFF 2B2142 5B4691 A583F5 160B33 |
 | ok | 17693F E1F4E9 9AD3B3 1A7F4B FFFFFF | 6FD9A4 12301F 256B45 3BB67A 05210F |
 | error | B3261E FDE7E4 F0A8A0 B3261E FFFFFF | FF9A8D 3B1714 8A3129 E5594B 1F0503 |
-| running | 1D49B3 E4ECFC A9C0F3 2458D3 FFFFFF | 8FB0FF 1B2747 34509A 3564DB FFFFFF |
+| running | 8A4B00 FFF1D6 E9B44C B45309 FFFFFF | FFC66B 3A2A0C 7A5718 F2A93B 1B1300 |
 
-`warn_fg_color` = needs_you.fg, `error_fg_color` = error.fg. Selected list rows: action-selected
+`warn_fg_color` = running.fg (the yellow), `error_fg_color` = error.fg. Selected list rows: action-selected
 fill with **primary text**, never accent-soft with accent text.
 
 ## Radius, shadow, focus (UI-13, UI-72)
@@ -131,7 +131,7 @@ and the phone bar. Disabled commands stay visible, reason in the tooltip.
 
 - Buttons: outlined default (paper, 1 px strong, `Button` style), primary (one per screen), quiet
   (no frame, accent-fg 13/600; "Cancel", "Open the app"), danger only to confirm. Ribbon commands
-  are frameless with hover fill; toggles pressed = action-selected + 1 px running.border.
+  are frameless with hover fill; toggles pressed = action-selected + 1 px primary border.
 - Fields: label 13/600 above, 4 px gap, 32 px sunken field with strong border; focus = accent
   border; help 12 secondary below; error 12 error.fg below. `labelled_by` the label.
 - Card: raised, hairline, radius 6, padding 6 on a board, 12 elsewhere, 3 px status-solid left edge
