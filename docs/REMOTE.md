@@ -3,6 +3,10 @@
 Run a workspace on another machine over SSH and talk to a live session from here. The session lives
 on the remote, so closing the laptop, losing Wi-Fi or quitting the terminal does not stop it.
 
+When ssh is not available there is a second transport, an encrypted direct connection (see "Direct
+TLS transport" below). It carries the same `harness rpc` messages; every `remote` command accepts
+`HOST:PATH` (ssh) or `tls://HOST:PORT/PATH` (TLS), and the dashboard lists both.
+
 Any OS can be the host (Linux, macOS or Windows) and any OS can be the client. The transport is the
 system OpenSSH client, and the client runs exactly one thing on the host: `harness rpc`. Everything
 else is JSON sent to that process, never shell text, so it does not matter whether the host's shell
@@ -209,3 +213,78 @@ signed-in `claude`. Connect once by hand (`ssh HOST`) to accept the host key.
 Passwords, keys, tokens, `~/.claude` or any Claude credentials, and environment secrets. The only
 file `harness` sends to a host is its own binary, only after you confirm (or pass `--yes`). The
 tmux launch forwards no `ANTHROPIC_*` or other credential variables.
+
+## Direct TLS transport
+For hosts where ssh is not an option. **Use it on a private network** (a tailnet or other VPN, a
+home LAN), not on the open internet: it is meant to be reachable only by machines you already trust,
+with the pairing code and certificate pin as a second lock. Example on a tailnet:
+
+    # on the host
+    harness serve --listen 100.64.1.2:7443
+    # on the client, once
+    harness remote pair 100.64.1.2:7443        # type the code the server printed
+    # afterwards, as with ssh but with a tls:// address
+    harness remote chat tls://100.64.1.2:7443/srv/app
+    harness remote sessions tls://100.64.1.2:7443/~/app    # ~/ paths: tls://HOST:PORT/~/app
+
+`harness serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. A
+wildcard address (`0.0.0.0`, `::`) is refused unless `--allow-public` is also given. It prints the
+certificate's SHA-256 fingerprint and, when no client is paired yet (or with `--pair`; or Enter on a
+terminal), a pairing code. `harness serve --list-clients` shows the paired clients; `harness serve
+--revoke NAME` removes one (new connections are refused at once and open ones end within a few
+seconds; there is no need to restart the server). `remote check`, `init`, `chat`, `attach`,
+`sessions`, `run`, `logs` and `stop` work over either transport; `remote install` is ssh only.
+
+### How it works
+- **TLS 1.3 only** (`rustls`, `ring` provider; the crate is built without TLS 1.2 support at all).
+  The server's identity is one self-signed ECDSA P-256 certificate made on first start (`rcgen`)
+  and kept in the user state directory (`serve-cert.pem`, `serve-key.pem`, mode 0600). There is no
+  CA: clients **pin** the certificate's SHA-256 fingerprint and accept exactly that certificate
+  (a custom verifier; names and dates are ignored, the handshake signature is checked). A changed
+  certificate is refused with a message saying so; re-pair if you caused the change.
+- **Pairing** (the first connection only). The server holds one code in memory: 8 characters from
+  `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no 0/O/1/I), valid 10 minutes, 5 attempts, one use. The client
+  and server run **SPAKE2** (the `spake2` crate) with that code as the password *inside* the TLS
+  connection. The code never crosses the wire and cannot be guessed offline from a recording or from
+  a fake server's replies; each attempt gives an attacker exactly one guess. The PAKE identities
+  include the server certificate's fingerprint and a value exported from this TLS session (RFC 5705
+  exporter), so a man in the middle, who must show its own certificate and has its own TLS sessions,
+  derives a different key and fails. Both sides then confirm the key with HMAC-SHA256, the server
+  first, so a fake server learns nothing that can be tested offline.
+- **The credential** is a random-looking 32-byte token derived from the PAKE key (HMAC-SHA256). The
+  client keeps it with the pinned fingerprint in `remote-tls.json` (state directory, mode 0600).
+  The server stores only its SHA-256 (`serve-clients.json`, mode 0600), so a copy of the server's
+  files does not let anyone act as a client. A token was chosen over a client certificate because
+  it needs no second certificate path to verify, revoke or rotate on the server, and travels only
+  inside TLS to a server whose certificate is already pinned.
+- **Later connections** pin-check the certificate, then send `{"auth":"token","name":...,"token":...}`
+  as the first line; only after it is accepted do any JSON-RPC lines flow. Anything else first gets
+  `authentication required` and the connection ends. Failed attempts are counted per address: five
+  failures in a minute lock that address out for a minute. Unauthenticated connections are cut off
+  after 10 s, lines before authentication are limited to 4 KiB, and at most 64 connections are open.
+- The key exchange is classical (X25519, P-256); the `ring` provider has no post-quantum groups.
+
+### Threat model
+What it protects against, assuming the pairing code was typed from the server's own screen:
+- **Eavesdroppers and tampering** on the network: TLS 1.3 encrypts and authenticates everything.
+- **Impostor servers** (DNS or routing tricks): the pinned fingerprint must match exactly.
+- **Man in the middle at pairing time**: the PAKE is bound to the certificate and the TLS session.
+- **Guessing the code**: 5 attempts, 10 minutes, one use, plus the per-address lockout.
+- **Unknown clients**: nothing runs, not even `hello`, before authentication.
+
+What it does **not** protect against:
+- **A compromised host.** The server runs as the user who started it, and a paired client can start
+  claude sessions and run harness commands as that user (exactly like ssh).
+- **A stolen client credential file** (`remote-tls.json`): whoever holds it is that client until you
+  `--revoke` it. Keep the file private, keep the disk encrypted, and revoke a lost laptop at once.
+- **Someone who sees the pairing code on your screen** (or shoulder-surfs it) within its 10 minutes
+  and reaches the port before you do. Pair promptly, on a network you control.
+- **Exposure to the internet.** There is no CA and no revocation list for certificates, and a
+  denial-of-service from many addresses is not prevented. Do not publish the port.
+- **A server whose state directory is stolen**: the private key lets an impostor pose as that
+  server to clients that pinned it (delete `serve-cert.pem` and `serve-key.pem` and re-pair).
+- **A trojaned harness binary or a compromised client machine.**
+- Windows: files are created in the user's profile, but 0600 is a Unix mode; rely on the profile's
+  permissions there.
+
+`HARNESS_PAIR_TTL_SECS` can only shorten the 10 minutes (it exists for tests).

@@ -1,0 +1,1191 @@
+//! The direct transport: `harness rpc` over TLS 1.3, for hosts where ssh is not available.
+//!
+//! Everything here is built from `rustls` (TLS 1.3 only, `ring` provider), `rcgen` (the server's
+//! self-signed certificate), `spake2` (the password-authenticated key exchange used to pair) and
+//! `ring` (SHA-256, HMAC, randomness, constant-time compare). No cryptography is written here; this
+//! file only composes them. `docs/REMOTE.md` has the threat model.
+//!
+//! The shape:
+//! * The server has one long-lived self-signed certificate. Clients do not trust a CA; they *pin*
+//!   the certificate's SHA-256 fingerprint, and a changed certificate is refused.
+//! * The first time, `harness remote pair` runs SPAKE2 inside the TLS connection with the short
+//!   code the server shows. The PAKE identities include the server certificate's fingerprint and a
+//!   TLS exporter value of this very session, so a man in the middle (who must use another
+//!   certificate and has another TLS session) ends with a different key and fails.
+//! * Pairing leaves the client with the pinned fingerprint and a 32-byte token derived from the
+//!   PAKE key. The server keeps only the token's SHA-256. Later connections send the token as the
+//!   first line inside TLS; after it is accepted the same JSON-RPC lines as over ssh flow.
+
+use anyhow::{anyhow, bail, Context, Result};
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::{digest, hmac};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{ring as ring_provider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection,
+    SignatureScheme, StreamOwned,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The default bind: this machine only.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7443";
+/// Unambiguous: no 0, O, 1, I. 32 symbols, so one random byte masked with 31 is uniform.
+const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_LEN: usize = 8;
+const CODE_TTL: Duration = Duration::from_secs(600);
+const CODE_ATTEMPTS: u8 = 5;
+/// Failed authentications from one address before it is shut out for `LOCKOUT`.
+const MAX_FAILS: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(60);
+/// How long a connection may take to finish TLS and authenticate.
+const AUTH_WINDOW: Duration = Duration::from_secs(10);
+const MAX_CONNECTIONS: usize = 64;
+/// The longest line accepted before authentication.
+const MAX_AUTH_LINE: u64 = 4096;
+const POLL: Duration = Duration::from_millis(20);
+const EXPORTER_LABEL: &[u8] = b"EXPORTER-harness-pair-v1";
+
+// ---- small helpers ----
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, data).as_ref())
+}
+
+/// The fingerprint of a certificate: SHA-256 of its DER, lowercase hex.
+fn fingerprint(der: &[u8]) -> String {
+    sha256_hex(der)
+}
+
+/// Constant-time equality of two strings: both are MACed under a fixed key and the tags compared
+/// by ring's constant-time `hmac::verify`.
+fn same(a: &str, b: &str) -> bool {
+    let key = b"harness compare";
+    tag_ok(key, a.as_bytes(), &tag(key, b.as_bytes()))
+}
+
+fn random(n: usize) -> Result<Vec<u8>> {
+    let mut v = vec![0u8; n];
+    SystemRandom::new()
+        .fill(&mut v)
+        .map_err(|_| anyhow!("the system random number generator failed"))?;
+    Ok(v)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn tag(key: &[u8], label: &[u8]) -> Vec<u8> {
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), label)
+        .as_ref()
+        .to_vec()
+}
+
+fn tag_ok(key: &[u8], label: &[u8], given: &[u8]) -> bool {
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, key), label, given).is_ok()
+}
+
+/// A pairing code is shown as `ABCD-EFGH`; typing it in lower case, with or without the dash, works.
+fn normalise_code(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn new_code() -> Result<String> {
+    let bytes = random(CODE_LEN)?;
+    Ok(bytes
+        .iter()
+        .map(|b| ALPHABET[usize::from(b & 31)] as char)
+        .collect())
+}
+
+fn show_code(code: &str) -> String {
+    format!("{}-{}", &code[..CODE_LEN / 2], &code[CODE_LEN / 2..])
+}
+
+/// A client name: what `--list-clients` shows and `--revoke` takes.
+fn valid_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The PAKE identities. They carry what ties the exchange to this TLS session: the certificate
+/// fingerprint the client saw and the server presented, and a value both ends derive from the TLS
+/// session keys. A man in the middle has another certificate and another session on each leg.
+fn pake_identities(name: &str, fp: &str, exporter: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    (
+        format!("harness-pair-v1 client {name}").into_bytes(),
+        format!("harness-pair-v1 server fp={fp} tls={}", hex(exporter)).into_bytes(),
+    )
+}
+
+fn token_from_key(key: &[u8]) -> String {
+    hex(&tag(key, b"harness token v1"))
+}
+
+// ---- files in the state directory ----
+
+fn dir() -> PathBuf {
+    harness_core::registry::state_dir()
+}
+
+/// Write a file only the owner can read, atomically (a private temp file, then a rename).
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+struct Identity_ {
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+}
+
+/// A new self-signed ECDSA P-256 certificate and its key, as PEM.
+fn generate_pems() -> Result<(String, String)> {
+    let made = rcgen::generate_simple_self_signed(vec!["harness".to_string()])
+        .context("generating the server certificate")?;
+    Ok((made.cert.pem(), made.signing_key.serialize_pem()))
+}
+
+/// The server's certificate and key: made once (ECDSA P-256, self-signed), then reused.
+fn load_identity() -> Result<Identity_> {
+    let (cert_file, key_file) = (dir().join("serve-cert.pem"), dir().join("serve-key.pem"));
+    if !cert_file.exists() || !key_file.exists() {
+        let (cert_pem, key_pem) = generate_pems()?;
+        // The key first: a certificate without its key is useless, a key without one is replaced.
+        write_private(&key_file, key_pem.as_bytes())?;
+        write_private(&cert_file, cert_pem.as_bytes())?;
+    }
+    Ok(Identity_ {
+        cert: CertificateDer::from_pem_file(&cert_file)
+            .with_context(|| format!("reading {}", cert_file.display()))?,
+        key: PrivateKeyDer::from_pem_file(&key_file)
+            .with_context(|| format!("reading {}", key_file.display()))?,
+    })
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ClientRec {
+    name: String,
+    /// SHA-256 of the client's token, hex. The token itself is never stored here.
+    token_sha256: String,
+    created: u64,
+}
+
+/// The paired clients, in `serve-clients.json`. Read fresh for every check, so `--revoke` from
+/// another process takes effect on the next connection.
+mod clients {
+    use super::*;
+
+    fn file() -> PathBuf {
+        dir().join("serve-clients.json")
+    }
+
+    pub fn list() -> Vec<ClientRec> {
+        std::fs::read_to_string(file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(all: &[ClientRec]) -> Result<()> {
+        write_private(&file(), serde_json::to_string_pretty(all)?.as_bytes())
+    }
+
+    pub fn add(name: &str, token: &str) -> Result<()> {
+        let mut all = list();
+        if all.iter().any(|c| c.name == name) {
+            bail!("a client named {name:?} is already paired; revoke it first or pair with another --name");
+        }
+        all.push(ClientRec {
+            name: name.to_string(),
+            token_sha256: sha256_hex(token.as_bytes()),
+            created: now_secs(),
+        });
+        save(&all)
+    }
+
+    pub fn revoke(name: &str) -> Result<bool> {
+        let mut all = list();
+        let before = all.len();
+        all.retain(|c| c.name != name);
+        save(&all)?;
+        Ok(all.len() != before)
+    }
+
+    /// Whether `token` is the one paired for `name`. Both sides of the comparison are hashes of
+    /// fixed length, compared in constant time; an unknown name costs the same as a wrong token.
+    pub fn check(name: &str, token: &str) -> bool {
+        let given = sha256_hex(token.as_bytes());
+        let mut ok = false;
+        let mut found = false;
+        for c in list() {
+            if c.name == name {
+                found = true;
+                ok = same(&c.token_sha256, &given);
+            }
+        }
+        found && ok
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Pinned {
+    /// SHA-256 of the server's certificate, hex.
+    fingerprint: String,
+    name: String,
+    /// The secret half of the credential. This file is as good as a key: keep it 0600.
+    token: String,
+}
+
+/// What this client has paired with, in `remote-tls.json`, by `host:port`.
+mod pins {
+    use super::*;
+
+    fn file() -> PathBuf {
+        dir().join("remote-tls.json")
+    }
+
+    fn read() -> BTreeMap<String, Pinned> {
+        std::fs::read_to_string(file())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load(addr: &str) -> Option<Pinned> {
+        read().get(&addr.to_lowercase()).cloned()
+    }
+
+    pub fn save(addr: &str, p: Pinned) -> Result<()> {
+        let mut all = read();
+        all.insert(addr.to_lowercase(), p);
+        write_private(&file(), serde_json::to_string_pretty(&all)?.as_bytes())
+    }
+}
+
+// ---- TLS plumbing ----
+
+/// The ring provider (X25519, P-256 and P-384 key exchange; AES-GCM and ChaCha20-Poly1305). The
+/// crate is built without its `tls12` feature, so only TLS 1.3 suites exist at all. ring has no
+/// post-quantum key exchange, which is why rustls marks this constructor deprecated.
+#[allow(deprecated)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(ring_provider::default_provider())
+}
+
+/// Checks the server's certificate against a pinned fingerprint, exact match only: no CA, no host
+/// name, no dates. With no pin (pairing) any certificate is accepted *for the handshake*, and the
+/// PAKE then decides, because its identities contain the fingerprint seen here. The handshake
+/// signature is always verified, so the server does hold the key of the certificate it showed.
+#[derive(Debug)]
+struct Pin {
+    pin: Option<String>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Some(pin) = &self.pin {
+            let seen = fingerprint(end_entity);
+            if !same(&seen, pin) {
+                return Err(rustls::Error::General(format!(
+                    "server certificate {seen} does not match the pinned {pin}"
+                )));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _m: &[u8],
+        _c: &CertificateDer<'_>,
+        _d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+fn client_config(pin: Option<String>) -> Result<Arc<ClientConfig>> {
+    let p = provider();
+    let verifier = Pin {
+        pin,
+        algs: p.signature_verification_algorithms,
+    };
+    let mut cfg = ClientConfig::builder_with_provider(p)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    cfg.enable_sni = false;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+fn server_config(id: &Identity_) -> Result<Arc<ServerConfig>> {
+    let mut cfg = ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(vec![id.cert.clone()], id.key.clone_key())?;
+    cfg.send_tls13_tickets = 0;
+    Ok(Arc::new(cfg))
+}
+
+/// Where a connection may wait: until `until`, unless it has been opened (authenticated).
+struct Gate {
+    until: Instant,
+    open: AtomicBool,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            until: Instant::now() + AUTH_WINDOW,
+            open: AtomicBool::new(false),
+        })
+    }
+
+    fn expired(&self) -> bool {
+        !self.open.load(Ordering::SeqCst) && Instant::now() > self.until
+    }
+}
+
+/// One TLS stream shared by a reader and a writer. The socket has a short read timeout, so the
+/// reader never holds the lock for long and a write can always get in.
+struct Link<S> {
+    stream: Mutex<S>,
+    closed: AtomicBool,
+    gate: Arc<Gate>,
+}
+
+struct PipeReader<S>(Arc<Link<S>>);
+struct PipeWriter<S>(Arc<Link<S>>);
+
+fn would_block(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+impl<S: Read + Write> Read for PipeReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.0.closed.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            if self.0.gate.expired() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let r = self.0.stream.lock().map_err(poisoned)?.read(buf);
+            match r {
+                Err(e) if would_block(&e) => std::thread::sleep(Duration::from_millis(2)),
+                // A peer that just closes the socket ends the stream like any other close.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+                other => return other,
+            }
+        }
+    }
+}
+
+impl<S: Read + Write> Write for PipeWriter<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.closed.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        let mut s = self.0.stream.lock().map_err(poisoned)?;
+        let n = s.write(buf)?;
+        s.flush()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.stream.lock().map_err(poisoned)?.flush()
+    }
+}
+
+fn poisoned<T>(_: T) -> std::io::Error {
+    std::io::Error::other("the connection was poisoned")
+}
+
+/// What `dial` hands the rpc client: a reader and a writer for JSON lines, and how to hang up.
+pub struct Pipe {
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+    pub close: Box<dyn FnMut() + Send>,
+}
+
+/// A buffered reader, a writer and the hang-up of one connection.
+type Halves<S> = (
+    BufReader<PipeReader<S>>,
+    PipeWriter<S>,
+    Box<dyn FnMut() + Send>,
+);
+
+/// Wrap a handshaken TLS stream into a reader, a writer and a closer.
+fn pipe<S: Read + Write + Send + 'static>(
+    stream: S,
+    sock: TcpStream,
+    gate: Arc<Gate>,
+    goodbye: fn(&mut S),
+) -> Halves<S> {
+    let link = Arc::new(Link {
+        stream: Mutex::new(stream),
+        closed: AtomicBool::new(false),
+        gate,
+    });
+    let closer = {
+        let link = link.clone();
+        Box::new(move || {
+            link.closed.store(true, Ordering::SeqCst);
+            if let Ok(mut s) = link.stream.try_lock() {
+                goodbye(&mut s);
+                let _ = s.flush();
+            }
+            let _ = sock.shutdown(Shutdown::Both);
+        }) as Box<dyn FnMut() + Send>
+    };
+    (
+        BufReader::new(PipeReader(link.clone())),
+        PipeWriter(link),
+        closer,
+    )
+}
+
+/// Drive the TLS handshake to its end on a socket with a short read timeout.
+fn handshake<C, D>(conn: &mut C, sock: &mut TcpStream, deadline: Instant) -> Result<()>
+where
+    C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
+{
+    while conn.is_handshaking() {
+        if Instant::now() > deadline {
+            bail!("the TLS handshake timed out");
+        }
+        match conn.complete_io(sock) {
+            Ok(_) => {}
+            Err(e) if would_block(&e) => {}
+            Err(e) => return Err(anyhow!("{e}")),
+        }
+    }
+    Ok(())
+}
+
+/// One JSON line, at most `MAX_AUTH_LINE` bytes.
+fn read_json(r: &mut impl BufRead) -> Result<Value> {
+    let mut line = String::new();
+    let n = r.by_ref().take(MAX_AUTH_LINE).read_line(&mut line)?;
+    if n == 0 || !line.ends_with('\n') {
+        bail!("the connection closed or sent an oversized line");
+    }
+    serde_json::from_str(line.trim()).map_err(|_| anyhow!("not a JSON line"))
+}
+
+fn send_json(w: &mut impl Write, v: &Value) -> Result<()> {
+    writeln!(w, "{v}")?;
+    w.flush()?;
+    Ok(())
+}
+
+fn tcp(sock: &TcpStream) -> Result<()> {
+    sock.set_nodelay(true).ok();
+    sock.set_read_timeout(Some(POLL))?;
+    Ok(())
+}
+
+// ---- the client ----
+
+fn connect_tcp(addr: &str) -> Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .with_context(|| format!("cannot resolve {addr}"))?
+        .collect();
+    let mut last = None;
+    for a in &addrs {
+        match TcpStream::connect_timeout(a, Duration::from_secs(10)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => anyhow!("cannot connect to {addr}: {e}"),
+        None => anyhow!("{addr} did not resolve to an address"),
+    })
+}
+
+/// A handshaken client connection: TLS is up, nothing is authenticated yet.
+struct Open {
+    stream: StreamOwned<ClientConnection, TcpStream>,
+    sock: TcpStream,
+    /// SHA-256 of the certificate the server showed.
+    fingerprint: String,
+    exporter: Vec<u8>,
+}
+
+fn open(addr: &str, pin: Option<String>) -> Result<Open> {
+    let sock = connect_tcp(addr)?;
+    tcp(&sock)?;
+    let pinned = pin.is_some();
+    let mut conn = ClientConnection::new(
+        client_config(pin)?,
+        ServerName::try_from("harness").expect("a valid name"),
+    )?;
+    let mut hs_sock = sock.try_clone()?;
+    handshake(&mut conn, &mut hs_sock, Instant::now() + AUTH_WINDOW).map_err(|e| {
+        let m = e.to_string();
+        if pinned && m.contains("does not match the pinned") {
+            anyhow!("{addr} presented a different certificate than the one pinned when you paired ({m}). Refusing to connect: it may be an attacker, or the server's identity was regenerated. If you trust the change, pair again with `harness remote pair {addr}`")
+        } else {
+            anyhow!("TLS handshake with {addr} failed: {m}")
+        }
+    })?;
+    let der = conn
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| anyhow!("the server sent no certificate"))?;
+    let fingerprint = fingerprint(der);
+    let exporter = conn
+        .export_keying_material([0u8; 32], EXPORTER_LABEL, None)
+        .map_err(|e| anyhow!("{e}"))?
+        .to_vec();
+    Ok(Open {
+        stream: StreamOwned::new(conn, sock.try_clone()?),
+        sock,
+        fingerprint,
+        exporter,
+    })
+}
+
+/// Connect with the credential saved by `pair` and authenticate; the returned pipe carries the
+/// same JSON-RPC lines as `harness rpc` over ssh.
+pub fn dial(addr: &str) -> Result<Pipe> {
+    let Some(p) = pins::load(addr) else {
+        bail!("this machine has not paired with {addr}; run `harness remote pair {addr}` first (nothing is sent to a server that has not been paired and pinned)");
+    };
+    let o = open(addr, Some(p.fingerprint.clone()))?;
+    let gate = Gate::new();
+    let (mut reader, mut writer, close) = pipe(o.stream, o.sock, gate.clone(), |s| {
+        s.conn.send_close_notify();
+    });
+    send_json(
+        &mut writer,
+        &json!({ "auth": "token", "name": p.name, "token": p.token }),
+    )?;
+    let reply = read_json(&mut reader).map_err(|e| anyhow!("{addr} did not answer: {e}"))?;
+    if reply["ok"] != true {
+        bail!(
+            "{addr} refused this client: {}. If it was revoked, pair again with `harness remote pair {addr}`",
+            reply["error"].as_str().unwrap_or("authentication failed")
+        );
+    }
+    gate.open.store(true, Ordering::SeqCst);
+    Ok(Pipe {
+        reader: Box::new(reader),
+        writer: Box::new(writer),
+        close,
+    })
+}
+
+/// `harness remote pair HOST:PORT`: ask for the code, run the PAKE, pin the certificate and keep
+/// the credential.
+pub fn pair(addr: &str, name: Option<&str>) -> Result<()> {
+    let addr = addr.strip_prefix("tls://").unwrap_or(addr);
+    let addr = addr.split('/').next().unwrap_or(addr);
+    let name = name.map(String::from).unwrap_or_else(default_name);
+    if !valid_name(&name) {
+        bail!("a client name is 1 to 32 letters, digits, '-', '_' or '.', not {name:?}");
+    }
+    let o = open(addr, None)?;
+    eprintln!(
+        "connected to {addr} (TLS 1.3); server certificate sha256 {}",
+        o.fingerprint
+    );
+    eprint!("Pairing code shown by the server: ");
+    std::io::stderr().flush().ok();
+    let mut typed = String::new();
+    std::io::stdin().read_line(&mut typed)?;
+    let code = normalise_code(&typed);
+    if code.len() != CODE_LEN {
+        bail!("a pairing code is {CODE_LEN} characters, like ABCD-EFGH");
+    }
+    let (id_a, id_b) = pake_identities(&name, &o.fingerprint, &o.exporter);
+    let (state, msg) = Spake2::<Ed25519Group>::start_a(
+        &Password::new(code.as_bytes()),
+        &Identity::new(&id_a),
+        &Identity::new(&id_b),
+    );
+    let fp = o.fingerprint.clone();
+    let (mut reader, mut writer, mut close) = pipe(o.stream, o.sock, Gate::new(), |s| {
+        s.conn.send_close_notify()
+    });
+    let result = (|| -> Result<String> {
+        send_json(
+            &mut writer,
+            &json!({ "auth": "pair", "name": name, "msg": hex(&msg) }),
+        )?;
+        let reply = read_json(&mut reader)?;
+        if let Some(e) = reply["error"].as_str() {
+            bail!("{addr} refused to pair: {e}");
+        }
+        let their = reply["msg"].as_str().and_then(unhex);
+        let confirm = reply["confirm"].as_str().and_then(unhex);
+        let (Some(their), Some(confirm)) = (their, confirm) else {
+            bail!("{addr} sent a pairing reply that was not understood");
+        };
+        let key = state
+            .finish(&their)
+            .map_err(|e| anyhow!("pairing failed: {e}"))?;
+        // The server proves it knows the code before this side sends anything that depends on it.
+        if !tag_ok(&key, b"harness server confirm", &confirm) {
+            bail!("the pairing code was wrong, or this is not the server that showed it (a different certificate or session). Nothing was saved");
+        }
+        send_json(
+            &mut writer,
+            &json!({ "confirm": hex(&tag(&key, b"harness client confirm")) }),
+        )?;
+        let done = read_json(&mut reader)?;
+        if done["ok"] != true {
+            bail!(
+                "{addr} refused to pair: {}",
+                done["error"].as_str().unwrap_or("unknown reason")
+            );
+        }
+        Ok(token_from_key(&key))
+    })();
+    close();
+    let token = result?;
+    pins::save(
+        addr,
+        Pinned {
+            fingerprint: fp.clone(),
+            name: name.clone(),
+            token,
+        },
+    )?;
+    println!("paired with {addr} as {name}; pinned certificate sha256 {fp}");
+    println!(
+        "use it as tls://{addr}/PATH, for example: harness remote sessions tls://{addr}/srv/app"
+    );
+    Ok(())
+}
+
+fn default_name() -> String {
+    let host = ["HOSTNAME", "COMPUTERNAME", "HOST"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "client".to_string());
+    let clean: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "client".into()
+    } else {
+        clean
+    }
+}
+
+// ---- the server ----
+
+struct Pairing {
+    code: String,
+    expires: Instant,
+    attempts_left: u8,
+}
+
+#[derive(Default)]
+struct Limiter {
+    fails: HashMap<IpAddr, (u32, Instant)>,
+}
+
+impl Limiter {
+    fn blocked(&mut self, ip: IpAddr) -> bool {
+        match self.fails.get(&ip) {
+            Some((n, at)) if at.elapsed() < LOCKOUT => *n >= MAX_FAILS,
+            Some(_) => {
+                self.fails.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn fail(&mut self, ip: IpAddr) {
+        if self.fails.len() > 4096 {
+            self.fails.retain(|_, (_, at)| at.elapsed() < LOCKOUT);
+        }
+        let e = self.fails.entry(ip).or_insert((0, Instant::now()));
+        if e.1.elapsed() >= LOCKOUT {
+            *e = (0, Instant::now());
+        }
+        e.0 += 1;
+        // The lockout runs from the last failure.
+        e.1 = Instant::now();
+    }
+}
+
+struct Server {
+    config: Arc<ServerConfig>,
+    fingerprint: String,
+    pairing: Mutex<Option<Pairing>>,
+    limiter: Mutex<Limiter>,
+    active: AtomicUsize,
+    ttl: Duration,
+}
+
+impl Server {
+    fn issue_code(&self) -> Result<String> {
+        let code = new_code()?;
+        *self.pairing.lock().unwrap() = Some(Pairing {
+            code: code.clone(),
+            expires: Instant::now() + self.ttl,
+            attempts_left: CODE_ATTEMPTS,
+        });
+        Ok(code)
+    }
+
+    /// Use up one attempt; the code if one may be tried now.
+    fn take_attempt(&self) -> Option<String> {
+        let mut g = self.pairing.lock().unwrap();
+        let p = g.as_mut()?;
+        if Instant::now() > p.expires || p.attempts_left == 0 {
+            *g = None;
+            return None;
+        }
+        p.attempts_left -= 1;
+        let code = p.code.clone();
+        if p.attempts_left == 0 {
+            // Spent: nothing more can be tried against it, whatever the outcome of this attempt.
+            *g = None;
+        }
+        Some(code)
+    }
+
+    fn fail(&self, ip: IpAddr) {
+        self.limiter.lock().unwrap().fail(ip);
+    }
+}
+
+pub struct ServeOptions {
+    pub listen: String,
+    pub allow_public: bool,
+    /// Show a pairing code even though clients are already paired.
+    pub pair: bool,
+}
+
+/// Refuse a wildcard bind unless it was asked for by name.
+fn check_listen(listen: &str, allow_public: bool) -> Result<SocketAddr> {
+    let addr: SocketAddr = listen
+        .parse()
+        .map_err(|_| anyhow!("--listen takes ADDRESS:PORT with a numeric address, like 100.64.0.1:7443 or 127.0.0.1:7443, not {listen:?}"))?;
+    if addr.ip().is_unspecified() && !allow_public {
+        bail!("refusing to listen on {addr}: that is every network interface, public ones included. Listen on one private address (a tailnet address such as 100.x.y.z:7443, or 127.0.0.1) or, if you really mean it, add --allow-public");
+    }
+    Ok(addr)
+}
+
+/// `harness serve --list-clients`.
+pub fn list_clients() -> Result<()> {
+    let id = load_identity()?;
+    println!("certificate sha256 {}", fingerprint(&id.cert));
+    let all = clients::list();
+    if all.is_empty() {
+        println!("no paired clients");
+    }
+    for c in all {
+        println!("{}\tpaired {}", c.name, c.created);
+    }
+    Ok(())
+}
+
+/// `harness serve --revoke NAME`.
+pub fn revoke(name: &str) -> Result<()> {
+    if !clients::revoke(name)? {
+        bail!("no paired client named {name:?} (see `harness serve --list-clients`)");
+    }
+    println!(
+        "revoked {name}; it can no longer connect (open connections end within a few seconds)"
+    );
+    Ok(())
+}
+
+/// `harness serve`: listen, print the certificate fingerprint and a pairing code, answer clients.
+pub fn serve(opts: &ServeOptions) -> Result<()> {
+    let addr = check_listen(&opts.listen, opts.allow_public)?;
+    let id = load_identity()?;
+    let ttl = std::env::var("HARNESS_PAIR_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(CODE_TTL, |s| Duration::from_secs(s).min(CODE_TTL));
+    let server = Arc::new(Server {
+        config: server_config(&id)?,
+        fingerprint: fingerprint(&id.cert),
+        pairing: Mutex::new(None),
+        limiter: Mutex::new(Limiter::default()),
+        active: AtomicUsize::new(0),
+        ttl,
+    });
+    let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
+    println!(
+        "harness serve: listening on {} (TLS 1.3 only)",
+        listener.local_addr()?
+    );
+    println!("certificate sha256 {}", server.fingerprint);
+    fn announce(s: &Server) -> Result<()> {
+        let code = s.issue_code()?;
+        println!(
+            "pairing code: {} (valid {} minutes, {CODE_ATTEMPTS} attempts)",
+            show_code(&code),
+            s.ttl.as_secs().div_ceil(60)
+        );
+        Ok(())
+    }
+    if opts.pair || clients::list().is_empty() {
+        announce(&server)?;
+    } else {
+        println!("no pairing code is active; press Enter here, or restart with --pair, to get one");
+    }
+    if std::io::stdin().is_terminal() {
+        let server = server.clone();
+        std::thread::spawn(move || {
+            for _ in std::io::stdin().lines().map_while(Result::ok) {
+                let _ = announce(&server);
+            }
+        });
+    }
+    for sock in listener.incoming() {
+        let Ok(sock) = sock else { continue };
+        let Ok(peer) = sock.peer_addr() else { continue };
+        if server.limiter.lock().unwrap().blocked(peer.ip())
+            || server.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS
+        {
+            continue;
+        }
+        let server = server.clone();
+        server.active.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            if let Err(e) = handle(&server, sock, peer.ip()) {
+                eprintln!("connection from {}: {e:#}", peer.ip());
+            }
+            server.active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    Ok(())
+}
+
+fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr) -> Result<()> {
+    tcp(&sock)?;
+    let mut conn = ServerConnection::new(server.config.clone())?;
+    let mut hs_sock = sock.try_clone()?;
+    handshake(&mut conn, &mut hs_sock, Instant::now() + AUTH_WINDOW)?;
+    let exporter = conn
+        .export_keying_material([0u8; 32], EXPORTER_LABEL, None)
+        .map_err(|e| anyhow!("{e}"))?
+        .to_vec();
+    let gate = Gate::new();
+    let (mut reader, mut writer, mut close) = pipe(
+        StreamOwned::new(conn, sock.try_clone()?),
+        sock,
+        gate.clone(),
+        |s| s.conn.send_close_notify(),
+    );
+    let first = read_json(&mut reader);
+    let name = match authenticate(server, &mut reader, &mut writer, first, &exporter) {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            close();
+            return Ok(());
+        }
+        Err(e) => {
+            server.fail(ip);
+            let _ = send_json(&mut writer, &json!({ "ok": false, "error": e.to_string() }));
+            close();
+            return Err(e);
+        }
+    };
+    gate.open.store(true, Ordering::SeqCst);
+    // End the connection when the client is revoked (or re-paired) while it is open.
+    let token_hash = clients::list()
+        .into_iter()
+        .find(|c| c.name == name)
+        .map(|c| c.token_sha256);
+    let over = Arc::new(AtomicBool::new(false));
+    let close = Arc::new(Mutex::new(close));
+    {
+        let (over, close) = (over.clone(), close.clone());
+        std::thread::spawn(move || {
+            while !over.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(1));
+                let still = clients::list()
+                    .iter()
+                    .any(|c| c.name == name && Some(&c.token_sha256) == token_hash.as_ref());
+                if !still && !over.load(Ordering::SeqCst) {
+                    (close.lock().unwrap())();
+                    return;
+                }
+            }
+        });
+    }
+    let res = crate::rpc::serve_io(reader, Box::new(writer));
+    over.store(true, Ordering::SeqCst);
+    (close.lock().unwrap())();
+    res
+}
+
+/// The first line of a connection. `Ok(Some(name))`: a client authenticated, go on with rpc.
+/// `Ok(None)`: a pairing finished and the connection is done. `Err`: refused (counts as a failure).
+fn authenticate<S: Read + Write>(
+    server: &Server,
+    reader: &mut BufReader<PipeReader<S>>,
+    writer: &mut PipeWriter<S>,
+    first: Result<Value>,
+    exporter: &[u8],
+) -> Result<Option<String>> {
+    let first = first?;
+    let name = first["name"].as_str().unwrap_or("");
+    if !valid_name(name) {
+        bail!("authentication required");
+    }
+    match first["auth"].as_str() {
+        Some("token") => {
+            let token = first["token"].as_str().unwrap_or("");
+            if clients::check(name, token) {
+                send_json(writer, &json!({ "ok": true }))?;
+                Ok(Some(name.to_string()))
+            } else {
+                bail!("authentication failed")
+            }
+        }
+        Some("pair") => {
+            pair_server(server, reader, writer, &first, name, exporter)?;
+            Ok(None)
+        }
+        _ => bail!("authentication required"),
+    }
+}
+
+fn pair_server<S: Read + Write>(
+    server: &Server,
+    reader: &mut BufReader<PipeReader<S>>,
+    writer: &mut PipeWriter<S>,
+    first: &Value,
+    name: &str,
+    exporter: &[u8],
+) -> Result<()> {
+    let Some(code) = server.take_attempt() else {
+        bail!("no pairing code is active (none was issued, it expired, or it ran out of attempts)");
+    };
+    let msg = first["msg"]
+        .as_str()
+        .and_then(unhex)
+        .ok_or_else(|| anyhow!("bad pairing message"))?;
+    let (id_a, id_b) = pake_identities(name, &server.fingerprint, exporter);
+    let (state, mine) = Spake2::<Ed25519Group>::start_b(
+        &Password::new(code.as_bytes()),
+        &Identity::new(&id_a),
+        &Identity::new(&id_b),
+    );
+    let key = state
+        .finish(&msg)
+        .map_err(|_| anyhow!("bad pairing message"))?;
+    send_json(
+        writer,
+        &json!({ "msg": hex(&mine), "confirm": hex(&tag(&key, b"harness server confirm")) }),
+    )?;
+    let reply = read_json(reader).map_err(|_| anyhow!("pairing code was wrong"))?;
+    let confirm = reply["confirm"]
+        .as_str()
+        .and_then(unhex)
+        .unwrap_or_default();
+    if !tag_ok(&key, b"harness client confirm", &confirm) {
+        bail!("pairing code was wrong");
+    }
+    // The code is spent whatever happens next.
+    *server.pairing.lock().unwrap() = None;
+    clients::add(name, &token_from_key(&key))?;
+    send_json(writer, &json!({ "ok": true }))?;
+    println!("paired client {name}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_unambiguous_and_the_right_length() {
+        for _ in 0..200 {
+            let c = new_code().unwrap();
+            assert_eq!(c.len(), CODE_LEN);
+            assert!(c.bytes().all(|b| ALPHABET.contains(&b)));
+            assert!(!c.contains(['0', 'O', '1', 'I']));
+        }
+        assert_eq!(normalise_code(" abcd-efgh \n"), "ABCDEFGH");
+        assert_eq!(show_code("ABCDEFGH"), "ABCD-EFGH");
+    }
+
+    #[test]
+    fn wildcard_binds_need_allow_public() {
+        assert!(check_listen("0.0.0.0:7443", false).is_err());
+        assert!(check_listen("[::]:7443", false).is_err());
+        assert!(check_listen("0.0.0.0:7443", true).is_ok());
+        assert!(check_listen("127.0.0.1:7443", false).is_ok());
+        assert!(check_listen("100.64.1.2:7443", false).is_ok());
+        assert!(check_listen("localhost:7443", false).is_err());
+    }
+
+    #[test]
+    fn names_are_plain() {
+        assert!(valid_name("laptop-2.home"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("a b"));
+        assert!(!valid_name("../x"));
+        assert!(!valid_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn hex_round_trips_and_rejects_junk() {
+        assert_eq!(unhex(&hex(&[0, 1, 254, 255])), Some(vec![0, 1, 254, 255]));
+        assert_eq!(unhex("abc"), None);
+        assert_eq!(unhex("zz"), None);
+    }
+
+    #[test]
+    fn the_limiter_locks_an_address_after_five_failures() {
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let other: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut l = Limiter::default();
+        for _ in 0..MAX_FAILS - 1 {
+            l.fail(ip);
+            assert!(!l.blocked(ip));
+        }
+        l.fail(ip);
+        assert!(l.blocked(ip));
+        assert!(!l.blocked(other));
+    }
+
+    #[test]
+    fn a_pairing_code_has_five_attempts_and_then_is_gone() {
+        let (cert, key) = generate_pems().unwrap();
+        let id = Identity_ {
+            cert: CertificateDer::from_pem_slice(cert.as_bytes()).unwrap(),
+            key: PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        };
+        let s = Server {
+            config: server_config(&id).unwrap(),
+            fingerprint: String::new(),
+            pairing: Mutex::new(None),
+            limiter: Mutex::new(Limiter::default()),
+            active: AtomicUsize::new(0),
+            ttl: Duration::from_secs(60),
+        };
+        assert!(s.take_attempt().is_none());
+        s.issue_code().unwrap();
+        for _ in 0..CODE_ATTEMPTS {
+            assert!(s.take_attempt().is_some());
+        }
+        assert!(s.take_attempt().is_none());
+    }
+
+    #[test]
+    fn the_pake_binds_the_certificate_and_the_tls_session() {
+        let run = |fp_server: &str, ex_server: &[u8], pw_client: &str| {
+            let (id_a, id_b_client) = pake_identities("c", "fp1", b"session1");
+            let (_, id_b_server) = pake_identities("c", fp_server, ex_server);
+            let (a, ma) = Spake2::<Ed25519Group>::start_a(
+                &Password::new(pw_client),
+                &Identity::new(&id_a),
+                &Identity::new(&id_b_client),
+            );
+            let (b, mb) = Spake2::<Ed25519Group>::start_b(
+                &Password::new("ABCDEFGH"),
+                &Identity::new(&id_a),
+                &Identity::new(&id_b_server),
+            );
+            (a.finish(&mb).unwrap(), b.finish(&ma).unwrap())
+        };
+        let (ka, kb) = run("fp1", b"session1", "ABCDEFGH");
+        assert_eq!(ka, kb);
+        let (ka, kb) = run("fp2", b"session1", "ABCDEFGH");
+        assert_ne!(ka, kb, "another certificate gives another key");
+        let (ka, kb) = run("fp1", b"session2", "ABCDEFGH");
+        assert_ne!(ka, kb, "another TLS session gives another key");
+        let (ka, kb) = run("fp1", b"session1", "ABCDEFGJ");
+        assert_ne!(ka, kb, "another code gives another key");
+    }
+}

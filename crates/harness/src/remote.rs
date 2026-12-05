@@ -12,13 +12,15 @@ use harness_core::rpc::{self, ErrorKind, Hello, HostOs, Launch, RpcError};
 use harness_core::stream::Event;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use harness_core::registry::{parse_tls_url, spec, TLS_SCHEME};
 
 const LOST: &str = "connection lost; the remote session keeps running.";
 /// How long a host may take to answer `hello` once ssh is connected.
@@ -32,6 +34,9 @@ struct Target {
 
 /// A host as accepted by ssh, but never something that could be read as an option.
 fn parse_host(host: &str) -> Result<String> {
+    if let Some(addr) = host.strip_prefix(TLS_SCHEME) {
+        return parse_tls_host(addr).map(|a| format!("{TLS_SCHEME}{a}"));
+    }
     if host.is_empty()
         || host.starts_with('-')
         || host.chars().any(|c| c.is_whitespace() || c == ':')
@@ -41,7 +46,27 @@ fn parse_host(host: &str) -> Result<String> {
     Ok(host.to_string())
 }
 
+/// `host:port` of a `tls://` address (a bracketed IPv6 address keeps its brackets).
+fn parse_tls_host(addr: &str) -> Result<String> {
+    let ok = addr.rsplit_once(':').is_some_and(|(h, p)| {
+        !h.is_empty()
+            && !h.starts_with('-')
+            && !h.chars().any(char::is_whitespace)
+            && p.parse::<u16>().is_ok()
+    });
+    if !ok {
+        bail!("invalid TLS address {addr:?}; use tls://host:port/path");
+    }
+    Ok(addr.to_string())
+}
+
 fn parse_target(s: &str) -> Result<Target> {
+    if s.starts_with(TLS_SCHEME) {
+        let Some((host, path)) = parse_tls_url(s) else {
+            bail!("expected tls://HOST:PORT/PATH, got {s:?}");
+        };
+        return Ok(Target { host, path });
+    }
     let Some((host, path)) = s.split_once(':') else {
         bail!("expected HOST:PATH, got {s:?}");
     };
@@ -63,7 +88,7 @@ fn open_target(s: &str) -> Result<Target> {
 
 impl Target {
     fn show(&self) -> String {
-        format!("{}:{}", self.host, self.path)
+        spec(&self.host, &self.path)
     }
 }
 
@@ -221,20 +246,63 @@ impl From<CallError> for anyhow::Error {
     }
 }
 
+/// What a transport does when its connection is over.
+trait End: Send {
+    /// Close the connection and release everything behind it.
+    fn close(&mut self);
+    /// The program behind the connection ended: its exit code and stderr (ssh only).
+    fn failed(&mut self) -> Option<(Option<i32>, String)> {
+        None
+    }
+}
+
+/// A way to reach a host's `harness rpc`: the system `ssh` or a TLS connection. Both carry the same
+/// JSON-RPC lines, so everything above `Conn` is the same for either.
+trait Transport {
+    fn open(&self, opts: &HelloOptions) -> Result<Conn, OpenError>;
+}
+
+struct Ssh {
+    host: String,
+}
+
+struct Tls {
+    /// `host:port`.
+    addr: String,
+}
+
+/// The transport an address names: `tls://host:port` is TLS, anything else is an ssh host.
+fn transport_for(host: &str) -> Box<dyn Transport> {
+    match host.strip_prefix(TLS_SCHEME) {
+        Some(addr) => Box::new(Tls {
+            addr: addr.to_string(),
+        }),
+        None => Box::new(Ssh {
+            host: host.to_string(),
+        }),
+    }
+}
+
 struct Conn {
     host: String,
-    child: Child,
-    writer: Arc<Mutex<Option<ChildStdin>>>,
+    end: Box<dyn End>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     rx: Receiver<Incoming>,
     next: Arc<AtomicU64>,
-    stderr: Option<std::thread::JoinHandle<String>>,
     hello: Hello,
+}
+
+/// Why `hello` got no usable answer.
+enum HelloFail {
+    Closed,
+    Timeout,
+    Version(String),
 }
 
 /// Writes requests; shareable with a thread that forwards what the person types.
 #[derive(Clone)]
 struct Sender {
-    writer: Arc<Mutex<Option<ChildStdin>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     next: Arc<AtomicU64>,
 }
 
@@ -262,8 +330,9 @@ const QUICK: HelloOptions<'static> = HelloOptions {
     signin: false,
 };
 
-impl Conn {
-    fn open(host: &str, opts: &HelloOptions) -> Result<Conn, OpenError> {
+impl Transport for Ssh {
+    fn open(&self, opts: &HelloOptions) -> Result<Conn, OpenError> {
+        let host = self.host.as_str();
         let recorded = hosts::load(host);
         let mut commands: Vec<(String, Option<Launch>)> = Vec::new();
         if let Some(bin) = std::env::var_os("HARNESS_REMOTE_BIN").filter(|v| !v.is_empty()) {
@@ -277,7 +346,7 @@ impl Conn {
         );
         let mut old = false;
         for (command, launch) in commands {
-            match Self::try_open(host, &command, opts) {
+            match ssh_try_open(host, &command, opts) {
                 Ok(conn) => {
                     if let Some(l) = launch {
                         if let Some(os) = HostOs::parse(&conn.hello.os) {
@@ -297,27 +366,134 @@ impl Conn {
             OpenError::NotInstalled(not_installed(host))
         })
     }
+}
 
-    fn try_open(host: &str, command: &str, opts: &HelloOptions) -> Result<Conn, Fail> {
-        let mut child = ssh_command(host, command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Fail::Ssh(spawn_error(&e)))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped");
-        let mut stderr_pipe = child.stderr.take().expect("piped");
-        let stderr = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut s);
-            s
-        });
+impl Transport for Tls {
+    fn open(&self, opts: &HelloOptions) -> Result<Conn, OpenError> {
+        let pipe = crate::tls::dial(&self.addr).map_err(OpenError::Unreachable)?;
+        let mut conn = Conn::from_pipe(
+            format!("{TLS_SCHEME}{}", self.addr),
+            pipe.reader,
+            pipe.writer,
+            Box::new(TlsEnd(pipe.close)),
+        );
+        match conn.say_hello(opts) {
+            Ok(()) => Ok(conn),
+            Err(HelloFail::Closed) => Err(OpenError::Unreachable(anyhow!(
+                "{} closed the connection before answering",
+                self.addr
+            ))),
+            Err(HelloFail::Timeout) => Err(OpenError::Unreachable(anyhow!(
+                "{} did not answer in {} s",
+                self.addr,
+                HELLO_WAIT.as_secs()
+            ))),
+            Err(HelloFail::Version(m)) => Err(OpenError::TooOld(m)),
+        }
+    }
+}
+
+struct TlsEnd(Box<dyn FnMut() + Send>);
+
+impl End for TlsEnd {
+    fn close(&mut self) {
+        (self.0)();
+    }
+}
+
+struct SshEnd {
+    child: Child,
+    stderr: Option<std::thread::JoinHandle<String>>,
+}
+
+impl End for SshEnd {
+    fn close(&mut self) {
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < end {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn failed(&mut self) -> Option<(Option<i32>, String)> {
+        let status = self.child.wait().ok();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Some((status.and_then(|s| s.code()), stderr))
+    }
+}
+
+fn ssh_try_open(host: &str, command: &str, opts: &HelloOptions) -> Result<Conn, Fail> {
+    let mut child = ssh_command(host, command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Fail::Ssh(spawn_error(&e)))?;
+    let stdin = child.stdin.take().expect("piped");
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr_pipe = child.stderr.take().expect("piped");
+    let stderr = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut s);
+        s
+    });
+    let mut conn = Conn::from_pipe(
+        host.to_string(),
+        Box::new(stdout),
+        Box::new(stdin),
+        Box::new(SshEnd {
+            child,
+            stderr: Some(stderr),
+        }),
+    );
+    match conn.say_hello(opts) {
+        Ok(()) => Ok(conn),
+        Err(HelloFail::Version(m)) => Err(Fail::Version(m)),
+        Err(HelloFail::Timeout) => {
+            conn.end.close();
+            Err(Fail::Ssh(anyhow!(
+                "{host} did not answer `{command}` in {} s",
+                HELLO_WAIT.as_secs()
+            )))
+        }
+        Err(HelloFail::Closed) => {
+            // The program ended before answering: ssh failed, or there is no harness (or no `rpc`).
+            let (code, stderr) = conn.end.failed().unwrap_or((None, String::new()));
+            if code == Some(255) {
+                return Err(Fail::Ssh(explain(host, code, &stderr)));
+            }
+            Err(Fail::Absent {
+                old: stderr.contains("unrecognized subcommand"),
+            })
+        }
+    }
+}
+
+impl Conn {
+    fn open(host: &str, opts: &HelloOptions) -> Result<Conn, OpenError> {
+        transport_for(host).open(opts)
+    }
+
+    /// A connection over a pipe: reads lines on a thread (anything that is not a JSON object, a
+    /// login banner, is not ours). `hello` is not sent yet.
+    fn from_pipe(
+        host: String,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        end: Box<dyn End>,
+    ) -> Conn {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
+            for line in BufReader::new(reader).lines() {
                 let Ok(line) = line else { break };
-                // Anything that is not a JSON object (a login banner) is not ours.
                 if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(line.trim()) {
                     if tx.send(Incoming::Msg(v)).is_err() {
                         return;
@@ -326,13 +502,12 @@ impl Conn {
             }
             let _ = tx.send(Incoming::Closed);
         });
-        let mut conn = Conn {
-            host: host.to_string(),
-            child,
-            writer: Arc::new(Mutex::new(stdin)),
+        Conn {
+            host,
+            end,
+            writer: Arc::new(Mutex::new(Some(writer))),
             rx,
             next: Arc::new(AtomicU64::new(1)),
-            stderr: Some(stderr),
             hello: Hello {
                 protocol: 0,
                 version: String::new(),
@@ -346,63 +521,44 @@ impl Conn {
                 },
                 logged_in: None,
             },
-        };
+        }
+    }
+
+    /// Send `hello` and keep the answer.
+    fn say_hello(&mut self, opts: &HelloOptions) -> Result<(), HelloFail> {
         let mut params = json!({ "protocol": rpc::PROTOCOL, "signin": opts.signin });
         if let Some(p) = opts.path {
             params["path"] = json!(p);
         }
-        let id = conn.sender().request("hello", params);
+        let id = self.sender().request("hello", params);
         let reply = loop {
-            match conn.rx.recv_timeout(HELLO_WAIT) {
+            match self.rx.recv_timeout(HELLO_WAIT) {
                 Ok(Incoming::Msg(m)) if m.get("id") == id.map(|i| json!(i)).as_ref() => break m,
                 Ok(Incoming::Msg(_)) => {}
                 Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err(conn.failed_before_hello());
+                    return Err(HelloFail::Closed);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    let _ = conn.child.kill();
-                    let _ = conn.child.wait();
-                    return Err(Fail::Ssh(anyhow!(
-                        "{host} did not answer `{command}` in {} s",
-                        HELLO_WAIT.as_secs()
-                    )));
-                }
+                Err(RecvTimeoutError::Timeout) => return Err(HelloFail::Timeout),
             }
         };
         if let Some(e) = rpc::error_of(&reply) {
-            return Err(Fail::Version(e.message));
+            return Err(HelloFail::Version(e.message));
         }
         let hello: Hello = reply
             .get("result")
             .cloned()
             .and_then(|r| serde_json::from_value(r).ok())
-            .ok_or_else(|| Fail::Version("the host's hello was not understood".into()))?;
+            .ok_or_else(|| HelloFail::Version("the host's hello was not understood".into()))?;
         if hello.protocol != rpc::PROTOCOL {
-            return Err(Fail::Version(format!(
-                "{host} speaks harness rpc protocol {}, this harness {}",
+            return Err(HelloFail::Version(format!(
+                "{} speaks harness rpc protocol {}, this harness {}",
+                self.host,
                 hello.protocol,
                 rpc::PROTOCOL
             )));
         }
-        conn.hello = hello;
-        Ok(conn)
-    }
-
-    /// The program ended before answering: ssh failed, or there is no harness (or no `rpc`).
-    fn failed_before_hello(&mut self) -> Fail {
-        let status = self.child.wait().ok();
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let code = status.and_then(|s| s.code());
-        if code == Some(255) {
-            return Fail::Ssh(explain(&self.host, code, &stderr));
-        }
-        Fail::Absent {
-            old: stderr.contains("unrecognized subcommand"),
-        }
+        self.hello = hello;
+        Ok(())
     }
 
     fn sender(&self) -> Sender {
@@ -448,15 +604,7 @@ impl Conn {
     /// Close the connection: the server sees end of input and exits.
     fn close(mut self) {
         drop(self.writer.lock().ok().and_then(|mut w| w.take()));
-        let end = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < end {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.end.close();
     }
 }
 
@@ -560,12 +708,17 @@ fn print_hello(host: &str, h: &Hello) {
 }
 
 pub fn check(target: &str) -> Result<()> {
-    let (host, path) = match target.split_once(':') {
-        Some(_) => {
+    let has_path = if target.starts_with(TLS_SCHEME) {
+        parse_tls_url(target).is_some()
+    } else {
+        target.contains(':')
+    };
+    let (host, path) = match has_path {
+        true => {
             let t = open_target(target)?;
             (t.host, Some(t.path))
         }
-        None => (parse_host(target)?, None),
+        false => (parse_host(target)?, None),
     };
     let opts = HelloOptions {
         path: path.as_deref(),
@@ -639,6 +792,9 @@ fn install_display(os: HostOs) -> &'static str {
 }
 
 pub fn install(host: &str, yes: bool) -> Result<()> {
+    if host.starts_with(TLS_SCHEME) {
+        bail!("`remote install` copies the binary over ssh; a tls:// host has no ssh here. Copy harness to it yourself, then run `harness serve` there");
+    }
     let host = parse_host(host)?;
     let (os, arch) = match probe_platform(&host)? {
         Platform::Known(os, arch) if rpc::matches_this_build(os, &arch) => (os, arch),

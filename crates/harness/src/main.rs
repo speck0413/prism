@@ -6,6 +6,7 @@ mod flowcmds;
 mod remote;
 mod rpc;
 mod sessions;
+mod tls;
 mod tui;
 
 use anyhow::Result;
@@ -56,11 +57,29 @@ enum Command {
     /// Detached sessions: a live backend session that keeps running without a terminal
     #[command(subcommand)]
     Session(SessionCommand),
-    /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords)
+    /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords) or tls://HOST:PORT/PATH
     #[command(subcommand)]
     Remote(RemoteCommand),
     /// Speak JSON-RPC on stdin and stdout: the one entry point `remote` uses over ssh
     Rpc,
+    /// Serve `harness rpc` over TLS 1.3 for clients that cannot use ssh (private networks only; see docs/REMOTE.md)
+    Serve {
+        /// ADDRESS:PORT to listen on (a tailnet address such as 100.x.y.z:7443)
+        #[arg(long, default_value = tls::DEFAULT_LISTEN)]
+        listen: String,
+        /// Allow listening on every interface (0.0.0.0 or ::)
+        #[arg(long)]
+        allow_public: bool,
+        /// Show a pairing code even when clients are already paired
+        #[arg(long)]
+        pair: bool,
+        /// List the paired clients and exit
+        #[arg(long, conflicts_with = "revoke")]
+        list_clients: bool,
+        /// Revoke a paired client by name and exit
+        #[arg(long, value_name = "NAME")]
+        revoke: Option<String>,
+    },
     /// Print the claude executable the backend would use and its version
     #[command(hide = true)]
     WhichClaude {
@@ -296,6 +315,13 @@ enum RemoteCommand {
     Stop { target: String, id: Option<String> },
     /// List the sessions on HOST:PATH
     Sessions { target: String },
+    /// Pair with a `harness serve` at HOST:PORT: type the code it shows; pins its certificate
+    Pair {
+        addr: String,
+        /// Name this client goes by on the server (default: this machine's name)
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -527,6 +553,21 @@ fn main() -> Result<()> {
         Some(Command::DetachExec { exit_file, args }) => sessions::detach_exec(&exit_file, &args),
         Some(Command::Detach { args }) => sessions::detach_run(&args),
         Some(Command::Rpc) => rpc::serve(),
+        Some(Command::Serve {
+            listen,
+            allow_public,
+            pair,
+            list_clients,
+            revoke,
+        }) => match (list_clients, revoke) {
+            (true, _) => tls::list_clients(),
+            (_, Some(name)) => tls::revoke(&name),
+            _ => tls::serve(&tls::ServeOptions {
+                listen,
+                allow_public,
+                pair,
+            }),
+        },
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
             RemoteCommand::Install { host, yes } => remote::install(&host, yes),
@@ -537,6 +578,7 @@ fn main() -> Result<()> {
             RemoteCommand::Logs { target, follow } => remote::logs(&target, follow),
             RemoteCommand::Stop { target, id } => remote::stop(&target, id.as_deref()),
             RemoteCommand::Sessions { target } => remote::sessions(&target),
+            RemoteCommand::Pair { addr, name } => tls::pair(&addr, name.as_deref()),
         },
         Some(Command::Models { command }) => match command {
             None => commands::models_list(),

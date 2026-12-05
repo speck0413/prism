@@ -15,6 +15,11 @@ harness-core = { path = "../harness-core" }
 crossterm = "0.28"
 ratatui = "0.29"
 serde_json = "1"
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "=0.14.11", default-features = false, features = ["ring", "pem"] }
+spake2 = "=0.4.0"
+ring = "=0.17.14"
+serde = { version = "=1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
