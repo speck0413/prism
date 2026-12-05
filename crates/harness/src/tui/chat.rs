@@ -340,8 +340,14 @@ impl App {
         }
         match event {
             Event::Init { session_id, .. } => {
+                // A resumed session comes back in the mode it was left in; a new one keeps the
+                // mode on screen.
+                let resumed = session_id != self.chat.sid;
                 self.chat.sid = session_id;
-                self.chat_save_mode();
+                match modes::recall(&self.ws, &self.chat.sid) {
+                    Some(saved) if resumed => self.chat.mode = saved.mode,
+                    _ => self.chat_save_mode(),
+                }
             }
             Event::Text { text } => {
                 self.chat.clear_queued();
@@ -757,7 +763,7 @@ impl App {
         self.chat.items.retain(|i| !matches!(i, Entry::Offer));
     }
 
-    /// Step to the next mode (Ctrl+M).
+    /// Step to the next mode (Alt+M).
     pub(super) fn chat_cycle_mode(&mut self) {
         let next = self.chat.mode.next();
         self.chat_set_mode(next);
@@ -1130,7 +1136,7 @@ impl App {
                 th.dim(),
             ));
             shown.push(Line::styled(
-                format!("  {} Ctrl+M changes it.", words::mode_hint(self.chat.mode)),
+                format!("  {} Alt+M changes it.", words::mode_hint(self.chat.mode)),
                 th.dim(),
             ));
             shown.push(Line::styled(
@@ -1156,7 +1162,7 @@ impl App {
         }
         // The mode chip sits at the right end of the hairline: quiet, and a click steps it.
         let chip = format!(
-            " {} · Ctrl+M ",
+            " {} · Alt+M ",
             words::mode_status(self.chat.mode, self.chat.last_route)
         );
         let chip_w = chip.chars().count();

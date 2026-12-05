@@ -41,7 +41,7 @@ impl Mode {
         }
     }
 
-    /// The mode after this one on Ctrl+M.
+    /// The mode after this one on Alt+M.
     pub fn next(self) -> Mode {
         match self {
             Mode::Auto => Mode::Chat,

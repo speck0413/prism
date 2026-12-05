@@ -224,6 +224,11 @@ impl T {
             .on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     }
 
+    fn alt(&mut self, c: char) {
+        self.app
+            .on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+    }
+
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.key(KeyCode::Char(c));
@@ -512,7 +517,7 @@ fn say(t: &mut T, text: &str) {
 #[test]
 fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
     let mut t = T::new();
-    t.assert_frame("Auto · Ctrl+M");
+    t.assert_frame("Auto · Alt+M");
     // 1: an ask starts the session on the ask profile: no tools, no subagents.
     router_says(&t, 1, "haiku", "ask");
     say(&mut t, "what is a mutex");
@@ -598,8 +603,8 @@ fn a_build_request_in_auto_is_offered_as_a_task_and_chat_mode_just_answers_it() 
     t.assert_not_frame("This looks like a change");
 
     // In Chat mode a build request is answered, never offered.
-    t.ctrl('m');
-    t.assert_frame("Chat · Ctrl+M");
+    t.alt('m');
+    t.assert_frame("Chat · Alt+M");
     router_says(&t, 3, "sonnet", "build");
     say(&mut t, "add a signup page");
     t.assert_not_frame("This looks like a change");
@@ -608,8 +613,8 @@ fn a_build_request_in_auto_is_offered_as_a_task_and_chat_mode_just_answers_it() 
 #[test]
 fn web_forces_research_without_asking_the_router() {
     let mut t = T::new();
-    t.ctrl('m');
-    t.assert_frame("Chat · Ctrl+M");
+    t.alt('m');
+    t.assert_frame("Chat · Alt+M");
     t.type_text("/web rust release");
     t.key(KeyCode::Enter);
     t.wait_frame("echo rust release");
@@ -628,9 +633,9 @@ fn web_forces_research_without_asking_the_router() {
 #[test]
 fn code_mode_sends_every_message_to_the_planner() {
     let mut t = T::new();
-    t.ctrl('m');
-    t.ctrl('m');
-    t.assert_frame("Code · Ctrl+M");
+    t.alt('m');
+    t.alt('m');
+    t.assert_frame("Code · Alt+M");
     // The planner adds a task while it runs (a copy of a task file made in another workspace).
     let scratch = t.path("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -657,7 +662,7 @@ fn code_mode_sends_every_message_to_the_planner() {
         "{argv:?}"
     );
     assert_eq!(starts(&t), 0, "no chat session was started");
-    t.assert_frame("Code · Ctrl+M");
+    t.assert_frame("Code · Alt+M");
     t.shot("modes-code-planned");
 }
 
@@ -685,11 +690,26 @@ fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
 }
 
 #[test]
+fn a_resumed_session_comes_back_in_its_saved_mode() {
+    let mut t = T::new();
+    std::fs::create_dir_all(t.ws.dir().join("runs")).unwrap();
+    std::fs::write(
+        t.ws.dir().join("runs/chat-modes.json"),
+        r#"{"live-1": {"mode": "chat"}}"#,
+    )
+    .unwrap();
+    t.assert_frame("Auto · Alt+M");
+    router_says(&t, 1, "haiku", "ask");
+    say(&mut t, "hello");
+    t.assert_frame("Chat · Alt+M");
+}
+
+#[test]
 fn the_mode_is_kept_with_the_session_and_cycles_with_ctrl_m_or_a_command() {
     let mut t = T::new();
     t.type_text("/mode chat");
     t.key(KeyCode::Enter);
-    t.assert_frame("Chat · Ctrl+M");
+    t.assert_frame("Chat · Alt+M");
     router_says(&t, 1, "haiku", "ask");
     say(&mut t, "hi there");
     let saved = std::fs::read_to_string(t.ws.dir().join("runs/chat-modes.json")).unwrap();
@@ -697,12 +717,12 @@ fn the_mode_is_kept_with_the_session_and_cycles_with_ctrl_m_or_a_command() {
         saved.contains("\"live-1\"") && saved.contains("\"chat\""),
         "{saved}"
     );
-    t.ctrl('m');
-    t.assert_frame("Code · Ctrl+M");
-    t.ctrl('m');
-    t.assert_frame("Auto · Ctrl+M");
-    t.click(MouseButton::Left, "Auto · Ctrl+M");
-    t.assert_frame("Chat · Ctrl+M");
+    t.alt('m');
+    t.assert_frame("Code · Alt+M");
+    t.alt('m');
+    t.assert_frame("Auto · Alt+M");
+    t.click(MouseButton::Left, "Auto · Alt+M");
+    t.assert_frame("Chat · Alt+M");
     t.type_text("/mode nonsense");
     t.key(KeyCode::Enter);
     t.assert_frame("use /mode auto, /mode chat or /mode code");

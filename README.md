@@ -39,7 +39,7 @@ the project rules left in the manifest; research gets Claude Code's `WebSearch` 
 (and the servers in `[modes] research_mcp`, for that turn only), with web content treated as data; build
 offers "Make this a task", which turns the conversation into `harness plan` input. In Code mode every message
 goes straight to the planner; `/web QUESTION` forces research. Both UIs have the control (a segmented control
-in the egui composer, a chip and `Ctrl+M` in the TUI, `/mode auto|chat|code` anywhere). A change of profile
+in the egui composer, a chip and `Alt+M` in the TUI, `/mode auto|chat|code` anywhere). A change of profile
 between messages restarts the live session with `--resume` (one uncached turn, noted in Logs only).
 `harness context --profile ask|research|build` measures each profile's fixed overhead. See
 `docs/DESIGN.md` (Modes).
@@ -97,7 +97,7 @@ model column, the Models list is not offered and cards show `↑ escalated` inst
 "Show model choices (advanced): off/on" flips the key in harness.toml. With `model = "auto"` each chat
 message goes to the router (not while a turn runs), which picks the model (a running chat only moves up) and the
 kind of call; the chip at the right end of the input's top line names the mode (`Auto → Chat`,
-`Auto → Research (web)`, `Code`), `Ctrl+M` or a click steps it, and "[Make this a task]" under the newest reply
+`Auto → Research (web)`, `Code`), `Alt+M` or a click steps it, and "[Make this a task]" under the newest reply
 sends the conversation to the planner. The board columns are the
 task-scoped states of the tasks' workflows (default `standard`: red, green); a card shows `↑model` after an
 escalation and `audit:light|full` when the floor audit raised its review.

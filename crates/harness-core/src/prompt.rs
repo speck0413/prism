@@ -22,7 +22,13 @@ pub struct PromptParts<'a> {
 
 /// Fill the placeholders in `template` and drop the blank lines empty sections leave behind.
 pub fn render(template: &str, ctx: &PromptParts) -> String {
-    let mut filled = conditional(template, "subagents", ctx.subagents)
+    let has = |names: &[&str]| ctx.tools.iter().any(|t| names.contains(&t.as_str()));
+    let mut filled = conditional(template, "subagents", ctx.subagents);
+    filled = conditional(&filled, "tools", !ctx.tools.is_empty());
+    filled = conditional(&filled, "bash", has(&["Bash"]));
+    // Kept for any tool list: the canary golden (Read, Bash) carries the Write/Edit line.
+    filled = conditional(&filled, "writing", !ctx.tools.is_empty());
+    filled = filled
         .replace("{{tools}}", &tools_block(ctx.tools, ctx.tool_notes))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
     // A template from before `{{context}}` still gets its context, at its first old placeholder.
@@ -166,6 +172,25 @@ mod tests {
         assert!(out.ends_with("</rules>\n<cwd>/w</cwd>"), "{out}");
         assert!(!out.contains("{{"));
         assert!(!out.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn no_tools_drops_the_tools_section_and_tool_rules() {
+        let none: Vec<String> = Vec::new();
+        let out = render(TEMPLATE, &parts(&none, ""));
+        assert!(
+            !out.contains("<tools>") && !out.contains("</tools>"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("bash") && !out.contains("Write and Edit"),
+            "{out}"
+        );
+        assert!(out.contains("- Be concise"), "{out}");
+        assert!(!out.contains("{{") && !out.contains("\n\n\n"), "{out}");
+        let read = tools(&["Read"]);
+        let out = render(TEMPLATE, &parts(&read, ""));
+        assert!(out.contains("<tools>") && !out.contains("bash"), "{out}");
     }
 
     #[test]

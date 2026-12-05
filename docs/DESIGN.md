@@ -517,7 +517,7 @@ the lines spoils the reply (the planner family and ask are used, with a note in 
 | Code | goes straight to the planner (`planner::plan`, as `harness plan`); the router is not called |
 
 `/web <question>` forces research in any mode but Code, without a router call. `/mode auto|chat|code`
-and `/task` work in both UIs; the TUI also has `Ctrl+M` and a click on the chip.
+and `/task` work in both UIs; the TUI also has `Alt+M` (Ctrl+M is Enter in many terminals) and a click on the chip.
 
 **Call profiles** (`Setup::chat_session`, tunables in `[modes]`):
 

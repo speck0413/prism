@@ -914,6 +914,23 @@ fn the_control_sets_the_mode_and_web_forces_research() {
 }
 
 #[test]
+fn a_resumed_session_comes_back_in_its_saved_mode() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.ws().dir().join("runs")).unwrap();
+    std::fs::write(
+        env.ws().dir().join("runs/chat-modes.json"),
+        r#"{"live-1": {"mode": "code"}}"#,
+    )
+    .unwrap();
+    let mut h = open_main(&env);
+    router_says(&env, 1, "haiku", "ask");
+    say(&mut h, "hello there");
+    wait_until(&mut h, "the saved mode", |h| {
+        h.state().status_text().contains("Mode: Code")
+    });
+}
+
+#[test]
 fn a_build_request_in_auto_is_offered_as_a_task() {
     let env = Env::new();
     let mut h = open_main(&env);

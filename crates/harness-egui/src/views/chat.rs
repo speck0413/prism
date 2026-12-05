@@ -288,12 +288,21 @@ impl App {
             Event::Init {
                 session_id, model, ..
             } => {
+                let resumed = session_id != c.session_id;
                 c.session_id = session_id;
                 if !model.is_empty() {
                     c.limit = c.limits.get(&model).copied();
                     c.model = model;
                 }
-                self.save_mode();
+                // A resumed session comes back in the mode it was left in; a new one keeps the
+                // mode on screen.
+                let saved = self
+                    .ws()
+                    .and_then(|ws| modes::recall(ws, &self.chat.session_id));
+                match saved {
+                    Some(saved) if resumed => self.chat.mode = saved.mode,
+                    _ => self.save_mode(),
+                }
             }
             Event::Text { text } => c.items.push(Item::Assistant {
                 text,

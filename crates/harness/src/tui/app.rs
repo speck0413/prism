@@ -563,6 +563,13 @@ impl App {
         if self.palette.is_some() {
             return self.palette_key(k);
         }
+        // Alt+M, not Ctrl+M: many terminals send Ctrl+M as Enter.
+        if k.modifiers.contains(KeyModifiers::ALT)
+            && matches!(k.code, KeyCode::Char('m' | 'M'))
+            && self.view == View::Chat
+        {
+            return self.run_cmd(Cmd::CycleMode);
+        }
         // Chords that work everywhere, in any prompt.
         if ctrl {
             match k.code {
@@ -570,9 +577,6 @@ impl App {
                 KeyCode::Char('b') => return self.run_cmd(Cmd::ToggleSidebar),
                 KeyCode::Char('t') => return self.run_cmd(Cmd::ToggleTheme),
                 KeyCode::Char('d') => return self.run_cmd(Cmd::ToggleDetails),
-                KeyCode::Char('m') if self.view == View::Chat => {
-                    return self.run_cmd(Cmd::CycleMode)
-                }
                 _ => {}
             }
         }
