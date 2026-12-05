@@ -12,7 +12,7 @@ use crate::api::{
 use crate::board::Board;
 use crate::breakdown::Breakdown;
 use crate::client::{
-    self, CallError, Client, HelloOptions, Msg, OpenError, SshTransport, Transport,
+    self, AutoTransport, CallError, Client, HelloOptions, Msg, OpenError, Transport,
 };
 use crate::conversation::Turn;
 use crate::dashboard::Summary;
@@ -67,10 +67,10 @@ pub struct Remote {
 }
 
 impl Default for Remote {
-    /// The system `ssh`.
+    /// ssh for ssh hosts, the direct TLS transport for `tls://` addresses.
     fn default() -> Self {
         Self {
-            transport: Arc::new(SshTransport),
+            transport: Arc::new(AutoTransport),
             retry: Retry::default(),
         }
     }
@@ -107,6 +107,9 @@ pub enum Fix {
     /// harness is missing or too old on the host: this command, run on this machine, puts the
     /// right one there.
     Install { command: String },
+    /// A `tls://` address that was never paired: this command, run once in a terminal on this
+    /// machine (it asks for the code the server shows), pairs. Pairing is not done in the app.
+    Pair { command: String },
 }
 
 /// A problem opening `host`, in plain words, with what can be done about it.
@@ -128,6 +131,14 @@ pub fn diagnose(host: &str, r: &Result<Hello, OpenError>) -> Option<Diagnosis> {
         })
     };
     match r {
+        Err(OpenError::Unreachable(e)) if e.downcast_ref::<client::NotPaired>().is_some() => {
+            let command = e.downcast_ref::<client::NotPaired>().expect("checked").command();
+            d(
+                format!("This computer has not been paired with {host} yet. Pair once in a terminal (it asks for the code the server shows), then try again."),
+                Fix::Pair { command },
+                false,
+            )
+        }
         Err(OpenError::Unreachable(e)) => d(
             format!("Can't reach {host}. {}", client::first_line(e)),
             Fix::Retry,

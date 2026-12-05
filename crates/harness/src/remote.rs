@@ -9,8 +9,8 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use harness_core::client::{
-    clean, explain, first_line, hosts, parse_host, spawn_error, ssh_command, CallError, Client,
-    HelloOptions, Msg, OpenError, SshTransport, QUICK,
+    clean, explain, first_line, hosts, parse_host, spawn_error, ssh_command, AutoTransport,
+    CallError, Client, HelloOptions, Msg, OpenError, QUICK,
 };
 use harness_core::rpc::{self, ErrorKind, Hello, HostOs, RpcError};
 use harness_core::stream::Event;
@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+use harness_core::registry::{parse_tls_url, spec, TLS_SCHEME};
 
 const LOST: &str = "connection lost; the remote session keeps running.";
 
@@ -29,6 +31,12 @@ struct Target {
 }
 
 fn parse_target(s: &str) -> Result<Target> {
+    if s.starts_with(TLS_SCHEME) {
+        let Some((host, path)) = parse_tls_url(s) else {
+            bail!("expected tls://HOST:PORT/PATH, got {s:?}");
+        };
+        return Ok(Target { host, path });
+    }
     let Some((host, path)) = s.split_once(':') else {
         bail!("expected HOST:PATH, got {s:?}");
     };
@@ -50,7 +58,7 @@ fn open_target(s: &str) -> Result<Target> {
 
 impl Target {
     fn show(&self) -> String {
-        format!("{}:{}", self.host, self.path)
+        spec(&self.host, &self.path)
     }
 }
 
@@ -69,7 +77,7 @@ type Conn = Client;
 
 /// A connection to a host over ssh, with the typed errors turned into what to do next.
 fn connect(host: &str, opts: &HelloOptions) -> Result<Conn> {
-    Client::open(&SshTransport, host, opts).map_err(OpenError::into_anyhow)
+    Client::open(&AutoTransport, host, opts).map_err(OpenError::into_anyhow)
 }
 
 fn rpc_message(t: &Target, e: &RpcError) -> anyhow::Error {
@@ -107,7 +115,7 @@ impl harness_core::dashboard::RemoteProbe for SshProbe {
     ) -> Result<harness_core::dashboard::RemoteStatus, harness_core::dashboard::RemoteError> {
         use harness_core::dashboard::{RemoteError, RemoteStatus, Summary};
         let host = parse_host(host).map_err(|e| RemoteError::Unsupported(first_line(&e)))?;
-        let conn = match Client::open(&SshTransport, &host, &QUICK) {
+        let conn = match Client::open(&AutoTransport, &host, &QUICK) {
             Ok(c) => c,
             Err(OpenError::Unreachable(e)) => {
                 return Err(RemoteError::ConnectionLost(first_line(&e)))
@@ -157,18 +165,23 @@ fn print_hello(host: &str, h: &Hello) {
 }
 
 pub fn check(target: &str) -> Result<()> {
-    let (host, path) = match target.split_once(':') {
-        Some(_) => {
+    let has_path = if target.starts_with(TLS_SCHEME) {
+        parse_tls_url(target).is_some()
+    } else {
+        target.contains(':')
+    };
+    let (host, path) = match has_path {
+        true => {
             let t = open_target(target)?;
             (t.host, Some(t.path))
         }
-        None => (parse_host(target)?, None),
+        false => (parse_host(target)?, None),
     };
     let opts = HelloOptions {
         path: path.as_deref(),
         signin: true,
     };
-    match Client::open(&SshTransport, &host, &opts) {
+    match Client::open(&AutoTransport, &host, &opts) {
         Ok(conn) => {
             print_hello(&host, &conn.hello);
             conn.close();
@@ -236,6 +249,9 @@ fn install_display(os: HostOs) -> &'static str {
 }
 
 pub fn install(host: &str, yes: bool) -> Result<()> {
+    if host.starts_with(TLS_SCHEME) {
+        bail!("`remote install` copies the binary over ssh; a tls:// host has no ssh here. Copy harness to it yourself, then run `harness serve` there");
+    }
     let host = parse_host(host)?;
     let (os, arch) = match probe_platform(&host)? {
         Platform::Known(os, arch) if rpc::matches_this_build(os, &arch) => (os, arch),

@@ -318,7 +318,7 @@ impl App {
             Some(Pick::Open(s)) => self.open_summary(&s),
             Some(Pick::Forget(s)) => {
                 self.forget_confirm = Some(if let Some(h) = &s.host {
-                    format!("{h}:{}", s.path)
+                    harness_core::registry::spec(h, &s.path)
                 } else {
                     s.path.clone()
                 })
@@ -529,7 +529,7 @@ fn workspace_card(
         .galley(Pos2::new(left, y), name, t.text_primary);
     y += 20.0;
     let host = match &s.host {
-        Some(h) => format!("{h}:{}", s.path),
+        Some(h) => harness_core::registry::spec(h, &s.path),
         None => {
             if s.path.is_empty() {
                 "local".to_string()

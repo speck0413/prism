@@ -164,7 +164,10 @@ pub(crate) fn reopen_remote(app: &mut App, host: &str, path: &str, anyway: bool)
         Err(d) => app.show_connect_problem(host, path, d),
         Ok(ws) => match App::remote(ws, remote, app.registry.clone()) {
             Ok(next) => *app = next,
-            Err(e) => app.flash_error(&format!("could not open {host}:{path}: {e:#}")),
+            Err(e) => app.flash_error(&format!(
+                "could not open {}: {e:#}",
+                harness_core::registry::spec(host, path)
+            )),
         },
     }
 }

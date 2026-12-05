@@ -48,14 +48,16 @@ impl App {
     /// missing or signed out there (only chat needs it).
     fn start_connect(&mut self, anyway: bool) {
         let Some(c) = &mut self.connect else { return };
-        let (host, path) = (c.host.trim().to_string(), c.path.trim().to_string());
-        if host.is_empty() || path.is_empty() {
+        let Some((host, path)) = address(&c.host, &c.path) else {
             return;
-        }
+        };
         c.busy = true;
         c.problem = None;
         let (bus, remote) = (self.bus.clone(), self.cfg.remote.clone());
-        self.log(format!("connecting to {host}:{path}"));
+        self.log(format!(
+            "connecting to {}",
+            harness_core::registry::spec(&host, &path)
+        ));
         std::thread::spawn(move || {
             if !anyway {
                 let checked = remote.check(&host, &path);
@@ -117,7 +119,12 @@ impl App {
                     "Open a project that lives on another computer. It works here like any other project: chat, board, runs and context.",
                 );
                     ui.add_space(8.0);
-                    let r = field(ui, "Computer", &mut c.host, "devai, or me@devai");
+                    let r = field(
+                        ui,
+                        "Computer",
+                        &mut c.host,
+                        "devai, me@devai, or tls://host:port",
+                    );
                     if r.changed() {
                         c.problem = None;
                     }
@@ -150,7 +157,7 @@ impl App {
                     if let Some(p) = &c.problem {
                         ui.add_space(8.0);
                         ui.label(RichText::new(&p.text).color(t.error.fg));
-                        if let Fix::Install { command } = &p.fix {
+                        if let Fix::Install { command } | Fix::Pair { command } = &p.fix {
                             ui.add_space(4.0);
                             help(ui, "Run this in a terminal on this computer:");
                             ui.label(RichText::new(command).monospace().size(12.0));
@@ -158,7 +165,7 @@ impl App {
                     }
                 } else {
                     // Buttons, right to left: the main one first.
-                    let ready = !c.busy && !c.host.trim().is_empty() && !c.path.trim().is_empty();
+                    let ready = !c.busy && address(&c.host, &c.path).is_some();
                     let label = if c.problem.is_some() {
                         "Try again"
                     } else {
@@ -174,7 +181,7 @@ impl App {
                         if p.can_open && button(ui, "Open anyway").clicked() {
                             act = Some(Do::Anyway);
                         }
-                        if let Fix::Install { command } = &p.fix {
+                        if let Fix::Install { command } | Fix::Pair { command } = &p.fix {
                             if button(ui, "Copy the command").clicked() {
                                 act = Some(Do::Copy(command.clone()));
                             }
@@ -218,4 +225,14 @@ fn link_row(ui: &mut Ui, text: &str) -> egui::Response {
             .sense(egui::Sense::click()),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The host and folder the dialog holds. A whole `tls://host:port/folder` pasted into the computer
+/// box is split; otherwise both boxes must be filled.
+fn address(host: &str, path: &str) -> Option<(String, String)> {
+    let (host, path) = (host.trim(), path.trim());
+    if path.is_empty() && host.starts_with(harness_core::registry::TLS_SCHEME) {
+        return harness_core::registry::parse_tls_url(host);
+    }
+    (!host.is_empty() && !path.is_empty()).then(|| (host.to_string(), path.to_string()))
 }

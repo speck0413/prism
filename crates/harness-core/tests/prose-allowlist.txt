@@ -22,3 +22,4 @@ crates/harness-core/src/words.rs :: Claude couldn't turn this
 crates/harness-core/src/remote.rs :: Harness on
 crates/harness-core/src/remote.rs :: Claude isn't installed on
 crates/harness-core/src/remote.rs :: Claude isn't signed in on
+crates/harness-core/src/remote.rs :: This computer has not been paired

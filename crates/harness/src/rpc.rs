@@ -39,7 +39,7 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
 }
 
 struct Shared {
-    out: Mutex<std::io::Stdout>,
+    out: Mutex<Box<dyn Write + Send>>,
     /// Set when stdin closes or stdout breaks: streams end and the server exits.
     shutdown: AtomicBool,
     /// Open `session.attach` streams by session id, so `session.detach` can end them.
@@ -183,14 +183,20 @@ impl Call {
 
 /// Run the server on the process's stdin and stdout until the client closes stdin.
 pub fn serve() -> anyhow::Result<()> {
+    serve_io(std::io::stdin().lock(), Box::new(std::io::stdout()))
+}
+
+/// Run the server on any line-oriented byte pipe (the TLS transport uses this) until the reader
+/// ends. The wire protocol is identical whatever carries it.
+pub fn serve_io(input: impl BufRead, out: Box<dyn Write + Send>) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
-        out: Mutex::new(std::io::stdout()),
+        out: Mutex::new(out),
         shutdown: AtomicBool::new(false),
         attaches: Mutex::new(HashMap::new()),
         auth: Mutex::new(None),
     });
     let mut workers = Vec::new();
-    for line in std::io::stdin().lock().lines() {
+    for line in input.lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
         if line.is_empty() {

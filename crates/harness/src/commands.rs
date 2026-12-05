@@ -1380,10 +1380,9 @@ pub fn dashboard(json: bool) -> Result<()> {
                 .unwrap_or("")
                 .replace('_', " "),
         };
-        let place = s
-            .host
-            .as_deref()
-            .map_or("local".to_string(), |h| format!("{h}:{}", s.path));
+        let place = s.host.as_deref().map_or("local".to_string(), |h| {
+            harness_core::registry::spec(h, &s.path)
+        });
         let task = match &s.task {
             Some(t) => format!("#{} {} · {}", t.id, t.title, t.step),
             None => s.detail.clone().unwrap_or_default(),
