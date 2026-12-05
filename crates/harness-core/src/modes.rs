@@ -102,6 +102,53 @@ pub enum Route {
     Suggest,
 }
 
+impl Route {
+    /// The word a session event carries: `ask`, `research`, `build` (a chat turn on that profile,
+    /// build only from a forced profile), `plan` or `suggest`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Route::Chat(k) => k.word(),
+            Route::Plan => "plan",
+            Route::Suggest => "suggest",
+        }
+    }
+
+    pub fn from_wire(word: &str) -> Option<Route> {
+        match word {
+            "plan" => Some(Route::Plan),
+            "suggest" => Some(Route::Suggest),
+            other => Kind::parse(other).map(Route::Chat),
+        }
+    }
+}
+
+/// What a front end says about one message it sends to a session that routes on the host: the
+/// chat's mode, a profile it already knows the message needs (an answered offer is `ask`), a
+/// forced `/web`, and the MCP servers the person turned on. Nothing set: the message goes to
+/// the session as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOpts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Kind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+    /// For Code mode: the workflow tier for the tasks this message makes (`auto`, `quick`,
+    /// `standard`, `full`); empty means `[flow] tier`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier: String,
+}
+
+impl SendOpts {
+    /// Whether the host should route this message.
+    pub fn routed(&self) -> bool {
+        self.mode.is_some() || self.profile.is_some() || self.web
+    }
+}
+
 /// The mode, the router's kind (`None` where the router is not asked) and a forced `/web` give
 /// the route. In Chat a build request is still just a message; in Code the router is not asked.
 pub fn decide(mode: Mode, kind: Option<Kind>, web: bool) -> Route {

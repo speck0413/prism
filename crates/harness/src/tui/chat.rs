@@ -5,6 +5,7 @@ use super::app::{App, Cmd, Hit, Msg, View};
 use super::theme::Tok;
 use super::widgets::wrap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use harness_core::api::PlanInput;
 use harness_core::auto;
 use harness_core::lineedit::{Action, Editor, Key};
 use harness_core::modes::{self, Kind, Mode, Profile, Route};
@@ -74,8 +75,8 @@ pub(super) struct Chat {
     limit: Option<u64>,
     ctx_tokens: Option<u64>,
     pub cost: f64,
-    enabled: Vec<String>,
-    forced: Vec<String>,
+    pub(super) enabled: Vec<String>,
+    pub(super) forced: Vec<String>,
     last_prompt: String,
     retried: bool,
     selected_tool: Option<usize>,
@@ -104,11 +105,13 @@ pub(super) struct Chat {
     /// task".
     maybe_change: bool,
     /// What the planner was last asked, for "Try again".
-    last_plan: Option<String>,
+    last_plan: Option<PlanInput>,
     /// A remote chat is being attached (so it is not started twice).
     pub attaching: bool,
     /// Messages typed in a remote chat before its session was attached.
-    pub held: Vec<String>,
+    pub held: Vec<(String, harness_core::modes::SendOpts)>,
+    /// The workflow tier for the next Code-mode request only (`None`: the configured one).
+    pub tier: Option<String>,
 }
 
 impl Chat {
@@ -149,6 +152,7 @@ impl Chat {
             last_plan: None,
             attaching: false,
             held: Vec::new(),
+            tier: None,
         }
     }
 
@@ -186,6 +190,14 @@ impl Chat {
             .filter(|(_, i)| matches!(i, Entry::Tool { .. }))
             .map(|(n, _)| n)
             .collect()
+    }
+
+    pub(super) fn clear_queued_pub(&mut self) {
+        self.clear_queued();
+    }
+
+    pub(super) fn set_offer(&mut self, text: String) {
+        self.offer = Some(text);
     }
 
     fn clear_queued(&mut self) {
@@ -245,7 +257,7 @@ impl App {
         }
     }
 
-    fn chat_error(&mut self, text: String) {
+    pub(super) fn chat_error(&mut self, text: String) {
         self.chat.items.push(Entry::Error(text));
     }
 
@@ -368,9 +380,11 @@ impl App {
                 // mode on screen.
                 let resumed = session_id != self.chat.sid;
                 self.chat.sid = session_id;
-                match modes::recall(&self.ws, &self.chat.sid) {
-                    Some(saved) if resumed => self.chat.mode = saved.mode,
-                    _ => self.chat_save_mode(),
+                if !self.api.is_remote() {
+                    match modes::recall(&self.ws, &self.chat.sid) {
+                        Some(saved) if resumed => self.chat.mode = saved.mode,
+                        _ => self.chat_save_mode(),
+                    }
                 }
             }
             Event::Text { text } => {
@@ -434,6 +448,14 @@ impl App {
             Event::RateLimit { .. } | Event::Status { .. } => {}
             Event::Done(d) => self.chat_done(d),
             Event::User { text, cid } => self.remote_user_event(text, cid),
+            Event::Routed { route, text } => self.remote_routed(&route, text),
+            Event::Planned { added, error } => {
+                let r = match error {
+                    Some(e) => Err(e),
+                    None => Ok(added.into_iter().map(|t| (t.id, t.title)).collect()),
+                };
+                self.chat_planned(r);
+            }
         }
     }
 
@@ -634,9 +656,7 @@ impl App {
             let word = rest.split_whitespace().next().unwrap_or("");
             !word.is_empty() && !word.contains('/')
         });
-        if self.api.is_remote() {
-            self.remote_submit(line);
-        } else if is_command {
+        if is_command {
             self.chat_command(line);
         } else {
             self.chat_message(line, false);
@@ -647,6 +667,10 @@ impl App {
     /// others ask the router what the message is (not while a turn runs: a message sent
     /// mid-turn joins it, on the profile it has).
     fn chat_message(&mut self, text: &str, web: bool) {
+        if self.api.is_remote() {
+            // The host routes it: its catalogue, its auth, its profiles.
+            return self.remote_send(text, web, None);
+        }
         let mode = self.chat.mode;
         if !modes::needs_router(mode, web) {
             let route = modes::decide(mode, None, web);
@@ -732,7 +756,7 @@ impl App {
                         at: super::words::clock_now(),
                     });
                 }
-                self.chat_plan(text.to_string());
+                self.chat_plan(PlanInput::Request(text.to_string()));
             }
             Route::Suggest => {
                 self.chat.offer = Some(text.to_string());
@@ -743,14 +767,16 @@ impl App {
     }
 
     /// Send the planner a request (in Code mode the message itself, from "Make this a task" the
-    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
-    fn chat_plan(&mut self, request: String) {
-        self.chat.last_plan = Some(request.clone());
+    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`. It runs on
+    /// the workspace's own machine whichever it is, through the same trait call.
+    fn chat_plan(&mut self, input: PlanInput) {
+        self.chat.last_plan = Some(input.clone());
         self.chat_note("Planning: turning this into tasks…".into());
-        let (tx, ws) = (self.tx.clone(), self.ws.clone());
+        let tier = self.chat.tier.take();
+        let (tx, api) = (self.tx.clone(), self.api.clone());
         std::thread::spawn(move || {
-            let r = harness_core::setup::Setup::load(&ws)
-                .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
+            let r = api
+                .plan(&input, tier.as_deref())
                 .map(|p| {
                     p.added
                         .into_iter()
@@ -809,14 +835,23 @@ impl App {
             return;
         }
         self.chat_resolve_offer();
-        let request = modes::handoff_request(&self.ws, &turns);
-        self.chat_plan(request);
+        // The words that frame the chat for the planner are the workspace's own templates, on the
+        // machine the planner runs on.
+        self.chat_plan(PlanInput::Chat(turns));
     }
 
     /// "Just answer": the offered message goes to the chat as a question.
     pub(super) fn chat_answer_anyway(&mut self) {
         if let Some(text) = self.chat.offer.take() {
             self.chat.items.retain(|i| !matches!(i, Entry::Offer));
+            if self.api.is_remote() {
+                self.chat
+                    .items
+                    .retain(|i| !matches!(i, Entry::User { text: t, .. } if *t == text));
+                self.remote_send(&text, false, Some(Kind::Ask));
+                self.chat.maybe_change = true;
+                return;
+            }
             self.chat_deliver_shown(&text, Kind::Ask);
             self.chat.maybe_change = true;
         }
@@ -846,8 +881,24 @@ impl App {
         self.chat_save_mode();
     }
 
+    /// Step the workflow for the next Code-mode request: the configured tier, then the others.
+    pub(super) fn chat_cycle_tier(&mut self) {
+        let current = self.chat.tier.clone().unwrap_or_else(|| self.flow_tier());
+        let next = words::next_workflow(&current).to_string();
+        self.chat.tier = (next != self.flow_tier()).then_some(next);
+    }
+
+    /// The tier the next Code-mode request uses, in words.
+    pub(super) fn tier_label(&self) -> String {
+        words::workflow(&self.chat.tier.clone().unwrap_or_else(|| self.flow_tier())).to_string()
+    }
+
     /// Keep the mode (and the profile in use) with the chat's session id.
     fn chat_save_mode(&self) {
+        // A session on another computer keeps its own mode there.
+        if self.api.is_remote() {
+            return;
+        }
         modes::save(
             &self.ws,
             &self.chat.sid,
@@ -905,6 +956,9 @@ impl App {
         let rest = &line[1..];
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let args = args.trim();
+        if self.api.is_remote() && self.remote_command(name, args) {
+            return;
+        }
         match name {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
@@ -1014,12 +1068,12 @@ impl App {
     }
 
     /// Put a context item into the next message.
-    fn chat_force(&mut self, item: &str) {
-        match context::load(&self.ws, item) {
-            Ok(text) => {
-                let _ = context::record_load(&self.ws, item, text.len());
+    pub(super) fn chat_force(&mut self, item: &str) {
+        // The workspace's own context items, from the machine it is on.
+        match self.api.context_item(item) {
+            Ok(wrapped) => {
                 self.chat_note(format!("{item} will be added to your next message"));
-                self.chat.forced.push(context::wrap(item, &text));
+                self.chat.forced.push(wrapped);
             }
             Err(e) => self.chat_error(format!("{e:#}")),
         }
@@ -1038,7 +1092,7 @@ impl App {
             .items
             .iter()
             .rposition(|i| matches!(i, Entry::Assistant { .. }))
-            .filter(|_| !self.chat.busy() && !self.api.is_remote());
+            .filter(|_| !self.chat.busy());
         let dim = th.dim();
         // Who spoke last, so a run of answer paragraphs and tool rows gets one "Claude" label.
         let mut claude_spoke = false;
@@ -1237,12 +1291,10 @@ impl App {
                 "  Type a message and press Enter. Shift+Enter adds a line. /help lists the commands.",
                 th.dim(),
             ));
-            if !self.api.is_remote() {
-                shown.push(Line::styled(
-                    format!("  {} Alt+M changes it.", words::mode_hint(self.chat.mode)),
-                    th.dim(),
-                ));
-            }
+            shown.push(Line::styled(
+                format!("  {} Alt+M changes it.", words::mode_hint(self.chat.mode)),
+                th.dim(),
+            ));
             shown.push(Line::styled(
                 "  Esc never interrupts; Ctrl+C asks first.",
                 th.dim(),
@@ -1265,16 +1317,19 @@ impl App {
             ));
         }
         // The mode chip sits at the right end of the hairline: quiet, and a click steps it.
-        // (A chat on another computer has no modes: the session there is Claude Code's own.)
-        let chip = if self.api.is_remote() {
-            String::new()
+        // Code mode also says which workflow the next request gets; Alt+W changes that one only.
+        let mode_chip = format!(
+            " {} · Alt+M ",
+            words::mode_status(self.chat.mode, self.chat.last_route)
+        );
+        let tier_chip = if self.chat.mode == Mode::Code {
+            format!(" Workflow: {} · Alt+W │", self.tier_label())
         } else {
-            format!(
-                " {} · Alt+M ",
-                words::mode_status(self.chat.mode, self.chat.last_route)
-            )
+            String::new()
         };
-        let chip_w = chip.chars().count();
+        let (mode_w, tier_w) = (mode_chip.chars().count(), tier_chip.chars().count());
+        let chip = format!("{tier_chip}{mode_chip}");
+        let chip_w = mode_w + tier_w;
         let fill = width.saturating_sub(title.chars().count() + chip_w + 3);
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1286,13 +1341,15 @@ impl App {
             ])),
             rows[1],
         );
+        let chip_x = rows[1].x + width.saturating_sub(chip_w + 1) as u16;
+        if tier_w > 0 {
+            self.hits.push((
+                Rect::new(chip_x, rows[1].y, tier_w as u16, 1),
+                Hit::Cmd(Cmd::CycleTier),
+            ));
+        }
         self.hits.push((
-            Rect::new(
-                rows[1].x + width.saturating_sub(chip_w + 1) as u16,
-                rows[1].y,
-                chip_w as u16,
-                1,
-            ),
+            Rect::new(chip_x + tier_w as u16, rows[1].y, mode_w as u16, 1),
             Hit::Cmd(Cmd::CycleMode),
         ));
         let h = input_h as usize;

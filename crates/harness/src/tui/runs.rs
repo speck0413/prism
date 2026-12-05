@@ -72,7 +72,7 @@ impl App {
 
     pub(super) fn draw_runs(&mut self, f: &mut Frame, area: Rect) {
         let th = self.theme;
-        let show_models = self.rl.setup.config.show_models();
+        let show_models = self.show_models();
         let details = self.details;
         let r = &self.runs;
         if let Some(e) = &r.error {

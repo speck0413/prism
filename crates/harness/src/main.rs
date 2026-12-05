@@ -154,8 +154,9 @@ enum Command {
     Plan {
         request: String,
         /// Force every task's workflow tier instead of letting the planner choose
-        #[arg(long, default_value = "auto", value_parser = ["auto", "quick", "standard", "full"])]
-        flow: String,
+        /// (default: `[flow] tier` of harness.toml, itself `auto`)
+        #[arg(long, value_parser = ["auto", "quick", "standard", "full"])]
+        flow: Option<String>,
     },
     /// Lint CSS, HTML and scripts against the UI guide's machine-checkable rules (UI-10, 11, 15, 17, 36, 72, 81)
     UiCheck {
@@ -251,6 +252,10 @@ enum SessionCommand {
         /// The task this session works on: its owner notes go to this session
         #[arg(long)]
         task: Option<String>,
+        /// Route each message like a chat does (auto, chat or code); the mode each message
+        /// carries wins
+        #[arg(long, hide = true)]
+        mode: Option<String>,
     },
     /// The holder itself (started by `session start`, not by hand)
     #[command(hide = true)]
@@ -260,6 +265,8 @@ enum SessionCommand {
         model: Option<String>,
         #[arg(long)]
         task: Option<u32>,
+        #[arg(long, hide = true)]
+        mode: Option<String>,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -535,15 +542,32 @@ fn main() -> Result<()> {
             }
         }
         Some(Command::Session(c)) => match c {
-            SessionCommand::Start { model, task } => {
+            SessionCommand::Start { model, task, mode } => {
                 let task = task
                     .as_deref()
                     .map(harness_core::tasks::parse_id)
                     .transpose()?;
-                println!("{}", sessions::start(model.as_deref(), task)?);
+                let mode = mode
+                    .as_deref()
+                    .map(|m| {
+                        harness_core::modes::Mode::parse(m)
+                            .ok_or_else(|| anyhow::anyhow!("--mode is auto, chat or code"))
+                    })
+                    .transpose()?;
+                println!("{}", sessions::start(model.as_deref(), task, mode)?);
                 Ok(())
             }
-            SessionCommand::Serve { id, model, task } => sessions::serve(&id, model, task),
+            SessionCommand::Serve {
+                id,
+                model,
+                task,
+                mode,
+            } => sessions::serve(
+                &id,
+                model,
+                task,
+                mode.as_deref().and_then(harness_core::modes::Mode::parse),
+            ),
             SessionCommand::List => sessions::list(),
             SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
             SessionCommand::Stop { id } => sessions::stop(&id),
@@ -679,7 +703,7 @@ fn main() -> Result<()> {
         Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
         Some(Command::Board { json, watch }) => commands::board_show(json, watch),
         Some(Command::Dashboard { json }) => commands::dashboard(json),
-        Some(Command::Plan { request, flow }) => commands::plan(&request, &flow),
+        Some(Command::Plan { request, flow }) => commands::plan(&request, flow.as_deref()),
         Some(Command::UiCheck {
             paths,
             theme,

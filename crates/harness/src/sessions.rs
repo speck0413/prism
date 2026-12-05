@@ -3,10 +3,14 @@
 
 use crate::commands::{render_event, summary, workspace};
 use anyhow::{bail, Context, Result};
+use harness_core::api::PlanInput;
+use harness_core::auto;
 use harness_core::backend;
 use harness_core::detached::{self, EventLog, Paths, State, Status, Tail};
+use harness_core::modes::{self, Kind, Mode, Profile, Route, SendOpts};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stream::Event;
+use harness_core::stream::PlannedTask;
 use harness_core::workspace::Workspace;
 use harness_core::{context, session};
 use std::ffi::OsString;
@@ -164,12 +168,18 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
-pub fn start(model: Option<&str>, task: Option<u32>) -> Result<String> {
-    start_in(&workspace()?, model, task)
+pub fn start(model: Option<&str>, task: Option<u32>, mode: Option<Mode>) -> Result<String> {
+    start_in(&workspace()?, model, task, mode)
 }
 
-/// [`start`] in a given workspace.
-pub fn start_in(ws: &Workspace, model: Option<&str>, task: Option<u32>) -> Result<String> {
+/// [`start`] in a given workspace. With a `mode` the holder routes each message the way a chat
+/// on this machine does (see [`Routed`]).
+pub fn start_in(
+    ws: &Workspace,
+    model: Option<&str>,
+    task: Option<u32>,
+    mode: Option<Mode>,
+) -> Result<String> {
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = model {
@@ -179,6 +189,10 @@ pub fn start_in(ws: &Workspace, model: Option<&str>, task: Option<u32>) -> Resul
     if let Some(t) = task {
         args.push("--task".into());
         args.push(t.to_string().into());
+    }
+    if let Some(m) = mode {
+        args.push("--mode".into());
+        args.push(m.label().to_ascii_lowercase().into());
     }
     spawn_detached(
         &std::env::current_exe()?,
@@ -213,37 +227,134 @@ fn touch(state: &Mutex<State>, f: impl FnOnce(&mut State)) {
     }
 }
 
-/// The holder: owns one live backend session and serves it through the session files.
-pub fn serve(id: &str, model: Option<String>, task: Option<u32>) -> Result<()> {
+/// Everything a holder's pieces share.
+#[derive(Clone)]
+struct Ctx {
+    paths: Paths,
+    log: Arc<Mutex<EventLog>>,
+    state: Arc<Mutex<State>>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Ctx {
+    /// Log an event for every viewer.
+    fn emit(&self, event: &Event) -> u64 {
+        self.log.lock().unwrap().append(event).unwrap_or(0)
+    }
+
+    fn set_status(&self, status: Status) {
+        touch(&self.state, |s| s.status = status);
+        persist(&self.paths, &self.state);
+    }
+
+    /// Copy a session's events to the log and the state until they end; then `on_end`.
+    fn pump(
+        &self,
+        control: session::SessionControl,
+        events: mpsc::Receiver<Event>,
+        seen: impl Fn(&Event) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
+    ) {
+        let cx = self.clone();
+        std::thread::spawn(move || {
+            for event in events {
+                let seq = cx.emit(&event);
+                seen(&event);
+                touch(&cx.state, |s| match &event {
+                    Event::Init { session_id, .. } => s.session_id = session_id.clone(),
+                    Event::Done(d) => {
+                        s.session_id = d.session_id.clone();
+                        if !control.is_busy() {
+                            s.status = Status::Idle;
+                        }
+                    }
+                    Event::Error { .. } if seq == 1 => s.status = Status::Error,
+                    _ => {}
+                });
+                persist(&cx.paths, &cx.state);
+            }
+            on_end();
+        });
+    }
+
+    fn session_ended(&self) {
+        touch(&self.state, |s| {
+            if s.status != Status::Error {
+                s.status = Status::Stopped;
+            }
+        });
+        persist(&self.paths, &self.state);
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a holder does with what arrives in its files.
+trait Driver {
+    /// One inbox line.
+    fn line(&mut self, line: &str);
+    /// One control line (`interrupt`, `stop`, `reload`).
+    fn control(&mut self, cmd: &str);
+}
+
+/// The holder: owns one live backend session and serves it through the session files. With a
+/// `mode` it routes every message like a chat on this machine does.
+pub fn serve(id: &str, model: Option<String>, task: Option<u32>, mode: Option<Mode>) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
     let log = Arc::new(Mutex::new(EventLog::open(&paths)));
     let mut initial = State::new(id, model.as_deref().unwrap_or(""));
     initial.task = task;
+    if let Some(m) = mode {
+        initial.mode = m.label().to_ascii_lowercase();
+    }
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
+    let cx = Ctx {
+        paths: paths.clone(),
+        log,
+        state: state.clone(),
+        ended: Arc::new(AtomicBool::new(false)),
+    };
+    let beat = detached::settings(&ws).heartbeat_secs;
+    if let Some(mode) = mode {
+        let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
+        return match start {
+            Ok(_) => {
+                touch(&state, |s| s.model = model.clone().unwrap_or_default());
+                cx.set_status(Status::Idle);
+                let driver = Routed::new(cx.clone(), ws, mode, model);
+                hold(&cx, beat, driver)
+            }
+            Err(e) => fail(&cx, &e),
+        };
+    }
     match open_session(&ws, model.as_deref()) {
         Ok((control, events, model_name)) => {
             touch(&state, |s| s.model = model_name);
             persist(&paths, &state);
+            cx.set_status(Status::Idle);
+            let end = cx.clone();
+            cx.pump(control.clone(), events, |_| {}, move || end.session_ended());
             hold(
-                &paths,
-                &log,
-                &state,
-                detached::settings(&ws).heartbeat_secs,
-                control,
-                events,
+                &cx,
+                beat,
+                Plain {
+                    cx: cx.clone(),
+                    control,
+                    stopping: false,
+                },
             )
         }
-        Err(e) => {
-            let _ = log.lock().unwrap().append(&Event::Error {
-                message: format!("{e:#}"),
-            });
-            touch(&state, |s| s.status = Status::Error);
-            persist(&paths, &state);
-            Ok(())
-        }
+        Err(e) => fail(&cx, &e),
     }
+}
+
+fn fail(cx: &Ctx, e: &anyhow::Error) -> Result<()> {
+    cx.emit(&Event::Error {
+        message: format!("{e:#}"),
+    });
+    cx.set_status(Status::Error);
+    Ok(())
 }
 
 fn open_session(
@@ -266,97 +377,354 @@ fn open_session(
     Ok((control, events, name))
 }
 
-fn hold(
-    paths: &Paths,
-    log: &Arc<Mutex<EventLog>>,
-    state: &Arc<Mutex<State>>,
-    heartbeat_secs: u64,
-    control: session::SessionControl,
-    events: mpsc::Receiver<Event>,
-) -> Result<()> {
-    touch(state, |s| s.status = Status::Idle);
-    persist(paths, state);
-    let ended = Arc::new(AtomicBool::new(false));
-    {
-        let (paths, log, state, ended, control) = (
-            paths.clone(),
-            log.clone(),
-            state.clone(),
-            ended.clone(),
-            control.clone(),
-        );
-        std::thread::spawn(move || {
-            for event in events {
-                let seq = log.lock().unwrap().append(&event).unwrap_or(0);
-                touch(&state, |s| match &event {
-                    Event::Init { session_id, .. } => s.session_id = session_id.clone(),
-                    Event::Done(d) => {
-                        s.session_id = d.session_id.clone();
-                        if !control.is_busy() {
-                            s.status = Status::Idle;
-                        }
-                    }
-                    Event::Error { .. } if seq == 1 => s.status = Status::Error,
-                    _ => {}
-                });
-                persist(&paths, &state);
-            }
-            touch(&state, |s| {
-                if s.status != Status::Error {
-                    s.status = Status::Stopped;
-                }
-            });
-            persist(&paths, &state);
-            ended.store(true, Ordering::SeqCst);
-        });
-    }
+fn hold(cx: &Ctx, heartbeat_secs: u64, mut driver: impl Driver) -> Result<()> {
     let (mut inbox, mut ctl) = (Tail::new(), Tail::new());
-    let mut stopping = false;
     let mut beat = Instant::now();
     let mut counted = Instant::now();
-    while !ended.load(Ordering::SeqCst) {
-        if !stopping {
-            for line in inbox.read(&paths.inbox()) {
-                let text = detached::inbox_text(&line);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                touch(state, |s| s.status = Status::Working);
-                persist(paths, state);
-                // Everyone attached sees what was sent, by whom ever it came.
-                let _ = log.lock().unwrap().append(&Event::User {
-                    text: text.clone(),
-                    cid: detached::inbox_cid(&line),
-                });
-                let _ = control.send(&text);
-            }
+    while !cx.ended.load(Ordering::SeqCst) {
+        for line in inbox.read(&cx.paths.inbox()) {
+            driver.line(&line);
         }
-        for line in ctl.read(&paths.control()) {
-            match line.trim() {
-                "interrupt" => control.interrupt(),
-                "stop" if !stopping => {
-                    stopping = true;
-                    control.close();
-                }
-                _ => {}
-            }
+        for line in ctl.read(&cx.paths.control()) {
+            driver.control(line.trim());
         }
         if counted.elapsed() >= Duration::from_secs(1) {
             counted = Instant::now();
-            let viewers = paths.count_viewers();
-            if state.lock().is_ok_and(|s| s.viewers != viewers) {
-                touch(state, |s| s.viewers = viewers);
-                persist(paths, state);
+            let viewers = cx.paths.count_viewers();
+            if cx.state.lock().is_ok_and(|s| s.viewers != viewers) {
+                touch(&cx.state, |s| s.viewers = viewers);
+                persist(&cx.paths, &cx.state);
             }
         }
         if beat.elapsed() >= Duration::from_secs(heartbeat_secs) {
             beat = Instant::now();
-            touch(state, |s| s.heartbeat = detached::now());
-            persist(paths, state);
+            touch(&cx.state, |s| s.heartbeat = detached::now());
+            persist(&cx.paths, &cx.state);
         }
         std::thread::sleep(TICK);
     }
     Ok(())
+}
+
+/// A holder with one backend session that gets every message as it comes.
+struct Plain {
+    cx: Ctx,
+    control: session::SessionControl,
+    stopping: bool,
+}
+
+impl Driver for Plain {
+    fn line(&mut self, line: &str) {
+        if self.stopping {
+            return;
+        }
+        let text = detached::inbox_text(line);
+        if text.trim().is_empty() {
+            return;
+        }
+        self.cx.set_status(Status::Working);
+        // Everyone attached sees what was sent, by whom ever it came.
+        self.cx.emit(&Event::User {
+            text: text.clone(),
+            cid: detached::inbox_cid(line),
+        });
+        let _ = self.control.send(&text);
+    }
+
+    fn control(&mut self, cmd: &str) {
+        match cmd {
+            "interrupt" => self.control.interrupt(),
+            "stop" if !self.stopping => {
+                self.stopping = true;
+                self.control.close();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What the router-aware holder keeps between messages: the live session, the profile it runs
+/// and what it needs to resume.
+#[derive(Default)]
+struct Live {
+    control: Option<session::SessionControl>,
+    profile: Option<Profile>,
+    /// Bumped for every session started, so the end of a replaced one is not the end of the holder.
+    gen: u64,
+    sid: String,
+    succeeded: bool,
+    model_override: Option<String>,
+    enabled: Vec<String>,
+    /// `reload` was asked: the next message restarts the session.
+    stale: bool,
+    stopping: bool,
+}
+
+/// A holder that does what a chat on this machine does with each message: the mode and the
+/// router decide whether it is a question, a web lookup, a request for the planner or an offer to
+/// make a task; a turn runs on the profile of its kind, restarting the session with `--resume`
+/// only when the profile differs. Every wire of it goes through the session's events, so every
+/// viewer sees the route and the planner's result.
+struct Routed {
+    cx: Ctx,
+    live: Arc<Mutex<Live>>,
+    work: mpsc::Sender<(String, Option<String>, SendOpts)>,
+}
+
+impl Routed {
+    fn new(cx: Ctx, ws: Workspace, mode: Mode, model: Option<String>) -> Self {
+        let auto_model = model.is_none();
+        let live = Arc::new(Mutex::new(Live {
+            model_override: model,
+            ..Live::default()
+        }));
+        let (work, rx) = mpsc::channel::<(String, Option<String>, SendOpts)>();
+        let worker = Worker {
+            cx: cx.clone(),
+            ws,
+            live: live.clone(),
+            mode,
+            auto_model,
+        };
+        std::thread::spawn(move || {
+            let mut w = worker;
+            for (text, cid, opts) in rx {
+                w.handle(&text, cid, opts);
+            }
+        });
+        Self { cx, live, work }
+    }
+}
+
+impl Driver for Routed {
+    fn line(&mut self, line: &str) {
+        let text = detached::inbox_text(line);
+        if text.trim().is_empty() || self.live.lock().unwrap().stopping {
+            return;
+        }
+        self.cx.set_status(Status::Working);
+        self.cx.emit(&Event::User {
+            text: text.clone(),
+            cid: detached::inbox_cid(line),
+        });
+        let _ = self
+            .work
+            .send((text, detached::inbox_cid(line), detached::inbox_opts(line)));
+    }
+
+    fn control(&mut self, cmd: &str) {
+        let mut l = self.live.lock().unwrap();
+        match cmd {
+            "interrupt" => {
+                if let Some(c) = &l.control {
+                    c.interrupt();
+                }
+            }
+            "reload" => l.stale = true,
+            "stop" if !l.stopping => {
+                l.stopping = true;
+                // The session's own end marks the holder stopped, once it is told.
+                match l.control.take() {
+                    Some(c) => c.close(),
+                    None => self.cx.session_ended(),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Worker {
+    cx: Ctx,
+    ws: Workspace,
+    live: Arc<Mutex<Live>>,
+    mode: Mode,
+    /// The router picks the model while the config says `auto` and nothing was pinned.
+    auto_model: bool,
+}
+
+impl Worker {
+    fn handle(&mut self, text: &str, _cid: Option<String>, opts: SendOpts) {
+        if let Some(m) = opts.mode {
+            if m != self.mode {
+                self.mode = m;
+            }
+            touch(&self.cx.state, |s| s.mode = m.label().to_ascii_lowercase());
+        }
+        {
+            let mut l = self.live.lock().unwrap();
+            for m in &opts.mcp {
+                if !l.enabled.contains(m) {
+                    l.enabled.push(m.clone());
+                }
+            }
+        }
+        let setup = match Setup::load(&self.ws) {
+            Ok(s) => s,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        let route = self.route(&setup, text, &opts);
+        self.cx.emit(&Event::Routed {
+            route: route.wire().to_string(),
+            text: if route == Route::Suggest {
+                text.to_string()
+            } else {
+                String::new()
+            },
+        });
+        match route {
+            Route::Chat(kind) => self.deliver(&setup, text, kind),
+            Route::Plan => {
+                let tier = (!opts.tier.is_empty()).then_some(opts.tier.as_str());
+                let r =
+                    harness_core::api::plan(&self.ws, &PlanInput::Request(text.to_string()), tier);
+                self.cx.emit(&match r {
+                    Ok(o) => Event::Planned {
+                        added: o
+                            .added
+                            .into_iter()
+                            .map(|t| PlannedTask {
+                                id: t.id,
+                                title: t.title,
+                            })
+                            .collect(),
+                        error: None,
+                    },
+                    Err(e) => Event::Planned {
+                        added: Vec::new(),
+                        error: Some(format!("{e:#}")),
+                    },
+                });
+                self.idle_if_quiet();
+            }
+            Route::Suggest => self.idle_if_quiet(),
+        }
+        self.save_mode();
+    }
+
+    fn route(&mut self, setup: &Setup, text: &str, opts: &SendOpts) -> Route {
+        if let Some(k) = opts.profile {
+            return Route::Chat(k);
+        }
+        if !modes::needs_router(self.mode, opts.web) {
+            return modes::decide(self.mode, None, opts.web);
+        }
+        // A message sent mid-turn joins the turn, on the profile it has.
+        {
+            let l = self.live.lock().unwrap();
+            if l.control.as_ref().is_some_and(|c| c.is_busy()) {
+                return Route::Chat(l.profile.as_ref().map_or(Kind::Ask, |p| p.kind));
+            }
+        }
+        let decision = auto::route_message(&self.ws, setup, text, setup.config.show_models());
+        if self.auto_model && auto::is_auto(&setup.config.model) {
+            let mut l = self.live.lock().unwrap();
+            let family = auto::keep_higher(setup, l.model_override.as_deref(), &decision.family);
+            l.model_override = Some(family);
+        }
+        modes::decide(self.mode, Some(decision.kind), false)
+    }
+
+    fn say_error(&self, message: &str) {
+        self.cx.emit(&Event::Error {
+            message: message.to_string(),
+        });
+        self.idle_if_quiet();
+    }
+
+    fn idle_if_quiet(&self) {
+        let busy = self
+            .live
+            .lock()
+            .unwrap()
+            .control
+            .as_ref()
+            .is_some_and(|c| c.is_busy());
+        if !busy {
+            self.cx.set_status(Status::Idle);
+        }
+    }
+
+    fn save_mode(&self) {
+        let l = self.live.lock().unwrap();
+        modes::save(
+            &self.ws,
+            &l.sid,
+            &modes::Saved {
+                mode: self.mode,
+                profile: l.profile.as_ref().map(|p| p.kind),
+            },
+        );
+    }
+
+    /// Run `text` as a turn of `kind`: start the session, or restart it with `--resume` when
+    /// (and only when) the profile differs.
+    fn deliver(&mut self, setup: &Setup, text: &str, kind: Kind) {
+        let control = match self.ensure(setup, kind) {
+            Ok(c) => c,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        if let Err(e) = control.send(text) {
+            self.say_error(&format!("{e:#}"));
+        }
+    }
+
+    fn ensure(&mut self, setup: &Setup, kind: Kind) -> Result<session::SessionControl> {
+        let mut l = self.live.lock().unwrap();
+        let (override_, enabled) = (l.model_override.clone(), l.enabled.clone());
+        let (wanted, _) =
+            setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled)?;
+        if let (Some(c), false) = (&l.control, l.stale) {
+            if l.profile.as_ref() == Some(&wanted) {
+                return Ok(c.clone());
+            }
+        }
+        let backend = setup.backend(None)?;
+        let resume = (l.succeeded && !l.sid.is_empty()).then(|| l.sid.clone());
+        let (profile, req) = setup.chat_session(
+            &self.ws,
+            kind,
+            override_.as_deref(),
+            resume.as_deref(),
+            &enabled,
+        )?;
+        if l.control.is_none() {
+            backend::preflight(backend.as_ref(), &req.spec)?;
+        }
+        l.gen += 1;
+        let gen = l.gen;
+        if let Some(old) = l.control.take() {
+            old.close();
+        }
+        l.stale = false;
+        let (control, events) = session::start(&backend, &req)?.into_parts();
+        l.profile = Some(profile);
+        touch(&self.cx.state, |s| s.model = req.spec.model.clone());
+        let (seen, end_live, end_cx) = (self.live.clone(), self.live.clone(), self.cx.clone());
+        self.cx.pump(
+            control.clone(),
+            events,
+            move |e| match e {
+                Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
+                Event::Done(d) => {
+                    let mut l = seen.lock().unwrap();
+                    if !d.session_id.is_empty() {
+                        l.sid = d.session_id.clone();
+                    }
+                    l.succeeded |= !d.is_error;
+                }
+                _ => {}
+            },
+            move || {
+                // Only the newest session's end ends the holder.
+                if end_live.lock().unwrap().gen == gen {
+                    end_cx.session_ended();
+                }
+            },
+        );
+        l.control = Some(control.clone());
+        Ok(control)
+    }
 }
 
 /// One session as `list` and the rpc `sessions` method show it.

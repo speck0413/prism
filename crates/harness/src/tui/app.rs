@@ -120,6 +120,8 @@ pub enum Cmd {
     Section(Section),
     /// Step the chat's mode: Auto, Chat, Code.
     CycleMode,
+    /// Step the workflow the planner uses for the next Code-mode request only.
+    CycleTier,
     /// Turn the chat so far into the planner's request.
     MakeTask,
     /// Answer an offered message as a question instead of planning it.
@@ -301,27 +303,17 @@ impl App {
     /// An app whose dashboard reads `registry` (tests use a temporary one).
     pub fn with_registry(ws: Workspace, registry: Registry) -> Result<App> {
         let api = LocalWorkspace::shared(ws.clone());
-        Self::with_api(ws, api, Remote::default(), registry)
+        Self::with_api(ws, api, Remote::default(), registry, false)
     }
 
-    /// An app for a workspace on another computer. Its Setup views read a private stand-in
-    /// folder here (never the host's files); the board, chat, runs and context all come over
-    /// the connection.
+    /// An app for a workspace on another computer. The board, chat, runs, context and Settings
+    /// all come over the connection (`api`); nothing about that workspace is read from, or kept
+    /// in, a folder on this machine. The path below only names where local defaults would point
+    /// and is never created.
     pub fn remote(api: Arc<dyn api::Workspace>, remote: Remote, registry: Registry) -> Result<App> {
-        let key = format!("{}-{}", api.host().unwrap_or_default(), api.path());
-        let safe: String = key
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let dir = harness_core::registry::state_dir()
-            .join("remote-scratch")
-            .join(safe);
-        std::fs::create_dir_all(&dir)?;
-        if !dir.join(".harness").is_dir() {
-            harness_core::init::init(&dir)?;
-        }
+        let dir = harness_core::registry::state_dir().join("no-local-workspace");
         let ws = Workspace::at(&dir);
-        Self::with_api(ws, api, remote, registry)
+        Self::with_api(ws, api, remote, registry, true)
     }
 
     fn with_api(
@@ -329,9 +321,14 @@ impl App {
         api: Arc<dyn api::Workspace>,
         remote: Remote,
         registry: Registry,
+        hosted: bool,
     ) -> Result<App> {
         harness_core::context::expose_binary_on_path()?;
-        let rl = Reloadable::load(&ws)?;
+        let rl = if hosted {
+            Reloadable::defaults(&ws)
+        } else {
+            Reloadable::load(&ws)?
+        };
         let (tx, rx) = channel();
         let mut app = App {
             chat: Chat::new(harness_core::auto::is_auto(&rl.setup.config.model)),
@@ -372,7 +369,7 @@ impl App {
         app.refresh_model();
         app.board.refresh(&*app.api);
         app.runs.refresh(&*app.api);
-        app.setup.refresh(&app.ws, &app.rl);
+        app.setup.refresh(&*app.api);
         app.dash.refresh(&app.registry, &*app.api, app.signed_in);
         // Several workspaces are known: start on the dashboard.
         if app.dash.others() > 0 {
@@ -389,6 +386,8 @@ impl App {
             }
         });
         if app.api.is_remote() {
+            let api = app.api.clone();
+            std::thread::spawn(move || api.prepare_reload());
             app.view = View::Chat;
             app.chat_attach_existing();
         } else {
@@ -512,7 +511,7 @@ impl App {
             WsEvent::SessionEvent { .. } => {}
             WsEvent::ReloadNeeded { items } => {
                 self.pending_reload.extend(items);
-                self.setup.refresh(&self.ws, &self.rl);
+                self.setup.refresh(&*self.api);
             }
             WsEvent::ContextChanged => {
                 self.context.stale = true;
@@ -566,10 +565,19 @@ impl App {
     /// Re-read workspace items (like `/reload`), report what changed, and restart the live
     /// session when it must.
     pub(super) fn reload(&mut self, items: &[Item]) {
-        match self.rl.reload(items) {
+        let report = if self.api.is_remote() {
+            // The host re-reads its own files and tells its sessions to restart when they must.
+            let names: Vec<String> = items.iter().map(|i| i.name().to_string()).collect();
+            self.api.reload(&names)
+        } else {
+            self.rl
+                .reload(items)
+                .map(|r| harness_core::settings::ReloadReport::from(&r))
+        };
+        match report {
             Ok(report) => {
-                for c in &report.changes {
-                    self.chat_log(format!("reloaded {}: {}", c.item.name(), c.summary));
+                for (item, summary) in &report.changes {
+                    self.chat_log(format!("reloaded {item}: {summary}"));
                 }
                 for w in &report.warnings {
                     self.chat_log(format!("warning: {w}"));
@@ -585,10 +593,14 @@ impl App {
                         "restarting the session ({} changed): it resumes with the new settings, which costs one uncached turn",
                         report.reasons.join(", ")
                     ));
-                    self.chat_restart_when_idle();
+                    if !self.api.is_remote() {
+                        self.chat_restart_when_idle();
+                    }
                 }
-                self.refresh_model();
-                self.setup.refresh(&self.ws, &self.rl);
+                if !self.api.is_remote() {
+                    self.refresh_model();
+                }
+                self.setup.refresh(&*self.api);
                 let n = report.changes.len();
                 self.set_flash(
                     match n {
@@ -642,9 +654,14 @@ impl App {
         if k.modifiers.contains(KeyModifiers::ALT)
             && matches!(k.code, KeyCode::Char('m' | 'M'))
             && self.view == View::Chat
-            && !self.api.is_remote()
         {
             return self.run_cmd(Cmd::CycleMode);
+        }
+        if k.modifiers.contains(KeyModifiers::ALT)
+            && matches!(k.code, KeyCode::Char('w' | 'W'))
+            && self.view == View::Chat
+        {
+            return self.run_cmd(Cmd::CycleTier);
         }
         // Chords that work everywhere, in any prompt.
         if ctrl {
@@ -743,7 +760,7 @@ impl App {
                 .refresh(&self.registry, &*self.api, self.signed_in),
             View::Board => self.board.refresh(&*self.api),
             View::Runs => self.runs.refresh(&*self.api),
-            View::Settings => self.setup.refresh(&self.ws, &self.rl),
+            View::Settings => self.setup.refresh(&*self.api),
             View::Chat => {}
         }
     }
@@ -788,6 +805,7 @@ impl App {
                 self.select_section(s);
             }
             Cmd::CycleMode => self.chat_cycle_mode(),
+            Cmd::CycleTier => self.chat_cycle_tier(),
             Cmd::MakeTask => {
                 self.switch(View::Chat);
                 self.chat_make_task();
@@ -881,19 +899,7 @@ impl App {
 
     pub(super) fn cmd_available(&self, c: Cmd) -> bool {
         match c {
-            Cmd::Section(Section::Models) => self.rl.setup.config.show_models(),
-            // The setup of a computer elsewhere is changed there.
-            Cmd::Section(_)
-            | Cmd::ReloadAll
-            | Cmd::ToggleModels
-            | Cmd::MakeTask
-            | Cmd::CycleMode
-            | Cmd::AnswerAnyway
-            | Cmd::TryPlan
-                if self.api.is_remote() =>
-            {
-                false
-            }
+            Cmd::Section(Section::Models) => self.show_models(),
             _ => true,
         }
     }

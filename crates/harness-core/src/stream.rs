@@ -133,6 +133,28 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cid: Option<String>,
     },
+    /// What the holder decided for the message it just took (`ask`, `research`, `plan` or
+    /// `suggest`: an offer to make a task, with `text` the message the offer is about), and the
+    /// mode it was decided in.
+    Routed {
+        route: String,
+        #[serde(default)]
+        text: String,
+    },
+    /// The planner finished a request the holder sent it: the tasks it added, or why not.
+    Planned {
+        #[serde(default)]
+        added: Vec<PlannedTask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// A task the planner added.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedTask {
+    pub id: u32,
+    pub title: String,
 }
 
 #[cfg(test)]

@@ -177,7 +177,7 @@ impl App {
             let off = match d.cmd {
                 Cmd::Task(act) => !self.act_enabled(act),
                 // "Make this a task" needs a chat answer to work from.
-                Cmd::MakeTask => !self.chat.has_reply() || self.api.is_remote(),
+                Cmd::MakeTask => !self.chat.has_reply(),
                 _ => false,
             };
             let bg = |s: Style| {
@@ -526,13 +526,19 @@ impl App {
         if let Some(v) = self.viewing() {
             right.push_str(&format!("● {v}  "));
         }
-        if !self.api.is_remote() {
-            right.push_str(&format!(
-                "{}  ",
-                harness_core::words::mode_status(self.chat.mode, self.chat.last_route)
-            ));
+        right.push_str(&format!(
+            "{}  ",
+            harness_core::words::mode_status(self.chat.mode, self.chat.last_route)
+        ));
+        // Sign-in is per computer: a remote workspace shows the host's, and is not asked to sign in.
+        if let Some(host) = self.api.host() {
+            match self.setup.settings.as_ref().and_then(|s| s.host_signed_in) {
+                Some(true) => right.push_str(&format!("Signed in on {host}  ")),
+                Some(false) => right.push_str(&format!("Not signed in on {host}  ")),
+                None => {}
+            }
         }
-        if self.rl.setup.config.show_models() && !self.api.is_remote() {
+        if self.show_models() && !self.api.is_remote() {
             right.push_str(&format!("{}  ", self.chat.model_label(true)));
         }
         // The context slot never drops out: a dash until the first measurement.

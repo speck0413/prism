@@ -10,6 +10,7 @@ use super::widgets::{centered, pad, trunc, Input};
 use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::api::{Attached, LinkState};
 use harness_core::client;
+use harness_core::modes::{Kind, Mode, Route, SendOpts};
 use harness_core::remote::{Diagnosis, Fix, OWN};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -288,33 +289,95 @@ impl App {
         }
     }
 
-    /// A message typed in a remote workspace: it goes to the session on the host, which is
-    /// started the first time. Messages typed meanwhile are kept and go out in order.
-    pub(super) fn remote_submit(&mut self, line: &str) {
-        if line == "/interrupt" {
-            if let Some(c) = &self.chat.live {
-                c.interrupt();
-            }
-            return;
+    /// What this chat says about a message the host routes: the mode, a profile it already
+    /// knows, `/web`, the servers turned on, and the workflow of a Code-mode request.
+    fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
+        let code = self.chat.mode == Mode::Code;
+        SendOpts {
+            mode: Some(self.chat.mode),
+            profile,
+            web,
+            mcp: self.chat.enabled.clone(),
+            tier: if code {
+                self.chat.tier.take().unwrap_or_default()
+            } else {
+                String::new()
+            },
         }
-        if line.starts_with('/') && !line.contains(' ') {
-            self.chat_note("That command works in a chat on this computer only.".into());
-            return;
+    }
+
+    /// A message typed in a remote workspace: it goes to the session on the host, which is
+    /// started the first time, and the host routes it by the mode. Messages typed meanwhile are
+    /// kept and go out in order.
+    pub(super) fn remote_send(&mut self, text: &str, web: bool, profile: Option<Kind>) {
+        let opts = self.send_opts(web, profile);
+        self.chat.last_route = None;
+        let mut sent = text.to_string();
+        if !self.chat.forced.is_empty() {
+            let mut parts = std::mem::take(&mut self.chat.forced);
+            parts.push(sent);
+            sent = parts.join("\n\n");
         }
         self.chat.items.push(super::chat::Entry::User {
-            text: line.to_string(),
-            queued: self.chat.busy(),
+            text: text.to_string(),
+            queued: self.chat.busy() || opts.mode == Some(Mode::Auto),
             at: super::words::clock_now(),
         });
         match &self.chat.live {
             Some(c) => {
-                let _ = c.send(line);
+                let _ = c.send_routed(&sent, opts);
             }
             None => {
-                self.chat.held.push(line.to_string());
+                self.chat.held.push((sent, opts));
                 self.start_remote_chat();
             }
         }
+    }
+
+    /// The slash commands of a chat on a host. `true`: handled here.
+    pub(super) fn remote_command(&mut self, name: &str, args: &str) -> bool {
+        match name {
+            "interrupt" => {
+                if let Some(c) = &self.chat.live {
+                    c.interrupt();
+                }
+            }
+            "model" => self.chat_note(
+                "The host picks the model by its own settings; see Settings there.".into(),
+            ),
+            _ if self.api.is_remote() && name.starts_with("mcp:") => {
+                let server = name.trim_start_matches("mcp:");
+                if self
+                    .api
+                    .settings()
+                    .is_ok_and(|s| s.mcp.iter().any(|m| m.name == server))
+                {
+                    if !self.chat.enabled.iter().any(|e| e == server) {
+                        self.chat.enabled.push(server.to_string());
+                    }
+                    self.chat_note(format!("{server} is attached from your next message."));
+                } else {
+                    self.chat_error(format!("no MCP server {server} on the host"));
+                }
+            }
+            "remember" => match self.api.settings_add("memory", args) {
+                Ok(_) => self.chat_note("Remembered.".into()),
+                Err(e) => self.chat_error(format!("{e:#}")),
+            },
+            // Commands that ask for nothing from this machine (modes, /task, /web, /reload, the
+            // context items) are the same ones a local chat has.
+            "quit" | "web" | "task" | "mode" | "reload" | "memory" | "help" => return false,
+            _ if ["skill:", "rules:", "design:"]
+                .iter()
+                .any(|p| name.starts_with(p)) =>
+            {
+                return false
+            }
+            _ => self.chat_error(format!(
+                "unknown command /{name} here (extension commands run on the host's own machine)"
+            )),
+        }
+        true
     }
 
     /// Attach to the host's session, starting one if none runs, unless that is under way.
@@ -353,8 +416,11 @@ impl App {
                     }
                     let _ = tx.send(Msg::SessionEnded { gen });
                 });
-                for text in std::mem::take(&mut self.chat.held) {
-                    let _ = a.control.send(&text);
+                for (text, opts) in std::mem::take(&mut self.chat.held) {
+                    let _ = a.control.send_routed(&text, opts);
+                }
+                if let Some(m) = a.mode {
+                    self.chat.mode = m;
                 }
                 self.chat.live = Some(a.control);
             }
@@ -385,5 +451,29 @@ impl App {
             queued: false,
             at: super::words::clock_now(),
         });
+    }
+}
+
+impl App {
+    /// What the host decided for a message: the status words, an offer to make a task, or that
+    /// the planner is at work (its result is a `Planned` event).
+    pub(super) fn remote_routed(&mut self, route: &str, text: String) {
+        use super::chat::Entry;
+        let Some(route) = Route::from_wire(route) else {
+            return;
+        };
+        self.chat.last_route = Some(route);
+        match route {
+            Route::Chat(_) => {}
+            Route::Plan => {
+                self.chat.clear_queued_pub();
+                self.chat_note("Planning: turning this into tasks…".into());
+            }
+            Route::Suggest => {
+                self.chat.clear_queued_pub();
+                self.chat.set_offer(text);
+                self.chat.items.push(Entry::Offer);
+            }
+        }
     }
 }

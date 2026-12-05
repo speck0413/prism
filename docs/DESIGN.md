@@ -111,6 +111,7 @@ max_wall_minutes_per_call = 60.0
 repeat_tool_limit = 8
 
 [flow]
+tier = "auto"                    # the workflow new tasks get: auto (the planner picks) | quick | standard | full; `harness plan --flow` wins, Code mode can override it per request
 tail_lines = 40                  # last lines of a failed check's output the next attempt is shown
 
 [council]

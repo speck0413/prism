@@ -74,8 +74,7 @@ pub(crate) enum Msg {
     Planned(Result<Vec<(u32, String)>, String>),
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<harness_core::advisor::Hint>),
-    Models(Result<Vec<crate::views::setup::FamilyRow>, String>),
-    Reloaded(Result<harness_core::reload::Report, String>),
+    Reloaded(Result<harness_core::settings::ReloadReport, String>),
     /// A background action finished: `Ok` is the toast, `Err` the plain-English problem.
     Action(Result<String, Problem>),
     Dashboard(Vec<harness_core::dashboard::Summary>),
@@ -399,8 +398,17 @@ impl App {
             parts.push(format!("{n} viewing"));
         }
         parts.extend(self.chat.model_text(self.show_models));
-        if !self.is_remote() {
-            parts.push(format!("Mode: {}", self.chat.mode_text()));
+        parts.push(format!("Mode: {}", self.chat.mode_text()));
+        // Sign-in is per computer: a remote workspace shows the host's.
+        if let (Some(host), Some(ok)) = (
+            self.api().and_then(|a| a.host()),
+            self.setup.data.as_ref().and_then(|d| d.host_signed_in),
+        ) {
+            parts.push(if ok {
+                format!("Signed in on {host}")
+            } else {
+                format!("Not signed in on {host}")
+            });
         }
         parts.push(match self.context_percent() {
             Some(p) => format!("Context {}", crate::fmt::percent(p)),
@@ -685,6 +693,8 @@ impl App {
             initialised: true,
         });
         self.show_models = false;
+        self.refresh_show_models();
+        self.preload_reloadable();
         self.on_view_shown(Main::Chat);
     }
 
@@ -758,7 +768,6 @@ impl App {
                 Msg::Planned(r) => self.on_planned(r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
-                Msg::Models(r) => self.on_models(r),
                 Msg::Reloaded(r) => self.on_reloaded(r),
                 Msg::Action(Ok(text)) => self.toast(text),
                 Msg::Action(Err(p)) => self.problem(p),
@@ -993,16 +1002,14 @@ impl App {
 
 impl App {
     pub(crate) fn refresh_show_models(&mut self) {
-        self.show_models = self
-            .ws()
-            .and_then(|w| harness_core::config::Config::load(w).ok())
-            .is_some_and(|c| c.show_models());
+        // The workspace says, here or on a host.
+        self.refresh_setup();
     }
 
     pub(crate) fn toggle_show_models(&mut self, on: bool) {
-        let Some(ws) = self.ws().cloned() else { return };
-        match harness_core::edit::set_show_models(&ws, on) {
-            Ok(()) => self.show_models = on,
+        let Some(api) = self.api() else { return };
+        match api.settings_set("show_models", &on.into()) {
+            Ok(_) => self.show_models = on,
             Err(e) => self.problem(Problem::new("harness.toml couldn't be written.", e)),
         }
     }

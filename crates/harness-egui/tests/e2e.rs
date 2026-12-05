@@ -1052,3 +1052,69 @@ fn an_unreachable_remote_is_a_needs_you_card_with_a_reconnect_badge() {
     assert_eq!(cards[0].1, "Needs you", "{cards:?}");
     shot_both(&mut h, "05-dashboard-remote");
 }
+
+// ---------------------------------------------------------------- the workflow setting
+
+#[test]
+fn the_workflow_row_changes_the_config_and_code_mode_can_override_it_for_one_request() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    wait_until(&mut h, "settings", |h| has(h, "Memory section"));
+    click(&mut h, "Options section");
+    // Always there, whatever the models toggle says.
+    wait_until(&mut h, "the row", |h| has(h, "Workflow: Standard"));
+    assert!(!has(&h, "Models section"));
+    click(&mut h, "Workflow: Standard");
+    wait_until(&mut h, "its hint", |h| has(h, "Standard: tests first."));
+    let toml = std::fs::read_to_string(env.path("ws/.harness/harness.toml")).unwrap();
+    assert!(toml.contains("tier = \"standard\""), "{toml}");
+    shot_both(&mut h, "109-settings-workflow");
+
+    // Code mode shows the configured workflow and lets one request pick another.
+    click(&mut h, "Close");
+    wait_until(&mut h, "the dashboard", |h| has(h, "Projects"));
+    click(&mut h, "Chat");
+    wait_until(&mut h, "the chat", |h| has(h, "Code mode"));
+    click(&mut h, "Code mode");
+    wait_until(&mut h, "the override", |h| {
+        has(h, "Workflow for this request: Standard")
+    });
+    click(&mut h, "Workflow for this request: Full review");
+    // The planner adds a task while it runs (a copy of a task file made in another workspace).
+    let scratch = env.path("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    harness_core::init::init(&scratch).unwrap();
+    harness_core::tasks::add(
+        &harness_core::workspace::Workspace::at(&scratch),
+        "One",
+        "",
+        "standard",
+    )
+    .unwrap();
+    std::fs::write(
+        env.path("t/hook.1"),
+        format!(
+            "cp {}/.harness/tasks/* {}/\n",
+            scratch.display(),
+            env.ws().tasks_dir().display()
+        ),
+    )
+    .unwrap();
+    type_into(&mut h, "Message", "make one");
+    click(&mut h, "Send");
+    wait_until(&mut h, "planned", |h| has(h, "Added task #1"));
+    let prompt = std::fs::read_to_string(env.path("t/prompt.1")).unwrap();
+    assert!(
+        prompt.contains("full"),
+        "this request's workflow reached the planner: {prompt}"
+    );
+    let task = std::fs::read_dir(env.path("ws/.harness/tasks"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap();
+    assert!(std::fs::read_to_string(task.path())
+        .unwrap()
+        .contains("workflow: full"));
+}

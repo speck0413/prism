@@ -649,7 +649,7 @@ impl App {
         let th = self.theme;
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
         let body = rows[0];
-        let show_models = self.rl.setup.config.show_models();
+        let show_models = self.show_models();
         let details = self.details;
         let b = &mut self.board;
         let Some(board) = b.board.clone() else {
@@ -823,7 +823,7 @@ impl App {
 
     fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
         let th = self.theme;
-        let show_models = self.rl.setup.config.show_models();
+        let show_models = self.show_models();
         let details = self.details;
         let label_of = |id: u32, app: &App| app.task_label(id);
         let prompt_title = match &self.board.overlay {

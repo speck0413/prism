@@ -7,7 +7,8 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
 use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
-use harness_core::modes::{self, Kind, Mode, Route};
+use harness_core::api::PlanInput;
+use harness_core::modes::{self, Kind, Mode, Route, SendOpts};
 use harness_core::session::{Delivery, SessionControl};
 use harness_core::setup::Setup;
 use harness_core::stream::Event;
@@ -54,6 +55,8 @@ pub(crate) struct Started {
     control: SessionControl,
     model: String,
     limits: std::collections::BTreeMap<String, u64>,
+    /// The mode a session on a host was left in.
+    mode: Option<Mode>,
 }
 
 #[derive(Default)]
@@ -80,7 +83,7 @@ pub struct ChatState {
     input: String,
     gen: u64,
     conn: Conn,
-    pending: Vec<String>,
+    pending: Vec<(String, SendOpts)>,
     busy: bool,
     model: String,
     limit: Option<u64>,
@@ -114,7 +117,9 @@ pub struct ChatState {
     /// The message an offer is about, until it is answered.
     offer: Option<String>,
     /// What the planner was last asked, for "Try again".
-    last_plan: Option<String>,
+    last_plan: Option<PlanInput>,
+    /// The workflow for the next Code-mode request only (`None`: the configured one).
+    pub(crate) tier: Option<String>,
 }
 
 impl ChatState {
@@ -204,6 +209,11 @@ impl App {
     /// Attach to the chat session on the other computer (`existing_only`: only one that is
     /// already running; otherwise one is started there).
     fn start_remote_chat(&mut self, existing_only: bool) {
+        self.start_remote_chat_as(existing_only, false);
+    }
+
+    /// `fresh`: a session of its own, the running ones stopped.
+    fn start_remote_chat_as(&mut self, existing_only: bool, fresh: bool) {
         let Some(api) = self.api() else { return };
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
@@ -212,6 +222,8 @@ impl App {
         std::thread::spawn(move || {
             let attached = if existing_only {
                 api.attach_active().map(|a| a.ok_or_else(String::new))
+            } else if fresh {
+                api.chat_fresh(None).map(Ok)
             } else {
                 api.chat(None).map(Ok)
             };
@@ -223,6 +235,7 @@ impl App {
                             control: a.control,
                             model: a.model,
                             limits: Default::default(),
+                            mode: a.mode,
                         }),
                     ));
                     for e in a.events {
@@ -314,13 +327,16 @@ impl App {
         }
         match r {
             Ok(s) => {
+                if let Some(m) = s.mode {
+                    self.chat.mode = m;
+                }
                 self.chat.limit = s.limits.get(&s.model).copied();
                 self.chat.model = s.model;
                 self.chat.limits = s.limits;
                 self.chat.conn = Conn::Ready(s.control);
                 self.log("the assistant is ready");
-                for text in std::mem::take(&mut self.chat.pending) {
-                    self.send_now(&text);
+                for (text, opts) in std::mem::take(&mut self.chat.pending) {
+                    self.send_now_with(&text, opts);
                 }
             }
             // Nothing to join on the other computer: the chat starts there with the first message.
@@ -374,12 +390,14 @@ impl App {
                 }
                 // A resumed session comes back in the mode it was left in; a new one keeps the
                 // mode on screen.
-                let saved = self
-                    .ws()
-                    .and_then(|ws| modes::recall(ws, &self.chat.session_id));
-                match saved {
-                    Some(saved) if resumed => self.chat.mode = saved.mode,
-                    _ => self.save_mode(),
+                if !self.is_remote() {
+                    let saved = self
+                        .ws()
+                        .and_then(|ws| modes::recall(ws, &self.chat.session_id));
+                    match saved {
+                        Some(saved) if resumed => self.chat.mode = saved.mode,
+                        _ => self.save_mode(),
+                    }
                 }
             }
             Event::User { text, cid } => {
@@ -493,6 +511,32 @@ impl App {
                     false,
                 );
             }
+            Event::Routed { route, text } => {
+                // What the host decided for the message it just took.
+                if let Some(route) = Route::from_wire(&route) {
+                    c.last_route = Some(route);
+                    for it in &mut c.items {
+                        if let Item::User { queued, .. } = it {
+                            *queued = false;
+                        }
+                    }
+                    match route {
+                        Route::Chat(_) => {}
+                        Route::Plan => c.notice("Planning: turning this into tasks…", false),
+                        Route::Suggest => {
+                            c.offer = Some(text);
+                            c.items.push(Item::Offer);
+                        }
+                    }
+                }
+            }
+            Event::Planned { added, error } => {
+                let r = match error {
+                    Some(e) => Err(e),
+                    None => Ok(added.into_iter().map(|t| (t.id, t.title)).collect()),
+                };
+                self.on_planned(r);
+            }
             Event::GuardTripped { message, .. } => {
                 c.notice(format!("Stopped to be safe: {message}"), true)
             }
@@ -538,15 +582,6 @@ impl App {
         }
         self.chat.input.clear();
         self.chat.focus_input = true;
-        if self.is_remote() {
-            if text.starts_with('/') && !text.contains(' ') {
-                self.chat
-                    .notice("That command works in a chat on this computer only.", false);
-            } else {
-                self.send_text(&text);
-            }
-            return;
-        }
         if let Some(q) = modes::web_question(&text) {
             if q.is_empty() {
                 self.chat.notice("Type your question after /web.", false);
@@ -575,6 +610,10 @@ impl App {
                 .collect();
             parts.push(text);
             prompt = parts.join("\n\n");
+        }
+        if self.is_remote() {
+            // The host routes it: its catalogue, its auth, its profiles.
+            return self.remote_message(&text_for_router(&prompt), prompt, web, None);
         }
         let mode = self.chat.mode;
         if !modes::needs_router(mode, web) {
@@ -666,10 +705,10 @@ impl App {
             Route::Chat(kind) => {
                 if pending {
                     self.ensure_profile(kind);
-                    self.chat.pending.push(prompt);
+                    self.chat.pending.push((prompt, SendOpts::default()));
                     if let Conn::Ready(_) = self.chat.conn {
-                        for text in std::mem::take(&mut self.chat.pending) {
-                            self.send_now(&text);
+                        for (text, opts) in std::mem::take(&mut self.chat.pending) {
+                            self.send_now_with(&text, opts);
                         }
                     }
                 } else {
@@ -684,7 +723,7 @@ impl App {
                         when: clock(),
                     });
                 }
-                self.plan(prompt);
+                self.plan(PlanInput::Request(prompt));
             }
             Route::Suggest => {
                 self.chat.offer = Some(prompt);
@@ -695,17 +734,19 @@ impl App {
     }
 
     /// Send the planner a request (in Code mode the message itself, from "Make this a task" the
-    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
-    fn plan(&mut self, request: String) {
-        let Some(ws) = self.ws().cloned() else { return };
-        self.chat.last_plan = Some(request.clone());
+    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`. It runs on
+    /// the workspace's own machine, through the same trait call for a folder here or there.
+    fn plan(&mut self, input: PlanInput) {
+        let Some(api) = self.api() else { return };
+        self.chat.last_plan = Some(input.clone());
         self.chat
             .notice("Planning: turning this into tasks…", false);
         self.log("asking Claude to split the request into tasks");
+        let tier = self.chat.tier.take();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            let r = Setup::load(&ws)
-                .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
+            let r = api
+                .plan(&input, tier.as_deref())
                 .map(|p| {
                     p.added
                         .into_iter()
@@ -759,13 +800,15 @@ impl App {
                 _ => None,
             })
             .collect();
-        let (Some(ws), false) = (self.ws().cloned(), turns.is_empty()) else {
+        if turns.is_empty() {
             self.toast("There is nothing to make a task from yet");
             return;
-        };
+        }
         self.chat.offer = None;
         self.chat.items.retain(|i| !matches!(i, Item::Offer));
-        self.plan(modes::handoff_request(&ws, &turns));
+        // The words that frame the chat for the planner are the templates of the machine the
+        // planner runs on.
+        self.plan(PlanInput::Chat(turns));
     }
 
     /// "Just answer": the offered message goes to the chat as a question.
@@ -783,8 +826,58 @@ impl App {
             {
                 self.chat.items.remove(i);
             }
-            self.send_as(Kind::Ask, &prompt);
+            if self.is_remote() {
+                self.remote_message(&shown, prompt, false, Some(Kind::Ask));
+            } else {
+                self.send_as(Kind::Ask, &prompt);
+            }
         }
+    }
+
+    /// What this chat says about a message the host routes: the mode, a profile it already
+    /// knows, `/web`, and the workflow of a Code-mode request.
+    fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
+        SendOpts {
+            mode: Some(self.chat.mode),
+            profile,
+            web,
+            mcp: Vec::new(),
+            tier: if self.chat.mode == Mode::Code {
+                self.chat.tier.take().unwrap_or_default()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// A message for a chat on another computer: shown, then sent for the host to route; kept
+    /// and sent in order while the session there is attached.
+    fn remote_message(&mut self, shown: &str, prompt: String, web: bool, profile: Option<Kind>) {
+        let opts = self.send_opts(web, profile);
+        self.chat.last_route = None;
+        self.chat.items.push(Item::User {
+            text: shown.to_string(),
+            queued: opts.mode == Some(Mode::Auto) && !self.chat.busy,
+            when: clock(),
+        });
+        match self.chat.conn {
+            Conn::Ready(_) => self.send_now_with(&prompt, opts),
+            Conn::Starting => self.chat.pending.push((prompt, opts)),
+            Conn::None | Conn::Failed => {
+                self.chat.pending.push((prompt, opts));
+                self.start_remote_chat(false);
+            }
+        }
+    }
+
+    /// Step the workflow of the next Code-mode request; it goes back to the configured one after.
+    pub(crate) fn set_request_tier(&mut self, tier: &str) {
+        let configured = self
+            .setup
+            .data
+            .as_ref()
+            .map_or_else(|| "auto".to_string(), |d| d.flow_tier.clone());
+        self.chat.tier = (tier != configured).then(|| tier.to_string());
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
@@ -795,6 +888,10 @@ impl App {
 
     /// Keep the mode (and the profile in use) with the chat's session id.
     fn save_mode(&self) {
+        // A chat on another computer keeps its mode there.
+        if self.is_remote() {
+            return;
+        }
         if let Some(ws) = self.ws() {
             modes::save(
                 ws,
@@ -834,7 +931,9 @@ impl App {
                     queued: false,
                     when: clock(),
                 });
-                self.chat.pending.push(prompt.to_string());
+                self.chat
+                    .pending
+                    .push((prompt.to_string(), SendOpts::default()));
             }
             Conn::None | Conn::Failed => {
                 self.chat.items.push(Item::User {
@@ -842,17 +941,28 @@ impl App {
                     queued: false,
                     when: clock(),
                 });
-                self.chat.pending.push(prompt.to_string());
+                self.chat
+                    .pending
+                    .push((prompt.to_string(), SendOpts::default()));
                 self.restart_chat();
             }
         }
     }
 
     fn send_now(&mut self, prompt: &str) {
+        self.send_now_with(prompt, SendOpts::default());
+    }
+
+    fn send_now_with(&mut self, prompt: &str, opts: SendOpts) {
         let Conn::Ready(c) = &self.chat.conn else {
             return;
         };
-        match c.send(prompt) {
+        let sent = if opts.routed() {
+            c.send_routed(prompt, opts.clone())
+        } else {
+            c.send(prompt)
+        };
+        match sent {
             Ok(d) => {
                 self.chat.busy = true;
                 if d == Delivery::Queued {
@@ -870,7 +980,7 @@ impl App {
             Err(e) => {
                 self.chat.conn = Conn::None;
                 self.log(format!("send failed: {e:#}"));
-                self.chat.pending.push(prompt.to_string());
+                self.chat.pending.push((prompt.to_string(), opts));
                 self.restart_chat();
             }
         }
@@ -914,9 +1024,9 @@ impl App {
     }
 
     pub(crate) fn remember(&mut self, fact: &str) {
-        let Some(ws) = self.ws().cloned() else { return };
-        match harness_core::memory::add(&ws, fact) {
-            Ok(()) => {
+        let Some(api) = self.api() else { return };
+        match api.settings_add("memory", fact) {
+            Ok(_) => {
                 self.toast("Remembered");
                 self.setup.dirty = true;
             }
@@ -928,13 +1038,11 @@ impl App {
     }
 
     pub(crate) fn add_context(&mut self, item: &str) {
-        let Some(ws) = self.ws().cloned() else { return };
-        match harness_core::context::load(&ws, item) {
-            Ok(text) => {
-                let _ = harness_core::context::record_load(&ws, item, text.len());
-                self.chat
-                    .forced
-                    .push((item.to_string(), harness_core::context::wrap(item, &text)));
+        let Some(api) = self.api() else { return };
+        // The item comes from the workspace's own machine, wrapped for a message.
+        match api.context_item(item) {
+            Ok(wrapped) => {
+                self.chat.forced.push((item.to_string(), wrapped));
                 self.toast(format!("{item} will be added to your next message"));
             }
             Err(e) => self.problem(Problem::new("That couldn't be added.", format!("{e:#}"))),
@@ -960,8 +1068,14 @@ impl App {
         if let Conn::Ready(c) = &self.chat.conn {
             c.close();
         }
-        let routing = harness_core::config::Config::load(self.ws().expect("workspace"))
-            .is_ok_and(|c| harness_core::auto::is_auto(&c.model));
+        let routing = self.setup.data.as_ref().map_or_else(
+            || {
+                self.ws()
+                    .and_then(|w| harness_core::config::Config::load(w).ok())
+                    .is_some_and(|c| harness_core::auto::is_auto(&c.model))
+            },
+            |d| harness_core::auto::is_auto(&d.model),
+        ) && !self.is_remote();
         self.chat.gen += 1;
         self.chat = ChatState {
             gen: self.chat.gen,
@@ -969,12 +1083,19 @@ impl App {
             auto_model: routing,
             ..ChatState::default()
         };
+        if self.is_remote() {
+            // A session of its own there, not the one already running.
+            self.chat.started_once = true;
+            self.start_remote_chat_as(false, true);
+            return;
+        }
         self.ensure_chat();
     }
 
     pub(crate) fn open_add_context(&mut self) {
-        if let Some(ws) = self.ws() {
-            let list = harness_core::context::entries(ws)
+        if let Some(api) = self.api() {
+            let list = api
+                .context_items()
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|e| !e.name.starts_with("mcp:"))
@@ -1043,7 +1164,7 @@ impl App {
                             .items
                             .iter()
                             .rposition(|i| matches!(i, Item::Assistant { .. }))
-                            .filter(|_| !self.chat.busy && !self.is_remote())
+                            .filter(|_| !self.chat.busy)
                             // Once it is used, the result line stands in for it.
                             .filter(|n| {
                                 !self.chat.items[*n..]
@@ -1190,13 +1311,9 @@ impl App {
         if send {
             self.submit_chat();
         }
-        // The mode control and the one-line hint share a row under the field. (A chat on another
-        // computer has no modes: the session there is the one Claude Code runs.)
-        let remote = self.is_remote();
+        // The mode control and the one-line hint share a row under the field. The host of a
+        // remote chat routes by the same mode.
         ui.horizontal(|ui| {
-            if remote {
-                return;
-            }
             let opts: Vec<(String, String)> = Mode::ALL
                 .iter()
                 .map(|m| {
@@ -1217,6 +1334,43 @@ impl App {
             }
             ui.label(RichText::new(tip).size(12.0).color(t.text_secondary));
         });
+        // In Code mode, the workflow of the next request: the configured one unless picked here.
+        if self.chat.mode == Mode::Code {
+            let configured = self
+                .setup
+                .data
+                .as_ref()
+                .map_or_else(|| "auto".to_string(), |d| d.flow_tier.clone());
+            let shown = self.chat.tier.clone().unwrap_or(configured);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Workflow for this request")
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+                let opts: Vec<(String, String)> = harness_core::planner::TIERS
+                    .iter()
+                    .map(|n| {
+                        (
+                            words::workflow(n).to_string(),
+                            format!("Workflow for this request: {}", words::workflow(n)),
+                        )
+                    })
+                    .collect();
+                let cur = harness_core::planner::TIERS
+                    .iter()
+                    .position(|n| *n == shown)
+                    .unwrap_or(0);
+                if let Some(i) = ui.scope(|ui| segmented(ui, &opts, cur)).inner {
+                    self.set_request_tier(harness_core::planner::TIERS[i]);
+                }
+                ui.label(
+                    RichText::new(words::workflow_hint(&shown))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            });
+        }
         if self.chat.busy {
             help(
                 ui,
@@ -1794,6 +1948,7 @@ fn open(
             control,
             model,
             limits,
+            mode: None,
         },
         events,
     ))

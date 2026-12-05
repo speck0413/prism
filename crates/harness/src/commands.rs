@@ -508,7 +508,7 @@ impl Printer {
 /// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
 /// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
 pub fn chat_detached(model: Option<String>) -> Result<()> {
-    let id = crate::sessions::start(model.as_deref(), None)?;
+    let id = crate::sessions::start(model.as_deref(), None, None)?;
     eprintln!("session {id} (the holder keeps running when you detach; `harness session stop {id}` ends it)");
     crate::sessions::attach(&id, 0, false)
 }
@@ -1031,10 +1031,11 @@ pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
     }
 }
 
-pub fn plan(request: &str, flow: &str) -> Result<()> {
+pub fn plan(request: &str, flow: Option<&str>) -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
-    let planned = harness_core::planner::plan(&ws, &setup, request, flow)?;
+    let flow = harness_core::planner::tier(&setup.config, flow);
+    let planned = harness_core::planner::plan(&ws, &setup, request, &flow)?;
     println!("{}", planned.text.trim());
     task_list(Some(tasks::TODO))
 }

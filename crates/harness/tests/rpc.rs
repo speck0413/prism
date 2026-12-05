@@ -882,3 +882,488 @@ fn attach_reports_viewers_and_the_inbox_dedupes_a_resent_message() {
     a.close();
     b.close();
 }
+
+// ---- settings, reload, context, plan and routed sessions: what a remote UI needs ----
+
+fn host_file(t: &T, name: &str) -> String {
+    std::fs::read_to_string(t.proj().join(".harness").join(name)).unwrap_or_default()
+}
+
+/// The next one-shot call (router or planner) of the fake claude answers `reply`, after `hook`
+/// ran in the host's workspace.
+fn script_call(t: &T, n: u32, reply: &str, hook: Option<&str>) {
+    std::fs::write(t.p(&format!("t/reply.{n}")), reply).unwrap();
+    if let Some(h) = hook {
+        std::fs::write(t.p(&format!("t/hook.{n}")), h).unwrap();
+    }
+}
+
+#[test]
+fn settings_get_returns_the_hosts_config_as_data_and_every_list() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let s = r.call("settings.get", json!({"path": p}));
+    assert_eq!(s["flow_tier"], "auto");
+    assert_eq!(s["show_models"], false);
+    assert_eq!(
+        s["config"]["flow"]["tier"], "auto",
+        "harness.toml as data: {s}"
+    );
+    assert_eq!(s["config"]["ui"]["show_models"], false);
+    let workflows: Vec<&str> = s["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert!(workflows.contains(&"standard"), "{workflows:?}");
+    for list in ["mcp", "agents", "skills", "extensions", "memory"] {
+        assert!(s[list].is_array(), "{list}: {s}");
+    }
+    // Sign-in is the host's own.
+    assert_eq!(s["host_signed_in"], true);
+    std::fs::write(t.p("t/loggedout"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    let (kind, _) = r.fail("settings.get", json!({"path": "/no/such"}));
+    assert_eq!(kind, "bad_path");
+}
+
+#[test]
+fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "flow.tier", "value": "quick"}),
+    );
+    assert!(host_file(&t, "harness.toml").contains("tier = \"quick\""));
+    assert_eq!(
+        r.call("settings.get", json!({"path": p}))["flow_tier"],
+        "quick"
+    );
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "show_models", "value": true}),
+    );
+    assert!(host_file(&t, "harness.toml").contains("show_models = true"));
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "model", "value": "sonnet"}),
+    );
+    assert!(host_file(&t, "harness.toml").contains("model = \"sonnet\""));
+    // Wrong values and unknown keys are refused, and change nothing.
+    let (kind, msg) = r.fail(
+        "settings.set",
+        json!({"path": p, "key": "flow.tier", "value": "huge"}),
+    );
+    assert_eq!(kind, "internal");
+    assert!(msg.contains("auto, quick, standard, full"), "{msg}");
+    assert_eq!(
+        r.fail(
+            "settings.set",
+            json!({"path": p, "key": "backend", "value": "x"})
+        )
+        .0,
+        "internal"
+    );
+    assert!(host_file(&t, "harness.toml").contains("tier = \"quick\""));
+
+    // Lists: add and remove each kind.
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "memory", "text": "we use tabs"}),
+    );
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "skills", "text": "release | when releasing"}),
+    );
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "mcp", "text": "files npx -y srv"}),
+    );
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "agents", "text": "scout | looks around"}),
+    );
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "workflows", "text": "mine | | standard"}),
+    );
+    let s = r.call("settings.get", json!({"path": p}));
+    assert_eq!(s["memory"], json!(["- we use tabs"]));
+    assert_eq!(s["skills"][0]["name"], "release");
+    assert_eq!(s["mcp"][0]["name"], "files");
+    assert!(s["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["name"] == "scout"));
+    assert!(s["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["name"] == "mine"));
+    assert_eq!(
+        r.fail(
+            "settings.add",
+            json!({"path": p, "section": "mcp", "text": "../x npx"})
+        )
+        .0,
+        "internal"
+    );
+    assert_eq!(
+        r.fail(
+            "settings.add",
+            json!({"path": p, "section": "nope", "text": "x"})
+        )
+        .0,
+        "internal"
+    );
+    for (section, key) in [
+        ("memory", "1"),
+        ("skills", "release"),
+        ("mcp", "files"),
+        ("agents", "scout"),
+        ("workflows", "mine"),
+    ] {
+        r.call(
+            "settings.remove",
+            json!({"path": p, "section": section, "key": key}),
+        );
+    }
+    let s = r.call("settings.get", json!({"path": p}));
+    assert!(
+        s["memory"].as_array().unwrap().is_empty() && s["skills"].as_array().unwrap().is_empty()
+    );
+    assert!(s["mcp"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn an_extension_is_trusted_only_as_the_code_that_was_shown() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "extensions", "text": "hello"}),
+    );
+    let s = r.call("settings.get", json!({"path": p}));
+    let ext = &s["extensions"][0];
+    assert_eq!(ext["file"], "hello.js");
+    assert_eq!(ext["state"], "untrusted");
+    let hash = ext["hash"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 64, "the sha-256 of the code is shown: {hash}");
+
+    // A hash that is not the code on the host is refused, and trusts nothing.
+    let (kind, msg) = r.fail(
+        "settings.trust",
+        json!({"path": p, "seen": {"hello.js": "0".repeat(64)}}),
+    );
+    assert_eq!(kind, "internal");
+    assert!(msg.contains("not the code that was shown"), "{msg}");
+    assert_eq!(
+        r.call("settings.get", json!({"path": p}))["extensions"][0]["state"],
+        "untrusted"
+    );
+    // Code that changes after it was looked at is not trusted by an old hash.
+    let file = t.proj().join(".harness/extensions/hello.js");
+    let code = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{code}\n// changed after it was shown\n")).unwrap();
+    assert_eq!(
+        r.fail(
+            "settings.trust",
+            json!({"path": p, "seen": {"hello.js": hash}})
+        )
+        .0,
+        "internal"
+    );
+
+    let now = r.call("settings.get", json!({"path": p}));
+    let hash = now["extensions"][0]["hash"].as_str().unwrap().to_string();
+    r.call(
+        "settings.trust",
+        json!({"path": p, "seen": {"hello.js": hash}}),
+    );
+    assert_eq!(
+        r.call("settings.get", json!({"path": p}))["extensions"][0]["state"],
+        "trusted"
+    );
+}
+
+#[test]
+fn reload_says_what_changed_since_the_last_one_on_the_host() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let first = r.call("reload", json!({"path": p}));
+    assert_eq!(first["changes"], json!([]), "{first}");
+    // Edited on the host, outside the rpc.
+    std::fs::write(t.proj().join(".harness/memory.md"), "- from the host\n").unwrap();
+    let again = r.call("reload", json!({"path": p, "items": ["memory"]}));
+    let changes = again["changes"].as_array().unwrap();
+    assert_eq!(changes[0][0], "memory", "{again}");
+    assert!(again["restart"].is_boolean() && again["reasons"].is_array());
+    assert_eq!(
+        r.fail("reload", json!({"path": p, "items": ["bogus"]})).0,
+        "bad_params"
+    );
+    // Nothing more to find.
+    let last = r.call("reload", json!({"path": p, "items": ["memory"]}));
+    assert_eq!(last["changes"], json!([]));
+}
+
+#[test]
+fn context_items_come_from_the_host_and_load_wrapped() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "skills", "text": "release | when releasing"}),
+    );
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "memory", "text": "tabs"}),
+    );
+    let items = r.call("context.items", json!({"path": p}))["items"].clone();
+    let names: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"skill:release") && names.contains(&"memory"),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|n| n.starts_with("design:")), "{names:?}");
+    let text = r.call("context.item", json!({"path": p, "name": "memory"}))["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.starts_with("<context name=\"memory\">") && text.contains("- tabs"),
+        "{text}"
+    );
+    assert_eq!(
+        r.fail("context.item", json!({"path": p, "name": "skill:nope"}))
+            .0,
+        "internal"
+    );
+}
+
+#[test]
+fn plan_runs_the_planner_on_the_host_and_the_tasks_are_there() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    script_call(
+        &t,
+        1,
+        "planned",
+        Some("harness task add 'Login page'; harness task add 'Logout'"),
+    );
+    let out = r.call(
+        "plan",
+        json!({"path": p, "request": "build login", "tier": "quick"}),
+    );
+    let titles: Vec<&str> = out["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Login page", "Logout"], "{out}");
+    let board = r.call("board", json!({"path": p}));
+    assert_eq!(board["cards"].as_array().unwrap().len(), 2);
+    // The tier of this request reached the planner and the tasks.
+    let prompt = std::fs::read_to_string(t.p("t/prompt.1")).unwrap();
+    assert!(
+        prompt.contains("quick") && prompt.contains("build login"),
+        "{prompt}"
+    );
+    let task = std::fs::read_to_string(
+        t.proj().join(".harness/tasks").join(
+            std::fs::read_dir(t.proj().join(".harness/tasks"))
+                .unwrap()
+                .flatten()
+                .next()
+                .unwrap()
+                .file_name(),
+        ),
+    )
+    .unwrap();
+    assert!(task.contains("quick"), "{task}");
+
+    // A chat is framed by the host's own template.
+    script_call(&t, 2, "planned", None);
+    r.call("plan", json!({"path": p, "turns": [{"user": true, "text": "I want dark mode"}, {"user": false, "text": "Sure"}]}));
+    let prompt = std::fs::read_to_string(t.p("t/prompt.2")).unwrap();
+    assert!(
+        prompt.contains("I want dark mode") && prompt.contains("Sure"),
+        "{prompt}"
+    );
+    assert_eq!(r.fail("plan", json!({"path": p})).0, "bad_params");
+    assert_eq!(
+        r.fail("plan", json!({"path": p, "request": "  "})).0,
+        "bad_params"
+    );
+}
+
+fn events_of(t: &T, id: &str, kind: &str) -> Vec<Value> {
+    t.events(&t.proj(), id)
+        .into_iter()
+        .map(|e| e["event"].clone())
+        .filter(|e| e["type"] == kind)
+        .collect()
+}
+
+#[test]
+fn the_host_routes_each_message_by_the_mode_and_switches_profiles() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "mode": "auto"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        r.call("sessions", json!({"path": p}))["sessions"][0]["mode"],
+        "auto"
+    );
+
+    // Auto: the router (on the host) says ask: a chat turn on the ask profile.
+    script_call(&t, 1, "MODEL: haiku\\nKIND: ask", None);
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "what is rust", "mode": "auto", "cid": "a1"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo what is rust");
+    assert_eq!(events_of(&t, &id, "routed")[0]["route"], "ask");
+    assert_eq!(t.fake_calls(), 1);
+
+    // Auto, a build request: an offer, not an answer, and no second claude.
+    script_call(&t, 2, "MODEL: sonnet\\nKIND: build", None);
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "add a login page", "mode": "auto"}),
+    );
+    poll("the offer", || {
+        (events_of(&t, &id, "routed").len() == 2).then_some(())
+    });
+    let offer = &events_of(&t, &id, "routed")[1];
+    assert_eq!(
+        (offer["route"].as_str(), offer["text"].as_str()),
+        (Some("suggest"), Some("add a login page"))
+    );
+    assert_eq!(t.fake_calls(), 1);
+
+    // "Just answer": the same message with profile ask goes straight through.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "add a login page", "mode": "auto", "profile": "ask"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo add a login page");
+
+    // Research needs another profile: the session restarts once with --resume.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "latest rust", "mode": "chat", "profile": "research"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo latest rust");
+    assert_eq!(t.fake_calls(), 2);
+    let argv = std::fs::read(t.p("t/argv.2")).unwrap();
+    let argv = String::from_utf8_lossy(&argv).replace('\0', " ");
+    assert!(argv.contains("--resume live-1"), "{argv}");
+    // The same profile again does not restart it.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "more", "mode": "chat", "profile": "research"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo more");
+    assert_eq!(t.fake_calls(), 2);
+
+    // Code: straight to the planner, whose tasks are on the host and reported to every viewer.
+    script_call(&t, 3, "done", Some("harness task add 'Login'"));
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "add login", "mode": "code", "tier": "full"}),
+    );
+    poll("planned", || {
+        (!events_of(&t, &id, "planned").is_empty()).then_some(())
+    });
+    let planned = &events_of(&t, &id, "planned")[0];
+    assert_eq!(planned["added"][0]["title"], "Login", "{planned}");
+    assert_eq!(
+        events_of(&t, &id, "routed").last().unwrap()["route"],
+        "plan"
+    );
+    assert!(std::fs::read_to_string(t.p("t/prompt.3"))
+        .unwrap()
+        .contains("full"));
+    assert_eq!(t.state(&t.proj(), &id)["mode"], "code");
+    assert_eq!(t.fake_calls(), 2, "a plan never starts a chat turn");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+}
+
+#[test]
+fn a_reload_tells_the_hosts_session_to_restart_at_its_next_message() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "mode": "chat"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    script_call(&t, 1, "MODEL: haiku\\nKIND: ask", None);
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "one", "mode": "chat"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo one");
+    r.call("reload", json!({"path": p}));
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "memory", "text": "new fact"}),
+    );
+    let rep = r.call("reload", json!({"path": p, "items": ["memory"]}));
+    assert_eq!(rep["restart"], true, "{rep}");
+    script_call(&t, 2, "MODEL: haiku\\nKIND: ask", None);
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "two", "mode": "chat"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo two");
+    assert_eq!(
+        t.fake_calls(),
+        2,
+        "the session restarted to use the new settings"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+}
+
+#[test]
+fn the_method_list_names_every_new_method() {
+    for m in [
+        "plan",
+        "settings.get",
+        "settings.set",
+        "settings.add",
+        "settings.remove",
+        "settings.trust",
+        "settings.pin",
+        "reload",
+        "context.items",
+        "context.item",
+    ] {
+        assert!(harness_core::rpc::METHODS.contains(&m), "{m}");
+    }
+}

@@ -46,6 +46,7 @@ pub mod reload;
 pub mod remote;
 pub mod rpc;
 pub mod session;
+pub mod settings;
 pub mod setup;
 pub mod skills;
 pub mod stats;

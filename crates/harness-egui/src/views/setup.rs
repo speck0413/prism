@@ -7,14 +7,9 @@ use crate::icons::Icon;
 use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
 use egui::{RichText, Ui};
-use harness_core::agents::{self, Agent};
-use harness_core::config::Config;
-use harness_core::models::{self, Models};
-use harness_core::reload::{Item, Reloadable};
-use harness_core::skills::{self, Skill};
-use harness_core::workspace::Workspace;
-use harness_core::{edit, ext, mcp, memory, trust};
-use std::sync::{Arc, Mutex};
+use harness_core::api;
+use harness_core::settings::{ExtRow, ModelRow, ReloadReport, Settings};
+use harness_core::words as plain;
 
 /// The sections of Settings, in the nav.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -115,29 +110,6 @@ fn list_row(ui: &mut Ui, name: &str, detail: &str, action: &str, action_name: &s
     clicked
 }
 
-/// One model family, with its newest model and how this folder uses it.
-#[derive(Clone, Debug)]
-pub struct FamilyRow {
-    pub family: String,
-    pub latest_id: String,
-    pub latest_name: String,
-    /// Some setting says just the family (it follows the newest model).
-    pub follows_latest: bool,
-    /// Some setting is pinned to this newest model's id.
-    pub pinned: bool,
-}
-
-struct SetupData {
-    memory: Vec<String>,
-    mcp: Vec<(String, String)>,
-    agents: Vec<Agent>,
-    skills: Vec<Skill>,
-    workflows: Vec<String>,
-    /// File name, trusted.
-    exts: Vec<(String, bool)>,
-    default_model: String,
-}
-
 #[derive(Default)]
 pub struct SetupState {
     pub(crate) dirty: bool,
@@ -145,11 +117,8 @@ pub struct SetupState {
     /// The Settings search box (UX-08).
     pub(crate) query: String,
     pub(crate) saved_at: Option<std::time::Instant>,
-    data: Option<SetupData>,
-    families: Vec<FamilyRow>,
-    models_loaded: bool,
-    models_error: Option<String>,
-    reloadable: Arc<Mutex<Option<Reloadable>>>,
+    /// What the workspace (here or on the host) said last, through the one trait.
+    pub(crate) data: Option<Settings>,
     preloading: bool,
     memory_new: String,
     mcp_name: String,
@@ -164,128 +133,45 @@ pub struct SetupState {
     wf_from: String,
 }
 
-fn load_data(ws: &Workspace) -> SetupData {
-    let memory = memory::read(ws)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
-    let exts = std::fs::read_dir(ws.extensions_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension()? != "js" {
-                return None;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            let src = std::fs::read_to_string(&p).unwrap_or_default();
-            Some((name.clone(), trust::is_trusted(ws, &name, &src)))
-        })
-        .collect::<Vec<_>>();
-    let mut exts = exts;
-    exts.sort();
-    SetupData {
-        memory,
-        mcp: mcp::list(ws).unwrap_or_default(),
-        agents: agents::list(ws).unwrap_or_default(),
-        skills: skills::list(ws).unwrap_or_default(),
-        workflows: edit::workflow_names(ws),
-        exts,
-        default_model: Config::load(ws).map(|c| c.model).unwrap_or_default(),
-    }
-}
-
-fn load_families(ws: &Workspace) -> anyhow::Result<Vec<FamilyRow>> {
-    let config = Config::load(ws)?;
-    let models = Models::new(&config);
-    let Some(provider) = harness_core::backend::provider_of(&config, &config.backend) else {
-        return Ok(Vec::new());
-    };
-    let sites = models::sites(ws, &config)?;
-    Ok(models
-        .families(provider)
-        .into_iter()
-        .map(|(family, m)| FamilyRow {
-            follows_latest: sites.iter().any(|s| s.setting == family),
-            pinned: sites.iter().any(|s| s.setting == m.id),
-            latest_name: m.name.clone(),
-            latest_id: m.id,
-            family,
-        })
-        .collect())
-}
-
 impl App {
-    pub(crate) fn on_models(&mut self, r: Result<Vec<FamilyRow>, String>) {
-        self.setup.models_loaded = true;
-        match r {
-            Ok(f) => {
-                self.setup.families = f;
-                self.setup.models_error = None;
+    pub(crate) fn refresh_setup(&mut self) {
+        let Some(api) = self.api() else { return };
+        self.setup.dirty = false;
+        match api.settings() {
+            Ok(st) => {
+                self.show_models = st.show_models;
+                self.setup.data = Some(st);
             }
-            Err(e) => {
-                self.log(format!("models: {e}"));
-                self.setup.models_error = Some("The list of models couldn't be read.".into());
-            }
+            Err(e) if api::is_link_down(&e) => self.setup.dirty = true,
+            Err(e) => self.log(format!("settings: {e:#}")),
         }
     }
 
-    fn refresh_setup(&mut self) {
-        let Some(ws) = self.ws().cloned() else { return };
-        self.setup.data = Some(load_data(&ws));
-        self.setup.dirty = false;
-        let bus = self.bus.clone();
-        std::thread::spawn(move || {
-            bus.send(Msg::Models(
-                load_families(&ws).map_err(|e| format!("{e:#}")),
-            ))
-        });
-    }
-
-    /// Load the reloadable setup in the background so a later reload can say what changed.
+    /// Take what a later reload compares against, in the background.
     pub(crate) fn preload_reloadable(&mut self) {
         if self.setup.preloading {
             return;
         }
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         self.setup.preloading = true;
-        let slot = self.setup.reloadable.clone();
-        std::thread::spawn(move || {
-            if let Ok(rl) = Reloadable::load(&ws) {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rl);
-            }
-        });
+        std::thread::spawn(move || api.prepare_reload());
     }
 
     pub(crate) fn reload_everything(&mut self) {
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         self.log("reloading everything: config, prompts, skills, agents, mcp, extensions, workflows, memory, design, models");
-        let (slot, bus) = (self.setup.reloadable.clone(), self.bus.clone());
+        let bus = self.bus.clone();
         std::thread::spawn(move || {
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                match Reloadable::load(&ws) {
-                    Ok(rl) => *guard = Some(rl),
-                    Err(e) => return bus.send(Msg::Reloaded(Err(format!("{e:#}")))),
-                }
-            }
-            let r = guard
-                .as_mut()
-                .map(|rl| rl.reload(&Item::ALL))
-                .unwrap_or_else(|| Ok(Default::default()));
-            bus.send(Msg::Reloaded(r.map_err(|e| format!("{e:#}"))));
+            bus.send(Msg::Reloaded(api.reload(&[]).map_err(|e| format!("{e:#}"))));
         });
         self.setup.dirty = true;
     }
 
-    pub(crate) fn on_reloaded(&mut self, r: Result<harness_core::reload::Report, String>) {
+    pub(crate) fn on_reloaded(&mut self, r: Result<ReloadReport, String>) {
         match r {
             Ok(rep) => {
-                for c in &rep.changes {
-                    self.log(format!("reloaded {}: {}", c.item.name(), c.summary));
+                for (item, summary) in &rep.changes {
+                    self.log(format!("reloaded {item}: {summary}"));
                 }
                 for w in &rep.warnings {
                     self.log(format!("warning: {w}"));
@@ -311,7 +197,10 @@ impl App {
                         rep.reasons.join(", ")
                     ));
                     self.toast("Restarting the assistant with the new settings. The next reply may be a little slower.");
-                    self.restart_chat();
+                    // A chat on a host restarts there, at its next message.
+                    if !self.is_remote() {
+                        self.restart_chat();
+                    }
                 }
                 self.setup.dirty = true;
             }
@@ -319,18 +208,19 @@ impl App {
         }
     }
 
-    /// Run a change to the workspace; on success refresh, on failure show the plain message.
+    /// Run a change to the workspace (here or on the host); on success refresh, on failure show
+    /// the plain message.
     fn change(
         &mut self,
         ok: &str,
-        f: impl FnOnce(&Workspace) -> anyhow::Result<()>,
+        f: impl FnOnce(&dyn api::Workspace) -> anyhow::Result<String>,
         problem: &str,
     ) -> bool {
-        let Some(ws) = self.ws().cloned() else {
+        let Some(api) = self.api() else {
             return false;
         };
-        match f(&ws) {
-            Ok(()) => {
+        match f(&*api) {
+            Ok(_) => {
                 self.toast(ok.to_string());
                 self.setup.dirty = true;
                 self.setup.saved_at = Some(std::time::Instant::now());
@@ -399,7 +289,11 @@ impl App {
         };
         // Copy what the forms need so the forms can borrow `self` mutably.
         let memory = d.memory.clone();
-        let mcp_list = d.mcp.clone();
+        let mcp_list: Vec<(String, String)> = d
+            .mcp
+            .iter()
+            .map(|m| (m.name.clone(), m.detail.clone()))
+            .collect();
         let agent_list: Vec<(String, String)> = d
             .agents
             .iter()
@@ -408,11 +302,11 @@ impl App {
         let skill_list: Vec<(String, String)> = d
             .skills
             .iter()
-            .map(|s| (s.name.clone(), s.description.clone()))
+            .map(|s| (s.name.clone(), s.detail.clone()))
             .collect();
-        let workflows = d.workflows.clone();
-        let exts = d.exts.clone();
-        let default_model = d.default_model.clone();
+        let workflows: Vec<String> = d.workflows.iter().map(|w| w.name.clone()).collect();
+        let exts = d.extensions.clone();
+        let default_model = d.model.clone();
         // The search box filters categories and rows live (UX-08).
         let q = self.setup.query.trim().to_lowercase();
         let has = |s: &str| s.to_lowercase().contains(&q);
@@ -444,7 +338,7 @@ impl App {
                 if all(Section::Extensions) {
                     exts
                 } else {
-                    exts.into_iter().filter(|(n, _)| has(n)).collect()
+                    exts.into_iter().filter(|e| has(&e.file)).collect()
                 },
             )
         };
@@ -567,7 +461,7 @@ impl App {
                 ) {
                     self.change(
                         "Forgotten",
-                        |ws| memory::forget(ws, i + 1).map(|_| ()),
+                        |api| api.settings_remove("memory", &(i + 1).to_string()),
                         "That memory couldn't be removed.",
                     );
                 }
@@ -590,7 +484,7 @@ impl App {
                 let fact = std::mem::take(&mut self.setup.memory_new);
                 self.change(
                     "Remembered",
-                    |ws| memory::add(ws, &fact),
+                    |api| api.settings_add("memory", &fact),
                     "That couldn't be saved as a memory. A memory is one line of text.",
                 );
             }
@@ -613,7 +507,7 @@ impl App {
                     let n = name.clone();
                     self.change(
                         "Removed",
-                        |ws| mcp::remove(ws, &n),
+                        |api| api.settings_remove("mcp", &n),
                         "That server couldn't be removed.",
                     );
                 }
@@ -636,17 +530,7 @@ impl App {
                 );
                 let added = self.change(
                     "Added",
-                    |ws| {
-                        harness_core::workspace::check_name(&name)?;
-                        if cmd.starts_with("http://") || cmd.starts_with("https://") {
-                            mcp::add_http(ws, &name, &cmd)
-                        } else {
-                            let mut parts = cmd.split_whitespace().map(String::from);
-                            let program = parts.next().ok_or_else(|| anyhow::anyhow!("empty command"))?;
-                            let args: Vec<String> = parts.collect();
-                            mcp::add_stdio(ws, &name, &program, &args, &[])
-                        }
-                    },
+                    |api| api.settings_add("mcp", &format!("{name} {cmd}")),
                     "That server couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.",
                 );
                 if added {
@@ -673,7 +557,7 @@ impl App {
                     let n = name.clone();
                     self.change(
                         "Removed",
-                        |ws| edit::remove_agent(ws, &n),
+                        |api| api.settings_remove("agents", &n),
                         "That subagent couldn't be removed.",
                     );
                 }
@@ -702,11 +586,17 @@ impl App {
                             String::new(),
                             "Same as the default",
                         );
-                        for f in &self.setup.families {
+                        for f in self
+                            .setup
+                            .data
+                            .as_ref()
+                            .map(|d| d.models.as_slice())
+                            .unwrap_or_default()
+                        {
                             ui.selectable_value(
                                 &mut self.setup.agent_model,
                                 f.family.clone(),
-                                format!("{} (latest: {})", f.family, f.latest_name),
+                                format!("{} (latest: {})", f.family, f.name),
                             );
                         }
                     });
@@ -719,7 +609,7 @@ impl App {
                     self.setup.agent_desc.trim().to_string(),
                     self.setup.agent_model.clone(),
                 );
-                let added = self.change("Added", |ws| agents::new_agent(ws, &n, &d, (!m.is_empty()).then_some(m.as_str()), &[]).map(|_| ()), "That subagent couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
+                let added = self.change("Added", |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That subagent couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
                 if added {
                     self.setup.agent_name.clear();
                     self.setup.agent_desc.clear();
@@ -744,7 +634,7 @@ impl App {
                     let n = name.clone();
                     self.change(
                         "Removed",
-                        |ws| edit::remove_skill(ws, &n),
+                        |api| api.settings_remove("skills", &n),
                         "That skill couldn't be removed.",
                     );
                 }
@@ -770,7 +660,7 @@ impl App {
                     self.setup.skill_name.trim().to_string(),
                     self.setup.skill_desc.trim().to_string(),
                 );
-                if self.change("Added", |ws| skills::new_skill(ws, &n, &d).map(|_| ()), "That skill couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change("Added", |api| api.settings_add("skills", &format!("{n} | {d}")), "That skill couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.skill_name.clear();
                     self.setup.skill_desc.clear();
                 }
@@ -778,27 +668,42 @@ impl App {
         });
     }
 
-    fn extensions_section(&mut self, ui: &mut Ui, exts: &[(String, bool)], t: &Tokens) {
+    fn extensions_section(&mut self, ui: &mut Ui, exts: &[ExtRow], t: &Tokens) {
         section(ui, "Your extensions", |ui| {
             if !exts.is_empty() {
+                let where_ = self
+                    .api()
+                    .and_then(|a| a.host())
+                    .unwrap_or_else(|| "this computer".to_string());
                 crate::app::theme_frame(&t.running).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new("Extensions are code that runs with your rights on this computer. Only trust ones you wrote or have read.").text_style(theme::dense()).color(t.running.fg)).wrap());
+                    ui.add(egui::Label::new(RichText::new(format!("Extensions are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.running.fg)).wrap());
                 });
             } else {
                 help(ui, "No extensions yet.");
             }
-            for (file, trusted) in exts {
+            for e in exts {
+                let (file, trusted) = (&e.file, e.state == "trusted");
                 let mut remove = false;
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 34.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.label(RichText::new(file).text_style(theme::label()));
-                        if *trusted {
+                        if trusted {
                             chip(ui, "Trusted", &t.ok);
+                        } else if e.state == "failed" {
+                            chip(ui, "Failed to load", &t.error);
                         } else {
                             chip(ui, "Not trusted yet", &t.running);
                         }
+                        // What is trusted is this exact code: its hash is shown, and sent back.
+                        let code: String = e.hash.chars().take(12).collect();
+                        ui.label(
+                            RichText::new(format!("code {code}"))
+                                .text_style(theme::dense())
+                                .color(t.text_secondary),
+                        )
+                        .on_hover_text(format!("sha-256 of the code: {}", e.hash));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             remove = named(
                                 quiet_button(ui, "Remove"),
@@ -813,19 +718,23 @@ impl App {
                     let n = file.trim_end_matches(".js").to_string();
                     self.change(
                         "Removed",
-                        |ws| edit::remove_extension(ws, &n),
+                        |api| api.settings_remove("extensions", &n),
                         "That extension couldn't be removed.",
                     );
                 }
             }
-            if exts.iter().any(|(_, t)| !t) {
+            if exts.iter().any(|e| e.state != "trusted") {
                 if button_compact(ui, "Trust extensions", true)
-                    .on_hover_text("Marks every extension file as it is now as trusted")
+                    .on_hover_text("Trusts the extension code shown here, exactly as it is now")
                     .clicked()
                 {
+                    let seen: std::collections::BTreeMap<String, String> = exts
+                        .iter()
+                        .map(|e| (e.file.clone(), e.hash.clone()))
+                        .collect();
                     self.change(
                         "Extensions are now trusted. Reload to use them.",
-                        |ws| trust::trust_extensions(ws).map(|_| ()),
+                        |api| api.settings_trust(Some(&seen)),
                         "The extensions couldn't be trusted.",
                     );
                 }
@@ -847,7 +756,7 @@ impl App {
             if button_compact(ui, "Add extension", !self.setup.ext_name.trim().is_empty()).clicked()
             {
                 let n = self.setup.ext_name.trim().to_string();
-                if self.change("Added a starter extension. Read it, then trust it.", |ws| ext::new_extension(ws, &n).map(|_| ()), "That extension couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change("Added a starter extension. Read it, then trust it.", |api| api.settings_add("extensions", &n), "That extension couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.ext_name.clear();
                 }
             }
@@ -861,7 +770,7 @@ impl App {
                     let n = name.clone();
                     self.change(
                         "Removed",
-                        |ws| edit::remove_workflow(ws, &n),
+                        |api| api.settings_remove("workflows", &n),
                         "That workflow couldn't be removed.",
                     );
                 }
@@ -886,7 +795,7 @@ impl App {
                     self.setup.wf_name.trim().to_string(),
                     self.setup.wf_from.clone(),
                 );
-                if self.change("Added. Open the file in .harness/workflows to edit the steps.", |ws| edit::copy_workflow(ws, &from, &to).map(|_| ()), "That workflow couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change("Added. Open the file in .harness/workflows to edit the steps.", |api| api.settings_add("workflows", &format!("{to} | | {from}")), "That workflow couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.wf_name.clear();
                 }
             }
@@ -894,16 +803,21 @@ impl App {
     }
 
     fn models_section(&mut self, ui: &mut Ui, default_model: &str) {
-        let t = *theme::current(ui.ctx());
         section(ui, "Models", |ui| {
             ui.label(
                 RichText::new(format!("Default model: {default_model}")).text_style(theme::dense()),
             );
-            if let Some(e) = &self.setup.models_error {
-                error_text(ui, e);
+            let (rows, error): (Vec<ModelRow>, Option<String>) = self
+                .setup
+                .data
+                .as_ref()
+                .map(|d| (d.models.clone(), d.models_error.clone()))
+                .unwrap_or_default();
+            if let Some(e) = &error {
+                error_text(ui, "The list of models couldn't be read.");
+                self.log(format!("models: {e}"));
             }
-            let rows = self.setup.families.clone();
-            if rows.is_empty() && self.setup.models_loaded {
+            if rows.is_empty() && error.is_none() {
                 help(ui, "No model list is available right now.");
             }
             let roles: Vec<(String, String)> = self
@@ -918,7 +832,7 @@ impl App {
                 })
                 .unwrap_or_default();
             for (role, setting) in roles {
-                let pinned = rows.iter().any(|r| r.latest_id == setting)
+                let pinned = rows.iter().any(|r| r.id == setting)
                     || setting.chars().any(|c| c.is_ascii_digit());
                 let detail = if pinned {
                     format!("pinned: {setting}")
@@ -931,11 +845,11 @@ impl App {
                     format!("Pin {role}")
                 };
                 if list_row(ui, &format!("Role {role}"), &detail, &label, &label) {
-                    self.role_model_change(role.clone(), !pinned);
+                    self.models_change("Updated".to_string(), format!("role:{role}"), !pinned);
                 }
             }
             for r in rows {
-                let detail = format!("newest: {}", r.latest_name);
+                let detail = format!("newest: {}", r.name);
                 if r.pinned {
                     let l = format!("Use newest {}", r.family);
                     if list_row(ui, &r.family, &detail, &l, &l) {
@@ -949,7 +863,7 @@ impl App {
                     let l = format!("Pin {}", r.family);
                     if list_row(ui, &r.family, &detail, &l, &l) {
                         self.models_change(
-                            format!("{} is pinned to {}", r.family, r.latest_id),
+                            format!("{} is pinned to {}", r.family, r.id),
                             r.family.clone(),
                             true,
                         );
@@ -959,54 +873,14 @@ impl App {
                 }
             }
         });
-        let _ = t;
     }
 
-    fn role_model_change(&mut self, role: String, pin: bool) {
-        let Some(ws) = self.ws().cloned() else { return };
-        self.background("change a role's model", move || {
-            let run = || -> anyhow::Result<()> {
-                let config = Config::load(&ws)?;
-                let models = Models::new(&config);
-                let provider = harness_core::backend::provider_of(&config, &config.backend)
-                    .ok_or_else(|| anyhow::anyhow!("no model provider"))?;
-                if pin {
-                    let family = agents::list(&ws)?
-                        .into_iter()
-                        .find(|a| a.name == role)
-                        .and_then(|a| a.model)
-                        .unwrap_or_default();
-                    models::pin(&ws, &models, provider, &family, Some(&role)).map(|_| ())
-                } else {
-                    models::unpin(&ws, &models, provider, None, Some(&role)).map(|_| ())
-                }
-            };
-            run().map(|()| "Updated".to_string()).map_err(|e| {
-                Problem::new("That model setting couldn't be changed.", format!("{e:#}"))
-            })
-        });
-        self.setup.dirty = true;
-    }
-
-    fn models_change(&mut self, ok: String, family: String, pin: bool) {
-        let Some(ws) = self.ws().cloned() else { return };
-        self.background("change a model setting", move || {
-            let run = || -> anyhow::Result<()> {
-                let config = Config::load(&ws)?;
-                let models = Models::new(&config);
-                let provider = harness_core::backend::provider_of(&config, &config.backend)
-                    .ok_or_else(|| anyhow::anyhow!("no model provider"))?;
-                if pin {
-                    models::pin(&ws, &models, provider, &family, None).map(|_| ())
-                } else {
-                    models::unpin(&ws, &models, provider, Some(&family), None).map(|_| ())
-                }
-            };
-            run().map(|()| ok).map_err(|e| {
-                Problem::new("That model setting couldn't be changed.", format!("{e:#}"))
-            })
-        });
-        self.setup.dirty = true;
+    fn models_change(&mut self, ok: String, target: String, pin: bool) {
+        self.change(
+            &ok,
+            |api| api.settings_pin(&target, pin),
+            "That model setting couldn't be changed.",
+        );
     }
 
     fn appearance_section(&mut self, ui: &mut Ui) {
@@ -1082,6 +956,69 @@ impl App {
                 "Off by default: Harness picks the model for each step, and the app says Auto.",
             );
         });
+        // The workflow is always here, not behind the model toggle: Auto lets the planner pick
+        // per task; the others force one for every new task.
+        let (tier, model, planner) = self
+            .setup
+            .data
+            .as_ref()
+            .map(|d| (d.flow_tier.clone(), d.model.clone(), d.auto_planner.clone()))
+            .unwrap_or_else(|| ("auto".into(), String::new(), String::new()));
+        section(ui, "Workflow for new tasks", |ui| {
+            let opts: Vec<(String, String)> = harness_core::planner::TIERS
+                .iter()
+                .map(|t| {
+                    (
+                        plain::workflow(t).to_string(),
+                        format!("Workflow: {}", plain::workflow(t)),
+                    )
+                })
+                .collect();
+            let cur = harness_core::planner::TIERS
+                .iter()
+                .position(|t| *t == tier)
+                .unwrap_or(0);
+            if let Some(i) = segmented(ui, &opts, cur) {
+                let chosen = harness_core::planner::TIERS[i];
+                self.change(
+                    "Workflow saved",
+                    |api| api.settings_set("flow.tier", &chosen.into()),
+                    "The workflow couldn't be saved.",
+                );
+            }
+            help(ui, plain::workflow_hint(&tier));
+        });
+        if self.show_models {
+            section(ui, "Model", |ui| {
+                let auto = harness_core::auto::is_auto(&model);
+                let opts = vec![
+                    ("Auto".to_string(), "Model: Auto".to_string()),
+                    ("One model".to_string(), "Model: one model".to_string()),
+                ];
+                if let Some(i) = segmented(ui, &opts, usize::from(!auto)) {
+                    let next = if i == 0 {
+                        harness_core::auto::AUTO.to_string()
+                    } else {
+                        planner.clone()
+                    };
+                    if next != model {
+                        self.change(
+                            "Model saved",
+                            |api| api.settings_set("model", &next.clone().into()),
+                            "The model couldn't be saved.",
+                        );
+                    }
+                }
+                help(
+                    ui,
+                    if auto {
+                        "Auto: the router picks a model for each message."
+                    } else {
+                        "One model answers every message."
+                    },
+                );
+            });
+        }
     }
 }
 

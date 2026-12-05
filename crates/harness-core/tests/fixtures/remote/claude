@@ -9,6 +9,21 @@ if [ -n "$HARNESS_PROBE" ]; then
   echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose"],"mcp_servers":[]}'
   exit 0
 fi
+case " $* " in
+  *" --input-format "*) ;;
+  *)
+    # A one-shot call (the router, the planner): logged, answered from reply.N, with side
+    # effects from hook.N.
+    prompt=$(cat)
+    k=$(( $(cat "$D/oneshot" 2>/dev/null || echo 0) + 1 )); echo $k > "$D/oneshot"
+    printf '%s' "$prompt" > "$D/prompt.$k"; printf '%s\0' "$@" > "$D/oargv.$k"
+    [ -f "$D/hook.$k" ] && sh "$D/hook.$k"
+    text=$(cat "$D/reply.$k" 2>/dev/null || echo ok)
+    echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":[],"mcp_servers":[]}'
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{"input_tokens":3,"output_tokens":4}}}'
+    echo '{"type":"result","session_id":"probe","is_error":false,"total_cost_usd":0.001,"num_turns":1,"duration_ms":1,"usage":{"input_tokens":3,"output_tokens":4},"result":"ok"}'
+    exit 0;;
+esac
 n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/starts"
 printf '%s\0' "$@" > "$D/argv.$n"

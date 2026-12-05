@@ -37,6 +37,9 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct FlowConfig {
+    /// The workflow tier the planner gives new tasks: `auto` (it picks per task), `quick`,
+    /// `standard` or `full`.
+    pub tier: String,
     /// Model for the `tdd-red` role.
     pub red_model: String,
     /// Model for the `red-team` and `milestone-red-team` roles.
@@ -54,6 +57,7 @@ pub struct FlowConfig {
 impl Default for FlowConfig {
     fn default() -> Self {
         Self {
+            tier: "auto".into(),
             red_model: String::new(),
             redteam_model: String::new(),
             auto_approve: false,
@@ -407,6 +411,21 @@ mod tests {
             }
         }
         names
+    }
+
+    #[test]
+    fn the_flow_tier_defaults_to_auto_and_is_read_from_the_config() {
+        assert_eq!(Config::default().flow.tier, "auto");
+        let c = Config::parse("[flow]\ntier = \"standard\"\n").unwrap();
+        assert_eq!(c.flow.tier, "standard");
+        // The explicit choice beats the config; an unknown word is auto.
+        assert_eq!(crate::planner::tier(&c, None), "standard");
+        assert_eq!(crate::planner::tier(&c, Some("quick")), "quick");
+        assert_eq!(crate::planner::tier(&c, Some("HUGE")), "auto");
+        let bad = Config::parse("[flow]\ntier = \"sometimes\"\n").unwrap();
+        assert_eq!(crate::planner::tier(&bad, None), "auto");
+        let template = include_str!("defaults/harness.toml");
+        assert!(template.contains("tier = \"auto\""));
     }
 
     #[test]

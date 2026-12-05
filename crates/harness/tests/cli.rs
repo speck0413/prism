@@ -6009,6 +6009,48 @@ fn plan_flow_forces_the_tier_of_the_tasks_the_planner_adds() {
 }
 
 #[test]
+fn plan_uses_the_configured_flow_tier_and_the_flag_still_wins() {
+    let set_tier = |env: &Env, tier: &str| {
+        let cfg = env.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("tier = \"auto\""),
+            "the init template has the default"
+        );
+        std::fs::write(
+            &cfg,
+            text.replace("tier = \"auto\"", &format!("tier = \"{tier}\"")),
+        )
+        .unwrap();
+    };
+    let env = Env::tiers("true");
+    set_tier(&env, "standard");
+    env.hook(1, "harness task add 'A' --workflow full");
+    env.ok(&["plan", "build it"]);
+    assert!(
+        env.ok(&["task", "show", "1"])
+            .contains("workflow: standard"),
+        "the configured tier is forced when no flag is given"
+    );
+    let env = Env::tiers("true");
+    set_tier(&env, "standard");
+    env.hook(1, "harness task add 'A'");
+    env.ok(&["plan", "build it", "--flow", "quick"]);
+    assert!(
+        env.ok(&["task", "show", "1"]).contains("workflow: quick"),
+        "the flag wins"
+    );
+    let env = Env::tiers("true");
+    set_tier(&env, "sometimes");
+    env.hook(1, "harness task add 'A' --workflow full");
+    env.ok(&["plan", "build it"]);
+    assert!(
+        env.ok(&["task", "show", "1"]).contains("workflow: full"),
+        "an unknown tier is auto"
+    );
+}
+
+#[test]
 fn flow_models_override_the_red_and_review_roles_only_when_set() {
     let env = Env::tiers("test -f built");
     let cfg = env.workspace().join(".harness/harness.toml");
@@ -6697,7 +6739,10 @@ fn init_writes_auto_everywhere_and_plan_defaults_to_auto_flow() {
         assert!(f.contains("\nmodel: auto\n"), "{role}: {f}");
     }
     let help = String::from_utf8_lossy(&env.harness(&["plan", "--help"]).stdout).into_owned();
-    assert!(help.contains("[default: auto]"), "{help}");
+    assert!(
+        help.contains("[flow] tier") && help.contains("auto"),
+        "{help}"
+    );
 }
 
 #[test]

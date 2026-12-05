@@ -7,7 +7,8 @@
 //! person sent and attach again from the last event they saw, so nothing is lost or repeated.
 
 use crate::api::{
-    self, bad_reply, Action, Attached, CheckLog, LinkDown, LinkState, Outcome, SessionRow, TaskRef,
+    self, bad_reply, Action, Attached, CheckLog, LinkDown, LinkState, Outcome, PlanInput,
+    PlanOutcome, SessionRow, TaskRef,
 };
 use crate::board::Board;
 use crate::breakdown::Breakdown;
@@ -20,11 +21,13 @@ use crate::engine::DispatchRecord;
 use crate::events::WsEvent;
 use crate::rpc::{ErrorKind, Hello};
 use crate::session::{self, Cmd};
+use crate::settings::{ContextItem, ReloadReport, Settings};
 use crate::stream::Event;
 use crate::thread;
 use anyhow::{anyhow, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -477,19 +480,95 @@ impl api::Workspace for RemoteWorkspace {
         self.shared.rpc_as("sessions", json!({}), "sessions")
     }
 
+    fn plan(&self, input: &PlanInput, tier: Option<&str>) -> Result<PlanOutcome> {
+        let mut params = json!({ "tier": tier });
+        match input {
+            PlanInput::Request(r) => params["request"] = json!(r),
+            PlanInput::Chat(turns) => {
+                params["turns"] = turns
+                    .iter()
+                    .map(|(user, text)| json!({ "user": user, "text": text }))
+                    .collect();
+            }
+        }
+        self.shared.rpc_as("plan", params, "")
+    }
+
+    fn settings(&self) -> Result<Settings> {
+        self.shared.rpc_as("settings.get", json!({}), "")
+    }
+
+    fn settings_set(&self, key: &str, value: &Value) -> Result<String> {
+        self.shared.rpc_as(
+            "settings.set",
+            json!({ "key": key, "value": value }),
+            "message",
+        )
+    }
+
+    fn settings_add(&self, section: &str, text: &str) -> Result<String> {
+        self.shared.rpc_as(
+            "settings.add",
+            json!({ "section": section, "text": text }),
+            "message",
+        )
+    }
+
+    fn settings_remove(&self, section: &str, key: &str) -> Result<String> {
+        self.shared.rpc_as(
+            "settings.remove",
+            json!({ "section": section, "key": key }),
+            "message",
+        )
+    }
+
+    fn settings_trust(&self, seen: Option<&BTreeMap<String, String>>) -> Result<String> {
+        self.shared
+            .rpc_as("settings.trust", json!({ "seen": seen }), "message")
+    }
+
+    fn settings_pin(&self, family: &str, pin: bool) -> Result<String> {
+        self.shared.rpc_as(
+            "settings.pin",
+            json!({ "family": family, "pin": pin }),
+            "message",
+        )
+    }
+
+    fn reload(&self, items: &[String]) -> Result<ReloadReport> {
+        self.shared.rpc_as("reload", json!({ "items": items }), "")
+    }
+
+    fn prepare_reload(&self) {
+        // The host takes its snapshot of everything when it first reloads anything; a cheap item
+        // does that, so a later reload says what changed since now.
+        let _ = self.shared.rpc("reload", json!({ "items": ["workflows"] }));
+    }
+
+    fn context_items(&self) -> Result<Vec<ContextItem>> {
+        self.shared.rpc_as("context.items", json!({}), "items")
+    }
+
+    fn context_item(&self, name: &str) -> Result<String> {
+        self.shared
+            .rpc_as("context.item", json!({ "name": name }), "text")
+    }
+
     fn attach_active(&self) -> Result<Option<Attached>> {
         let rows = self.sessions()?;
-        Ok(rows
-            .iter()
-            .find(|r| r.is_active())
-            .map(|r| self.attach(&r.id, r.model.clone(), 0)))
+        Ok(rows.iter().find(|r| r.is_active()).map(|r| {
+            let mut a = self.attach(&r.id, r.model.clone(), 0);
+            a.mode = crate::modes::Mode::parse(&r.mode);
+            a
+        }))
     }
 
     fn chat(&self, model: Option<&str>) -> Result<Attached> {
         if let Some(a) = self.attach_active()? {
             return Ok(a);
         }
-        let mut params = json!({});
+        // The host routes this session's messages by the mode each one carries.
+        let mut params = json!({ "mode": crate::modes::Mode::default() });
         if let Some(m) = model {
             params["model"] = json!(m);
         }
@@ -498,6 +577,13 @@ impl api::Workspace for RemoteWorkspace {
             .as_str()
             .ok_or_else(|| anyhow!("the host did not return a session id"))?;
         Ok(self.attach(id, model.unwrap_or("").to_string(), 0))
+    }
+
+    fn chat_fresh(&self, model: Option<&str>) -> Result<Attached> {
+        for r in self.sessions()?.iter().filter(|r| r.is_active()) {
+            self.stop_session(&r.id)?;
+        }
+        self.chat(model)
     }
 
     fn stop_session(&self, id: &str) -> Result<String> {
@@ -563,6 +649,7 @@ impl RemoteWorkspace {
             control,
             events,
             model,
+            mode: None,
         }
     }
 }
@@ -571,6 +658,7 @@ impl RemoteWorkspace {
 struct Queued {
     cid: String,
     text: String,
+    opts: crate::modes::SendOpts,
 }
 
 fn new_cid() -> String {
@@ -641,11 +729,14 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
             // Hand the inbox what it has not accepted; a lost connection keeps it for later.
             let mut lost = false;
             while let Some(q) = outbox.front() {
-                let r = client.call_for(
-                    "session.send",
-                    json!({ "path": shared.path, "id": id, "text": q.text, "cid": q.cid }),
-                    CALL_LIMIT,
-                );
+                let mut params =
+                    json!({ "path": shared.path, "id": id, "text": q.text, "cid": q.cid });
+                if let (Value::Object(m), Ok(Value::Object(o))) =
+                    (&mut params, serde_json::to_value(&q.opts))
+                {
+                    m.extend(o);
+                }
+                let r = client.call_for("session.send", params, CALL_LIMIT);
                 match r {
                     Ok(_) => {
                         outbox.pop_front();
@@ -749,7 +840,16 @@ fn take_cmds(
             Ok(Cmd::Send(text)) => {
                 let cid = new_cid();
                 own.push(cid.clone());
-                outbox.push_back(Queued { cid, text });
+                outbox.push_back(Queued {
+                    cid,
+                    text,
+                    opts: Default::default(),
+                });
+            }
+            Ok(Cmd::SendRouted(text, opts)) => {
+                let cid = new_cid();
+                own.push(cid.clone());
+                outbox.push_back(Queued { cid, text, opts });
             }
             Ok(Cmd::Interrupt) => *interrupt = true,
             Ok(Cmd::Close) => return Gone::Detach,

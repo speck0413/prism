@@ -80,7 +80,7 @@ impl App {
     pub(super) fn draw_context(&mut self, f: &mut Frame, area: Rect) {
         let th = self.theme;
         let details = self.details;
-        let show_models = self.rl.setup.config.show_models();
+        let show_models = self.show_models();
         let c = &mut self.context;
         let dim = th.dim();
         let bold = th.bold(Tok::Text);

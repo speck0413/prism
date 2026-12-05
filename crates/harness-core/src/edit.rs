@@ -117,46 +117,73 @@ fn remove_file(path: std::path::PathBuf, what: &str, name: &str) -> Result<()> {
 
 /// Set `[ui] show_models` in `.harness/harness.toml` (the toggle front ends offer in Setup).
 pub fn set_show_models(ws: &Workspace, on: bool) -> Result<()> {
+    set_toml_value(ws, "ui", "show_models", if on { "true" } else { "false" })
+}
+
+/// Set `[flow] tier`: the workflow tier the planner gives new tasks (`auto`, `quick`,
+/// `standard`, `full`).
+pub fn set_flow_tier(ws: &Workspace, tier: &str) -> Result<()> {
+    if !crate::planner::TIERS.contains(&tier) {
+        bail!(
+            "the workflow is one of {}, not {tier:?}",
+            crate::planner::TIERS.join(", ")
+        );
+    }
+    set_toml_value(ws, "flow", "tier", &format!("\"{tier}\""))
+}
+
+/// Set the top-level `model` (`auto`, a family or an id).
+pub fn set_model(ws: &Workspace, model: &str) -> Result<()> {
+    if model.trim().is_empty() || model.contains(['"', '\n', '\\']) {
+        bail!("{model:?} is not a model setting");
+    }
+    set_toml_value(ws, "", "model", &format!("\"{}\"", model.trim()))
+}
+
+fn set_toml_value(ws: &Workspace, table: &str, key: &str, value: &str) -> Result<()> {
     let path = ws.config_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    std::fs::write(&path, with_show_models(&text, on))
+    std::fs::write(&path, with_value(&text, table, key, value))
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// `text` with `[ui] show_models` set: the key's line is rewritten in place (its comment kept),
-/// or added under `[ui]`, or a `[ui]` table is appended.
-fn with_show_models(text: &str, on: bool) -> String {
-    let value = if on { "true" } else { "false" };
+/// `text` with `key = value` set under `[table]` (`""`: the top level): the key's line is
+/// rewritten in place (its comment kept), or added at the end of the table, or the table is
+/// appended.
+fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
+    let header = format!("[{table}]");
     let mut out: Vec<String> = Vec::new();
-    let (mut in_ui, mut done, mut ui_seen) = (false, false, false);
+    let (mut inside, mut done, mut seen) = (table.is_empty(), false, table.is_empty());
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') {
-            if in_ui && !done {
-                out.push(format!("show_models = {value}"));
+            if inside && !done {
+                out.push(format!("{key} = {value}"));
                 done = true;
             }
-            in_ui = t.split('#').next().unwrap_or("").trim() == "[ui]";
-            ui_seen |= in_ui;
-        } else if in_ui && !done && t.split('=').next().map(str::trim) == Some("show_models") {
+            inside = !table.is_empty() && t.split('#').next().unwrap_or("").trim() == header;
+            seen |= inside;
+        } else if inside && !done && t.split('=').next().map(str::trim) == Some(key) {
             let comment = line.find('#').map(|i| format!(" {}", &line[i..]));
-            out.push(format!(
-                "show_models = {value}{}",
-                comment.unwrap_or_default()
-            ));
+            out.push(format!("{key} = {value}{}", comment.unwrap_or_default()));
             done = true;
             continue;
         }
         out.push(line.to_string());
     }
     if !done {
-        if !ui_seen {
+        if !seen {
             out.push(String::new());
-            out.push("[ui]".into());
+            out.push(header);
         }
-        out.push(format!("show_models = {value}"));
+        out.push(format!("{key} = {value}"));
     }
     out.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn with_show_models(text: &str, on: bool) -> String {
+    with_value(text, "ui", "show_models", if on { "true" } else { "false" })
 }
 
 #[cfg(test)]
@@ -234,5 +261,23 @@ mod show_models_tests {
         );
         let d = "[ui]\n";
         assert_eq!(with_show_models(d, false), "[ui]\nshow_models = false\n");
+        let e = "model = \"auto\" # picks\n\n[ui]\n";
+        assert_eq!(
+            super::with_value(e, "", "model", "\"sonnet\""),
+            "model = \"sonnet\" # picks\n\n[ui]\n"
+        );
+        assert_eq!(
+            super::with_value("[ui]\n", "flow", "tier", "\"full\""),
+            "[ui]\n\n[flow]\ntier = \"full\"\n"
+        );
+        assert_eq!(
+            super::with_value(
+                "a = 1\n[flow]\ntier = \"auto\"\n[x]\n",
+                "flow",
+                "tier",
+                "\"quick\""
+            ),
+            "a = 1\n[flow]\ntier = \"quick\"\n[x]\n"
+        );
     }
 }

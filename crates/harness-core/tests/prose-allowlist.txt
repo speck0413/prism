@@ -23,3 +23,5 @@ crates/harness-core/src/remote.rs :: Harness on
 crates/harness-core/src/remote.rs :: Claude isn't installed on
 crates/harness-core/src/remote.rs :: Claude isn't signed in on
 crates/harness-core/src/remote.rs :: This computer has not been paired
+# What a person reads after adding an extension in Settings.
+crates/harness-core/src/settings.rs :: Added {name}. It is not trusted yet

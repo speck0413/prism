@@ -41,6 +41,16 @@ pub const METHODS: &[&str] = &[
     "actions.run",
     "check_log",
     "ws.watch",
+    "plan",
+    "settings.get",
+    "settings.set",
+    "settings.add",
+    "settings.remove",
+    "settings.trust",
+    "settings.pin",
+    "reload",
+    "context.items",
+    "context.item",
 ];
 
 /// The typed reasons a request fails. The wire name is in `error.data.type`.

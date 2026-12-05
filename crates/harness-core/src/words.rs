@@ -55,12 +55,30 @@ pub fn event(kind: &str) -> &str {
 /// A workflow's name for people.
 pub fn workflow(name: &str) -> &str {
     match name {
+        "auto" => "Auto",
         "quick" => "Quick",
         "standard" => "Standard",
         "full" => "Full review",
         "tdd" => "Tests first",
         other => other,
     }
+}
+
+/// One line on what a workflow tier does, for the Settings row and the Code-mode override.
+pub fn workflow_hint(tier: &str) -> &'static str {
+    match tier {
+        "quick" => "Quick: small changes.",
+        "standard" => "Standard: tests first.",
+        "full" => "Full review: tests, review, approval.",
+        _ => "Auto: the planner picks per task.",
+    }
+}
+
+/// The tier after `tier` (Auto, Quick, Standard, Full, then Auto again).
+pub fn next_workflow(tier: &str) -> &'static str {
+    let all = crate::planner::TIERS;
+    let i = all.iter().position(|t| *t == tier).unwrap_or(0);
+    all[(i + 1) % all.len()]
 }
 
 /// The button that turns a conversation into planner input.
@@ -212,6 +230,9 @@ mod tests {
         assert_eq!(event("human_note"), "left a note");
         assert_eq!(event("transition"), "moved");
         assert_eq!(event("nope"), "nope");
+        assert_eq!(workflow("auto"), "Auto");
+        assert_eq!(next_workflow("full"), "auto");
+        assert!(workflow_hint("standard").contains("tests first"));
         assert_eq!(workflow("quick"), "Quick");
         assert_eq!(workflow("standard"), "Standard");
         assert_eq!(workflow("full"), "Full review");

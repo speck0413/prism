@@ -45,6 +45,8 @@ struct Shared {
     /// Open `session.attach` streams by session id, so `session.detach` can end them.
     attaches: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
     auth: Mutex<Option<(Instant, Option<bool>)>>,
+    /// One `Reloadable` per workspace of this connection: what `reload` compares against.
+    reloaders: Mutex<HashMap<PathBuf, harness_core::reload::Reloadable>>,
 }
 
 impl Shared {
@@ -194,6 +196,7 @@ pub fn serve_io(input: impl BufRead, out: Box<dyn Write + Send>) -> anyhow::Resu
         shutdown: AtomicBool::new(false),
         attaches: Mutex::new(HashMap::new()),
         auth: Mutex::new(None),
+        reloaders: Mutex::new(HashMap::new()),
     });
     let mut workers = Vec::new();
     for line in input.lines() {
@@ -270,6 +273,16 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "actions.run" => action(c, "run"),
         "check_log" => check_log(c),
         "ws.watch" => ws_watch(c),
+        "plan" => plan(c),
+        "settings.get" => settings_get(c),
+        "settings.set" => settings_set(c),
+        "settings.add" => settings_add(c),
+        "settings.remove" => settings_remove(c),
+        "settings.trust" => settings_trust(c),
+        "settings.pin" => settings_pin(c),
+        "reload" => reload(c),
+        "context.items" => context_items(c),
+        "context.item" => context_item(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this harness has no method {other:?}"),
@@ -446,7 +459,14 @@ fn session_start(c: &Call) -> Res {
         .map(|t| u32::try_from(t).map_err(|_| err(ErrorKind::BadParams, "`task` is too large")))
         .transpose()?;
     check_claude(c, &ws)?;
-    let id = sessions::start_in(&ws, model, task).map_err(internal)?;
+    let mode = c
+        .opt_str("mode")?
+        .map(|m| {
+            harness_core::modes::Mode::parse(m)
+                .ok_or_else(|| err(ErrorKind::BadParams, "`mode` is auto, chat or code"))
+        })
+        .transpose()?;
+    let id = sessions::start_in(&ws, model, task, mode).map_err(internal)?;
     Ok(json!({ "id": id }))
 }
 
@@ -541,7 +561,16 @@ fn session_send(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
-    paths.send_as(text, c.opt_str("cid")?).map_err(internal)?;
+    let opts: harness_core::modes::SendOpts =
+        serde_json::from_value(c.params.clone()).map_err(|e| {
+            err(
+                ErrorKind::BadParams,
+                format!("mode, profile, web or mcp: {e}"),
+            )
+        })?;
+    paths
+        .send_routed(text, c.opt_str("cid")?, &opts)
+        .map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -774,4 +803,142 @@ fn ws_watch(c: &Call) -> Res {
             Err(_) => return Ok(json!({ "end": "closed" })),
         }
     }
+}
+
+// ---- planning, settings, reload and context: the same functions a local folder uses ----
+
+fn plan(c: &Call) -> Res {
+    use harness_core::api::PlanInput;
+    let ws = c.ws()?;
+    let input = if let Some(turns) = c.params.get("turns").and_then(Value::as_array) {
+        PlanInput::Chat(
+            turns
+                .iter()
+                .map(|t| {
+                    (
+                        t["user"].as_bool().unwrap_or(false),
+                        t["text"].as_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        PlanInput::Request(c.str("request")?.to_string())
+    };
+    if matches!(&input, PlanInput::Request(r) if r.trim().is_empty())
+        || matches!(&input, PlanInput::Chat(t) if t.is_empty())
+    {
+        return Err(err(ErrorKind::BadParams, "there is nothing to plan"));
+    }
+    check_claude(c, &ws)?;
+    context::expose_binary_on_path().map_err(internal)?;
+    let out = harness_core::api::plan(&ws, &input, c.opt_str("tier")?).map_err(internal)?;
+    serde_json::to_value(out).map_err(internal)
+}
+
+fn settings_get(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let mut s = harness_core::settings::read(&ws).map_err(internal)?;
+    s.host_signed_in = if needs_claude(&ws) {
+        let info = claude_info(Some(&ws));
+        info.version
+            .as_ref()
+            .and_then(|_| c.shared.signed_in(&info))
+    } else {
+        None
+    };
+    serde_json::to_value(s).map_err(internal)
+}
+
+fn settings_set(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let value = c.params.get("value").cloned().unwrap_or(Value::Null);
+    let message = harness_core::settings::set(&ws, c.str("key")?, &value).map_err(internal)?;
+    Ok(json!({ "message": message }))
+}
+
+fn settings_add(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let message =
+        harness_core::settings::add(&ws, c.str("section")?, c.str("text")?).map_err(internal)?;
+    Ok(json!({ "message": message }))
+}
+
+fn settings_remove(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let message =
+        harness_core::settings::remove(&ws, c.str("section")?, c.str("key")?).map_err(internal)?;
+    Ok(json!({ "message": message }))
+}
+
+fn settings_trust(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let seen: Option<std::collections::BTreeMap<String, String>> = match c.params.get("seen") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|_| err(ErrorKind::BadParams, "`seen` maps file names to hashes"))?,
+        ),
+    };
+    let message = harness_core::settings::trust(&ws, seen.as_ref()).map_err(internal)?;
+    Ok(json!({ "message": message }))
+}
+
+fn settings_pin(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let message = harness_core::settings::pin(&ws, c.str("family")?, c.flag("pin", true))
+        .map_err(internal)?;
+    Ok(json!({ "message": message }))
+}
+
+/// Re-read the items against what this connection last saw; sessions that must restart to use a
+/// change are told so (the host's holder restarts with `--resume` at its next message).
+fn reload(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let names: Vec<String> = c
+        .params
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let items = harness_core::settings::parse_items(&names)
+        .map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    let report = {
+        let mut all = c.shared.reloaders.lock().unwrap();
+        if !all.contains_key(&ws.root) {
+            let rl = harness_core::reload::Reloadable::load(&ws).map_err(internal)?;
+            all.insert(ws.root.clone(), rl);
+        }
+        all.get_mut(&ws.root)
+            .expect("inserted above")
+            .reload(&items)
+            .map_err(internal)?
+    };
+    if report.restart {
+        for st in detached::list(&ws)
+            .into_iter()
+            .filter(|s| !s.status.is_over())
+        {
+            if let Ok(p) = Paths::new(&ws, &st.id) {
+                let _ = p.command("reload");
+            }
+        }
+    }
+    serde_json::to_value(harness_core::settings::ReloadReport::from(&report)).map_err(internal)
+}
+
+fn context_items(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let items = harness_core::settings::context_items(&ws).map_err(internal)?;
+    Ok(json!({ "items": items }))
+}
+
+fn context_item(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let text = harness_core::settings::context_item(&ws, c.str("name")?).map_err(internal)?;
+    Ok(json!({ "text": text }))
 }

@@ -130,6 +130,25 @@ struct SpecKey {
 }
 
 impl Reloadable {
+    /// A setup with the built-in defaults and no folder behind it: what a front end holds for a
+    /// workspace on another computer, whose real settings are read over the connection. Nothing
+    /// here is read from `ws` and `reload` is never called on it.
+    pub fn defaults(ws: &Workspace) -> Self {
+        let config = Config::default();
+        Self {
+            ws: ws.clone(),
+            setup: Setup {
+                models: crate::models::Models::new(&config),
+                config,
+                system_prompt: String::new(),
+                agents: Vec::new(),
+                ext: crate::ext::Extensions::none(),
+                gates: crate::trust::Gates::take(ws),
+            },
+            snapshots: BTreeMap::new(),
+        }
+    }
+
     pub fn load(ws: &Workspace) -> Result<Self> {
         let setup = Setup::load(ws)?;
         let mut me = Self {

@@ -96,6 +96,13 @@ pub const CMDS: &[CmdDef] = &[
     ),
     d(Cmd::ToggleDetails, Ribbon::View, 2, "Details", "Ctrl+D"),
     d(Cmd::CycleMode, Ribbon::View, 3, "Next chat mode", "Alt+M"),
+    d(
+        Cmd::CycleTier,
+        Ribbon::View,
+        3,
+        "Workflow for the next Code request",
+        "Alt+W",
+    ),
     d(Cmd::ToggleModels, Ribbon::View, 2, "Show model choices", ""),
     d(
         Cmd::Section(Section::Memory),

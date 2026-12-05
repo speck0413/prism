@@ -16,6 +16,9 @@ use std::thread;
 #[derive(Debug)]
 pub enum Cmd {
     Send(String),
+    /// A message with routing options for a session that routes on another machine; sessions
+    /// that run here treat it as a plain `Send`.
+    SendRouted(String, crate::modes::SendOpts),
     Interrupt,
     Close,
 }
@@ -39,6 +42,24 @@ impl SessionControl {
     pub fn send(&self, text: &str) -> Result<Delivery> {
         let was_busy = self.busy.swap(true, Ordering::SeqCst);
         if self.tx.send(Cmd::Send(text.to_string())).is_err() {
+            self.busy.store(false, Ordering::SeqCst);
+            return Err(anyhow!("session is closed"));
+        }
+        Ok(if was_busy {
+            Delivery::Queued
+        } else {
+            Delivery::Started
+        })
+    }
+
+    /// [`send`](Self::send) with options the host routes by (remote sessions only).
+    pub fn send_routed(&self, text: &str, opts: crate::modes::SendOpts) -> Result<Delivery> {
+        let was_busy = self.busy.swap(true, Ordering::SeqCst);
+        if self
+            .tx
+            .send(Cmd::SendRouted(text.to_string(), opts))
+            .is_err()
+        {
             self.busy.store(false, Ordering::SeqCst);
             return Err(anyhow!("session is closed"));
         }
@@ -197,7 +218,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 return;
             }
             match mrx.recv() {
-                Ok(Msg::Cmd(Cmd::Send(t))) => queue.push(t),
+                Ok(Msg::Cmd(Cmd::Send(t) | Cmd::SendRouted(t, _))) => queue.push(t),
                 Ok(Msg::Cmd(Cmd::Interrupt)) => queue.clear(),
                 Ok(Msg::Cmd(Cmd::Close)) => closing = true,
                 Ok(Msg::Event(e)) => {

@@ -20,7 +20,8 @@ e2e_list = "npx playwright test --list"   # must exit 0 in red: the tests are fo
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; green and red-team may not change them
 ui = "harness ui-check"          # extra check on tasks marked ui: true (web projects); delete the line to turn the gate off
 
-[flow]                           # model overrides for two workflow roles, and the benchmark-only auto_approve
+[flow]                           # the workflow tier new tasks get, model overrides for two workflow roles, and the benchmark-only auto_approve
+tier = "auto"                    # auto = the planner picks per task | quick | standard | full (`harness plan --flow` wins)
 red_model = ""                   # the tdd-red role (writes the failing test)
 redteam_model = ""               # the red-team and milestone-red-team roles
 auto_approve = false             # UNSAFE, for unattended benchmark runs only: human states pass without a human

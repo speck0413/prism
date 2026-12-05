@@ -18,6 +18,23 @@ pub struct Planned {
     pub added: Vec<Task>,
 }
 
+/// The tiers the planner can force, besides `auto`.
+pub const TIERS: [&str; 4] = ["auto", "quick", "standard", "full"];
+
+/// The tier a plan uses: an explicit choice (a flag, one request's override) wins over `[flow]
+/// tier`; anything unknown counts as `auto`.
+pub fn tier(config: &crate::config::Config, chosen: Option<&str>) -> String {
+    let t = chosen
+        .unwrap_or(&config.flow.tier)
+        .trim()
+        .to_ascii_lowercase();
+    if TIERS.contains(&t.as_str()) {
+        t
+    } else {
+        "auto".into()
+    }
+}
+
 /// Run the planner on `request`. `flow` is `auto` (the planner picks each task's tier) or a
 /// workflow name that is forced on every task it adds.
 pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<Planned> {

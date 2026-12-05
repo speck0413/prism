@@ -8,6 +8,7 @@
 
 mod common;
 use common::*;
+use egui_kittest::kittest::Queryable;
 use harness_core::client::SshTransport;
 use harness_core::remote::{Remote, Retry};
 use std::path::PathBuf;
@@ -245,4 +246,212 @@ fn problems_connecting_are_said_in_words_with_what_to_do() {
     });
     assert!(has(&h2, "Copy the command"));
     shot(&mut h2, "70-connect-no-harness");
+}
+
+// ---------------------------------------------------------------- parity with a local workspace
+
+/// What the host's router says for its nth one-shot call (the fake puts the file into JSON).
+fn router_says(s: &Setup, call: u32, kind: &str) {
+    std::fs::write(
+        s.env.path(&format!("t/reply.{call}")),
+        format!("MODEL: haiku\\nKIND: {kind}"),
+    )
+    .unwrap();
+}
+
+/// What the host's nth one-shot call does in the project (the planner adds tasks this way).
+fn host_does(s: &Setup, call: u32, script: &str) {
+    std::fs::write(s.env.path(&format!("t/hook.{call}")), script).unwrap();
+}
+
+fn host_file(s: &Setup, name: &str) -> String {
+    std::fs::read_to_string(s.host.proj().join(".harness").join(name)).unwrap_or_default()
+}
+
+fn say(h: &mut H, text: &str) {
+    type_into(h, "Message", text);
+    click(h, "Send");
+    wait_until(h, "the echo", |h| has(h, &format!("echo {text}")));
+    wait_until(h, "the turn to end", |h| {
+        !has(
+            h,
+            "Claude is working. What you send is read at the next step.",
+        )
+    });
+}
+
+#[test]
+fn a_remote_chat_has_modes_and_the_host_routes_each_message() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    assert!(has(&h, "Auto mode") && has(&h, "Chat mode") && has(&h, "Code mode"));
+
+    // Auto: the host's router says it is a question; the status says what Auto picked.
+    router_says(&s, 1, "ask");
+    say(&mut h, "what is a mutex");
+    wait_until(&mut h, "the mode in the status bar", |h| {
+        h.state().status_text().contains("Mode: Auto › Chat")
+    });
+    shot_both(&mut h, "100-remote-modes-auto-chat");
+
+    // Auto, a request to build: an offer instead of an answer, and nothing for claude to do.
+    router_says(&s, 2, "build");
+    type_into(&mut h, "Message", "add a login page");
+    click(&mut h, "Send");
+    wait_until(&mut h, "the offer", |h| {
+        has(h, "Make this a task") && has(h, "Just answer")
+    });
+    shot(&mut h, "101-remote-offer");
+    let id = s.host.session_id().unwrap();
+    assert_eq!(s.host.texts(&id), ["echo what is a mutex"]);
+    // "Just answer" sends the same message on the ask profile.
+    click(&mut h, "Just answer");
+    wait_until(&mut h, "the answer", |h| has(h, "echo add a login page"));
+
+    // Chat mode never makes tasks, even for a request to build.
+    click(&mut h, "Chat mode");
+    router_says(&s, 3, "build");
+    say(&mut h, "add a logout page");
+    wait_until(&mut h, "Chat", |h| {
+        h.state().status_text().contains("Mode: Chat")
+    });
+}
+
+#[test]
+fn code_mode_on_a_remote_workspace_makes_tasks_on_the_host_live_with_the_chosen_workflow() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    click(&mut h, "Code mode");
+    wait_until(&mut h, "the workflow choice", |h| {
+        has(h, "Workflow for this request: Quick")
+    });
+    // The configured workflow is the default; one request can pick another.
+    click(&mut h, "Workflow for this request: Quick");
+    shot_both(&mut h, "102-remote-code-mode-workflow");
+
+    host_does(
+        &s,
+        1,
+        "harness task add 'Login page'; harness task add 'Logout'",
+    );
+    type_into(&mut h, "Message", "add login and logout");
+    click(&mut h, "Send");
+    wait_until(&mut h, "the planner's result", |h| {
+        has(h, "Open on the Board") || has(h, "Added 2 tasks")
+    });
+    shot(&mut h, "103-remote-planned");
+    // They are on the host, with the workflow picked for this request, and the board shows them.
+    let prompt = std::fs::read_to_string(s.env.path("t/prompt.1")).unwrap();
+    assert!(
+        prompt.contains("quick") && prompt.contains("add login and logout"),
+        "{prompt}"
+    );
+    click(&mut h, "Board");
+    wait_until(&mut h, "the live cards", |h| {
+        has(h, "Task 1: Login page, To do") && has(h, "Task 2: Logout, To do")
+    });
+    for f in std::fs::read_dir(s.host.proj().join(".harness/tasks"))
+        .unwrap()
+        .flatten()
+    {
+        let text = std::fs::read_to_string(f.path()).unwrap();
+        assert!(text.contains("workflow: quick"), "{text}");
+    }
+    // The override was for that request only: the next one is back on the configured workflow.
+    click(&mut h, "Chat");
+    wait_until(&mut h, "back to the configured workflow", |h| {
+        has(h, "Workflow for this request: Auto")
+    });
+}
+
+#[test]
+fn make_this_a_task_on_a_remote_chat_plans_on_the_host() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    click(&mut h, "Chat mode");
+    router_says(&s, 1, "ask");
+    say(&mut h, "we need dark mode");
+    wait_until(&mut h, "the button", |h| has(h, "Make this a task"));
+    host_does(&s, 2, "harness task add 'Dark mode'");
+    click(&mut h, "Make this a task");
+    click(&mut h, "Board");
+    wait_until(&mut h, "the task appears live", |h| {
+        has(h, "Task 1: Dark mode, To do")
+    });
+    // The chat was framed by the host's own template, with what was said.
+    let prompt = std::fs::read_to_string(s.env.path("t/prompt.2")).unwrap();
+    assert!(prompt.contains("we need dark mode"), "{prompt}");
+}
+
+#[test]
+fn remote_settings_change_the_host_and_every_ribbon_command_is_there() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    // The ribbon: Settings, Reload and Add context are all there and work.
+    assert!(has(&h, "Settings tab") || has(&h, "Settings"));
+    click(&mut h, "Settings");
+    wait_until(&mut h, "settings", |h| has(h, "Memory section"));
+    shot(&mut h, "104-remote-settings");
+
+    // Memory is the host's.
+    type_into(&mut h, "New memory", "we use tabs");
+    click(&mut h, "Remember this");
+    wait_until(&mut h, "listed", |h| has(h, "we use tabs"));
+    assert!(host_file(&s, "memory.md").contains("we use tabs"));
+
+    // The workflow row: always there, not behind the models toggle.
+    click(&mut h, "Options section");
+    wait_until(&mut h, "the workflow row", |h| {
+        has(h, "Workflow: Full review")
+    });
+    assert!(
+        !has(&h, "Models section"),
+        "models stay hidden until asked for"
+    );
+    click(&mut h, "Workflow: Full review");
+    wait_until(&mut h, "saved", |h| {
+        has(h, "Full review: tests, review, approval.")
+    });
+    assert!(host_file(&s, "harness.toml").contains("tier = \"full\""));
+    shot(&mut h, "105-remote-settings-workflow");
+
+    // An extension: its code hash is shown and trusting is an explicit act.
+    click(&mut h, "Extensions section");
+    type_into(&mut h, "Extension name", "hello");
+    click(&mut h, "Add extension");
+    wait_until(&mut h, "listed", |h| has(h, "Not trusted yet"));
+    assert!(has_text_starting(&h, "code "));
+    shot(&mut h, "106-remote-extension-trust");
+    click(&mut h, "Trust extensions");
+    wait_until(&mut h, "trusted", |h| has(h, "Extensions are trusted"));
+
+    // Reload on the host: a change made there is found.
+    std::fs::write(
+        s.host.proj().join(".harness/memory.md"),
+        "- changed on the host\n",
+    )
+    .unwrap();
+    click(&mut h, "Home");
+    click(&mut h, "Reload everything");
+    wait_until(&mut h, "the reload", |h| {
+        h.state()
+            .log_lines()
+            .iter()
+            .any(|l| l.starts_with("reloaded memory"))
+    });
+    shot(&mut h, "107-remote-reloaded");
+
+    // Add context lists the host's items.
+    click(&mut h, "Chat");
+    click(&mut h, "Add context…");
+    wait_until(&mut h, "the host's items", |h| has(h, "memory"));
+    shot(&mut h, "108-remote-add-context");
+}
+
+fn has_text_starting(h: &H, prefix: &str) -> bool {
+    h.query_all_by_label_contains(prefix).next().is_some()
 }

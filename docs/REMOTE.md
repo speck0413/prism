@@ -90,10 +90,10 @@ The workspace is the nearest directory at or above it that has `.harness/`.
 | `init` | `path` | `{created:[...], already_initialised}` |
 | `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...) |
 | `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers}]}`, newest first; `viewers` is how many attach streams look at the session now |
-| `session.start` | `path`, `model`?, `task`? | `{id}` (a detached holder; needs claude installed and signed in) |
+| `session.start` | `path`, `model`?, `task`?, `mode`? (`auto`, `chat`, `code`) | `{id}` (a detached holder; needs claude installed and signed in). With a `mode` the holder routes every message like a chat on this machine does |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
-| `session.send` | `path`, `id`, `text`, `cid`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
+| `session.send` | `path`, `id`, `text`, `cid`?, `mode`?, `profile`? (`ask`, `research`, `build`), `web`?, `mcp`?, `tier`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
 | `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached harness command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
@@ -109,11 +109,29 @@ The workspace is the nearest directory at or above it that has `.harness/`.
 | `actions.note` | `path`, `id`, `text` | `{delivery}`: `{delivery:"session",session}` (sent to the running agent) or `{delivery:"pending"}` (read at the next run) |
 | `actions.run` | `path`, `id` | `{log}`: starts `flow run <id>` detached |
 | `check_log` | `path`, `id` | `{log}`: `{path,text}` of the task's newest check log, or `null` |
+| `plan` | `path`, `request` or `turns` (`[{user, text}]`, framed by the host's template), `tier`? | `{added:[{id,title,state}], text}`: runs the planner on the host; the tasks also arrive through `ws.watch` |
+| `settings.get` | `path` | harness.toml as data (`config`), `show_models`, `model`, `flow_tier`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
+| `settings.set` | `path`, `key` (`show_models`, `flow.tier`, `model`), `value` | `{message}` |
+| `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `workflows`, `memory`), `text` / `key` | `{message}` |
+| `settings.trust` | `path`, `seen`? (file name to hash) | `{message}`: trusts the extensions, refused if the code is not what `seen` says was shown |
+| `settings.pin` | `path`, `family` (or `role:NAME`), `pin` | `{message}` |
+| `reload` | `path`, `items`? (none: all) | `{changes:[[item,what]], unchanged, restart, reasons, warnings}` against what this connection last saw; sessions that must restart are told to |
+| `context.items`, `context.item` | `path`, `name` | `{items:[{name,description}]}`; `{text}` (wrapped for a message) |
 | `ws.watch` | `path` | streams `ws.event` notifications (`{stream, event}`, the same events the local UIs get from `events::watch`: `task_changed`, `thread_appended`, `dispatch_recorded`, `reload_needed`, `context_changed`); ends when the connection closes |
 
 `hello` runs `claude --version` to resolve claude and, unless `signin` is false, `claude auth
 status` for `loggedIn`: `true`, `false`, or `null` when it could not be asked. Only that flag is read
 from the account. A `protocol` other than this build's is refused with `version`.
+
+### Modes, tasks and settings on a host
+A remote workspace works like a local one. `session.send` carries the chat mode and, when the
+client already knows it, a profile; the holder routes on the host (its router, catalogue and
+auth), starts or restarts the session on the profile with `--resume` only when the profile
+differs, and says what it did with `routed` events (`ask`, `research`, `plan`, `suggest`) and,
+for the planner, a `planned` event. `plan` is also a call of its own ("Make this a task"). Both UIs'
+Settings, Reload and Add context use `settings.*`, `reload` and `context.*` through the same
+`Workspace` trait a local folder implements. Only sign-in is per host: it is shown, never asked
+for, from a remote workspace.
 
 ### Streaming
 A streaming request gets notifications that carry `stream`, the request's `id`, and then its normal

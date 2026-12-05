@@ -3,7 +3,7 @@
 //! the sidebar, the main area, the detail panel, the bottom panel and the icon-first status bar.
 //! On a phone it is an app bar and a bottom bar instead.
 
-use crate::app::{App, Drawer, Main, Palette, Ribbon, SignIn, Stage};
+use crate::app::{App, Drawer, Main, Palette, Ribbon, Stage};
 use crate::commands::{Cmd, Spec};
 use crate::icons::{self, Icon};
 use crate::status;
@@ -173,7 +173,7 @@ impl App {
                 if ribbon_tab(ui, label, self.ribbon == *tab, false, t).clicked() {
                     self.ribbon = *tab;
                     self.ribbon_collapsed = false;
-                    if *tab == Ribbon::Settings && self.ws.is_some() && !self.is_remote() {
+                    if *tab == Ribbon::Settings && self.ws.is_some() {
                         self.show_main(Main::Settings);
                     }
                     if *tab != Ribbon::Settings && self.main == Main::Settings {
@@ -1313,6 +1313,24 @@ impl App {
                 }
                 let _ = r.on_hover_text(txt);
             }
+            // Sign-in is per computer: a remote workspace shows the host's state, and asks for
+            // nothing here.
+            if let (Some(host), Some(ok)) = (
+                self.api().and_then(|a| a.host()),
+                self.setup.data.as_ref().and_then(|d| d.host_signed_in),
+            ) {
+                let (ic, col, txt) = if ok {
+                    (Icon::CheckCircle, t.ok.fg, format!("Signed in on {host}"))
+                } else {
+                    (
+                        Icon::Person,
+                        t.error.fg,
+                        format!("Not signed in on {host}. Sign in there."),
+                    )
+                };
+                let _ = bar_item(ui, ic, if ok { "" } else { "Not signed in" }, col, t, false)
+                    .on_hover_text(txt);
+            }
             if !self.hints.is_empty() {
                 let n = self.hints.len();
                 if bar_item(
@@ -1368,9 +1386,6 @@ impl App {
                 }
                 // The mode: an icon, the word, and what Auto picked for the last message.
                 // (This row runs right to left, so the parts go in last first.)
-                if self.is_remote() {
-                    return;
-                }
                 let text = self.chat.mode_text();
                 let tip = harness_core::words::mode_tip(self.chat.mode, self.chat.last_route);
                 let picked = self
@@ -1668,10 +1683,7 @@ impl App {
     }
 
     pub(crate) fn sign_in_visible(&self) -> bool {
-        self.ws.is_some()
-            && (self.stage() == Stage::SignIn
-                || (self.sign_in_open && !matches!(self.sign_in, SignIn::Idle))
-                || self.sign_in_open)
+        self.ws.is_some() && (self.stage() == Stage::SignIn || self.sign_in_open)
     }
 
     fn shell_overlays(&mut self, ctx: &Context) {

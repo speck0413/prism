@@ -16,7 +16,9 @@ use crate::dashboard::Summary;
 use crate::engine::DispatchRecord;
 use crate::events::WsEvent;
 use crate::ext::Extensions;
+use crate::reload::Reloadable;
 use crate::session::SessionControl;
+use crate::settings::{self, ContextItem, ReloadReport, Settings};
 use crate::stream::Event;
 use crate::thread::{self, Delivery};
 use crate::workspace::Workspace as Folder;
@@ -24,6 +26,7 @@ use crate::{actions, board, conversation, detached, tasks};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -46,6 +49,9 @@ pub struct SessionRow {
     /// How many viewers are attached to it now.
     #[serde(default)]
     pub viewers: u32,
+    /// The chat mode of a session that routes its messages (`auto`, `chat`, `code`).
+    #[serde(default)]
+    pub mode: String,
 }
 
 impl SessionRow {
@@ -69,8 +75,50 @@ pub fn session_rows(ws: &Folder) -> Vec<SessionRow> {
             model: s.model,
             task: s.task,
             viewers: s.viewers,
+            mode: s.mode,
         })
         .collect()
+}
+
+/// What the planner is asked: a request as it is, or a chat for the host to frame as the
+/// request (the host's own templates say how).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanInput {
+    Request(String),
+    /// `(from the person, text)` per turn, oldest first.
+    Chat(Vec<(bool, String)>),
+}
+
+/// What the planner did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanOutcome {
+    pub added: Vec<TaskRef>,
+    #[serde(default)]
+    pub text: String,
+}
+
+/// Run the planner in a folder on this machine. `tier`: `auto`, `quick`, `standard` or `full`
+/// for this request, else `[flow] tier`.
+pub fn plan(ws: &Folder, input: &PlanInput, tier: Option<&str>) -> Result<PlanOutcome> {
+    let setup = crate::setup::Setup::load(ws)?;
+    let request = match input {
+        PlanInput::Request(r) => r.clone(),
+        PlanInput::Chat(turns) => crate::modes::handoff_request(ws, turns),
+    };
+    let flow = crate::planner::tier(&setup.config, tier);
+    let planned = crate::planner::plan(ws, &setup, &request, &flow)?;
+    Ok(PlanOutcome {
+        added: planned
+            .added
+            .into_iter()
+            .map(|t| TaskRef {
+                id: t.id,
+                title: t.title,
+                state: t.state,
+            })
+            .collect(),
+        text: planned.text,
+    })
 }
 
 /// What a person can do to a task.
@@ -265,6 +313,8 @@ pub struct Attached {
     pub control: SessionControl,
     pub events: Receiver<Event>,
     pub model: String,
+    /// The mode the session was left in, when it routes its messages.
+    pub mode: Option<crate::modes::Mode>,
 }
 
 /// A workspace, wherever it is.
@@ -305,6 +355,26 @@ pub trait Workspace: Send + Sync {
     fn watch(&self) -> Receiver<WsEvent>;
 
     fn sessions(&self) -> Result<Vec<SessionRow>>;
+
+    /// Ask the planner to split a request (or a chat) into tasks. The tasks also show up through
+    /// [`watch`](Self::watch). `tier` is the workflow for this request only.
+    fn plan(&self, input: &PlanInput, tier: Option<&str>) -> Result<PlanOutcome>;
+    /// The settings views' data and the changes they make; the same on both kinds of workspace.
+    fn settings(&self) -> Result<Settings>;
+    fn settings_set(&self, key: &str, value: &Value) -> Result<String>;
+    fn settings_add(&self, section: &str, text: &str) -> Result<String>;
+    fn settings_remove(&self, section: &str, key: &str) -> Result<String>;
+    /// Trust the extensions; `seen` is the code the person looked at (name to hash).
+    fn settings_trust(&self, seen: Option<&BTreeMap<String, String>>) -> Result<String>;
+    fn settings_pin(&self, family: &str, pin: bool) -> Result<String>;
+    /// Re-read workspace items (names; none: all) and say what changed.
+    fn reload(&self, items: &[String]) -> Result<ReloadReport>;
+    /// Take what later reloads compare against (a reload then says what changed since now).
+    fn prepare_reload(&self) {}
+    /// What can be added to a message, and one item's text ready to add.
+    fn context_items(&self) -> Result<Vec<ContextItem>>;
+    fn context_item(&self, name: &str) -> Result<String>;
+
     /// Attach to the newest running detached session, or start one, replaying its events from the
     /// start. Only a remote workspace chats this way; a local one runs its chat in-process.
     fn chat(&self, _model: Option<&str>) -> Result<Attached> {
@@ -313,6 +383,10 @@ pub trait Workspace: Send + Sync {
     /// Attach to the newest running detached session if there is one (never starts one).
     fn attach_active(&self) -> Result<Option<Attached>> {
         Ok(None)
+    }
+    /// Start a session of its own: the ones running are stopped first (remote workspaces).
+    fn chat_fresh(&self, _model: Option<&str>) -> Result<Attached> {
+        bail!("this workspace chats in-process")
     }
     /// End a detached session.
     fn stop_session(&self, _id: &str) -> Result<String> {
@@ -347,12 +421,17 @@ pub trait Workspace: Send + Sync {
 #[derive(Clone)]
 pub struct LocalWorkspace {
     pub ws: Folder,
+    /// What `reload` compares against; loaded by the first reload.
+    reloader: Arc<std::sync::Mutex<Option<Reloadable>>>,
 }
 
 impl LocalWorkspace {
     /// The folder as a shareable `Workspace`.
     pub fn shared(ws: Folder) -> Arc<dyn Workspace> {
-        Arc::new(Self { ws })
+        Arc::new(Self {
+            ws,
+            reloader: Arc::default(),
+        })
     }
 }
 
@@ -425,6 +504,59 @@ impl Workspace for LocalWorkspace {
 
     fn sessions(&self) -> Result<Vec<SessionRow>> {
         Ok(session_rows(&self.ws))
+    }
+
+    fn plan(&self, input: &PlanInput, tier: Option<&str>) -> Result<PlanOutcome> {
+        plan(&self.ws, input, tier)
+    }
+
+    fn settings(&self) -> Result<Settings> {
+        settings::read(&self.ws)
+    }
+
+    fn settings_set(&self, key: &str, value: &Value) -> Result<String> {
+        settings::set(&self.ws, key, value)
+    }
+
+    fn settings_add(&self, section: &str, text: &str) -> Result<String> {
+        settings::add(&self.ws, section, text)
+    }
+
+    fn settings_remove(&self, section: &str, key: &str) -> Result<String> {
+        settings::remove(&self.ws, section, key)
+    }
+
+    fn settings_trust(&self, seen: Option<&BTreeMap<String, String>>) -> Result<String> {
+        settings::trust(&self.ws, seen)
+    }
+
+    fn settings_pin(&self, family: &str, pin: bool) -> Result<String> {
+        settings::pin(&self.ws, family, pin)
+    }
+
+    fn reload(&self, items: &[String]) -> Result<ReloadReport> {
+        let items = settings::parse_items(items)?;
+        let mut rl = self.reloader.lock().unwrap_or_else(|e| e.into_inner());
+        if rl.is_none() {
+            *rl = Some(Reloadable::load(&self.ws)?);
+        }
+        let r = rl.as_mut().expect("loaded above").reload(&items)?;
+        Ok((&r).into())
+    }
+
+    fn prepare_reload(&self) {
+        let mut rl = self.reloader.lock().unwrap_or_else(|e| e.into_inner());
+        if rl.is_none() {
+            *rl = Reloadable::load(&self.ws).ok();
+        }
+    }
+
+    fn context_items(&self) -> Result<Vec<ContextItem>> {
+        settings::context_items(&self.ws)
+    }
+
+    fn context_item(&self, name: &str) -> Result<String> {
+        settings::context_item(&self.ws, name)
     }
 }
 

@@ -31,7 +31,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         // A dropped handle ends the channel, which counts as close.
         while let Ok(cmd) = wiring.cmds.recv() {
             match cmd {
-                Cmd::Send(text) => session.send(&text),
+                Cmd::Send(text) | Cmd::SendRouted(text, _) => session.send(&text),
                 Cmd::Interrupt => session.interrupt(),
                 Cmd::Close => break,
             }

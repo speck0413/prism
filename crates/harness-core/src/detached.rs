@@ -65,6 +65,10 @@ pub struct State {
     /// How many attached viewers (rpc `session.attach` streams) look at the session now.
     #[serde(default)]
     pub viewers: u32,
+    /// The chat mode (`auto`, `chat`, `code`) of a session that routes its messages; empty for
+    /// one that does not.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
 }
 
 impl State {
@@ -81,6 +85,7 @@ impl State {
             heartbeat: t,
             task: None,
             viewers: 0,
+            mode: String::new(),
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.
@@ -161,6 +166,31 @@ impl Paths {
     /// Append one user message to the inbox.
     pub fn send(&self, text: &str) -> Result<()> {
         self.send_as(text, None)
+    }
+
+    /// [`send_as`](Self::send_as) with routing options for the holder.
+    pub fn send_routed(
+        &self,
+        text: &str,
+        cid: Option<&str>,
+        opts: &crate::modes::SendOpts,
+    ) -> Result<()> {
+        if !opts.routed() && opts.mcp.is_empty() {
+            return self.send_as(text, cid);
+        }
+        if let Some(cid) = cid {
+            let seen = fs::read_to_string(self.inbox())
+                .is_ok_and(|t| t.lines().any(|l| inbox_cid(l).is_some_and(|c| c == cid)));
+            if seen {
+                return Ok(());
+            }
+        }
+        let mut line = serde_json::to_value(opts)?;
+        line["text"] = text.into();
+        if let Some(cid) = cid {
+            line["cid"] = cid.into();
+        }
+        append_line(&self.inbox(), &line.to_string())
     }
 
     /// Append a user message with the sender's own id (`cid`). A message whose `cid` is already
@@ -322,6 +352,11 @@ pub fn inbox_text(line: &str) -> String {
         .ok()
         .and_then(|v| v.get("text").and_then(|t| t.as_str().map(String::from)))
         .unwrap_or_else(|| line.to_string())
+}
+
+/// The routing options of an inbox line (none for a bare or plain one).
+pub fn inbox_opts(line: &str) -> crate::modes::SendOpts {
+    serde_json::from_str(line).unwrap_or_default()
 }
 
 /// The sender's id of an inbox line, when it has one.
