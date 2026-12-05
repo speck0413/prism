@@ -144,6 +144,37 @@ underneath.
 Tests (`cargo test -p harness-egui`) drive the real app with `egui_kittest` against a fake `claude`
 and write one PNG per step to `target/egui-shots/` (software Vulkan, lavapipe, is enough).
 
+## Install
+
+Download from the GitHub Releases page; every release lists `SHA256SUMS`.
+
+**Windows**
+- `harness-VERSION-windows-x86_64-setup-user.exe` installs for the current user only: no admin
+  rights, files in `%LOCALAPPDATA%\Programs\harness`, added to your user PATH.
+- `harness-VERSION-windows-x86_64-setup-all-users.exe` needs admin (UAC prompt), installs to
+  `%ProgramFiles%\harness` and adds the system PATH.
+- Both put `harness.exe` and `harness-gui.exe` in place, add a Start-menu shortcut for the desktop app
+  and register an uninstaller in Settings > Apps. Open a new terminal after installing so PATH is picked up.
+- `harness-VERSION-windows-x86_64.zip` is portable: unzip anywhere and run.
+
+**macOS** (Apple Silicon `arm64` and Intel `x86_64`)
+- Open `Harness-VERSION-macos-ARCH.dmg` and drag `Harness.app` to Applications. The `harness` command
+  line tool is inside the app: `ln -s /Applications/Harness.app/Contents/MacOS/harness /usr/local/bin/harness`.
+- The builds are **unsigned and not notarised**, so Gatekeeper blocks the first launch: right-click the
+  app and choose Open, then confirm (or run `xattr -dr com.apple.quarantine /Applications/Harness.app`).
+- `harness-VERSION-macos-ARCH.tar.gz` holds both binaries for a portable install.
+
+**Linux** (x86_64)
+- Debian and Ubuntu: `sudo apt install ./harness_VERSION_amd64.deb` (installs to `/usr/bin` with a launcher entry).
+- Any distribution, no root: extract `harness-VERSION-linux-x86_64.tar.gz` and run `./install-user.sh`.
+  It installs to `~/.local/bin` and writes `~/.local/share/applications/harness.desktop`;
+  `./install-user.sh --uninstall` removes both. Make sure `~/.local/bin` is on your PATH.
+- The same archive also works portably: run `harness` and `harness-gui` straight from the folder.
+
+Packaging sources live in `packaging/`; the workflows are in `.github/workflows/` (`ci.yml` on every
+push and pull request, `release.yml` on a `v*` tag, which publishes a draft release).
+Windows CI runs the library and binary unit tests only (the integration tests use Unix shell fakes).
+
 ## Build and test
 
     cargo build
