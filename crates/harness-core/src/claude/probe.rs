@@ -98,7 +98,8 @@ pub(super) fn run_argv(
     ))
 }
 
-#[cfg(test)]
+// The recorder is a shell script, so the probe's golden test is Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod golden_tests {
     use super::*;
 

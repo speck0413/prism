@@ -20,9 +20,11 @@ mod theme;
 mod widgets;
 mod words;
 
-#[cfg(test)]
+// The TUI end-to-end tests drive a shell-script fake `claude`, so they are Unix only (the SVG
+// writer exists for them alone).
+#[cfg(all(test, unix))]
 mod svg;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 pub use app::{App, Effect};

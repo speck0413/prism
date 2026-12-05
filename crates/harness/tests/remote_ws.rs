@@ -2,6 +2,9 @@
 //! folder, answered by a pretend host through the fake ssh (see `common`), with a fake claude.
 //! Live events, chat, several viewers of one session, and a connection that drops and comes back.
 
+// Unix only: needs the fake ssh/claude shell scripts (see `common`); the one ignored real-ssh test is run by hand.
+#![cfg(unix)]
+
 mod common;
 
 use common::*;

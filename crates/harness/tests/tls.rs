@@ -2,6 +2,9 @@
 //! remote` clients, each with its own state directory (as two machines would have). The Claude CLI
 //! is a fake script (see `common`).
 
+// Unix only: every test needs the fake claude shell script and a symlinked `harness` (see `common`).
+#![cfg(unix)]
+
 mod common;
 
 use common::*;

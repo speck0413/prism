@@ -2,6 +2,9 @@
 //! flags an ask, a research and a Code (build) call start with, and what each costs in fixed
 //! overhead (measured by the overhead probe, so the numbers are the fake's).
 
+// Unix only: every test drives a shell-script fake `claude`.
+#![cfg(unix)]
+
 use harness_core::modes::{self, Kind, Mode, Saved};
 use harness_core::session;
 use harness_core::setup::{Overrides, Setup};

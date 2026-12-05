@@ -172,8 +172,9 @@ Download from the GitHub Releases page; every release lists `SHA256SUMS`.
 - The same archive also works portably: run `harness` and `harness-gui` straight from the folder.
 
 Packaging sources live in `packaging/`; the workflows are in `.github/workflows/` (`ci.yml` on every
-push and pull request, `release.yml` on a `v*` tag, which publishes a draft release).
-Windows CI runs the library and binary unit tests only (the integration tests use Unix shell fakes).
+push and pull request, `release.yml` on a `v*` tag: it first runs the same checks, then publishes a
+draft release). Windows CI runs the full suite; the tests that need Unix shell-script fakes
+(claude, ssh, scp) are `cfg(unix)`-gated.
 
 ## Build and test
 

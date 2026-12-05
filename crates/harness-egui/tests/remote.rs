@@ -3,6 +3,9 @@
 //! comes back with the queued messages intact, and two windows on one session. The remote host is
 //! a directory on this machine behind the fake ssh (see `fixtures/remote`), claude is the fake.
 
+// Unix only: needs the fake ssh/claude shell scripts (see `common`).
+#![cfg(unix)]
+
 mod common;
 use common::*;
 use harness_core::client::SshTransport;

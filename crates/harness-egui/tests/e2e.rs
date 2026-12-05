@@ -1,6 +1,9 @@
 //! End-to-end tests: the real App under egui_kittest, a fake `claude`, a temp workspace. Widgets
 //! are found by their accessible names. Each step leaves a PNG in `target/egui-shots/`.
 
+// Unix only: every test drives a shell-script fake `claude` (see `common`).
+#![cfg(unix)]
+
 mod common;
 use common::*;
 use egui_kittest::kittest::{NodeT, Queryable};

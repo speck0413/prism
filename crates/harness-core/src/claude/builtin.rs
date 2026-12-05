@@ -102,7 +102,8 @@ pub fn deny_rules(builtins: &[String], defined: &[String]) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
+// Uses the probe's shell-script recorder, so Unix only.
+#[cfg(all(test, unix))]
 mod golden_tests {
     #[test]
     fn golden_builtin_agents_probe_call() {

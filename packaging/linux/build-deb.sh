@@ -35,7 +35,7 @@ Version: $debver
 Section: devel
 Priority: optional
 Architecture: $arch
-Maintainer: harness authors <noreply@users.noreply.github.com>
+Maintainer: speck0413 <70929009+speck0413@users.noreply.github.com>
 Installed-Size: $size
 Depends: libc6 (>= 2.35), libgcc-s1
 Recommends: libgl1, libxkbcommon0, libwayland-client0, libx11-6, tmux

@@ -29,7 +29,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Harness</string>
   <key>CFBundleDisplayName</key><string>Harness</string>
-  <key>CFBundleIdentifier</key><string>io.github.harness.app</string>
+  <key>CFBundleIdentifier</key><string>io.github.speck0413.harness</string>
   <key>CFBundleExecutable</key><string>harness-gui</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$short</string>

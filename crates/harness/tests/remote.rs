@@ -1,6 +1,9 @@
 //! Detached sessions and remote development, end to end through the binary. The remote host is a
 //! directory on this machine behind a fake `ssh` (see `common`); the Claude CLI is a fake script.
 
+// Unix only: every test needs the fake ssh/scp/claude shell scripts (see `common`).
+#![cfg(unix)]
+
 mod common;
 
 use common::*;

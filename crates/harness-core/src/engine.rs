@@ -901,6 +901,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[cfg(unix)]
     const FIXTURE: &str = include_str!("../tests/fixtures/read_turn.jsonl");
 
     fn request(dir: &Path, script: &str, meta: Meta) -> ProcessSpec {
@@ -924,11 +925,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct Collected {
         events: usize,
         outcome: TurnOutcome,
     }
 
+    #[cfg(unix)]
     fn collect(req: ProcessSpec) -> Collected {
         let mut outcome = TurnOutcome::default();
         let mut events = 0;
@@ -944,12 +947,14 @@ mod tests {
         Collected { events, outcome }
     }
 
+    #[cfg(unix)]
     fn cat_fixture(dir: &Path) -> String {
         let f = dir.join("fixture.jsonl");
         std::fs::write(&f, FIXTURE).unwrap();
         format!("cat {}\n", f.display())
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_turn_streams_records_and_saves_transcript() {
         let tmp = tempfile::tempdir().unwrap();
@@ -988,6 +993,7 @@ mod tests {
         assert!(rec.transcript.ends_with(".jsonl"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn two_result_events_make_one_record_holding_the_larger_totals() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1011,6 +1017,7 @@ mod tests {
         assert_eq!(rec.duration_ms, 1250);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_later_result_without_totals_does_not_replace_the_full_ones() {
         let mut rec = Recorder::new(
@@ -1032,6 +1039,7 @@ mod tests {
         assert_eq!((held.cost_usd, held.duration_ms), (0.5, 20));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nonzero_exit_surfaces_stderr_tail_as_error_event() {
         let tmp = tempfile::tempdir().unwrap();

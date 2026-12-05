@@ -107,7 +107,7 @@ impl BoardState {
         self.menu.is_some() || self.overlay.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn card_state(&self, id: u32) -> Option<String> {
         self.board
             .as_ref()?

@@ -24,7 +24,7 @@ use ratatui::layout::Rect;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,33 +400,33 @@ impl App {
 
     // ------------------------------------------------------------ queries (tests, status)
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn view(&self) -> View {
         self.view
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn auth_known(&self) -> bool {
         self.auth_checked
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn signed_in(&self) -> Option<bool> {
         self.signed_in
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn chat_input(&self) -> String {
         self.chat.input.text()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn chat_busy(&self) -> bool {
         self.chat.busy()
     }
 
     /// The state a card is in on the board as last loaded.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn card_state(&self, id: u32) -> Option<String> {
         self.board.card_state(id)
     }
@@ -460,7 +460,7 @@ impl App {
         self.poll_link();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     /// Block until one message arrives (or `d` passes), apply it, and say whether one came.
     pub fn wait_msg(&mut self, d: Duration) -> bool {
         match self.rx.recv_timeout(d) {

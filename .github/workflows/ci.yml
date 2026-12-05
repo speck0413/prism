@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  # release.yml calls this workflow, so a tag builds only if the same checks pass on its commit.
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,11 +29,9 @@ jobs:
         include:
           - { name: linux, runner: ubuntu-22.04, test_args: "" }
           - { name: macos, runner: macos-latest, test_args: "" }
-          # Windows runs the library and binary unit tests only. The integration tests in
-          # crates/harness/tests and crates/harness-egui/tests use std::os::unix and shell-script
-          # fakes (claude, ssh, scp), so they do not compile on Windows. Windows still builds
-          # everything (build step below). See the README note and the CI report.
-          - { name: windows, runner: windows-latest, test_args: "--lib --bins" }
+          # Windows runs the full suite. The tests that need Unix shell-script fakes (claude, ssh,
+          # scp) or Unix-only std APIs are cfg(unix)-gated, so they are skipped there at compile time.
+          - { name: windows, runner: windows-latest, test_args: "" }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:

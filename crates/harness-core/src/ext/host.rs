@@ -146,6 +146,7 @@ mod tests {
         assert!(confine(t.path(), "/etc/passwd").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_pointing_out_are_rejected() {
         let t = root();
@@ -161,6 +162,7 @@ mod tests {
         assert!(!outside.path().join("new").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn exec_captures_output_and_times_out() {
         let t = root();

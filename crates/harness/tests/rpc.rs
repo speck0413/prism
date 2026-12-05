@@ -2,6 +2,9 @@
 //! the fake ssh (see `common`), which only ever receives the launch command and never a shell
 //! string. The Claude CLI is a fake script.
 
+// Unix only: every test needs the fake ssh/claude shell scripts (see `common`).
+#![cfg(unix)]
+
 mod common;
 
 use common::*;

@@ -1,5 +1,8 @@
 //! End-to-end CLI tests against a fake `claude` script.
 
+// Unix only: every test drives a shell-script fake `claude` through `Env`.
+#![cfg(unix)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};

@@ -2,6 +2,9 @@
 //! `harness serve`, a client paired with it, the same workspace APIs as over ssh, chat with a fake
 //! claude (the real one is never run), a connection that drops and comes back, and two viewers.
 
+// Unix only: needs the fake claude shell script (see `common`).
+#![cfg(unix)]
+
 mod common;
 
 use common::*;
