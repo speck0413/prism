@@ -725,7 +725,13 @@ resumed session id shared by several dispatches is divided correctly.
 Both show four views: **Chat** (streaming transcript, input, status: model, context tokens, session
 cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch table, totals by model),
 **Setup** (MCP servers, subagents, skills, workflows: list, add, remove).
-- TUI: `ratatui` + `crossterm`, `harness` with no subcommand.
+- TUI: `ratatui` + `crossterm`, `harness` with no subcommand (`crates/harness/src/tui/`). `tui::App` is the
+  seam: `on_key`/`on_mouse` and background messages (session events, `events::watch`, `claude auth status`,
+  context breakdown, advisor) go in over one channel, `draw` renders a frame; the terminal loop and the
+  end-to-end tests (fake `claude`, `TestBackend`, SVG shots in `target/tui-shots/`) drive the same methods.
+  Setup removals and workflow listing/creation come from `harness-core/src/edit.rs`. Edits to workspace
+  files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
+  Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
 - egui: `harness-gui`, separate crate so the TUI build never pulls in egui.
 
 ## Out of scope (fork or later)
