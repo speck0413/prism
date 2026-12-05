@@ -184,6 +184,7 @@ Thresholds are `[advisor]` keys in harness.toml:
 | `size-limit` | skill body, skill description, or a rules file over its limit | `skill_max_chars` (8000), `skill_description_max_chars` (200), `rules_max_factor` (3, times `[context] inline_max_chars`) |
 | `mcp-unused` | a server in mcp.json was enabled (init event) in at least N sessions with no `mcp__<server>__*` call | `mcp_unused_min_sessions` (3) |
 | `tool-output` | a tool result over N chars (`Event::ToolResult.chars`, from the transcript) | `tool_output_max_chars` (20000) |
+| `delegate` | a session made more than N tool calls, had a Read result over M chars and used no subagent (`Agent`/`Task`); only when the workspace has a subagent | `delegate_min_tool_calls` (8), `delegate_read_max_chars` (20000) |
 | `cli-drift` | the fingerprint changed by more than N tokens between CLI versions | `fingerprint_drift_tokens` (100) |
 
 Each hint names the file or setting, the numbers and the suggested change, for example
@@ -204,6 +205,7 @@ One process per turn: `claude -p <prompt>` with:
 --permission-mode <permission_mode>
 --allowedTools <allow...>                (config allow + `Bash(harness ctx load:*)`)
 --agents <json>                          (when subagents exist)
+--disallowedTools Edit(.harness/**) Write(.harness/**) [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
 --resume <session_id>                    (follow-up turns in a chat)
 ```
 This is the `claude-cli` backend; env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` is set on every process.
@@ -440,6 +442,35 @@ that belong to a particular build pipeline; the rules themselves are unchanged.
 `.harness/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.
 The same files are the roles that workflow states dispatch (their body becomes the user-message
 preamble for that state, and their `model`/`tools` override the defaults for that call).
+A file with `subagent: false` is a workflow role only and is not offered.
+
+**On by default.** `harness init` writes two subagents (never overwriting): `worker` (model `sonnet`,
+tools `Read,Edit,Write,Bash`: implement exactly the brief, smallest change, run the checks it names,
+reply in at most 10 lines) and `explorer` (model `haiku`, tools `Read,Bash`: find facts, read only,
+reply with `file:line` evidence in at most 10 lines). They have no SIGNAL line: they are not workflow
+roles. Delete both files to run without subagents; then the `Agent` tool, `--agents` and the rules below
+cost nothing.
+
+**Orchestration rules.** The default `system.md` has a `{{#subagents}} ... {{/subagents}}` block in
+`<rules>`, rendered only when at least one subagent exists (the marker lines never appear):
+split larger work into independent pieces with self-contained briefs (goal, files, checks), keep the
+main context for planning, coordinating and checking, and trust a report only after verifying its key
+claims. Cost: 318 chars (about 80 tokens) of system prompt, 1048 -> 1405 chars with the two default
+subagents and the `Agent` tool line. An existing `.harness/prompts/system.md` is never rewritten by
+`init`; copy the block in to get the rules.
+
+**Built-in types are excluded.** Claude Code offers its own subagent types (claude 2.1.333:
+`claude`, `Explore`, `general-purpose`, `Plan`, `statusline-setup`, `web-fetch`) next to `--agents`.
+The harness offers only the workspace's, so it adds `--disallowedTools "Agent(<type>)"` for every
+built-in type it did not define. Verified on 2.1.333: with those six denied, a model asked to list
+its subagent types answered only `worker` (the stream-json `init` event still lists all of them, so
+it reports what exists, not what is allowed). The list is not hardcoded: once per CLI version the
+harness starts `claude -p` with no `--agents` (env `HARNESS_PROBE=builtin-agents`), reads the `agents`
+array of the `init` event, which is sent before any model request, and stops the process (no cost).
+The result is cached in `<cache>/harness/builtin-agents.json` by version, next to the fingerprints.
+A workspace agent with a built-in's name replaces it and is not denied. If the probe fails, nothing is
+excluded and a warning is printed; the call goes ahead. Dependence on Claude Code: the `Agent(<type>)`
+rule syntax and the `agents` field of the init event.
 
 ## Tasks
 Markdown files with TOML-free YAML-ish frontmatter (`key: value` lines between `---`). IDs are

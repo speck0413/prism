@@ -12,7 +12,7 @@ use crate::stats;
 use crate::stream::Event;
 use crate::workspace::Workspace;
 use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// How many recent sessions the transcript rules read.
@@ -65,6 +65,7 @@ pub fn advise(
     size_limits(ws, config, &mut out);
     mcp_unused(ws, a, &transcripts, &mut out);
     oversized_output(ws, a, &transcripts, &mut out);
+    should_delegate(ws, a, &transcripts, &mut out);
     cli_drift(a, &mut out);
     Ok(out)
 }
@@ -432,6 +433,55 @@ fn oversized_output(ws: &Workspace, a: &AdvisorConfig, ts: &[Transcript], out: &
             ),
         ));
     }
+}
+
+/// Sessions that did long work in their own context: more than `delegate_min_tool_calls` tool
+/// calls, a Read result over `delegate_read_max_chars`, and no subagent use. Only when the
+/// workspace has a subagent to delegate to.
+fn should_delegate(ws: &Workspace, a: &AdvisorConfig, ts: &[Transcript], out: &mut Vec<Hint>) {
+    let has_subagent = crate::agents::list(ws).is_ok_and(|l| l.iter().any(|x| x.subagent));
+    if !has_subagent {
+        return;
+    }
+    let n = ts.iter().filter(|t| delegable(a, t)).count();
+    if n > 0 {
+        let s = if n == 1 { "" } else { "s" };
+        out.push(hint(
+            "delegate",
+            ".harness/agents",
+            format!(
+                "{n} recent session{s} made more than {} tool calls, read a result over {} chars and \
+                 used no subagent; consider delegating the reading and the pieces of work to subagents \
+                 so the main context stays small",
+                a.delegate_min_tool_calls, a.delegate_read_max_chars
+            ),
+        ));
+    }
+}
+
+fn delegable(a: &AdvisorConfig, t: &Transcript) -> bool {
+    let mut calls = 0;
+    let mut reads = HashSet::new();
+    let mut big_read = false;
+    for e in &t.events {
+        match e {
+            Event::ToolUse { name, id, .. } => {
+                // `Task` is the older name of the Agent tool.
+                if name == "Agent" || name == "Task" {
+                    return false;
+                }
+                calls += 1;
+                if name == "Read" {
+                    reads.insert(id.as_str());
+                }
+            }
+            Event::ToolResult { id, chars, .. } => {
+                big_read |= reads.contains(id.as_str()) && *chars > a.delegate_read_max_chars;
+            }
+            _ => {}
+        }
+    }
+    calls > a.delegate_min_tool_calls && big_read
 }
 
 fn cli_drift(a: &AdvisorConfig, out: &mut Vec<Hint>) {

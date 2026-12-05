@@ -1,7 +1,7 @@
 //! A long-lived `claude -p --input-format stream-json` process: further user messages written to
 //! its stdin are taken at the next step boundary and answered in the same turn.
 
-use super::{argv, ClaudeCli};
+use super::ClaudeCli;
 use crate::backend::SessionRequest;
 use crate::engine::{self, Live, Proc};
 use crate::session::{new_session, Cmd, SessionHandle};
@@ -62,7 +62,7 @@ impl Session {
             killed: killed.clone(),
             session_id: self.session_id.clone(),
         };
-        let process = self.cli.process(&spec, argv(&spec, true));
+        let process = self.cli.process(&spec, self.cli.argv(&spec, true));
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
         self.proc = Some((proc, killed));
         Ok(())

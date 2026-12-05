@@ -36,4 +36,6 @@ skill_description_max_chars = 200
 rules_max_factor = 3
 mcp_unused_min_sessions = 3
 tool_output_max_chars = 20000
+delegate_min_tool_calls = 8      # hint "consider delegating": more tool calls than this, no subagent used,
+delegate_read_max_chars = 20000  # and a Read result larger than this
 fingerprint_drift_tokens = 100

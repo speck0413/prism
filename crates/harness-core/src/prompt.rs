@@ -14,11 +14,13 @@ pub struct PromptParts<'a> {
     /// The rendered context section (inline rules and memory, then the manifest).
     pub context: &'a str,
     pub cwd: &'a Path,
+    /// The workspace offers subagents: `{{#subagents}}...{{/subagents}}` blocks are kept.
+    pub subagents: bool,
 }
 
 /// Fill the placeholders in `template` and drop the blank lines empty sections leave behind.
 pub fn render(template: &str, ctx: &PromptParts) -> String {
-    let mut filled = template
+    let mut filled = conditional(template, "subagents", ctx.subagents)
         .replace("{{tools}}", &tools_block(ctx.tools))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
     // A template from before `{{context}}` still gets its context, at its first old placeholder.
@@ -49,8 +51,30 @@ pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Re
         tools: &tools,
         context: &context,
         cwd: &ws.root,
+        subagents: has_agents,
     };
     Ok(render(&template, &ctx))
+}
+
+/// Keep the lines between `{{#name}}` and `{{/name}}` when `on`, else drop them; the marker lines
+/// always go.
+fn conditional(template: &str, name: &str, on: bool) -> String {
+    let (open, close) = (format!("{{{{#{name}}}}}"), format!("{{{{/{name}}}}}"));
+    let mut inside = false;
+    let mut out = Vec::new();
+    for line in template.lines() {
+        match line.trim() {
+            t if t == open => inside = true,
+            t if t == close => inside = false,
+            _ if inside && !on => {}
+            _ => out.push(line),
+        }
+    }
+    let mut text = out.join("\n");
+    if template.ends_with('\n') {
+        text.push('\n');
+    }
+    text
 }
 
 fn snippet(tool: &str) -> Option<&'static str> {
@@ -101,6 +125,7 @@ mod tests {
             tools,
             context,
             cwd: Path::new("/w"),
+            subagents: false,
         }
     }
 
@@ -125,6 +150,34 @@ mod tests {
         ] {
             assert!(out.contains(line), "{line}");
         }
+    }
+
+    #[test]
+    fn delegation_rules_render_only_with_subagents() {
+        let t = tools(&["Read"]);
+        let with = render(
+            TEMPLATE,
+            &PromptParts {
+                subagents: true,
+                ..parts(&t, "")
+            },
+        );
+        let without = render(TEMPLATE, &parts(&t, ""));
+        for line in [
+            "- For larger work, split it into independent pieces and give each to a subagent with a self-contained brief (goal, files, checks to run).",
+            "- Keep your own context for planning, coordinating and checking; do not read whole files a subagent can summarise.",
+            "- Trust a subagent's report only after verifying the key claims.",
+        ] {
+            assert!(with.contains(&format!("{line}\n")), "{line}");
+            assert!(!without.contains(line), "{line}");
+        }
+        assert!(with.contains("summarise.\n- Trust"));
+        assert!(
+            !without.contains("subagent") && !without.contains("{{"),
+            "{without}"
+        );
+        assert!(!without.contains("\n\n\n"));
+        assert!(with.find("- Trust").unwrap() < with.find("</rules>").unwrap());
     }
 
     #[test]

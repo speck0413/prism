@@ -10,6 +10,11 @@ servers, and the agent loads an item with `harness ctx load <name>` when it need
 attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
 `design:egui`) can be overridden per workspace in `.harness/design/`. See `docs/DESIGN.md`.
 
+Subagents are on by default: `harness init` writes `worker` (sonnet) and `explorer` (haiku), and the
+system prompt tells the main agent to split larger work into self-contained briefs and orchestrate,
+keeping its own context small. Claude Code's built-in subagent types are denied, so only the
+workspace's are offered. Delete the two files to turn it all off. See `docs/DESIGN.md` (Subagents).
+
 Models are never hardcoded: a family (`sonnet`) floats to the newest catalogue model, a full id is
 pinned (`harness models pin`). The Claude CLI can be pinned to an installed version, a fingerprint
 probe reports when an update changes the per-call input, `/reload` and `chat --watch` re-read the
@@ -40,7 +45,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
 
 ## Commands
 
-    harness init                                  create .harness/ (never overwrites)
+    harness init                                  create .harness/ with the worker and explorer subagents (never overwrites)
     harness doctor                                backend, capability warnings, workspace, prompt size, argv, MCP, skills, agents
     harness ask <prompt> [--resume ID] [--model M]  stream one turn; prints session, tokens, cost
     harness chat [--resume ID] [--model M] [--watch]  live chat: type while the agent works (lines sent mid-turn print [queued]);

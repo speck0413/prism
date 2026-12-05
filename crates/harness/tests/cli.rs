@@ -214,6 +214,14 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Every fake answers harness's built-in-agents probe (`$HARNESS_PROBE`) with a fixed init event,
+/// without touching its own logs or counters, and notes the probe in `t/probes.log`.
+const PROBE_SNIPPET: &str = r#"if [ -n "$HARNESS_PROBE" ]; then
+  echo "$HARNESS_PROBE" >> "${HARNESS_TEST_DIR:-/dev/null}/probes.log"
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose","Plan","statusline-setup"],"mcp_servers":[]}'
+  exit 0
+fi"#;
+
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -240,6 +248,7 @@ impl Env {
             ("fake-canary", CANARY_FAKE),
         ] {
             let script = env.path(name);
+            let text = text.replacen('\n', &format!("\n{PROBE_SNIPPET}\n"), 1);
             std::fs::write(&script, text).unwrap();
             make_executable(&script);
         }
@@ -267,7 +276,7 @@ impl Env {
     fn flow(e2e: &str) -> Self {
         let mut env = Self::new();
         env.bin = "fake-flow";
-        env.ok(&["init"]);
+        env.init_plain();
         let cfg = env.workspace().join(".harness/harness.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();
         let text = text.replace("npx playwright test --list", "true");
@@ -297,7 +306,7 @@ impl Env {
         let mut env = Self::new();
         env.bin = "fake-full";
         env.catalogue(catalogue);
-        env.ok(&["init"]);
+        env.init_plain();
         env.seed_fingerprint();
         env
     }
@@ -318,7 +327,7 @@ impl Env {
     fn live() -> Self {
         let mut env = Self::new();
         env.bin = "fake-live";
-        env.ok(&["init"]);
+        env.init_plain();
         env.seed_fingerprint();
         env
     }
@@ -441,6 +450,15 @@ impl Env {
         cmd.output().unwrap()
     }
 
+    /// `harness init` without the default subagents, for tests about everything else: the
+    /// workspace then offers none, as before they existed.
+    fn init_plain(&self) {
+        self.ok(&["init"]);
+        for n in ["worker", "explorer"] {
+            std::fs::remove_file(self.workspace().join(format!(".harness/agents/{n}.md"))).unwrap();
+        }
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         let out = self.harness(args);
         assert!(
@@ -515,7 +533,7 @@ fn make_executable(path: &Path) {
 #[test]
 fn ask_streams_output_and_records_the_run() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let out = env.ok(&["ask", "read a.txt"]);
     assert!(out.contains("[Read]"), "{out}");
     assert!(out.contains("hello"), "{out}");
@@ -545,7 +563,7 @@ fn ask_streams_output_and_records_the_run() {
 #[test]
 fn dispatch_records_sum_model_usage_over_all_iterations_and_models() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(env.path("t/fixture"), "two_iterations.jsonl").unwrap();
     env.ok(&["ask", "go"]);
     let log = env.ws_file(".harness/runs/dispatches.jsonl");
@@ -565,7 +583,7 @@ fn dispatch_records_sum_model_usage_over_all_iterations_and_models() {
 #[test]
 fn cd_is_allowed_by_default_and_doctor_prints_the_allow_list() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let doctor = env.ok(&["doctor"]);
     let allow = doctor.lines().find(|l| l.starts_with("allow:")).unwrap();
     assert!(allow.contains("Bash(cd:*)"), "{doctor}");
@@ -592,7 +610,7 @@ fn gone(pid: &str) -> bool {
 fn leftover_ask(mode: &str, grace_ms: &str) -> (Env, Duration, String) {
     let mut env = Env::new();
     env.bin = "fake-leftover";
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(env.path("t/mode"), mode).unwrap();
     // An unrelated process the harness did not start must survive.
     let mut bystander = Command::new("sleep").arg("600").spawn().unwrap();
@@ -649,7 +667,7 @@ fn a_hung_backend_is_killed_after_the_grace_period_following_its_result() {
 #[test]
 fn claude_not_on_path_is_found_in_local_bin_then_in_the_versions_dir() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let home = env.path("home");
     std::fs::create_dir_all(home.join(".local/bin")).unwrap();
     // Builtins only: the PATH is empty, as in a non-interactive SSH login.
@@ -723,7 +741,7 @@ echo '{"type":"result","session_id":"s","is_error":false,"num_turns":1,"duration
 #[test]
 fn ask_passes_the_isolating_flags() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi", "--model", "haiku", "--resume", "abc"]);
     let argv = env.argv();
     let at = |flag: &str| {
@@ -745,7 +763,7 @@ fn ask_passes_the_isolating_flags() {
 #[test]
 fn setup_commands_change_the_call_and_doctor_reports_it() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&[
         "mcp", "add", "fs", "--env", "K=V", "--", "npx", "-y", "server",
     ]);
@@ -802,7 +820,7 @@ fn flag_of<'a>(argv: &'a [String], flag: &str) -> &'a str {
 #[test]
 fn task_commands_keep_markdown_files_with_history() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&[
         "task",
         "add",
@@ -842,7 +860,7 @@ fn task_commands_keep_markdown_files_with_history() {
 #[test]
 fn init_writes_default_workflow_agents_and_e2e_check() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let h = env.workspace().join(".harness");
     assert!(std::fs::read_to_string(h.join("harness.toml"))
         .unwrap()
@@ -1243,7 +1261,7 @@ fn chat_remember_is_not_sent_to_the_model() {
 #[test]
 fn memory_is_written_only_on_request_and_reaches_the_prompt() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
     assert!(!flag_of(&argv, "--system-prompt").contains("<memory>"));
@@ -1283,7 +1301,7 @@ fn set_config(env: &Env, extra: &str) {
 #[test]
 fn dispatch_records_name_the_backend() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi"]);
     assert_eq!(dispatch_records(&env)[0]["backend"], "claude");
 }
@@ -1291,7 +1309,7 @@ fn dispatch_records_name_the_backend() {
 #[test]
 fn unknown_backend_kind_names_the_supported_ones() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     set_config(
         &env,
         "backend = \"x\"\n[backends.x]\nkind = \"telepathy\"\n",
@@ -1308,7 +1326,7 @@ fn unknown_backend_kind_names_the_supported_ones() {
 #[test]
 fn unknown_backend_name_is_an_error() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     set_config(&env, "backend = \"nope\"\n");
     let out = env.harness(&["ask", "hi"]);
     assert!(!out.status.success());
@@ -1318,7 +1336,7 @@ fn unknown_backend_name_is_an_error() {
 #[test]
 fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["agent", "new", "reviewer", "--description", "d"]);
     set_config(
         &env,
@@ -1339,7 +1357,7 @@ fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
 #[test]
 fn agent_frontmatter_picks_the_backend() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["agent", "new", "alt", "--description", "d"]);
     let path = env.workspace().join(".harness/agents/alt.md");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1390,7 +1408,7 @@ fn arg_after(argv: &[String], flag: &str) -> String {
 #[test]
 fn ext_new_writes_a_starter_that_loads_and_uses_every_hook() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ext", "new", "demo"]);
     assert!(env.workspace().join(".harness/extensions/demo.js").exists());
     assert!(!env.harness(&["ext", "new", "demo"]).status.success());
@@ -1417,7 +1435,7 @@ fn ext_new_writes_a_starter_that_loads_and_uses_every_hook() {
 #[test]
 fn broken_extensions_are_reported_and_skipped_never_fatal() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "a-good.js",
@@ -1465,7 +1483,7 @@ fn broken_extensions_are_reported_and_skipped_never_fatal() {
 #[test]
 fn host_api_reads_writes_execs_and_confines_paths() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(env.workspace().join("in.txt"), "hello").unwrap();
     write_ext(
         &env,
@@ -1514,7 +1532,7 @@ fn host_api_reads_writes_execs_and_confines_paths() {
 #[test]
 fn writes_through_a_symlink_that_leaves_the_workspace_are_refused() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let outside = env.path("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, env.workspace().join("link")).unwrap();
@@ -1532,7 +1550,7 @@ fn writes_through_a_symlink_that_leaves_the_workspace_are_refused() {
 #[test]
 fn runaway_and_memory_hungry_hooks_are_stopped_not_fatal() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "b-mem.js",
@@ -1587,7 +1605,7 @@ fn the_runtime_survives_a_runaway_hook_and_exec_time_is_not_counted() {
 #[test]
 fn a_loop_at_load_time_fails_that_extension_only() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(&env, "a-spin.js", "for (;;) {}\nexport default () => {};");
     write_ext(
         &env,
@@ -1602,7 +1620,7 @@ fn a_loop_at_load_time_fails_that_extension_only() {
 #[test]
 fn before_turn_edits_prompt_model_and_tools_for_ask() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "bt.js",
@@ -1646,7 +1664,7 @@ fn before_turn_applies_to_workflow_dispatches_and_a_throwing_handler_is_ignored(
 #[test]
 fn event_and_after_turn_hooks_see_the_stream_and_the_record() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "obs.js",
@@ -1701,7 +1719,7 @@ fn transition_handlers_see_every_workflow_move() {
 #[test]
 fn extension_step_kinds_run_in_workflows_and_unknown_kinds_still_fail() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(
         env.workspace().join(".harness/workflows/lint.toml"),
         "name = \"lint\"\n[[state]]\nid = \"first\"\nkind = \"lintish\"\n[[state]]\nid = \"second\"\nkind = \"lintish\"\n",
@@ -1730,7 +1748,7 @@ fn extension_step_kinds_run_in_workflows_and_unknown_kinds_still_fail() {
 #[test]
 fn extension_step_results_fail_and_block_tasks() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(
         env.workspace().join(".harness/workflows/s.toml"),
         "name = \"s\"\n[[state]]\nid = \"go\"\nkind = \"flaky\"\nmax_attempts = 2\n",
@@ -1823,7 +1841,7 @@ fn mcp_session(env: &Env, lines: &[&str]) -> Vec<serde_json::Value> {
 #[test]
 fn mcp_serve_speaks_json_rpc_for_extension_tools() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "tools.js",
@@ -1881,7 +1899,7 @@ fn mcp_serve_speaks_json_rpc_for_extension_tools() {
 #[test]
 fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["mcp", "add", "fs", "--", "npx", "server"]);
     let before = env.ws_file(".harness/mcp.json");
     write_ext(
@@ -1907,7 +1925,7 @@ fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
 #[test]
 fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--mcp-config".to_string()));
     assert!(!env.argv().contains(&"--settings".to_string()));
@@ -1924,7 +1942,7 @@ fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
 #[test]
 fn pre_tool_handlers_add_the_claude_hook_settings() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "p.js",
@@ -1966,7 +1984,7 @@ fn hook(env: &Env, input: &str) -> (bool, String) {
 #[test]
 fn hook_pre_tool_allows_by_silence_and_denies_with_a_reason() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "p.js",
@@ -2012,7 +2030,7 @@ fn hook_pre_tool_allows_by_silence_and_denies_with_a_reason() {
 #[test]
 fn doctor_warns_when_the_backend_lacks_mcp_or_hooks_for_extensions() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     set_config(
         &env,
         "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"x\"]\n",
@@ -2045,7 +2063,7 @@ fn add_server(env: &Env) {
 #[test]
 fn the_default_prompt_lists_design_guides_and_loads_nothing_else() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi"]);
     let sys = system_prompt(&env);
     assert!(
@@ -2065,7 +2083,7 @@ fn the_default_prompt_lists_design_guides_and_loads_nothing_else() {
 #[test]
 fn skills_rules_memory_and_servers_are_listed_and_loaded_on_demand() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["skill", "new", "deploy", "--description", "How to deploy"]);
     add_server(&env);
     let ws = env.workspace();
@@ -2113,7 +2131,7 @@ fn skills_rules_memory_and_servers_are_listed_and_loaded_on_demand() {
 #[test]
 fn a_raised_inline_limit_moves_large_rules_into_the_prompt() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let set = |n: u32| {
         let cfg = env.workspace().join(".harness/harness.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();
@@ -2138,7 +2156,7 @@ fn a_raised_inline_limit_moves_large_rules_into_the_prompt() {
 #[test]
 fn every_load_is_logged_with_the_session_id() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ctx", "load", "design:ui"]);
     let log = env.ws_file(".harness/runs/context.jsonl");
     let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
@@ -2160,7 +2178,7 @@ fn every_load_is_logged_with_the_session_id() {
 #[test]
 fn design_guides_are_built_in_and_a_workspace_file_wins() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let ui = env.ok(&["ctx", "load", "design:ui"]);
     for id in ["UI-01", "UI-50", "UI-99"] {
         assert!(ui.contains(&format!("**{id}**")), "{id}");
@@ -2225,7 +2243,7 @@ fn no_mcp_server_is_attached_until_the_agent_asks_and_ask_resumes_once() {
 #[test]
 fn asking_for_an_unknown_server_fails_for_the_agent() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let out = env.harness(&["ctx", "load", "mcp:ghost"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("ghost"));
@@ -3062,6 +3080,252 @@ fn chat_shows_each_hint_once_per_session() {
     assert_eq!(all.matches("hint[expensive-model]").count(), 1, "{all}");
 }
 
+// ---- default subagents ----
+
+fn system_prompt_of(argv: &[String]) -> String {
+    let i = argv.iter().position(|a| a == "--system-prompt").unwrap();
+    argv[i + 1].clone()
+}
+
+const DELEGATION_RULES: [&str; 3] = [
+    "- For larger work, split it into independent pieces and give each to a subagent with a self-contained brief (goal, files, checks to run).",
+    "- Keep your own context for planning, coordinating and checking; do not read whole files a subagent can summarise.",
+    "- Trust a subagent's report only after verifying the key claims.",
+];
+
+#[test]
+fn init_writes_the_worker_and_explorer_subagents_and_offers_them() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let h = env.workspace().join(".harness");
+    for (name, model, tools) in [
+        ("worker", "sonnet", "Read,Edit,Write,Bash"),
+        ("explorer", "haiku", "Read,Bash"),
+    ] {
+        let text = std::fs::read_to_string(h.join(format!("agents/{name}.md"))).unwrap();
+        assert!(text.contains(&format!("model: {model}\n")), "{text}");
+        assert!(text.contains(&format!("tools: {tools}\n")), "{text}");
+        assert!(!text.contains("subagent: false"), "{text}");
+        let body = text.split("---\n").nth(2).unwrap().trim();
+        assert!(body.lines().count() <= 5, "{name} body is too long");
+        assert!(!body.contains("SIGNAL"), "{name}");
+    }
+    assert!(env.ok(&["doctor"]).contains("--agents"));
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let agents = argv.iter().position(|a| a == "--agents").unwrap();
+    let json: serde_json::Value = serde_json::from_str(&argv[agents + 1]).unwrap();
+    assert_eq!(json["worker"]["model"], "sonnet");
+    assert_eq!(
+        json["explorer"]["tools"],
+        serde_json::json!(["Read", "Bash"])
+    );
+    assert!(json.get("planner").is_none());
+    let tools = argv.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(argv[tools + 1], "Read,Edit,Write,Bash,Agent");
+    let sys = system_prompt_of(&argv);
+    for line in DELEGATION_RULES {
+        assert!(sys.contains(line), "{line}\n{sys}");
+    }
+    // The three lines sit inside the rules section.
+    assert!(sys.find(DELEGATION_RULES[2]).unwrap() < sys.find("</rules>").unwrap());
+}
+
+#[test]
+fn init_keeps_an_edited_worker() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let path = env.workspace().join(".harness/agents/worker.md");
+    std::fs::write(&path, "---\nname: worker\ndescription: mine\n---\n\nmine\n").unwrap();
+    env.ok(&["init"]);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("description: mine"));
+}
+
+#[test]
+fn without_subagents_the_prompt_has_no_delegation_rules_and_no_agent_tool() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    for n in ["worker", "explorer"] {
+        std::fs::remove_file(env.workspace().join(format!(".harness/agents/{n}.md"))).unwrap();
+    }
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let sys = system_prompt_of(&argv);
+    assert!(!sys.contains("subagent"), "{sys}");
+    assert!(!sys.contains("{{"), "{sys}");
+    assert!(!argv.contains(&"--agents".to_string()));
+    assert!(
+        !argv.contains(&"--disallowedTools".to_string())
+            || !argv.iter().any(|a| a.starts_with("Agent("))
+    );
+    let tools = argv.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(argv[tools + 1], "Read,Edit,Write,Bash");
+    assert!(
+        !env.read("t/probes.log").contains("builtin"),
+        "no probe without subagents"
+    );
+}
+
+fn disallowed(argv: &[String]) -> Vec<String> {
+    let i = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    argv[i + 1..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn built_in_agent_types_are_excluded_except_workspace_ones() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    // A workspace agent that shares a built-in's name replaces it, so it is not excluded.
+    std::fs::write(
+        env.workspace().join(".harness/agents/Plan.md"),
+        "---\nname: Plan\ndescription: my planner\n---\n\nPlan it.\n",
+    )
+    .unwrap();
+    env.ok(&["ask", "hi"]);
+    let deny = disallowed(&env.argv());
+    for want in [
+        "Agent(Explore)",
+        "Agent(general-purpose)",
+        "Agent(statusline-setup)",
+        "Edit(.harness/**)",
+        "Write(.harness/**)",
+    ] {
+        assert!(deny.contains(&want.to_string()), "{want} in {deny:?}");
+    }
+    for not in ["Agent(Plan)", "Agent(worker)", "Agent(explorer)"] {
+        assert!(!deny.contains(&not.to_string()), "{not} in {deny:?}");
+    }
+    // The probe ran once for this CLI version; the answer is cached.
+    env.ok(&["ask", "again"]);
+    assert_eq!(env.read("t/probes.log").lines().count(), 1);
+    assert!(disallowed(&env.argv()).contains(&"Agent(Explore)".to_string()));
+    // A new CLI version is probed again.
+    std::fs::write(env.path("t/version"), "9.9.10 (fake)").unwrap();
+    std::fs::write(
+        env.path("fake-claude"),
+        std::fs::read_to_string(env.path("fake-claude"))
+            .unwrap()
+            .replace(
+                "if [ \"$1\" = \"--version\" ]; then echo \"9.9.9 (fake)\"",
+                "if [ \"$1\" = \"--version\" ]; then echo \"9.9.10 (fake)\"",
+            ),
+    )
+    .unwrap();
+    env.ok(&["ask", "new version"]);
+    assert_eq!(env.read("t/probes.log").lines().count(), 2);
+}
+
+#[test]
+fn a_failed_probe_excludes_nothing_and_does_not_block_the_call() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let fake = env.path("fake-claude");
+    let text = std::fs::read_to_string(&fake).unwrap();
+    std::fs::write(&fake, text.replace("\"agents\":[", "\"nope\":[")).unwrap();
+    let out = env.ok(&["ask", "hi"]);
+    assert!(out.contains("hello") || !out.is_empty());
+    let deny = disallowed(&env.argv());
+    assert!(!deny.iter().any(|a| a.starts_with("Agent(")), "{deny:?}");
+}
+
+#[test]
+fn advise_suggests_delegating_a_long_session_with_a_big_read_and_no_subagent() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let row = |s: &str| {
+        dispatch_line(
+            "2026-12-01T10:00:00Z",
+            s,
+            "claude-sonnet-9-1",
+            900,
+            "{}",
+            "",
+        )
+    };
+    // d1: 9 tool calls, a 25k Read, no subagent -> hint.
+    // d2: same, but it used the Agent tool -> no hint.
+    // d3: 9 calls but the largest Read is small -> no hint.
+    // d4: only 8 calls (not more than 8) -> no hint.
+    let session = |id: &str, calls: usize, read_chars: usize, agent: bool| {
+        let mut lines = vec![init_line(id, "[]")];
+        lines.push(tool_use_line("r", "Read", "{\"file_path\":\"big\"}"));
+        lines.push(tool_result_line("r", read_chars));
+        for i in 1..calls - usize::from(agent) {
+            lines.push(tool_use_line(
+                &format!("b{i}"),
+                "Bash",
+                "{\"command\":\"ls\"}",
+            ));
+        }
+        if agent {
+            lines.push(tool_use_line("ag", "Agent", "{}"));
+        }
+        lines
+    };
+    write_transcript(&env, "d1", &session("d1", 9, 25_000, false));
+    write_transcript(&env, "d2", &session("d2", 9, 25_000, true));
+    write_transcript(&env, "d3", &session("d3", 9, 500, false));
+    write_transcript(&env, "d4", &session("d4", 8, 25_000, false));
+    write_dispatches(&env, &["d1", "d2", "d3", "d4"].map(row));
+    let out = env.ok(&["advise"]);
+    let line = out
+        .lines()
+        .find(|l| l.contains("hint[delegate]"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("consider delegating"), "{line}");
+    assert!(line.contains("1 recent session"), "{line}");
+    assert!(line.contains(".harness/agents"), "{line}");
+}
+
+#[test]
+fn the_delegate_rule_is_configurable_and_needs_a_subagent_to_delegate_to() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let mut lines = vec![
+        init_line("e1", "[]"),
+        tool_use_line("r", "Read", "{}"),
+        tool_result_line("r", 5_000),
+    ];
+    for i in 0..4 {
+        lines.push(tool_use_line(&format!("b{i}"), "Bash", "{}"));
+    }
+    write_transcript(&env, "e1", &lines);
+    write_dispatches(
+        &env,
+        &[dispatch_line(
+            "2026-12-01T10:00:00Z",
+            "e1",
+            "claude-sonnet-9-1",
+            900,
+            "{}",
+            "",
+        )],
+    );
+    assert!(!env.ok(&["advise"]).contains("hint[delegate]"));
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("delegate_min_tool_calls = 8", "delegate_min_tool_calls = 4")
+            .replace(
+                "delegate_read_max_chars = 20000",
+                "delegate_read_max_chars = 4000",
+            ),
+    )
+    .unwrap();
+    assert!(env.ok(&["advise"]).contains("hint[delegate]"));
+    for n in ["worker", "explorer"] {
+        std::fs::remove_file(env.workspace().join(format!(".harness/agents/{n}.md"))).unwrap();
+    }
+    assert!(!env.ok(&["advise"]).contains("hint[delegate]"));
+}
+
 // ---- runaway guard ----
 
 /// Append TOML (a table, so it must come last) to the workspace's harness.toml.
@@ -3074,7 +3338,7 @@ fn append_config(env: &Env, text: &str) {
 fn guard_env(mode: &str, guard: &str) -> Env {
     let mut env = Env::new();
     env.bin = "fake-guard";
-    env.ok(&["init"]);
+    env.init_plain();
     std::fs::write(env.path("t/mode"), mode).unwrap();
     append_config(&env, &format!("[guard]\n{guard}"));
     env
@@ -3126,7 +3390,7 @@ fn guard_budget_is_passed_to_claude_and_its_stop_is_recorded() {
 #[test]
 fn guard_defaults_do_not_trip_ordinary_work() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "read a.txt"]);
     assert_eq!(flag_of(&env.argv(), "--max-budget-usd"), "5");
     assert!(dispatch_records(&env)[0].get("guard_tripped").is_none());
@@ -3159,7 +3423,7 @@ fn compact_env() -> Env {
     let mut env = Env::new();
     env.bin = "fake-compact";
     env.catalogue(TIER_CATALOGUE);
-    env.ok(&["init"]);
+    env.init_plain();
     env.seed_fingerprint();
     env
 }
@@ -3291,7 +3555,7 @@ fn canary_env(init: bool) -> Env {
     )
     .unwrap();
     if init {
-        env.ok(&["init"]);
+        env.init_plain();
     }
     env
 }
@@ -3446,7 +3710,7 @@ fn a_changed_workflow_blocks_the_next_task_of_a_run() {
 #[test]
 fn agents_cannot_edit_the_harness_folder_with_the_edit_tools() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
     let i = argv.iter().position(|a| a == "--disallowedTools").unwrap();
@@ -3464,7 +3728,7 @@ fn agents_cannot_edit_the_harness_folder_with_the_edit_tools() {
 #[test]
 fn an_untrusted_extension_does_not_load_and_adds_no_tool_permission() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext_untrusted(
         &env,
         "t.js",
@@ -3534,7 +3798,7 @@ fn assert_denied(out: &str, why: &str) {
 #[test]
 fn a_guard_extension_that_fails_to_load_denies_every_call() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "ok.js",
@@ -3561,7 +3825,7 @@ fn the_hook_outside_a_workspace_denies_instead_of_failing_open() {
 #[test]
 fn a_loop_of_execs_stops_at_the_wall_clock_cap_of_the_call() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "slow.js",
@@ -3646,7 +3910,7 @@ fn green_may_not_edit_the_tests_written_in_red() {
 #[test]
 fn the_default_config_has_a_test_listing_check_and_a_test_glob() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     let cfg = env.ws_file(".harness/harness.toml");
     assert!(cfg.contains("e2e_list = "), "{cfg}");
     assert!(cfg.contains("test_glob = "), "{cfg}");
@@ -3783,7 +4047,7 @@ fn a_live_sessions_cumulative_model_usage_is_recorded_per_turn() {
 #[test]
 fn a_call_that_ends_without_a_result_still_leaves_an_error_record() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.file("fixture", "read_turn_no_result.jsonl");
     let out = env.harness(&["ask", "go"]);
     assert!(!out.status.success());
@@ -3804,7 +4068,7 @@ fn a_call_that_ends_without_a_result_still_leaves_an_error_record() {
 #[test]
 fn records_count_requests_and_the_peak_context() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     env.ok(&["ask", "go"]);
     let r = &dispatch_records(&env)[0];
     assert_eq!(r["requests"], 2, "{r}");
@@ -3851,7 +4115,7 @@ fn a_state_prompt_names_its_check_and_allows_exactly_that_command() {
 fn init_writes_checks_that_fit_the_project_it_finds() {
     let env = Env::new();
     std::fs::write(env.workspace().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
-    env.ok(&["init"]);
+    env.init_plain();
     let cfg = env.ws_file(".harness/harness.toml");
     assert!(cfg.contains("e2e = \"cargo test\""), "{cfg}");
     assert!(!cfg.contains("playwright"), "{cfg}");
@@ -3880,7 +4144,7 @@ fn a_timed_out_check_leaves_no_process_behind() {
 #[test]
 fn a_timed_out_extension_exec_leaves_no_process_behind() {
     let env = Env::new();
-    env.ok(&["init"]);
+    env.init_plain();
     write_ext(
         &env,
         "p.js",

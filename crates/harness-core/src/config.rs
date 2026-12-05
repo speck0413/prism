@@ -63,6 +63,10 @@ pub struct AdvisorConfig {
     /// MCP server enabled but unused in this many sessions.
     pub mcp_unused_min_sessions: usize,
     pub tool_output_max_chars: usize,
+    /// Delegation hint: a session with more tool calls than this, no subagent use...
+    pub delegate_min_tool_calls: usize,
+    /// ...and a Read result over this many characters.
+    pub delegate_read_max_chars: usize,
     /// A Claude CLI update that adds or removes more input tokens per call than this.
     pub fingerprint_drift_tokens: u64,
 }
@@ -80,6 +84,8 @@ impl Default for AdvisorConfig {
             rules_max_factor: 3,
             mcp_unused_min_sessions: 3,
             tool_output_max_chars: 20_000,
+            delegate_min_tool_calls: 8,
+            delegate_read_max_chars: 20_000,
             fingerprint_drift_tokens: 100,
         }
     }
@@ -230,6 +236,8 @@ mod tests {
         assert_eq!(d.models.catalogue_url, "https://models.dev/api.json");
         assert_eq!(d.advisor.price_ratio, 4.0);
         assert_eq!(d.advisor.tool_output_max_chars, 20_000);
+        assert_eq!(d.advisor.delegate_min_tool_calls, 8);
+        assert_eq!(d.advisor.delegate_read_max_chars, 20_000);
         let c = Config::parse("[advisor]\nskill_sessions = 5\n[models]\ncatalogue_url = \"u\"")
             .unwrap();
         assert_eq!(

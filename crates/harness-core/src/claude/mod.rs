@@ -1,6 +1,7 @@
 //! The Claude Code CLI backend: builds the `claude` command line, parses its stream-json output
 //! and runs live sessions. The only module that knows Claude's flags and wire format.
 
+mod builtin;
 pub mod cli;
 mod live;
 pub mod parse;
@@ -110,6 +111,25 @@ impl ClaudeCli {
         }
     }
 
+    /// The argument list for `spec`, with the built-in subagent types denied when the workspace
+    /// offers subagents (the types come from a probe per CLI version, see `builtin`).
+    pub(crate) fn argv(&self, spec: &CallSpec, live: bool) -> Vec<String> {
+        let mut deny = Vec::new();
+        if !spec.agents.is_empty() {
+            let defined: Vec<String> = spec.agents.iter().map(|a| a.name.clone()).collect();
+            let found = self
+                .version_number()
+                .and_then(|v| builtin::builtins(&self.binary, &v, &spec.model));
+            match found {
+                Some(b) => deny = builtin::deny_rules(&b, &defined),
+                None => eprintln!(
+                    "warning: could not list Claude Code's built-in subagent types; they stay available"
+                ),
+            }
+        }
+        argv_with(spec, live, &deny)
+    }
+
     /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
     fn version_number(&self) -> Option<String> {
         let out = Command::new(&self.binary).arg("--version").output().ok()?;
@@ -144,7 +164,7 @@ impl Backend for ClaudeCli {
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let spec = with_session_id(&req.spec);
-        let argv = argv(&spec, false);
+        let argv = self.argv(&spec, false);
         let mut process = self.process(&spec, argv);
         // On stdin, so a prompt that starts with `--` is never read as a flag and its size is
         // not limited by the argument list.
@@ -191,7 +211,7 @@ impl Backend for ClaudeCli {
     fn doctor(&self, req: &TurnRequest) -> Vec<String> {
         let mut lines = vec![
             format!("claude: {} ({})", self.binary, self.version()),
-            format!("argv: {}", elide(argv(&req.spec, false)).join(" ")),
+            format!("argv: {}", elide(self.argv(&req.spec, false)).join(" ")),
         ];
         lines.extend(cli::fallback_note(&self.binary));
         let installed = cli::installed();
@@ -224,7 +244,13 @@ pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
 }
 
 /// Arguments for `claude` (without the binary itself); the prompt is never among them.
+#[cfg(test)]
 fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
+    argv_with(spec, live, &[])
+}
+
+/// `argv` with extra `--disallowedTools` rules.
+fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     let s = |v: &str| v.to_string();
     // `-p` alone: a one-shot call's prompt is sent on stdin (see `start_turn`), a live
     // session's messages follow on stdin too.
@@ -260,6 +286,7 @@ fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
     // The agent never edits the files that judge and permit it (see DESIGN.md, Trust boundary).
     a.push(s("--disallowedTools"));
     a.extend(DENY_EDIT.iter().map(|d| s(d)));
+    a.extend(deny.iter().cloned());
     if let Some(exe) = &spec.hook_exe {
         a.extend([s("--settings"), settings_json(exe)]);
     }

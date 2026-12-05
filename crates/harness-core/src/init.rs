@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
 const TDD: &str = include_str!("defaults/workflows/tdd.toml");
-const AGENTS: [(&str, &str); 7] = [
+const AGENTS: [(&str, &str); 9] = [
     ("planner", include_str!("defaults/agents/planner.md")),
     ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
     (
@@ -27,6 +27,8 @@ const AGENTS: [(&str, &str); 7] = [
         "council-chair",
         include_str!("defaults/agents/council-chair.md"),
     ),
+    ("worker", include_str!("defaults/agents/worker.md")),
+    ("explorer", include_str!("defaults/agents/explorer.md")),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
 const GITIGNORE: &str = "runs/\n";
@@ -151,6 +153,31 @@ mod tests {
         assert!(std::fs::read_to_string(h.join("harness.toml"))
             .unwrap()
             .contains("permission_mode"));
+    }
+
+    #[test]
+    fn default_subagents_are_offered_and_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        init(tmp.path()).unwrap();
+        let ws = Workspace::at(tmp.path());
+        let agents = crate::agents::list(&ws).unwrap();
+        let subs: Vec<_> = agents.iter().filter(|a| a.subagent).collect();
+        let names: Vec<&str> = subs.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["explorer", "worker"]);
+        let worker = subs.iter().find(|a| a.name == "worker").unwrap();
+        assert_eq!(worker.model.as_deref(), Some("sonnet"));
+        assert_eq!(
+            worker.tools.as_ref().unwrap().join(","),
+            "Read,Edit,Write,Bash"
+        );
+        let explorer = subs.iter().find(|a| a.name == "explorer").unwrap();
+        assert_eq!(explorer.model.as_deref(), Some("haiku"));
+        assert_eq!(explorer.tools.as_ref().unwrap().join(","), "Read,Bash");
+        for a in subs {
+            assert!(!a.description.is_empty());
+            assert!(a.prompt.lines().count() <= 5, "{}", a.name);
+            assert!(!a.prompt.contains("SIGNAL"), "{}", a.name);
+        }
     }
 
     #[test]

@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 const LIVE_FAKE: &str = r#"#!/bin/bash
 D="$HARNESS_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+if [ -n "$HARNESS_PROBE" ]; then
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose"],"mcp_servers":[]}'
+  exit 0
+fi
 n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/starts"
 printf '%s\0' "$@" > "$D/argv.$n"
