@@ -72,45 +72,117 @@ pub const JUST_ANSWER: &str = "Just answer";
 /// What the chat says when Auto finds a request to build something.
 pub const OFFER: &str = "This looks like a change to your project.";
 
-/// What a chat mode means, in one line.
-pub fn mode_hint(mode: crate::modes::Mode) -> &'static str {
+/// The chat's mode on the control and everywhere else: Auto, Chat or Code. One word each, in
+/// every front end, log line and message (UI-84).
+pub fn mode(m: crate::modes::Mode) -> &'static str {
     use crate::modes::Mode;
-    match mode {
-        Mode::Auto => "Auto picks chat, a web lookup or planning for each message.",
-        Mode::Chat => "Chat answers questions and looks things up; it never plans.",
-        Mode::Code => "Code sends every message to the planner.",
+    match m {
+        Mode::Auto => "Auto",
+        Mode::Chat => "Chat",
+        Mode::Code => "Code",
     }
 }
 
-/// The status line's words for the chat's mode and what it last did with a message: "Auto → Chat",
-/// "Auto → Research (web)", "Code".
-pub fn mode_status(mode: crate::modes::Mode, last: Option<crate::modes::Route>) -> String {
+/// What one message was treated as: Chat, Web search or Code.
+pub fn kind(k: crate::modes::Kind) -> &'static str {
+    use crate::modes::Kind;
+    match k {
+        Kind::Ask => "Chat",
+        Kind::Research => "Web search",
+        Kind::Build => "Code",
+    }
+}
+
+/// What a route did with a message, in the same three words.
+pub fn route(r: crate::modes::Route) -> &'static str {
+    use crate::modes::Route;
+    match r {
+        Route::Chat(k) => kind(k),
+        Route::Plan | Route::Suggest => "Code",
+    }
+}
+
+/// What a chat mode means, in one line.
+pub fn mode_hint(m: crate::modes::Mode) -> &'static str {
+    use crate::modes::Mode;
+    match m {
+        Mode::Auto => "Auto picks Chat, Web search or Code for each message.",
+        Mode::Chat => "Chat answers questions and searches the web; it never adds tasks.",
+        Mode::Code => "Code turns each message into tasks on the Board.",
+    }
+}
+
+/// The tooltip of the mode slot: the message type, and what Auto picked when it did.
+pub fn mode_tip(m: crate::modes::Mode, last: Option<crate::modes::Route>) -> String {
+    match (m, last) {
+        (crate::modes::Mode::Auto, Some(r)) => format!("Message type: Auto picked {}", route(r)),
+        (m, _) => format!("Message type: {}", mode(m)),
+    }
+}
+
+/// Between a mode and what it did with the last message.
+pub const MODE_SEP: &str = " › ";
+
+/// The status line's words for the chat's mode and what it last did with a message: "Auto › Chat",
+/// "Auto › Web search", "Code".
+pub fn mode_status(m: crate::modes::Mode, last: Option<crate::modes::Route>) -> String {
     use crate::modes::{Kind, Mode, Route};
-    let routed = match last {
-        Some(Route::Chat(Kind::Ask)) => "Chat",
-        Some(Route::Chat(_)) => "Research (web)",
-        Some(Route::Plan | Route::Suggest) => "Code",
-        None => "",
-    };
-    match mode {
-        Mode::Auto if !routed.is_empty() => format!("Auto → {routed}"),
-        Mode::Chat if routed == "Research (web)" => "Chat → Research (web)".into(),
-        m => m.label().into(),
+    let routed = last.map(route).unwrap_or("");
+    match (m, last) {
+        (Mode::Auto, Some(_)) => format!("{}{MODE_SEP}{routed}", mode(m)),
+        (Mode::Chat, Some(Route::Chat(Kind::Research))) => {
+            format!("{}{MODE_SEP}{routed}", mode(m))
+        }
+        (m, _) => mode(m).into(),
     }
 }
 
-/// What the person is told when the planner has finished.
-pub fn planned(titles: &[String]) -> String {
-    match titles {
-        [] => "The planner did not add any tasks.".into(),
-        [one] => format!("Added a task: {one}. The Board has it."),
-        many => format!(
-            "Added {} tasks: {}. The Board has them.",
-            many.len(),
-            many.join(", ")
-        ),
+/// A model for people: its family word in capitals ("Haiku"), else the id as it is.
+pub fn model_name(id: &str) -> String {
+    match crate::catalogue::family_of(id) {
+        Some(f) => {
+            let mut c = f.chars();
+            c.next()
+                .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        }
+        None => id.to_string(),
     }
 }
+
+/// What the model slot says before a model is chosen.
+pub const MODEL_PICKED_PER_MESSAGE: &str = "Picked per message";
+
+/// "1 task", "3 tasks".
+pub fn tasks(n: usize) -> String {
+    format!("{n} task{}", if n == 1 { "" } else { "s" })
+}
+
+/// What the person is told when the planner has finished and added `added` (id, title) tasks.
+/// The front ends add a link, "Open on the Board", after it.
+pub fn planned(added: &[(u32, String)]) -> String {
+    match added {
+        [] => NOT_PLANNED.into(),
+        [(id, _)] => format!("Added task #{id}"),
+        many => {
+            let ids: Vec<String> = many.iter().map(|(i, _)| format!("#{i}")).collect();
+            format!("Added {}: {}", tasks(many.len()), ids.join(", "))
+        }
+    }
+}
+
+/// The link after "Added task #N".
+pub const OPEN_ON_BOARD: &str = "Open on the Board";
+
+/// When the planner added nothing.
+pub const NOT_PLANNED: &str = "Claude couldn't turn this into a task.";
+
+/// Where to go from there.
+pub const ADD_TASK: &str = "Add task…";
+pub const TRY_AGAIN: &str = "Try again";
+
+/// A message that waits for the next step.
+pub const QUEUED_NOTE: &str = "Queued – read at the next step";
 
 #[cfg(test)]
 mod tests {
@@ -152,22 +224,52 @@ mod tests {
         assert_eq!(mode_status(Mode::Auto, None), "Auto");
         assert_eq!(
             mode_status(Mode::Auto, Some(Route::Chat(Kind::Ask))),
-            "Auto → Chat"
+            "Auto › Chat"
         );
         assert_eq!(
             mode_status(Mode::Auto, Some(Route::Chat(Kind::Research))),
-            "Auto → Research (web)"
+            "Auto › Web search"
         );
         assert_eq!(mode_status(Mode::Code, Some(Route::Plan)), "Code");
         assert_eq!(
             mode_status(Mode::Chat, Some(Route::Chat(Kind::Ask))),
             "Chat"
         );
-        assert_eq!(planned(&[]), "The planner did not add any tasks.");
-        assert_eq!(planned(&["A".into()]), "Added a task: A. The Board has it.");
         assert_eq!(
-            planned(&["A".into(), "B".into()]),
-            "Added 2 tasks: A, B. The Board has them."
+            mode_status(Mode::Chat, Some(Route::Chat(Kind::Research))),
+            "Chat › Web search"
         );
+    }
+
+    #[test]
+    fn one_set_of_words_for_modes_and_no_planner() {
+        use crate::modes::{Kind, Mode, Route};
+        assert_eq!(kind(Kind::Research), "Web search");
+        assert_eq!(route(Route::Suggest), "Code");
+        assert_eq!(
+            mode_hint(Mode::Auto),
+            "Auto picks Chat, Web search or Code for each message."
+        );
+        assert_eq!(
+            mode_tip(Mode::Auto, Some(Route::Chat(Kind::Ask))),
+            "Message type: Auto picked Chat"
+        );
+        for m in Mode::ALL {
+            assert!(!mode_hint(m).to_lowercase().contains("planner"));
+            assert_eq!(mode(m), m.label());
+        }
+        assert_eq!(model_name("claude-haiku-9-1"), "Haiku");
+        assert_eq!(model_name("gpt5"), "gpt5");
+    }
+
+    #[test]
+    fn the_planned_message_names_ids_and_never_the_planner() {
+        assert_eq!(planned(&[]), "Claude couldn't turn this into a task.");
+        assert_eq!(planned(&[(3, "A".into())]), "Added task #3");
+        assert_eq!(
+            planned(&[(3, "A".into()), (4, "B".into())]),
+            "Added 2 tasks: #3, #4"
+        );
+        assert_eq!(tasks(1), "1 task");
     }
 }

@@ -84,8 +84,12 @@ impl App {
                         );
                     });
                 } else if let Some((has_url, notice, elapsed)) = &waiting {
+                    // The page never came, or the sign-in failed: nothing is still working.
+                    let failed = (!*has_url && *elapsed >= url_wait) || notice.is_some();
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        if !failed {
+                            ui.spinner();
+                        }
                         ui.label(
                             RichText::new(
                                 "Finish signing in in your browser, then come back here.",
@@ -104,7 +108,7 @@ impl App {
                                 copy_link = true;
                             }
                         });
-                        if !*has_url {
+                        if !*has_url && !failed {
                             help(ui, "The sign-in page isn't ready yet.");
                         }
                         ui.add_space(4.0);

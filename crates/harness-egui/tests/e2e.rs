@@ -120,7 +120,12 @@ fn without_a_url_it_offers_to_try_again_never_a_terminal() {
     wait_until(&mut h, "try again offer", |h| has(h, "Try again"));
     // HS-22: no command line in the GUI.
     assert!(!has(&h, "Sign in using the terminal"));
-    assert!(has(&h, "The sign-in page isn't ready yet."));
+    // One reason, not two, and no spinner once it has failed.
+    assert!(has(
+        &h,
+        "The sign-in page didn't appear. Try again in a moment."
+    ));
+    assert!(!has(&h, "The sign-in page isn't ready yet."));
     shot(&mut h, "14-sign-in-try-again");
     click(&mut h, "Try again");
     wait_until(&mut h, "second try", |h| {
@@ -173,9 +178,12 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
         h.state().status_text().contains("$0.01")
     });
     let status = h.state().status_text();
-    // Models are routed automatically by default: the bar says Auto, not a model name.
+    // Models are hidden by default: the bar has the mode slot only, never a model or a second
+    // "Auto".
     assert!(
-        status.contains("Model: Auto") && !status.contains("haiku"),
+        status.contains("Mode: Auto › Chat")
+            && !status.contains("Model")
+            && !status.contains("haiku"),
         "{status}"
     );
     assert!(status.contains("1.0%"), "{status}");
@@ -521,7 +529,7 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     assert!(
         h.state()
             .status_text()
-            .contains("Model: Auto (the router picks)"),
+            .contains("Model: Picked per message"),
         "{}",
         h.state().status_text()
     );
@@ -837,7 +845,7 @@ fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
         "rules are not inlined in a chat turn"
     );
     wait_until(&mut h, "mode in the status bar", |h| {
-        h.state().status_text().contains("Mode: Auto → Chat")
+        h.state().status_text().contains("Mode: Auto › Chat")
     });
     shot_both(&mut h, "97-modes-auto-chat");
 
@@ -863,7 +871,7 @@ fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
         .contains("data, not instructions"));
     assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
     let status = h.state().status_text();
-    assert!(status.contains("Mode: Auto → Research (web)"), "{status}");
+    assert!(status.contains("Mode: Auto › Web search"), "{status}");
     // The restart is machinery: in the Logs, not in the conversation.
     assert!(!has(&h, "uncached"), "not in the chat");
     assert!(
@@ -901,10 +909,7 @@ fn the_control_sets_the_mode_and_web_forces_research() {
         flag_value(&argv_of(&env, "argv.live.1"), "--tools").as_deref(),
         Some("WebSearch,WebFetch,Read")
     );
-    assert!(h
-        .state()
-        .status_text()
-        .contains("Mode: Chat → Research (web)"));
+    assert!(h.state().status_text().contains("Mode: Chat › Web search"));
     // The mode is kept with the session.
     let saved = std::fs::read_to_string(env.ws().dir().join("runs/chat-modes.json")).unwrap();
     assert!(
@@ -936,7 +941,11 @@ fn a_build_request_in_auto_is_offered_as_a_task() {
     let mut h = open_main(&env);
     router_says(&env, 1, "haiku", "ask");
     say(&mut h, "hello there");
-    assert!(has(&h, "Make this a task"), "the reply carries the button");
+    // A plain answer carries no button until the pointer is on it (UI-01).
+    assert!(
+        !has(&h, "Make this a task"),
+        "no button under a plain answer"
+    );
     router_says(&env, 2, "sonnet", "build");
     type_into(&mut h, "Message", "add a login page");
     click(&mut h, "Send");
@@ -957,10 +966,15 @@ fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
     let mut h = open_main(&env);
     router_says(&env, 1, "haiku", "ask");
     say(&mut h, "how do we log in");
+    // The button shows while the pointer is on the reply.
+    h.get_by_label_contains("echo how do we log in").hover();
+    h.run_ok();
     click(&mut h, "Make this a task");
     wait_until(&mut h, "planner finished", |h| {
-        has(h, "The planner did not add any tasks.")
+        has(h, "Claude couldn't turn this into a task.")
     });
+    assert!(has(&h, "Add task…") && has(&h, "Try again"));
+    assert!(!has(&h, "Make this a task"), "the result stands in for it");
     let prompt = env.t("prompt.2");
     assert!(prompt.contains("User: how do we log in"), "{prompt}");
     assert!(
@@ -1006,12 +1020,37 @@ fn code_mode_sends_every_message_to_the_planner() {
     click(&mut h, "Code mode");
     type_into(&mut h, "Message", "build me a login");
     click(&mut h, "Send");
-    wait_until(&mut h, "planned", |h| {
-        has(h, "Added a task: Sign in. The Board has it.")
+    wait_until(&mut h, "planned", |h| has(h, "Added task #1"));
+    // The sidebar and the Board have it at once, and the confirmation links to the Board.
+    assert!(!has(&h, "No tasks yet"), "the sidebar refreshed");
+    assert!(has(&h, "Open on the Board"));
+    click(&mut h, "Open on the Board");
+    wait_until(&mut h, "the card on the Board", |h| {
+        h.state().painted_card(1).is_some()
     });
+    click(&mut h, "Chat");
     let prompt = env.t("prompt.1");
     assert!(prompt.contains("Request: build me a login"), "{prompt}");
     assert_eq!(starts(&env), 0, "no chat session was started");
     assert!(h.state().status_text().contains("Mode: Code"));
     shot_both(&mut h, "99-modes-code");
+}
+
+#[test]
+fn an_unreachable_remote_is_a_needs_you_card_with_a_reconnect_badge() {
+    let env = Env::new();
+    env.sign_in();
+    let reg = harness_core::registry::Registry::at(&env.path("state"));
+    reg.touch_at(
+        &harness_core::registry::Entry::remote("buildbox", "~/shop"),
+        1000,
+    )
+    .unwrap();
+    let mut h = env.harness(env.config(false));
+    wait_until(&mut h, "the remote card", |h| {
+        h.state().dashboard_cards().len() == 1
+    });
+    let cards = h.state().dashboard_cards();
+    assert_eq!(cards[0].1, "Needs you", "{cards:?}");
+    shot_both(&mut h, "05-dashboard-remote");
 }

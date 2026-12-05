@@ -16,9 +16,7 @@ crates/harness/src/remote.rs :: H=$(command -v harness
 # Words a person reads in either front end (the chat's mode control and the planner's outcome);
 # the model never sees them.
 crates/harness-core/src/words.rs :: This looks like a change
-crates/harness-core/src/words.rs :: Auto picks chat
+crates/harness-core/src/words.rs :: Auto picks Chat
 crates/harness-core/src/words.rs :: Chat answers questions
-crates/harness-core/src/words.rs :: Code sends every message
-crates/harness-core/src/words.rs :: The planner did not add
-crates/harness-core/src/words.rs :: Added a task
-crates/harness-core/src/words.rs :: Added {} tasks
+crates/harness-core/src/words.rs :: Code turns each message
+crates/harness-core/src/words.rs :: Claude couldn't turn this

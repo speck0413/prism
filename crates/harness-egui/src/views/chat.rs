@@ -42,6 +42,12 @@ pub(crate) enum Item {
     },
     /// Auto found a request to build something: offers "Make this a task" or an answer.
     Offer,
+    /// What the planner did: `added` tasks (with a link to the Board), or nothing (with the next
+    /// actions).
+    Planned {
+        text: String,
+        added: bool,
+    },
 }
 
 pub(crate) struct Started {
@@ -107,6 +113,8 @@ pub struct ChatState {
     auto_model: bool,
     /// The message an offer is about, until it is answered.
     offer: Option<String>,
+    /// What the planner was last asked, for "Try again".
+    last_plan: Option<String>,
 }
 
 impl ChatState {
@@ -114,17 +122,9 @@ impl ChatState {
         matches!(self.conn, Conn::Ready(_))
     }
 
-    /// The model part of the status line.
-    pub fn model_text(&self, show_models: bool) -> String {
-        if !show_models {
-            "Model: Auto".to_string()
-        } else if self.routing {
-            "Model: Auto (the router picks)".to_string()
-        } else if self.model.is_empty() {
-            "Model: not started yet".to_string()
-        } else {
-            format!("Model: {}", self.model)
-        }
+    /// The model part of the status line: only while models are shown.
+    pub fn model_text(&self, show_models: bool) -> Option<String> {
+        show_models.then(|| format!("Model: {}", self.model_label()))
     }
 
     pub fn is_busy(&self) -> bool {
@@ -153,11 +153,12 @@ impl ChatState {
         }
     }
 
+    /// The model slot's words: its real family name, or that it is picked per message.
     pub fn model_label(&self) -> String {
         if self.routing || self.model.is_empty() {
-            "Auto".into()
+            words::MODEL_PICKED_PER_MESSAGE.into()
         } else {
-            self.model.clone()
+            words::model_name(&self.model)
         }
     }
 
@@ -600,20 +601,26 @@ impl App {
     /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
     fn plan(&mut self, request: String) {
         let Some(ws) = self.ws().cloned() else { return };
+        self.chat.last_plan = Some(request.clone());
         self.chat
-            .notice("Planning: the planner is turning this into tasks…", false);
-        self.log("asking the planner to split the request into tasks");
+            .notice("Planning: turning this into tasks…", false);
+        self.log("asking Claude to split the request into tasks");
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             let r = Setup::load(&ws)
                 .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
-                .map(|p| p.added.into_iter().map(|t| t.title).collect::<Vec<_>>())
+                .map(|p| {
+                    p.added
+                        .into_iter()
+                        .map(|t| (t.id, t.title))
+                        .collect::<Vec<_>>()
+                })
                 .map_err(|e| format!("{e:#}"));
             bus.send(Msg::Planned(r));
         });
     }
 
-    pub(crate) fn on_planned(&mut self, r: Result<Vec<String>, String>) {
+    pub(crate) fn on_planned(&mut self, r: Result<Vec<(u32, String)>, String>) {
         // The outcome replaces "Planning…".
         if let Some(i) =
             self.chat.items.iter().rposition(
@@ -623,13 +630,22 @@ impl App {
             self.chat.items.remove(i);
         }
         match r {
-            Ok(titles) => self.chat.notice(words::planned(&titles), false),
+            Ok(added) => {
+                // The new tasks show in the sidebar and on the Board at once.
+                self.board.dirty = true;
+                self.dash.dirty = true;
+                self.ensure_board();
+                self.chat.items.push(Item::Planned {
+                    text: words::planned(&added),
+                    added: !added.is_empty(),
+                });
+            }
             Err(e) => {
                 self.log(format!("planning failed: {e}"));
-                self.chat.notice(
-                    "The planner could not finish. It may help to try again.",
-                    true,
-                );
+                self.chat.items.push(Item::Planned {
+                    text: words::NOT_PLANNED.into(),
+                    added: false,
+                });
             }
         }
     }
@@ -772,7 +788,7 @@ impl App {
             "mode" if arg.trim().is_empty() => {
                 let text = format!(
                     "Mode: {}. {}",
-                    self.chat.mode.label(),
+                    words::mode(self.chat.mode),
                     words::mode_hint(self.chat.mode)
                 );
                 self.chat.notice(text, false);
@@ -930,7 +946,13 @@ impl App {
                             .items
                             .iter()
                             .rposition(|i| matches!(i, Item::Assistant { .. }))
-                            .filter(|_| !self.chat.busy);
+                            .filter(|_| !self.chat.busy)
+                            // Once it is used, the result line stands in for it.
+                            .filter(|n| {
+                                !self.chat.items[*n..]
+                                    .iter()
+                                    .any(|i| matches!(i, Item::Planned { .. }))
+                            });
                         for (i, item) in self.chat.items.iter().enumerate() {
                             if let Some(id) = chat_item(
                                 ui,
@@ -947,6 +969,13 @@ impl App {
                         match ask {
                             Some(Ask::MakeTask) => self.make_task(),
                             Some(Ask::AnswerAnyway) => self.answer_anyway(),
+                            Some(Ask::OpenBoard) => self.show_main(crate::app::Main::Board),
+                            Some(Ask::AddTask) => self.add_task = Some(String::new()),
+                            Some(Ask::TryAgain) => {
+                                if let Some(r) = self.chat.last_plan.clone() {
+                                    self.plan(r);
+                                }
+                            }
                             None => {}
                         }
                         if let Some(url) = link {
@@ -1056,6 +1085,11 @@ impl App {
         if br.clicked() {
             send = true;
         }
+        // With an offer on screen, Enter on an empty field takes it ("Make this a task").
+        if send && self.chat.input.trim().is_empty() && self.chat.offer.is_some() {
+            send = false;
+            self.make_task();
+        }
         if send {
             self.submit_chat();
         }
@@ -1063,7 +1097,12 @@ impl App {
         ui.horizontal(|ui| {
             let opts: Vec<(String, String)> = Mode::ALL
                 .iter()
-                .map(|m| (m.label().to_string(), format!("{} mode", m.label())))
+                .map(|m| {
+                    (
+                        words::mode(*m).to_string(),
+                        format!("{} mode", words::mode(*m)),
+                    )
+                })
                 .collect();
             let cur = Mode::ALL
                 .iter()
@@ -1259,6 +1298,9 @@ fn text_for_router(prompt: &str) -> String {
 enum Ask {
     MakeTask,
     AnswerAnyway,
+    OpenBoard,
+    AddTask,
+    TryAgain,
 }
 
 /// One row of the transcript. Returns a tool id when its row was clicked (open/close).
@@ -1319,6 +1361,7 @@ fn chat_item(
             None
         }
         Item::Assistant { text, when } => {
+            let top = ui.cursor().min.y;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1341,15 +1384,25 @@ fn chat_item(
                 });
             });
             if task_button {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if quiet_button(ui, words::MAKE_TASK)
-                        .on_hover_text("Turn this conversation into tasks on the Board")
-                        .clicked()
-                    {
-                        *ask = Some(Ask::MakeTask);
-                    }
-                });
+                // Quiet: only while the pointer is on the reply (UI-01). The Tasks commands and
+                // /task do the same from the keyboard.
+                let block = Rect::from_min_max(
+                    Pos2::new(ui.max_rect().min.x, top),
+                    Pos2::new(ui.max_rect().max.x, ui.cursor().min.y + 28.0),
+                );
+                if ui.rect_contains_pointer(block) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        if quiet_button(ui, words::MAKE_TASK)
+                            .on_hover_text("Turn this conversation into tasks on the Board")
+                            .clicked()
+                        {
+                            *ask = Some(Ask::MakeTask);
+                        }
+                    });
+                } else {
+                    ui.add_space(28.0);
+                }
             }
             ui.add_space(6.0);
             None
@@ -1364,13 +1417,51 @@ fn chat_item(
                         .color(t.waiting.fg),
                 );
                 ui.horizontal(|ui| {
-                    if button_compact(ui, words::MAKE_TASK, true).clicked() {
+                    if primary_button_compact(ui, words::MAKE_TASK)
+                        .on_hover_text("Enter")
+                        .clicked()
+                    {
                         *ask = Some(Ask::MakeTask);
                     }
                     if button_compact(ui, words::JUST_ANSWER, true).clicked() {
                         *ask = Some(Ask::AnswerAnyway);
                     }
                 });
+            });
+            ui.add_space(4.0);
+            None
+        }
+        Item::Planned { text, added } => {
+            ui.add_space(4.0);
+            let c = if *added { &t.waiting } else { &t.error };
+            crate::app::theme_frame(c).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(
+                        RichText::new(text.as_str())
+                            .text_style(theme::dense())
+                            .color(c.fg),
+                    ));
+                    if *added {
+                        ui.label(RichText::new("·").color(c.fg));
+                        if ui
+                            .link(RichText::new(words::OPEN_ON_BOARD).text_style(theme::dense()))
+                            .clicked()
+                        {
+                            *ask = Some(Ask::OpenBoard);
+                        }
+                    }
+                });
+                if !*added {
+                    ui.horizontal(|ui| {
+                        if primary_button_compact(ui, words::ADD_TASK).clicked() {
+                            *ask = Some(Ask::AddTask);
+                        }
+                        if button_compact(ui, words::TRY_AGAIN, true).clicked() {
+                            *ask = Some(Ask::TryAgain);
+                        }
+                    });
+                }
             });
             ui.add_space(4.0);
             None

@@ -1,7 +1,7 @@
 //! The Chat view: a live session (`session.rs`) with streaming text, collapsed tool calls and
 //! slash commands. The logic mirrors `harness chat`; only the rendering differs.
 
-use super::app::{App, Cmd, Hit, Msg};
+use super::app::{App, Cmd, Hit, Msg, View};
 use super::theme::Tok;
 use super::widgets::wrap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -54,6 +54,11 @@ pub(super) enum Entry {
     Summary(String),
     /// Auto found a request to build something: offers "Make this a task" or an answer.
     Offer,
+    /// What the planner did: `added` tasks (with a link to the Board), or nothing.
+    Planned {
+        text: String,
+        added: bool,
+    },
 }
 
 pub(super) struct Chat {
@@ -95,6 +100,11 @@ pub(super) struct Chat {
     auto_model: bool,
     /// The message an offer is about, until it is answered.
     offer: Option<String>,
+    /// The newest answer was for a message that looked like a change: it carries "Make this a
+    /// task".
+    maybe_change: bool,
+    /// What the planner was last asked, for "Try again".
+    last_plan: Option<String>,
 }
 
 impl Chat {
@@ -131,6 +141,8 @@ impl Chat {
             last_route: None,
             auto_model: routing,
             offer: None,
+            maybe_change: false,
+            last_plan: None,
         }
     }
 
@@ -138,13 +150,19 @@ impl Chat {
         self.live.as_ref().is_some_and(|c| c.is_busy())
     }
 
-    /// The model as the status bar says it: "Auto" while models are hidden (`[ui] show_models`),
-    /// else the model's name.
-    pub fn model_label(&self, show_models: bool) -> String {
-        if !show_models || self.routing {
-            return "Auto".into();
+    /// Whether there is an answer to turn into a task.
+    pub fn has_reply(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i, Entry::Assistant { .. }))
+    }
+
+    /// The model slot's words: its real family name, or that it is picked per message.
+    pub fn model_label(&self, _show_models: bool) -> String {
+        if self.routing || self.model.is_empty() {
+            return words::MODEL_PICKED_PER_MESSAGE.into();
         }
-        self.model.clone()
+        words::model_name(&self.model)
     }
 
     /// How full the chat's window is, from the session's last call; `None` before the first.
@@ -520,6 +538,10 @@ impl App {
         let has_tools = !self.chat.tools().is_empty();
         match k.code {
             // Esc never interrupts the agent.
+            KeyCode::Enter if empty && k.modifiers.is_empty() && self.chat.offer.is_some() => {
+                self.chat_make_task()
+            }
+            KeyCode::Esc if self.chat.offer.is_some() => self.chat_answer_anyway(),
             KeyCode::Esc => self.chat.scroll = 0,
             KeyCode::Enter if empty && k.modifiers.is_empty() => self.chat_toggle_tool(),
             KeyCode::Up if empty && has_tools => self.chat_move_tool(-1),
@@ -672,6 +694,7 @@ impl App {
     /// the conversation already, marked queued.
     fn chat_apply(&mut self, route: Route, text: &str, pending: bool) {
         self.chat.last_route = Some(route);
+        self.chat.maybe_change = false;
         match route {
             Route::Chat(kind) => {
                 if pending {
@@ -702,18 +725,24 @@ impl App {
     /// Send the planner a request (in Code mode the message itself, from "Make this a task" the
     /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
     fn chat_plan(&mut self, request: String) {
-        self.chat_note("Planning: the planner is turning this into tasks…".into());
+        self.chat.last_plan = Some(request.clone());
+        self.chat_note("Planning: turning this into tasks…".into());
         let (tx, ws) = (self.tx.clone(), self.ws.clone());
         std::thread::spawn(move || {
             let r = harness_core::setup::Setup::load(&ws)
                 .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
-                .map(|p| p.added.into_iter().map(|t| t.title).collect::<Vec<_>>())
+                .map(|p| {
+                    p.added
+                        .into_iter()
+                        .map(|t| (t.id, t.title))
+                        .collect::<Vec<_>>()
+                })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Planned(r));
         });
     }
 
-    pub(super) fn chat_planned(&mut self, r: Result<Vec<String>, String>) {
+    pub(super) fn chat_planned(&mut self, r: Result<Vec<(u32, String)>, String>) {
         // The outcome replaces "Planning…".
         if let Some(i) = self
             .chat
@@ -723,9 +752,23 @@ impl App {
         {
             self.chat.items.remove(i);
         }
+        self.chat.maybe_change = false;
         match r {
-            Ok(titles) => self.chat_note(words::planned(&titles)),
-            Err(e) => self.chat_error(format!("The planner could not finish: {e}")),
+            Ok(added) => {
+                // The new tasks show in the sidebar and on the Board at once.
+                self.board.refresh(&self.ws);
+                self.chat.items.push(Entry::Planned {
+                    text: words::planned(&added),
+                    added: !added.is_empty(),
+                });
+            }
+            Err(e) => {
+                self.chat_log(format!("planning failed: {e}"));
+                self.chat.items.push(Entry::Planned {
+                    text: words::NOT_PLANNED.into(),
+                    added: false,
+                });
+            }
         }
     }
 
@@ -742,7 +785,7 @@ impl App {
             })
             .collect();
         if turns.is_empty() {
-            self.set_flash("There is nothing to make a task from yet.", true);
+            self.set_flash("Pick a chat answer first.", true);
             return;
         }
         self.chat_resolve_offer();
@@ -755,12 +798,20 @@ impl App {
         if let Some(text) = self.chat.offer.take() {
             self.chat.items.retain(|i| !matches!(i, Entry::Offer));
             self.chat_deliver_shown(&text, Kind::Ask);
+            self.chat.maybe_change = true;
         }
     }
 
     fn chat_resolve_offer(&mut self) {
         self.chat.offer = None;
         self.chat.items.retain(|i| !matches!(i, Entry::Offer));
+    }
+
+    /// Ask the planner again with the request it had.
+    pub(super) fn chat_try_plan_again(&mut self) {
+        if let Some(r) = self.chat.last_plan.clone() {
+            self.chat_plan(r);
+        }
     }
 
     /// Step to the next mode (Alt+M).
@@ -859,7 +910,7 @@ impl App {
             "task" => self.chat_make_task(),
             "mode" if args.is_empty() => {
                 let hint = words::mode_hint(self.chat.mode);
-                self.chat_note(format!("mode: {}. {hint}", self.chat.mode.label()));
+                self.chat_note(format!("mode: {}. {hint}", words::mode(self.chat.mode)));
             }
             "mode" => match Mode::parse(args) {
                 Some(m) => self.chat_set_mode(m),
@@ -986,10 +1037,7 @@ impl App {
                         out.push(Line::from(spans));
                     }
                     if *queued {
-                        out.push(Line::styled(
-                            "  Queued – read at the next step",
-                            th.fg(Tok::Running),
-                        ));
+                        out.push(Line::styled(format!("  {}", words::QUEUED_NOTE), th.dim()));
                     }
                 }
                 Entry::Assistant { text, at } => {
@@ -1000,7 +1048,7 @@ impl App {
                     for l in wrap(text, width.saturating_sub(2)) {
                         out.push(Line::styled(format!("  {l}"), th.text()));
                     }
-                    if last_reply == Some(n) {
+                    if last_reply == Some(n) && self.chat.maybe_change {
                         let label = format!("[{}]", words::MAKE_TASK);
                         acts.push((out.len(), 2, label.chars().count() as u16, Cmd::MakeTask));
                         out.push(Line::styled(format!("  {label}"), th.fg(Tok::Accent)));
@@ -1077,6 +1125,39 @@ impl App {
                     }
                 }
                 Entry::Summary(t) => out.push(Line::styled(format!("  — {t}"), dim)),
+                Entry::Planned { text, added } => {
+                    claude_spoke = false;
+                    if *added {
+                        let link = format!("[{}]", words::OPEN_ON_BOARD);
+                        let head = format!("· {text} · ");
+                        let x = head.chars().count() as u16;
+                        acts.push((
+                            out.len(),
+                            x,
+                            link.chars().count() as u16,
+                            Cmd::Go(View::Board),
+                        ));
+                        out.push(Line::from(vec![
+                            Span::styled(head, dim),
+                            Span::styled(link, th.fg(Tok::Accent)),
+                        ]));
+                    } else {
+                        out.push(Line::styled(format!("✗ {text}"), th.fg(Tok::Error)));
+                        let (add, again) = (
+                            format!("[{}]", words::ADD_TASK),
+                            format!("[{}]", words::TRY_AGAIN),
+                        );
+                        let (aw, tw) = (add.chars().count() as u16, again.chars().count() as u16);
+                        acts.push((out.len(), 2, aw, Cmd::AddTask));
+                        acts.push((out.len(), 4 + aw, tw, Cmd::TryPlan));
+                        out.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(add, th.bold(Tok::Accent)),
+                            Span::raw("  "),
+                            Span::styled(again, th.fg(Tok::Accent)),
+                        ]));
+                    }
+                }
                 Entry::Offer => {
                     claude_spoke = false;
                     out.push(Line::styled(format!("· {}", words::OFFER), dim));
@@ -1089,10 +1170,11 @@ impl App {
                     acts.push((out.len(), 4 + mw, aw, Cmd::AnswerAnyway));
                     out.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(make, th.fg(Tok::Accent)),
+                        Span::styled(make, th.bold(Tok::Accent)),
                         Span::raw("  "),
                         Span::styled(answer, th.fg(Tok::Accent)),
                     ]));
+                    out.push(Line::styled("  Enter make a task · Esc just answer", dim));
                 }
             }
         }

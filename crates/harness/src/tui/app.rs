@@ -121,6 +121,8 @@ pub enum Cmd {
     MakeTask,
     /// Answer an offered message as a question instead of planning it.
     AnswerAnyway,
+    /// Ask the planner again with the request it had.
+    TryPlan,
     Quit,
 }
 
@@ -221,7 +223,7 @@ pub enum Msg {
     /// The router's answer for the message(s) that waited for it.
     Routed(Result<harness_core::auto::Decision, String>),
     /// The planner finished: the titles of the tasks it added.
-    Planned(Result<Vec<String>, String>),
+    Planned(Result<Vec<(u32, String)>, String>),
 }
 
 pub(super) struct Flash {
@@ -709,6 +711,7 @@ impl App {
                 self.chat_make_task();
             }
             Cmd::AnswerAnyway => self.chat_answer_anyway(),
+            Cmd::TryPlan => self.chat_try_plan_again(),
             Cmd::Quit => self.quit = true,
         }
     }

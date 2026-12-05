@@ -68,7 +68,7 @@ pub(crate) enum Msg {
     ChatEnded(u64),
     Routed(Result<harness_core::auto::Decision, String>),
     /// The planner finished: the titles of the tasks it added.
-    Planned(Result<Vec<String>, String>),
+    Planned(Result<Vec<(u32, String)>, String>),
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<harness_core::advisor::Hint>),
     Models(Result<Vec<crate::views::setup::FamilyRow>, String>),
@@ -367,10 +367,8 @@ impl App {
 
     /// The status bar as one line (model, context, session cost, tips).
     pub fn status_text(&self) -> String {
-        let mut parts = vec![
-            self.chat.model_text(self.show_models),
-            format!("Mode: {}", self.chat.mode_text()),
-        ];
+        let mut parts: Vec<String> = self.chat.model_text(self.show_models).into_iter().collect();
+        parts.push(format!("Mode: {}", self.chat.mode_text()));
         parts.push(match self.context_percent() {
             Some(p) => format!("Context {}", crate::fmt::percent(p)),
             None => "Context: –".to_string(),

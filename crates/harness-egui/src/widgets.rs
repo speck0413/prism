@@ -67,6 +67,20 @@ pub fn primary_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Respons
     )
 }
 
+/// The primary action inside a card or a row (28 high).
+pub fn primary_button_compact(ui: &mut Ui, text: &str) -> Response {
+    let t = theme::current(ui.ctx());
+    solid_button(
+        ui,
+        text,
+        t.primary,
+        t.primary_hover,
+        t.primary_contrast,
+        28.0,
+        true,
+    )
+}
+
 /// A destructive action: error colour, only on the button that confirms it.
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
     let t = theme::current(ui.ctx());

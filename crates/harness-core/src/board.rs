@@ -205,6 +205,23 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
     Ok(Board { columns, cards })
 }
 
+impl Board {
+    /// The column indices in the order the sidebar lists them (HS-11): needs you first, then
+    /// blocked, then running, then queued, then done. Board order keeps ties apart.
+    pub fn sidebar_order(&self) -> Vec<usize> {
+        let rank = |c: &Column| match (c.kind.as_str(), c.id.as_str()) {
+            ("human", _) => 0,
+            (_, BLOCKED) => 1,
+            (_, TODO) => 3,
+            (_, DONE) => 4,
+            _ => 2,
+        };
+        let mut v: Vec<usize> = (0..self.columns.len()).collect();
+        v.sort_by_key(|&i| rank(&self.columns[i]));
+        v
+    }
+}
+
 /// A task's stage in plain words; the state id when there is no plain word for it. Both front ends
 /// and the dashboard use this one mapping.
 pub fn stage_word(state: &str) -> String {
@@ -307,6 +324,30 @@ mod tests {
             .into_iter()
             .find(|c| c.id == id)
             .unwrap()
+    }
+
+    #[test]
+    fn the_sidebar_lists_needs_you_first_then_blocked_running_queued_done() {
+        let col = |id: &str, kind: &str| Column {
+            id: id.into(),
+            kind: kind.into(),
+        };
+        let b = Board {
+            columns: vec![
+                col("todo", "todo"),
+                col("red", "agent"),
+                col("approve", "human"),
+                col("blocked", "blocked"),
+                col("done", "done"),
+            ],
+            cards: vec![],
+        };
+        let ids: Vec<&str> = b
+            .sidebar_order()
+            .into_iter()
+            .map(|i| b.columns[i].id.as_str())
+            .collect();
+        assert_eq!(ids, ["approve", "blocked", "red", "todo", "done"]);
     }
 
     #[test]

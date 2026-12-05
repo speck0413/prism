@@ -351,8 +351,10 @@ fn text_of(buf: &Buffer) -> String {
 fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued() {
     let mut t = T::new();
     t.wait("sign-in check", |a| a.auth_known());
-    // Models are hidden by default: the status line says only "auto".
-    let frame = t.assert_frame("Auto  $0.00");
+    // Models are hidden by default: the status line has the mode slot, never a model, and the
+    // context slot is always there.
+    let frame = t.assert_frame("Auto  Context –  $0.00");
+    assert!(!frame.contains("Auto  Auto"), "{frame}");
     assert!(!frame.contains("claude-"), "{frame}");
     assert!(frame.contains("Signed in"), "{frame}");
     // The first message goes to the router (the first one-shot call), which picks haiku.
@@ -372,6 +374,17 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     t.type_text("second");
     t.key(KeyCode::Enter);
     let frame = t.assert_frame("Queued – read at the next step");
+    // Queued is grey, never the running yellow (HS-10).
+    let (y, line) = frame
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("Queued – read"))
+        .unwrap();
+    let x = line[..line.find("Queued – read").unwrap()].chars().count() as u16;
+    let y = y as u16;
+    let th = t.app.theme;
+    assert_eq!(t.last[(x, y)].fg, th.c(super::theme::Tok::Secondary));
+    assert_ne!(t.last[(x, y)].fg, th.c(super::theme::Tok::Running));
     assert!(frame.contains("second"), "{frame}");
     t.shot("chat-queued");
 
@@ -399,7 +412,7 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     t.shot("chat-answered");
     // With models shown, the status line names what the router picked.
     t.show_models();
-    t.assert_frame("claude-haiku-9-1");
+    t.assert_frame("Haiku");
     t.key(KeyCode::F(2));
 
     // Enter on an empty input expands the selected tool call.
@@ -453,7 +466,7 @@ fn slash_commands_remember_model_reload_and_unknown() {
         .contains("the build uses cargo"));
     t.type_text("/model");
     t.key(KeyCode::Enter);
-    t.assert_frame("model: Auto");
+    t.assert_frame("model: Picked per message");
     t.type_text("/model auto");
     t.key(KeyCode::Enter);
     t.assert_frame("Auto: the next message picks its own model.");
@@ -535,7 +548,7 @@ fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
             .contains("<project_context>"),
         "rules are not inlined in a chat turn"
     );
-    t.assert_frame("Auto → Chat");
+    t.assert_frame("Auto › Chat");
     t.shot("modes-auto-chat");
 
     // 2: another ask keeps the session as it is.
@@ -560,7 +573,7 @@ fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
         "{argv:?}"
     );
     assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
-    let frame = t.assert_frame("Auto → Research (web)");
+    let frame = t.assert_frame("Auto › Web search");
     // The restart is machinery: Logs only, never the conversation.
     assert!(!frame.contains("uncached"), "{frame}");
     assert!(!frame.contains("restarts"), "{frame}");
@@ -585,16 +598,20 @@ fn a_build_request_in_auto_is_offered_as_a_task_and_chat_mode_just_answers_it() 
     let mut t = T::new();
     router_says(&t, 1, "haiku", "ask");
     say(&mut t, "hello there");
-    // The reply carries the button, quietly.
-    t.assert_frame("[Make this a task]");
+    // A plain answer carries no button: it is not a change (UI-01).
+    t.assert_not_frame("[Make this a task]");
     router_says(&t, 2, "sonnet", "build");
     t.type_text("add a login page");
     t.key(KeyCode::Enter);
     t.wait_frame("This looks like a change to your project.");
     let frame = t.assert_frame("[Just answer]");
     assert!(frame.contains("[Make this a task]"), "{frame}");
+    assert!(
+        frame.contains("Enter make a task · Esc just answer"),
+        "{frame}"
+    );
     assert_eq!(starts(&t), 1, "nothing was sent to the model");
-    t.assert_frame("Auto → Code");
+    t.assert_frame("Auto › Code");
     t.shot("modes-auto-offer");
 
     // "Just answer" sends it as a question.
@@ -624,7 +641,7 @@ fn web_forces_research_without_asking_the_router() {
         flag_value(&argv, "--tools").as_deref(),
         Some("WebSearch,WebFetch,Read")
     );
-    t.assert_frame("Chat → Research (web)");
+    t.assert_frame("Chat › Web search");
     t.type_text("/web");
     t.key(KeyCode::Enter);
     t.assert_frame("Type your question after /web.");
@@ -652,7 +669,11 @@ fn code_mode_sends_every_message_to_the_planner() {
     .unwrap();
     t.type_text("build me a login");
     t.key(KeyCode::Enter);
-    t.wait_frame("Added a task: Sign in.");
+    t.wait_frame("Added task #1");
+    // The sidebar and the Board have it already.
+    let frame = t.assert_frame("[Open on the Board]");
+    assert!(!frame.contains("No tasks yet"), "{frame}");
+    assert!(frame.contains("#1 Sign in"), "{frame}");
     // No router call: the first call is the planner's, with the message as the request.
     let prompt = std::fs::read_to_string(t.path("t/prompt.1")).unwrap();
     assert!(prompt.contains("Request: build me a login"), "{prompt}");
@@ -671,10 +692,16 @@ fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
     let mut t = T::new();
     router_says(&t, 1, "haiku", "ask");
     say(&mut t, "how do we log in");
-    // The button is quiet and sits under the reply.
-    t.assert_frame("[Make this a task]");
-    t.click(MouseButton::Left, "[Make this a task]");
-    t.wait_frame("The planner did not add any tasks.");
+    // No button under a plain answer; /task does it.
+    t.assert_not_frame("[Make this a task]");
+    t.type_text("/task");
+    t.key(KeyCode::Enter);
+    let frame = t.wait_frame("Claude couldn't turn this into a task.");
+    assert!(
+        frame.contains("[Add task…]") && frame.contains("[Try again]"),
+        "{frame}"
+    );
+    assert!(!frame.contains("planner"), "{frame}");
     let prompt = std::fs::read_to_string(t.path("t/prompt.2")).unwrap();
     assert!(prompt.contains("User: how do we log in"), "{prompt}");
     assert!(
@@ -1704,7 +1731,7 @@ fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
     t.type_text("/model");
     t.key(KeyCode::Enter);
     assert_eq!(t.app.chat_input(), "");
-    t.assert_frame("model: Auto");
+    t.assert_frame("model: Picked per message");
 }
 
 #[test]
@@ -1786,7 +1813,8 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
             .unwrap_or_else(|| panic!("no {name}\n{frame}"))
     };
     // Needs you first, then failed, idle (newest first), done, unknown last.
-    let order = ["web-shop", "broken", "quiet", " ws ", "api", "buildbox"];
+    // An unreachable remote needs you (Reconnect), so it sorts with the needs-you rows.
+    let order = ["web-shop", "buildbox", "broken", "quiet", " ws ", "api"];
     let ys: Vec<usize> = order.iter().map(|n| at(n)).collect();
     assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}\n{frame}");
     // One line per workspace with the facts in plain words.
@@ -1808,7 +1836,7 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
     assert!(rows[at("quiet")].contains("○ Idle") && rows[at("quiet")].contains("Nothing running"));
     assert!(rows[at("api")].contains("✓ Done") && rows[at("api")].contains("1/1"));
     assert!(
-        rows[at("buildbox")].contains("No answer")
+        rows[at("buildbox")].contains("! Reconnect")
             && rows[at("buildbox")].contains("Can't reach buildbox")
             && rows[at("buildbox")].contains("never"),
         "{}",
@@ -1888,15 +1916,13 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
     t.key(KeyCode::Enter);
     assert_eq!(t.app.take_effect(), Some(Effect::Open(shop.clone())));
     // A remote workspace says where it lives.
-    for _ in 0..5 {
-        t.key(KeyCode::Down);
-    }
+    t.key(KeyCode::Down);
     t.key(KeyCode::Enter);
     let frame = t.assert_frame("buildbox");
     assert!(frame.contains("is on buildbox"), "{frame}");
     // The open workspace goes to its chat.
     t.key(KeyCode::Home);
-    for _ in 0..3 {
+    for _ in 0..4 {
         t.key(KeyCode::Down);
     }
     t.key(KeyCode::Enter);
@@ -1938,4 +1964,45 @@ fn a_task_in_progress_is_yellow_with_its_step_in_plain_words() {
     let (x, y) = t.find("◐ Writing tests");
     assert_eq!(t.last[(x, y)].fg, Color::Rgb(0xFF, 0xC6, 0x6B));
     t.shot("board-in-progress");
+}
+
+#[test]
+fn the_view_keys_in_the_hint_are_the_keys_that_are_bound() {
+    let mut t = T::new();
+    let frame = t.assert_frame("F1-F5 switch");
+    assert!(!frame.contains("F1-F4"), "{frame}");
+    for (n, view) in [
+        (1, View::Dashboard),
+        (2, View::Chat),
+        (3, View::Board),
+        (4, View::Runs),
+        (5, View::Settings),
+    ] {
+        t.key(KeyCode::F(n));
+        assert_eq!(t.app.view(), view, "F{n}");
+    }
+}
+
+#[test]
+fn an_unreachable_remote_is_a_solid_red_reconnect_badge() {
+    let mut t = T::new();
+    t.registry
+        .touch_at(&Entry::remote("buildbox", "~/shop"), 500)
+        .unwrap();
+    t.key(KeyCode::F(1));
+    t.assert_frame("! Reconnect");
+    let (x, y) = t.find("! Reconnect");
+    assert_eq!(t.last[(x, y)].bg, Color::Rgb(0xE5, 0x59, 0x4B));
+}
+
+#[test]
+fn the_sidebar_lists_waiting_for_you_before_to_do() {
+    let mut t = T::new();
+    let a = tasks::add(&t.ws, "First", "", "tdd").unwrap();
+    tasks::add(&t.ws, "Second", "", "tdd").unwrap();
+    tasks::set_state(&t.ws, a.id, "approve", "").unwrap();
+    t.app.board.refresh(&t.app.ws);
+    let frame = t.draw();
+    let at = |w: &str| frame.find(w).unwrap_or_else(|| panic!("no {w}\n{frame}"));
+    assert!(at("Waiting for you") < at("To do"), "{frame}");
 }

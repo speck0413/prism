@@ -380,7 +380,7 @@ impl App {
         // Columns.
         let show_ctx = w >= 104;
         let show_host = w >= 84;
-        let (name_w, host_w, state_w) = (15usize, 8usize, 14usize);
+        let (name_w, host_w, state_w) = (14usize, 8usize, 15usize);
         let tail_w = 6 + 8 + 6 + if show_ctx { 15 } else { 0 };
         let fixed = 1 + state_w + name_w + if show_host { host_w + 1 } else { 0 } + tail_w + 3;
         let now_w = w.saturating_sub(fixed).max(8);

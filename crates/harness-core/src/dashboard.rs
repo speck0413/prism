@@ -232,7 +232,9 @@ pub fn sort(mut v: Vec<Summary>) -> Vec<Summary> {
 fn remote_summary(entry: &Entry, host: &str, cx: &Context) -> Summary {
     let mut s = Summary::base(entry);
     let Some(probe) = cx.remote else {
-        s.detail = Some("remote status is not available here yet".into());
+        // No way to ask this host from here: the person has to reconnect (HS-11).
+        s.detail = Some(format!("Can't reach {host}"));
+        s.set(State::NeedsYou, Some(Reason::ConnectionLost));
         return s;
     };
     match probe.status(host, &entry.path) {
@@ -634,13 +636,25 @@ mod tests {
     }
 
     #[test]
-    fn remote_entries_use_the_probe_or_are_unknown() {
+    fn remote_entries_use_the_probe_or_need_a_reconnect() {
+        // No way to ask the host: it reads "Reconnect", needs you, and sorts with needs-you.
         let s = summary_with(&Entry::remote("box", "~/shop"), &cx());
         assert_eq!(
-            (s.state, s.name.as_str(), s.host.as_deref()),
-            (State::Unknown, "shop", Some("box"))
+            (
+                s.state,
+                s.needs_you_reason,
+                s.name.as_str(),
+                s.host.as_deref()
+            ),
+            (
+                State::NeedsYou,
+                Some(Reason::ConnectionLost),
+                "shop",
+                Some("box")
+            )
         );
-        assert!(s.detail.is_some());
+        assert_eq!(s.detail.as_deref(), Some("Can't reach box"));
+        assert_eq!(s.colour, Colour::NeedsYou);
 
         let row = |status: &str, stale| RemoteSession {
             id: "a".into(),

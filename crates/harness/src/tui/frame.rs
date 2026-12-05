@@ -175,7 +175,12 @@ impl App {
             }
             x += sep;
             // A task action that does not apply to the selected task is dim.
-            let off = matches!(d.cmd, Cmd::Task(act) if !self.act_enabled(act));
+            let off = match d.cmd {
+                Cmd::Task(act) => !self.act_enabled(act),
+                // "Make this a task" needs a chat answer to work from.
+                Cmd::MakeTask => !self.chat.has_reply(),
+                _ => false,
+            };
             let bg = |s: Style| {
                 if pressed {
                     s.bg(th.c(Tok::Selected))
@@ -315,7 +320,8 @@ impl App {
             ]),
             None,
         )];
-        for col in &board.columns {
+        // Needs you first, then blocked, running, queued and done (HS-11).
+        for col in board.sidebar_order().into_iter().map(|i| &board.columns[i]) {
             let cards: Vec<_> = board.cards.iter().filter(|c| c.state == col.id).collect();
             if cards.is_empty() {
                 continue;
@@ -507,12 +513,18 @@ impl App {
             left = vec![Span::styled(format!(" {}", fl.text), on(th.fg(tok)))];
         }
         let logs_on = self.panel_open && self.panel == Panel::Logs;
+        // The mode slot always; the model slot only while models are shown.
         let mut right = format!(
             "{}  ",
-            self.chat.model_label(self.rl.setup.config.show_models())
+            harness_core::words::mode_status(self.chat.mode, self.chat.last_route)
         );
-        if let Some(p) = self.context_pct() {
-            right.push_str(&format!("Context {p:.0}%  "));
+        if self.rl.setup.config.show_models() {
+            right.push_str(&format!("{}  ", self.chat.model_label(true)));
+        }
+        // The context slot never drops out: a dash until the first measurement.
+        match self.context_pct() {
+            Some(p) => right.push_str(&format!("Context {p:.0}%  ")),
+            None => right.push_str("Context –  "),
         }
         right.push_str(&format!("{}  │  ", super::words::money(self.spent())));
         let right = vec![

@@ -26,8 +26,8 @@ pub fn render(template: &str, ctx: &PromptParts) -> String {
     let mut filled = conditional(template, "subagents", ctx.subagents);
     filled = conditional(&filled, "tools", !ctx.tools.is_empty());
     filled = conditional(&filled, "bash", has(&["Bash"]));
-    // Kept for any tool list: the canary golden (Read, Bash) carries the Write/Edit line.
-    filled = conditional(&filled, "writing", !ctx.tools.is_empty());
+    // The file-writing rule names Write and Edit, so it needs one of them in the call.
+    filled = conditional(&filled, "writing", has(&["Write", "Edit"]));
     filled = filled
         .replace("{{tools}}", &tools_block(ctx.tools, ctx.tool_notes))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
@@ -191,6 +191,19 @@ mod tests {
         let read = tools(&["Read"]);
         let out = render(TEMPLATE, &parts(&read, ""));
         assert!(out.contains("<tools>") && !out.contains("bash"), "{out}");
+    }
+
+    #[test]
+    fn the_write_and_edit_rule_needs_write_or_edit_among_the_tools() {
+        let line = "Create and change files with the Write and Edit tools";
+        for (names, want) in [
+            (vec!["Read", "Bash"], false),
+            (vec!["Read", "Write"], true),
+            (vec!["Edit"], true),
+        ] {
+            let t = tools(&names);
+            assert_eq!(render(TEMPLATE, &parts(&t, "")).contains(line), want);
+        }
     }
 
     #[test]

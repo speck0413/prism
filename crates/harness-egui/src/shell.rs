@@ -769,7 +769,12 @@ impl App {
         }
         let titles = status::board_titles(&board);
         let mut pick: Option<u32> = None;
-        for (col, title) in board.columns.iter().zip(titles) {
+        // Needs you first, then blocked, running, queued and done (HS-11).
+        for (col, title) in board
+            .sidebar_order()
+            .into_iter()
+            .map(|i| (&board.columns[i], titles[i].clone()))
+        {
             let cards: Vec<_> = board.cards.iter().filter(|c| c.state == col.id).collect();
             if cards.is_empty() {
                 continue;
@@ -1277,7 +1282,7 @@ impl App {
                 let (ic, col, txt) = if ok {
                     (Icon::CheckCircle, t.ok.fg, "Signed in")
                 } else {
-                    (Icon::Warning, t.error.fg, "Not signed in")
+                    (Icon::Person, t.error.fg, "Not signed in")
                 };
                 let r = bar_item(ui, ic, if ok { "" } else { "Sign in" }, col, t, false);
                 if !ok && r.clicked() {
@@ -1332,26 +1337,30 @@ impl App {
                 {
                     run = Some(Cmd::Panel(Drawer::Context));
                 }
+                // The model slot only while models are shown: a chip icon and its real name.
                 if self.show_models {
-                    ui.label(
-                        RichText::new(self.chat.model_label())
-                            .size(12.0)
-                            .color(t.text_secondary),
-                    );
+                    let name = self.chat.model_label();
+                    bar_item(ui, Icon::Memory, &name, t.text_secondary, t, false)
+                        .on_hover_text("Model");
                 }
-                // The mode, quietly: what the chat last did with a message.
-                // The arrow is drawn as an icon: the text font has no glyph for it.
-                let text = self.chat.mode_text();
-                let hint = harness_core::words::mode_hint(self.chat.mode);
+                // The mode: an icon, the word, and what Auto picked for the last message.
                 // (This row runs right to left, so the parts go in last first.)
-                let parts: Vec<&str> = text.split(" → ").collect();
+                let text = self.chat.mode_text();
+                let tip = harness_core::words::mode_tip(self.chat.mode, self.chat.last_route);
+                let picked = self
+                    .chat
+                    .last_route
+                    .map(harness_core::words::route)
+                    .unwrap_or(harness_core::words::mode(self.chat.mode));
+                let parts: Vec<&str> = text.split(harness_core::words::MODE_SEP).collect();
                 for (i, part) in parts.iter().enumerate().rev() {
                     ui.label(RichText::new(*part).size(12.0).color(t.text_secondary))
-                        .on_hover_text(hint);
+                        .on_hover_text(&tip);
                     if i > 0 {
                         icons::icon_colored(ui, Icon::ChevronRight, 12.0, t.text_secondary);
                     }
                 }
+                icons::icon_colored(ui, mode_icon(picked), 14.0, t.text_secondary);
             });
         });
         let r = ui.interact(
@@ -1882,4 +1891,14 @@ fn bar_item(
         );
     }
     r
+}
+
+/// The icon of a mode or of what a message was treated as.
+fn mode_icon(word: &str) -> Icon {
+    match word {
+        "Chat" => Icon::ChatBubble,
+        "Web search" => Icon::Search,
+        "Code" => Icon::Terminal,
+        _ => Icon::Lightbulb,
+    }
 }
