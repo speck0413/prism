@@ -47,5 +47,6 @@ pub mod thread;
 pub mod trust;
 pub mod uicheck;
 pub mod watch;
+pub mod words;
 pub mod workflow;
 pub mod workspace;

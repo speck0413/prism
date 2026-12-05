@@ -22,6 +22,13 @@ pub struct ContextState {
     loading: bool,
 }
 
+impl ContextState {
+    /// The measured share of the window in use, from the same breakdown the panel shows.
+    pub(crate) fn percent(&self) -> Option<f64> {
+        self.data.as_ref().and_then(|b| b.total.percent)
+    }
+}
+
 fn tokens_text(c: &Category) -> String {
     match c.tokens {
         None => "unknown".into(),
@@ -64,6 +71,24 @@ impl App {
             })();
             bus.send(Msg::Breakdown(r.map_err(|e| format!("{e:#}"))));
         });
+    }
+
+    /// Keep the breakdown fresh for the status bar even when the panel is closed.
+    pub(crate) fn ensure_context(&mut self) {
+        let wanted = self.context.dirty
+            || (self.context.data.is_none()
+                && self.context.empty.is_none()
+                && self.chat.context_percent().is_some());
+        if wanted && !self.context.loading && self.ws.as_ref().is_some_and(|w| w.initialised) {
+            self.request_breakdown(false);
+        }
+    }
+
+    /// How full the window is: the measured breakdown first, the live session until then.
+    pub(crate) fn context_percent(&self) -> Option<f64> {
+        self.context
+            .percent()
+            .or_else(|| self.chat.context_percent())
     }
 
     pub(crate) fn on_breakdown(&mut self, r: Result<Box<Breakdown>, String>) {
@@ -155,6 +180,12 @@ impl App {
                 w,
             );
             ui.add_space(2.0);
+            // One bar and one line by default; the category table, the auto-compact rule and
+            // the loaded items sit behind a closed "Details" (HS-21).
+            egui::CollapsingHeader::new(RichText::new("Details").text_style(theme::label()))
+                .id_salt("context_details")
+                .default_open(false)
+                .show(ui, |ui| {
             let mut estimated = false;
             for (i, c) in b.categories.iter().enumerate() {
                 estimated |= !c.exact && c.tokens.is_some();
@@ -233,6 +264,7 @@ impl App {
             group(ui, format!("Memory ({} lines)", b.memory_lines), &mut |ui| {
                 help(ui, "Remembered facts are added to every new conversation. Edit them in Settings.");
             });
+                });
         });
     }
 

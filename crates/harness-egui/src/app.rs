@@ -29,12 +29,10 @@ pub struct AppConfig {
     /// The "Open folder" dialog; `None` when the person cancels.
     pub pick_folder: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     pub open_url: Opener<str>,
-    /// Run this command line in the system terminal.
-    pub open_terminal: Opener<str>,
     pub open_path: Opener<Path>,
     /// How often sign-in is checked while waiting.
     pub auth_poll: Duration,
-    /// How long to wait for the sign-in URL before offering the terminal.
+    /// How long to wait for the sign-in URL before offering to try again.
     pub url_wait: Duration,
     pub toast_time: Duration,
     /// The workspaces this user has opened (the dashboard reads it).
@@ -50,7 +48,6 @@ impl AppConfig {
             workspace: None,
             pick_folder: Arc::new(crate::os::pick_folder),
             open_url: Arc::new(|u: &str| crate::os::open_with_default(u)),
-            open_terminal: Arc::new(|c: &str| crate::os::open_terminal(c)),
             open_path: Arc::new(|p: &Path| crate::os::open_path(p)),
             auth_poll: Duration::from_secs(2),
             url_wait: Duration::from_secs(10),
@@ -151,7 +148,6 @@ pub(crate) struct Palette {
 
 pub(crate) struct Waiting {
     pub login: Option<Login>,
-    pub terminal: bool,
     pub started: Instant,
     pub last_poll: Instant,
     pub inflight: bool,
@@ -214,6 +210,8 @@ pub struct App {
     pub(crate) sign_in: SignIn,
     pub(crate) skipped_sign_in: bool,
     pub(crate) main: Main,
+    /// The last view that was not Settings (where leaving Settings goes back to).
+    pub(crate) last_view: Main,
     pub(crate) open_tabs: Vec<Main>,
     pub(crate) ribbon: Ribbon,
     pub(crate) ribbon_collapsed: bool,
@@ -229,6 +227,11 @@ pub struct App {
     pub(crate) log: Vec<String>,
     pub(crate) show_models: bool,
     pub(crate) toasts: Vec<Toast>,
+    /// Where the main area ends and how tall the chat box is: toasts sit clear of both.
+    pub(crate) main_rect: egui::Rect,
+    pub(crate) toast_lift: f32,
+    /// Changes seen on disk before this moment are the app's own.
+    pub(crate) ignore_reload_until: Option<Instant>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
     pub(crate) board: BoardState,
@@ -273,6 +276,7 @@ impl App {
             sign_in: SignIn::Idle,
             skipped_sign_in: false,
             main: Main::Dashboard,
+            last_view: Main::Dashboard,
             open_tabs: Vec::new(),
             ribbon: Ribbon::Home,
             ribbon_collapsed: false,
@@ -288,6 +292,9 @@ impl App {
             log: Vec::new(),
             show_models: false,
             toasts: Vec::new(),
+            main_rect: egui::Rect::NOTHING,
+            toast_lift: 0.0,
+            ignore_reload_until: None,
             banner: None,
             chat: ChatState::default(),
             board: BoardState::default(),
@@ -358,7 +365,28 @@ impl App {
 
     /// The status bar as one line (model, context, session cost, tips).
     pub fn status_text(&self) -> String {
-        self.chat.status_text(self.hints.len(), self.show_models)
+        let mut parts = vec![self.chat.model_text(self.show_models)];
+        parts.push(match self.context_percent() {
+            Some(p) => format!("Context {}", crate::fmt::percent(p)),
+            None => "Context: –".to_string(),
+        });
+        parts.push(format!("Session cost {}", crate::fmt::usd(self.spent())));
+        if !self.hints.is_empty() {
+            let n = self.hints.len();
+            parts.push(format!("{n} tip{}", if n == 1 { "" } else { "s" }));
+        }
+        parts.join(" · ")
+    }
+
+    /// Where the main area starts, from the top of the window: the top bars (and the status
+    /// header while it shows). UI-02 allows 84 px for the bars alone.
+    pub fn top_chrome_px(&self) -> f32 {
+        self.main_rect.min.y
+    }
+
+    /// How many toasts are on screen (never more than one).
+    pub fn toast_count(&self) -> usize {
+        self.toasts.len()
     }
 
     pub fn theme_preference(&self) -> egui::ThemePreference {
@@ -383,6 +411,8 @@ impl App {
 
     pub(crate) fn toast(&mut self, text: impl Into<String>) {
         let expires = Instant::now() + self.cfg.toast_time;
+        // One at a time: the newest replaces the one on screen (UI-51, UX-38).
+        self.toasts.clear();
         self.toasts.push(Toast {
             text: text.into(),
             expires,
@@ -457,29 +487,12 @@ impl App {
         };
         self.sign_in = SignIn::Waiting(Box::new(Waiting {
             login,
-            terminal: false,
             started: Instant::now(),
             last_poll: Instant::now(),
             inflight: false,
             code: String::new(),
             notice,
         }));
-    }
-
-    pub(crate) fn sign_in_in_terminal(&mut self) {
-        let bin = auth::binary().unwrap_or_else(|| "claude".into());
-        let bin = if bin.contains(' ') {
-            format!("'{bin}'")
-        } else {
-            bin
-        };
-        self.log("opened the system terminal to run: claude auth login");
-        (self.cfg.open_terminal)(&format!("{bin} auth login"));
-        if let SignIn::Waiting(w) = &mut self.sign_in {
-            w.login = None;
-            w.terminal = true;
-            w.notice = None;
-        }
     }
 
     fn poll_sign_in(&mut self, ctx: &egui::Context) {
@@ -570,6 +583,7 @@ impl App {
         let Some(root) = self.ws().map(|w| w.root.clone()) else {
             return;
         };
+        self.ignore_reload_until = Some(Instant::now() + Duration::from_secs(3));
         match harness_core::init::init(&root) {
             Ok(created) => {
                 self.log(format!("set up folder: created {} files", created.len()));
@@ -638,6 +652,9 @@ impl App {
                 self.dash.dirty = true;
             }
             WsEvent::ContextChanged => self.context.dirty = true,
+            // The app's own writes (setting up a folder) are not outside changes.
+            WsEvent::ReloadNeeded { .. }
+                if self.ignore_reload_until.is_some_and(|u| Instant::now() < u) => {}
             WsEvent::ReloadNeeded { items } => {
                 self.chat.reload_hint = Some(items.clone());
                 self.refresh_show_models();
@@ -666,20 +683,27 @@ impl App {
 
     /// Show a main-area tab (opening it first when it is a closable one).
     pub(crate) fn show_main(&mut self, m: Main) {
-        if matches!(m, Main::Task(_) | Main::Settings) && !self.open_tabs.contains(&m) {
+        if matches!(m, Main::Task(_)) && !self.open_tabs.contains(&m) {
             self.open_tabs.push(m);
         }
         self.main = m;
         if m == Main::Settings {
             self.ribbon = Ribbon::Settings;
+        } else {
+            self.last_view = m;
         }
         self.on_view_shown(m);
     }
 
     pub(crate) fn close_main(&mut self, m: Main) {
         self.open_tabs.retain(|t| *t != m);
+        if m == Main::Settings && self.ribbon == Ribbon::Settings {
+            self.ribbon = Ribbon::Home;
+        }
         if self.main == m {
-            self.main = if self.ws.is_some() {
+            self.main = if m == Main::Settings && self.last_view != Main::Settings {
+                self.last_view
+            } else if self.ws.is_some() {
                 Main::Chat
             } else {
                 Main::Dashboard
@@ -723,7 +747,7 @@ impl App {
         ui.add_space(theme::S2);
     }
 
-    /// Toasts: bottom centre, raised, a status border, a status icon and a close button.
+    /// Toasts: bottom left above the status bar, one at a time, clear of the chat box.
     fn toasts_ui(&mut self, ctx: &egui::Context) {
         if self.toasts.is_empty() {
             return;
@@ -732,10 +756,23 @@ impl App {
         let mut close = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Tooltip)
-            .anchor(
-                egui::Align2::CENTER_BOTTOM,
-                egui::vec2(0.0, -(theme::STATUS_BAR + theme::S6)),
-            )
+            .anchor(egui::Align2::LEFT_BOTTOM, {
+                let screen = ctx.content_rect();
+                let below_main = if self.main_rect.is_positive() {
+                    (screen.max.y - self.main_rect.max.y).max(0.0)
+                } else {
+                    theme::STATUS_BAR
+                };
+                let left = if self.main_rect.is_positive() {
+                    self.main_rect.min.x
+                } else {
+                    0.0
+                };
+                egui::vec2(
+                    left + theme::S4,
+                    -(below_main + self.toast_lift + theme::S2),
+                )
+            })
             .show(ctx, |ui| {
                 for (i, toast) in self.toasts.iter().enumerate() {
                     egui::Frame::new()

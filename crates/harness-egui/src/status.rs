@@ -10,7 +10,7 @@ use harness_core::dashboard::{Colour, Reason, State};
 pub fn colors(t: &Tokens, c: Color) -> StatusColors {
     match c {
         Color::Green => t.ok,
-        Color::Yellow => t.needs_you,
+        Color::Yellow => t.running,
         Color::Red => t.error,
         Color::Grey => t.waiting,
     }
@@ -28,7 +28,7 @@ pub fn card_colors(t: &Tokens, c: &Card) -> StatusColors {
 pub fn dash_colors(t: &Tokens, c: Colour) -> StatusColors {
     match c {
         Colour::Green => t.ok,
-        Colour::Yellow => t.needs_you,
+        Colour::Yellow => t.running,
         Colour::NeedsYou => t.error,
         Colour::Red => t.error,
         Colour::Grey => t.waiting,
@@ -41,7 +41,7 @@ pub fn status_icon(s: Status, waiting_for_human: bool) -> Icon {
         Status::Failed => Icon::Error,
         Status::Queued => Icon::Pause,
         Status::InProgress if waiting_for_human => Icon::Person,
-        Status::InProgress => Icon::Schedule,
+        Status::InProgress => Icon::Running,
     }
 }
 
@@ -49,8 +49,8 @@ pub fn status_icon(s: Status, waiting_for_human: bool) -> Icon {
 pub fn card_word(c: &Card) -> String {
     match c.status {
         Status::Done => "Done".into(),
-        Status::InProgress if c.waiting_for_human => "Needs you: approve".into(),
-        Status::InProgress => harness_core::board::stage_word(&c.state),
+        Status::InProgress if c.waiting_for_human => "Waiting for you".into(),
+        Status::InProgress => harness_core::words::step(&c.state).to_string(),
         Status::Failed if c.state == "blocked" => "Blocked".into(),
         Status::Failed => "Failed".into(),
         Status::Queued => "Not started".into(),
@@ -72,7 +72,7 @@ pub fn state_icon(s: State) -> Icon {
     match s {
         State::NeedsYou => Icon::Person,
         State::Failed => Icon::Error,
-        State::Running => Icon::Schedule,
+        State::Running => Icon::Running,
         State::Idle => Icon::Pause,
         State::Done => Icon::CheckCircle,
         State::Unknown => Icon::Info,
@@ -100,9 +100,16 @@ pub fn reason_icon(r: Reason) -> Icon {
     }
 }
 
+/// The headings of a board's columns, in its column order.
+pub fn board_titles(b: &harness_core::board::Board) -> Vec<String> {
+    let ids: Vec<String> = b.columns.iter().map(|c| c.id.clone()).collect();
+    let kinds: Vec<String> = b.columns.iter().map(|c| c.kind.clone()).collect();
+    column_titles(&ids, &kinds)
+}
+
 /// Column headings in sentence case: the plain step word, or the id made readable. Two columns
 /// that would read the same fall back to the readable id so every heading is unique.
-pub fn column_titles(ids: &[String]) -> Vec<String> {
+pub fn column_titles(ids: &[String], kinds: &[String]) -> Vec<String> {
     let readable = |id: &str| {
         let spaced = id.replace(['-', '_'], " ");
         let mut c = spaced.chars();
@@ -112,16 +119,19 @@ pub fn column_titles(ids: &[String]) -> Vec<String> {
     };
     let plain: Vec<String> = ids
         .iter()
-        .map(|id| match id.as_str() {
+        .enumerate()
+        .map(|(i, id)| match id.as_str() {
             "todo" => "To do".to_string(),
             "blocked" => "Blocked".to_string(),
             "done" => "Done".to_string(),
+            // The column where the person decides is named for the person (HS-20).
+            _ if kinds.get(i).is_some_and(|k| k == "human") => "Waiting for you".to_string(),
             other => {
-                let w = harness_core::board::stage_word(other);
+                let w = harness_core::words::step(other);
                 if w == other {
                     readable(other)
                 } else {
-                    w
+                    w.to_string()
                 }
             }
         })
@@ -151,13 +161,17 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let t = column_titles(&ids);
+        let kinds: Vec<String> = ids
+            .iter()
+            .map(|i| if i == "approve" { "human" } else { "agent" }.to_string())
+            .collect();
+        let t = column_titles(&ids, &kinds);
         assert_eq!(t[0], "To do");
         assert_eq!(t[1], "Writing tests");
         assert_eq!(t[2], "Making it pass");
         // "review" and "redteam" are both "Reviewing": the ids keep them apart.
         assert_eq!(t[3], "Review");
         assert_eq!(t[4], "Redteam");
-        assert_eq!(t[5], "Approve");
+        assert_eq!(t[5], "Waiting for you");
     }
 }

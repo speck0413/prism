@@ -3,7 +3,7 @@
 
 mod common;
 use common::*;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use harness_core::{tasks, thread};
 use harness_egui::theme;
 
@@ -106,7 +106,7 @@ fn a_pasted_code_goes_to_the_login_process() {
 }
 
 #[test]
-fn without_a_url_the_terminal_is_offered() {
+fn without_a_url_it_offers_to_try_again_never_a_terminal() {
     let env = Env::new();
     env.init_workspace();
     std::fs::write(env.path("t/no-url"), "").unwrap();
@@ -117,12 +117,15 @@ fn without_a_url_the_terminal_is_offered() {
         has(h, "Sign in with your Claude account")
     });
     click(&mut h, "Sign in with your Claude account");
-    wait_until(&mut h, "terminal offer", |h| {
-        has(h, "Sign in using the terminal")
+    wait_until(&mut h, "try again offer", |h| has(h, "Try again"));
+    // HS-22: no command line in the GUI.
+    assert!(!has(&h, "Sign in using the terminal"));
+    assert!(has(&h, "The sign-in page isn't ready yet."));
+    shot(&mut h, "14-sign-in-try-again");
+    click(&mut h, "Try again");
+    wait_until(&mut h, "second try", |h| {
+        has(h, "Finish signing in in your browser, then come back here.")
     });
-    shot(&mut h, "14-sign-in-terminal");
-    click(&mut h, "Sign in using the terminal");
-    assert_eq!(env.seen.terminals.lock().unwrap().len(), 1);
 }
 
 fn open_main(env: &Env) -> egui_kittest::Harness<'static, harness_egui::App> {
@@ -144,7 +147,7 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
         .success());
     type_into(&mut h, "Message", "slow");
     click(&mut h, "Send");
-    wait_until(&mut h, "tool row", |h| has(h, "Bash: ls"));
+    wait_until(&mut h, "tool row", |h| has(h, "Ran a command: ls"));
     // Stop lives in the status header while work runs.
     assert!(has(&h, "Stop"));
     assert!(has(&h, "Working"));
@@ -153,14 +156,14 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
     type_into(&mut h, "Message", "second");
     click(&mut h, "Send");
     wait_until(&mut h, "queued note", |h| {
-        has(h, "Queued – will be read at the next step")
+        has(h, "Queued – read at the next step")
     });
     shot(&mut h, "21-chat-queued");
     // The fake holds the turn open until released: the note stays until the answer is in.
     std::fs::write(env.path("t/gate"), "go\n").unwrap();
     wait_until(&mut h, "reply", |h| has(h, "handled slow and second"));
     wait_until(&mut h, "queued note gone", |h| {
-        !has(h, "Queued – will be read at the next step")
+        !has(h, "Queued – read at the next step")
     });
     // Both messages reached the one process, in order.
     let order = env.t("order.log");
@@ -185,7 +188,7 @@ fn stop_asks_before_it_interrupts() {
     let mut h = open_main(&env);
     type_into(&mut h, "Message", "slow");
     click(&mut h, "Send");
-    wait_until(&mut h, "working", |h| has(h, "Bash: ls"));
+    wait_until(&mut h, "working", |h| has(h, "Ran a command: ls"));
     click(&mut h, "Stop");
     wait_until(&mut h, "dialog", |h| has(h, "Stop Claude?"));
     shot(&mut h, "23-chat-stop-asks");
@@ -224,8 +227,8 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
     });
     let card = h.state().painted_card(1).unwrap();
     assert_eq!(card.column, "red");
-    // In progress is yellow (amber in dark): the needs_you token set is that amber.
-    assert_eq!(card.border, theme::tokens(h.ctx.theme()).needs_you.solid);
+    // In progress is yellow (amber in dark): the kit's running status.
+    assert_eq!(card.border, theme::tokens(h.ctx.theme()).running.solid);
     assert_eq!(card.status_word, "Writing tests");
     shot_both(&mut h, "31-board-in-progress");
 
@@ -248,11 +251,11 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
         h.state().painted_card(2).unwrap().border,
         theme::tokens(h.ctx.theme()).error.solid
     );
-    // Waiting for approval is Needs you: red, with a word that says so.
+    // Waiting for approval is its own state: red, with a word that says so.
     tasks::add(&ws, "Third", "", "tdd").unwrap();
     tasks::set_state(&ws, 3, "approve", "ready").unwrap();
     wait_until(&mut h, "approval", |h| {
-        has(h, "Task 3: Third, Needs you: approve")
+        has(h, "Task 3: Third, Waiting for you")
     });
     assert_eq!(
         h.state().painted_card(3).unwrap().border,
@@ -276,7 +279,7 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
         h.step();
     }
     click_secondary(&mut h, "Task 1: Login page, Not started");
-    // Only what applies: a queued task has no Approve, Reject or Retry.
+    // Every action is listed. One that cannot apply is dimmed, not hidden (UX-07).
     for item in [
         "Open details",
         "Open conversation",
@@ -286,18 +289,16 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
         "Run now",
         "Open check log",
     ] {
-        assert!(
-            h.query_by_role_and_label(egui::accesskit::Role::Button, item)
-                .is_some(),
-            "menu item {item}"
-        );
+        let node = h
+            .query_by_role_and_label(egui::accesskit::Role::Button, item)
+            .unwrap_or_else(|| panic!("menu item {item}"));
+        assert!(!node.accesskit_node().is_disabled(), "{item} is usable");
     }
     for item in ["Approve", "Reject…", "Retry"] {
-        assert!(
-            h.query_by_role_and_label(egui::accesskit::Role::Button, item)
-                .is_none(),
-            "{item} should be hidden"
-        );
+        let node = h
+            .query_by_role_and_label(egui::accesskit::Role::Button, item)
+            .unwrap_or_else(|| panic!("{item} should be listed"));
+        assert!(node.accesskit_node().is_disabled(), "{item} is dimmed");
     }
     shot_both(&mut h, "40-card-menu");
     click(&mut h, "Give feedback…");
@@ -329,6 +330,9 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
     )
     .unwrap();
     wait_until(&mut h, "live entry", |h| has(h, "tests written"));
+    // Plain actors, never agent ids (HS-20).
+    assert!(h.query_by_label_contains("Test writer reported").is_some());
+    assert!(h.query_by_label_contains("tdd-red").is_none());
     shot(&mut h, "43-thread-board");
 }
 
@@ -359,12 +363,16 @@ fn the_context_panel_shows_the_session_numbers() {
         h.query_by_label_contains("6,000 / 200,000 tokens (3%)")
             .is_some()
     });
+    // One bar by default; the table and the rule are behind a closed "Details".
+    assert!(!has(&h, "Free space"));
+    shot_both(&mut h, "50-context-panel");
+    click(&mut h, "Details");
     assert!(h.query_by_label_contains("Auto-compact at").is_some());
     assert!(has(&h, "Free space"));
     // No model names and no technical source in the panel itself.
     assert!(h.query_by_label_contains("default_window").is_none());
     assert!(!has(&h, "This chat (haiku)"));
-    shot_both(&mut h, "50-context-panel");
+    shot(&mut h, "50b-context-details");
 
     // Measure what the fixed part costs (one small call to the fake).
     std::fs::write(env.path("t/overhead"), "4000").unwrap();
@@ -396,7 +404,7 @@ fn runs_lists_dispatches_and_totals() {
         ),
     )
     .unwrap();
-    click(&mut h, "Runs tab");
+    click(&mut h, "Runs");
     wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 runs"));
     // No model names by default: totals only.
     assert!(!has(&h, "Total for claude-sonnet-9-1: $0.20"));
@@ -404,7 +412,8 @@ fn runs_lists_dispatches_and_totals() {
     click(&mut h, "Settings");
     click(&mut h, "Options section");
     click(&mut h, "Show model choices (advanced)");
-    click(&mut h, "Runs tab");
+    click(&mut h, "Home");
+    click(&mut h, "Runs");
     wait_until(&mut h, "totals by model", |h| {
         has(h, "Total for claude-sonnet-9-1: $0.20")
     });
@@ -633,7 +642,7 @@ fn the_dashboard_sorts_needs_you_first_and_filters_with_counts() {
         .map(|c| c.1)
         .collect();
     assert_eq!(words, ["Needs you", "Failed", "Idle", "Done"]);
-    assert!(has(&h, "Open workspace w-needs, Needs you"));
+    assert!(has(&h, "Open project w-needs, Needs you"));
     shot_both(&mut h, "05-dashboard");
 
     // Filter chips.
@@ -648,7 +657,7 @@ fn the_dashboard_sorts_needs_you_first_and_filters_with_counts() {
     assert_eq!(names, ["w-failed"]);
     click(&mut h, "Filter All");
     // Search.
-    type_into(&mut h, "Search workspaces", "idle");
+    type_into(&mut h, "Search projects", "idle");
     let names: Vec<String> = h
         .state()
         .dashboard_cards()
@@ -659,7 +668,7 @@ fn the_dashboard_sorts_needs_you_first_and_filters_with_counts() {
     shot(&mut h, "06-dashboard-search");
 
     // Clicking a card opens that workspace.
-    click(&mut h, "Open workspace w-idle, Idle");
+    click(&mut h, "Open project w-idle, Idle");
     wait_until(&mut h, "opened", |h| h.state().stage_name() == "main");
     assert!(has(&h, "Message"));
 }
@@ -672,17 +681,17 @@ fn every_view_and_panel_has_a_shot() {
     tasks::add(&ws, "Login page", "Users can sign in.", "tdd").unwrap();
     tasks::add(&ws, "Second", "", "tdd").unwrap();
     tasks::set_state(&ws, 2, "approve", "ready").unwrap();
-    click(&mut h, "Board tab");
+    click(&mut h, "Board");
     wait_until(&mut h, "cards", |h| {
-        has(h, "Task 2: Second, Needs you: approve")
+        has(h, "Task 2: Second, Waiting for you")
     });
     // Select a card: the detail panel and the contextual Task tab appear.
-    click(&mut h, "Task 2: Second, Needs you: approve");
+    click(&mut h, "Task 2: Second, Waiting for you");
     wait_until(&mut h, "task tab", |h| has(h, "Task · #2"));
     shot_both(&mut h, "35-board-detail");
     // The status header names what needs you.
     assert!(has(&h, "Review 1 request"));
-    click(&mut h, "Dashboard tab");
+    click(&mut h, "Dashboard");
     shot(&mut h, "36-dashboard-open");
     click(&mut h, "View");
     click(&mut h, "Logs");
@@ -690,4 +699,78 @@ fn every_view_and_panel_has_a_shot() {
     shot_both(&mut h, "55-logs-panel");
     click(&mut h, "History");
     shot(&mut h, "56-history-panel");
+}
+
+#[test]
+fn the_top_bars_are_84_px_and_views_have_no_second_tab_row() {
+    let env = Env::new();
+    let h = open_main(&env);
+    // App bar 40 + command row 44 (UI-02); no repeated Dashboard/Chat/Board/Runs tab strip.
+    assert!(
+        h.state().top_chrome_px() <= 84.0,
+        "{}",
+        h.state().top_chrome_px()
+    );
+    for tab in [
+        "Dashboard tab",
+        "Chat tab",
+        "Board tab",
+        "Runs tab",
+        "Settings tab",
+    ] {
+        assert!(!has(&h, tab), "{tab} should not exist");
+    }
+}
+
+#[test]
+fn chat_renders_markdown_and_opens_only_safe_links() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Message");
+    let md = "x\n\n# Plan\n\n- first item\n- second item\n\nUse `cargo test` and read [the docs](https://example.com/docs).\n\n```rust\nfn main() { let n = 42; }\n```\n\n| name | size |\n|---|--:|\n| a | 1 |\n| b | 2 |\n";
+    h.event(egui::Event::Paste(md.replace("\\n", "\n")));
+    h.run_ok();
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "reply", |h| has(h, "Plan") && has(h, "Copy code"));
+    assert!(has(&h, "first item"));
+    assert!(has(&h, "Link the docs"));
+    // Code has a Copy button; tables have a header row.
+    assert!(has(&h, "name"));
+    shot_both(&mut h, "24-chat-markdown");
+    click(&mut h, "Link the docs");
+    assert_eq!(
+        env.seen.urls.lock().unwrap().last().map(String::as_str),
+        Some("https://example.com/docs")
+    );
+}
+
+#[test]
+fn toasts_come_one_at_a_time() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    type_into(&mut h, "Message", "/remember one");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "first toast", |h| has(h, "Remembered"));
+    type_into(&mut h, "Message", "/remember two");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    h.run_ok();
+    assert_eq!(h.state().toast_count(), 1);
+    shot(&mut h, "25-toast-bottom-left");
+}
+
+#[test]
+fn settings_search_filters_the_categories_live() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    wait_until(&mut h, "settings", |h| has(h, "Memory section"));
+    type_into(&mut h, "Search settings", "mcp");
+    wait_until(&mut h, "filtered", |h| !has(h, "Memory section"));
+    assert!(has(&h, "MCP servers section"));
+    shot(&mut h, "74-setup-search");
+    type_into(&mut h, "Search settings", "zzzz");
+    wait_until(&mut h, "none", |h| has(h, "No setting matches."));
 }

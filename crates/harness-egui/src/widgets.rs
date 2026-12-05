@@ -121,7 +121,9 @@ pub fn quiet_button(ui: &mut Ui, text: &str) -> Response {
 pub fn quiet_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let t = theme::current(ui.ctx());
     let h = height(ui, 28.0);
-    ui.scope(|ui| {
+    // Keep the caller's layout, so quiet buttons sit in a wrapped row.
+    let layout = *ui.layout();
+    ui.scope_builder(egui::UiBuilder::new().layout(layout), |ui| {
         ui.spacing_mut().button_padding = egui::vec2(8.0, 0.0);
         let w = &mut ui.style_mut().visuals.widgets;
         w.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -252,7 +254,8 @@ pub fn progress_bar(ui: &mut Ui, frac: f32, h: f32, fill: Color32, width: f32) {
     let t = theme::current(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), Sense::hover());
     let r = (h / 2.0).round() as u8;
-    ui.painter().rect_filled(rect, r, t.surface_sunken);
+    // The track is the strong border so it shows on a tinted band too (UI-73).
+    ui.painter().rect_filled(rect, r, t.border_strong);
     let w = (rect.width() * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { h } else { 0.0 });
     if w > 0.0 {
         ui.painter().rect_filled(
@@ -268,7 +271,7 @@ pub fn context_colour(t: &theme::Tokens, pct: f64) -> Color32 {
     if pct >= 85.0 {
         t.error.solid
     } else if pct >= 65.0 {
-        t.needs_you.solid
+        t.running.solid
     } else {
         t.ok.solid
     }
@@ -469,9 +472,20 @@ pub fn dialog_with(
 /// A menu item: 32 high, 16 px icon column, 13 px label, radius-4 hover. Disabled items keep
 /// their reason as the tooltip.
 pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, label: &str, enabled: bool) -> Response {
+    menu_item_key(ui, icon, label, "", enabled)
+}
+
+/// A menu item with its shortcut right-aligned in caption grey. Menus are 220 to 280 wide.
+pub fn menu_item_key(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    label: &str,
+    key: &str,
+    enabled: bool,
+) -> Response {
     let t = *theme::current(ui.ctx());
     let h = height(ui, 32.0);
-    let w = ui.available_width().max(220.0);
+    let w = ui.available_width().clamp(220.0, 280.0);
     ui.set_min_width(220.0);
     let sense = if enabled {
         Sense::click()
@@ -506,6 +520,15 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, label: &str, enabled: bool) ->
             theme::dense().resolve(ui.style()),
             ink,
         );
+        if !key.is_empty() {
+            ui.painter().text(
+                egui::pos2(rect.max.x - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                key,
+                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                t.text_secondary,
+            );
+        }
     }
     let name = label.to_string();
     r.widget_info(move || WidgetInfo::labeled(WidgetType::Button, enabled, name.clone()));

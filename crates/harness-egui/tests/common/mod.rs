@@ -80,11 +80,10 @@ pub const CATALOGUE: &str = r#"{
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// Opened URLs, terminal commands and opened paths, as the App's injected openers saw them.
+/// Opened URLs and opened paths, as the App's injected openers saw them.
 #[derive(Default)]
 pub struct Seen {
     pub urls: Mutex<Vec<String>>,
-    pub terminals: Mutex<Vec<String>>,
     pub paths: Mutex<Vec<PathBuf>>,
 }
 
@@ -176,10 +175,6 @@ impl Env {
         c.open_url = Arc::new({
             let seen = seen.clone();
             move |u| seen.urls.lock().unwrap().push(u.to_string())
-        });
-        c.open_terminal = Arc::new({
-            let seen = seen.clone();
-            move |cmd| seen.terminals.lock().unwrap().push(cmd.to_string())
         });
         c.open_path = Arc::new(move |p| seen.paths.lock().unwrap().push(p.to_path_buf()));
         c.auth_poll = Duration::from_millis(20);
