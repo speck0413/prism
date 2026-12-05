@@ -368,20 +368,10 @@ impl Chat {
     /// Auto mode: one cheap call picks the model for `message`; the session then starts (or
     /// restarts, resuming) on it and keeps it until the user asks `/model auto` again.
     fn route(&mut self, message: &str) -> Result<()> {
-        let family = match auto::route(&self.ws, &self.rl.setup, message) {
-            Ok(r) => {
-                if let Some(note) = r.note {
-                    println!("{note}");
-                }
-                r.family
-            }
-            Err(e) => {
-                let f = self.rl.setup.config.auto.planner.clone();
-                println!("router failed ({e:#}); using {f}");
-                f
-            }
-        };
-        println!("router: {family}");
+        let (family, notes) = auto::route_or_planner(&self.ws, &self.rl.setup, message, true);
+        for note in notes {
+            println!("{note}");
+        }
         self.model_override = Some(family);
         self.routing = false;
         self.restart()

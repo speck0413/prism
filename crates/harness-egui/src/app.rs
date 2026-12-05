@@ -66,6 +66,7 @@ pub(crate) enum Msg {
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, harness_core::stream::Event),
     ChatEnded(u64),
+    Routed(Result<(String, Vec<String>), String>),
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<harness_core::advisor::Hint>),
     Models(Result<Vec<crate::views::setup::FamilyRow>, String>),
@@ -488,6 +489,8 @@ impl App {
         self.settings.remember(root);
         self.settings.save(&self.cfg.config_dir);
         self.chat = ChatState::default();
+        self.chat.routing = harness_core::config::Config::load(&ws)
+            .is_ok_and(|c| harness_core::auto::is_auto(&c.model));
         self.board = BoardState::default();
         self.runs = RunsState::default();
         self.context = ContextState::default();
@@ -538,6 +541,7 @@ impl App {
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
+                Msg::Routed(r) => self.on_routed(r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Models(r) => self.on_models(r),
@@ -618,7 +622,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let t = theme::current(&ctx);
         egui::Panel::bottom("status_bar")
-            .exact_size(theme::STATUS_BAR + 4.0)
+            .exact_size(theme::STATUS_BAR + 14.0)
             .frame(
                 egui::Frame::new()
                     .fill(t.surface_paper)
@@ -705,17 +709,23 @@ impl App {
         self.dialogs(&ctx);
     }
 
-    fn nav_button(&mut self, ui: &mut egui::Ui, v: View, _compact: bool) {
+    fn nav_button(&mut self, ui: &mut egui::Ui, v: View, compact: bool) {
         let selected = self.view == v;
         let t = theme::current(ui.ctx());
         let text = egui::RichText::new(v.name())
-            .text_style(theme::title())
+            .text_style(if compact {
+                theme::dense()
+            } else {
+                theme::title()
+            })
             .color(if selected {
                 t.accent_fg
             } else {
                 t.text_primary
             });
-        let mut b = egui::Button::new(text).selected(selected);
+        let mut b = egui::Button::new(text)
+            .selected(selected)
+            .wrap_mode(egui::TextWrapMode::Extend);
         if selected {
             b = b.fill(t.accent_soft);
         } else {
@@ -879,84 +889,19 @@ impl App {
     }
 }
 
-/// `[ui] show_models` from harness.toml; a missing file, section or key means false.
-pub fn read_show_models(text: &str) -> bool {
-    text.parse::<toml::Table>()
-        .ok()
-        .and_then(|t| t.get("ui")?.get("show_models")?.as_bool())
-        .unwrap_or(false)
-}
-
-/// harness.toml text with `[ui] show_models = <on>`; other text is untouched.
-pub fn set_show_models(text: &str, on: bool) -> String {
-    let line = format!("show_models = {on}");
-    let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    let Some(start) = lines.iter().position(|l| l.trim() == "[ui]") else {
-        let mut out = text.to_string();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        return format!("{out}[ui]\n{line}\n");
-    };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .map_or(lines.len(), |i| start + 1 + i);
-    match (start + 1..end).find(|&i| lines[i].trim_start().starts_with("show_models")) {
-        Some(i) => lines[i] = line,
-        None => lines.insert(start + 1, line),
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
-}
-
 impl App {
     pub(crate) fn refresh_show_models(&mut self) {
-        let text = self
+        self.show_models = self
             .ws()
-            .and_then(|w| std::fs::read_to_string(w.config_path()).ok())
-            .unwrap_or_default();
-        self.show_models = read_show_models(&text);
+            .and_then(|w| harness_core::config::Config::load(w).ok())
+            .is_some_and(|c| c.show_models());
     }
 
     pub(crate) fn toggle_show_models(&mut self, on: bool) {
         let Some(ws) = self.ws().cloned() else { return };
-        let text = std::fs::read_to_string(ws.config_path()).unwrap_or_default();
-        let new = set_show_models(&text, on);
-        if let Err(e) = harness_core::config::Config::parse(&new) {
-            // An older core may not know the key: say so plainly and change nothing.
-            self.problem(Problem::new(
-                "That setting couldn't be saved.",
-                format!("{e:#}"),
-            ));
-            return;
-        }
-        match std::fs::write(ws.config_path(), new) {
+        match harness_core::edit::set_show_models(&ws, on) {
             Ok(()) => self.show_models = on,
             Err(e) => self.problem(Problem::new("harness.toml couldn't be written.", e)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn show_models_is_read_leniently_and_written_in_its_section() {
-        assert!(!read_show_models(""));
-        assert!(!read_show_models("model = \"haiku\"\n[ui]\n"));
-        assert!(read_show_models("[ui]\nshow_models = true\n"));
-        let a = set_show_models("model = \"x\"\n", true);
-        assert!(read_show_models(&a) && a.contains("model = \"x\""));
-        let b = set_show_models(&a, false);
-        assert!(!read_show_models(&b));
-        assert_eq!(b.matches("[ui]").count(), 1);
-        let c = set_show_models("[ui]\nother = 1\n[x]\na = 1\n", true);
-        assert!(read_show_models(&c) && c.contains("[x]"));
     }
 }

@@ -511,34 +511,25 @@ impl App {
         let (tx, ws, message) = (self.tx.clone(), self.ws.clone(), text.to_string());
         std::thread::spawn(move || {
             let routed = harness_core::setup::Setup::load(&ws)
-                .and_then(|setup| auto::route(&ws, &setup, &message))
+                .map(|setup| {
+                    auto::route_or_planner(&ws, &setup, &message, setup.config.show_models())
+                })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Routed(routed));
         });
     }
 
-    pub(super) fn chat_routed(&mut self, routed: Result<auto::Routed, String>) {
+    pub(super) fn chat_routed(&mut self, routed: Result<(String, Vec<String>), String>) {
         self.chat.router_busy = false;
-        let show = self.rl.setup.config.show_models();
-        let family = match routed {
-            Ok(r) => {
-                if let Some(note) = r.note {
-                    self.chat_note(note);
-                }
-                r.family
-            }
-            Err(e) => {
-                let f = self.rl.setup.config.auto.planner.clone();
-                self.chat_note(if show {
-                    format!("router failed ({e}); using {f}")
-                } else {
-                    format!("router failed ({e}); using the default model")
-                });
-                f
-            }
-        };
-        if show {
-            self.chat_note(format!("router: {family}"));
+        let (family, notes) = routed.unwrap_or_else(|e| {
+            let f = self.rl.setup.config.auto.planner.clone();
+            (
+                f,
+                vec![format!("router failed ({e}); using the default model")],
+            )
+        });
+        for note in notes {
+            self.chat_note(note);
         }
         self.chat.model_override = Some(family);
         self.chat.routing = false;

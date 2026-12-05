@@ -134,7 +134,6 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
     let env = Env::new();
     let mut h = open_main(&env);
     click(&mut h, "Chat");
-    wait_until(&mut h, "session ready", |h| h.state().chat_ready());
     assert!(std::process::Command::new("mkfifo")
         .arg(env.path("t/gate"))
         .status()
@@ -180,7 +179,6 @@ fn stop_asks_before_it_interrupts() {
     let env = Env::new();
     let mut h = open_main(&env);
     click(&mut h, "Chat");
-    wait_until(&mut h, "ready", |h| h.state().chat_ready());
     type_into(&mut h, "Message", "slow");
     click(&mut h, "Send");
     wait_until(&mut h, "working", |h| has(h, "Tool: Bash"));
@@ -475,7 +473,9 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
         "{toml}"
     );
     assert!(
-        h.state().status_text().contains("Model: claude-"),
+        h.state()
+            .status_text()
+            .contains("Model: Auto (the router picks)"),
         "{}",
         h.state().status_text()
     );

@@ -93,7 +93,7 @@ pub enum Msg {
     Context(u64, Result<Box<Breakdown>, String>),
     Hints(Vec<(String, String)>),
     /// The router's answer for the message(s) that waited for it.
-    Routed(Result<harness_core::auto::Routed, String>),
+    Routed(Result<(String, Vec<String>), String>),
 }
 
 pub(super) struct Flash {

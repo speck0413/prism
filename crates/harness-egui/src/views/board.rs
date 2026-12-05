@@ -15,7 +15,7 @@ use harness_core::thread::{self, Delivery, Kind};
 use harness_core::{actions, conversation, tasks};
 use std::collections::HashMap;
 
-const CARD_H: f32 = 112.0;
+const CARD_H: f32 = 124.0;
 const COLUMN_W: f32 = 264.0;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,6 +81,34 @@ pub(crate) fn status_word(c: &Card) -> &'static str {
         Status::Failed => "Failed",
         Status::Queued => "Queued",
     }
+}
+
+/// A task's stage in plain words; the state id when there is no plain word for it.
+pub(crate) fn stage_word(state: &str) -> String {
+    match state {
+        "red" => "Writing tests",
+        "green" => "Making it pass",
+        "review" | "redteam" => "Reviewing",
+        other => other,
+    }
+    .to_string()
+}
+
+/// One short mark each for an escalation (`↑ escalated`, or `↑sonnet` with models shown) and the
+/// floor audit's raise (`audit:full`).
+fn marks(c: &Card, show_models: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(to) = &c.escalated_to {
+        out.push(if show_models {
+            format!("↑{to}")
+        } else {
+            "↑ escalated".to_string()
+        });
+    }
+    if let Some(r) = &c.review_raised_to {
+        out.push(format!("audit:{r}"));
+    }
+    out
 }
 
 fn colour(t: &Tokens, c: Color) -> Color32 {
@@ -211,6 +239,7 @@ impl App {
         } else {
             COLUMN_W
         };
+        let show_models = self.show_models;
         let motion = if self.reduced_motion() { 0.0 } else { 0.2 };
         egui::ScrollArea::both()
             .auto_shrink([false, false])
@@ -268,7 +297,7 @@ impl App {
                                             border: colour(&t, c.color),
                                         },
                                     );
-                                    card_ui(ui, rect, c, &t, &mut acts);
+                                    card_ui(ui, rect, c, &t, show_models, &mut acts);
                                 }
                             });
                         ui.add_space(theme::S2);
@@ -285,8 +314,8 @@ impl App {
         let title = std::mem::take(&mut self.board.new_title);
         let wf = harness_core::edit::workflow_names(&ws)
             .into_iter()
-            .next()
-            .unwrap_or_else(|| "tdd".into());
+            .find(|n| n == "standard")
+            .unwrap_or_else(|| "standard".into());
         match tasks::add(&ws, title.trim(), "", &wf) {
             Ok(t) => {
                 self.toast(format!("Added task {}", t.id));
@@ -604,7 +633,7 @@ fn named_edit(r: egui::Response, name: &str) -> egui::Response {
     r
 }
 
-fn card_ui(ui: &mut Ui, rect: Rect, c: &Card, t: &Tokens, acts: &mut Vec<Act>) {
+fn card_ui(ui: &mut Ui, rect: Rect, c: &Card, t: &Tokens, show_models: bool, acts: &mut Vec<Act>) {
     let word = status_word(c);
     let id = ui.id().with(("card", c.id));
     let resp = ui.interact(rect, id, Sense::click());
@@ -640,55 +669,69 @@ fn card_ui(ui: &mut Ui, rect: Rect, c: &Card, t: &Tokens, acts: &mut Vec<Act>) {
     let inner = rect
         .shrink2(egui::vec2(theme::S3, theme::S2))
         .translate(egui::vec2(3.0, 0.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.add(
-            egui::Label::new(RichText::new(&c.title).text_style(theme::title()).strong())
-                .truncate(),
-        );
-        let mut meta = format!("#{} · {}", c.id, c.workflow);
-        if let Some(a) = &c.agent {
-            meta += &format!(" · {a}");
-        }
-        if let Some(m) = &c.model {
-            meta += &format!(" · {m}");
-        }
-        ui.add(
-            egui::Label::new(
-                RichText::new(meta)
-                    .text_style(theme::dense())
-                    .color(t.text_secondary),
-            )
-            .truncate(),
-        );
-        ui.horizontal(|ui| {
-            chip(ui, word, &status_colors(t, c.color));
-            if c.attempt > 0 {
-                ui.label(
-                    RichText::new(format!("attempt {}", c.attempt))
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
-                );
+    // Keep the content clear of the "…" button at the top right.
+    let inner = Rect::from_min_max(inner.min, egui::pos2(inner.max.x - 28.0, inner.max.y));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(
+                egui::Label::new(RichText::new(&c.title).text_style(theme::title()).strong())
+                    .truncate(),
+            );
+            let mut meta = format!("#{} · {}", c.id, stage_word(&c.state));
+            if show_models {
+                if let Some(m) = &c.model {
+                    meta += &format!(" · {m}");
+                }
             }
-            if c.cost_usd > 0.0 {
-                ui.label(
-                    RichText::new(fmt::usd(c.cost_usd))
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
-                );
-            }
-        });
-        if let Some(s) = &c.last_signal {
             ui.add(
                 egui::Label::new(
-                    RichText::new(fmt::clip(s, 60))
+                    RichText::new(meta)
                         .text_style(theme::dense())
                         .color(t.text_secondary),
                 )
                 .truncate(),
             );
-        }
-    });
+            // The pill and the attempt share one line inside the card.
+            ui.horizontal(|ui| {
+                chip(ui, word, &status_colors(t, c.color));
+                if c.attempt > 0 {
+                    ui.label(
+                        RichText::new(format!("attempt {}", c.attempt))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                }
+            });
+            let mut extra = marks(c, show_models);
+            if c.cost_usd > 0.0 {
+                extra.push(fmt::usd(c.cost_usd));
+            }
+            if !extra.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(extra.join(" · "))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                );
+            }
+            if let Some(s) = &c.last_signal {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(fmt::clip(s, 60))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                );
+            }
+        },
+    );
     // "More" is the touch way in to the same menu as the right click.
     let more_rect = Rect::from_min_size(
         egui::pos2(rect.max.x - 36.0, rect.min.y + 4.0),
@@ -912,5 +955,18 @@ fn conversation_ui(ui: &mut Ui, turns: &[Turn], err: Option<&str>, t: &Tokens) {
                     .color(t.text_secondary),
                 );
             });
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::stage_word;
+
+    #[test]
+    fn stages_have_plain_words_and_fall_back_to_the_state_id() {
+        assert_eq!(stage_word("red"), "Writing tests");
+        assert_eq!(stage_word("green"), "Making it pass");
+        assert_eq!(stage_word("review"), "Reviewing");
+        assert_eq!(stage_word("deploy"), "deploy");
     }
 }

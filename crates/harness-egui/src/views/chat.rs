@@ -74,6 +74,12 @@ pub struct ChatState {
     hints_seen: HashSet<String>,
     focus_input: bool,
     started_once: bool,
+    /// Auto mode: the next message goes to the router, which picks the model (once).
+    pub(crate) routing: bool,
+    router_busy: bool,
+    model_override: Option<String>,
+    /// Messages typed while the router works; they go out in order once it answers.
+    waiting: Vec<String>,
 }
 
 impl ChatState {
@@ -84,6 +90,8 @@ impl ChatState {
     pub fn status_text(&self, tips: usize, show_models: bool) -> String {
         let mut parts = vec![if !show_models {
             "Model: Auto".to_string()
+        } else if self.routing {
+            "Model: Auto (the router picks)".to_string()
         } else if self.model.is_empty() {
             "Model: not started yet".to_string()
         } else {
@@ -117,7 +125,11 @@ impl ChatState {
 impl App {
     /// Start the live session once, when the chat is first needed.
     pub(crate) fn ensure_chat(&mut self) {
-        if matches!(self.chat.conn, Conn::None) && !self.chat.started_once && self.ws().is_some() {
+        if matches!(self.chat.conn, Conn::None)
+            && !self.chat.started_once
+            && !self.chat.routing
+            && self.ws().is_some()
+        {
             self.chat.started_once = true;
             self.preload_reloadable();
             self.start_chat(None);
@@ -140,16 +152,19 @@ impl App {
         self.chat.conn = Conn::Starting;
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("starting the assistant (live session)");
-        std::thread::spawn(move || match open(&ws, resume.as_deref()) {
-            Ok((started, events)) => {
-                bus.send(Msg::ChatStarted(gen, Ok(started)));
-                for e in events {
-                    bus.send(Msg::Chat(gen, e));
+        let model = self.chat.model_override.clone();
+        std::thread::spawn(
+            move || match open(&ws, resume.as_deref(), model.as_deref()) {
+                Ok((started, events)) => {
+                    bus.send(Msg::ChatStarted(gen, Ok(started)));
+                    for e in events {
+                        bus.send(Msg::Chat(gen, e));
+                    }
+                    bus.send(Msg::ChatEnded(gen));
                 }
-                bus.send(Msg::ChatEnded(gen));
-            }
-            Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
-        });
+                Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
+            },
+        );
     }
 
     pub(crate) fn on_chat_started(&mut self, gen: u64, r: Result<Started, String>) {
@@ -337,7 +352,66 @@ impl App {
             parts.push(text);
             prompt = parts.join("\n\n");
         }
+        if self.chat.routing {
+            self.route_chat(&text_for_router(&prompt), prompt);
+            return;
+        }
         self.send_text(&prompt);
+    }
+
+    /// Auto mode: one cheap call picks the model for the message; the session then starts (or
+    /// restarts, resuming) on it and keeps it until the user types `/model auto` again. The call
+    /// runs off the UI thread; messages typed meanwhile wait and go out in order.
+    fn route_chat(&mut self, shown: &str, prompt: String) {
+        self.chat.items.push(Item::User {
+            text: shown.to_string(),
+            queued: true,
+        });
+        self.chat.waiting.push(prompt);
+        if self.chat.router_busy {
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        self.chat.router_busy = true;
+        let (bus, message) = (self.bus.clone(), shown.to_string());
+        std::thread::spawn(move || {
+            let routed = Setup::load(&ws)
+                .map(|setup| {
+                    harness_core::auto::route_or_planner(
+                        &ws,
+                        &setup,
+                        &message,
+                        setup.config.show_models(),
+                    )
+                })
+                .map_err(|e| format!("{e:#}"));
+            bus.send(Msg::Routed(routed));
+        });
+    }
+
+    pub(crate) fn on_routed(&mut self, routed: Result<(String, Vec<String>), String>) {
+        self.chat.router_busy = false;
+        let (family, notes) = routed.unwrap_or_else(|e| {
+            self.log(format!("the router couldn't start: {e}"));
+            let planner = harness_core::config::Config::load(self.ws().expect("workspace"))
+                .map(|c| c.auto.planner)
+                .unwrap_or_else(|_| "sonnet".into());
+            (planner, Vec::new())
+        });
+        for n in notes {
+            self.chat.notice(n, false);
+        }
+        self.chat.model_override = Some(family);
+        self.chat.routing = false;
+        for it in &mut self.chat.items {
+            if let Item::User { queued, .. } = it {
+                *queued = false;
+            }
+        }
+        self.chat
+            .pending
+            .extend(std::mem::take(&mut self.chat.waiting));
+        self.restart_chat();
     }
 
     fn send_text(&mut self, prompt: &str) {
@@ -405,6 +479,11 @@ impl App {
         match name {
             "remember" => self.remember(arg),
             "reload" => self.reload_everything(),
+            "model" if arg.trim() == harness_core::auto::AUTO => {
+                self.chat.routing = true;
+                self.chat
+                    .notice("The next message picks the model for you.", false);
+            }
             "memory" => self.add_context("memory"),
             n if n.starts_with("skill:") || n.starts_with("rules:") || n.starts_with("design:") => {
                 self.add_context(n)
@@ -694,6 +773,14 @@ fn theme_banner(ui: &mut Ui, t: &theme::Tokens, text: &str, buttons: impl FnOnce
     ui.add_space(theme::S2);
 }
 
+fn text_for_router(prompt: &str) -> String {
+    prompt
+        .rsplit("</context>\n\n")
+        .next()
+        .unwrap_or(prompt)
+        .to_string()
+}
+
 fn chat_item(ui: &mut Ui, i: usize, item: &Item, t: &theme::Tokens) {
     match item {
         Item::User { text, queued } => {
@@ -792,12 +879,14 @@ fn chat_item(ui: &mut Ui, i: usize, item: &Item, t: &theme::Tokens) {
 fn open(
     ws: &Workspace,
     resume: Option<&str>,
+    model: Option<&str>,
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
     let backend = setup.backend(None)?;
     let req = setup.session(
         ws,
         Overrides {
+            model,
             resume,
             ..Overrides::default()
         },

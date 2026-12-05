@@ -149,6 +149,42 @@ pub fn route(ws: &Workspace, setup: &Setup, message: &str) -> Result<Routed> {
     })
 }
 
+/// What a chat front end does with the router: the family to use and the notes to show. A router
+/// that fails falls back to `[auto] planner`; the note names the family only when `show_models`.
+pub fn route_or_planner(
+    ws: &Workspace,
+    setup: &Setup,
+    message: &str,
+    show_models: bool,
+) -> (String, Vec<String>) {
+    let mut notes = Vec::new();
+    let family = match route(ws, setup, message) {
+        Ok(r) => {
+            if let Some(n) = r.note {
+                notes.push(if show_models {
+                    n
+                } else {
+                    "the router named no model on the ladder; using the default model".into()
+                });
+            }
+            r.family
+        }
+        Err(e) => {
+            let f = setup.config.auto.planner.clone();
+            notes.push(if show_models {
+                format!("router failed ({e:#}); using {f}")
+            } else {
+                format!("router failed ({e:#}); using the default model")
+            });
+            f
+        }
+    };
+    if show_models {
+        notes.push(format!("router: {family}"));
+    }
+    (family, notes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
