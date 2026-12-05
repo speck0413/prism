@@ -10,7 +10,7 @@ use super::board::card_look;
 use super::chat::Entry;
 use super::commands::CMDS;
 use super::theme::{Look, Tok};
-use super::widgets::{centered, pad, trunc};
+use super::widgets::{bar_spans, centered, pad, trunc};
 use harness_core::thread;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -143,7 +143,8 @@ impl App {
         let mut x = area.x + 1;
         let mut last_group: Option<u8> = None;
         let mut cut = false;
-        let limit = area.width.saturating_sub(10);
+        // Room for "… More (Ctrl+K)" is kept free, so the cut text always fits.
+        let limit = area.width.saturating_sub(20);
         for d in CMDS.iter().filter(|d| d.ribbon == self.ribbon) {
             if !self.cmd_available(d.cmd) {
                 continue;
@@ -173,6 +174,8 @@ impl App {
                 }
             }
             x += sep;
+            // A task action that does not apply to the selected task is dim.
+            let off = matches!(d.cmd, Cmd::Task(act) if !self.act_enabled(act));
             let bg = |s: Style| {
                 if pressed {
                     s.bg(th.c(Tok::Selected))
@@ -183,7 +186,10 @@ impl App {
             if !d.key.is_empty() {
                 spans.push(Span::styled(format!("{} ", d.key), bg(th.fg(Tok::Accent))));
             }
-            spans.push(Span::styled(d.label, bg(th.text())));
+            spans.push(Span::styled(
+                d.label,
+                bg(if off { th.dim() } else { th.text() }),
+            ));
             self.hits
                 .push((Rect::new(x, area.y, w, 1), Hit::Cmd(d.cmd)));
             x += w;
@@ -230,29 +236,23 @@ impl App {
         self.waiting_count() + usize::from(self.signed_in == Some(false))
     }
 
-    /// The one line under the tabs while something is working or needs a look.
+    /// The one line under the tabs while something is working or needs a look. A short message
+    /// ("Feedback saved.") goes to the status bar instead, so nothing jumps.
     fn status_header(&self) -> Option<Vec<Span<'static>>> {
         let th = self.theme;
         if self.chat.confirm_interrupt && self.view == View::Chat {
             return Some(vec![Span::styled(
-                " Interrupt the running turn? (y/n)",
+                " Stop Claude? It stops now; changes made so far stay. (y = stop, n = keep going)",
                 th.bold(Tok::Error).bg(th.c(Tok::Paper)),
-            )]);
-        }
-        if let Some(fl) = &self.flash {
-            let tok = if fl.error { Tok::Error } else { Tok::Ok };
-            return Some(vec![Span::styled(
-                format!(" {}", fl.text),
-                th.fg(tok).bg(th.c(Tok::Paper)),
             )]);
         }
         let on = |s: Style| s.bg(th.c(Tok::Paper));
         let (done, total) = self.board.progress();
         let mut spans: Vec<Span> = Vec::new();
         if self.signed_in == Some(false) {
-            spans.push(Span::styled(" ! NEEDS YOU ", th.chip()));
+            spans.push(Span::styled(" ! Not signed in ", th.chip()));
             spans.push(Span::styled(
-                " Not signed in to Claude. Press S to sign in.",
+                " Claude needs you to sign in. Press Ctrl+S.",
                 on(th.text()),
             ));
         } else if self.chat.busy() {
@@ -262,16 +262,16 @@ impl App {
                 on(th.bold(Look::Running.tok())),
             ));
             spans.push(Span::styled(
-                format!(" ${:.2}", self.chat.cost),
+                format!(" {}", super::words::money(self.spent())),
                 on(th.dim()),
             ));
             spans.push(Span::styled("  Ctrl+C stops it", on(th.dim())));
         } else if self.waiting_count() > 0 {
             let n = self.waiting_count();
-            spans.push(Span::styled(" ! NEEDS YOU ", th.chip()));
+            spans.push(Span::styled(" ! Approval ", th.chip()));
             spans.push(Span::styled(
                 format!(
-                    " {n} task{} waiting for your decision: open the Board",
+                    " {n} task{} waiting for your approval. Press F9 to review.",
                     if n == 1 { " is" } else { "s are" }
                 ),
                 on(th.text()),
@@ -285,12 +285,18 @@ impl App {
                 format!("   {done} of {total} tasks done "),
                 on(th.dim()),
             ));
-            spans.push(Span::styled(
-                format!("{}{}", "▮".repeat(filled), "▯".repeat(10 - filled)),
-                on(th.fg(Tok::Ok)),
-            ));
+            spans.extend(bar_spans(&th, filled, 10, Tok::Ok).into_iter().map(|s| {
+                let st = s.style.bg(th.c(Tok::Paper));
+                Span::styled(s.content, st)
+            }));
         }
         Some(spans)
+    }
+
+    /// Everything spent so far: the task runs (what the Runs view lists and the cards show) and
+    /// this chat.
+    pub(super) fn spent(&self) -> f64 {
+        self.runs.cost() + self.chat.cost
     }
 
     // ------------------------------------------------------------ sidebar
@@ -429,8 +435,10 @@ impl App {
         let mut lines: Vec<Line> = Vec::new();
         for item in &self.chat.items {
             match item {
-                Entry::Note(t) => lines.push(Line::styled(format!(" · {t}"), th.dim())),
-                Entry::Error(t) => lines.push(Line::styled(format!(" ✕ {t}"), th.fg(Tok::Error))),
+                Entry::Note(t) | Entry::Log(t) => {
+                    lines.push(Line::styled(format!(" · {t}"), th.dim()))
+                }
+                Entry::Error(t) => lines.push(Line::styled(format!(" ✗ {t}"), th.fg(Tok::Error))),
                 Entry::Summary(t) => lines.push(Line::styled(format!(" — {t}"), th.text())),
                 _ => {}
             }
@@ -454,7 +462,12 @@ impl App {
             );
             return;
         };
-        let all = super::board::thread_lines(&thread::read(&self.ws, id), area.width as usize, &th);
+        let all = super::board::thread_lines(
+            &thread::read(&self.ws, id),
+            area.width as usize,
+            &th,
+            self.details,
+        );
         let h = area.height as usize;
         self.history_up = self.history_up.min(all.len().saturating_sub(h));
         let end = all.len() - self.history_up;
@@ -468,51 +481,42 @@ impl App {
         let th = self.theme;
         let bar = th.on(Tok::Secondary, Tok::Paper);
         let on = |s: Style| s.bg(th.c(Tok::Paper));
+        let sep = || Span::styled("  │  ", on(th.fg(Tok::Hairline)));
         let mut left = vec![match self.signed_in {
-            Some(true) => Span::styled(" ✓ signed in", on(th.fg(Tok::Ok))),
-            Some(false) => Span::styled(" ! NOT signed in", on(th.bold(Tok::Error))),
-            None => Span::styled(" ○ sign-in ?", bar),
+            Some(true) => Span::styled(" ✓ Signed in", on(th.fg(Tok::Ok))),
+            Some(false) => Span::styled(" ! Not signed in", on(th.bold(Tok::Error))),
+            None => Span::styled(" ○ Checking sign-in", bar),
         }];
         let needs = self.needs_you();
-        left.push(Span::styled("  │  ", on(th.fg(Tok::Hairline))));
+        left.push(sep());
         left.push(if needs > 0 {
             Span::styled(format!("! {needs} needs you"), on(th.bold(Tok::Error)))
         } else {
-            Span::styled("nothing needs you", bar)
+            Span::styled("Nothing needs you", bar)
         });
-        left.push(Span::styled("  │  ", on(th.fg(Tok::Hairline))));
-        left.push(Span::styled(format!("tips {}", self.chat.hint_count), bar));
-        left.push(Span::styled("  │  ", on(th.fg(Tok::Hairline))));
-        left.push(Span::styled(
-            if self.pending_reload.is_empty() {
-                "reload: ok".to_string()
-            } else {
-                format!(
-                    "reload pending: {}",
-                    self.pending_reload
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            },
-            if self.pending_reload.is_empty() {
-                bar
-            } else {
-                on(th.fg(Tok::NeedsYou))
-            },
-        ));
+        if !self.pending_reload.is_empty() {
+            left.push(sep());
+            left.push(Span::styled(
+                "Settings changed: press R in Settings to reload",
+                on(th.fg(Tok::Running)),
+            ));
+        }
+        // The message slot: a short message replaces the middle for one key press.
+        if let Some(fl) = &self.flash {
+            let tok = if fl.error { Tok::Error } else { Tok::Ok };
+            left = vec![Span::styled(format!(" {}", fl.text), on(th.fg(tok)))];
+        }
         let logs_on = self.panel_open && self.panel == Panel::Logs;
+        let mut right = format!(
+            "{}  ",
+            self.chat.model_label(self.rl.setup.config.show_models())
+        );
+        if let Some(p) = self.context_pct() {
+            right.push_str(&format!("Context {p:.0}%  "));
+        }
+        right.push_str(&format!("{}  │  ", super::words::money(self.spent())));
         let right = vec![
-            Span::styled(
-                format!(
-                    "model {}  {}  ${:.2}  │  ",
-                    self.chat.model_label(self.rl.setup.config.show_models()),
-                    self.chat.context_label(),
-                    self.chat.cost
-                ),
-                bar,
-            ),
+            Span::styled(right, bar),
             Span::styled(
                 "Logs ",
                 if logs_on {
@@ -533,6 +537,16 @@ impl App {
             Rect::new(area.x + area.width.saturating_sub(w), area.y, w, 1),
             Hit::Cmd(Cmd::ShowPanel(Panel::Logs)),
         ));
+    }
+
+    /// The context use the Context panel shows, else what the chat's last call said: one number
+    /// for the status bar and the panel.
+    pub(super) fn context_pct(&self) -> Option<f64> {
+        match &self.context.result {
+            Some(Ok(b)) => b.total.percent,
+            _ => None,
+        }
+        .or_else(|| self.chat.context_pct())
     }
 
     // ------------------------------------------------------------ palette
@@ -575,19 +589,22 @@ impl App {
         for (i, d) in items.iter().enumerate().skip(first).take(shown) {
             let sel = i == p.sel;
             let base = if sel { th.selected() } else { th.text() };
-            let key = if d.key.is_empty() {
+            let key = if d.key().is_empty() {
                 String::new()
             } else {
-                format!("{} ", d.key)
+                format!("{} ", d.key())
             };
+            let group = pad(&format!(" {}", d.group()), 10);
             let label = pad(
-                &format!(" {}", d.label),
-                w.saturating_sub(key.chars().count()),
+                d.label(),
+                w.saturating_sub(key.chars().count() + group.chars().count()),
             );
+            let dimmed = if sel { base } else { th.dim() };
             f.render_widget(
                 Paragraph::new(Line::from(vec![
+                    Span::styled(group, dimmed),
                     Span::styled(label, base),
-                    Span::styled(key, if sel { base } else { th.dim() }),
+                    Span::styled(key, dimmed),
                 ])),
                 Rect::new(inner.x, inner.y + 1 + (i - first) as u16, inner.width, 1),
             );

@@ -29,8 +29,12 @@ pub(super) enum Entry {
     User {
         text: String,
         queued: bool,
+        at: String,
     },
-    Assistant(String),
+    Assistant {
+        text: String,
+        at: String,
+    },
     Tool {
         id: String,
         name: String,
@@ -39,6 +43,8 @@ pub(super) enum Entry {
         expanded: bool,
     },
     Note(String),
+    /// Machinery for the Logs panel (router and reload notes, token counts); never in the chat.
+    Log(String),
     Error(String),
     Summary(String),
 }
@@ -110,29 +116,20 @@ impl Chat {
         self.live.as_ref().is_some_and(|c| c.is_busy())
     }
 
-    /// The status-line model: only "auto" while models are hidden (`[ui] show_models`).
+    /// The model as the status bar says it: "Auto" while models are hidden (`[ui] show_models`),
+    /// else the model's name.
     pub fn model_label(&self, show_models: bool) -> String {
-        if !show_models {
-            return auto::AUTO.into();
+        if !show_models || self.routing {
+            return "Auto".into();
         }
-        if self.routing {
-            return "auto (router picks)".into();
-        }
-        let source = if self.model_override.is_some() {
-            "set"
-        } else if self.family.is_some() {
-            "auto"
-        } else {
-            "pinned"
-        };
-        format!("{} ({source})", self.model)
+        self.model.clone()
     }
 
-    pub fn context_label(&self) -> String {
+    /// How full the chat's window is, from the session's last call; `None` before the first.
+    pub fn context_pct(&self) -> Option<f64> {
         match (self.ctx_tokens, self.limit) {
-            (Some(t), Some(l)) if l > 0 => format!("ctx {:.1}%", t as f64 * 100.0 / l as f64),
-            (Some(t), _) => format!("ctx {t} tok"),
-            _ => "ctx -".into(),
+            (Some(t), Some(l)) if l > 0 => Some(t as f64 * 100.0 / l as f64),
+            _ => None,
         }
     }
 
@@ -180,6 +177,26 @@ impl App {
 
     pub(super) fn chat_note(&mut self, text: String) {
         self.chat.items.push(Entry::Note(text));
+    }
+
+    /// A line for the Logs panel only.
+    pub(super) fn chat_log(&mut self, text: String) {
+        self.chat.items.push(Entry::Log(text));
+    }
+
+    /// Close the tool rows still running: the turn is over, so none of them is.
+    fn chat_close_tools(&mut self, failed: bool) {
+        for i in &mut self.chat.items {
+            if let Entry::Tool { result, .. } = i {
+                if result.is_none() {
+                    *result = Some(ToolResult {
+                        preview: String::new(),
+                        chars: 0,
+                        is_error: failed,
+                    });
+                }
+            }
+        }
     }
 
     fn chat_error(&mut self, text: String) {
@@ -249,7 +266,8 @@ impl App {
     pub(super) fn chat_ended(&mut self, gen: u64) {
         if gen == self.chat.gen && self.chat.live.is_some() {
             self.chat.live = None;
-            self.chat_note("the session ended".into());
+            self.chat_close_tools(true);
+            self.chat_note("The session ended.".into());
         }
     }
 
@@ -257,7 +275,7 @@ impl App {
         self.chat.hint_count = hints.len();
         for (key, line) in hints {
             if self.chat.hints_seen.insert(key) {
-                self.chat_note(line);
+                self.chat_log(line);
             }
         }
     }
@@ -270,7 +288,10 @@ impl App {
             Event::Init { session_id, .. } => self.chat.sid = session_id,
             Event::Text { text } => {
                 self.chat.clear_queued();
-                self.chat.items.push(Entry::Assistant(text));
+                self.chat.items.push(Entry::Assistant {
+                    text,
+                    at: super::words::clock_now(),
+                });
             }
             Event::ToolUse { id, name, input } => {
                 self.chat.items.push(Entry::Tool {
@@ -311,11 +332,18 @@ impl App {
                 pre_tokens,
                 post_tokens,
                 ..
-            } => self.chat_note(format!("[compacted] {pre_tokens} -> {post_tokens} tokens")),
-            Event::GuardTripped { message, .. } => {
-                self.chat_note(format!("guard tripped: {message}"))
+            } => {
+                self.chat_log(format!("compacted {pre_tokens} -> {post_tokens} tokens"));
+                self.chat_note("Older messages were summarised to make room.".into());
             }
-            Event::Error { message } => self.chat_error(message),
+            Event::GuardTripped { message, .. } => {
+                self.chat_close_tools(true);
+                self.chat_note(format!("Stopped by a safety limit: {message}"))
+            }
+            Event::Error { message } => {
+                self.chat_close_tools(true);
+                self.chat_error(message)
+            }
             Event::RateLimit { .. } | Event::Status { .. } => {}
             Event::Done(d) => self.chat_done(d),
         }
@@ -327,6 +355,7 @@ impl App {
             self.chat.sid = d.session_id.clone();
         }
         self.chat.clear_queued();
+        self.chat_close_tools(d.is_error);
         if d.model_rejected {
             self.chat_rejected();
             return;
@@ -336,9 +365,13 @@ impl App {
         if catalogue::availability(&model) != Some(true) {
             catalogue::mark(&model, true);
         }
-        self.chat.items.push(Entry::Summary(format!(
-            "{} in / {} out tokens · ${:.2}",
+        self.chat_log(format!(
+            "{} in / {} out tokens · ${:.4}",
             d.usage.input_tokens, d.usage.output_tokens, d.cost_usd
+        ));
+        self.chat.items.push(Entry::Summary(format!(
+            "Cost {}",
+            super::words::money(d.cost_usd)
         )));
         self.refresh_hints();
         let asked = context::take_mcp_requests(&self.ws, &d.session_id);
@@ -348,10 +381,11 @@ impl App {
                     self.chat.enabled.push(n.clone());
                 }
             }
-            self.chat_note(format!(
+            self.chat_log(format!(
                 "attaching {}: the session restarts, which costs one uncached turn",
                 self.chat.enabled.join(", ")
             ));
+            self.chat_note(format!("Connecting {}…", self.chat.enabled.join(", ")));
             self.chat_restart();
             if let Some(c) = &self.chat.live {
                 let _ = c.send(&context::mcp_continuation(&asked));
@@ -377,15 +411,20 @@ impl App {
             _ => None,
         };
         let Some(next) = next else {
-            self.chat_error(format!(
-                "model {model} was refused and no substitute is chosen (it is pinned, or no other model is available); change it in harness.toml"
+            self.chat_log(format!(
+                "model {model} was refused and no substitute is chosen"
             ));
+            self.chat_error(
+                "Claude refused the chosen model and no other is available. Pick another one in Settings."
+                    .into(),
+            );
             return;
         };
-        self.chat_note(format!(
+        self.chat_log(format!(
             "model {model} is not available to this account; retrying once with {}",
             next.id
         ));
+        self.chat_note("That model is not available to your account. Trying another one.".into());
         self.chat.retried = true;
         self.chat.model_override = Some(next.id);
         self.chat_restart();
@@ -454,7 +493,8 @@ impl App {
         if let Some(c) = &self.chat.live {
             c.interrupt();
         }
-        self.chat_note("[interrupted]".into());
+        self.chat_close_tools(true);
+        self.chat_note("Stopped. Changes made so far stay.".into());
     }
 
     fn chat_toggle_tool(&mut self) {
@@ -513,6 +553,7 @@ impl App {
         self.chat.items.push(Entry::User {
             text: text.to_string(),
             queued: true,
+            at: super::words::clock_now(),
         });
         self.chat.waiting.push(text.to_string());
         if self.chat.router_busy {
@@ -540,7 +581,7 @@ impl App {
             )
         });
         for note in notes {
-            self.chat_note(note);
+            self.chat_log(note);
         }
         self.chat.model_override = Some(family);
         self.chat.routing = false;
@@ -582,6 +623,7 @@ impl App {
                 self.chat.items.push(Entry::User {
                     text: text.to_string(),
                     queued: d == Delivery::Queued,
+                    at: super::words::clock_now(),
                 });
             }
             Some(Err(e)) => self.chat_error(format!("{e:#}")),
@@ -597,7 +639,7 @@ impl App {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
             "remember" => match memory::add(&self.ws, args) {
-                Ok(()) => self.chat_note("remembered".into()),
+                Ok(()) => self.chat_note("Remembered.".into()),
                 Err(e) => self.chat_error(format!("{e:#}")),
             },
             "reload" => match Item::parse_list(args) {
@@ -614,7 +656,7 @@ impl App {
             "model" if auto::is_auto(args) => {
                 self.chat.routing = true;
                 self.chat.model_override = None;
-                self.chat_note("the router picks the model for your next message".into());
+                self.chat_note("Auto: the next message picks its own model.".into());
             }
             "model" => {
                 self.chat.routing = false;
@@ -657,9 +699,10 @@ impl App {
                         if !self.chat.enabled.iter().any(|e| e == server) {
                             self.chat.enabled.push(server.to_string());
                         }
-                        self.chat_note(format!(
+                        self.chat_log(format!(
                             "attaching {server}: the session restarts, which costs one uncached turn"
                         ));
+                        self.chat_note(format!("Connecting {server}…"));
                         self.chat_restart_when_idle();
                     }
                     Err(e) => self.chat_error(format!("{e:#}")),
@@ -700,9 +743,13 @@ impl App {
         let th = &self.theme;
         let mut out: Vec<Line<'static>> = Vec::new();
         let dim = th.dim();
+        // Who spoke last, so a run of answer paragraphs and tool rows gets one "Claude" label.
+        let mut claude_spoke = false;
         for (n, item) in self.chat.items.iter().enumerate() {
             match item {
-                Entry::User { text, queued } => {
+                Entry::User { text, queued, at } => {
+                    claude_spoke = false;
+                    out.push(Line::styled(format!("  You {at}"), dim));
                     let lines = wrap(text, width.saturating_sub(3));
                     for (i, l) in lines.iter().enumerate() {
                         let mut spans = vec![Span::styled(
@@ -710,13 +757,20 @@ impl App {
                             th.bold(Tok::Accent),
                         )];
                         spans.push(Span::styled(l.clone(), th.bold(Tok::Text)));
-                        if *queued && i == lines.len() - 1 {
-                            spans.push(Span::styled(" [queued]", th.fg(Tok::NeedsYou)));
-                        }
                         out.push(Line::from(spans));
                     }
+                    if *queued {
+                        out.push(Line::styled(
+                            "  Queued – read at the next step",
+                            th.fg(Tok::Running),
+                        ));
+                    }
                 }
-                Entry::Assistant(text) => {
+                Entry::Assistant { text, at } => {
+                    if !claude_spoke {
+                        out.push(Line::styled(format!("  Claude {at}"), dim));
+                        claude_spoke = true;
+                    }
                     for l in wrap(text, width.saturating_sub(2)) {
                         out.push(Line::styled(format!("  {l}"), th.text()));
                     }
@@ -731,9 +785,9 @@ impl App {
                     let selected = self.chat.selected_tool == Some(n);
                     let arrow = if *expanded { "▾" } else { "▸" };
                     let (glyph, tok, word) = match result {
-                        Some(r) if r.is_error => ("✕", Tok::Error, "error"),
-                        Some(_) => ("✓", Tok::Ok, "done"),
-                        None => ("◐", Tok::NeedsYou, "running"),
+                        Some(r) if r.is_error => ("✗", Tok::Error, "Failed"),
+                        Some(_) => ("✓", Tok::Ok, "Done"),
+                        None => ("◐", Tok::Running, "Running"),
                     };
                     let mut name_style = th.fg(Tok::Text);
                     if selected {
@@ -743,15 +797,21 @@ impl App {
                         Span::styled(if selected { "› " } else { "  " }, th.fg(Tok::Accent)),
                         Span::styled(format!("{arrow} "), dim),
                         Span::styled(format!("{glyph} "), th.fg(tok)),
-                        Span::styled(name.clone(), name_style),
+                        Span::styled(tool_title(name), name_style),
                         Span::styled(format!("  {word}"), dim),
                     ]));
                     if *expanded {
-                        for l in wrap(&format!("input: {input}"), width.saturating_sub(6)) {
-                            out.push(Line::styled(format!("      {l}"), dim));
+                        if let Some((label, what)) = tool_what(name, input) {
+                            for l in wrap(&format!("{label}: {what}"), width.saturating_sub(6)) {
+                                out.push(Line::styled(format!("      {l}"), dim));
+                            }
                         }
-                        if let Some(r) = result {
-                            let text = format!("result ({} chars): {}", r.chars, r.preview);
+                        if let Some(r) = result.as_ref().filter(|r| !r.preview.is_empty()) {
+                            let text = if self.details {
+                                format!("Result ({} characters): {}", r.chars, r.preview)
+                            } else {
+                                format!("Result: {}", r.preview)
+                            };
                             let style = if r.is_error {
                                 th.fg(Tok::Error)
                             } else {
@@ -761,6 +821,11 @@ impl App {
                                 out.push(Line::styled(format!("      {l}"), style));
                             }
                         }
+                        if self.details {
+                            for l in wrap(&format!("Raw input: {input}"), width.saturating_sub(6)) {
+                                out.push(Line::styled(format!("      {l}"), dim));
+                            }
+                        }
                     }
                 }
                 Entry::Note(t) => {
@@ -768,9 +833,16 @@ impl App {
                         out.push(Line::styled(format!("· {l}"), dim));
                     }
                 }
+                Entry::Log(t) => {
+                    if self.details {
+                        for l in wrap(t, width.saturating_sub(2)) {
+                            out.push(Line::styled(format!("· {l}"), dim));
+                        }
+                    }
+                }
                 Entry::Error(t) => {
-                    for l in wrap(&format!("error: {t}"), width.saturating_sub(2)) {
-                        out.push(Line::styled(format!("✕ {l}"), th.fg(Tok::Error)));
+                    for l in wrap(t, width.saturating_sub(2)) {
+                        out.push(Line::styled(format!("✗ {l}"), th.fg(Tok::Error)));
                     }
                 }
                 Entry::Summary(t) => out.push(Line::styled(format!("  — {t}"), dim)),
@@ -811,15 +883,24 @@ impl App {
         }
         f.render_widget(Paragraph::new(shown), rows[0]);
         // A hairline, then the input on the paper colour: it grows with what is typed.
-        let title = if self.chat.busy() {
-            " Message · the agent is working; Enter queues your message"
+        let first_row = (crow + 1)
+            .saturating_sub(input_h as usize)
+            .min(rows_all.len().saturating_sub(input_h as usize));
+        let mut title = if self.chat.busy() {
+            " Message · Claude is working; Enter queues your message".to_string()
         } else {
-            " Message"
+            " Message".to_string()
         };
+        if first_row > 0 {
+            title.push_str(&format!(
+                " · ↑ {first_row} more line{}",
+                if first_row == 1 { "" } else { "s" }
+            ));
+        }
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("─", th.fg(Tok::Hairline)),
-                Span::styled(title, th.dim()),
+                Span::styled(title.clone(), th.dim()),
                 Span::styled(
                     format!(
                         " {}",
@@ -831,16 +912,14 @@ impl App {
             rows[1],
         );
         let h = input_h as usize;
-        let first = (crow + 1)
-            .saturating_sub(h)
-            .min(rows_all.len().saturating_sub(h));
+        let first = first_row;
         let mut lines: Vec<Line> = Vec::new();
         for (i, r) in rows_all.iter().enumerate().skip(first).take(h) {
             let prefix = if i == 0 { "› " } else { "  " };
             let mut spans = vec![Span::styled(prefix, th.fg(Tok::Accent))];
             if self.chat.input.is_empty() {
                 let hint = if self.chat.busy() {
-                    "Type while it works; Enter queues the message"
+                    "Type while Claude works; Enter queues the message"
                 } else {
                     "Enter sends · Shift+Enter or Ctrl+J adds a line"
                 };
@@ -898,4 +977,33 @@ impl App {
                 .is_file())
         .then(|| sid.clone())
     }
+}
+
+/// What a tool row is called: the job, not the tool's id.
+fn tool_title(name: &str) -> String {
+    match name {
+        "Bash" => "Command".into(),
+        "Read" => "Read file".into(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Edit file".into(),
+        "Write" => "Write file".into(),
+        "Grep" | "Glob" => "Search".into(),
+        "WebFetch" | "WebSearch" => "Web lookup".into(),
+        "Task" | "Agent" => "Helper".into(),
+        other => other.to_string(),
+    }
+}
+
+/// The one fact about a tool call a person wants: `Command: sleep 5`, `File: src/lib.rs`.
+fn tool_what(name: &str, input: &str) -> Option<(&'static str, String)> {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let (label, found) = match name {
+        "Bash" => ("Command", get("command")),
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => ("File", get("file_path")),
+        "Grep" | "Glob" => ("Looking for", get("pattern")),
+        "WebFetch" => ("Address", get("url")),
+        "WebSearch" => ("Search", get("query")),
+        _ => return None,
+    };
+    found.map(|f| (label, f))
 }

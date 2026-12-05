@@ -1,7 +1,9 @@
 //! Small rendering helpers: a one-line text input, wrapping and truncating text.
 
+use super::theme::{Theme, Tok};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
+use ratatui::text::Span;
 
 /// A single-line text input; `cursor` counts characters.
 #[derive(Debug, Default, Clone)]
@@ -138,6 +140,16 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 pub fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+/// A progress bar: solid blocks for the part done in `tok`, dim shade for the rest. The words
+/// beside it carry the count; the bar is only the picture.
+pub fn bar_spans(th: &Theme, filled: usize, total: usize, tok: Tok) -> Vec<Span<'static>> {
+    let filled = filled.min(total);
+    vec![
+        Span::styled("█".repeat(filled), th.fg(tok)),
+        Span::styled("░".repeat(total - filled), th.fg(Tok::Secondary)),
+    ]
 }
 
 #[cfg(test)]

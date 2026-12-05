@@ -154,12 +154,12 @@ impl DashState {
 
 fn reason_word(r: Option<Reason>) -> &'static str {
     match r {
-        Some(Reason::Approval) => "APPROVE",
-        Some(Reason::SignIn) => "SIGN IN",
-        Some(Reason::ConnectionLost) => "RECONNECT",
-        Some(Reason::Guard) => "GUARD STOPPED IT",
-        Some(Reason::BlockedQuestion) => "ANSWER",
-        None => "YOUR TURN",
+        Some(Reason::Approval) => "Approval",
+        Some(Reason::SignIn) => "Sign in",
+        Some(Reason::ConnectionLost) => "Reconnect",
+        Some(Reason::Guard) => "Guard stopped it",
+        Some(Reason::BlockedQuestion) => "Answer",
+        None => "Your turn",
     }
 }
 
@@ -181,20 +181,32 @@ fn state_word(s: &Summary) -> &'static str {
         State::Running => "Running",
         State::Idle => "Idle",
         State::Done => "Done",
-        State::Unknown => "Unknown",
+        State::Unknown if s.host.is_some() => "No answer",
+        State::Unknown => "Not set up",
     }
+}
+
+/// `text` with its first letter in capitals.
+fn sentence(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map_or(String::new(), |f| {
+        f.to_uppercase().collect::<String>() + c.as_str()
+    })
 }
 
 fn now_text(s: &Summary) -> String {
     match (&s.task, &s.detail) {
         (Some(t), _) => format!("#{} {} · {}", t.id, t.title, plain_state(&t.step)),
-        (None, Some(d)) => d.clone(),
+        (None, Some(_)) if s.state == State::Unknown && s.host.is_some() => {
+            format!("Can't reach {}", s.host.as_deref().unwrap_or("it"))
+        }
+        (None, Some(d)) => sentence(d),
         (None, None) if s.state == State::Done => "All tasks done".into(),
         (None, None) => "Nothing running".into(),
     }
 }
 
-/// `ctx ▮▮▮▯▯ 38%`, coloured ok below 65, needs-you 65-84, error from 85.
+/// `ctx █░░░░ 38%`, green below 65, yellow 65-84, red from 85.
 fn ctx_spans(pct: Option<u8>, th: &Theme, bg: Option<Tok>) -> Vec<Span<'static>> {
     let on = |t: Tok| {
         let s = th.fg(t);
@@ -206,18 +218,20 @@ fn ctx_spans(pct: Option<u8>, th: &Theme, bg: Option<Tok>) -> Vec<Span<'static>>
     let Some(p) = pct else {
         return vec![Span::styled(pad("ctx -", 14), on(Tok::Secondary))];
     };
+    let bar_style = |t: Tok| match bg {
+        Some(b) => th.fg(t).bg(th.c(b)),
+        None => th.fg(t),
+    };
     let filled = ((p as usize * 5 + 50) / 100).min(5);
     let tok = match p {
         0..=64 => Tok::Ok,
-        65..=84 => Tok::NeedsYou,
+        65..=84 => Tok::Running,
         _ => Tok::Error,
     };
     vec![
         Span::styled("ctx ", on(Tok::Secondary)),
-        Span::styled(
-            format!("{}{}", "▮".repeat(filled), "▯".repeat(5 - filled)),
-            on(tok),
-        ),
+        Span::styled("█".repeat(filled), on(tok)),
+        Span::styled("░".repeat(5 - filled), bar_style(Tok::Secondary)),
         Span::styled(format!(" {:>3}%", p), on(Tok::Secondary)),
     ]
 }
@@ -353,6 +367,10 @@ impl App {
             if d.searching {
                 chips.push(Span::styled("▏", th.fg(Tok::Accent)));
             }
+            chips.push(Span::styled(
+                format!("  {} of {}", d.visible().len(), d.items.len()),
+                th.dim(),
+            ));
         }
         f.render_widget(
             Paragraph::new(Line::from(chips)),
@@ -362,12 +380,12 @@ impl App {
         // Columns.
         let show_ctx = w >= 104;
         let show_host = w >= 84;
-        let (name_w, host_w, state_w) = (18usize, 12usize, 13usize);
-        let tail_w = 6 + 8 + 5 + if show_ctx { 15 } else { 0 };
+        let (name_w, host_w, state_w) = (15usize, 8usize, 14usize);
+        let tail_w = 6 + 8 + 6 + if show_ctx { 15 } else { 0 };
         let fixed = 1 + state_w + name_w + if show_host { host_w + 1 } else { 0 } + tail_w + 3;
         let now_w = w.saturating_sub(fixed).max(8);
         let head = format!(
-            " {}{}{}{}{:>6}{:>8}{:>5}",
+            " {}{}{}{}{:>6}{:>8}{:>6}",
             pad("State", state_w),
             pad("Workspace", name_w),
             if show_host {
@@ -405,6 +423,21 @@ impl App {
             );
             return;
         }
+        // The last row is the hint line: the full text of the selected row.
+        let room = room.saturating_sub(1);
+        if let Some(s) = visible.get(d.sel) {
+            let full = match &s.detail {
+                Some(x) => sentence(x),
+                None => s.path.clone(),
+            };
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    format!(" {}", trunc(&full, w.saturating_sub(2))),
+                    th.dim(),
+                )),
+                Rect::new(area.x, area.y + area.height - 1, area.width, 1),
+            );
+        }
         let skip = d.sel.saturating_sub(room.saturating_sub(1));
         let now = d.now;
         for (n, s) in visible.iter().enumerate().skip(skip).take(room) {
@@ -425,7 +458,7 @@ impl App {
                     format!(" ! {} ", reason_word(s.needs_you_reason)),
                     th.chip(),
                 ));
-                let used = reason_word(s.needs_you_reason).chars().count() + 5;
+                let used = reason_word(s.needs_you_reason).chars().count() + 4;
                 spans.push(Span::styled(
                     " ".repeat((state_w - 1).saturating_sub(used).max(1)),
                     st(Tok::Text),
@@ -437,12 +470,15 @@ impl App {
                 ));
             }
             spans.push(Span::styled(
-                pad(&s.name, name_w),
+                pad(&trunc(&s.name, name_w - 1), name_w),
                 st(Tok::Text).add_modifier(Modifier::BOLD),
             ));
             if show_host {
                 spans.push(Span::styled(
-                    pad(s.host.as_deref().unwrap_or("local"), host_w + 1),
+                    pad(
+                        &trunc(s.host.as_deref().unwrap_or("local"), host_w),
+                        host_w + 1,
+                    ),
                     st(Tok::Secondary),
                 ));
             }
@@ -460,7 +496,14 @@ impl App {
                 st(Tok::Text),
             ));
             spans.push(Span::styled(
-                format!("{:>5}", age(s.last_activity.as_deref(), now)),
+                format!(
+                    "{:>6}",
+                    if s.last_activity.is_none() {
+                        "never".to_string()
+                    } else {
+                        age(s.last_activity.as_deref(), now)
+                    }
+                ),
                 st(Tok::Secondary),
             ));
             if show_ctx {
