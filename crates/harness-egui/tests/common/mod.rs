@@ -3,7 +3,7 @@
 //! location), so each one holds `serial()` for its whole run.
 #![allow(dead_code)]
 
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use harness_egui::{App, AppConfig};
 use std::path::{Path, PathBuf};
@@ -130,6 +130,9 @@ impl Env {
             "{\"label\":\"Claude Code\",\"cli_version\":\"9.9.9\",\"model\":\"seed\",\"input_total\":1,\"ts\":\"t\"}\n",
         )
         .unwrap();
+        // Animations off: kittest frames do not advance the clock, so a sliding card would
+        // be caught mid-slide in every shot.
+        std::fs::write(p("config/settings.json"), "{\"reduced_motion\": true}").unwrap();
         Self {
             _guard: guard,
             dir,
@@ -164,6 +167,7 @@ impl Env {
 
     pub fn config(&self, open_workspace: bool) -> AppConfig {
         let mut c = AppConfig::production();
+        c.registry = harness_core::registry::Registry::at(&self.path("state"));
         c.config_dir = self.path("config");
         c.workspace = open_workspace.then(|| self.ws_root());
         let pick = self.pick.clone();
@@ -185,7 +189,7 @@ impl Env {
     }
 
     pub fn harness(&self, cfg: AppConfig) -> Harness<'static, App> {
-        self.sized(cfg, (1100.0, 720.0))
+        self.sized(cfg, (1280.0, 800.0))
     }
 
     pub fn sized(&self, cfg: AppConfig, size: (f32, f32)) -> Harness<'static, App> {
@@ -235,26 +239,78 @@ fn save_shot(h: &mut Harness<'static, App>, name: &str) -> Result<PathBuf, Strin
 /// One PNG per test step in `target/egui-shots/`.
 pub fn shot(h: &mut Harness<'static, App>, name: &str) {
     h.run_ok();
+    // Let card slides and fades finish.
+    for _ in 0..6 {
+        h.step();
+    }
     save_shot(h, name).unwrap_or_else(|e| panic!("screenshot {name}: {e}"));
 }
 
 pub fn has(h: &Harness<'static, App>, label: &str) -> bool {
-    h.query_by_label(label).is_some()
+    h.query_all_by_label(label).next().is_some()
+}
+
+/// The node to act on: a control (button, field), not the label text that happens to match.
+fn control<'a>(h: &'a Harness<'static, App>, label: &'a str) -> egui_kittest::Node<'a> {
+    use egui::accesskit::Role;
+    let all: Vec<_> = h.query_all_by_label(label).collect();
+    assert!(!all.is_empty(), "nothing is labelled {label:?}");
+    all.iter()
+        .find(|n| {
+            !matches!(
+                n.accesskit_node().role(),
+                Role::Label | Role::GenericContainer
+            )
+        })
+        .cloned()
+        .unwrap_or(all[0])
 }
 
 pub fn click(h: &mut Harness<'static, App>, label: &str) {
-    h.get_by_label(label).scroll_to_me();
+    control(h, label).scroll_to_me();
     h.run_ok();
-    h.get_by_label(label).click();
+    control(h, label).click();
+    h.run_ok();
+}
+
+pub fn click_secondary(h: &mut Harness<'static, App>, label: &str) {
+    control(h, label).scroll_to_me();
+    h.run_ok();
+    control(h, label).hover();
+    h.run_ok();
+    control(h, label).click_secondary();
+    h.run_ok();
+}
+
+/// A shot in the theme the app is in, then one in the other theme, then back.
+pub fn shot_both(h: &mut Harness<'static, App>, name: &str) {
+    let first = h.ctx.theme();
+    let tag = |t: egui::Theme| {
+        if t == egui::Theme::Dark {
+            "dark"
+        } else {
+            "light"
+        }
+    };
+    shot(h, &format!("{name}-{}", tag(first)));
+    let other = if first == egui::Theme::Dark {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    h.ctx.set_theme(other);
+    h.run_ok();
+    shot(h, &format!("{name}-{}", tag(other)));
+    h.ctx.set_theme(first);
     h.run_ok();
 }
 
 pub fn type_into(h: &mut Harness<'static, App>, label: &str, text: &str) {
-    h.get_by_label(label).scroll_to_me();
+    control(h, label).scroll_to_me();
     h.run_ok();
-    let n = h.get_by_label(label);
-    n.click();
-    n.type_text(text);
+    control(h, label).click();
+    h.run_ok();
+    control(h, label).type_text(text);
     h.run_ok();
 }
 
@@ -264,4 +320,10 @@ pub fn dispatch_line(model: &str, cost: f64, task: Option<u32>) -> String {
     format!(
         "{{\"ts\":\"2026-12-05T10:00:00.000Z\",\"session_id\":\"s-{model}\",\"backend\":\"claude\"{task},\"model\":\"{model}\",\"duration_ms\":1500,\"num_turns\":1,\"input_tokens\":100,\"output_tokens\":50,\"cache_read_tokens\":0,\"cache_creation_tokens\":0,\"cost_usd\":{cost},\"tool_counts\":{{}},\"is_error\":false,\"permission_denials\":[],\"transcript\":\"\"}}\n"
     )
+}
+
+/// Type into whatever has focus now.
+pub fn type_into_focused(h: &mut Harness<'static, App>, text: &str) {
+    h.event(egui::Event::Text(text.to_string()));
+    h.run_ok();
 }

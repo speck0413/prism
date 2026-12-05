@@ -3,9 +3,14 @@
 
 pub mod app;
 pub mod auth;
+mod commands;
 pub mod fmt;
+pub mod fonts;
+pub mod icons;
 pub mod os;
 pub mod persist;
+mod shell;
+mod status;
 pub mod theme;
 mod views;
 mod widgets;

@@ -14,6 +14,7 @@ pub fn thousands(n: u64) -> String {
 }
 
 pub fn usd(v: f64) -> String {
+    let v = if v.abs() < 0.005 { 0.0 } else { v };
     format!("${v:.2}")
 }
 
@@ -69,5 +70,50 @@ mod tests {
         assert_eq!(duration_ms(1500), "1.5 s");
         assert_eq!(clip("a  b\nc", 10), "a b c");
         assert_eq!(clip("abcdefghij", 5), "abcd…");
+    }
+}
+
+/// Unix seconds of a UTC `2026-12-05T10:00:00Z` (or with fractions), when it parses.
+pub fn unix_from_iso(iso: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s).ok()
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+pub fn ago(now: u64, then: u64) -> String {
+    let s = now.saturating_sub(then);
+    match s {
+        0..=44 => "just now".into(),
+        45..=3599 => format!("{} min ago", (s / 60).max(1)),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => {
+            let d = s / 86_400;
+            format!("{d} day{} ago", if d == 1 { "" } else { "s" })
+        }
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn iso_times_parse_and_read_as_relative() {
+        assert_eq!(unix_from_iso("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_from_iso("2026-12-05T10:00:00Z"), Some(1_796_464_800));
+        assert_eq!(unix_from_iso("nonsense"), None);
+        assert_eq!(ago(1000, 990), "just now");
+        assert_eq!(ago(1000, 700), "5 min ago");
+        assert_eq!(ago(10_000, 0), "2 h ago");
+        assert_eq!(ago(200_000, 0), "2 days ago");
     }
 }

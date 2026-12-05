@@ -6,7 +6,7 @@ use crate::app::{App, Msg, Problem};
 use crate::fmt;
 use crate::theme;
 use crate::widgets::*;
-use egui::{Color32, RichText, Sense, Stroke, Ui};
+use egui::{Color32, RichText, Sense, Ui};
 use harness_core::breakdown::{Breakdown, Category};
 use harness_core::context::BreakdownOptions;
 use harness_core::setup::Setup;
@@ -70,6 +70,10 @@ impl App {
         self.context.loading = false;
         match r {
             Ok(b) => {
+                self.log(format!(
+                    "context: auto-compact from {}",
+                    b.auto_compact.source
+                ));
                 self.context.data = Some(*b);
                 self.context.empty = None;
             }
@@ -90,89 +94,125 @@ impl App {
         }
     }
 
-    pub(crate) fn context_view(&mut self, ui: &mut Ui) {
+    /// The "Context use" tab of the bottom panel.
+    pub(crate) fn context_panel(&mut self, ui: &mut Ui) {
         if self.context.dirty && !self.context.loading {
             self.request_breakdown(false);
         }
         let t = *theme::current(ui.ctx());
-        heading(ui, "Context window");
         let Some(b) = self.context.data.clone() else {
             if self.context.loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Working it out…");
+                    ui.label(RichText::new("Working it out…").text_style(theme::dense()));
                 });
             } else if let Some(m) = &self.context.empty {
-                help(ui, m);
+                ui.label(
+                    RichText::new(m)
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
             }
             return;
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(theme::READING_WIDTH);
-            let pct = b.total.percent.map_or("–".to_string(), fmt::percent);
-            ui.label(RichText::new(format!("{pct} used")).text_style(theme::h2()).strong());
+            ui.set_max_width(720.0);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.label(
+                RichText::new("How full Claude's memory is")
+                    .size(12.0)
+                    .family(crate::fonts::semibold())
+                    .color(t.text_secondary),
+            );
+            let pct = b.total.percent;
             let limit = b.limit.map_or("unknown".to_string(), fmt::thousands);
-            ui.label(RichText::new(format!("{} / {limit} tokens", fmt::thousands(b.total.tokens))).color(t.text_secondary));
-            if self.show_details {
+            let who = if self.show_models {
                 let fam = harness_core::catalogue::family_of(&b.model).unwrap_or_else(|| b.model.clone());
-                ui.label(RichText::new(format!("Model: Auto (currently {fam})")).text_style(theme::dense()).color(t.text_secondary));
-            }
-            ui.add_space(theme::S2);
-            stacked_bar(ui, &b, &t);
-            ui.add_space(theme::S3);
-
-            section(ui, "Auto-compact", |ui| {
-                let at = match (b.auto_compact.trigger, b.auto_compact.setting.as_str()) {
-                    (Some(tr), _) => format!("{} tokens", fmt::thousands(tr)),
-                    (None, "off") => "off".to_string(),
-                    _ => "Claude's own default".to_string(),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Auto-compact at").text_style(theme::label()));
-                    ui.label(RichText::new(at).strong());
+                format!("This chat ({fam})")
+            } else {
+                "This chat".to_string()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(who).size(12.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {limit} tokens ({})",
+                            fmt::thousands(b.total.tokens),
+                            pct.map_or("–".to_string(), |p| format!("{p:.0}%"))
+                        ))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                    );
                 });
-                help(ui, &format!("From: {}", b.auto_compact.source));
-                let model = b.model.clone();
-                let mut chosen = None;
-                ui.menu_button("Change auto-compact", |ui| {
-                    ui.label(RichText::new(format!("For {model}")).text_style(theme::dense()).color(t.text_secondary));
+            });
+            let w = ui.available_width();
+            progress_bar(
+                ui,
+                (pct.unwrap_or(0.0) / 100.0) as f32,
+                6.0,
+                context_colour(&t, pct.unwrap_or(0.0)),
+                w,
+            );
+            ui.add_space(2.0);
+            let mut estimated = false;
+            for (i, c) in b.categories.iter().enumerate() {
+                estimated |= !c.exact && c.tokens.is_some();
+                row(
+                    ui,
+                    &c.label,
+                    &tokens_text(c),
+                    &percent_text(c),
+                    if c.key == "free_space" { t.border_strong } else { t.categories[i.min(7)] },
+                    &t,
+                );
+            }
+            if estimated {
+                ui.label(RichText::new("≈ marks an estimate").size(12.0).color(t.text_secondary));
+            }
+            ui.add_space(4.0);
+            let at = match (b.auto_compact.trigger, b.auto_compact.setting.as_str()) {
+                (Some(tr), _) => format!("{} tokens", fmt::thousands(tr)),
+                (None, "off") => "off".to_string(),
+                _ => "Claude's own default".to_string(),
+            };
+            let model = b.model.clone();
+            let mut chosen = None;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Auto-compact at {at}")).size(12.0));
+                let r = quiet_button(ui, "Change…");
+                let r = named(r, "Change auto-compact");
+                egui::Popup::menu(&r).show(|ui| {
+                    ui.label(RichText::new(format!("For {}", if self.show_models { model.clone() } else { "this chat".into() })).size(12.0).color(t.text_secondary));
                     for p in PRESETS {
-                        if ui.button(format!("{} tokens", fmt::thousands(p))).clicked() {
+                        if menu_item(ui, None, &format!("{} tokens", fmt::thousands(p)), true).clicked() {
                             chosen = Some(p);
                             ui.close();
                         }
                     }
                 });
-                if let Some(tokens) = chosen {
-                    self.set_compaction(&model, tokens);
-                }
             });
-            ui.add_space(theme::S3);
-
-            section(ui, "What fills it", |ui| {
-                for (i, c) in b.categories.iter().enumerate() {
-                    row(ui, &c.label, &tokens_text(c), &percent_text(c), t.categories[i.min(7)], &t);
-                }
-                ui.separator();
-                row(ui, "Autocompact buffer", &b.auto_compact.buffer.map_or("–".into(), fmt::thousands), "", Color32::TRANSPARENT, &t);
-                let last = match &b.last_compaction {
-                    None => "never".to_string(),
-                    Some(l) => format!("{}  ({} to {} tokens)", if l.ts.is_empty() { "earlier".into() } else { l.ts.replace('T', " ").chars().take(16).collect::<String>() }, fmt::thousands(l.pre_tokens), fmt::thousands(l.post_tokens)),
-                };
-                row(ui, "Last compaction", &last, "", Color32::TRANSPARENT, &t);
-                ui.add_space(theme::S2);
-                if b.overhead.measured {
-                    help(ui, &format!("Fixed part measured with {} on Claude Code {}.", b.overhead.probe_model, b.overhead.cli_version));
-                } else {
-                    help(ui, "The fixed part (system prompt and tools) is estimated. Measuring makes one small call to Claude, which costs a fraction of a cent.");
-                    if ui.add_enabled(!self.context.loading, egui::Button::new("Measure what is loaded")).clicked() {
+            if let Some(tokens) = chosen {
+                self.set_compaction(&model, tokens);
+            }
+            if !b.overhead.measured {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("The fixed part (system prompt and tools) is estimated.")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
+                    if button_compact(ui, "Measure what is loaded", !self.context.loading).clicked() {
                         self.request_breakdown(true);
                     }
-                }
-            });
-            ui.add_space(theme::S3);
-
-            egui::CollapsingHeader::new(format!("Loaded items ({})", b.loaded_context.len())).show(ui, |ui| {
+                });
+            }
+            ui.add_space(4.0);
+            let group = |ui: &mut Ui, title: String, body: &mut dyn FnMut(&mut Ui)| {
+                egui::CollapsingHeader::new(RichText::new(title).size(12.0).family(crate::fonts::semibold()))
+                    .show(ui, |ui| body(ui));
+            };
+            group(ui, format!("Loaded items ({})", b.loaded_context.len()), &mut |ui| {
                 if b.loaded_context.is_empty() {
                     help(ui, "Nothing has been loaded on request in this session.");
                 }
@@ -180,7 +220,7 @@ impl App {
                     row(ui, &l.item, &format!("≈{}", fmt::thousands(l.tokens)), "", Color32::TRANSPARENT, &t);
                 }
             });
-            egui::CollapsingHeader::new(format!("MCP servers ({})", b.mcp_servers.len())).show(ui, |ui| {
+            group(ui, format!("MCP servers ({})", b.mcp_servers.len()), &mut |ui| {
                 if b.mcp_servers.is_empty() {
                     help(ui, "No MCP servers are connected in this session.");
                 }
@@ -190,8 +230,8 @@ impl App {
                     row(ui, &format!("{} ({tools})", s.name), &tk, "", Color32::TRANSPARENT, &t);
                 }
             });
-            egui::CollapsingHeader::new(format!("Memory ({} lines)", b.memory_lines)).show(ui, |ui| {
-                help(ui, "Remembered facts are added to every new conversation. Edit them in Setup.");
+            group(ui, format!("Memory ({} lines)", b.memory_lines), &mut |ui| {
+                help(ui, "Remembered facts are added to every new conversation. Edit them in Settings.");
             });
         });
     }
@@ -222,61 +262,24 @@ impl App {
 }
 
 fn row(ui: &mut Ui, name: &str, tokens: &str, percent: &str, dot: Color32, t: &theme::Tokens) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-        if dot != Color32::TRANSPARENT {
-            ui.painter().circle_filled(r.center(), 5.0, dot);
-        }
-        ui.label(name);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(percent)
-                    .color(t.text_secondary)
-                    .text_style(egui::TextStyle::Monospace),
-            );
-            ui.label(RichText::new(tokens).text_style(egui::TextStyle::Monospace));
-        });
-    });
-}
-
-fn stacked_bar(ui: &mut Ui, b: &Breakdown, t: &theme::Tokens) {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), Sense::hover());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Context bar by category")
-    });
-    let p = ui.painter();
-    p.rect_filled(rect, 7, t.surface_sunken);
-    let whole = b
-        .limit
-        .unwrap_or_else(|| b.categories.iter().filter_map(|c| c.tokens).sum::<u64>())
-        .max(1) as f32;
-    let mut x = rect.min.x;
-    let last = b.categories.len().saturating_sub(1);
-    for (i, c) in b.categories.iter().enumerate() {
-        let Some(tk) = c.tokens else { continue };
-        let w = (tk as f32 / whole * rect.width()).max(0.0);
-        if w < 0.5 {
-            continue;
-        }
-        let colour = if c.key == "free_space" {
-            t.surface_sunken
-        } else {
-            t.categories[i.min(7)]
-        };
-        let seg = egui::Rect::from_min_size(
-            egui::pos2(x, rect.min.y),
-            egui::vec2(w.min(rect.max.x - x), rect.height()),
-        );
-        if i != last {
-            p.rect_filled(seg, 0, colour);
-        }
-        x += w;
-    }
-    p.rect_stroke(
-        rect,
-        7,
-        Stroke::new(1.0, t.border_strong),
-        egui::StrokeKind::Inside,
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+            if dot != Color32::TRANSPARENT {
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+            }
+            ui.label(RichText::new(name).size(12.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(44.0, 16.0), Sense::hover());
+                ui.put(
+                    r,
+                    egui::Label::new(RichText::new(percent).size(12.0).color(t.text_secondary)),
+                );
+                ui.label(RichText::new(tokens).size(12.0));
+            });
+        },
     );
 }

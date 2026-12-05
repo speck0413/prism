@@ -214,9 +214,20 @@ pub const RADIUS_PANEL: u8 = 10;
 pub const RADIUS_DIALOG: u8 = 12;
 
 pub const SIDE_PANEL: f32 = 240.0;
+pub const SIDE_PANEL_NARROW: f32 = 200.0;
 pub const DETAIL_PANEL: f32 = 340.0;
-pub const STATUS_BAR: f32 = 24.0;
-pub const READING_WIDTH: f32 = 720.0;
+pub const STATUS_BAR: f32 = 22.0;
+pub const TAB_ROW: f32 = 40.0;
+pub const COMMAND_ROW: f32 = 60.0;
+pub const COMMAND_ROW_SHORT: f32 = 42.0;
+pub const FILE_TABS: f32 = 30.0;
+pub const STATUS_HEADER: f32 = 64.0;
+pub const DRAWER_TABS: f32 = 34.0;
+pub const DRAWER: f32 = 260.0;
+pub const SETTINGS_NAV: f32 = 216.0;
+pub const READING_WIDTH: f32 = 760.0;
+pub const PHONE_BAR_TOP: f32 = 48.0;
+pub const PHONE_BAR_BOTTOM: f32 = 56.0;
 
 fn h(name: &str) -> TextStyle {
     TextStyle::Name(name.into())
@@ -226,6 +237,9 @@ pub fn h1() -> TextStyle {
 }
 pub fn h2() -> TextStyle {
     h("h2")
+}
+pub fn page() -> TextStyle {
+    h("page")
 }
 pub fn h3() -> TextStyle {
     h("h3")
@@ -245,22 +259,25 @@ pub fn input() -> TextStyle {
 
 fn text_styles(touch: bool) -> BTreeMap<TextStyle, FontId> {
     let p = FontFamily::Proportional;
-    let s = |desktop: f32, phone: f32| if touch { phone } else { desktop };
+    let b = crate::fonts::semibold();
+    // Touch and phone: every size +2 (the floor stays 12).
+    let s = |size: f32| if touch { size + 2.0 } else { size };
     BTreeMap::from([
-        (h1(), FontId::new(s(24.0, 22.0), p.clone())),
-        (h2(), FontId::new(20.0, p.clone())),
-        (h3(), FontId::new(s(16.0, 17.0), p.clone())),
-        (title(), FontId::new(s(14.0, 16.0), p.clone())),
-        (TextStyle::Body, FontId::new(s(14.0, 16.0), p.clone())),
-        (dense(), FontId::new(s(13.0, 14.0), p.clone())),
-        (label(), FontId::new(s(13.0, 14.0), p.clone())),
+        (h1(), FontId::new(s(24.0), b.clone())),
+        (h2(), FontId::new(s(20.0), b.clone())),
+        (page(), FontId::new(s(18.0), b.clone())),
+        (h3(), FontId::new(s(16.0), b.clone())),
+        (title(), FontId::new(s(14.0), b.clone())),
+        (TextStyle::Body, FontId::new(s(14.0), p.clone())),
+        (dense(), FontId::new(s(13.0), p.clone())),
+        (label(), FontId::new(s(13.0), b.clone())),
         (TextStyle::Small, FontId::new(12.0, p.clone())),
-        (TextStyle::Button, FontId::new(s(13.0, 15.0), p.clone())),
+        (TextStyle::Button, FontId::new(s(13.0), b)),
         (
             TextStyle::Monospace,
-            FontId::new(s(12.0, 13.0), FontFamily::Monospace),
+            FontId::new(12.0, FontFamily::Monospace),
         ),
-        (input(), FontId::new(s(14.0, 16.0), p)),
+        (input(), FontId::new(s(13.0), p)),
     ])
 }
 
@@ -273,6 +290,7 @@ fn visuals(theme: Theme) -> egui::Visuals {
     v.panel_fill = t.surface_app;
     v.window_fill = t.surface_paper;
     v.extreme_bg_color = t.surface_sunken;
+    v.text_edit_bg_color = Some(t.surface_sunken);
     v.faint_bg_color = t.surface_sunken;
     v.code_bg_color = t.surface_sunken;
     v.override_text_color = None;
@@ -285,6 +303,7 @@ fn visuals(theme: Theme) -> egui::Visuals {
     v.menu_corner_radius = CornerRadius::same(RADIUS_PANEL);
     v.window_shadow = t.shadow_dialog;
     v.popup_shadow = t.shadow_popup;
+    v.striped = false;
     // The focus ring is the selection stroke: 2 px accent, never removed (UI-72).
     v.selection.bg_fill = t.action_selected;
     v.selection.stroke = Stroke::new(2.0, t.accent_fg);
@@ -298,7 +317,7 @@ fn visuals(theme: Theme) -> egui::Visuals {
     w.inactive.bg_stroke = Stroke::new(1.0, t.border_strong);
     w.hovered.bg_fill = t.action_hover;
     w.hovered.weak_bg_fill = t.action_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, t.border_strong);
+    w.hovered.bg_stroke = Stroke::new(1.0, t.text_secondary);
     w.active.bg_fill = t.action_selected;
     w.active.weak_bg_fill = t.action_selected;
     w.active.bg_stroke = Stroke::new(1.0, t.border_strong);
@@ -313,6 +332,7 @@ fn visuals(theme: Theme) -> egui::Visuals {
     ] {
         ws.fg_stroke.color = t.text_primary;
         ws.corner_radius = r;
+        ws.expansion = 0.0;
     }
     v
 }
@@ -323,14 +343,18 @@ fn style(theme: Theme, touch: bool, reduced_motion: bool) -> egui::Style {
         text_styles: text_styles(touch),
         ..egui::Style::default()
     };
-    s.spacing.item_spacing = egui::vec2(S2, S2);
-    s.spacing.button_padding = egui::vec2(S3, if touch { S3 } else { S2 - 1.0 });
+    s.spacing.item_spacing = egui::vec2(S2, if touch { S2 } else { S1 });
+    s.spacing.button_padding = egui::vec2(S2, if touch { S2 } else { S1 });
     s.spacing.interact_size = egui::vec2(
         if touch { 44.0 } else { 24.0 },
-        if touch { 44.0 } else { 32.0 },
+        if touch { 44.0 } else { 24.0 },
     );
-    s.spacing.window_margin = Margin::same(S6 as i8);
-    s.spacing.menu_margin = Margin::same(S2 as i8);
+    s.spacing.indent = 12.0;
+    s.spacing.icon_spacing = 6.0;
+    s.spacing.icon_width = 14.0;
+    s.spacing.window_margin = Margin::ZERO;
+    s.spacing.menu_margin = Margin::same(6);
+    s.spacing.scroll = egui::style::ScrollStyle::thin();
     s.animation_time = if reduced_motion { 0.0 } else { 0.12 };
     s.interaction.tooltip_delay = 0.4;
     s
