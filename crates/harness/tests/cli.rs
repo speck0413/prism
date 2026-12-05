@@ -883,3 +883,666 @@ fn agent_frontmatter_picks_the_backend() {
     );
     assert!(all.contains("gone"), "{all}");
 }
+
+// ---- extensions (phase 4) ----
+
+fn write_ext(env: &Env, name: &str, src: &str) {
+    let dir = env.workspace().join(".harness/extensions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), src).unwrap();
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn arg_after(argv: &[String], flag: &str) -> String {
+    let i = argv
+        .iter()
+        .position(|a| a == flag)
+        .unwrap_or_else(|| panic!("no {flag} in {argv:?}"));
+    argv[i + 1].clone()
+}
+
+#[test]
+fn ext_new_writes_a_starter_that_loads_and_uses_every_hook() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ext", "new", "demo"]);
+    assert!(env.workspace().join(".harness/extensions/demo.js").exists());
+    assert!(!env.harness(&["ext", "new", "demo"]).status.success());
+    let list = env.ok(&["ext", "list"]);
+    assert!(list.starts_with("demo.js\tok\t"), "{list}");
+    for what in [
+        "tool:demo_hello",
+        "command:demo",
+        "step:demo-step",
+        "status",
+        "on:before_turn",
+        "on:event",
+        "on:after_turn",
+        "on:pre_tool",
+        "on:transition",
+    ] {
+        assert!(list.contains(what), "{what} missing in {list}");
+    }
+}
+
+#[test]
+fn broken_extensions_are_reported_and_skipped_never_fatal() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "a-good.js",
+        "export default (h) => h.command({name:'ok', run: () => 'fine'});",
+    );
+    write_ext(&env, "b-syntax.js", "export default (h) => {");
+    write_ext(&env, "c-throws.js", "export default (h) => { h.command({name:'half', run: () => ''}); throw new Error('boom'); };");
+    write_ext(&env, "d-nofn.js", "export default 5;");
+    write_ext(
+        &env,
+        "e-dup.js",
+        "export default (h) => h.command({name:'ok', run: () => ''});",
+    );
+    let list = env.ok(&["ext", "list"]);
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 5, "{list}");
+    assert!(lines[0].starts_with("a-good.js\tok\tcommand:ok"), "{list}");
+    assert!(lines[1].contains("FAILED"), "{list}");
+    assert!(
+        lines[2].contains("FAILED") && lines[2].contains("boom"),
+        "{list}"
+    );
+    assert!(
+        lines[3].contains("FAILED") && lines[3].contains("function"),
+        "{list}"
+    );
+    assert!(
+        lines[4].contains("FAILED") && lines[4].contains("already registered"),
+        "{list}"
+    );
+    // The half-registered command of the throwing extension was rolled back.
+    assert!(!list.contains("command:half"), "{list}");
+
+    // Startup warns, the call still happens.
+    let out = env.harness(&["ask", "hi"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("b-syntax.js") && err.contains("skipped"),
+        "{err}"
+    );
+    assert!(env.ok(&["doctor"]).contains("c-throws.js (FAILED"));
+}
+
+#[test]
+fn host_api_reads_writes_execs_and_confines_paths() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    std::fs::write(env.workspace().join("in.txt"), "hello").unwrap();
+    write_ext(
+        &env,
+        "host.js",
+        r#"export default (h) => {
+  h.status((ctx) => {
+    const out = [];
+    out.push("read=" + ctx.read("in.txt"));
+    ctx.write("sub/out.txt", "written");
+    out.push("again=" + ctx.read("sub/out.txt"));
+    const r = ctx.exec("sh", ["-c", "echo so; echo se >&2; exit 4"], {timeout: 5000});
+    out.push("exec=" + r.code + "/" + r.stdout.trim() + "/" + r.stderr.trim());
+    const t = ctx.exec("sleep", ["5"], {timeout: 100});
+    out.push("timeout=" + t.code);
+    out.push("model=" + ctx.config.model);
+    out.push("ws=" + (ctx.workspace === h.workspace));
+    for (const bad of ["../x", "/etc/hostname", "a/../../x"]) {
+      try { ctx.read(bad); out.push("LEAK " + bad); } catch (e) { out.push("denied"); }
+    }
+    try { ctx.write("../escape.txt", "x"); out.push("LEAK write"); } catch (e) { out.push("denied"); }
+    try { ctx.exec("no-such-binary-xyz", []); out.push("LEAK exec"); } catch (e) { out.push("nobin"); }
+    ctx.log("from-host");
+    return out.join(" ");
+  });
+}"#,
+    );
+    let out = env.harness(&["ext", "status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("read=hello again=written exec=4/so/se timeout=-1 model=sonnet ws=true denied denied denied denied nobin"),
+        "{text}"
+    );
+    assert!(
+        stderr(&out).contains("[host.js] from-host"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.workspace().join("sub/out.txt")).unwrap(),
+        "written"
+    );
+    assert!(!env.path("escape.txt").exists());
+}
+
+#[test]
+fn writes_through_a_symlink_that_leaves_the_workspace_are_refused() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let outside = env.path("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, env.workspace().join("link")).unwrap();
+    write_ext(
+        &env,
+        "sym.js",
+        r#"export default (h) => h.status((ctx) => {
+  try { ctx.write("link/pwn.txt", "x"); return "LEAK"; } catch (e) { return "refused"; }
+});"#,
+    );
+    assert!(env.ok(&["ext", "status"]).contains("refused"));
+    assert!(!outside.join("pwn.txt").exists());
+}
+
+#[test]
+fn runaway_and_memory_hungry_hooks_are_stopped_not_fatal() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "b-mem.js",
+        "export default (h) => h.status(() => { const a = []; for (;;) a.push(new Array(1e6).fill(1)); });",
+    );
+    let out = env.harness(&["ext", "status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("b-mem.js: out of memory"),
+        "{}",
+        stderr(&out)
+    );
+
+    std::fs::remove_file(env.workspace().join(".harness/extensions/b-mem.js")).unwrap();
+    write_ext(
+        &env,
+        "a-loop.js",
+        "export default (h) => h.status(() => { for (;;) {} });",
+    );
+    let out = env.harness(&["ext", "status"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a-loop.js: time limit"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn the_runtime_survives_a_runaway_hook_and_exec_time_is_not_counted() {
+    let env = Env::live();
+    write_ext(
+        &env,
+        "r.js",
+        r#"export default (h) => {
+  h.command({name: "spin", run: () => { for (;;) {} }});
+  h.command({name: "fine", run: () => "still here"});
+  // 2.5s of waiting inside exec must not trip the 2s CPU limit.
+  h.command({name: "wait", run: (a, ctx) => { ctx.exec("sleep", ["2.5"]); return "waited"; }});
+}"#,
+    );
+    let mut chat = env.chat(&[]);
+    chat.send("/spin");
+    chat.wait_for("time limit");
+    chat.send("/fine");
+    chat.wait_for("still here");
+    chat.send("/wait");
+    chat.wait_for("waited");
+    chat.finish();
+}
+
+#[test]
+fn a_loop_at_load_time_fails_that_extension_only() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(&env, "a-spin.js", "for (;;) {}\nexport default () => {};");
+    write_ext(
+        &env,
+        "b-ok.js",
+        "export default (h) => h.status(() => 'fine');",
+    );
+    let list = env.ok(&["ext", "list"]);
+    assert!(list.contains("a-spin.js\tFAILED\ttime limit"), "{list}");
+    assert!(list.contains("b-ok.js\tok\tstatus"), "{list}");
+}
+
+#[test]
+fn before_turn_edits_prompt_model_and_tools_for_ask() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "bt.js",
+        r#"export default (h) => h.on("before_turn", (turn) => {
+  turn.prompt += " [extra]";
+  turn.model = "opus";
+  turn.tools = turn.tools.filter((t) => t !== "Bash");
+});"#,
+    );
+    env.ok(&["ask", "hello"]);
+    let argv = env.argv();
+    assert_eq!(
+        argv[argv.iter().position(|a| a == "-p").unwrap() + 1],
+        "hello [extra]"
+    );
+    assert_eq!(arg_after(&argv, "--model"), "opus");
+    assert_eq!(arg_after(&argv, "--tools"), "Read,Edit,Write");
+}
+
+#[test]
+fn before_turn_applies_to_workflow_dispatches_and_a_throwing_handler_is_ignored() {
+    let env = Env::flow("true");
+    write_ext(
+        &env,
+        "a-bad.js",
+        "export default (h) => h.on('before_turn', () => { throw new Error('nope'); });",
+    );
+    write_ext(
+        &env,
+        "b-ok.js",
+        "export default (h) => h.on('before_turn', (t) => { t.prompt += ' FLOWHOOK'; });",
+    );
+    env.ok(&["task", "add", "t"]);
+    let out = env.harness(&["flow", "run", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("a-bad.js: nope"), "{}", stderr(&out));
+    let argv = env.call(1);
+    assert!(argv.iter().any(|a| a.contains("FLOWHOOK")), "{argv:?}");
+}
+
+#[test]
+fn event_and_after_turn_hooks_see_the_stream_and_the_record() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "obs.js",
+        r#"export default (h) => {
+  const seen = [];
+  h.on("event", (ev) => {
+    seen.push(ev.type);
+    h.write("obs/events.txt", seen.join(","));
+  });
+  h.on("after_turn", (rec) => h.write("obs/record.json", JSON.stringify({model: rec.model, backend: rec.backend, tools: rec.tool_counts})));
+}"#,
+    );
+    env.ok(&["ask", "read a.txt"]);
+    let ws = env.workspace();
+    let events = std::fs::read_to_string(ws.join("obs/events.txt")).unwrap();
+    assert!(
+        events.starts_with("init,") && events.ends_with("done"),
+        "{events}"
+    );
+    assert!(events.contains("tool_use"), "{events}");
+    let rec: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ws.join("obs/record.json")).unwrap())
+            .unwrap();
+    assert_eq!(rec["backend"], "claude");
+    assert_eq!(rec["tools"]["Read"], 1);
+}
+
+#[test]
+fn transition_handlers_see_every_workflow_move() {
+    let env = Env::flow("true");
+    write_ext(
+        &env,
+        "tr.js",
+        r#"export default (h) => h.on("transition", (task, from, to) => {
+  let log = "";
+  try { log = h.read("transitions.log"); } catch (e) {}
+  h.write("transitions.log", log + task.id + ":" + from + ">" + to + "\n");
+});"#,
+    );
+    env.ok(&["task", "add", "t"]);
+    env.ok(&["task", "move", "1", "blocked"]);
+    env.ok(&["task", "move", "1", "todo"]);
+    env.ok(&["flow", "run", "1"]);
+    let log = env.ws_file("transitions.log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines[0], "1:todo>blocked", "{log}");
+    assert_eq!(lines[1], "1:blocked>todo", "{log}");
+    assert_eq!(lines[2], "1:todo>red", "{log}");
+    assert_eq!(lines[3], "1:red>blocked", "{log}"); // the fake's check passes where red wants a failure
+}
+
+#[test]
+fn extension_step_kinds_run_in_workflows_and_unknown_kinds_still_fail() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    std::fs::write(
+        env.workspace().join(".harness/workflows/lint.toml"),
+        "name = \"lint\"\n[[state]]\nid = \"first\"\nkind = \"lintish\"\n[[state]]\nid = \"second\"\nkind = \"lintish\"\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "t", "--workflow", "lint"]);
+    // Nobody registered "lintish": the workflow is rejected.
+    let out = env.harness(&["flow", "run", "1"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("lintish"), "{}", stderr(&out));
+
+    write_ext(
+        &env,
+        "lint.js",
+        r#"export default (h) => h.step({kind: "lintish", run: (task, ctx) => {
+  ctx.write("step.log", "ran " + task.title);
+  return ctx.exec("true", []).code === 0 ? "pass" : "fail";
+}});"#,
+    );
+    let out = env.ok(&["flow", "run", "1"]);
+    assert!(out.contains("second passed"), "{out}");
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.ws_file("step.log"), "ran t");
+}
+
+#[test]
+fn extension_step_results_fail_and_block_tasks() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    std::fs::write(
+        env.workspace().join(".harness/workflows/s.toml"),
+        "name = \"s\"\n[[state]]\nid = \"go\"\nkind = \"flaky\"\nmax_attempts = 2\n",
+    )
+    .unwrap();
+    write_ext(
+        &env,
+        "s.js",
+        "export default (h) => h.step({kind: 'flaky', run: () => 'fail'});",
+    );
+    env.ok(&["task", "add", "t", "--workflow", "s"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert!(out.contains("failed 2 times"), "{out}");
+    assert_eq!(env.task_state("0001"), "blocked");
+
+    write_ext(
+        &env,
+        "s.js",
+        "export default (h) => h.step({kind: 'flaky', run: () => { throw new Error('kaboom'); }});",
+    );
+    env.ok(&["task", "move", "1", "todo"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert!(out.contains("kaboom"), "{out}");
+    assert_eq!(env.task_state("0001"), "blocked");
+}
+
+#[test]
+fn chat_runs_extension_commands_and_reloads() {
+    let env = Env::live();
+    write_ext(
+        &env,
+        "cmd.js",
+        "export default (h) => h.command({name: 'hi', description: 'd', run: (args, ctx) => 'hi ' + args});",
+    );
+    let mut chat = env.chat(&[]);
+    chat.send("/hi there  ");
+    chat.wait_for("hi there");
+    // An unknown slash line still goes to the model.
+    chat.send("/unknown thing");
+    chat.wait_for("echo /unknown thing");
+    // /reload picks up new files.
+    write_ext(
+        &env,
+        "new.js",
+        "export default (h) => h.command({name: 'later', run: () => 'late!'});",
+    );
+    chat.send("/reload");
+    chat.wait_for("reloaded 2");
+    chat.send("/later");
+    chat.wait_for("late!");
+    chat.finish();
+}
+
+#[test]
+fn chat_applies_before_turn_to_each_message() {
+    let env = Env::live();
+    write_ext(
+        &env,
+        "bt.js",
+        "export default (h) => h.on('before_turn', (t) => { t.prompt = t.prompt.toUpperCase(); });",
+    );
+    let mut chat = env.chat(&[]);
+    chat.send("quiet words");
+    chat.wait_for("echo QUIET WORDS");
+    chat.finish();
+}
+
+fn mcp_session(env: &Env, lines: &[&str]) -> Vec<serde_json::Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .arg("mcp-serve")
+        .current_dir(env.workspace())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for l in lines {
+        writeln!(stdin, "{l}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn mcp_serve_speaks_json_rpc_for_extension_tools() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "tools.js",
+        r#"export default (h) => {
+  h.tool({name: "add", description: "Add two numbers",
+    schema: {type: "object", properties: {a: {type: "number"}, b: {type: "number"}}, required: ["a", "b"]},
+    run: (args, ctx) => String(args.a + args.b)});
+  h.tool({name: "obj", run: () => ({ok: true})});
+  h.tool({name: "bad", run: () => { throw new Error("tool broke"); }});
+}"#,
+    );
+    let replies = mcp_session(
+        &env,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"obj","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope"}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"nothing/here"}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#,
+            "not json",
+            r#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        ],
+    );
+    // The notification gets no reply: 10 replies for 11 lines.
+    assert_eq!(replies.len(), 10, "{replies:?}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "harness");
+    assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["name"], "add");
+    assert_eq!(tools[0]["description"], "Add two numbers");
+    assert_eq!(tools[0]["inputSchema"]["required"][0], "a");
+    assert_eq!(tools[1]["inputSchema"]["type"], "object");
+    assert_eq!(replies[2]["result"]["content"][0]["text"], "5");
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[3]["result"]["content"][0]["text"], "{\"ok\":true}");
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert!(replies[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("tool broke"));
+    assert_eq!(replies[5]["error"]["code"], -32602);
+    assert_eq!(replies[6]["error"]["code"], -32601);
+    assert_eq!(replies[7]["result"], serde_json::json!({}));
+    assert_eq!(replies[8]["error"]["code"], -32700);
+    assert!(replies[9]["result"]["protocolVersion"].as_str().unwrap() >= "2025-06-18");
+}
+
+#[test]
+fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["mcp", "add", "fs", "--", "npx", "server"]);
+    let before = env.ws_file(".harness/mcp.json");
+    write_ext(
+        &env,
+        "t.js",
+        "export default (h) => h.tool({name: 'x', run: () => 'y'});",
+    );
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let path = arg_after(&argv, "--mcp-config");
+    assert!(path.ends_with(".harness/runs/mcp-merged.json"), "{path}");
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["fs"]["command"], "npx");
+    let me = &merged["mcpServers"]["harness"];
+    assert_eq!(me["args"], serde_json::json!(["mcp-serve"]));
+    assert!(me["command"].as_str().unwrap().ends_with("harness"), "{me}");
+    assert!(argv.contains(&"mcp__harness".to_string()), "{argv:?}");
+    assert_eq!(env.ws_file(".harness/mcp.json"), before);
+}
+
+#[test]
+fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "hi"]);
+    assert!(!env.argv().contains(&"--mcp-config".to_string()));
+    assert!(!env.argv().contains(&"--settings".to_string()));
+    write_ext(
+        &env,
+        "t.js",
+        "export default (h) => h.tool({name: 'x', run: () => 'y'});",
+    );
+    env.ok(&["ask", "hi"]);
+    assert!(env.argv().contains(&"--mcp-config".to_string()));
+    assert!(!env.argv().contains(&"--settings".to_string()));
+}
+
+#[test]
+fn pre_tool_handlers_add_the_claude_hook_settings() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "p.js",
+        "export default (h) => h.on('pre_tool', () => {});",
+    );
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let settings: serde_json::Value =
+        serde_json::from_str(&arg_after(&argv, "--settings")).unwrap();
+    assert_eq!(settings["autoMemoryEnabled"], false);
+    let hook = &settings["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "*");
+    let cmd = hook["hooks"][0]["command"].as_str().unwrap();
+    assert!(cmd.ends_with("harness' hook pre_tool"), "{cmd}");
+    assert_eq!(hook["hooks"][0]["type"], "command");
+    assert!(argv.contains(&"--setting-sources".to_string()));
+    assert!(!argv.iter().any(|a| a.contains("bypass")));
+}
+
+fn hook(env: &Env, input: &str) -> (bool, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["hook", "pre_tool"])
+        .current_dir(env.workspace())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn hook_pre_tool_allows_by_silence_and_denies_with_a_reason() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "p.js",
+        r#"export default (h) => h.on("pre_tool", (call) => {
+  if (call.tool === "Bash" && call.input.command.includes("rm -rf")) return { allow: false, reason: "no rm -rf" };
+  if (call.tool === "Write") return false;
+  if (call.tool === "Edit") throw new Error("handler bug");
+});"#,
+    );
+    let input = |tool: &str, input: &str| {
+        format!(
+            r#"{{"session_id":"s","cwd":"/x","hook_event_name":"PreToolUse","tool_name":"{tool}","tool_input":{input},"tool_use_id":"u"}}"#
+        )
+    };
+    let (ok, out) = hook(&env, &input("Read", r#"{"file_path":"a"}"#));
+    assert!(ok && out.is_empty(), "{out:?}");
+    let (ok, out) = hook(&env, &input("Bash", r#"{"command":"ls"}"#));
+    assert!(ok && out.is_empty(), "{out:?}");
+
+    let (ok, out) = hook(&env, &input("Bash", r#"{"command":"rm -rf /"}"#));
+    assert!(ok, "deny is still exit 0");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecisionReason"],
+        "no rm -rf"
+    );
+
+    let (_, out) = hook(&env, &input("Write", "{}"));
+    assert!(
+        out.contains("denied by pre.js") || out.contains("denied by p.js"),
+        "{out}"
+    );
+
+    // A throwing handler and unreadable input both fail closed.
+    let (_, out) = hook(&env, &input("Edit", "{}"));
+    assert!(out.contains("deny") && out.contains("handler bug"), "{out}");
+    let (_, out) = hook(&env, "garbage");
+    assert!(out.contains("deny"), "{out}");
+}
+
+#[test]
+fn doctor_warns_when_the_backend_lacks_mcp_or_hooks_for_extensions() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    set_config(
+        &env,
+        "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"x\"]\n",
+    );
+    write_ext(
+        &env,
+        "t.js",
+        "export default (h) => { h.tool({name: 'x', run: () => 'y'}); h.on('pre_tool', () => {}); };",
+    );
+    let doctor = env.ok(&["doctor"]);
+    assert!(doctor.contains("extensions: t.js"), "{doctor}");
+    assert!(
+        doctor.contains("tools but backend mine has no MCP"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("pre_tool handlers but backend mine has no pre-tool hooks"),
+        "{doctor}"
+    );
+}

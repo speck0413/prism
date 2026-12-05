@@ -47,6 +47,7 @@ impl ClaudeCli {
             env: vec![(NO_AUTO_MEMORY.0.into(), NO_AUTO_MEMORY.1.into())],
             model: spec.model.clone(),
             meta: spec.meta.clone(),
+            ext: spec.ext.clone(),
             parse: parse::parse_line,
         }
     }
@@ -132,6 +133,9 @@ fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
         a.push(s("--allowedTools"));
         a.extend(spec.allow.iter().cloned());
     }
+    if let Some(exe) = &spec.hook_exe {
+        a.extend([s("--settings"), settings_json(exe)]);
+    }
     if !spec.agents.is_empty() {
         a.extend([s("--agents"), agents::agents_json(&spec.agents).to_string()]);
     }
@@ -139,6 +143,20 @@ fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
         a.extend([s("--resume"), s(id)]);
     }
     a
+}
+
+/// The `--settings` value that runs `<exe> hook pre_tool` before every tool call (Claude Code's
+/// PreToolUse hook; `matcher: "*"` matches all tools). Auto memory stays off.
+fn settings_json(exe: &std::path::Path) -> String {
+    let quoted = format!("'{}'", exe.display().to_string().replace('\'', "'\\''"));
+    serde_json::json!({
+        "autoMemoryEnabled": false,
+        "hooks": {"PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": format!("{quoted} hook pre_tool")}],
+        }]},
+    })
+    .to_string()
 }
 
 /// Replace the user prompt and system prompt values so the argv stays readable.
@@ -185,6 +203,8 @@ mod tests {
             agents: vec![],
             resume: None,
             meta: Meta::default(),
+            ext: crate::ext::Extensions::none(),
+            hook_exe: None,
         }
     }
 
@@ -271,6 +291,24 @@ mod tests {
         let mut s = spec();
         s.allow.clear();
         assert!(!argv(&s, Some("hi"), false).contains(&"--allowedTools".to_string()));
+    }
+
+    #[test]
+    fn pre_tool_hook_adds_settings_with_the_hook_command() {
+        let mut s = spec();
+        s.hook_exe = Some(PathBuf::from("/opt/my dir/harness"));
+        let argv = argv(&s, Some("hi"), false);
+        let v: serde_json::Value =
+            serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
+        assert_eq!(v["autoMemoryEnabled"], false);
+        let hook = &v["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "*");
+        assert_eq!(hook["hooks"][0]["type"], "command");
+        assert_eq!(
+            hook["hooks"][0]["command"],
+            "'/opt/my dir/harness' hook pre_tool"
+        );
+        assert!(!super::argv(&spec(), Some("hi"), false).contains(&"--settings".to_string()));
     }
 
     #[test]

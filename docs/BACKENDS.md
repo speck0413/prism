@@ -27,7 +27,11 @@ pub trait Backend: Send + Sync {
 pub struct Capabilities { mcp, pre_tool_hooks, resume, subagents, cost, live_input: bool }
 ```
 `TurnRequest { spec: CallSpec, prompt }`; `CallSpec` is backend-neutral (model, system prompt, tools,
-allowlist, permission mode, MCP config path, subagents, resume id, labels). `start_turn` streams
+allowlist, permission mode, MCP config path, subagents, resume id, labels, the loaded `Extensions`,
+and `hook_exe`: set when extensions have `pre_tool` handlers and the backend has `pre_tool_hooks`;
+the backend must then arrange for `<hook_exe> hook pre_tool` to run before each tool call, see
+`docs/EXTENSIONS.md`). When extensions define tools and the backend has `mcp`, the core already
+points `mcp_config` at the merged file. `start_turn` streams
 `Event`s and must write one dispatch record per result (use `engine::spawn_turn` with a
 `ProcessSpec { binary, argv, env, parse }` for process-based backends). The channel closes after the
 record is written.

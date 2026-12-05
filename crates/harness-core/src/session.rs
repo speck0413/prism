@@ -282,6 +282,8 @@ mod tests {
                 agents: vec![],
                 resume: None,
                 meta: Meta::default(),
+                ext: crate::ext::Extensions::none(),
+                hook_exe: None,
             },
         }
     }

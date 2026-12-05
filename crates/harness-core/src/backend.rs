@@ -7,6 +7,7 @@ use crate::agents::Agent;
 use crate::claude::ClaudeCli;
 use crate::config::Config;
 use crate::engine::Meta;
+use crate::ext::Extensions;
 use crate::session::SessionHandle;
 use crate::stream::Event;
 use crate::workspace::Workspace;
@@ -53,6 +54,11 @@ pub struct CallSpec {
     /// Continue this session.
     pub resume: Option<String>,
     pub meta: Meta,
+    /// Loaded extensions: the engine feeds them events and finished dispatch records.
+    pub ext: Extensions,
+    /// Set when extensions have `pre_tool` handlers and the backend supports pre-tool hooks:
+    /// the backend arranges for `<this binary> hook pre_tool` to be run before each tool call.
+    pub hook_exe: Option<PathBuf>,
 }
 
 /// One prompt, one answer.

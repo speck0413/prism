@@ -10,12 +10,24 @@ use std::collections::BTreeMap;
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 2;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What a state does. `Ext` is a kind an extension registered (`h.step`).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Agent,
     Command,
     Human,
+    Ext(String),
+}
+
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(d)?.as_str() {
+            "agent" => Self::Agent,
+            "command" => Self::Command,
+            "human" => Self::Human,
+            other => Self::Ext(other.to_string()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -66,18 +78,24 @@ impl Workflow {
     }
 }
 
-/// Load and validate `<name>.toml` against the workspace's agents and `[checks]`.
-pub fn load(ws: &Workspace, name: &str) -> Result<Workflow> {
+/// Load and validate `<name>.toml` against the workspace's agents and `[checks]`. `ext_kinds`
+/// are the state kinds extensions registered.
+pub fn load(ws: &Workspace, name: &str, ext_kinds: &[String]) -> Result<Workflow> {
     check_name(name)?;
     let path = ws.workflows_dir().join(format!("{name}.toml"));
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading workflow {name} ({})", path.display()))?;
     let config = Config::load(ws)?;
     let known: Vec<String> = agents::list(ws)?.into_iter().map(|a| a.name).collect();
-    parse(&text, &config.checks, &known).with_context(|| path.display().to_string())
+    parse(&text, &config.checks, &known, ext_kinds).with_context(|| path.display().to_string())
 }
 
-pub fn parse(text: &str, checks: &BTreeMap<String, String>, agents: &[String]) -> Result<Workflow> {
+pub fn parse(
+    text: &str,
+    checks: &BTreeMap<String, String>,
+    agents: &[String],
+    ext_kinds: &[String],
+) -> Result<Workflow> {
     let mut wf: Workflow = toml::from_str(text).context("invalid workflow")?;
     if wf.states.is_empty() {
         bail!("workflow has no states");
@@ -91,7 +109,11 @@ pub fn parse(text: &str, checks: &BTreeMap<String, String>, agents: &[String]) -
         if s.max_attempts == 0 {
             bail!("state {}: max_attempts must be at least 1", s.id);
         }
-        match (s.kind, &s.agent, &s.check) {
+        match (&s.kind, &s.agent, &s.check) {
+            (Kind::Ext(k), _, _) if !ext_kinds.contains(k) => bail!(
+                "state {}: unknown kind {k:?}; use agent, command, human or a kind an extension registered",
+                s.id
+            ),
             (Kind::Agent, None, _) => bail!("state {}: agent state needs `agent`", s.id),
             (Kind::Agent, Some(a), _) if !agents.contains(a) => {
                 bail!("state {}: unknown agent file {a}", s.id)
@@ -144,7 +166,7 @@ mod tests {
         vec!["a".into()]
     }
     fn p(text: &str) -> Result<Workflow> {
-        parse(text, &checks(), &agents())
+        parse(text, &checks(), &agents(), &["lint".to_string()])
     }
 
     #[test]
@@ -158,6 +180,13 @@ mod tests {
             (s.expect, s.max_attempts, s.timeout),
             (Expect::Pass, 2, 600)
         );
+    }
+
+    #[test]
+    fn extension_kinds_are_valid_only_when_registered() {
+        let ok = p("name='w'\n[[state]]\nid='x'\nkind='lint'\n").unwrap();
+        assert_eq!(ok.states[0].kind, Kind::Ext("lint".into()));
+        assert!(p("name='w'\n[[state]]\nid='x'\nkind='other'\n").is_err());
     }
 
     #[test]

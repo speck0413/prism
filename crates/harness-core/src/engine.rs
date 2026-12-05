@@ -2,6 +2,7 @@
 //! the dispatch. Backend-agnostic: a backend supplies the command and a line parser.
 
 use crate::backend::{Backend, TurnHandle, TurnRequest};
+use crate::ext::Extensions;
 use crate::stream::{Done, Event};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
@@ -39,6 +40,8 @@ pub struct ProcessSpec {
     /// Model name to record if the stream never reports one.
     pub model: String,
     pub meta: Meta,
+    /// Receives every event and each dispatch record.
+    pub ext: Extensions,
     /// Turns one stdout line into normalized events.
     pub parse: fn(&str) -> Vec<Event>,
 }
@@ -190,6 +193,7 @@ fn pump(
 ) {
     let name = spec.backend.clone();
     let parse = spec.parse;
+    let ext = spec.ext.clone();
     let mut rec = Recorder::new(spec);
     let mut got_result = false;
     for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
@@ -204,6 +208,7 @@ fn pump(
                 track(live, &event);
             }
             got_result |= matches!(event, Event::Done(_));
+            ext.fire_event(&event);
             let _ = tx.send(event);
         }
     }
@@ -364,7 +369,9 @@ impl Recorder {
             permission_denials: done.permission_denials.clone(),
             transcript: format!(".harness/runs/transcripts/{id}.jsonl"),
         };
-        append_record(&self.spec.ws, &record)
+        append_record(&self.spec.ws, &record)?;
+        self.spec.ext.fire_after_turn(&record);
+        Ok(())
     }
 }
 
@@ -429,6 +436,7 @@ mod tests {
             env: vec![],
             model: "sonnet".into(),
             meta,
+            ext: Extensions::none(),
             parse: crate::claude::parse::parse_line,
         }
     }

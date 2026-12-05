@@ -266,8 +266,10 @@ export default function (h) {
 }
 ```
 Host API (`h.*` and `ctx.*`), deliberately small: `read(path)`, `write(path, text)`, `exec(cmd, args,
-{timeout})` → `{code, stdout, stderr}`, `log(msg)`, `config` (harness.toml as an object), `workspace`
-(root path). Paths are confined to the workspace root.
+{timeout})` → `{code, stdout, stderr}` (no shell, timeout in ms), `log(msg)`, `config` (harness.toml
+as an object), `workspace` (root path). Paths are confined to the workspace root. Each hook call has
+a 2 s CPU limit and the runtime a 64 MiB memory limit. Implemented in `harness-core/src/ext/`;
+the exact contracts (MCP, PreToolUse hook, limits) are in `docs/EXTENSIONS.md`.
 
 How each hook reaches Claude:
 - **Tools:** the harness binary is also an MCP stdio server (`harness mcp-serve`) exposing every

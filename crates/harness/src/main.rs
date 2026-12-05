@@ -66,6 +66,14 @@ enum Command {
     /// Run tasks through their workflow
     #[command(subcommand)]
     Flow(FlowCommand),
+    /// Manage JavaScript extensions in .harness/extensions
+    #[command(subcommand)]
+    Ext(ExtCommand),
+    /// Serve extension tools over MCP on stdio (started by Claude, not by hand)
+    McpServe,
+    /// Entry points Claude Code calls (not for hand use)
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// Have the planner agent split a request into tasks
     Plan { request: String },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
@@ -82,6 +90,25 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ExtCommand {
+    /// Write a commented starter extension that uses every hook
+    New { name: String },
+    /// List extensions and what each registered (failing ones are reported)
+    List,
+    /// Reload the extension files and list them
+    Reload,
+    /// Print the status-line segments
+    Status,
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    /// PreToolUse hook: reads Claude's hook JSON on stdin, answers allow or deny
+    #[command(name = "pre_tool")]
+    PreTool,
 }
 
 #[derive(Subcommand)]
@@ -209,6 +236,13 @@ fn main() -> Result<()> {
             McpCommand::List => commands::mcp_list(),
             McpCommand::Rm { name } => commands::mcp_rm(&name),
         },
+        Some(Command::Ext(c)) => match c {
+            ExtCommand::New { name } => commands::ext_new(&name),
+            ExtCommand::List | ExtCommand::Reload => commands::ext_list(),
+            ExtCommand::Status => commands::ext_status(),
+        },
+        Some(Command::McpServe) => commands::mcp_serve(),
+        Some(Command::Hook(HookCommand::PreTool)) => commands::hook_pre_tool(),
         Some(Command::Agent(c)) => match c {
             AgentCommand::New {
                 name,

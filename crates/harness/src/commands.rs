@@ -1,8 +1,10 @@
 //! Subcommand implementations.
 
 use anyhow::{bail, Context, Result};
+use harness_core::backend::TurnRequest;
 use harness_core::dispatch::{dispatch, Call};
 use harness_core::engine::{self, Meta};
+use harness_core::ext::{self, Extensions, Turn};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
@@ -14,6 +16,15 @@ use harness_core::{
 
 const ELIDED: &str = "<elided>";
 const NOTICE_CHARS: usize = 100;
+
+/// Load extensions, warning on stderr about any that failed.
+fn load_extensions(ws: &Workspace) -> Extensions {
+    let (ext, errors) = Extensions::load(ws);
+    for e in errors {
+        eprintln!("warning: {e}; skipped");
+    }
+    ext
+}
 
 fn workspace() -> Result<Workspace> {
     Workspace::find(&std::env::current_dir()?)
@@ -39,7 +50,10 @@ pub fn doctor() -> Result<()> {
         "backend: {name} ({})",
         backend::kind_of(&setup.config, name)
     );
-    let req = setup.turn(&ws, ELIDED, Overrides::default());
+    let req = TurnRequest {
+        spec: setup.spec(&ws, Overrides::default()),
+        prompt: ELIDED.into(),
+    };
     for line in backend.doctor(&req) {
         println!("{line}");
     }
@@ -59,6 +73,19 @@ pub fn doctor() -> Result<()> {
     );
     print_list("skills", skills::list(&ws)?.into_iter().map(|s| s.name));
     print_list("agents", setup.agents.iter().map(|a| a.name.clone()));
+    print_list(
+        "extensions",
+        setup.ext.list().into_iter().map(|e| match e.error {
+            Some(err) => format!("{} (FAILED: {err})", e.file),
+            None => e.file,
+        }),
+    );
+    if !setup.ext.tools().is_empty() && !backend.capabilities().mcp {
+        println!("warning: extensions define tools but backend {name} has no MCP support; they will not be offered");
+    }
+    if setup.ext.has_pre_tool() && !backend.capabilities().pre_tool_hooks {
+        println!("warning: extensions have pre_tool handlers but backend {name} has no pre-tool hooks; they will not run");
+    }
     Ok(())
 }
 
@@ -135,6 +162,7 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
         },
     );
     backend::preflight(backend.as_ref(), &req.spec)?;
+    let (model, tools) = (req.spec.model.clone(), req.spec.tools.clone());
     let (control, events) = session::start(&backend, &req)?.into_parts();
     let printer = std::thread::spawn(move || {
         for event in events {
@@ -158,13 +186,40 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
                 Ok(()) => println!("remembered"),
                 Err(e) => println!("error: {e:#}"),
             }
-        } else if !line.is_empty() && control.send(line)? == session::Delivery::Queued {
-            println!("[queued]");
+        } else if line == "/reload" {
+            for e in setup.ext.reload(&ws) {
+                println!("warning: {e}; skipped");
+            }
+            println!("reloaded {} extension file(s)", setup.ext.list().len());
+        } else if let Some((name, args)) = extension_command(&setup.ext, line) {
+            match setup.ext.run_command(name, args) {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => println!("{text}"),
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if !line.is_empty() {
+            // Model and tools of a running session cannot change; only the prompt is edited.
+            let mut turn = Turn {
+                prompt: line.to_string(),
+                model: model.clone(),
+                tools: tools.clone(),
+            };
+            setup.ext.fire_before_turn(&mut turn);
+            if control.send(&turn.prompt)? == session::Delivery::Queued {
+                println!("[queued]");
+            }
         }
     }
     control.close();
     let _ = printer.join();
     Ok(())
+}
+
+/// `/name args` where `name` is a command an extension registered.
+fn extension_command<'a>(ext: &Extensions, line: &'a str) -> Option<(&'a str, &'a str)> {
+    let rest = line.strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    ext.has_command(name).then_some((name, args.trim()))
 }
 
 pub fn remember(fact: &str) -> Result<()> {
@@ -225,6 +280,48 @@ pub fn mcp_list() -> Result<()> {
 pub fn mcp_rm(name: &str) -> Result<()> {
     mcp::remove(&workspace()?, name)?;
     println!("removed {name}");
+    Ok(())
+}
+
+pub fn ext_new(name: &str) -> Result<()> {
+    let path = ext::new_extension(&workspace()?, name)?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+pub fn ext_list() -> Result<()> {
+    // Failures are part of the list, so the errors are not printed twice.
+    let (ext, _) = Extensions::load(&workspace()?);
+    for e in ext.list() {
+        match e.error {
+            Some(err) => println!("{}\tFAILED\t{err}", e.file),
+            None => println!("{}\tok\t{}", e.file, e.registered.join(" ")),
+        }
+    }
+    Ok(())
+}
+
+pub fn ext_status() -> Result<()> {
+    for segment in load_extensions(&workspace()?).status_segments() {
+        println!("{segment}");
+    }
+    Ok(())
+}
+
+/// MCP stdio server for extension tools; started by Claude from the merged MCP config.
+pub fn mcp_serve() -> Result<()> {
+    let ws = Workspace::locate(&std::env::current_dir()?)?;
+    let ext = load_extensions(&ws);
+    ext::serve::serve(&ext, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// PreToolUse hook command: hook JSON on stdin, deny decision (if any) on stdout.
+pub fn hook_pre_tool() -> Result<()> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let ws = Workspace::locate(&std::env::current_dir()?)?;
+    let ext = load_extensions(&ws);
+    print!("{}", ext::hook::pre_tool(&ext, &input));
     Ok(())
 }
 
@@ -291,13 +388,14 @@ pub fn task_move(id: &str, state: &str, note: &str) -> Result<()> {
         tasks::BLOCKED.into(),
         tasks::DONE.into(),
     ];
-    if let Ok(wf) = workflow::load(&ws, &task.workflow) {
+    let ext = load_extensions(&ws);
+    if let Ok(wf) = workflow::load(&ws, &task.workflow, &ext.step_kinds()) {
         valid.extend(wf.states.into_iter().map(|s| s.id));
     }
     if !valid.iter().any(|v| v == state) {
         bail!("unknown state {state:?}; use one of: {}", valid.join(", "));
     }
-    tasks::set_state(&ws, id, state, note)?;
+    flow::move_task(&ws, &ext, id, state, note)?;
     println!("task {id:04}: {} -> {state}", task.state);
     Ok(())
 }
@@ -309,13 +407,15 @@ pub fn task_rm(id: &str) -> Result<()> {
 }
 
 pub fn task_approve(id: &str, note: &str) -> Result<()> {
-    let t = flow::approve(&workspace()?, tasks::parse_id(id)?, note)?;
+    let ws = workspace()?;
+    let t = flow::approve(&ws, &load_extensions(&ws), tasks::parse_id(id)?, note)?;
     println!("task {:04} is now {}", t.id, t.state);
     Ok(())
 }
 
 pub fn task_reject(id: &str, note: &str) -> Result<()> {
-    let t = flow::reject(&workspace()?, tasks::parse_id(id)?, note)?;
+    let ws = workspace()?;
+    let t = flow::reject(&ws, &load_extensions(&ws), tasks::parse_id(id)?, note)?;
     println!("task {:04} is now {}", t.id, t.state);
     Ok(())
 }

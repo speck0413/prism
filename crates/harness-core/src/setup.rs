@@ -4,6 +4,7 @@ use crate::agents::{self, Agent};
 use crate::backend::{self, Backend, CallSpec, SessionRequest, TurnRequest};
 use crate::config::Config;
 use crate::engine::Meta;
+use crate::ext::{self, Extensions, Turn};
 use crate::mcp;
 use crate::prompt;
 use crate::workspace::Workspace;
@@ -18,6 +19,7 @@ pub struct Setup {
     pub agents: Vec<Agent>,
     /// Set only when `mcp.json` has at least one server.
     pub mcp_config: Option<PathBuf>,
+    pub ext: Extensions,
 }
 
 /// Per-call overrides on top of the workspace defaults.
@@ -42,11 +44,16 @@ impl Setup {
             .collect();
         let system_prompt = prompt::render_workspace(ws, &config, !agents.is_empty())?;
         let mcp_config = (!mcp::list(ws)?.is_empty()).then(|| ws.mcp_path());
+        let (ext, errors) = Extensions::load(ws);
+        for e in errors {
+            eprintln!("warning: {e}; skipped");
+        }
         Ok(Self {
             config,
             system_prompt,
             agents,
             mcp_config,
+            ext,
         })
     }
 
@@ -70,6 +77,22 @@ impl Setup {
         let has_agents = !self.agents.is_empty();
         let mut allow = self.config.allow.clone();
         allow.extend(o.extra_allow.iter().cloned());
+        let caps = self
+            .backend(o.backend)
+            .map(|b| b.capabilities())
+            .unwrap_or_default();
+        let exe = std::env::current_exe().ok();
+        let mut mcp_config = self.mcp_config.clone();
+        if let (Some(exe), true, true) = (&exe, caps.mcp, !self.ext.tools().is_empty()) {
+            match ext::merged_mcp(ws, exe) {
+                Ok(path) => {
+                    mcp_config = Some(path);
+                    allow.push("mcp__harness".into());
+                }
+                Err(e) => eprintln!("warning: extension tools unavailable: {e:#}"),
+            }
+        }
+        let hook_exe = exe.filter(|_| caps.pre_tool_hooks && self.ext.has_pre_tool());
         CallSpec {
             ws: ws.clone(),
             backend: self.backend_name(o.backend).to_string(),
@@ -81,17 +104,29 @@ impl Setup {
             ),
             allow,
             permission_mode: self.config.permission_mode.clone(),
-            mcp_config: self.mcp_config.clone(),
+            mcp_config,
             agents: self.agents.clone(),
             resume: o.resume.map(String::from),
             meta: o.meta,
+            ext: self.ext.clone(),
+            hook_exe,
         }
     }
 
+    /// A one-shot call; `before_turn` handlers may edit its prompt, model and tools.
     pub fn turn(&self, ws: &Workspace, prompt: &str, o: Overrides) -> TurnRequest {
-        TurnRequest {
-            spec: self.spec(ws, o),
+        let mut spec = self.spec(ws, o);
+        let mut turn = Turn {
             prompt: prompt.to_string(),
+            model: spec.model.clone(),
+            tools: spec.tools.clone(),
+        };
+        self.ext.fire_before_turn(&mut turn);
+        spec.model = turn.model;
+        spec.tools = turn.tools;
+        TurnRequest {
+            spec,
+            prompt: turn.prompt,
         }
     }
 

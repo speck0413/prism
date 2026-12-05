@@ -3,6 +3,7 @@
 use crate::agents::{self, Agent};
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
+use crate::ext::{Extensions, StepResult};
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
 use crate::workflow::{self, Expect, Kind, State, Workflow};
@@ -111,7 +112,7 @@ pub fn run_task(
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let task = tasks::get(ws, id)?;
-    let wf = workflow::load(ws, &task.workflow)?;
+    let wf = workflow::load(ws, &task.workflow, &setup.ext.step_kinds())?;
     let start = match task.state.as_str() {
         DONE => return Ok(Outcome::Done),
         BLOCKED => {
@@ -165,7 +166,7 @@ impl Run<'_> {
                     feedback.clear();
                     note = n;
                     if idx + 1 == self.wf.states.len() {
-                        tasks::set_state(self.ws, self.task.id, DONE, &note)?;
+                        move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
                         return Ok(Outcome::Done);
                     }
                     idx += 1;
@@ -189,13 +190,13 @@ impl Run<'_> {
 
     fn enter(&mut self, state: &str, note: &str) -> Result<()> {
         if self.task.state != state {
-            self.task = tasks::set_state(self.ws, self.task.id, state, note)?;
+            self.task = move_task(self.ws, &self.setup.ext, self.task.id, state, note)?;
         }
         Ok(())
     }
 
     fn block(&mut self, state: &str, note: String, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
-        tasks::set_state(self.ws, self.task.id, BLOCKED, &note)?;
+        move_task(self.ws, &self.setup.ext, self.task.id, BLOCKED, &note)?;
         log(&format!(
             "task {}: blocked in {state}: {note}",
             self.task.id
@@ -214,6 +215,14 @@ impl Run<'_> {
         sessions: &mut HashMap<String, String>,
     ) -> Result<Step> {
         let mut note = String::from("check passed");
+        if let Kind::Ext(kind) = &st.kind {
+            match self.setup.ext.run_step(kind, &self.task) {
+                Ok(StepResult::Pass) => note = format!("{kind} passed"),
+                Ok(StepResult::Fail) => return Ok(Step::Fail(format!("Step {kind} failed."))),
+                Ok(StepResult::Blocked) => return Ok(Step::Blocked(format!("{kind} blocked"))),
+                Err(e) => return Ok(Step::Blocked(format!("step {kind}: {e:#}"))),
+            }
+        }
         if st.kind == Kind::Agent {
             let name = st.agent.as_deref().unwrap_or_default();
             let agent = self
@@ -321,9 +330,9 @@ pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Resu
     Ok(())
 }
 
-fn human_state(ws: &Workspace, id: u32) -> Result<(Task, Workflow, usize)> {
+fn human_state(ws: &Workspace, ext: &Extensions, id: u32) -> Result<(Task, Workflow, usize)> {
     let task = tasks::get(ws, id)?;
-    let wf = workflow::load(ws, &task.workflow)?;
+    let wf = workflow::load(ws, &task.workflow, &ext.step_kinds())?;
     match wf.index(&task.state) {
         Some(i) if wf.states[i].kind == Kind::Human => Ok((task, wf, i)),
         _ => bail!("task {id} is in {}, not waiting for a human", task.state),
@@ -331,17 +340,25 @@ fn human_state(ws: &Workspace, id: u32) -> Result<(Task, Workflow, usize)> {
 }
 
 /// Move a task waiting in a human state on to the next state, or to done.
-pub fn approve(ws: &Workspace, id: u32, note: &str) -> Result<Task> {
-    let (_, wf, i) = human_state(ws, id)?;
+pub fn approve(ws: &Workspace, ext: &Extensions, id: u32, note: &str) -> Result<Task> {
+    let (_, wf, i) = human_state(ws, ext, id)?;
     let to = wf.states.get(i + 1).map_or(DONE, |s| s.id.as_str());
-    tasks::set_state(ws, id, to, note)
+    move_task(ws, ext, id, to, note)
 }
 
 /// Send a task waiting in a human state back to its `on_fail` state, or block it without one.
-pub fn reject(ws: &Workspace, id: u32, note: &str) -> Result<Task> {
-    let (_, wf, i) = human_state(ws, id)?;
+pub fn reject(ws: &Workspace, ext: &Extensions, id: u32, note: &str) -> Result<Task> {
+    let (_, wf, i) = human_state(ws, ext, id)?;
     let to = wf.states[i].on_fail.as_deref().unwrap_or(BLOCKED);
-    tasks::set_state(ws, id, to, note)
+    move_task(ws, ext, id, to, note)
+}
+
+/// Move a task to `to` and tell the extensions' `transition` handlers.
+pub fn move_task(ws: &Workspace, ext: &Extensions, id: u32, to: &str, note: &str) -> Result<Task> {
+    let before = tasks::get(ws, id)?;
+    let after = tasks::set_state(ws, id, to, note)?;
+    ext.fire_transition(&after, &before.state, to);
+    Ok(after)
 }
 
 #[cfg(test)]

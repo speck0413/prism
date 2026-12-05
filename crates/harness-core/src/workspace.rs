@@ -29,6 +29,15 @@ impl Workspace {
         }
     }
 
+    /// The workspace named by `$HARNESS_WORKSPACE` if set (the servers Claude starts), else the
+    /// one found from `start`.
+    pub fn locate(start: &Path) -> Result<Self> {
+        match std::env::var_os("HARNESS_WORKSPACE") {
+            Some(root) => Ok(Self::at(PathBuf::from(root))),
+            None => Self::find(start),
+        }
+    }
+
     pub fn dir(&self) -> PathBuf {
         self.root.join(DIR)
     }
@@ -43,6 +52,9 @@ impl Workspace {
     }
     pub fn mcp_path(&self) -> PathBuf {
         self.dir().join("mcp.json")
+    }
+    pub fn extensions_dir(&self) -> PathBuf {
+        self.dir().join("extensions")
     }
     pub fn skills_dir(&self) -> PathBuf {
         self.dir().join("skills")
