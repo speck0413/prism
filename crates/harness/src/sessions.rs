@@ -438,7 +438,10 @@ pub fn detach_run(args: &[String]) -> Result<()> {
         n += 1;
     }
     std::fs::write(&log, "")?;
-    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut wrapped: Vec<OsString> =
+        vec!["detach-exec".into(), exit_file(&log).into(), "--".into()];
+    wrapped.extend(args.iter().map(OsString::from));
+    let args = wrapped;
     spawn_detached(
         &std::env::current_exe()?,
         &args,
@@ -448,4 +451,23 @@ pub fn detach_run(args: &[String]) -> Result<()> {
     )?;
     println!("{}", log.display());
     Ok(())
+}
+
+/// The file next to a run log that holds the run's exit code once it has finished.
+pub fn exit_file(log: &Path) -> PathBuf {
+    log.with_extension("exit")
+}
+
+/// `detach-exec FILE -- ARGS`: run this binary with ARGS (output goes where ours does) and write
+/// its exit code to FILE atomically when it ends. That file is the end marker `remote logs
+/// --follow` waits for.
+pub fn detach_exec(file: &str, args: &[String]) -> Result<()> {
+    let code = Command::new(std::env::current_exe()?)
+        .args(args)
+        .status()
+        .map_or(127, |s| s.code().unwrap_or(137));
+    let tmp = format!("{file}.tmp");
+    std::fs::write(&tmp, format!("{code}\n"))?;
+    std::fs::rename(&tmp, file)?;
+    std::process::exit(code);
 }

@@ -24,7 +24,7 @@ Sessions can run detached (`harness session start`, `harness chat --detached`) a
 over SSH (`harness remote chat HOST:PATH`): the session keeps running when you disconnect and
 `remote attach` replays what you missed. It uses your system `ssh` and `~/.ssh/config`, never handles
 passwords, never copies credentials, and installs harness on the host only when you ask
-(`harness remote install HOST`). See `docs/REMOTE.md`.
+(`harness remote install HOST`). `remote stop` ends a session; `remote logs --follow` ends with the run and its exit code. See `docs/REMOTE.md`.
 
 ## Build and test
 
@@ -48,7 +48,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   /skill:NAME /rules:FILE /design:NAME /memory (add to next message),
                                                   /mcp:NAME (attach an MCP server; restarts the session with resume)
     harness session start [--model M] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
-    harness remote check|install|init|chat|attach|run|logs|sessions HOST[:PATH]      see docs/REMOTE.md
+    harness remote check|install|init|chat|attach|run|logs|stop|sessions HOST[:PATH]      see docs/REMOTE.md
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
     harness memory [--numbered]                   print memory.md      harness forget N   remove line N
     harness ctx list                              print the manifest (one "- name: description" line per item)

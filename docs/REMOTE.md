@@ -14,14 +14,24 @@ on the remote, so closing the laptop, losing Wi-Fi or quitting the terminal does
   message instead of hanging. Harness never reads, stores or sends passwords.
 
 ## Commands
-    harness remote check HOST                    harness and version, uname -sm, claude --version, tmux
+    harness remote check HOST[:PATH]             harness and version, uname -sm, claude (path and version), tmux
     harness remote install HOST [--yes]          scp this binary to ~/.local/bin/harness (asks y/N)
     harness remote init HOST:PATH                harness init in PATH (the directory must exist)
     harness remote chat HOST:PATH [--model M]    start or reuse a detached session there, attach
     harness remote attach HOST:PATH [ID]         reattach; default: the newest session still running
     harness remote sessions HOST:PATH            list sessions
     harness remote run HOST:PATH -- ARGS...      run a harness command detached, e.g. -- flow run --all
-    harness remote logs HOST:PATH [--follow]     newest .harness/runs/remote-<ts>.log
+    harness remote logs HOST:PATH [--follow]     newest .harness/runs/remote-<ts>.log; --follow ends with the run
+    harness remote stop HOST:PATH [ID]           stop a session (default: newest not stopped); prints its final status
+
+`remote check` resolves claude with the backend's own rules by running the hidden
+`harness which-claude` on the host: `$HARNESS_CLAUDE_BIN`, `[backends.claude] cli` of the workspace
+(give `HOST:PATH` to use it), `claude` on PATH, then `~/.local/bin/claude`, then the newest file in
+`~/.local/share/claude/versions` (a non-interactive ssh PATH lacks `~/.local/bin`). It prints the path used.
+
+`remote run` wraps the command so that `.harness/runs/remote-<ts>.exit` holds its exit code when it
+ends. `remote logs --follow` prints new lines (flushed per line) until that file appears, then prints
+`exit code: N` and exits with N.
 
 Locally the same sessions exist without ssh: `harness session start|list|attach|stop` and
 `harness chat --detached`. In an attached session type a line to send it; `/interrupt` aborts the
@@ -48,7 +58,7 @@ log to `.harness/runs/remote-<ts>.log`.
 Every event carries its sequence number; the last one shown is saved per user in
 `$HARNESS_STATE_DIR`, else `$XDG_STATE_HOME/harness`, `%LOCALAPPDATA%\harness` or
 `~/.local/state/harness` (file `remote-seq.json`, keyed by host, path and id). `--from SEQ` skips
-events up to and including SEQ, so a reattach replays exactly what was missed, then follows. When the
+events up to and including SEQ, so a reattach replays exactly what was missed, then follows. The seq is written (temp file, then rename) at most once a second while events arrive, and on exit, so even a killed attach loses at most the last second. When the
 connection drops, harness prints
 `connection lost; the remote session keeps running. Reattach with: harness remote attach HOST:PATH ID`
 and exits non-zero; it never stops the remote session. If the first event of a session is an error

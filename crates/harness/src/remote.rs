@@ -148,13 +148,27 @@ fn run_harness(t: &Target, args: &[&str]) -> Result<String> {
 
 // ---- check and install ----
 
-const CHECK: &str = r#"H=$(command -v harness 2>/dev/null); [ -n "$H" ] || { [ -x "$HOME/.local/bin/harness" ] && H="$HOME/.local/bin/harness"; }
+/// Remote script for `check`. When harness is found, claude is resolved by the backend's own rules
+/// (`harness which-claude`, run in the workspace when a path was given).
+fn check_script(path: Option<&str>) -> String {
+    let which = match path {
+        Some(p) => format!("cd {} 2>/dev/null && ", cd_arg(p)),
+        None => String::new(),
+    };
+    format!(
+        r#"H=$(command -v harness 2>/dev/null); [ -n "$H" ] || {{ [ -x "$HOME/.local/bin/harness" ] && H="$HOME/.local/bin/harness"; }}
 if [ -n "$H" ]; then echo "harness_path=$H"; echo "harness_version=$("$H" --version 2>&1 | head -n 1)"; else echo harness_path=; fi
 echo "platform=$(uname -sm)"
-C="${HARNESS_CLAUDE_BIN:-claude}"
-v=$("$C" --version 2>/dev/null) && echo "claude=$(echo "$v" | head -n 1)" || echo claude=
+if [ -n "$H" ]; then
+  w=$({which}"$H" which-claude 2>&1) && echo "$w" || echo "claude.error=$(echo "$w" | head -n 1)"
+else
+  C="${{HARNESS_CLAUDE_BIN:-claude}}"
+  v=$("$C" --version 2>/dev/null) && {{ echo "claude.path=$C"; echo "claude.version=$(echo "$v" | head -n 1)"; }} || echo "claude.error=harness is not installed here, so claude could not be resolved"
+fi
 command -v tmux >/dev/null 2>&1 && echo tmux=yes || echo tmux=no
-"#;
+"#
+    )
+}
 
 fn field<'a>(text: &'a str, key: &str) -> &'a str {
     text.lines()
@@ -163,18 +177,27 @@ fn field<'a>(text: &'a str, key: &str) -> &'a str {
         .trim()
 }
 
-pub fn check(host: &str) -> Result<()> {
-    let host = parse_host(host)?;
-    let out = run_script(&host, CHECK)?;
+pub fn check(target: &str) -> Result<()> {
+    let (host, path) = match target.split_once(':') {
+        Some(_) => {
+            let t = parse_target(target)?;
+            (t.host, Some(t.path))
+        }
+        None => (parse_host(target)?, None),
+    };
+    let out = run_script(&host, &check_script(path.as_deref()))?;
     println!("host: {host}");
     match field(&out, "harness_path") {
         "" => println!("harness: not found (install with: harness remote install {host})"),
         p => println!("harness: {p} ({})", field(&out, "harness_version")),
     }
     println!("platform: {}", field(&out, "platform"));
-    match field(&out, "claude") {
-        "" => println!("claude: not found or not working (log in on {host} yourself; harness never copies credentials)"),
-        v => println!("claude: {v}"),
+    match (field(&out, "claude.version"), field(&out, "claude.path")) {
+        ("", _) => {
+            let why = field(&out, "claude.error");
+            println!("claude: not found or not working: {why} (log in on {host} yourself; harness never copies credentials)");
+        }
+        (v, p) => println!("claude: {v} (path: {p})"),
     }
     println!("tmux: {}", field(&out, "tmux"));
     Ok(())
@@ -290,6 +313,32 @@ pub fn sessions(target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stop a session (default: the newest one that is not stopped) and show its final status.
+pub fn stop(target: &str, id: Option<&str>) -> Result<()> {
+    let t = parse_target(target)?;
+    let id = match id {
+        Some(id) => id.to_string(),
+        None => {
+            let (_, rows) = list_rows(&t)?;
+            match rows.iter().find(|r| r.status != "stopped") {
+                Some(r) => r.id.clone(),
+                None => bail!("no session to stop in {}", t.show()),
+            }
+        }
+    };
+    print!("{}", run_harness(&t, &["session", "stop", &id])?);
+    let (_, rows) = list_rows(&t)?;
+    let status = rows.iter().find(|r| r.id == id).map_or("unknown", |r| {
+        if r.stale && r.status != "stopped" {
+            "stale"
+        } else {
+            r.status.as_str()
+        }
+    });
+    println!("session {id}: {status}");
+    Ok(())
+}
+
 pub fn chat(target: &str, model: Option<&str>) -> Result<()> {
     let t = parse_target(target)?;
     let (_, rows) = list_rows(&t)?;
@@ -356,6 +405,7 @@ fn follow(t: &Target, id: &str) -> Result<()> {
         let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
         s
     });
+    let saver = seq::Saver::new(t, id, from);
     let (mut ended, mut any) = (false, false);
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let Ok(line) = line else { break };
@@ -368,13 +418,14 @@ fn follow(t: &Target, id: &str) -> Result<()> {
             if let (1, Event::Error { message }) = (n, &event) {
                 let _ = child.kill();
                 let _ = child.wait();
+                saver.finish();
                 bail!(
                     "claude is not available or not logged in on {}: {message}\nLog in on that host yourself (run `claude` there); harness never copies credentials or logs in for you.",
                     t.host
                 );
             }
             show(&event);
-            seq::save(t, id, n);
+            saver.record(n);
         } else if serde_json::from_str::<serde_json::Value>(line)
             .ok()
             .is_some_and(|v| v.get("end").is_some())
@@ -384,6 +435,7 @@ fn follow(t: &Target, id: &str) -> Result<()> {
             println!("{line}");
         }
     }
+    saver.finish();
     let status = child.wait()?;
     let stderr = errors.join().unwrap_or_default();
     if ended {
@@ -423,26 +475,55 @@ pub fn run(target: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+const EXIT_MARK: &str = "@@harness-exit@@ ";
+
 pub fn logs(target: &str, follow: bool) -> Result<()> {
     let t = parse_target(target)?;
-    let tail = if follow {
-        "tail -n +1 -f"
-    } else {
-        "tail -n +1"
-    };
-    let script = format!(
+    let find = format!(
         "cd {} || exit 126; f=$(ls -t .harness/runs/remote-*.log 2>/dev/null | head -n 1); \
-         [ -n \"$f\" ] || {{ echo 'no remote run logs here; start one with: harness remote run' >&2; exit 1; }}; exec {tail} \"$f\"",
+         [ -n \"$f\" ] || {{ echo 'no remote run logs here; start one with: harness remote run' >&2; exit 1; }}; ",
         cd_arg(&t.path)
     );
-    let status = ssh(&t.host, false, &script)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| spawn_error(&e))?;
-    if !status.success() {
-        bail!("could not read the remote log ({status})");
+    if !follow {
+        let out = capture(&t.host, &format!("{find}exec tail -n +1 \"$f\""))?;
+        std::io::stdout().write_all(&out.stdout)?;
+        std::io::stderr().write_all(&out.stderr)?;
+        if !out.status.success() {
+            bail!("could not read the remote log ({})", out.status);
+        }
+        return Ok(());
     }
-    Ok(())
+    // Print what is new by byte offset until the `.exit` file next to the log appears; the file is
+    // looked for before the last read, so nothing written before it is missed.
+    let script = format!(
+        "{find}x=\"${{f%.log}}.exit\"; n=0; while :; do d=0; [ -e \"$x\" ] && d=1; \
+         sz=$(wc -c < \"$f\" | tr -d ' '); \
+         if [ \"$sz\" -gt \"$n\" ]; then tail -c +$((n+1)) \"$f\" | head -c $((sz-n)); n=$sz; fi; \
+         [ $d = 1 ] && break; sleep 0.2; done; echo; echo \"{EXIT_MARK}$(cat \"$x\")\""
+    );
+    let mut child = ssh(&t.host, false, &script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| spawn_error(&e))?;
+    let mut code = None;
+    let mut out = std::io::stdout();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let Ok(line) = line else { break };
+        if let Some(c) = line.strip_prefix(EXIT_MARK) {
+            code = c.trim().parse::<i32>().ok();
+        } else if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+            break;
+        }
+    }
+    let status = child.wait()?;
+    match code {
+        Some(c) => {
+            println!("exit code: {c}");
+            std::process::exit(c);
+        }
+        None => bail!("could not follow the remote log ({status})"),
+    }
 }
 
 // ---- last seen sequence numbers, per user ----
@@ -493,12 +574,78 @@ mod seq {
         read().get(&key(t, id)).copied().unwrap_or(0)
     }
 
+    /// Write the map atomically: a temp file in the same directory, then a rename.
     pub fn save(t: &Target, id: &str, n: u64) {
         let mut map = read();
         map.insert(key(t, id), n);
         let _ = std::fs::create_dir_all(state_dir());
         if let Ok(text) = serde_json::to_string(&map) {
-            let _ = std::fs::write(file(), text);
+            let tmp = state_dir().join(format!("remote-seq.json.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, file());
+            }
+        }
+    }
+
+    /// Records the last seen sequence number as events arrive: written at most once a second
+    /// (a background thread flushes the trailing value) and again on `finish`.
+    pub struct Saver {
+        shared: std::sync::Arc<std::sync::Mutex<(u64, bool, std::time::Instant)>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        t: std::sync::Arc<Target>,
+        id: String,
+    }
+
+    impl Saver {
+        pub fn new(t: &Target, id: &str, from: u64) -> Self {
+            let s = Self {
+                shared: std::sync::Arc::new(std::sync::Mutex::new((
+                    from,
+                    false,
+                    std::time::Instant::now() - std::time::Duration::from_secs(5),
+                ))),
+                stop: Default::default(),
+                t: std::sync::Arc::new(Target {
+                    host: t.host.clone(),
+                    path: t.path.clone(),
+                }),
+                id: id.to_string(),
+            };
+            let (shared, stop, t, id) =
+                (s.shared.clone(), s.stop.clone(), s.t.clone(), s.id.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let mut g = shared.lock().unwrap();
+                    if g.1 && g.2.elapsed() >= std::time::Duration::from_secs(1) {
+                        save(&t, &id, g.0);
+                        g.1 = false;
+                        g.2 = std::time::Instant::now();
+                    }
+                }
+            });
+            s
+        }
+
+        pub fn record(&self, n: u64) {
+            let mut g = self.shared.lock().unwrap();
+            g.0 = n;
+            if g.2.elapsed() >= std::time::Duration::from_secs(1) {
+                save(&self.t, &self.id, n);
+                g.1 = false;
+                g.2 = std::time::Instant::now();
+            } else {
+                g.1 = true;
+            }
+        }
+
+        pub fn finish(&self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut g = self.shared.lock().unwrap();
+            if g.1 {
+                save(&self.t, &self.id, g.0);
+                g.1 = false;
+            }
         }
     }
 }

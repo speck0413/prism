@@ -55,6 +55,20 @@ enum Command {
     /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords)
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Print the claude executable the backend would use and its version
+    #[command(hide = true)]
+    WhichClaude {
+        /// Resolve as the workspace at this path would (default: the current directory)
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Run ARGS as this binary and record its exit code in FILE (used by `detach`)
+    #[command(hide = true)]
+    DetachExec {
+        exit_file: String,
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
     /// Run a harness command detached, output to .harness/runs/remote-<ts>.log (used by `remote run`)
     #[command(hide = true)]
     Detach {
@@ -160,7 +174,7 @@ enum SessionCommand {
 
 #[derive(Subcommand)]
 enum RemoteCommand {
-    /// Report harness, platform, claude and tmux on HOST
+    /// Report harness, platform, claude and tmux on HOST (HOST:PATH also reads that workspace's claude setting)
     Check { host: String },
     /// Copy this binary to ~/.local/bin/harness on HOST (asks first)
     Install {
@@ -191,6 +205,8 @@ enum RemoteCommand {
         #[arg(long)]
         follow: bool,
     },
+    /// Stop a session on HOST:PATH (default: the most recent one that is not stopped)
+    Stop { target: String, id: Option<String> },
     /// List the sessions on HOST:PATH
     Sessions { target: String },
 }
@@ -377,6 +393,8 @@ fn main() -> Result<()> {
             SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
             SessionCommand::Stop { id } => sessions::stop(&id),
         },
+        Some(Command::WhichClaude { workspace }) => commands::which_claude(workspace.as_deref()),
+        Some(Command::DetachExec { exit_file, args }) => sessions::detach_exec(&exit_file, &args),
         Some(Command::Detach { args }) => sessions::detach_run(&args),
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
@@ -386,6 +404,7 @@ fn main() -> Result<()> {
             RemoteCommand::Attach { target, id } => remote::attach(&target, id.as_deref()),
             RemoteCommand::Run { target, args } => remote::run(&target, &args),
             RemoteCommand::Logs { target, follow } => remote::logs(&target, follow),
+            RemoteCommand::Stop { target, id } => remote::stop(&target, id.as_deref()),
             RemoteCommand::Sessions { target } => remote::sessions(&target),
         },
         Some(Command::Models { command }) => match command {

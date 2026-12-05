@@ -16,6 +16,7 @@ use harness_core::{
     memory, models, session, skills, tasks, workflow,
 };
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,32 @@ pub fn init() -> Result<()> {
     for path in created {
         println!("created {}", path.display());
     }
+    Ok(())
+}
+
+/// `which-claude`: the executable the claude backend resolves to (same rules as the backend) and
+/// its version, as `claude.path=` / `claude.version=` lines; non-zero with the reason when none.
+pub fn which_claude(workspace: Option<&str>) -> Result<()> {
+    let dir = match workspace {
+        Some(w) => PathBuf::from(w),
+        None => std::env::current_dir()?,
+    };
+    let cli = Workspace::find(&dir)
+        .ok()
+        .map(|ws| harness_core::config::Config::load(&ws))
+        .transpose()?
+        .and_then(|c| c.backends.get("claude").and_then(|b| b.cli.clone()));
+    let path = harness_core::claude::cli::resolve(cli.as_deref().unwrap_or("latest"))?;
+    println!("claude.path={path}");
+    let out = std::process::Command::new(&path)
+        .arg("--version")
+        .output()
+        .map_err(|e| anyhow::anyhow!("{path} is not runnable: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!("{path} --version failed");
+    }
+    let v = String::from_utf8_lossy(&out.stdout);
+    println!("claude.version={}", v.lines().next().unwrap_or("").trim());
     Ok(())
 }
 

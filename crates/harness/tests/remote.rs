@@ -111,6 +111,7 @@ fn poll<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
 struct T {
     dir: tempfile::TempDir,
     extra_env: Vec<(String, String)>,
+    removed_env: Vec<String>,
 }
 
 struct Proc {
@@ -169,6 +170,7 @@ impl T {
         let t = Self {
             dir: tempfile::tempdir().unwrap(),
             extra_env: Vec::new(),
+            removed_env: Vec::new(),
         };
         for d in ["bin", "rbin", "rhome", "t", "ws", "state", "rroot"] {
             std::fs::create_dir_all(t.p(d)).unwrap();
@@ -226,8 +228,17 @@ impl T {
             )
             .env("XDG_CACHE_HOME", self.p("cache"))
             .env("HARNESS_CLAUDE_VERSIONS", self.p("versions"));
+        // Never let a real `claude` on the developer's PATH leak into a test.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let clean: Vec<PathBuf> = std::env::split_paths(&path)
+            .filter(|d| !d.join("claude").exists())
+            .collect();
+        c.env("PATH", std::env::join_paths(clean).unwrap());
         for (k, v) in &self.extra_env {
             c.env(k, v);
+        }
+        for k in &self.removed_env {
+            c.env_remove(k);
         }
         c
     }
@@ -780,4 +791,157 @@ fn remote_run_detaches_a_harness_command_and_logs_its_output() {
     });
     let shown = t.ok(&["remote", "logs", &t.target()]);
     assert!(shown.contains("remote task"), "{shown}");
+}
+
+// ---- fixes found in real ssh tests ----
+
+#[test]
+fn remote_check_uses_the_backends_claude_resolution_and_names_the_path() {
+    let mut t = T::new();
+    // No env override and nothing on PATH: claude only lives in the remote ~/.local/bin.
+    t.removed_env.push("HARNESS_CLAUDE_BIN".into());
+    let out = t.ok(&["remote", "check", "fakehost"]);
+    assert!(out.contains("claude: not found"), "{out}");
+
+    std::fs::create_dir_all(t.p("rhome/.local/bin")).unwrap();
+    std::fs::copy(t.p("bin/claude"), t.p("rhome/.local/bin/claude")).unwrap();
+    make_executable(&t.p("rhome/.local/bin/claude"));
+    let out = t.ok(&["remote", "check", "fakehost"]);
+    assert!(
+        out.contains("claude: 9.9.9") && out.contains(".local/bin/claude"),
+        "{out}"
+    );
+
+    // The newest file in the versions directory is used when ~/.local/bin has none.
+    std::fs::remove_file(t.p("rhome/.local/bin/claude")).unwrap();
+    std::fs::create_dir_all(t.p("versions")).unwrap();
+    std::fs::copy(t.p("bin/claude"), t.p("versions/2.1.5")).unwrap();
+    make_executable(&t.p("versions/2.1.5"));
+    let out = t.ok(&["remote", "check", "fakehost"]);
+    assert!(
+        out.contains("claude: 9.9.9") && out.contains("versions/2.1.5"),
+        "{out}"
+    );
+
+    // A workspace `[backends.claude] cli` wins, and `check HOST:PATH` reads it.
+    std::fs::copy(t.p("bin/claude"), t.p("rhome/custom-claude")).unwrap();
+    make_executable(&t.p("rhome/custom-claude"));
+    let cfg = t.proj().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let custom = t.p("rhome/custom-claude");
+    let edited = text.replace(
+        "cli = \"latest\"",
+        &format!("cli = \"{}\"", custom.display()),
+    );
+    assert_ne!(edited, text);
+    std::fs::write(&cfg, edited).unwrap();
+    let out = t.ok(&["remote", "check", &t.target()]);
+    assert!(
+        out.contains("claude: 9.9.9") && out.contains("custom-claude"),
+        "{out}"
+    );
+}
+
+#[test]
+fn which_claude_prints_the_resolved_path_and_version() {
+    let t = T::new();
+    let out = t.ok_in(&t.proj(), &["which-claude"]);
+    assert!(
+        out.contains("claude.path=") && out.contains("claude.version=9.9.9"),
+        "{out}"
+    );
+}
+
+fn seq_saved(t: &T) -> Option<u64> {
+    let s = std::fs::read_to_string(t.p("state/remote-seq.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&s).ok()?;
+    v.as_object()?.values().next()?.as_u64()
+}
+
+#[test]
+fn a_hard_killed_attach_still_reattaches_after_the_last_seen_event() {
+    let t = T::new();
+    let mut c = t.spawn(&t.ws(), &["remote", "chat", &t.target()]);
+    c.send("one");
+    c.wait_for("echo one");
+    c.send("two");
+    c.wait_for("echo two");
+    let id = std::fs::read_dir(t.proj().join(".harness/runs/live"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    // Wait until the saved seq covers every event the holder wrote, then kill without cleanup.
+    let total = poll("both turns done", || {
+        let n = t.events(&t.proj(), &id).len() as u64;
+        (t.events(&t.proj(), &id)
+            .iter()
+            .any(|e| e["event"]["type"] == "done")
+            && n > 0)
+            .then_some(n)
+            .filter(|n| seq_saved(&t) == Some(*n))
+    });
+    let _ = c.child.kill(); // SIGKILL
+    let _ = c.child.wait();
+    assert_eq!(seq_saved(&t), Some(total));
+
+    t.inbox(&t.proj(), &id, r#"{"text":"three"}"#);
+    t.wait_text(&t.proj(), &id, "echo three");
+    let mut a = t.spawn(&t.ws(), &["remote", "attach", &t.target(), &id]);
+    a.wait_for("echo three");
+    a.send("/detach");
+    let (out, ok) = a.finish();
+    assert!(ok, "{out}");
+    assert!(
+        !out.contains("echo one") && !out.contains("echo two"),
+        "replayed:\n{out}"
+    );
+}
+
+#[test]
+fn remote_logs_follow_exits_with_the_runs_exit_code_through_a_pipe() {
+    let t = T::new();
+    t.ok_in(&t.proj(), &["task", "add", "followed task"]);
+    let out = t.ok(&["remote", "run", &t.target(), "--", "task", "list"]);
+    assert!(out.contains("--follow"), "{out}");
+    // `run` captures stdout through a pipe, as a script would.
+    let out = t.run(&t.ws(), &["remote", "logs", &t.target(), "--follow"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("followed task") && text.contains("exit code: 0"),
+        "{text}"
+    );
+
+    // A failing run ends the follow with the same non-zero code.
+    t.ok(&["remote", "run", &t.target(), "--", "no-such-subcommand"]);
+    let out = t.run(&t.ws(), &["remote", "logs", &t.target(), "--follow"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("exit code: 2"), "{text}");
+}
+
+#[test]
+fn remote_stop_stops_the_newest_live_session_or_the_named_one() {
+    let t = T::new();
+    let mut c = t.spawn(&t.ws(), &["remote", "chat", &t.target()]);
+    c.send("hello");
+    c.wait_for("echo hello");
+    c.send("/detach");
+    c.finish();
+    let list = t.ok(&["remote", "sessions", &t.target()]);
+    let id = list.split_whitespace().next().unwrap().to_string();
+
+    let out = t.ok(&["remote", "stop", &t.target()]);
+    assert!(out.contains(&id) && out.contains("stopped"), "{out}");
+    assert_eq!(t.state(&t.proj(), &id)["status"], "stopped");
+
+    // Nothing left to stop without an id; naming a stopped session reports its status.
+    let none = t.run(&t.ws(), &["remote", "stop", &t.target()]);
+    assert!(!none.status.success());
+    let out = t.ok(&["remote", "stop", &t.target(), &id]);
+    assert!(out.contains("stopped"), "{out}");
 }
