@@ -2,7 +2,8 @@
 //! (latest or pinned) and memory, each a list with add and remove, plus reload of everything.
 
 use super::app::{App, Section};
-use super::widgets::{trunc, Input};
+use super::theme::Tok;
+use super::widgets::{pad, trunc, Input};
 use anyhow::{bail, Result};
 use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::config::Config;
@@ -11,9 +12,9 @@ use harness_core::reload::{Item, Reloadable};
 use harness_core::workspace::Workspace;
 use harness_core::{agents, backend, catalogue, edit, mcp, memory, models, skills, trust};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 const SECTIONS: [(Section, &str); 8] = [
@@ -285,7 +286,7 @@ impl App {
     }
 
     /// Flip `[ui] show_models` in harness.toml (through core) and re-read the config.
-    fn setup_toggle_models(&mut self) {
+    pub(super) fn setup_toggle_models(&mut self) {
         let on = !self.rl.setup.config.show_models();
         if let Err(e) = edit::set_show_models(&self.ws, on) {
             return self.set_flash(format!("error: {e:#}"), true);
@@ -411,101 +412,105 @@ impl App {
     }
 
     pub(super) fn draw_setup(&mut self, f: &mut Frame, area: Rect) {
+        let th = self.theme;
         let show_models = self.rl.setup.config.show_models();
         let s = &self.setup;
-        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
-        let cols = Layout::horizontal([Constraint::Length(18), Constraint::Min(10)]).split(rows[0]);
-        let names: Vec<Line> = visible(show_models)
-            .iter()
-            .map(|(sec, name)| {
-                let style = if *sec == s.section {
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-                Line::from(Span::styled(format!(" {name:<15}"), style))
-            })
-            .collect();
-        f.render_widget(
-            Paragraph::new(names).block(Block::default().borders(Borders::ALL).title(" Setup ")),
-            cols[0],
-        );
+        let foot_h = if s.prompt.is_some() { 2 } else { 1 };
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(foot_h)]).split(area);
+        let cols = Layout::horizontal([
+            Constraint::Length(20),
+            Constraint::Length(1),
+            Constraint::Min(10),
+        ])
+        .split(rows[0]);
+        let mut names: Vec<Line> = vec![Line::styled(" Settings", th.bold(Tok::Text))];
+        for (sec, name) in visible(show_models) {
+            let style = if sec == s.section {
+                th.selected().add_modifier(Modifier::BOLD)
+            } else {
+                th.text()
+            };
+            names.push(Line::from(Span::styled(
+                pad(&format!(" {name}"), cols[0].width as usize),
+                style,
+            )));
+        }
+        f.render_widget(Paragraph::new(names), cols[0]);
+        for y in 0..cols[1].height {
+            f.render_widget(
+                Paragraph::new("│").style(th.fg(Tok::Hairline)),
+                Rect::new(cols[1].x, cols[1].y + y, 1, 1),
+            );
+        }
         let title = SECTIONS
             .iter()
             .find(|(x, _)| *x == s.section)
             .map_or("", |x| x.1);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {title} ({}) ", s.rows.len()));
-        let inner = block.inner(cols[1]);
-        f.render_widget(block, cols[1]);
-        let h = inner.height as usize;
+        let inner = cols[2];
+        f.render_widget(
+            Paragraph::new(format!(" {title} · {}", s.rows.len())).style(th.bold(Tok::Text)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let list = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        let h = list.height as usize;
         let skip = s.sel.saturating_sub(h.saturating_sub(1));
         let mut lines: Vec<Line> = Vec::new();
         if let Some(e) = &s.error {
-            lines.push(Line::from(Span::styled(
-                format!("error: {e}"),
-                Style::default().fg(Color::Red),
-            )));
+            lines.push(Line::styled(format!(" error: {e}"), th.fg(Tok::Error)));
         }
         if s.rows.is_empty() && s.error.is_none() {
-            lines.push(Line::from(Span::styled(
-                "none yet",
-                Style::default().fg(Color::DarkGray),
-            )));
+            lines.push(Line::styled(" none yet", th.dim()));
         }
+        let w = list.width as usize;
         for (i, r) in s.rows.iter().enumerate().skip(skip).take(h) {
-            let style = if i == s.sel {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-            let w = inner.width as usize;
+            let style = if i == s.sel { th.selected() } else { th.text() };
             let text = if r.detail.is_empty() {
                 format!(" {}", r.label)
             } else {
                 format!(" {:<24} {}", trunc(&r.label, 24), r.detail)
             };
-            lines.push(Line::from(Span::styled(trunc(&text, w), style)));
+            lines.push(Line::styled(pad(&trunc(&text, w), w), style));
         }
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines), list);
 
         let keys = match s.section {
-            Section::Extensions => "←→ list  ↑↓ item  a add  d remove  t trust  R reload all",
-            Section::Models => "←→ list  ↑↓ item  p pin  u unpin  R reload all",
-            Section::Options => "←→ list  Enter or Space toggle  R reload all",
-            _ => "←→ list  ↑↓ item  a add  d remove  R reload all",
+            Section::Extensions => "↑↓ item  a add  d remove  t trust  R reload all",
+            Section::Models => "↑↓ item  p pin  u unpin  R reload all",
+            Section::Options => "↑↓ item  Enter or Space toggle  R reload all",
+            _ => "↑↓ item  a add  d remove  R reload all",
         };
+        let foot = rows[1];
+        let one = Rect::new(foot.x, foot.y + foot.height - 1, foot.width, 1);
         if let Some(key) = &s.confirm {
             f.render_widget(
-                Paragraph::new(format!(" Remove {key}? (y/n)")).style(
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                rows[1],
+                Paragraph::new(format!(" Remove {key}? (y/n)")).style(th.bold(Tok::Error)),
+                one,
             );
         } else {
             f.render_widget(
-                Paragraph::new(format!(" {keys}")).style(Style::default().fg(Color::DarkGray)),
-                rows[1],
+                Paragraph::new(format!(" ←→ list  {keys}")).style(th.dim()),
+                one,
             );
         }
         if let (Some(input), Some(hint)) = (&s.prompt, add_hint(s.section)) {
-            let box_area = Rect::new(
-                area.x,
-                area.y + area.height.saturating_sub(4),
-                area.width,
-                3.min(area.height),
+            let hint_row = Rect::new(foot.x, foot.y, foot.width, 1);
+            f.render_widget(Paragraph::new(format!(" {hint}")).style(th.dim()), hint_row);
+            // The input replaces the key hints while it is open.
+            let at = Rect::new(foot.x, foot.y + 1, foot.width, 1);
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" › ", th.fg(Tok::Accent)),
+                    Span::styled(input.text.clone(), th.text()),
+                ]))
+                .style(th.on(Tok::Text, Tok::Paper)),
+                at,
             );
-            f.render_widget(Clear, box_area);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {hint} "));
-            let inner = block.inner(box_area);
-            f.render_widget(block, box_area);
-            f.render_widget(Paragraph::new(input.text.clone()), inner);
-            f.set_cursor_position((inner.x + input.cursor as u16, inner.y));
+            f.set_cursor_position((at.x + 3 + input.cursor as u16, at.y));
         }
     }
 

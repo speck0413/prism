@@ -1,12 +1,12 @@
-//! The Context view: what fills the session's window (`breakdown.rs`, the numbers of
-//! `harness context`).
+//! "Context use", a bottom-panel tab: what fills the session's window (`breakdown.rs`, the numbers
+//! of `harness context`).
 
 use super::app::{App, Msg};
+use super::theme::Tok;
 use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::breakdown::{Breakdown, Options};
 use harness_core::setup::Setup;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -19,7 +19,7 @@ pub struct ContextState {
     /// Something changed since the numbers were taken.
     pub stale: bool,
     open: [bool; 3],
-    sel: usize,
+    scroll: usize,
 }
 
 impl ContextState {
@@ -39,7 +39,7 @@ fn bar(p: f64, width: usize) -> String {
     let full = ((p / 100.0) * width as f64)
         .round()
         .clamp(0.0, width as f64) as usize;
-    format!("[{}{}]", "█".repeat(full), "░".repeat(width - full))
+    format!("{}{}", "▮".repeat(full), "▯".repeat(width - full))
 }
 
 impl App {
@@ -73,31 +73,44 @@ impl App {
     pub(super) fn context_key(&mut self, k: KeyEvent) {
         let c = &mut self.context;
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => c.sel = c.sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => c.sel = (c.sel + 1).min(2),
-            KeyCode::Enter | KeyCode::Char(' ') => c.open[c.sel] = !c.open[c.sel],
+            KeyCode::Up | KeyCode::Char('k') => c.scroll = c.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => c.scroll += 1,
+            KeyCode::PageUp => c.scroll = c.scroll.saturating_sub(5),
+            KeyCode::PageDown => c.scroll += 5,
+            KeyCode::Char(d @ '1'..='3') => {
+                let i = d as usize - '1' as usize;
+                c.open[i] = !c.open[i];
+            }
             KeyCode::Char('r') => self.request_context(),
             _ => {}
         }
     }
 
     pub(super) fn draw_context(&mut self, f: &mut Frame, area: Rect) {
-        let c = &self.context;
-        let dim = Style::default().fg(Color::DarkGray);
-        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let th = self.theme;
+        let c = &mut self.context;
+        let dim = th.dim();
+        let bold = th.bold(Tok::Text);
+        let text = th.text();
         let mut lines: Vec<Line> = Vec::new();
         match &c.result {
-            None => lines.push(Line::from(" computing the context breakdown…")),
+            None => lines.push(Line::styled(" computing the context breakdown…", dim)),
             Some(Err(e)) => {
-                lines.push(Line::from(Span::styled(
-                    format!(" {e}"),
-                    Style::default().fg(Color::Red),
-                )));
-                lines.push(Line::from(Span::styled(" r tries again", dim)));
+                lines.push(Line::styled(format!(" {e}"), th.fg(Tok::Error)));
+                lines.push(Line::styled(" r tries again", dim));
             }
             Some(Ok(b)) => {
+                let used = b.total.percent.unwrap_or(0.0);
+                // Ok below 65, needs-you from 65, error from 85 (PRISM's Context use).
+                let tok = if used >= 85.0 {
+                    Tok::Error
+                } else if used >= 65.0 {
+                    Tok::NeedsYou
+                } else {
+                    Tok::Ok
+                };
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" session {} on {}", b.session_id, b.model), bold),
+                    Span::styled(format!(" Session on {}", b.model), bold),
                     Span::styled(
                         if c.loading {
                             "  (refreshing…)"
@@ -109,28 +122,26 @@ impl App {
                         dim,
                     ),
                 ]));
-                let used = b.total.percent.unwrap_or(0.0);
-                let color = if used >= 80.0 {
-                    Color::Red
-                } else if used >= 50.0 {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                };
                 lines.push(match b.limit {
                     Some(l) => Line::from(vec![
-                        Span::raw(format!(
-                            " {} / {l} tokens ({}) ",
-                            b.total.tokens,
-                            pct(b.total.percent)
-                        )),
-                        Span::styled(bar(used, 30), Style::default().fg(color)),
+                        Span::styled(
+                            format!(
+                                " {} / {l} tokens ({}) ",
+                                b.total.tokens,
+                                pct(b.total.percent)
+                            ),
+                            text,
+                        ),
+                        Span::styled(bar(used, 30), th.fg(tok)),
                         Span::styled(if b.total.exact { " exact" } else { " ≈" }, dim),
                     ]),
-                    None => Line::from(format!(
-                        " {} tokens (the catalogue has no limit for {})",
-                        b.total.tokens, b.model
-                    )),
+                    None => Line::styled(
+                        format!(
+                            " {} tokens (the catalogue has no limit for {})",
+                            b.total.tokens, b.model
+                        ),
+                        text,
+                    ),
                 });
                 let a = &b.auto_compact;
                 let fires = match (a.trigger, a.buffer) {
@@ -138,26 +149,28 @@ impl App {
                     (Some(t), None) => format!("; fires near {t}"),
                     _ => String::new(),
                 };
-                lines.push(Line::from(format!(
-                    " Auto-compact: {} ({}){fires}",
-                    a.setting, a.source
-                )));
-                lines.push(Line::from(match b.overhead.tokens {
-                    Some(t) => format!(
-                        " overhead: {t} tokens (system prompt, tools, MCP; {}{})",
-                        if b.overhead.measured {
-                            "measured"
-                        } else {
-                            "estimated"
-                        },
-                        if b.overhead.cached { ", cached" } else { "" }
-                    ),
-                    None => " overhead: not measured; the split below is estimated".to_string(),
-                }));
-                lines.push(Line::from(""));
                 lines.push(Line::styled(
-                    format!("   {:<24} {:>10} {:>7}", "category", "tokens", "of limit"),
-                    bold,
+                    format!(" Auto-compact: {} ({}){fires}", a.setting, a.source),
+                    text,
+                ));
+                lines.push(Line::styled(
+                    match b.overhead.tokens {
+                        Some(t) => format!(
+                            " overhead: {t} tokens (system prompt, tools, MCP; {}{})",
+                            if b.overhead.measured {
+                                "measured"
+                            } else {
+                                "estimated"
+                            },
+                            if b.overhead.cached { ", cached" } else { "" }
+                        ),
+                        None => " overhead: not measured; the split below is estimated".to_string(),
+                    },
+                    text,
+                ));
+                lines.push(Line::styled(
+                    format!(" {:<24} {:>10} {:>7}", "Category", "tokens", "of limit"),
+                    dim,
                 ));
                 for cat in &b.categories {
                     let tokens = match (cat.tokens, cat.exact) {
@@ -165,21 +178,21 @@ impl App {
                         (Some(t), false) => format!("≈{t}"),
                         (None, _) => "unknown".to_string(),
                     };
-                    lines.push(Line::from(format!(
-                        "   {:<24} {:>10} {:>7}",
-                        cat.label,
-                        tokens,
-                        pct(cat.percent)
-                    )));
+                    lines.push(Line::styled(
+                        format!(" {:<24} {:>10} {:>7}", cat.label, tokens, pct(cat.percent)),
+                        text,
+                    ));
                 }
-                lines.push(Line::from(""));
-                lines.push(Line::from(match &b.last_compaction {
-                    Some(l) => format!(
-                        " last compaction: {} {} -> {} tokens ({})",
-                        l.ts, l.pre_tokens, l.post_tokens, l.trigger
-                    ),
-                    None => " last compaction: none".to_string(),
-                }));
+                lines.push(Line::styled(
+                    match &b.last_compaction {
+                        Some(l) => format!(
+                            " last compaction: {} {} -> {} tokens ({})",
+                            l.ts, l.pre_tokens, l.post_tokens, l.trigger
+                        ),
+                        None => " last compaction: none".to_string(),
+                    },
+                    text,
+                ));
                 let sections: [(String, Vec<String>); 3] = [
                     (
                         format!("Loaded items ({})", b.loaded_context.len()),
@@ -200,31 +213,32 @@ impl App {
                     ),
                     (format!("Memory ({} lines)", b.memory_lines), Vec::new()),
                 ];
-                lines.push(Line::from(""));
                 for (i, (title, items)) in sections.iter().enumerate() {
-                    let mut style = Style::default();
-                    if i == c.sel {
-                        style = style.add_modifier(Modifier::REVERSED);
-                    }
-                    lines.push(Line::from(Span::styled(
-                        format!(" [{}] {title}", if c.open[i] { "-" } else { "+" }),
-                        style,
-                    )));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!(" {}", i + 1), th.fg(Tok::Accent)),
+                        Span::styled(
+                            format!(" [{}] {title}", if c.open[i] { "-" } else { "+" }),
+                            text,
+                        ),
+                    ]));
                     if c.open[i] {
                         if items.is_empty() {
-                            lines.push(Line::from(Span::styled("       none", dim)));
+                            lines.push(Line::styled("       none", dim));
                         }
                         for it in items {
-                            lines.push(Line::from(format!("       {it}")));
+                            lines.push(Line::styled(format!("       {it}"), text));
                         }
                     }
                 }
-                lines.push(Line::from(Span::styled(
-                    " ↑↓ select  Enter expand/collapse  r refresh  (≈ marks an estimate)",
+                lines.push(Line::styled(
+                    " ↑↓ scroll  1 2 3 expand a list  r refresh  (≈ marks an estimate)",
                     dim,
-                )));
+                ));
             }
         }
-        f.render_widget(Paragraph::new(lines), area);
+        let h = area.height as usize;
+        c.scroll = c.scroll.min(lines.len().saturating_sub(h));
+        let shown: Vec<Line> = lines.into_iter().skip(c.scroll).take(h).collect();
+        f.render_widget(Paragraph::new(shown), area);
     }
 }

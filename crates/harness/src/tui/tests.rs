@@ -7,11 +7,14 @@
 
 use super::app::{App, Effect, Section, View};
 use super::svg;
+use super::theme::{Depth, Mode, Theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use harness_core::registry::{Entry, Registry};
 use harness_core::workspace::Workspace;
 use harness_core::{actions, detached, flow, init, setup, tasks, thread};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::style::Color;
 use ratatui::Terminal;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -103,8 +106,12 @@ struct T {
     last: Buffer,
     dir: tempfile::TempDir,
     ws: Workspace,
+    registry: Registry,
     _guard: MutexGuard<'static, ()>,
 }
+
+const COLS: u16 = 120;
+const ROWS: u16 = 40;
 
 impl T {
     fn new() -> T {
@@ -127,6 +134,7 @@ impl T {
             format!("file://{}", p("catalogue.json").display()),
         );
         std::env::set_var("XDG_CACHE_HOME", p("cache"));
+        std::env::set_var("HARNESS_STATE_DIR", p("state"));
         std::env::set_var("HARNESS_CLAUDE_VERSIONS", p("versions"));
         std::env::set_var("HARNESS_TRUST_DIR", p("trust"));
         if logged_in {
@@ -140,13 +148,17 @@ impl T {
         let text = text.replace("npx playwright test --list", "true");
         std::fs::write(&cfg, text.replace("npx playwright test", "test -f built")).unwrap();
         let ws = Workspace::find(&root).unwrap();
-        let app = App::new(ws.clone()).unwrap();
+        // The dashboard reads a registry of this test, never the user's.
+        let registry = Registry::at(&p("state"));
+        let mut app = App::with_registry(ws.clone(), registry.clone()).unwrap();
+        app.theme = Theme::new(Depth::True, Mode::Dark);
         T {
             app,
-            term: Terminal::new(TestBackend::new(110, 32)).unwrap(),
-            last: Buffer::empty(ratatui::layout::Rect::new(0, 0, 110, 32)),
+            term: Terminal::new(TestBackend::new(COLS, ROWS)).unwrap(),
+            last: Buffer::empty(ratatui::layout::Rect::new(0, 0, COLS, ROWS)),
             dir,
             ws,
+            registry,
             _guard: guard,
         }
     }
@@ -227,6 +239,32 @@ impl T {
         panic!("no {needle:?} in\n{frame}");
     }
 
+    /// The last place `needle` appears (menus and prompts are drawn below the ribbon).
+    fn find_last(&mut self, needle: &str) -> (u16, u16) {
+        let frame = self.draw();
+        let mut at = None;
+        for (y, line) in frame.lines().enumerate() {
+            if let Some(i) = line.rfind(needle) {
+                at = Some((line[..i].chars().count() as u16, y as u16));
+            }
+        }
+        at.unwrap_or_else(|| panic!("no {needle:?} in\n{frame}"))
+    }
+
+    fn click_last(&mut self, button: MouseButton, needle: &str) {
+        let (x, y) = self.find_last(needle);
+        self.mouse(button, x, y);
+    }
+
+    fn mouse(&mut self, button: MouseButton, x: u16, y: u16) {
+        self.app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
     fn click(&mut self, button: MouseButton, needle: &str) {
         let (x, y) = self.find(needle);
         self.app.on_mouse(MouseEvent {
@@ -248,6 +286,27 @@ impl T {
 
     fn shot(&self, name: &str) {
         svg::write(name, &self.last);
+    }
+
+    fn shot_light(&self, name: &str) {
+        svg::write_light(name, &self.last);
+    }
+
+    fn key_mod(&mut self, code: KeyCode, m: KeyModifiers) {
+        self.app.on_key(KeyEvent::new(code, m));
+    }
+
+    /// Make another workspace the dashboard knows: `setup` shapes its board.
+    fn other_workspace(&self, name: &str, at: u64, setup: impl FnOnce(&Workspace)) -> String {
+        let root = self.path(name);
+        std::fs::create_dir_all(&root).unwrap();
+        init::init(&root).unwrap();
+        setup(&Workspace::at(&root));
+        let path = root.display().to_string();
+        self.registry
+            .touch_at(&Entry::local(path.clone()), at)
+            .unwrap();
+        path
     }
 
     /// Run `flow run <id>` in this process on a thread, as `harness flow run` would.
@@ -326,7 +385,7 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     // With models shown, the status line names what the router picked.
     t.show_models();
     t.assert_frame("claude-haiku-9-1");
-    t.key(KeyCode::F(1));
+    t.key(KeyCode::F(2));
 
     // Enter on an empty input expands the selected tool call.
     t.key(KeyCode::Enter);
@@ -391,21 +450,41 @@ fn slash_commands_remember_model_reload_and_unknown() {
 fn views_switch_with_tabs_number_keys_and_function_keys() {
     let mut t = T::new();
     let frame = t.assert_frame("Chat");
-    for name in ["Board", "Runs", "Context", "Setup"] {
-        assert!(frame.contains(name), "{frame}");
+    for name in [
+        "Dashboard",
+        "Board",
+        "Runs",
+        "Home",
+        "Tasks",
+        "View",
+        "Settings",
+    ] {
+        assert!(frame.contains(name), "{name} missing\n{frame}");
     }
-    t.key(KeyCode::F(2));
-    assert_eq!(t.app.view(), View::Board);
+    t.key(KeyCode::F(1));
+    assert_eq!(t.app.view(), View::Dashboard);
     t.key(KeyCode::F(3));
+    assert_eq!(t.app.view(), View::Board);
+    t.key(KeyCode::F(4));
     assert_eq!(t.app.view(), View::Runs);
     t.key(KeyCode::Tab);
-    assert_eq!(t.app.view(), View::Context);
+    assert_eq!(t.app.view(), View::Settings);
     t.key(KeyCode::BackTab);
     assert_eq!(t.app.view(), View::Runs);
-    t.click(MouseButton::Left, "Setup");
-    assert_eq!(t.app.view(), View::Setup);
-    t.key(KeyCode::F(1));
+    // Digits switch views outside the chat; Alt+digit works everywhere.
+    t.key(KeyCode::Char('3'));
+    assert_eq!(t.app.view(), View::Board);
+    t.click(MouseButton::Left, "Runs");
+    assert_eq!(t.app.view(), View::Runs);
+    // The Settings tab of the tab row opens Settings.
+    t.click(MouseButton::Left, "Settings");
+    assert_eq!(t.app.view(), View::Settings);
+    t.key(KeyCode::F(2));
     assert_eq!(t.app.view(), View::Chat);
+    t.app
+        .on_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+    assert_eq!(t.app.view(), View::Board);
+    t.key(KeyCode::F(2));
     // In the chat, digits are text.
     t.key(KeyCode::Char('4'));
     assert_eq!(t.app.view(), View::Chat);
@@ -426,12 +505,13 @@ fn card_is_under(t: &mut T, header: &str, card: &str) -> bool {
     let cell = |line: &str, needle: &str| line.find(needle).map(|i| line[..i].chars().count());
     let hx = frame
         .lines()
-        .find(|l| l.contains(header) && l.contains("todo"))
+        .find(|l| l.contains(header) && l.contains("To do"))
         .and_then(|l| cell(l, header))
         .unwrap_or_else(|| panic!("no header row with {header}\n{frame}"));
+    let card = format!("▌{card}");
     frame
         .lines()
-        .find_map(|l| cell(l, card))
+        .find_map(|l| cell(l, &card))
         .is_some_and(|c| c + 3 >= hx && c < hx + 18)
 }
 
@@ -439,10 +519,10 @@ fn card_is_under(t: &mut T, header: &str, card: &str) -> bool {
 fn the_board_moves_a_card_live_when_a_flow_run_advances() {
     let mut t = T::new();
     let id = add_task(&t, "Login");
-    t.key(KeyCode::F(2));
-    t.wait_frame("0001");
-    let frame = t.assert_frame("queued");
-    assert!(card_is_under(&mut t, "todo", "0001"), "{frame}");
+    t.key(KeyCode::F(3));
+    t.wait_frame("#1");
+    let frame = t.assert_frame("Queued");
+    assert!(card_is_under(&mut t, "To do", "#1"), "{frame}");
     t.shot("board-before-run");
 
     let run = t.start_flow(id);
@@ -450,49 +530,35 @@ fn the_board_moves_a_card_live_when_a_flow_run_advances() {
         a.card_state(id).as_deref() == Some("approve")
     });
     run.join().unwrap();
-    let frame = t.assert_frame("waiting for you");
-    assert!(card_is_under(&mut t, "approve", "0001"), "{frame}");
+    let frame = t.assert_frame("Needs you");
+    assert!(card_is_under(&mut t, "Approve", "#1"), "{frame}");
     assert!(
-        frame.contains("in progress"),
-        "waiting for a human counts as in progress\n{frame}"
+        frame.contains("! Needs you · Approve"),
+        "the reason\n{frame}"
     );
     t.shot("board-after-run");
-    // Colour follows the convention, and the status word is shown as well.
-    let (x, y) = t.find("in progress");
-    assert_eq!(t.last[(x, y)].fg, ratatui::style::Color::Yellow);
+    // The marker is a glyph and a word, never only colour; its colour is red, like failed.
+    let (x, y) = t.find("! Needs you");
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0xFF, 0x9A, 0x8D));
 
     // Reject sends it back; approve finishes it (done = green).
     actions::approve(&t.ws, &harness_core::ext::Extensions::none(), id, "").unwrap();
     t.wait("done", |a| a.card_state(id).as_deref() == Some("done"));
-    let frame = t.assert_frame("0001");
-    assert!(!frame.contains("waiting for you"), "{frame}");
-    // The status word of the card in the done column is green.
-    let (sx, sy) = t.find_status("done");
-    assert_eq!(t.last[(sx, sy)].fg, ratatui::style::Color::Green);
+    let frame = t.assert_frame("#1");
+    assert!(!frame.contains("! Needs you"), "{frame}");
+    // The status of the card in the done column is a green check mark and the word.
+    let (sx, sy) = t.find("✓ Done");
+    assert_eq!(t.last[(sx, sy)].fg, Color::Rgb(0x6F, 0xD9, 0xA4));
     t.shot("board-done");
-}
-
-impl T {
-    /// Position of the status word `word` on a card (not the column header, which is the first
-    /// row it appears on).
-    fn find_status(&mut self, word: &str) -> (u16, u16) {
-        let frame = self.draw();
-        for (y, line) in frame.lines().enumerate().skip(2) {
-            if let Some(i) = line.find(word) {
-                return (line[..i].chars().count() as u16, y as u16);
-            }
-        }
-        panic!("no card status {word:?} in\n{frame}");
-    }
 }
 
 #[test]
 fn right_click_menu_give_feedback_then_the_thread_shows_it() {
     let mut t = T::new();
     let id = add_task(&t, "Login");
-    t.key(KeyCode::F(2));
-    t.wait_frame("0001");
-    t.click(MouseButton::Right, "0001");
+    t.key(KeyCode::F(3));
+    t.wait_frame("#1");
+    t.click(MouseButton::Right, "▌#1");
     let frame = t.assert_frame("Give feedback");
     for item in [
         "View conversation",
@@ -507,8 +573,8 @@ fn right_click_menu_give_feedback_then_the_thread_shows_it() {
         assert!(frame.contains(item), "menu lacks {item}\n{frame}");
     }
     t.shot("board-menu");
-    t.click(MouseButton::Left, "Give feedback");
-    t.assert_frame("Feedback for task 0001");
+    t.click_last(MouseButton::Left, "Give feedback");
+    t.assert_frame("Feedback for #1 Login");
     t.type_text("please use sqlite");
     t.key(KeyCode::Enter);
     t.assert_frame("feedback queued for the next run");
@@ -516,8 +582,12 @@ fn right_click_menu_give_feedback_then_the_thread_shows_it() {
 
     // Status & history is the thread as a message board and follows new entries live.
     t.key(KeyCode::Enter); // the menu again, on the same card
-    t.click(MouseButton::Left, "Status & history");
+    t.click_last(MouseButton::Left, "Status & history");
     let frame = t.assert_frame("please use sqlite");
+    assert!(
+        !frame.contains("human_note"),
+        "kinds are plain words\n{frame}"
+    );
     assert!(frame.contains("owner"), "{frame}");
     t.shot("board-thread");
     thread::add_note(&t.ws, id, "second thought: use postgres").unwrap();
@@ -537,10 +607,10 @@ fn feedback_to_a_task_with_a_live_session_says_it_was_delivered() {
     st.task = Some(id);
     st.heartbeat = detached::now();
     paths.write_state(&st).unwrap();
-    t.key(KeyCode::F(2));
-    t.wait_frame("0001");
+    t.key(KeyCode::F(3));
+    t.wait_frame("#1");
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "Give feedback");
+    t.click_last(MouseButton::Left, "Give feedback");
     t.type_text("check the edge case");
     t.key(KeyCode::Enter);
     let frame = t.assert_frame("delivered to live session");
@@ -559,15 +629,18 @@ fn view_conversation_shows_collapsible_turns() {
         a.card_state(id).as_deref() == Some("approve")
     });
     run.join().unwrap();
-    t.key(KeyCode::F(2));
-    t.wait_frame("0001");
+    t.key(KeyCode::F(3));
+    t.wait_frame("#1");
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "View conversation");
-    let frame = t.assert_frame("Conversation of task 0001");
+    t.click_last(MouseButton::Left, "View conversation");
+    let frame = t.assert_frame("Conversation of #1 Login");
     assert!(
-        frame.contains("red") && frame.contains("green") && frame.contains("redteam"),
+        frame.contains("Writing tests")
+            && frame.contains("Making it pass")
+            && frame.contains("Reviewing"),
         "{frame}"
     );
+    assert!(!frame.contains("redteam"), "{frame}");
     assert!(
         !frame.contains("SIGNAL: done ok"),
         "turns start collapsed\n{frame}"
@@ -585,30 +658,30 @@ fn view_conversation_shows_collapsible_turns() {
 fn menu_actions_move_reject_retry_and_open_the_check_log() {
     let mut t = T::new();
     let id = add_task(&t, "Login");
-    t.key(KeyCode::F(2));
-    t.wait_frame("0001");
+    t.key(KeyCode::F(3));
+    t.wait_frame("#1");
     // Move… to blocked.
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "Move…");
-    t.assert_frame("Move task 0001 to");
+    t.click_last(MouseButton::Left, "Move…");
+    t.assert_frame("Move #1 Login to");
     t.type_text("blocked");
     t.key(KeyCode::Enter);
     t.wait("blocked", |a| {
         a.card_state(id).as_deref() == Some("blocked")
     });
-    let frame = t.assert_frame("blocked");
-    assert!(frame.contains("0001"), "{frame}");
+    let frame = t.assert_frame("Blocked");
+    assert!(frame.contains("#1"), "{frame}");
     // Retry puts it back.
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "Retry");
+    t.click_last(MouseButton::Left, "Retry");
     t.wait("retried", |a| a.card_state(id).as_deref() == Some("todo"));
     // Approving a task that waits for nobody reports the core's error.
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "Approve");
+    t.click_last(MouseButton::Left, "Approve");
     t.assert_frame("error:");
     // Open check log with no log yet says so.
     t.key(KeyCode::Enter);
-    t.click(MouseButton::Left, "Open check log");
+    t.click_last(MouseButton::Left, "Open check log");
     t.assert_frame("no check log");
 }
 
@@ -624,12 +697,12 @@ fn runs_view_lists_dispatches_and_totals_by_model() {
     });
     run.join().unwrap();
     t.show_models();
-    t.key(KeyCode::F(3));
+    t.key(KeyCode::F(4));
     let frame = t.wait_frame("tdd-red");
     for needle in [
         "implementer",
         "red-team",
-        "redteam",
+        "Reviewing",
         "Totals by model",
         "total",
         "$0.03",
@@ -656,7 +729,7 @@ fn write_transcript(t: &T, sid: &str, total: u64) {
 fn context_view_shows_the_breakdown_numbers() {
     let mut t = T::new();
     write_transcript(&t, "ctx1", 6000);
-    t.key(KeyCode::F(4));
+    t.key(KeyCode::F(6));
     let frame = t.wait_frame("6000 / 200000");
     for needle in [
         "3.0%",
@@ -666,15 +739,19 @@ fn context_view_shows_the_breakdown_numbers() {
         "Free space",
         "194000",
         "last compaction: none",
-        "Loaded items",
-        "MCP servers",
-        "Memory",
     ] {
         assert!(frame.contains(needle), "{needle} missing\n{frame}");
     }
+    t.assert_frame("Context use");
     t.shot("context");
-    // The lists are collapsed; Enter expands the selected one.
-    t.key(KeyCode::Enter);
+    // The panel is short: scroll for the lists.
+    t.key(KeyCode::PageDown);
+    let frame = t.draw();
+    for needle in ["Loaded items", "MCP servers", "Memory ("] {
+        assert!(frame.contains(needle), "{needle} missing\n{frame}");
+    }
+    // The lists are collapsed; 1 expands the first.
+    t.key(KeyCode::Char('1'));
     t.assert_frame("[-]");
     t.shot("context-expanded");
 }
@@ -682,7 +759,7 @@ fn context_view_shows_the_breakdown_numbers() {
 #[test]
 fn context_view_says_why_there_are_no_numbers() {
     let mut t = T::new();
-    t.key(KeyCode::F(4));
+    t.key(KeyCode::F(6));
     t.wait_frame("no sessions yet");
 }
 
@@ -797,7 +874,7 @@ fn not_signed_in_shows_a_prompt_and_s_runs_the_login_then_checks_again() {
     assert!(frame.contains("NOT signed in"), "{frame}");
     t.shot("signin-prompt");
     // The prompt is on every view.
-    t.key(KeyCode::F(2));
+    t.key(KeyCode::F(3));
     t.assert_frame("Not signed in to Claude. Press S to sign in.");
 
     t.key(KeyCode::Char('S'));
@@ -852,23 +929,32 @@ fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
     // Status line, Runs, Setup and the board show no model.
     let frame = t.assert_frame("model auto");
     assert!(!frame.contains("claude-"), "{frame}");
-    t.key(KeyCode::F(3));
+    t.key(KeyCode::F(4));
     let frame = t.wait_frame("tdd-red");
     assert!(
         !frame.contains("claude-") && !frame.contains("fake"),
         "{frame}"
     );
-    let header = frame.lines().find(|l| l.contains("tokens in/out")).unwrap();
+    let header = frame.lines().find(|l| l.contains("Tokens in/out")).unwrap();
     assert!(!header.contains("model"), "no model column\n{frame}");
     assert!(!frame.contains("by model"), "no totals by model\n{frame}");
     assert!(frame.contains("Totals"), "{frame}");
     t.shot("runs-models-hidden");
-    t.key(KeyCode::F(2));
-    let frame = t.wait_frame("0001");
+    t.key(KeyCode::F(3));
+    let frame = t.wait_frame("#1");
     assert!(!frame.contains("claude-"), "{frame}");
     t.key(KeyCode::F(5));
     let frame = t.assert_frame("Options");
     assert!(!frame.contains("Models"), "no Models list\n{frame}");
+    t.app
+        .on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    t.type_text("model");
+    let frame = t.assert_frame("Show model choices");
+    assert!(
+        !frame.contains("Models"),
+        "the palette hides it too\n{frame}"
+    );
+    t.key(KeyCode::Esc);
     t.app.select_section(Section::Options);
     let frame = t.assert_frame("Show model choices (advanced): off");
     t.shot("setup-options-models-hidden");
@@ -886,7 +972,7 @@ fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
         .unwrap()
         .contains("show_models = true"));
     t.shot("setup-options-models-shown");
-    t.key(KeyCode::F(3));
+    t.key(KeyCode::F(4));
     let frame = t.assert_frame("model");
     assert!(frame.contains("Totals by model"), "{frame}");
     assert!(frame.contains("fake"), "the model column is back\n{frame}");
@@ -902,19 +988,22 @@ fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
 #[test]
 fn the_default_board_is_the_standard_tier_with_no_redteam_or_approve_column() {
     let mut t = T::new();
-    t.key(KeyCode::F(2));
-    let frame = t.wait_frame("todo");
-    for hidden in ["redteam", "approve"] {
+    t.key(KeyCode::F(3));
+    let frame = t.wait_frame("To do");
+    for hidden in ["Reviewing 0", "Approve 0", "redteam", "approve"] {
         assert!(!frame.contains(hidden), "{hidden} column\n{frame}");
     }
-    assert!(frame.contains("red") && frame.contains("green"), "{frame}");
+    assert!(
+        frame.contains("Writing tests") && frame.contains("Making it pass"),
+        "{frame}"
+    );
     t.shot("board-standard-columns");
 
     // A task added the way `harness task add` does (standard) sits in the todo column.
     tasks::add(&t.ws, "Standard task", "", "standard").unwrap();
     t.key(KeyCode::Char('r'));
-    let frame = t.assert_frame("0001");
-    assert!(card_is_under(&mut t, "todo", "0001"), "{frame}");
+    let frame = t.assert_frame("#1");
+    assert!(card_is_under(&mut t, "To do", "#1"), "{frame}");
 }
 
 #[test]
@@ -938,15 +1027,485 @@ fn cards_show_escalations_and_the_floor_audit_raise() {
         "review raised none -> light",
         serde_json::json!({ "review_raised": true, "from": "none", "to": "light" }),
     );
-    t.key(KeyCode::F(2));
+    t.key(KeyCode::F(3));
     t.key(KeyCode::Char('r'));
     // Models hidden: the mark says an escalation happened, not which model.
     let frame = t.assert_frame("↑ escalated");
     assert!(frame.contains("audit:light"), "{frame}");
     assert!(!frame.contains("↑sonnet"), "{frame}");
     t.show_models();
-    t.key(KeyCode::F(2));
+    t.key(KeyCode::F(3));
     let frame = t.assert_frame("↑sonnet");
     assert!(frame.contains("audit:light"), "{frame}");
     t.shot("board-escalated");
+}
+
+// ---------------------------------------------------------------- frame
+
+/// No box corner anywhere: columns and lists are rows and one-cell separators.
+fn assert_no_boxes(frame: &str, what: &str) {
+    for corner in ['┌', '┐', '└', '┘', '╭', '╮', '╰', '╯'] {
+        assert!(!frame.contains(corner), "{what} draws a box\n{frame}");
+    }
+}
+
+/// Internal ids never reach the screen.
+fn assert_plain_words(frame: &str, what: &str) {
+    for id in ["0001", "0002", "human_note", "attempt_started", "redteam"] {
+        assert!(!frame.contains(id), "{what} shows {id:?}\n{frame}");
+    }
+}
+
+#[test]
+fn the_frame_has_tabs_commands_sidebar_panel_and_status_bar_and_no_boxes() {
+    let mut t = T::new();
+    add_task(&t, "Login");
+    t.key(KeyCode::F(3));
+    t.wait_frame("▌#1");
+    let frame = t.draw();
+    let rows: Vec<&str> = frame.lines().collect();
+    // Row 1: the workspace mark and name, the ribbon-like tabs, the search hint.
+    for needle in ["H", "Home", "Tasks", "View", "Settings", "Ctrl+K search"] {
+        assert!(rows[0].contains(needle), "{needle} in row 1\n{frame}");
+    }
+    // Row 2: the commands of the Tasks tab, keys shown once; row 3: the main tabs.
+    assert!(
+        rows[1].contains("Add task…") && rows[1].contains("Approve"),
+        "{frame}"
+    );
+    for needle in ["Dashboard", "Chat", "Board", "Runs"] {
+        assert!(rows[2].contains(needle), "{needle} in row 3\n{frame}");
+    }
+    // Sidebar with the tasks grouped by step, the status bar last.
+    assert!(
+        frame.contains("▾ To do") && frame.contains("○ #1 Login"),
+        "{frame}"
+    );
+    let last = rows.last().unwrap();
+    for needle in [
+        "✓ signed in",
+        "needs you",
+        "tips",
+        "model auto",
+        "$0.00",
+        "Logs",
+    ] {
+        assert!(last.contains(needle), "{needle} in the status bar\n{frame}");
+    }
+    assert_no_boxes(&frame, "the board");
+    assert_plain_words(&frame, "the board");
+    // The command row follows the tab: View has the panel commands with their keys.
+    t.click(MouseButton::Left, "View");
+    let frame = t.assert_frame("F6 Context use");
+    assert!(
+        frame.contains("F7 Logs") && frame.contains("Ctrl+B Sidebar"),
+        "{frame}"
+    );
+    t.shot("frame-view-ribbon");
+    // The bottom panel: tabs, toggled with F12, Logs shows what happened.
+    t.key(KeyCode::F(7));
+    let frame = t.assert_frame("Nothing logged yet.");
+    assert!(
+        frame.contains("Context use  Logs  History"),
+        "panel tabs\n{frame}"
+    );
+    assert_no_boxes(&frame, "the panel");
+    t.key(KeyCode::F(2));
+    t.type_text("/remember tabs");
+    t.key(KeyCode::Enter);
+    t.assert_not_frame("Nothing logged yet.");
+    t.key(KeyCode::F(12));
+    t.assert_not_frame("Context use  Logs  History");
+    t.key(KeyCode::F(12));
+    t.assert_frame("Context use  Logs  History");
+    // Ctrl+B hides the sidebar.
+    t.ctrl('b');
+    t.assert_not_frame("▾ To do");
+    t.ctrl('b');
+    t.assert_frame("▾ To do");
+}
+
+#[test]
+fn the_history_tab_shows_the_selected_tasks_thread_in_plain_words() {
+    let mut t = T::new();
+    let id = add_task(&t, "Login");
+    thread::add_note(&t.ws, id, "use sqlite please").unwrap();
+    t.key(KeyCode::F(3));
+    t.wait_frame("▌#1");
+    t.key(KeyCode::F(8));
+    let frame = t.assert_frame("use sqlite please");
+    assert!(frame.contains("owner") && frame.contains("note"), "{frame}");
+    assert_plain_words(&frame, "the history tab");
+    t.shot("frame-history-tab");
+    // Esc gives the keys back to the board.
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Right);
+    t.assert_frame("columns");
+}
+
+#[test]
+fn every_view_uses_plain_words_no_boxes_and_the_token_colours() {
+    let mut t = T::new();
+    let id = add_task(&t, "Login");
+    thread::add_note(&t.ws, id, "a note").unwrap();
+    let run = t.start_flow(id);
+    t.wait("approve", |a| {
+        a.card_state(id).as_deref() == Some("approve")
+    });
+    run.join().unwrap();
+    for (key, title) in [
+        (KeyCode::F(1), "Your workspaces"),
+        (KeyCode::F(2), "Message"),
+        (KeyCode::F(3), "Needs you"),
+        (KeyCode::F(4), "Dispatches"),
+        (KeyCode::F(5), "MCP servers"),
+    ] {
+        t.key(key);
+        let frame = t.wait_frame(title);
+        assert_no_boxes(&frame, title);
+        assert_plain_words(&frame, title);
+        // Every colour comes from the tokens: truecolor here, so no named or indexed colour.
+        for cell in t.last.content() {
+            for c in [cell.fg, cell.bg] {
+                assert!(
+                    matches!(c, Color::Reset | Color::Rgb(..)),
+                    "{title}: a colour outside the tokens: {c:?}"
+                );
+            }
+        }
+    }
+    t.key(KeyCode::F(6));
+    let frame = t.draw();
+    assert_plain_words(&frame, "the context tab");
+    t.key(KeyCode::F(8));
+    let frame = t.draw();
+    assert_plain_words(&frame, "the history tab");
+}
+
+#[test]
+fn colours_fall_back_to_256_and_16_and_light_mode_swaps_the_tokens() {
+    let mut t = T::new();
+    let tok = |t: &mut T| {
+        let (x, y) = t.find("Ctrl+K search");
+        t.last[(x, y)].fg
+    };
+    assert_eq!(tok(&mut t), Color::Rgb(0xA3, 0xAC, 0xBA));
+    t.app.theme = Theme::new(Depth::Ansi256, Mode::Dark);
+    assert_eq!(tok(&mut t), Color::Indexed(145));
+    t.app.theme = Theme::new(Depth::Ansi16, Mode::Dark);
+    assert_eq!(tok(&mut t), Color::Gray);
+    t.app.theme = Theme::new(Depth::True, Mode::Dark);
+    // Ctrl+T flips to the light tokens.
+    t.ctrl('t');
+    assert_eq!(tok(&mut t), Color::Rgb(0x58, 0x61, 0x72));
+    t.shot_light("frame-light-chat");
+}
+
+#[test]
+fn ctrl_k_searches_every_command_and_runs_it() {
+    let mut t = T::new();
+    t.ctrl('k');
+    let frame = t.assert_frame("Search commands");
+    assert!(
+        frame.contains("Dashboard") && frame.contains("F1"),
+        "{frame}"
+    );
+    t.shot("palette");
+    t.type_text("runs");
+    let frame = t.draw();
+    assert!(!frame.contains("Light or dark theme"), "filtered\n{frame}");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.view(), View::Runs);
+    t.assert_not_frame("Search commands");
+    // Esc closes it without running anything.
+    t.ctrl('k');
+    t.type_text("settings");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.view(), View::Runs);
+    // Commands of the Settings tab jump to a list.
+    t.ctrl('k');
+    t.type_text("skills");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.view(), View::Settings);
+    t.assert_frame("Skills ·");
+    // A task command with no task selected says so.
+    t.ctrl('k');
+    t.type_text("approve");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Select a task first");
+}
+
+// ---------------------------------------------------------------- chat input
+
+#[test]
+fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
+    let mut t = T::new();
+    t.type_text("a");
+    t.key_mod(KeyCode::Enter, KeyModifiers::SHIFT);
+    t.type_text("b");
+    t.key_mod(KeyCode::Enter, KeyModifiers::ALT);
+    t.type_text("c");
+    t.key_mod(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    t.type_text("d");
+    assert_eq!(t.app.chat_input(), "a\nb\nc\nd");
+    let frame = t.draw();
+    let rows: Vec<&str> = frame.lines().collect();
+    let first = rows
+        .iter()
+        .position(|l| l.contains("› a"))
+        .expect("first row");
+    assert!(rows[first + 3].contains("d"), "four rows\n{frame}");
+    t.shot("chat-multiline-input");
+    // Up and Down move between the lines; Backspace joins them.
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Home);
+    t.key(KeyCode::Backspace);
+    assert_eq!(t.app.chat_input(), "ab\nc\nd");
+    // Pasted text keeps its line breaks.
+    t.app.on_paste("x\r\ny");
+    assert!(
+        t.app.chat_input().contains("x\ny"),
+        "{}",
+        t.app.chat_input()
+    );
+    // Enter sends: here a command, so it clears the input at once.
+    for _ in 0..60 {
+        t.key(KeyCode::Delete);
+        t.key(KeyCode::Backspace);
+    }
+    assert_eq!(t.app.chat_input(), "");
+    t.type_text("/model");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.chat_input(), "");
+    t.assert_frame("model: auto");
+}
+
+#[test]
+fn the_input_grows_to_six_rows_and_then_scrolls() {
+    let mut t = T::new();
+    let input_rows = |t: &mut T| {
+        let frame = t.draw();
+        let rows: Vec<&str> = frame.lines().collect();
+        let line = rows.iter().position(|l| l.contains("─ Message")).unwrap();
+        // The input rows run from the hairline to the bottom panel or status bar.
+        rows[line + 1..]
+            .iter()
+            .take_while(|l| !l.contains("model auto") && !l.contains("Context use"))
+            .count()
+    };
+    assert_eq!(input_rows(&mut t), 1);
+    for (n, word) in [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]
+    .iter()
+    .enumerate()
+    {
+        t.type_text(word);
+        t.key_mod(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(input_rows(&mut t), (n + 2).min(6), "after {word}");
+    }
+    t.type_text("nine");
+    let frame = t.draw();
+    assert!(
+        frame.contains("nine"),
+        "the cursor row stays visible\n{frame}"
+    );
+    assert!(
+        !frame.contains("› one"),
+        "the oldest rows scroll away\n{frame}"
+    );
+    t.shot("chat-input-six-rows");
+}
+
+#[test]
+fn esc_does_not_clear_or_send_the_input() {
+    let mut t = T::new();
+    t.type_text("draft");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.chat_input(), "draft");
+}
+
+// ---------------------------------------------------------------- dashboard
+
+#[test]
+fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() {
+    let mut t = T::new();
+    let shop = t.other_workspace("web-shop", 100, |ws| {
+        let task = tasks::add(ws, "Login page", "", "tdd").unwrap();
+        tasks::set_state(ws, task.id, "approve", "").unwrap();
+    });
+    t.other_workspace("api", 200, |ws| {
+        let task = tasks::add(ws, "Endpoints", "", "standard").unwrap();
+        tasks::set_state(ws, task.id, "done", "").unwrap();
+    });
+    t.other_workspace("broken", 300, |ws| {
+        let task = tasks::add(ws, "Flaky", "", "standard").unwrap();
+        tasks::set_state(ws, task.id, "blocked", "").unwrap();
+    });
+    t.other_workspace("quiet", 400, |_| {});
+    t.registry
+        .touch_at(&Entry::remote("buildbox", "~/shop"), 500)
+        .unwrap();
+
+    t.key(KeyCode::F(1));
+    let frame = t.assert_frame("Your workspaces");
+    assert_no_boxes(&frame, "the dashboard");
+    assert_plain_words(&frame, "the dashboard");
+    let rows: Vec<&str> = frame.lines().collect();
+    let at = |name: &str| {
+        rows.iter()
+            .position(|l| l.contains('▌') && l.contains(name))
+            .unwrap_or_else(|| panic!("no {name}\n{frame}"))
+    };
+    // Needs you first, then failed, idle (newest first), done, unknown last.
+    let order = ["web-shop", "broken", "quiet", " ws ", "api", "buildbox"];
+    let ys: Vec<usize> = order.iter().map(|n| at(n)).collect();
+    assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}\n{frame}");
+    // One line per workspace with the facts in plain words.
+    let line = rows[at("web-shop")];
+    for needle in [
+        "! APPROVE",
+        "local",
+        "#1 Login page · Approve",
+        "0/1",
+        "$0.00",
+    ] {
+        assert!(line.contains(needle), "{needle} in {line:?}");
+    }
+    assert!(
+        rows[at("broken")].contains("✕ Blocked"),
+        "{}",
+        rows[at("broken")]
+    );
+    assert!(rows[at("quiet")].contains("○ Idle") && rows[at("quiet")].contains("Nothing running"));
+    assert!(rows[at("api")].contains("✓ Done") && rows[at("api")].contains("1/1"));
+    assert!(
+        rows[at("buildbox")].contains("Unknown"),
+        "{}",
+        rows[at("buildbox")]
+    );
+    t.shot("dashboard");
+
+    // Colours: the needs-you chip is the solid, the glyph colours follow the convention.
+    let (x, y) = t.find("! APPROVE");
+    assert_eq!(t.last[(x, y)].bg, Color::Rgb(0xE5, 0x59, 0x4B));
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0x1F, 0x05, 0x03));
+    let (x, y) = t.find("✕ Blocked");
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0xFF, 0x9A, 0x8D));
+    let (x, y) = t.find("✓ Done");
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0x6F, 0xD9, 0xA4));
+    let (x, y) = t.find("○ Idle");
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0xB4, 0xBC, 0xC9));
+
+    // f cycles the filter: All, Needs you, Failed, Running, Idle, Done.
+    t.key(KeyCode::Char('f'));
+    let frame = t.draw();
+    assert!(
+        frame.contains("web-shop") && !frame.contains("broken"),
+        "{frame}"
+    );
+    t.key(KeyCode::Char('f'));
+    let frame = t.draw();
+    assert!(
+        frame.contains("broken") && !frame.contains("web-shop"),
+        "{frame}"
+    );
+    t.key(KeyCode::Char('f'));
+    t.key(KeyCode::Char('f'));
+    let frame = t.draw();
+    assert!(
+        frame.contains("quiet") && !frame.contains("api"),
+        "idle\n{frame}"
+    );
+    t.key(KeyCode::Char('f'));
+    let frame = t.draw();
+    assert!(
+        frame.contains("api") && !frame.contains("quiet"),
+        "done\n{frame}"
+    );
+    t.shot("dashboard-filter-done");
+    t.key(KeyCode::Esc);
+    t.assert_frame("web-shop");
+
+    // / searches name, host and task as you type; Esc clears.
+    t.key(KeyCode::Char('/'));
+    t.type_text("shop");
+    let frame = t.draw();
+    assert!(
+        frame.contains("web-shop") && frame.contains("buildbox"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("quiet") && !frame.contains("broken"),
+        "{frame}"
+    );
+    t.shot("dashboard-search");
+    t.key(KeyCode::Esc);
+    t.assert_frame("quiet");
+    t.key(KeyCode::Char('/'));
+    t.type_text("login");
+    let frame = t.draw();
+    assert!(
+        frame.contains("web-shop") && !frame.contains("api"),
+        "searches tasks too\n{frame}"
+    );
+    t.key(KeyCode::Esc);
+
+    // Enter opens: another folder is opened by the terminal loop.
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.take_effect(), Some(Effect::Open(shop.clone())));
+    // A remote workspace says where it lives.
+    for _ in 0..5 {
+        t.key(KeyCode::Down);
+    }
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("buildbox");
+    assert!(frame.contains("is on buildbox"), "{frame}");
+    // The open workspace goes to its chat.
+    t.key(KeyCode::Home);
+    for _ in 0..3 {
+        t.key(KeyCode::Down);
+    }
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.view(), View::Chat);
+    // And the terminal loop's reopen swaps the app to the other workspace.
+    super::reopen(&mut t.app, &shop);
+    assert!(t.app.ws.root.ends_with("web-shop"));
+}
+
+#[test]
+fn the_app_starts_on_the_dashboard_when_other_workspaces_are_known() {
+    {
+        let alone = T::new();
+        assert_eq!(alone.app.view(), View::Chat);
+    }
+    let t = T::new();
+    t.other_workspace("other", 10, |_| {});
+    let app = App::with_registry(t.ws.clone(), t.registry.clone()).unwrap();
+    assert_eq!(app.view(), View::Dashboard);
+}
+
+#[test]
+fn a_task_in_progress_is_yellow_with_its_step_in_plain_words() {
+    let mut t = T::new();
+    let id = add_task(&t, "Login");
+    tasks::set_state(&t.ws, id, "red", "x").unwrap();
+    thread::record(
+        &t.ws,
+        id,
+        thread::Kind::AttemptStarted,
+        "flow",
+        "started",
+        serde_json::json!({}),
+    );
+    t.key(KeyCode::F(3));
+    t.wait_frame("Writing tests 1");
+    let frame = t.assert_frame("◐ Writing tests");
+    assert_plain_words(&frame, "the board");
+    let (x, y) = t.find("◐ Writing tests");
+    assert_eq!(t.last[(x, y)].fg, Color::Rgb(0xFF, 0xC6, 0x6B));
+    t.shot("board-in-progress");
 }

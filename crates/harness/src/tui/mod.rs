@@ -1,5 +1,6 @@
-//! The terminal UI (`harness` with no subcommand): chat, kanban board, runs, context panel and
-//! setup, over `ratatui` and `crossterm`. It only renders; everything it does goes through
+//! The terminal UI (`harness` with no subcommand): dashboard, chat, kanban board, runs, a bottom
+//! panel (context use, logs, history) and settings, over `ratatui` and `crossterm`, in PRISM's style
+//! (`theme.rs`, `frame.rs`). It only renders; everything it does goes through
 //! `harness-core` (see docs/DESIGN.md, "Front ends").
 //!
 //! `App` is the seam: `on_key`/`on_mouse` and background messages go in, `draw` renders a frame.
@@ -8,10 +9,15 @@
 mod app;
 mod board;
 mod chat;
+mod commands;
 mod context_view;
+mod dashboard;
+mod frame;
 mod runs;
 mod setup_view;
+mod theme;
 mod widgets;
+mod words;
 
 #[cfg(test)]
 mod svg;
@@ -21,7 +27,11 @@ mod tests;
 pub use app::{App, Effect};
 
 use anyhow::Result;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -55,14 +65,40 @@ impl Screen for Tty {
     }
 }
 
+/// Set while the terminal was given the keyboard enhancement flags (so Shift+Enter is told from
+/// Enter); `leave` pops them again.
+static ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn enter() -> Result<()> {
     enable_raw_mode()?;
-    crossterm::execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    crossterm::execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    // Where the terminal supports it, ask for disambiguated keys: Shift+Enter then arrives as
+    // its own key and adds a line instead of sending.
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+        let pushed = crossterm::execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        ENHANCED.store(pushed.is_ok(), std::sync::atomic::Ordering::SeqCst);
+    }
     Ok(())
 }
 
 fn leave() {
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    if ENHANCED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = disable_raw_mode();
 }
 
@@ -96,6 +132,19 @@ pub(crate) fn sign_in(app: &mut App, screen: &dyn Screen) {
     app.check_auth();
 }
 
+/// Open another local workspace in place of this one; a failure is shown and nothing changes.
+pub(crate) fn reopen(app: &mut App, path: &str) {
+    let opened =
+        harness_core::workspace::Workspace::find(std::path::Path::new(path)).and_then(App::new);
+    match opened {
+        Ok(next) => {
+            harness_core::registry::record_local(std::path::Path::new(path));
+            *app = next;
+        }
+        Err(e) => app.flash_error(&format!("could not open {path}: {e:#}")),
+    }
+}
+
 /// Open the TUI; without a terminal, print the help instead.
 pub fn run_or_help(help: impl FnOnce() -> Result<()>) -> Result<()> {
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -124,15 +173,24 @@ fn event_loop(app: &mut App, term: &mut Terminal<CrosstermBackend<Stdout>>) -> R
         if app.quit {
             return Ok(());
         }
-        if let Some(Effect::SignIn) = app.take_effect() {
-            sign_in(app, &Tty);
-            term.clear()?;
-            continue;
+        match app.take_effect() {
+            Some(Effect::SignIn) => {
+                sign_in(app, &Tty);
+                term.clear()?;
+                continue;
+            }
+            Some(Effect::Open(path)) => {
+                reopen(app, &path);
+                term.clear()?;
+                continue;
+            }
+            None => {}
         }
         if event::poll(TICK)? {
             match event::read()? {
                 TermEvent::Key(k) => app.on_key(k),
                 TermEvent::Mouse(m) => app.on_mouse(m),
+                TermEvent::Paste(text) => app.on_paste(&text),
                 _ => {}
             }
         }

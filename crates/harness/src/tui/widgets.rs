@@ -114,6 +114,16 @@ pub fn trunc(s: &str, max: usize) -> String {
     t
 }
 
+/// `s` cut or padded with spaces to exactly `w` columns.
+pub fn pad(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.chars().take(w).collect()
+    } else {
+        format!("{s}{}", " ".repeat(w - n))
+    }
+}
+
 /// A rectangle of `w` x `h` centred in `area` (clamped to it).
 pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
@@ -153,6 +163,12 @@ mod tests {
         assert_eq!(i.take(), "c");
         assert!(i.is_empty());
         assert!(!i.edit(key(KeyCode::Enter)));
+    }
+
+    #[test]
+    fn padding_cuts_or_fills_to_the_width() {
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(pad("abcdef", 4), "abcd");
     }
 
     #[test]

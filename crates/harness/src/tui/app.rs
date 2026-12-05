@@ -2,24 +2,23 @@
 //! a frame comes out. The terminal loop (`mod.rs`) and the tests drive exactly the same methods.
 //! Everything that is not drawing goes through `harness-core`.
 
-use super::board::BoardState;
+use super::board::{Act, BoardState};
 use super::chat::Chat;
 use super::context_view::ContextState;
+use super::dashboard::DashState;
 use super::runs::RunsState;
 use super::setup_view::SetupState;
-use super::widgets::contains;
+use super::theme::Theme;
+use super::widgets::{contains, Input};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use harness_core::breakdown::Breakdown;
 use harness_core::events::{self, WsEvent};
+use harness_core::registry::Registry;
 use harness_core::reload::{Item, Reloadable};
 use harness_core::stream::Event;
 use harness_core::workspace::Workspace;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
+use ratatui::layout::Rect;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 #[cfg(test)]
@@ -27,35 +26,109 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Dashboard,
     Chat,
     Board,
     Runs,
-    Context,
-    Setup,
+    Settings,
 }
 
 impl View {
     pub const ALL: [View; 5] = [
+        View::Dashboard,
         View::Chat,
         View::Board,
         View::Runs,
-        View::Context,
-        View::Setup,
+        View::Settings,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
+            View::Dashboard => "Dashboard",
             View::Chat => "Chat",
             View::Board => "Board",
             View::Runs => "Runs",
-            View::Context => "Context",
-            View::Setup => "Setup",
+            View::Settings => "Settings",
         }
     }
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
+}
+
+/// The tabs of the bottom panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Context,
+    Logs,
+    History,
+}
+
+impl Panel {
+    pub const ALL: [Panel; 3] = [Panel::Context, Panel::Logs, Panel::History];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Panel::Context => "Context use",
+            Panel::Logs => "Logs",
+            Panel::History => "History",
+        }
+    }
+}
+
+/// The ribbon-like tab row: which group of commands the command row shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ribbon {
+    Home,
+    Tasks,
+    View,
+    Settings,
+}
+
+impl Ribbon {
+    pub const ALL: [Ribbon; 4] = [Ribbon::Home, Ribbon::Tasks, Ribbon::View, Ribbon::Settings];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Ribbon::Home => "Home",
+            Ribbon::Tasks => "Tasks",
+            Ribbon::View => "View",
+            Ribbon::Settings => "Settings",
+        }
+    }
+}
+
+/// Everything the ribbon, the palette and the menus can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    Go(View),
+    ShowPanel(Panel),
+    TogglePanel,
+    ToggleSidebar,
+    ToggleTheme,
+    ToggleModels,
+    ReloadAll,
+    AddTask,
+    Task(Act),
+    Section(Section),
+    Quit,
+}
+
+/// A click target recorded while drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hit {
+    Ribbon(Ribbon),
+    Cmd(Cmd),
+    View(View),
+    Panel(Panel),
+    Task(u32),
+}
+
+/// The Ctrl+K command search.
+pub(super) struct Palette {
+    pub input: Input,
+    pub sel: usize,
 }
 
 /// The lists of the Setup view.
@@ -73,9 +146,11 @@ pub enum Section {
 }
 
 /// Something the terminal loop must do for the app because it needs the whole terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     SignIn,
+    /// Open another local workspace (a folder path) in this terminal.
+    Open(String),
 }
 
 /// What background threads tell the app.
@@ -110,7 +185,7 @@ pub struct App {
     auth_checked: bool,
     pub(super) signed_in: Option<bool>,
     pub(super) flash: Option<Flash>,
-    effect: Option<Effect>,
+    pub(super) effect: Option<Effect>,
     /// Reloadable items whose files changed since they were last loaded.
     pub(super) pending_reload: BTreeSet<String>,
     pub(super) chat: Chat,
@@ -118,12 +193,29 @@ pub struct App {
     pub(super) runs: RunsState,
     pub(super) context: ContextState,
     pub(super) setup: SetupState,
-    tab_rects: Vec<(Rect, View)>,
+    pub(super) dash: DashState,
+    pub(super) registry: Registry,
+    pub(super) theme: Theme,
+    pub(super) sidebar: bool,
+    pub(super) ribbon: Ribbon,
+    pub(super) panel: Panel,
+    pub(super) panel_open: bool,
+    pub(super) panel_focus: bool,
+    pub(super) logs_up: usize,
+    pub(super) history_up: usize,
+    pub(super) palette: Option<Palette>,
+    pub(super) hits: Vec<(Rect, Hit)>,
+    pub(super) frame_no: usize,
     pub quit: bool,
 }
 
 impl App {
     pub fn new(ws: Workspace) -> Result<App> {
+        Self::with_registry(ws, Registry::user())
+    }
+
+    /// An app whose dashboard reads `registry` (tests use a temporary one).
+    pub fn with_registry(ws: Workspace, registry: Registry) -> Result<App> {
         harness_core::context::expose_binary_on_path()?;
         let rl = Reloadable::load(&ws)?;
         let (tx, rx) = channel();
@@ -138,18 +230,35 @@ impl App {
             tx,
             rx,
             view: View::Chat,
+            dash: DashState::default(),
+            registry,
+            theme: Theme::detect(),
+            sidebar: true,
+            ribbon: Ribbon::Home,
+            panel: Panel::Context,
+            panel_open: false,
+            panel_focus: false,
+            logs_up: 0,
+            history_up: 0,
+            palette: None,
+            hits: Vec::new(),
+            frame_no: 0,
             auth_checked: false,
             signed_in: None,
             flash: None,
             effect: None,
             pending_reload: BTreeSet::new(),
-            tab_rects: Vec::new(),
             quit: false,
         };
         app.refresh_model();
         app.board.refresh(&app.ws);
         app.runs.refresh(&app.ws);
         app.setup.refresh(&app.ws, &app.rl);
+        app.dash.refresh(&app.registry, &app.ws, app.signed_in);
+        // Several workspaces are known: start on the dashboard.
+        if app.dash.others() > 0 {
+            app.view = View::Dashboard;
+        }
         // Subscribe before anything can change, so no change is missed.
         let changes = events::watch(&app.ws);
         let tx = app.tx.clone();
@@ -180,6 +289,11 @@ impl App {
     #[cfg(test)]
     pub fn signed_in(&self) -> Option<bool> {
         self.signed_in
+    }
+
+    #[cfg(test)]
+    pub fn chat_input(&self) -> String {
+        self.chat.input.text()
     }
 
     #[cfg(test)]
@@ -241,6 +355,7 @@ impl App {
             Msg::Auth(r) => {
                 self.auth_checked = true;
                 self.signed_in = r;
+                self.dash.refresh(&self.registry, &self.ws, r);
             }
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
@@ -250,12 +365,18 @@ impl App {
 
     fn on_ws(&mut self, e: WsEvent) {
         match e {
-            WsEvent::TaskChanged { .. } => self.board.refresh(&self.ws),
+            WsEvent::TaskChanged { .. } => {
+                self.board.refresh(&self.ws);
+                self.dash.refresh(&self.registry, &self.ws, self.signed_in);
+            }
             WsEvent::ThreadAppended { id, entries } => {
                 self.board.refresh(&self.ws);
                 self.board.thread_appended(id, entries);
             }
-            WsEvent::DispatchRecorded { .. } => self.runs.refresh(&self.ws),
+            WsEvent::DispatchRecorded { .. } => {
+                self.runs.refresh(&self.ws);
+                self.dash.refresh(&self.registry, &self.ws, self.signed_in);
+            }
             WsEvent::SessionEvent { .. } => {}
             WsEvent::ReloadNeeded { items } => {
                 self.pending_reload.extend(items);
@@ -263,7 +384,7 @@ impl App {
             }
             WsEvent::ContextChanged => {
                 self.context.stale = true;
-                if self.view == View::Context {
+                if self.panel_open && self.panel == Panel::Context {
                     self.request_context();
                 }
             }
@@ -374,15 +495,27 @@ impl App {
             return;
         }
         self.flash = None;
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('q') {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('q') {
             self.quit = true;
             return;
         }
-        if !self.modal() {
-            if let Some(v) = view_for_key(k, self.view != View::Chat) {
-                self.switch(v);
-                return;
+        if self.palette.is_some() {
+            return self.palette_key(k);
+        }
+        // Chords that work everywhere, in any prompt.
+        if ctrl {
+            match k.code {
+                KeyCode::Char('k') => return self.open_palette(),
+                KeyCode::Char('b') => return self.run_cmd(Cmd::ToggleSidebar),
+                KeyCode::Char('t') => return self.run_cmd(Cmd::ToggleTheme),
+                _ => {}
             }
+        }
+        if let Some(c) = global_cmd(k, !self.modal() && self.view != View::Chat) {
+            return self.run_cmd(c);
+        }
+        if !self.modal() {
             if self.view != View::Chat {
                 match k.code {
                     KeyCode::Tab => return self.switch(self.step(1)),
@@ -402,27 +535,49 @@ impl App {
                 self.effect = Some(Effect::SignIn);
                 return;
             }
-        } else if let Some(v) = view_for_key(k, false) {
-            // Function keys and Alt+number leave any prompt.
-            self.switch(v);
-            return;
+        }
+        if self.panel_open && self.panel_focus {
+            return self.panel_key(k);
         }
         match self.view {
+            View::Dashboard => self.dash_key(k),
             View::Chat => self.chat_key(k),
             View::Board => self.board_key(k),
             View::Runs => self.runs_key(k),
-            View::Context => self.context_key(k),
-            View::Setup => self.setup_key(k),
+            View::Settings => self.setup_key(k),
+        }
+    }
+
+    /// Text pasted into the terminal (bracketed paste).
+    pub fn on_paste(&mut self, text: &str) {
+        self.flash = None;
+        if self.palette.is_some() {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                self.palette_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            return;
+        }
+        match self.view {
+            View::Chat if !self.chat.confirm_interrupt => self.chat_paste(text),
+            _ => {
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    self.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                }
+            }
         }
     }
 
     /// True while a prompt, menu or confirmation owns the keys.
-    fn modal(&self) -> bool {
+    pub(super) fn modal(&self) -> bool {
+        if self.panel_open && self.panel_focus {
+            return false;
+        }
         match self.view {
             View::Chat => self.chat.confirm_interrupt,
             View::Board => self.board.modal(),
-            View::Setup => self.setup.modal(),
-            _ => false,
+            View::Settings => self.setup.modal(),
+            View::Dashboard => self.dash.searching,
+            View::Runs => false,
         }
     }
 
@@ -433,161 +588,209 @@ impl App {
 
     pub(super) fn switch(&mut self, v: View) {
         self.view = v;
+        self.panel_focus = false;
+        self.ribbon = match v {
+            View::Board => Ribbon::Tasks,
+            View::Settings => Ribbon::Settings,
+            _ => Ribbon::Home,
+        };
         match v {
+            View::Dashboard => self.dash.refresh(&self.registry, &self.ws, self.signed_in),
             View::Board => self.board.refresh(&self.ws),
             View::Runs => self.runs.refresh(&self.ws),
-            View::Context => {
-                if self.context.result.is_none() || self.context.stale {
-                    self.request_context();
+            View::Settings => self.setup.refresh(&self.ws, &self.rl),
+            View::Chat => {}
+        }
+    }
+
+    /// Show a bottom-panel tab and give it the keys.
+    pub(super) fn show_panel(&mut self, p: Panel) {
+        self.panel = p;
+        self.panel_open = true;
+        self.panel_focus = true;
+        if p == Panel::Context && (self.context.result.is_none() || self.context.stale) {
+            self.request_context();
+        }
+    }
+
+    pub(super) fn run_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::Go(v) => self.switch(v),
+            Cmd::ShowPanel(p) => self.show_panel(p),
+            Cmd::TogglePanel => {
+                self.panel_open = !self.panel_open;
+                self.panel_focus = false;
+            }
+            Cmd::ToggleSidebar => self.sidebar = !self.sidebar,
+            Cmd::ToggleTheme => self.theme.toggle_mode(),
+            Cmd::ToggleModels => self.setup_toggle_models(),
+            Cmd::ReloadAll => self.reload(&Item::ALL),
+            Cmd::AddTask => {
+                self.switch(View::Board);
+                self.board_add_prompt();
+            }
+            Cmd::Task(act) => {
+                self.switch(View::Board);
+                match self.board_selected() {
+                    Some(id) => self.run_act(act, id),
+                    None => self.set_flash("Select a task first", true),
                 }
             }
-            View::Setup => self.setup.refresh(&self.ws, &self.rl),
-            View::Chat => {}
+            Cmd::Section(s) => {
+                self.switch(View::Settings);
+                self.select_section(s);
+            }
+            Cmd::Quit => self.quit = true,
+        }
+    }
+
+    fn panel_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => self.panel_focus = false,
+            KeyCode::Tab | KeyCode::Right => self.show_panel(step_panel(self.panel, 1)),
+            KeyCode::BackTab | KeyCode::Left => self.show_panel(step_panel(self.panel, -1)),
+            _ => match self.panel {
+                Panel::Context => self.context_key(k),
+                Panel::Logs => match k.code {
+                    KeyCode::Up => self.logs_up += 1,
+                    KeyCode::Down => self.logs_up = self.logs_up.saturating_sub(1),
+                    KeyCode::PageUp => self.logs_up += 5,
+                    KeyCode::PageDown => self.logs_up = self.logs_up.saturating_sub(5),
+                    KeyCode::End => self.logs_up = 0,
+                    _ => {}
+                },
+                Panel::History => match k.code {
+                    KeyCode::Up => self.history_up += 1,
+                    KeyCode::Down => self.history_up = self.history_up.saturating_sub(1),
+                    KeyCode::PageUp => self.history_up += 5,
+                    KeyCode::PageDown => self.history_up = self.history_up.saturating_sub(5),
+                    KeyCode::End => self.history_up = 0,
+                    _ => {}
+                },
+            },
+        }
+    }
+
+    // ------------------------------------------------------------ palette
+
+    fn open_palette(&mut self) {
+        self.palette = Some(Palette {
+            input: Input::default(),
+            sel: 0,
+        });
+    }
+
+    /// The commands the palette lists for `query`: every command of the registry whose label
+    /// contains it, models-only entries hidden while models are.
+    pub(super) fn palette_items(&self, query: &str) -> Vec<&'static super::commands::CmdDef> {
+        let q = query.to_lowercase();
+        let mut seen: Vec<Cmd> = Vec::new();
+        super::commands::CMDS
+            .iter()
+            .filter(|d| self.cmd_available(d.cmd))
+            .filter(|d| q.is_empty() || d.label.to_lowercase().contains(&q))
+            .filter(|d| {
+                let fresh = !seen.contains(&d.cmd);
+                seen.push(d.cmd);
+                fresh
+            })
+            .collect()
+    }
+
+    pub(super) fn cmd_available(&self, c: Cmd) -> bool {
+        match c {
+            Cmd::Section(Section::Models) => self.rl.setup.config.show_models(),
+            _ => true,
+        }
+    }
+
+    fn palette_key(&mut self, k: KeyEvent) {
+        let Some(q) = self.palette.as_ref().map(|p| p.input.text.clone()) else {
+            return;
+        };
+        let items = self.palette_items(&q);
+        let n = items.len();
+        let sel = self.palette.as_ref().map_or(0, |p| p.sel);
+        let chosen = items.get(sel).map(|d| d.cmd);
+        let Some(p) = &mut self.palette else {
+            return;
+        };
+        match k.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Enter => {
+                self.palette = None;
+                if let Some(c) = chosen {
+                    self.run_cmd(c);
+                }
+            }
+            _ => {
+                if p.input.edit(k) {
+                    p.sel = 0;
+                }
+            }
         }
     }
 
     // ------------------------------------------------------------ mouse
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        if self.palette.is_some() {
+            return;
+        }
         if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = m.kind {
-            if let Some((_, v)) = self
-                .tab_rects
+            if let Some((_, h)) = self
+                .hits
                 .iter()
                 .find(|(r, _)| contains(*r, m.column, m.row))
                 .copied()
             {
-                self.switch(v);
+                match h {
+                    Hit::Ribbon(r) => {
+                        self.ribbon = r;
+                        if r == Ribbon::Settings {
+                            self.switch(View::Settings);
+                        }
+                    }
+                    Hit::Cmd(c) => self.run_cmd(c),
+                    Hit::View(v) => self.switch(v),
+                    Hit::Panel(p) => self.show_panel(p),
+                    Hit::Task(id) => {
+                        self.switch(View::Board);
+                        self.board_select(id);
+                    }
+                }
                 return;
             }
         }
         match self.view {
+            View::Dashboard => self.dash_mouse(m),
             View::Board => self.board_mouse(m),
             View::Chat => self.chat_mouse(m),
             _ => {}
         }
     }
-
-    // ------------------------------------------------------------ drawing
-
-    pub fn draw(&mut self, f: &mut Frame) {
-        let banner = u16::from(self.signed_in == Some(false));
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(banner),
-            Constraint::Min(3),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(f.area());
-        self.draw_tabs(f, rows[0]);
-        if banner > 0 {
-            f.render_widget(
-                Paragraph::new(" Not signed in to Claude. Press S to sign in.").style(
-                    Style::default()
-                        .fg(Color::White)
-                        .bg(Color::Red)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                rows[1],
-            );
-        }
-        match self.view {
-            View::Chat => self.draw_chat(f, rows[2]),
-            View::Board => self.draw_board(f, rows[2]),
-            View::Runs => self.draw_runs(f, rows[2]),
-            View::Context => self.draw_context(f, rows[2]),
-            View::Setup => self.draw_setup(f, rows[2]),
-        }
-        self.draw_flash(f, rows[3]);
-        self.draw_status(f, rows[4]);
-    }
-
-    fn draw_tabs(&mut self, f: &mut Frame, area: Rect) {
-        self.tab_rects.clear();
-        let mut spans = Vec::new();
-        let mut x = area.x;
-        for (i, v) in View::ALL.iter().enumerate() {
-            let label = format!(" {} {} ", i + 1, v.title());
-            let w = label.chars().count() as u16;
-            self.tab_rects.push((Rect::new(x, area.y, w, 1), *v));
-            let style = if *v == self.view {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(label, style));
-            spans.push(Span::raw(" "));
-            x += w + 1;
-        }
-        spans.push(Span::styled(
-            "  F1-F5 / Alt+1-5 switch · Ctrl+Q quits",
-            Style::default().fg(Color::DarkGray),
-        ));
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn draw_flash(&self, f: &mut Frame, area: Rect) {
-        let (text, style) = if self.chat.confirm_interrupt && self.view == View::Chat {
-            (
-                "Interrupt the running turn? (y/n)".to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if let Some(fl) = &self.flash {
-            (
-                fl.text.clone(),
-                Style::default().fg(if fl.error { Color::Red } else { Color::Green }),
-            )
-        } else {
-            (String::new(), Style::default())
-        };
-        f.render_widget(Paragraph::new(format!(" {text}")).style(style), area);
-    }
-
-    fn draw_status(&self, f: &mut Frame, area: Rect) {
-        let auth = match self.signed_in {
-            Some(true) => "signed in",
-            Some(false) => "NOT signed in",
-            None => "sign-in ?",
-        };
-        let reload = if self.pending_reload.is_empty() {
-            "reload: ok".to_string()
-        } else {
-            format!(
-                "reload pending: {}",
-                self.pending_reload
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        };
-        let text = format!(
-            " model {} | {} | ${:.2} | advice {} | {} | watch on, {}",
-            self.chat.model_label(self.rl.setup.config.show_models()),
-            self.chat.context_label(),
-            self.chat.cost,
-            self.chat.hint_count,
-            auth,
-            reload
-        );
-        f.render_widget(
-            Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Gray)),
-            area,
-        );
-    }
 }
 
-/// The view a function key (or Alt+number, or a bare number outside the chat) selects.
-fn view_for_key(k: KeyEvent, bare_digits: bool) -> Option<View> {
+fn step_panel(p: Panel, d: i32) -> Panel {
+    let i = Panel::ALL.iter().position(|x| *x == p).unwrap_or(0) as i32;
+    Panel::ALL[(i + d).rem_euclid(Panel::ALL.len() as i32) as usize]
+}
+
+/// The command a function key (or Alt+number, or a bare number outside the chat) stands for.
+fn global_cmd(k: KeyEvent, bare_digits: bool) -> Option<Cmd> {
     let by_digit = |c: char| {
         c.to_digit(10)
             .filter(|d| (1..=5).contains(d))
-            .map(|d| View::ALL[d as usize - 1])
+            .map(|d| Cmd::Go(View::ALL[d as usize - 1]))
     };
     match k.code {
-        KeyCode::F(n) if (1..=5).contains(&n) => Some(View::ALL[n as usize - 1]),
+        KeyCode::F(n) if (1..=5).contains(&n) => Some(Cmd::Go(View::ALL[n as usize - 1])),
+        KeyCode::F(6) => Some(Cmd::ShowPanel(Panel::Context)),
+        KeyCode::F(7) => Some(Cmd::ShowPanel(Panel::Logs)),
+        KeyCode::F(8) => Some(Cmd::ShowPanel(Panel::History)),
+        KeyCode::F(12) => Some(Cmd::TogglePanel),
         KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::ALT) => by_digit(c),
         KeyCode::Char(c) if bare_digits && k.modifiers.is_empty() => by_digit(c),
         _ => None,

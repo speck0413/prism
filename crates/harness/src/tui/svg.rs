@@ -7,8 +7,11 @@ use std::path::PathBuf;
 
 const CW: f32 = 8.4;
 const CH: f32 = 18.0;
-const BG: &str = "#1e1e1e";
-const FG: &str = "#d4d4d4";
+const BG: &str = "#14161a";
+const FG: &str = "#e6e9ef";
+/// The terminal background and text of the light screenshots (PRISM's surface-app and text).
+const LIGHT_BG: &str = "#f3f4f7";
+const LIGHT_FG: &str = "#1b1f27";
 
 fn hex(c: Color, default: &str) -> String {
     match c {
@@ -30,7 +33,32 @@ fn hex(c: Color, default: &str) -> String {
         Color::LightCyan => "#29b8db".into(),
         Color::White => "#ffffff".into(),
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-        Color::Indexed(i) => format!("#{i:02x}{i:02x}{i:02x}"),
+        Color::Indexed(i) => xterm(i),
+    }
+}
+
+/// The xterm-256 palette entry `i` as `#rrggbb`.
+fn xterm(i: u8) -> String {
+    const BASE: [&str; 16] = [
+        "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5",
+        "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff",
+    ];
+    match i {
+        0..=15 => BASE[i as usize].into(),
+        16..=231 => {
+            let n = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            format!(
+                "#{:02x}{:02x}{:02x}",
+                level(n / 36),
+                level(n / 6 % 6),
+                level(n % 6)
+            )
+        }
+        _ => {
+            let g = 8 + (i - 232) * 10;
+            format!("#{g:02x}{g:02x}{g:02x}")
+        }
     }
 }
 
@@ -40,11 +68,16 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The SVG text of `buf`.
+/// The SVG text of `buf` on the dark terminal background.
 pub fn render(buf: &Buffer) -> String {
+    render_on(buf, BG, FG)
+}
+
+/// The SVG text of `buf` on a terminal whose own background is `bg` and text colour `fg`.
+pub fn render_on(buf: &Buffer, bg_default: &str, fg_default: &str) -> String {
     let (w, h) = (buf.area.width as usize, buf.area.height as usize);
     let mut out = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" font-family=\"DejaVu Sans Mono, Menlo, Consolas, monospace\" font-size=\"14\">\n<rect width=\"100%\" height=\"100%\" fill=\"{BG}\"/>\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" font-family=\"DejaVu Sans Mono, Menlo, Consolas, monospace\" font-size=\"14\">\n<rect width=\"100%\" height=\"100%\" fill=\"{bg_default}\"/>\n",
         (w as f32 * CW).ceil() + 8.0,
         (h as f32 * CH).ceil() + 8.0
     );
@@ -53,13 +86,13 @@ pub fn render(buf: &Buffer) -> String {
         // Background rectangles for runs of one colour.
         let mut x = 0;
         while x < w {
-            let (fg, bg) = colors(&row[x]);
+            let (fg, bg) = colors(&row[x], bg_default, fg_default);
             let _ = fg;
             let mut end = x + 1;
-            while end < w && colors(&row[end]).1 == bg {
+            while end < w && colors(&row[end], bg_default, fg_default).1 == bg {
                 end += 1;
             }
-            if bg != BG {
+            if bg != bg_default {
                 out.push_str(&format!(
                     "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{CH}\" fill=\"{bg}\"/>\n",
                     4.0 + x as f32 * CW,
@@ -72,10 +105,15 @@ pub fn render(buf: &Buffer) -> String {
         // Text runs of one style.
         let mut x = 0;
         while x < w {
-            let style = (colors(&row[x]).0, row[x].modifier);
+            let style = (colors(&row[x], bg_default, fg_default).0, row[x].modifier);
             let mut end = x;
             let mut text = String::new();
-            while end < w && (colors(&row[end]).0, row[end].modifier) == style {
+            while end < w
+                && (
+                    colors(&row[end], bg_default, fg_default).0,
+                    row[end].modifier,
+                ) == style
+            {
                 text.push_str(row[end].symbol());
                 end += 1;
             }
@@ -85,6 +123,14 @@ pub fn render(buf: &Buffer) -> String {
                 } else {
                     ""
                 };
+                let weight = format!(
+                    "{weight}{}",
+                    if style.1.contains(Modifier::UNDERLINED) {
+                        " text-decoration=\"underline\""
+                    } else {
+                        ""
+                    }
+                );
                 let dim = if style.1.contains(Modifier::DIM) {
                     " opacity=\"0.6\""
                 } else {
@@ -107,15 +153,15 @@ pub fn render(buf: &Buffer) -> String {
 }
 
 /// (foreground, background) of a cell, with reversed video applied.
-fn colors(cell: &ratatui::buffer::Cell) -> (String, String) {
-    let (mut fg, mut bg) = (hex(cell.fg, FG), hex(cell.bg, BG));
+fn colors(cell: &ratatui::buffer::Cell, bg_default: &str, fg_default: &str) -> (String, String) {
+    let (mut fg, mut bg) = (hex(cell.fg, fg_default), hex(cell.bg, bg_default));
     if cell.modifier.contains(Modifier::REVERSED) {
         std::mem::swap(&mut fg, &mut bg);
         if cell.bg == Color::Reset {
-            fg = BG.into();
+            fg = bg_default.into();
         }
         if cell.fg == Color::Reset {
-            bg = FG.into();
+            bg = fg_default.into();
         }
     }
     (fg, bg)
@@ -127,6 +173,17 @@ pub fn dir() -> PathBuf {
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tui-shots"),
         PathBuf::from,
     )
+}
+
+/// Write `buf` as `<dir>/<name>.svg` on the light terminal background.
+pub fn write_light(name: &str, buf: &Buffer) {
+    let dir = dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.svg")),
+        render_on(buf, LIGHT_BG, LIGHT_FG),
+    )
+    .unwrap();
 }
 
 /// Write `buf` as `<dir>/<name>.svg`.
@@ -148,7 +205,7 @@ mod tests {
         b.set_string(1, 0, "a<b", Style::default().fg(Color::Green));
         b.set_string(0, 1, "x", Style::default().bg(Color::Red));
         let svg = render(&b);
-        assert!(svg.contains("#1e1e1e"), "{svg}");
+        assert!(svg.contains("#14161a"), "{svg}");
         assert!(svg.contains("a&lt;b") && svg.contains("#0dbc79"), "{svg}");
         assert!(svg.contains("fill=\"#cd3131\""), "{svg}");
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));

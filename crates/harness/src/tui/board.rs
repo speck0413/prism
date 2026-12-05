@@ -3,25 +3,26 @@
 //! retry, run now and the check log.
 
 use super::app::App;
-use super::widgets::{centered, contains, trunc, wrap, Input};
+use super::theme::{Look, Theme, Tok};
+use super::widgets::{centered, contains, pad, trunc, wrap, Input};
+use super::words::{kind_word, plain_state, task_ref};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use harness_core::board::{self, Board, Card, Color as CardColor, Status};
+use harness_core::board::{self, Board, Card, Status};
 use harness_core::conversation::{self, Turn};
 use harness_core::ext::Extensions;
 use harness_core::thread::{self, Delivery, Entry, Kind};
 use harness_core::workspace::Workspace;
 use harness_core::{actions, tasks};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-const MIN_COLUMN: u16 = 18;
-const CARD_ROWS: u16 = 5;
+const MIN_COLUMN: u16 = 26;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Act {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Act {
     Conversation,
     Feedback,
     History,
@@ -54,6 +55,7 @@ struct Menu {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
+    Add,
     Feedback,
     Move,
     Reject,
@@ -113,6 +115,25 @@ impl BoardState {
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.state.clone())
+    }
+
+    pub fn snapshot(&self) -> Option<&Board> {
+        self.board.as_ref()
+    }
+
+    /// The task the cursor is on.
+    pub fn current(&self) -> Option<u32> {
+        self.cur_id
+    }
+
+    /// (tasks done, tasks in all).
+    pub fn progress(&self) -> (usize, usize) {
+        self.board.as_ref().map_or((0, 0), |b| {
+            (
+                b.cards.iter().filter(|c| c.status == Status::Done).count(),
+                b.cards.len(),
+            )
+        })
     }
 
     pub fn refresh(&mut self, ws: &Workspace) {
@@ -213,22 +234,26 @@ impl BoardState {
     }
 }
 
-fn status_word(c: &Card) -> &'static str {
+/// How a card looks: waiting for the person is "Needs you", the rest follows the owner's
+/// colours (done green, in progress yellow, failed red, queued grey).
+pub(super) fn card_look(c: &Card) -> Look {
     match c.status {
-        Status::Done => "done",
-        Status::InProgress => "in progress",
-        Status::Failed if c.state == tasks::BLOCKED => "blocked",
-        Status::Failed => "failed",
-        Status::Queued => "queued",
+        Status::Done => Look::Done,
+        Status::InProgress if c.waiting_for_human => Look::NeedsYou,
+        Status::InProgress => Look::Running,
+        Status::Failed => Look::Failed,
+        Status::Queued => Look::Idle,
     }
 }
 
-fn card_color(c: CardColor) -> Color {
-    match c {
-        CardColor::Green => Color::Green,
-        CardColor::Yellow => Color::Yellow,
-        CardColor::Red => Color::Red,
-        CardColor::Grey => Color::Gray,
+fn status_word(c: &Card) -> &'static str {
+    match card_look(c) {
+        Look::NeedsYou => "Needs you",
+        Look::Done => "Done",
+        Look::Running => "In progress",
+        Look::Failed if c.state == tasks::BLOCKED => "Blocked",
+        Look::Failed => "Failed",
+        Look::Idle => "Queued",
     }
 }
 
@@ -255,6 +280,57 @@ impl App {
             KeyCode::Char('r') => self.board.refresh(&self.ws),
             _ => {}
         }
+    }
+
+    pub(super) fn board_selected(&self) -> Option<u32> {
+        self.board.selected()
+    }
+
+    /// Put the cursor on a task (the sidebar and the dashboard use this).
+    pub(super) fn board_select(&mut self, id: u32) {
+        self.board.cur_id = Some(id);
+        self.board.relocate();
+    }
+
+    pub(super) fn board_add_prompt(&mut self) {
+        self.prompt(PromptKind::Add, 0);
+    }
+
+    /// Tasks that wait for the person.
+    pub(super) fn waiting_count(&self) -> usize {
+        self.board.board.as_ref().map_or(0, |b| {
+            b.cards
+                .iter()
+                .filter(|c| c.waiting_for_human && c.status != Status::Done)
+                .count()
+        })
+    }
+
+    /// `#1 Login` for the title line of an overlay.
+    fn task_label(&self, id: u32) -> String {
+        let title = self
+            .board
+            .board
+            .as_ref()
+            .and_then(|b| b.cards.iter().find(|c| c.id == id))
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        format!("{} {}", task_ref(id), title).trim().to_string()
+    }
+
+    /// The state id for what the person typed: an id, or a plain name such as "To do".
+    fn state_id(&self, typed: &str) -> String {
+        let typed = typed.trim();
+        self.board
+            .board
+            .as_ref()
+            .and_then(|b| {
+                b.columns.iter().find(|c| {
+                    c.id.eq_ignore_ascii_case(typed)
+                        || plain_state(&c.id).eq_ignore_ascii_case(typed)
+                })
+            })
+            .map_or_else(|| typed.to_string(), |c| c.id.clone())
     }
 
     fn open_menu(&mut self) {
@@ -334,7 +410,7 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
-    fn run_act(&mut self, act: Act, id: u32) {
+    pub(super) fn run_act(&mut self, act: Act, id: u32) {
         let result: anyhow::Result<()> = (|| {
             match act {
                 Act::Conversation => {
@@ -360,16 +436,22 @@ impl App {
                 }
                 Act::Approve => {
                     let t = actions::approve(&self.ws, &self.ext(), id, "")?;
-                    self.set_flash(format!("task {id:04} approved: now {}", t.state), false);
+                    self.set_flash(
+                        format!("{} approved: now {}", task_ref(id), plain_state(&t.state)),
+                        false,
+                    );
                 }
                 Act::Retry => {
                     let t = actions::retry(&self.ws, &self.ext(), id, "")?;
-                    self.set_flash(format!("task {id:04} retried: now {}", t.state), false);
+                    self.set_flash(
+                        format!("{} retried: now {}", task_ref(id), plain_state(&t.state)),
+                        false,
+                    );
                 }
                 Act::RunNow => {
                     let log = actions::run_now(&self.ws, &actions::harness_exe(), id)?;
                     self.set_flash(
-                        format!("task {id:04} is running; log {}", log.display()),
+                        format!("{} is running; log {}", task_ref(id), log.display()),
                         false,
                     );
                 }
@@ -377,12 +459,12 @@ impl App {
                     Some(path) => {
                         let text = std::fs::read_to_string(&path)?;
                         self.board.overlay = Some(Overlay::Text {
-                            title: format!("Check log of task {id:04}: {}", path.display()),
+                            title: format!("Check log of {}: {}", task_ref(id), path.display()),
                             lines: text.lines().map(String::from).collect(),
                             up: 0,
                         });
                     }
-                    None => self.set_flash(format!("no check log for task {id:04} yet"), true),
+                    None => self.set_flash(format!("no check log for {} yet", task_ref(id)), true),
                 },
             }
             Ok(())
@@ -407,16 +489,18 @@ impl App {
         let r: anyhow::Result<String> = match kind {
             PromptKind::Feedback => actions::note(&self.ws, id, text).map(|d| match d {
                 Delivery::Session(s) => {
-                    format!("task {id:04}: feedback delivered to live session {s}")
+                    format!("{}: feedback delivered to live session {s}", task_ref(id))
                 }
                 Delivery::Pending => {
-                    format!("task {id:04}: feedback queued for the next run")
+                    format!("{}: feedback queued for the next run", task_ref(id))
                 }
             }),
-            PromptKind::Move => actions::move_to(&self.ws, &ext, id, text, "")
-                .map(|t| format!("task {id:04} moved to {}", t.state)),
+            PromptKind::Add => tasks::add(&self.ws, text, "", "standard")
+                .map(|t| format!("added {} {}", task_ref(t.id), t.title)),
+            PromptKind::Move => actions::move_to(&self.ws, &ext, id, &self.state_id(text), "")
+                .map(|t| format!("{} moved to {}", task_ref(id), plain_state(&t.state))),
             PromptKind::Reject => actions::reject(&self.ws, &ext, id, text)
-                .map(|t| format!("task {id:04} rejected: now {}", t.state)),
+                .map(|t| format!("{} rejected: now {}", task_ref(id), plain_state(&t.state))),
         };
         match r {
             Ok(m) => self.set_flash(m, false),
@@ -500,131 +584,212 @@ impl App {
         if self.board.overlay.is_some() {
             return self.draw_overlay(f, area);
         }
+        let th = self.theme;
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
         let body = rows[0];
         let show_models = self.rl.setup.config.show_models();
         let b = &mut self.board;
         let Some(board) = b.board.clone() else {
             let msg = b.error.clone().unwrap_or_else(|| "loading…".into());
-            f.render_widget(Paragraph::new(msg), body);
+            f.render_widget(Paragraph::new(format!(" {msg}")).style(th.dim()), body);
             return;
         };
         let n = board.columns.len();
-        let visible = ((body.width / MIN_COLUMN) as usize).clamp(1, n.max(1));
-        if b.col < b.offset {
-            b.offset = b.col;
+        let counts: Vec<usize> = board
+            .columns
+            .iter()
+            .map(|c| board.cards.iter().filter(|k| k.state == c.id).count())
+            .collect();
+        let names: Vec<String> = board.columns.iter().map(|c| plain_state(&c.id)).collect();
+        // An empty column is only its name and count; the others share what is left.
+        let min_w = |ci: usize| -> usize {
+            if counts[ci] == 0 {
+                names[ci].chars().count() + 4
+            } else {
+                MIN_COLUMN as usize
+            }
+        };
+        let window = |offset: usize| -> (usize, usize) {
+            let (mut last, mut sum) = (offset, 0);
+            for ci in offset..n {
+                let need = min_w(ci) + usize::from(ci > offset);
+                if ci > offset && sum + need > body.width as usize {
+                    break;
+                }
+                sum += need;
+                last = ci;
+            }
+            (last, sum)
+        };
+        b.offset = b.offset.min(b.col).min(n.saturating_sub(1));
+        while window(b.offset).0 < b.col {
+            b.offset += 1;
         }
-        if b.col >= b.offset + visible {
-            b.offset = b.col + 1 - visible;
-        }
-        b.offset = b.offset.min(n.saturating_sub(visible));
-        let cols =
-            Layout::horizontal(vec![Constraint::Ratio(1, visible as u32); visible]).split(body);
-        for (slot, ci) in (b.offset..(b.offset + visible).min(n)).enumerate() {
-            let column = &board.columns[ci];
+        let (last, used) = window(b.offset);
+        let filled: Vec<usize> = (b.offset..=last).filter(|ci| counts[*ci] > 0).collect();
+        let extra = (body.width as usize).saturating_sub(used);
+        let mut x = body.x;
+        for ci in b.offset..=last.min(n.saturating_sub(1)) {
+            let mut w = min_w(ci);
+            if let Some(pos) = filled.iter().position(|c| *c == ci) {
+                w += extra / filled.len();
+                if pos == filled.len() - 1 {
+                    w += extra % filled.len();
+                }
+            }
+            let w = w.min((body.x + body.width).saturating_sub(x) as usize) as u16;
+            if w == 0 {
+                break;
+            }
+            let here = ci == b.col;
+            let head = format!("{} {}", names[ci], counts[ci]);
+            let head_style = if here {
+                th.bold(Tok::Accent).add_modifier(Modifier::UNDERLINED)
+            } else if counts[ci] == 0 {
+                th.dim()
+            } else {
+                th.bold(Tok::Text)
+            };
+            f.render_widget(
+                Paragraph::new(trunc(&head, w as usize)).style(head_style),
+                Rect::new(x, body.y, w, 1),
+            );
             let cards: Vec<&Card> = board
                 .cards
                 .iter()
-                .filter(|k| k.state == column.id)
+                .filter(|k| k.state == board.columns[ci].id)
                 .collect();
-            let here = ci == b.col;
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(if here {
-                    Style::default().fg(Color::White)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                })
-                .title(format!(" {} ({}) ", column.id, cards.len()));
-            let inner = block.inner(cols[slot]);
-            f.render_widget(block, cols[slot]);
-            let fit = (inner.height / CARD_ROWS).max(1) as usize;
-            let skip = if here {
-                b.row.saturating_sub(fit - 1)
-            } else {
-                0
-            };
-            for (i, card) in cards.iter().skip(skip).take(fit).enumerate() {
-                let r = Rect::new(
-                    inner.x,
-                    inner.y + i as u16 * CARD_ROWS,
-                    inner.width,
-                    (CARD_ROWS - 1).min(inner.height.saturating_sub(i as u16 * CARD_ROWS)),
-                );
+            let avail = body.height.saturating_sub(1);
+            let heights: Vec<u16> = cards
+                .iter()
+                .map(|c| card_lines(c, w as usize, false, show_models, &th).len() as u16)
+                .collect();
+            // Scroll so that the selected card is the last one that has to fit.
+            let mut skip = 0;
+            if here {
+                while skip < b.row.min(cards.len().saturating_sub(1))
+                    && heights[skip..=b.row.min(cards.len() - 1)]
+                        .iter()
+                        .sum::<u16>()
+                        > avail
+                {
+                    skip += 1;
+                }
+            }
+            let mut y = body.y + 1;
+            for (card, h) in cards.iter().zip(&heights).skip(skip) {
+                if y + h > body.y + body.height {
+                    break;
+                }
                 let selected = here && b.cur_id == Some(card.id);
-                draw_card(f, r, card, selected, show_models);
+                let r = Rect::new(x, y, w, *h);
+                let lines = card_lines(card, w as usize, selected, show_models, &th);
+                let style = if selected {
+                    Style::default().bg(th.c(Tok::Selected))
+                } else {
+                    Style::default()
+                };
+                f.render_widget(Paragraph::new(lines).style(style), r);
                 b.hits.push((r, card.id));
+                y += h;
+            }
+            x += w;
+            if ci < last {
+                for yy in body.y..body.y + body.height {
+                    f.render_widget(
+                        Paragraph::new("│").style(th.fg(Tok::Hairline)),
+                        Rect::new(x, yy, 1, 1),
+                    );
+                }
+                x += 1;
             }
         }
         let help = format!(
-            " ←→ column  ↑↓ card  Enter or right-click: menu  r refresh · columns {}-{} of {n}",
+            " ←→ column  ↑↓ task  Enter or right-click: menu  r refresh · columns {}-{} of {n}",
             b.offset + 1,
-            (b.offset + visible).min(n)
+            last + 1
         );
-        f.render_widget(
-            Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
-            rows[1],
-        );
+        f.render_widget(Paragraph::new(help).style(th.dim()), rows[1]);
         self.draw_menu(f, body);
     }
 
     fn draw_menu(&mut self, f: &mut Frame, body: Rect) {
+        let th = self.theme;
+        let Some(task) = self.board.menu.as_ref().map(|m| m.task) else {
+            return;
+        };
+        let title = self.task_label(task);
         let Some(m) = &mut self.board.menu else {
             return;
         };
-        let area = centered(body, 30, MENU.len() as u16 + 2);
+        let area = centered(body, 32, MENU.len() as u16 + 2);
         f.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Task {:04} ", m.task));
+            .border_style(th.fg(Tok::Hairline))
+            .title(format!(" {} ", trunc(&title, 26)))
+            .title_style(th.bold(Tok::Text));
         let inner = block.inner(area);
         f.render_widget(block, area);
         m.area = area;
         m.items.clear();
         for (i, (label, _)) in MENU.iter().enumerate() {
             let r = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
-            let style = if i == m.sel {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
+            let style = if i == m.sel { th.selected() } else { th.text() };
             f.render_widget(Paragraph::new(format!(" {label}")).style(style), r);
             m.items.push(r);
         }
     }
 
     fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
+        let th = self.theme;
         let show_models = self.rl.setup.config.show_models();
+        let label_of = |id: u32, app: &App| app.task_label(id);
+        let prompt_title = match &self.board.overlay {
+            Some(Overlay::Prompt { kind, task, .. }) => Some(match kind {
+                PromptKind::Add => "Add a task: say what it should do".to_string(),
+                PromptKind::Feedback => format!("Feedback for {}", label_of(*task, self)),
+                PromptKind::Move => format!("Move {} to", label_of(*task, self)),
+                PromptKind::Reject => format!("Reject {}: say why", label_of(*task, self)),
+            }),
+            _ => None,
+        };
+        let conv_label = match &self.board.overlay {
+            Some(Overlay::Conversation { task, .. } | Overlay::Thread { task, .. }) => {
+                label_of(*task, self)
+            }
+            _ => String::new(),
+        };
+        let states: Vec<String> = self
+            .board
+            .board
+            .as_ref()
+            .map(|b| b.columns.iter().map(|c| plain_state(&c.id)).collect())
+            .unwrap_or_default();
         let Some(ov) = &mut self.board.overlay else {
             return;
         };
         let w = area.width as usize;
         let (title, lines, footer): (String, Vec<Line>, &str) = match ov {
-            Overlay::Prompt { kind, task, input } => {
-                let title = match kind {
-                    PromptKind::Feedback => format!("Feedback for task {task:04}"),
-                    PromptKind::Move => format!("Move task {task:04} to"),
-                    PromptKind::Reject => format!("Reject task {task:04}: say why"),
-                };
-                let mut lines = vec![Line::from(format!("> {}", input.text))];
+            Overlay::Prompt { kind, input, .. } => {
+                let title = prompt_title.unwrap_or_default();
+                let mut lines = vec![Line::from(vec![
+                    Span::styled("› ", th.fg(Tok::Accent)),
+                    Span::styled(input.text.clone(), th.text()),
+                ])];
                 if *kind == PromptKind::Move {
-                    let states: Vec<String> = self
-                        .board
-                        .board
-                        .as_ref()
-                        .map(|b| b.columns.iter().map(|c| c.id.clone()).collect())
-                        .unwrap_or_default();
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
+                    lines.push(Line::styled(
                         format!("states: {}", states.join(", ")),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                        th.dim(),
+                    ));
                 }
                 let area = centered(area, area.width.min(80), lines.len() as u16 + 2);
                 f.render_widget(Clear, area);
                 let block = Block::default()
                     .borders(Borders::ALL)
-                    .title(format!(" {title} "));
+                    .border_style(th.fg(Tok::Hairline))
+                    .title(format!(" {title} "))
+                    .title_style(th.bold(Tok::Text));
                 let inner = block.inner(area);
                 f.render_widget(block, area);
                 f.render_widget(Paragraph::new(lines), inner);
@@ -632,40 +797,40 @@ impl App {
                 return;
             }
             Overlay::Conversation {
-                task,
                 turns,
                 open,
                 sel,
                 scroll,
+                ..
             } => {
                 let mut lines: Vec<Line> = Vec::new();
                 let mut header_at = Vec::new();
                 for (i, t) in turns.iter().enumerate() {
                     header_at.push(lines.len());
-                    lines.extend(turn_lines(t, open[i], i == *sel, w, show_models));
+                    lines.extend(turn_lines(t, open[i], i == *sel, w, show_models, &th));
                 }
                 if turns.is_empty() {
-                    lines.push(Line::from("no dispatches yet for this task"));
+                    lines.push(Line::styled(" no dispatches yet for this task", th.dim()));
                 }
                 let top = header_at.get(*sel).copied().unwrap_or(0) + *scroll;
-                let h = area.height.saturating_sub(2) as usize;
+                let h = area.height.saturating_sub(3) as usize;
                 let top = top.min(lines.len().saturating_sub(h.min(lines.len())));
                 let shown: Vec<Line> = lines.into_iter().skip(top).take(h).collect();
                 (
-                    format!("Conversation of task {task:04} ({} turns)", turns.len()),
+                    format!("Conversation of {conv_label} ({} turns)", turns.len()),
                     shown,
                     "↑↓ turn  Enter collapse/expand  PgUp/PgDn scroll  Esc back",
                 )
             }
-            Overlay::Thread { task, entries, up } => {
-                let all = thread_lines(entries, w);
-                let h = area.height.saturating_sub(2) as usize;
+            Overlay::Thread { entries, up, .. } => {
+                let all = thread_lines(entries, w, &th);
+                let h = area.height.saturating_sub(3) as usize;
                 *up = (*up).min(all.len().saturating_sub(h));
                 let end = all.len() - *up;
                 let start = end.saturating_sub(h);
                 (
                     format!(
-                        "Status & history of task {task:04} ({})",
+                        "Status and history of {conv_label} ({})",
                         if *up == 0 {
                             "following"
                         } else {
@@ -677,7 +842,7 @@ impl App {
                 )
             }
             Overlay::Text { title, lines, up } => {
-                let h = area.height.saturating_sub(2) as usize;
+                let h = area.height.saturating_sub(3) as usize;
                 let all: Vec<Line> = lines
                     .iter()
                     .flat_map(|l| wrap(l, w.max(1)))
@@ -695,19 +860,23 @@ impl App {
         };
         let rows = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(area);
         f.render_widget(
-            Paragraph::new(format!(" {title}"))
-                .style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
+            Paragraph::new(format!(" {title}")).style(th.bold(Tok::Text)),
             rows[0],
         );
-        f.render_widget(Paragraph::new(lines), rows[1]);
         f.render_widget(
-            Paragraph::new(format!(" {footer}")).style(Style::default().fg(Color::DarkGray)),
-            rows[2],
+            Paragraph::new("─".repeat(w)).style(th.fg(Tok::Hairline)),
+            rows[1],
+        );
+        f.render_widget(Paragraph::new(lines), rows[2]);
+        f.render_widget(
+            Paragraph::new(format!(" {footer}")).style(th.dim()),
+            rows[3],
         );
     }
 }
@@ -730,47 +899,91 @@ fn marks(c: &Card, show_models: bool) -> Vec<String> {
     out
 }
 
-fn draw_card(f: &mut Frame, r: Rect, c: &Card, selected: bool, show_models: bool) {
-    let color = card_color(c.color);
-    let w = r.width as usize;
-    let mut title_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-    if selected {
-        title_style = title_style.add_modifier(Modifier::REVERSED);
-    }
-    let dim = Style::default().fg(Color::DarkGray);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            trunc(&format!("{:04} {}", c.id, c.title), w),
-            title_style,
-        )),
-        Line::from(Span::styled(status_word(c), Style::default().fg(color))),
+/// A card is two or three dense lines: the edge, number and title; the status in its colour
+/// (and the reason when it needs you); the marks and small facts.
+fn card_lines(
+    c: &Card,
+    w: usize,
+    selected: bool,
+    show_models: bool,
+    th: &Theme,
+) -> Vec<Line<'static>> {
+    let look = card_look(c);
+    let bg = |s: Style| {
+        if selected {
+            s.bg(th.c(Tok::Selected))
+        } else {
+            s
+        }
+    };
+    let mut title = vec![
+        Span::styled("▌", bg(th.fg(look.edge()))),
+        Span::styled(
+            trunc(
+                &format!("{} {}", task_ref(c.id), c.title),
+                w.saturating_sub(1),
+            ),
+            bg(th.bold(Tok::Text)),
+        ),
     ];
-    let marks = marks(c, show_models);
-    for m in &marks {
-        lines.push(Line::from(Span::styled(
-            trunc(m, w),
-            Style::default().fg(Color::Magenta),
-        )));
+    if selected {
+        let used: usize = title.iter().map(|s| s.content.chars().count()).sum();
+        title.push(Span::styled(
+            " ".repeat(w.saturating_sub(used)),
+            bg(th.text()),
+        ));
     }
-    if c.waiting_for_human {
-        lines.push(Line::from(Span::styled(
-            "waiting for you",
-            Style::default().fg(Color::Yellow),
-        )));
-    } else if let (Some(a), true) = (&c.agent, marks.is_empty()) {
-        lines.push(Line::from(Span::styled(trunc(a, w), dim)));
+    // The step is the plain word of what it is doing; Needs you adds the reason.
+    let word = match look {
+        Look::Running => plain_state(&c.state),
+        Look::NeedsYou => format!("{} · {}", status_word(c), plain_state(&c.state)),
+        _ => status_word(c).to_string(),
+    };
+    let status = trunc(&format!("  {} {}", look.glyph(), word), w);
+    let mut lines = vec![
+        Line::from(title),
+        Line::from(Span::styled(
+            if selected { pad(&status, w) } else { status },
+            bg(th.bold(look.tok())),
+        )),
+    ];
+    let mut facts: Vec<(String, Tok)> = marks(c, show_models)
+        .into_iter()
+        .map(|m| (m, Tok::Usage))
+        .collect();
+    if let (Some(a), true) = (&c.agent, facts.is_empty()) {
+        facts.push((a.clone(), Tok::Secondary));
     }
-    let mut detail = Vec::new();
+    if let (Some(m), true) = (&c.model, show_models) {
+        facts.push((m.clone(), Tok::Secondary));
+    }
     if c.attempt > 0 {
-        detail.push(format!("try {}", c.attempt));
+        facts.push((format!("try {}", c.attempt), Tok::Secondary));
     }
     if c.cost_usd > 0.0 {
-        detail.push(format!("${:.2}", c.cost_usd));
+        facts.push((format!("${:.2}", c.cost_usd), Tok::Secondary));
     }
-    if !detail.is_empty() {
-        lines.push(Line::from(Span::styled(trunc(&detail.join(" "), w), dim)));
+    if !facts.is_empty() {
+        let mut spans = vec![Span::styled("  ", bg(th.dim()))];
+        let mut used = 2;
+        for (i, (t, tok)) in facts.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", bg(th.dim())));
+                used += 3;
+            }
+            let t = trunc(t, w.saturating_sub(used));
+            used += t.chars().count();
+            spans.push(Span::styled(t, bg(th.fg(*tok))));
+        }
+        if selected {
+            spans.push(Span::styled(
+                " ".repeat(w.saturating_sub(used)),
+                bg(th.dim()),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
-    f.render_widget(Paragraph::new(lines), r);
+    lines
 }
 
 fn turn_lines(
@@ -779,11 +992,12 @@ fn turn_lines(
     selected: bool,
     w: usize,
     show_models: bool,
+    th: &Theme,
 ) -> Vec<Line<'static>> {
     let head = format!(
-        "{} {}{} · {}{} · ${:.2} · {} in / {} out · {} tool call(s){}",
+        " {} {}{} · {}{} · ${:.2} · {} in / {} out · {} tool call(s){}",
         if open { "▾" } else { "▸" },
-        t.state.clone().unwrap_or_else(|| "-".into()),
+        t.state.as_deref().map_or("-".into(), plain_state),
         if t.attempt > 0 {
             format!(" #{}", t.attempt)
         } else {
@@ -801,27 +1015,24 @@ fn turn_lines(
         t.tools.len(),
         if t.is_error { " · ERROR" } else { "" }
     );
-    let mut style = Style::default().add_modifier(Modifier::BOLD);
-    if t.is_error {
-        style = style.fg(Color::Red);
-    }
+    let mut style = th.bold(if t.is_error { Tok::Error } else { Tok::Text });
     if selected {
-        style = style.add_modifier(Modifier::REVERSED);
+        style = style.bg(th.c(Tok::Selected));
     }
-    let mut out = vec![Line::from(Span::styled(trunc(&head, w), style))];
+    let mut out = vec![Line::from(Span::styled(pad(&trunc(&head, w), w), style))];
     if open {
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = th.dim();
         let mut push = |label: &str, text: &str, max: usize| {
-            let lines = wrap(text, w.saturating_sub(6).max(1));
+            let lines = wrap(text, w.saturating_sub(7).max(1));
             for (i, l) in lines.iter().take(max).enumerate() {
                 let tag = if i == 0 { label } else { "" };
                 out.push(Line::from(vec![
-                    Span::styled(format!("  {tag:<4} "), dim),
-                    Span::raw(l.clone()),
+                    Span::styled(format!("   {tag:<4} "), dim),
+                    Span::styled(l.clone(), th.text()),
                 ]));
             }
             if lines.len() > max {
-                out.push(Line::from(Span::styled("       …", dim)));
+                out.push(Line::from(Span::styled("        …", dim)));
             }
         };
         push("user", &t.user, 6);
@@ -843,45 +1054,69 @@ fn turn_lines(
     out
 }
 
-fn thread_lines(entries: &[Entry], w: usize) -> Vec<Line<'static>> {
+/// System-written text names workflow states by id ("redteam attempt 1"); say them in words.
+fn plainify(text: &str) -> String {
+    text.split(' ')
+        .map(|w| {
+            let bare = w.trim_matches(|c: char| !c.is_alphanumeric());
+            if matches!(bare, "red" | "green" | "redteam" | "review") {
+                w.replace(bare, &plain_state(bare))
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn thread_lines(entries: &[Entry], w: usize, th: &Theme) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for e in entries {
-        let kind = serde_json::to_value(e.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
         let time =
             e.ts.split('T')
                 .nth(1)
                 .map_or(e.ts.as_str(), |t| t.get(..8).unwrap_or(t));
         let passed = e.refs.get("passed").and_then(|p| p.as_bool());
-        let color = match e.kind {
-            Kind::HumanNote => Color::Cyan,
-            Kind::Error | Kind::Guard => Color::Red,
-            Kind::Check if passed == Some(false) => Color::Red,
-            Kind::Check => Color::Green,
-            Kind::Signal if e.ref_str("signal") == Some("done") => Color::Green,
-            Kind::Signal => Color::Red,
-            Kind::Transition => Color::Blue,
-            Kind::AttemptStarted => Color::Yellow,
-            _ => Color::Gray,
+        let tok = match e.kind {
+            Kind::HumanNote => Tok::Accent,
+            Kind::Error | Kind::Guard => Tok::Error,
+            Kind::Check if passed == Some(false) => Tok::Error,
+            Kind::Check => Tok::Ok,
+            Kind::Signal if e.ref_str("signal") == Some("done") => Tok::Ok,
+            Kind::Signal => Tok::Error,
+            Kind::Transition => Tok::Accent,
+            Kind::AttemptStarted => Tok::NeedsYou,
+            _ => Tok::Secondary,
         };
         out.push(Line::from(vec![
-            Span::styled(format!(" {time} "), Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                e.from.to_string(),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {kind}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(format!(" {time} "), th.dim()),
+            Span::styled(e.from.to_string(), th.bold(tok)),
+            Span::styled(format!("  {}", kind_word(e.kind)), th.dim()),
         ]));
-        for l in wrap(&e.text, w.saturating_sub(6).max(1)) {
-            if !(l.is_empty() && e.text.is_empty()) {
-                out.push(Line::from(format!("     {l}")));
+        // A move names its steps in plain words instead of the state ids.
+        let mut text = if e.kind == Kind::HumanNote {
+            e.text.clone()
+        } else {
+            plainify(&e.text)
+        };
+        if e.kind == Kind::Transition {
+            if let (Some(from), Some(to)) = (e.ref_str("from"), e.ref_str("to")) {
+                let moved = format!("{} → {}", plain_state(from), plain_state(to));
+                text = if text.is_empty() {
+                    moved
+                } else {
+                    format!("{moved}: {text}")
+                };
+            }
+        }
+        for l in wrap(&text, w.saturating_sub(6).max(1)) {
+            if !(l.is_empty() && text.is_empty()) {
+                out.push(Line::styled(format!("     {l}"), th.text()));
             }
         }
     }
     if out.is_empty() {
-        out.push(Line::from(" no entries yet"));
+        out.push(Line::styled(" no entries yet", th.dim()));
     }
     out
 }
