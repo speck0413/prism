@@ -295,7 +295,9 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         .iter()
         .filter(|r| r.ts.starts_with(&today))
         .map(|r| r.cost_usd)
-        .sum();
+        .sum::<f64>()
+        // An empty f64 sum is -0.0, which prints as "$-0.00"; adding 0.0 makes it +0.0.
+        + 0.0;
     let window = crate::config::Config::load(&ws)
         .map(|c| c.compaction.default_window)
         .unwrap_or(0)
@@ -607,6 +609,14 @@ mod tests {
         assert!((s.cost_today_usd - 0.75).abs() < 1e-9);
         assert_eq!(s.context_pct, Some(50));
         assert_eq!(s.last_activity.as_deref(), Some("2026-12-05T09:00:00.000Z"));
+    }
+
+    #[test]
+    fn a_fresh_workspace_costs_positive_zero_today() {
+        let (_d, _ws, e) = project();
+        let s = sum(&e);
+        assert_eq!(s.cost_today_usd, 0.0);
+        assert!(s.cost_today_usd.is_sign_positive(), "no \"$-0.00\"");
     }
 
     #[test]

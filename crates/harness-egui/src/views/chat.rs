@@ -1361,7 +1361,6 @@ fn chat_item(
             None
         }
         Item::Assistant { text, when } => {
-            let top = ui.cursor().min.y;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1384,25 +1383,17 @@ fn chat_item(
                 });
             });
             if task_button {
-                // Quiet: only while the pointer is on the reply (UI-01). The Tasks commands and
-                // /task do the same from the keyboard.
-                let block = Rect::from_min_max(
-                    Pos2::new(ui.max_rect().min.x, top),
-                    Pos2::new(ui.max_rect().max.x, ui.cursor().min.y + 28.0),
-                );
-                if ui.rect_contains_pointer(block) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        if quiet_button(ui, words::MAKE_TASK)
-                            .on_hover_text("Turn this conversation into tasks on the Board")
-                            .clicked()
-                        {
-                            *ask = Some(Ask::MakeTask);
-                        }
-                    });
-                } else {
-                    ui.add_space(28.0);
-                }
+                // Quiet but always there on the newest reply, so touch and keyboard users see it
+                // (UI-01). The Tasks commands and /task do the same from the command line.
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if quiet_button(ui, words::MAKE_TASK)
+                        .on_hover_text("Turn this conversation into tasks on the Board")
+                        .clicked()
+                    {
+                        *ask = Some(Ask::MakeTask);
+                    }
+                });
             }
             ui.add_space(6.0);
             None

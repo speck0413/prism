@@ -941,11 +941,8 @@ fn a_build_request_in_auto_is_offered_as_a_task() {
     let mut h = open_main(&env);
     router_says(&env, 1, "haiku", "ask");
     say(&mut h, "hello there");
-    // A plain answer carries no button until the pointer is on it (UI-01).
-    assert!(
-        !has(&h, "Make this a task"),
-        "no button under a plain answer"
-    );
+    // The newest reply always carries the quiet button (UI-01).
+    assert!(has(&h, "Make this a task"), "button under the newest reply");
     router_says(&env, 2, "sonnet", "build");
     type_into(&mut h, "Message", "add a login page");
     click(&mut h, "Send");
@@ -966,9 +963,7 @@ fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
     let mut h = open_main(&env);
     router_says(&env, 1, "haiku", "ask");
     say(&mut h, "how do we log in");
-    // The button shows while the pointer is on the reply.
-    h.get_by_label_contains("echo how do we log in").hover();
-    h.run_ok();
+    // The button is there without hovering.
     click(&mut h, "Make this a task");
     wait_until(&mut h, "planner finished", |h| {
         has(h, "Claude couldn't turn this into a task.")
