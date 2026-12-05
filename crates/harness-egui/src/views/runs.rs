@@ -1,11 +1,11 @@
-//! Runs: every model call the harness made for this folder, newest first, with totals by model.
+//! Runs: every model call the harness made for this folder, newest first, as a dense table
+//! (13 px cells, 34 px rows, hairlines), with totals by model when model choices are shown.
 
 use crate::app::{App, Problem};
 use crate::fmt;
-use crate::theme::{self, Width};
+use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
-use egui::{RichText, Ui};
-use egui_extras::{Column, TableBuilder};
+use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui};
 use harness_core::engine::DispatchRecord;
 use harness_core::stats::{self, GroupBy, Row};
 
@@ -49,6 +49,16 @@ impl RunsState {
     }
 }
 
+/// `4:33 PM`-style time of a record: the time today, the date and time otherwise (UTC).
+fn when(ts: &str, today: &str) -> String {
+    let (date, time) = (ts.get(..10).unwrap_or(ts), ts.get(11..16).unwrap_or(""));
+    if date == today {
+        time.to_string()
+    } else {
+        format!("{} {}", ts.get(5..10).unwrap_or(date), time)
+    }
+}
+
 impl App {
     fn refresh_runs(&mut self) {
         let Some(ws) = self.ws().cloned() else { return };
@@ -73,31 +83,36 @@ impl App {
             self.refresh_runs();
         }
         let t = *theme::current(ui.ctx());
-        heading(ui, "Dispatch runs");
         if self.runs.records.is_empty() {
-            help(
+            ui.add_space(ui.available_height() * 0.25);
+            empty_state(
                 ui,
-                "Nothing has run yet. Every call to Claude shows up here with what it cost.",
+                crate::icons::Icon::Runs,
+                "Nothing has run yet",
+                "Every call to Claude shows up here with what it cost.",
+                None,
             );
             return;
         }
+        let n = self.runs.records.len();
         ui.label(
-            RichText::new(format!("Total cost {}", fmt::usd(self.runs.total.cost_usd)))
-                .text_style(theme::h3()),
+            RichText::new(format!(
+                "Total {} · {n} run{}",
+                fmt::usd(self.runs.total.cost_usd),
+                if n == 1 { "" } else { "s" }
+            ))
+            .size(12.0)
+            .family(crate::fonts::semibold()),
         );
-        if self.show_models {
-            ui.horizontal_wrapped(|ui| {
-                for r in &self.runs.by_model {
-                    chip(
-                        ui,
-                        &format!("Total for {}: {}", r.key, fmt::usd(r.cost_usd)),
-                        &t.running,
-                    );
-                }
-            });
-        }
-        ui.add_space(theme::S3);
+        ui.add_space(4.0);
+        let today = harness_core::engine::now_iso()[..10].to_string();
+        let titles: std::collections::HashMap<u32, String> = self
+            .board
+            .data()
+            .map(|b| b.cards.iter().map(|c| (c.id, c.title.clone())).collect())
+            .unwrap_or_default();
         let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
+        let show_models = self.show_models;
         if class == Width::Phone {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -105,129 +120,148 @@ impl App {
                     for r in &rows {
                         card_frame(ui).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(
-                                    r.state.as_deref().or(r.agent.as_deref()).unwrap_or("chat"),
-                                )
-                                .text_style(theme::title())
-                                .strong(),
-                            );
+                            ui.label(RichText::new(step_of(r)).text_style(theme::label()));
                             ui.label(
                                 RichText::new(format!(
                                     "{} · {} · {}",
-                                    r.ts.get(..16).unwrap_or(&r.ts).replace('T', " "),
+                                    when(&r.ts, &today),
                                     fmt::duration_ms(r.duration_ms),
                                     fmt::usd(r.cost_usd)
                                 ))
-                                .text_style(theme::dense())
+                                .size(12.0)
                                 .color(t.text_secondary),
                             );
                         });
-                        ui.add_space(theme::S1);
+                        ui.add_space(4.0);
                     }
                 });
             return;
         }
-        let mut sort = None;
-        let show_models = self.show_models;
-        let mut table = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(false)
-            .column(Column::auto().at_least(130.0))
-            .column(Column::auto().at_least(60.0))
-            .column(Column::auto().at_least(110.0));
+        // Columns: (name, width or 0 = the rest, sort key, right aligned)
+        let mut cols: Vec<(&str, f32, Option<SortBy>, bool)> = vec![
+            ("When", 92.0, Some(SortBy::When), false),
+            ("Task", 0.0, None, false),
+            ("Step", 130.0, None, false),
+        ];
         if show_models {
-            table = table.column(Column::remainder().at_least(160.0));
+            cols.push(("Model", 150.0, Some(SortBy::Model), false));
         }
-        table
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(120.0))
-            .column(Column::auto().at_least(70.0))
-            .header(28.0, |mut h| {
-                let mut col = |h: &mut egui_extras::TableRow<'_, '_>,
-                               name: &str,
-                               by: Option<SortBy>,
-                               state: &RunsState| {
-                    h.col(|ui| match by {
-                        Some(by) => {
-                            let arrow = if state.sort == by {
-                                if state.ascending {
-                                    " ▲"
-                                } else {
-                                    " ▼"
-                                }
-                            } else {
-                                ""
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{name}{arrow}"))
-                                            .text_style(theme::label()),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Sort by this column")
-                                .clicked()
-                            {
-                                sort = Some(by);
-                            }
-                        }
-                        None => {
-                            ui.label(RichText::new(name).text_style(theme::label()));
-                        }
-                    });
-                };
-                col(&mut h, "When", Some(SortBy::When), &self.runs);
-                col(&mut h, "Task", None, &self.runs);
-                col(&mut h, "Step", None, &self.runs);
-                if show_models {
-                    col(&mut h, "Model", Some(SortBy::Model), &self.runs);
+        cols.push(("Took", 80.0, Some(SortBy::Duration), true));
+        cols.push(("Tokens in / out", 130.0, None, true));
+        cols.push(("Cost", 80.0, Some(SortBy::Cost), true));
+        let full = ui.available_width();
+        let fixed: f32 = cols.iter().map(|c| c.1).sum();
+        let rest = (full - fixed).max(140.0);
+        let widths: Vec<f32> = cols
+            .iter()
+            .map(|c| if c.1 == 0.0 { rest } else { c.1 })
+            .collect();
+        let mut sort = None;
+        // Header.
+        let (hrect, _) = ui.allocate_exact_size(egui::vec2(full, 30.0), Sense::hover());
+        let mut x = hrect.min.x;
+        for ((name, _, by, right), w) in cols.iter().zip(&widths) {
+            let cell = Rect::from_min_size(Pos2::new(x, hrect.min.y), egui::vec2(*w, 30.0))
+                .shrink2(egui::vec2(10.0, 0.0));
+            let arrow = by.filter(|b| *b == self.runs.sort).map_or("", |_| {
+                if self.runs.ascending {
+                    "  ↑"
+                } else {
+                    "  ↓"
                 }
-                col(&mut h, "Took", Some(SortBy::Duration), &self.runs);
-                col(&mut h, "Tokens in / out", None, &self.runs);
-                col(&mut h, "Cost", Some(SortBy::Cost), &self.runs);
-            })
-            .body(|body| {
-                body.rows(26.0, rows.len(), |mut row| {
-                    let r = &rows[row.index()];
-                    row.col(|ui| {
-                        ui.label(r.ts.get(..16).unwrap_or(&r.ts).replace('T', " "));
-                    });
-                    row.col(|ui| {
-                        ui.label(
-                            r.task
-                                .as_deref()
-                                .map_or("–".to_string(), |t| format!("#{t}")),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.label(r.state.as_deref().or(r.agent.as_deref()).unwrap_or("chat"));
-                    });
-                    if show_models {
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(&r.model).truncate());
-                        });
-                    }
-                    row.col(|ui| {
-                        ui.label(fmt::duration_ms(r.duration_ms));
-                    });
-                    row.col(|ui| {
-                        ui.label(format!(
-                            "{} / {}",
-                            fmt::thousands(r.input_tokens),
-                            fmt::thousands(r.output_tokens)
-                        ));
-                    });
-                    row.col(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(fmt::usd(r.cost_usd))
-                                    .text_style(egui::TextStyle::Monospace),
-                            );
-                        });
-                    });
+            });
+            let text = RichText::new(format!("{name}{arrow}"))
+                .size(12.0)
+                .family(crate::fonts::semibold())
+                .color(t.text_secondary);
+            let layout = if *right {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+            if by.is_some() {
+                let r = child.add(egui::Label::new(text).sense(Sense::click()));
+                let r = r.on_hover_text("Sort by this column");
+                let nm = format!("Sort by {name}");
+                r.widget_info(move || {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, nm.clone())
                 });
+                if r.clicked() {
+                    sort = *by;
+                }
+            } else {
+                child.label(text);
+            }
+            x += w;
+        }
+        ui.painter().hline(
+            hrect.x_range(),
+            hrect.max.y - 0.5,
+            egui::Stroke::new(1.0, t.border_strong),
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for r in &rows {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(full, 34.0), Sense::hover());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0, t.action_hover);
+                    }
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.max.y - 0.5,
+                        egui::Stroke::new(1.0, t.border_hairline),
+                    );
+                    let task = r
+                        .task
+                        .as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .map_or_else(
+                            || "–".to_string(),
+                            |id| match titles.get(&id) {
+                                Some(title) => format!("#{id} {title}"),
+                                None => format!("#{id}"),
+                            },
+                        );
+                    let mut cells: Vec<String> = vec![when(&r.ts, &today), task, step_of(r)];
+                    if show_models {
+                        cells.push(r.model.clone());
+                    }
+                    cells.push(fmt::duration_ms(r.duration_ms));
+                    cells.push(format!(
+                        "{} / {}",
+                        fmt::thousands(r.input_tokens),
+                        fmt::thousands(r.output_tokens)
+                    ));
+                    cells.push(fmt::usd(r.cost_usd));
+                    let mut x = rect.min.x;
+                    for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
+                        let cell =
+                            Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(*w, 34.0))
+                                .shrink2(egui::vec2(10.0, 0.0));
+                        let layout = if *right {
+                            Layout::right_to_left(Align::Center)
+                        } else {
+                            Layout::left_to_right(Align::Center)
+                        };
+                        let mut child =
+                            ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+                        child.add(
+                            egui::Label::new(RichText::new(text).text_style(theme::dense()))
+                                .truncate(),
+                        );
+                        x += w;
+                    }
+                }
+                if show_models && !self.runs.by_model.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Totals by model").text_style(theme::label()));
+                    ui.add_space(4.0);
+                    totals_table(ui, &self.runs.by_model, &t, full);
+                }
             });
         if let Some(by) = sort {
             if self.runs.sort == by {
@@ -237,5 +271,33 @@ impl App {
                 self.runs.ascending = false;
             }
         }
+    }
+}
+
+fn step_of(r: &DispatchRecord) -> String {
+    r.state
+        .as_deref()
+        .map(harness_core::board::stage_word)
+        .or_else(|| r.agent.clone())
+        .unwrap_or_else(|| "Chat".into())
+}
+
+fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
+    for r in rows {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(full, 34.0), Sense::hover());
+        ui.painter().hline(
+            rect.x_range(),
+            rect.max.y - 0.5,
+            egui::Stroke::new(1.0, t.border_hairline),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.label(
+            RichText::new(format!("Total for {}: {}", r.key, fmt::usd(r.cost_usd)))
+                .text_style(theme::dense()),
+        );
     }
 }

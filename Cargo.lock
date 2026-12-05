@@ -1702,10 +1702,12 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "harness-core",
+ "kurbo",
  "rfd",
  "serde_json",
  "tempfile",
  "toml 0.8.23",
+ "vello_cpu",
 ]
 
 [[package]]

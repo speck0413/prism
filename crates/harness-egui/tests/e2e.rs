@@ -13,25 +13,28 @@ fn welcome_to_open_folder_to_set_up() {
     env.sign_in();
     *env.pick.lock().unwrap() = Some(env.ws_root());
     let mut h = env.harness(env.config(false));
-    wait_until(&mut h, "welcome", |h| has(h, "Open folder"));
+    wait_until(&mut h, "welcome", |h| has(h, "Open folder…"));
     assert_eq!(h.state().stage_name(), "welcome");
-    shot(&mut h, "01-welcome");
+    // The welcome screen is inside the frame: tab row, ribbon and status bar are there.
+    assert!(has(&h, "Search commands"));
+    assert!(has(&h, "Open folder menu"));
+    shot_both(&mut h, "01-welcome");
 
-    click(&mut h, "Open folder");
+    click(&mut h, "Open folder…");
     wait_until(&mut h, "set-up offer", |h| has(h, "Set up this folder"));
     assert!(!env.ws_root().join(".harness").exists());
-    shot(&mut h, "02-open-folder-offers-set-up");
+    shot_both(&mut h, "02-open-folder-offers-set-up");
 
     click(&mut h, "Set up this folder");
     wait_until(&mut h, "main window", |h| h.state().stage_name() == "main");
     assert!(env.ws_root().join(".harness/harness.toml").is_file());
-    assert!(has(&h, "Task board") || has(&h, "Message"));
-    shot(&mut h, "03-set-up-done");
+    assert!(has(&h, "Message"));
+    shot_both(&mut h, "03-set-up-done");
 
-    // The folder is remembered for next time.
+    // The folder is remembered: the Dashboard shows it as a card next time.
     let mut h2 = env.harness(env.config(false));
-    wait_until(&mut h2, "welcome again", |h| {
-        h.query_by_label_contains("Open recent folder").is_some()
+    wait_until(&mut h2, "dashboard card", |h| {
+        h.state().dashboard_cards().iter().any(|(n, _)| n == "ws")
     });
 }
 
@@ -55,7 +58,7 @@ fn sign_in_opens_the_browser_page_and_finishes_when_the_cli_says_logged_in() {
     // The button works once the URL was read from the CLI's output.
     wait_until(&mut h, "url ready", |h| h.state().sign_in_url_ready());
     shot(&mut h, "11-sign-in-waiting");
-    click(&mut h, "Open sign-in page");
+    click(&mut h, "Open the sign-in page again");
     {
         let urls = env.seen.urls.lock().unwrap();
         assert_eq!(
@@ -88,7 +91,8 @@ fn a_pasted_code_goes_to_the_login_process() {
         has(h, "Sign in with your Claude account")
     });
     click(&mut h, "Sign in with your Claude account");
-    wait_until(&mut h, "waiting", |h| has(h, "Paste the code"));
+    wait_until(&mut h, "waiting", |h| has(h, "Paste a code instead"));
+    click(&mut h, "Paste a code instead");
     type_into(&mut h, "Sign-in code", "secret-code-123");
     shot(&mut h, "13-sign-in-paste-code");
     click(&mut h, "Send code");
@@ -133,7 +137,6 @@ fn open_main(env: &Env) -> egui_kittest::Harness<'static, harness_egui::App> {
 fn chat_queues_a_message_typed_while_the_agent_works() {
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Chat");
     assert!(std::process::Command::new("mkfifo")
         .arg(env.path("t/gate"))
         .status()
@@ -141,8 +144,10 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
         .success());
     type_into(&mut h, "Message", "slow");
     click(&mut h, "Send");
-    wait_until(&mut h, "tool card", |h| has(h, "Tool: Bash"));
+    wait_until(&mut h, "tool row", |h| has(h, "Bash: ls"));
+    // Stop lives in the status header while work runs.
     assert!(has(&h, "Stop"));
+    assert!(has(&h, "Working"));
     shot(&mut h, "20-chat-working");
 
     type_into(&mut h, "Message", "second");
@@ -171,22 +176,21 @@ fn chat_queues_a_message_typed_while_the_agent_works() {
         "{status}"
     );
     assert!(status.contains("1.0%"), "{status}");
-    shot(&mut h, "22-chat-answered");
+    shot_both(&mut h, "22-chat-answered");
 }
 
 #[test]
 fn stop_asks_before_it_interrupts() {
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Chat");
     type_into(&mut h, "Message", "slow");
     click(&mut h, "Send");
-    wait_until(&mut h, "working", |h| has(h, "Tool: Bash"));
+    wait_until(&mut h, "working", |h| has(h, "Bash: ls"));
     click(&mut h, "Stop");
-    wait_until(&mut h, "dialog", |h| has(h, "Stop the assistant?"));
+    wait_until(&mut h, "dialog", |h| has(h, "Stop Claude?"));
     shot(&mut h, "23-chat-stop-asks");
     click(&mut h, "Keep going");
-    wait_until(&mut h, "dialog closed", |h| !has(h, "Stop the assistant?"));
+    wait_until(&mut h, "dialog closed", |h| !has(h, "Stop Claude?"));
 }
 
 #[test]
@@ -197,13 +201,13 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
     tasks::add(&ws, "Login page", "Users can sign in.", "tdd").unwrap();
     click(&mut h, "Board");
     wait_until(&mut h, "queued card", |h| {
-        has(h, "Task 1: Login page, Queued")
+        has(h, "Task 1: Login page, Not started")
     });
     let card = h.state().painted_card(1).unwrap();
     assert_eq!(card.column, "todo");
-    assert_eq!(card.status_word, "Queued");
-    assert_eq!(card.border, theme::tokens(h.ctx.theme()).waiting.solid);
-    shot(&mut h, "30-board-queued");
+    assert_eq!(card.status_word, "Not started");
+    assert_eq!(card.border, theme::tokens(h.ctx.theme()).border_strong);
+    shot_both(&mut h, "30-board-queued");
 
     // The flow starts work on it: the file watcher feeds the board.
     tasks::set_state(&ws, 1, "red", "flow: start").unwrap();
@@ -216,12 +220,14 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
         serde_json::json!({"state":"red","attempt":1}),
     );
     wait_until(&mut h, "in progress", |h| {
-        has(h, "Task 1: Login page, In progress")
+        has(h, "Task 1: Login page, Writing tests")
     });
     let card = h.state().painted_card(1).unwrap();
     assert_eq!(card.column, "red");
+    // In progress is yellow (amber in dark): the needs_you token set is that amber.
     assert_eq!(card.border, theme::tokens(h.ctx.theme()).needs_you.solid);
-    shot(&mut h, "31-board-in-progress");
+    assert_eq!(card.status_word, "Writing tests");
+    shot_both(&mut h, "31-board-in-progress");
 
     // ... and finishes it.
     tasks::set_state(&ws, 1, "done", "flow: done").unwrap();
@@ -242,6 +248,17 @@ fn a_board_card_moves_columns_and_changes_colour_as_the_flow_advances() {
         h.state().painted_card(2).unwrap().border,
         theme::tokens(h.ctx.theme()).error.solid
     );
+    // Waiting for approval is Needs you: red, with a word that says so.
+    tasks::add(&ws, "Third", "", "tdd").unwrap();
+    tasks::set_state(&ws, 3, "approve", "ready").unwrap();
+    wait_until(&mut h, "approval", |h| {
+        has(h, "Task 3: Third, Needs you: approve")
+    });
+    assert_eq!(
+        h.state().painted_card(3).unwrap().border,
+        theme::tokens(h.ctx.theme()).error.solid
+    );
+    shot_both(&mut h, "33-board-needs-you");
 }
 
 #[test]
@@ -251,18 +268,21 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
     let mut h = open_main(&env);
     tasks::add(&ws, "Login page", "", "tdd").unwrap();
     click(&mut h, "Board");
-    wait_until(&mut h, "card", |h| has(h, "Task 1: Login page, Queued"));
-    h.get_by_label("Task 1: Login page, Queued")
-        .click_secondary();
-    h.run_ok();
+    wait_until(&mut h, "card", |h| {
+        has(h, "Task 1: Login page, Not started")
+    });
+    // Let the card finish sliding into place before aiming at it.
+    for _ in 0..40 {
+        h.step();
+    }
+    click_secondary(&mut h, "Task 1: Login page, Not started");
+    // Only what applies: a queued task has no Approve, Reject or Retry.
     for item in [
-        "View conversation",
-        "Give feedback",
-        "Status & history",
+        "Open details",
+        "Open conversation",
+        "Give feedback…",
+        "Status and history",
         "Move to…",
-        "Approve",
-        "Reject…",
-        "Retry",
         "Run now",
         "Open check log",
     ] {
@@ -272,8 +292,15 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
             "menu item {item}"
         );
     }
-    shot(&mut h, "40-card-menu");
-    click(&mut h, "Give feedback");
+    for item in ["Approve", "Reject…", "Retry"] {
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Button, item)
+                .is_none(),
+            "{item} should be hidden"
+        );
+    }
+    shot_both(&mut h, "40-card-menu");
+    click(&mut h, "Give feedback…");
     wait_until(&mut h, "dialog", |h| has(h, "Your feedback"));
     type_into(&mut h, "Your feedback", "keep it small");
     shot(&mut h, "41-feedback-dialog");
@@ -289,10 +316,8 @@ fn right_click_feedback_lands_in_the_thread_and_says_when_it_will_be_read() {
         "{entries:?}"
     );
     // The thread is a live message board.
-    h.get_by_label("Task 1: Login page, Queued")
-        .click_secondary();
-    h.run_ok();
-    click(&mut h, "Status & history");
+    click_secondary(&mut h, "Task 1: Login page, Not started");
+    click(&mut h, "Status and history");
     wait_until(&mut h, "history", |h| has(h, "keep it small"));
     thread::append(
         &ws,
@@ -327,18 +352,19 @@ fn the_context_panel_shows_the_session_numbers() {
         dispatch_line("claude-haiku-9-1", 0.01, None).replace("s-claude-haiku-9-1", "ctx1"),
     )
     .unwrap();
-    click(&mut h, "Context");
-    wait_until(&mut h, "numbers", |h| has(h, "3.0% used"));
-    assert!(has(&h, "6,000 / 200,000 tokens"));
-    assert!(has(&h, "Auto-compact at"));
-    assert!(has(&h, "Free space"));
-    // The model line appears only under Details, as Auto.
-    assert!(!has(&h, "Model: Auto (currently haiku)"));
-    click(&mut h, "Details");
-    wait_until(&mut h, "model line", |h| {
-        has(h, "Model: Auto (currently haiku)")
+    // Context use is a tab of the bottom panel, opened from the View ribbon.
+    click(&mut h, "View");
+    click(&mut h, "Context use");
+    wait_until(&mut h, "numbers", |h| {
+        h.query_by_label_contains("6,000 / 200,000 tokens (3%)")
+            .is_some()
     });
-    shot(&mut h, "50-context-panel");
+    assert!(h.query_by_label_contains("Auto-compact at").is_some());
+    assert!(has(&h, "Free space"));
+    // No model names and no technical source in the panel itself.
+    assert!(h.query_by_label_contains("default_window").is_none());
+    assert!(!has(&h, "This chat (haiku)"));
+    shot_both(&mut h, "50-context-panel");
 
     // Measure what the fixed part costs (one small call to the fake).
     std::fs::write(env.path("t/overhead"), "4000").unwrap();
@@ -370,14 +396,15 @@ fn runs_lists_dispatches_and_totals() {
         ),
     )
     .unwrap();
-    click(&mut h, "Runs");
-    wait_until(&mut h, "total", |h| has(h, "Total cost $0.30"));
+    click(&mut h, "Runs tab");
+    wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 runs"));
     // No model names by default: totals only.
     assert!(!has(&h, "Total for claude-sonnet-9-1: $0.20"));
-    shot(&mut h, "60-runs");
-    click(&mut h, "Setup");
+    shot_both(&mut h, "60-runs");
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
     click(&mut h, "Show model choices (advanced)");
-    click(&mut h, "Runs");
+    click(&mut h, "Runs tab");
     wait_until(&mut h, "totals by model", |h| {
         has(h, "Total for claude-sonnet-9-1: $0.20")
     });
@@ -388,10 +415,11 @@ fn runs_lists_dispatches_and_totals() {
 fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Setup");
-    wait_until(&mut h, "setup", |h| has(h, "Reload everything"));
-    shot(&mut h, "70-setup");
+    click(&mut h, "Settings");
+    wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
+    shot_both(&mut h, "70-setup");
     // Memory.
+    click(&mut h, "Memory section");
     type_into(&mut h, "New memory", "we use tabs");
     click(&mut h, "Remember this");
     wait_until(&mut h, "memory shown", |h| has(h, "we use tabs"));
@@ -401,6 +429,7 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
             .contains("we use tabs")
     );
     // MCP server.
+    click(&mut h, "MCP servers section");
     type_into(&mut h, "MCP server name", "files");
     type_into(&mut h, "MCP server command", "npx -y some-server");
     click(&mut h, "Add MCP server");
@@ -412,8 +441,10 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     );
     click(&mut h, "Remove MCP server files");
     wait_until(&mut h, "mcp gone", |h| !has(h, "Remove MCP server files"));
+    click(&mut h, "Extensions section");
     // An extension is code: it loads only after the trust click, and the page warns about that.
     harness_core::ext::new_extension(&env.ws(), "hello").unwrap();
+    click(&mut h, "Extensions section");
     click(&mut h, "Reload everything");
     wait_until(&mut h, "warning", |h| {
         h.query_by_label_contains("runs with your rights").is_some()
@@ -427,7 +458,8 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
 fn the_theme_switches_between_light_and_dark() {
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Setup");
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
     click(&mut h, "Light theme");
     assert_eq!(h.ctx.theme(), egui::Theme::Light);
     assert_eq!(
@@ -451,22 +483,31 @@ fn a_phone_width_window_gets_a_bottom_nav_and_still_reaches_every_view() {
     env.sign_in();
     let mut h = env.sized(env.config(true), (390.0, 760.0));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
-    click(&mut h, "Board");
-    wait_until(&mut h, "board", |h| has(h, "Task board"));
-    shot(&mut h, "90-phone-board");
+    tasks::add(&env.ws(), "Login page", "", "tdd").unwrap();
+    click(&mut h, "Board phone tab");
+    wait_until(&mut h, "board", |h| {
+        has(h, "Task 1: Login page, Not started")
+    });
+    shot_both(&mut h, "90-phone-board");
+    click(&mut h, "Dashboard phone tab");
+    wait_until(&mut h, "dashboard", |h| {
+        !h.state().dashboard_cards().is_empty()
+    });
+    shot_both(&mut h, "91-phone-dashboard");
 }
 
 #[test]
 fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Setup");
-    wait_until(&mut h, "setup", |h| has(h, "Reload everything"));
-    assert!(!has(&h, "Models"), "no model section by default");
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
+    assert!(!has(&h, "Models section"), "no model section by default");
     assert!(has(&h, "Show model choices (advanced)"));
     shot(&mut h, "72-setup-models-hidden");
     click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "models section", |h| has(h, "Models"));
+    wait_until(&mut h, "models section", |h| has(h, "Models section"));
     let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
     assert!(
         toml.contains("[ui]") && toml.contains("show_models = true"),
@@ -480,7 +521,173 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
         h.state().status_text()
     );
     shot(&mut h, "73-setup-models-shown");
-    // The context panel names the model only under Details.
     click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "hidden again", |h| !has(h, "Models"));
+    wait_until(&mut h, "hidden again", |h| !has(h, "Models section"));
+}
+
+#[test]
+fn enter_sends_and_shift_enter_or_ctrl_j_add_a_line() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    type_into(&mut h, "Message", "first");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run_ok();
+    type_into_focused(&mut h, "second");
+    assert_eq!(h.state().chat_input_text(), "first\nsecond");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::J);
+    h.run_ok();
+    type_into_focused(&mut h, "third");
+    assert_eq!(h.state().chat_input_text(), "first\nsecond\nthird");
+    // Nothing was sent by the line breaks.
+    assert!(env.t("order.log").is_empty());
+    // Plain Enter sends.
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "reply", |h| {
+        has(h, "echo first\nsecond\nthird") || h.query_by_label_contains("echo first").is_some()
+    });
+    assert_eq!(h.state().chat_input_text(), "");
+    assert!(env.t("order.log").contains("recv:first"));
+}
+
+#[test]
+fn the_ribbon_and_ctrl_k_run_the_same_commands() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    // Ribbon tabs swap the command row.
+    click(&mut h, "Tasks");
+    assert!(has(&h, "Add task…"));
+    click(&mut h, "Home");
+    assert!(has(&h, "New chat"));
+    // Disabled commands explain themselves instead of vanishing.
+    click(&mut h, "Tasks");
+    assert!(has(&h, "Approve"));
+    // Ctrl+K opens the search; Enter runs the first match.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    wait_until(&mut h, "palette", |h| has(h, "Command search"));
+    type_into(&mut h, "Command search", "Runs");
+    shot_both(&mut h, "95-palette");
+    click(&mut h, "Run command Runs");
+    wait_until(&mut h, "runs tab", |h| !has(h, "Command search"));
+    // Add task opens a dialog.
+    click(&mut h, "Add task…");
+    wait_until(&mut h, "dialog", |h| has(h, "What should be done?"));
+    type_into(&mut h, "What should be done?", "A login page");
+    shot(&mut h, "96-add-task");
+    click(&mut h, "Add task");
+    wait_until(&mut h, "task added", |h| {
+        env.ws_root().join(".harness/tasks").is_dir() && !has(h, "What should be done?")
+    });
+}
+
+fn make_workspace(env: &Env, name: &str) -> harness_core::workspace::Workspace {
+    let root = env.path(name);
+    std::fs::create_dir_all(&root).unwrap();
+    harness_core::init::init(&root).unwrap();
+    harness_core::workspace::Workspace::at(&root)
+}
+
+#[test]
+fn the_dashboard_sorts_needs_you_first_and_filters_with_counts() {
+    let env = Env::new();
+    env.sign_in();
+    // Four workspaces: done, idle, failed, needs you (waiting for approval).
+    let done = make_workspace(&env, "w-done");
+    tasks::add(&done, "A", "", "tdd").unwrap();
+    tasks::set_state(&done, 1, "done", "x").unwrap();
+    let _idle = make_workspace(&env, "w-idle");
+    let failed = make_workspace(&env, "w-failed");
+    tasks::add(&failed, "B", "", "tdd").unwrap();
+    tasks::set_state(&failed, 1, "blocked", "stuck").unwrap();
+    let needs = make_workspace(&env, "w-needs");
+    tasks::add(&needs, "C", "", "tdd").unwrap();
+    tasks::set_state(&needs, 1, "approve", "ready").unwrap();
+    let reg = harness_core::registry::Registry::at(&env.path("state"));
+    for (i, n) in ["w-done", "w-idle", "w-failed", "w-needs"]
+        .iter()
+        .enumerate()
+    {
+        let p = std::fs::canonicalize(env.path(n)).unwrap();
+        reg.touch_at(
+            &harness_core::registry::Entry::local(p.display().to_string()),
+            1000 + i as u64,
+        )
+        .unwrap();
+    }
+    let mut h = env.harness(env.config(false));
+    wait_until(&mut h, "four cards", |h| {
+        h.state().dashboard_cards().len() == 4
+    });
+    let names: Vec<String> = h
+        .state()
+        .dashboard_cards()
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(names, ["w-needs", "w-failed", "w-idle", "w-done"]);
+    let words: Vec<String> = h
+        .state()
+        .dashboard_cards()
+        .into_iter()
+        .map(|c| c.1)
+        .collect();
+    assert_eq!(words, ["Needs you", "Failed", "Idle", "Done"]);
+    assert!(has(&h, "Open workspace w-needs, Needs you"));
+    shot_both(&mut h, "05-dashboard");
+
+    // Filter chips.
+    click(&mut h, "Filter Failed");
+    h.run_ok();
+    let names: Vec<String> = h
+        .state()
+        .dashboard_cards()
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(names, ["w-failed"]);
+    click(&mut h, "Filter All");
+    // Search.
+    type_into(&mut h, "Search workspaces", "idle");
+    let names: Vec<String> = h
+        .state()
+        .dashboard_cards()
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(names, ["w-idle"]);
+    shot(&mut h, "06-dashboard-search");
+
+    // Clicking a card opens that workspace.
+    click(&mut h, "Open workspace w-idle, Idle");
+    wait_until(&mut h, "opened", |h| h.state().stage_name() == "main");
+    assert!(has(&h, "Message"));
+}
+
+#[test]
+fn every_view_and_panel_has_a_shot() {
+    let env = Env::new();
+    let ws = env.ws();
+    let mut h = open_main(&env);
+    tasks::add(&ws, "Login page", "Users can sign in.", "tdd").unwrap();
+    tasks::add(&ws, "Second", "", "tdd").unwrap();
+    tasks::set_state(&ws, 2, "approve", "ready").unwrap();
+    click(&mut h, "Board tab");
+    wait_until(&mut h, "cards", |h| {
+        has(h, "Task 2: Second, Needs you: approve")
+    });
+    // Select a card: the detail panel and the contextual Task tab appear.
+    click(&mut h, "Task 2: Second, Needs you: approve");
+    wait_until(&mut h, "task tab", |h| has(h, "Task · #2"));
+    shot_both(&mut h, "35-board-detail");
+    // The status header names what needs you.
+    assert!(has(&h, "Review 1 request"));
+    click(&mut h, "Dashboard tab");
+    shot(&mut h, "36-dashboard-open");
+    click(&mut h, "View");
+    click(&mut h, "Logs");
+    assert!(has(&h, "Logs panel tab"));
+    shot_both(&mut h, "55-logs-panel");
+    click(&mut h, "History");
+    shot(&mut h, "56-history-panel");
 }

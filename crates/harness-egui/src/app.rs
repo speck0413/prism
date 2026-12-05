@@ -1,5 +1,5 @@
-//! The App: state, the message bus from background threads, the first-run stages (welcome,
-//! sign in, set up) and the main window shell (nav, status bar, toasts, Details log).
+//! The App: state, the message bus from background threads and the first-run stages (welcome,
+//! sign in, set up). The window shell (tab row, ribbon, tabs, panels, status bar) is in `shell.rs`.
 
 use crate::auth::{self, Login};
 use crate::persist::Settings;
@@ -37,6 +37,8 @@ pub struct AppConfig {
     /// How long to wait for the sign-in URL before offering the terminal.
     pub url_wait: Duration,
     pub toast_time: Duration,
+    /// The workspaces this user has opened (the dashboard reads it).
+    pub registry: harness_core::registry::Registry,
 }
 
 impl AppConfig {
@@ -53,6 +55,7 @@ impl AppConfig {
             auth_poll: Duration::from_secs(2),
             url_wait: Duration::from_secs(10),
             toast_time: Duration::from_secs(3),
+            registry: harness_core::registry::Registry::user(),
         }
     }
 }
@@ -73,6 +76,7 @@ pub(crate) enum Msg {
     Reloaded(Result<harness_core::reload::Report, String>),
     /// A background action finished: `Ok` is the toast, `Err` the plain-English problem.
     Action(Result<String, Problem>),
+    Dashboard(Vec<harness_core::dashboard::Summary>),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -94,7 +98,7 @@ impl Problem {
 #[derive(Clone)]
 pub(crate) struct Bus {
     tx: Sender<Msg>,
-    ctx: egui::Context,
+    pub(crate) ctx: egui::Context,
 }
 
 impl Bus {
@@ -107,32 +111,42 @@ impl Bus {
     }
 }
 
+/// A main-area tab. Dashboard, Chat, Board and Runs are always there; a task's conversation and
+/// Settings open as closable tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum View {
+pub(crate) enum Main {
+    Dashboard,
     Chat,
     Board,
     Runs,
-    Context,
-    Setup,
+    Task(u32),
+    Settings,
 }
 
-impl View {
-    pub const ALL: [View; 5] = [
-        View::Chat,
-        View::Board,
-        View::Runs,
-        View::Context,
-        View::Setup,
-    ];
-    pub fn name(self) -> &'static str {
-        match self {
-            View::Chat => "Chat",
-            View::Board => "Board",
-            View::Runs => "Runs",
-            View::Context => "Context",
-            View::Setup => "Setup",
-        }
-    }
+/// The ribbon's tabs (the contextual Task tab is separate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ribbon {
+    Home,
+    Tasks,
+    View,
+    Settings,
+    /// The contextual tab of the selected card; it never steals the current tab.
+    Task,
+}
+
+/// The bottom panel's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drawer {
+    Context,
+    Logs,
+    History,
+}
+
+/// The Ctrl+K command search.
+#[derive(Default)]
+pub(crate) struct Palette {
+    pub query: String,
+    pub selected: usize,
 }
 
 pub(crate) struct Waiting {
@@ -160,9 +174,9 @@ pub enum Stage {
     Main,
 }
 
-struct Toast {
-    text: String,
-    expires: Instant,
+pub(crate) struct Toast {
+    pub text: String,
+    pub expires: Instant,
 }
 
 pub(crate) struct WsState {
@@ -191,19 +205,30 @@ pub struct App {
     pub(crate) bus: Bus,
     rx: Receiver<Msg>,
     pub(crate) settings: Settings,
-    look: Look,
-    last_class: Option<Width>,
+    pub(crate) look: Look,
+    pub(crate) last_class: Option<Width>,
     pub(crate) ws: Option<WsState>,
     ws_gen: u64,
-    auth: Option<auth::Status>,
+    pub(crate) auth: Option<auth::Status>,
     auth_inflight: bool,
     pub(crate) sign_in: SignIn,
-    skipped_sign_in: bool,
-    pub(crate) view: View,
-    log: Vec<String>,
-    pub(crate) show_details: bool,
+    pub(crate) skipped_sign_in: bool,
+    pub(crate) main: Main,
+    pub(crate) open_tabs: Vec<Main>,
+    pub(crate) ribbon: Ribbon,
+    pub(crate) ribbon_collapsed: bool,
+    pub(crate) drawer: Option<Drawer>,
+    pub(crate) palette: Option<Palette>,
+    pub(crate) sidebar_chats: bool,
+    pub(crate) dash: crate::views::dashboard::DashState,
+    pub(crate) add_task: Option<String>,
+    pub(crate) requests_open: bool,
+    pub(crate) sign_in_open: bool,
+    pub(crate) log_times: Vec<String>,
+    pub(crate) forget_confirm: Option<String>,
+    pub(crate) log: Vec<String>,
     pub(crate) show_models: bool,
-    toasts: Vec<Toast>,
+    pub(crate) toasts: Vec<Toast>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
     pub(crate) board: BoardState,
@@ -230,6 +255,7 @@ impl App {
             reduced_motion: settings.reduced_motion,
             touch: false,
         };
+        crate::fonts::install(ctx);
         theme::apply(ctx, look);
         ctx.set_zoom_factor(settings.zoom);
         let mut app = Self {
@@ -246,9 +272,20 @@ impl App {
             auth_inflight: false,
             sign_in: SignIn::Idle,
             skipped_sign_in: false,
-            view: View::Chat,
+            main: Main::Dashboard,
+            open_tabs: Vec::new(),
+            ribbon: Ribbon::Home,
+            ribbon_collapsed: false,
+            drawer: None,
+            palette: None,
+            sidebar_chats: false,
+            dash: Default::default(),
+            add_task: None,
+            requests_open: false,
+            sign_in_open: false,
+            log_times: Vec::new(),
+            forget_confirm: None,
             log: Vec::new(),
-            show_details: false,
             show_models: false,
             toasts: Vec::new(),
             banner: None,
@@ -332,8 +369,15 @@ impl App {
 
     pub(crate) fn log(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
+        self.log_times.push(
+            harness_core::engine::now_iso()
+                .get(11..19)
+                .unwrap_or("")
+                .to_string(),
+        );
         if self.log.len() > 500 {
             self.log.drain(..100);
+            self.log_times.drain(..100);
         }
     }
 
@@ -488,6 +532,13 @@ impl App {
         self.log(format!("opened folder {}", root.display()));
         self.settings.remember(root);
         self.settings.save(&self.cfg.config_dir);
+        let abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let _ = self
+            .cfg
+            .registry
+            .touch(&harness_core::registry::Entry::local(
+                abs.display().to_string(),
+            ));
         self.chat = ChatState::default();
         self.chat.routing = harness_core::config::Config::load(&ws)
             .is_ok_and(|c| harness_core::auto::is_auto(&c.model));
@@ -497,6 +548,15 @@ impl App {
         self.setup = SetupState::default();
         self.hints.clear();
         self.banner = None;
+        self.open_tabs.clear();
+        self.drawer = None;
+        self.dash.dirty = true;
+        // Dashboard first when several workspaces are known; otherwise straight to Chat.
+        self.main = if self.cfg.registry.list().len() > 1 {
+            Main::Dashboard
+        } else {
+            Main::Chat
+        };
         self.ws = Some(WsState {
             ws,
             gen: self.ws_gen,
@@ -548,6 +608,7 @@ impl App {
                 Msg::Reloaded(r) => self.on_reloaded(r),
                 Msg::Action(Ok(text)) => self.toast(text),
                 Msg::Action(Err(p)) => self.problem(p),
+                Msg::Dashboard(list) => self.dash.on_list(list),
             }
         }
         self.toasts.retain(|t| t.expires > Instant::now());
@@ -572,7 +633,10 @@ impl App {
     fn on_ws_event(&mut self, e: WsEvent) {
         self.on_board_event(&e);
         match &e {
-            WsEvent::DispatchRecorded { .. } => self.runs.dirty = true,
+            WsEvent::DispatchRecorded { .. } => {
+                self.runs.dirty = true;
+                self.dash.dirty = true;
+            }
             WsEvent::ContextChanged => self.context.dirty = true,
             WsEvent::ReloadNeeded { items } => {
                 self.chat.reload_hint = Some(items.clone());
@@ -596,245 +660,114 @@ impl App {
             self.look.touch = touch;
             theme::apply(&ctx, self.look);
         }
-        let stage = self.stage();
-        match stage {
-            Stage::Main => self.shell(ui, class),
-            _ => {
-                let t = theme::current(&ctx);
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(t.surface_app)
-                            .inner_margin(theme::S6 as i8),
-                    )
-                    .show(ui, |ui| match stage {
-                        Stage::Welcome => self.welcome(ui),
-                        Stage::Checking => self.checking(ui),
-                        Stage::SignIn => self.sign_in_screen(ui),
-                        _ => self.set_up_screen(ui),
-                    });
-            }
-        }
+        self.shell(ui, class);
         self.toasts_ui(&ctx);
     }
 
-    fn shell(&mut self, ui: &mut egui::Ui, class: Width) {
-        let ctx = ui.ctx().clone();
-        let t = theme::current(&ctx);
-        egui::Panel::bottom("status_bar")
-            .exact_size(theme::STATUS_BAR + 14.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface_paper)
-                    .stroke(egui::Stroke::new(1.0, t.border_hairline))
-                    .inner_margin(egui::Margin::symmetric(theme::S3 as i8, 2)),
-            )
-            .show(ui, |ui| self.status_bar(ui));
-        if self.show_details {
-            egui::Panel::bottom("details")
-                .default_size(160.0)
-                .resizable(true)
-                .frame(
-                    egui::Frame::new()
-                        .fill(t.surface_sunken)
-                        .inner_margin(theme::S2 as i8),
-                )
-                .show(ui, |ui| self.details_ui(ui));
+    /// Show a main-area tab (opening it first when it is a closable one).
+    pub(crate) fn show_main(&mut self, m: Main) {
+        if matches!(m, Main::Task(_) | Main::Settings) && !self.open_tabs.contains(&m) {
+            self.open_tabs.push(m);
         }
-        if class == Width::Phone {
-            egui::Panel::bottom("nav_bottom")
-                .exact_size(56.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(t.surface_paper)
-                        .stroke(egui::Stroke::new(1.0, t.border_hairline))
-                        .inner_margin(theme::S1 as i8),
-                )
-                .show(ui, |ui| {
-                    ui.columns(View::ALL.len(), |cols| {
-                        for (col, v) in cols.iter_mut().zip(View::ALL) {
-                            self.nav_button(col, v, true);
-                        }
-                    });
-                });
-        } else {
-            egui::Panel::left("nav")
-                .exact_size(if class == Width::Wide {
-                    theme::SIDE_PANEL
-                } else {
-                    180.0
-                })
-                .frame(
-                    egui::Frame::new()
-                        .fill(t.surface_paper)
-                        .stroke(egui::Stroke::new(1.0, t.border_hairline))
-                        .inner_margin(theme::S4 as i8),
-                )
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("Harness")
-                            .text_style(theme::h3())
-                            .strong(),
-                    );
-                    if let Some(w) = self.ws() {
-                        ui.label(
-                            egui::RichText::new(crate::fmt::folder_name(&w.root))
-                                .color(t.text_secondary)
-                                .text_style(theme::dense()),
-                        );
-                    }
-                    ui.add_space(theme::S3);
-                    for v in View::ALL {
-                        self.nav_button(ui, v, false);
-                    }
-                });
+        self.main = m;
+        if m == Main::Settings {
+            self.ribbon = Ribbon::Settings;
         }
-        self.detail_panel(ui, class);
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(t.surface_app)
-                    .inner_margin(theme::S4 as i8),
-            )
-            .show(ui, |ui| {
-                self.banner_ui(ui);
-                match self.view {
-                    View::Chat => self.chat_view(ui),
-                    View::Board => self.board_view(ui, class),
-                    View::Runs => self.runs_view(ui, class),
-                    View::Context => self.context_view(ui),
-                    View::Setup => self.setup_view(ui, class),
-                }
-            });
-        self.dialogs(&ctx);
+        self.on_view_shown(m);
     }
 
-    fn nav_button(&mut self, ui: &mut egui::Ui, v: View, compact: bool) {
-        let selected = self.view == v;
-        let t = theme::current(ui.ctx());
-        let text = egui::RichText::new(v.name())
-            .text_style(if compact {
-                theme::dense()
+    pub(crate) fn close_main(&mut self, m: Main) {
+        self.open_tabs.retain(|t| *t != m);
+        if self.main == m {
+            self.main = if self.ws.is_some() {
+                Main::Chat
             } else {
-                theme::title()
-            })
-            .color(if selected {
-                t.accent_fg
-            } else {
-                t.text_primary
-            });
-        let mut b = egui::Button::new(text)
-            .selected(selected)
-            .wrap_mode(egui::TextWrapMode::Extend);
-        if selected {
-            b = b.fill(t.accent_soft);
-        } else {
-            b = b
-                .fill(egui::Color32::TRANSPARENT)
-                .stroke(egui::Stroke::NONE);
-        }
-        let size = egui::vec2(ui.available_width(), 40.0);
-        if ui.add_sized(size, b).clicked() {
-            self.view = v;
-            self.on_view_shown(v);
+                Main::Dashboard
+            };
+            self.on_view_shown(self.main);
         }
     }
 
-    pub(crate) fn on_view_shown(&mut self, v: View) {
-        match v {
-            View::Chat => self.ensure_chat(),
-            View::Board => self.board.dirty = true,
-            View::Runs => self.runs.dirty = true,
-            View::Context => self.context.dirty = true,
-            View::Setup => self.setup.dirty = true,
+    pub(crate) fn on_view_shown(&mut self, m: Main) {
+        match m {
+            Main::Dashboard => self.dash.dirty = true,
+            Main::Chat => self.ensure_chat(),
+            Main::Board | Main::Task(_) => self.board.dirty = true,
+            Main::Runs => self.runs.dirty = true,
+            Main::Settings => self.setup.dirty = true,
         }
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let t = theme::current(ui.ctx());
-        ui.horizontal_centered(|ui| {
-            let text = self.chat.status_text(self.hints.len(), self.show_models);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(text)
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
-                )
-                .truncate(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut self.show_details, "Details")
-                    .on_hover_text("Show what is happening underneath");
-                if !self.hints.is_empty()
-                    && ui
-                        .small_button(format!("{} tips", self.hints.len()))
-                        .clicked()
-                {
-                    self.show_hints = !self.show_hints;
-                }
-            });
-        });
-    }
-
-    fn details_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("What is happening underneath").text_style(theme::label()));
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for l in &self.log {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(l).text_style(egui::TextStyle::Monospace),
-                        )
-                        .wrap(),
-                    );
-                }
-            });
     }
 
     pub(crate) fn banner_ui(&mut self, ui: &mut egui::Ui) {
         let Some(p) = self.banner.clone() else { return };
         let t = theme::current(ui.ctx());
         theme_frame(&t.error).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(&p.text).color(t.error.fg));
-                if ui.button("Dismiss").clicked() {
+                crate::icons::icon_colored(ui, crate::icons::Icon::Error, 16.0, t.error.fg);
+                ui.label(
+                    egui::RichText::new(&p.text)
+                        .text_style(theme::dense())
+                        .color(t.error.fg),
+                );
+                if crate::widgets::button_compact(ui, "Dismiss", true).clicked() {
                     self.banner = None;
                 }
-                if !self.show_details && ui.button("Show details").clicked() {
-                    self.show_details = true;
+                if self.drawer != Some(Drawer::Logs)
+                    && crate::widgets::button_compact(ui, "Show details", true).clicked()
+                {
+                    self.drawer = Some(Drawer::Logs);
                 }
             });
         });
         ui.add_space(theme::S2);
     }
 
-    fn toasts_ui(&self, ctx: &egui::Context) {
+    /// Toasts: bottom centre, raised, a status border, a status icon and a close button.
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
         if self.toasts.is_empty() {
             return;
         }
-        let t = theme::current(ctx);
+        let t = *theme::current(ctx);
+        let mut close = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Tooltip)
             .anchor(
-                egui::Align2::LEFT_BOTTOM,
-                egui::vec2(theme::S4, -(theme::STATUS_BAR + theme::S6 + 8.0)),
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, -(theme::STATUS_BAR + theme::S6)),
             )
             .show(ctx, |ui| {
-                for toast in &self.toasts {
+                for (i, toast) in self.toasts.iter().enumerate() {
                     egui::Frame::new()
                         .fill(t.surface_raised)
-                        .stroke(egui::Stroke::new(1.0, t.border_strong))
+                        .stroke(egui::Stroke::new(1.0, t.ok.border))
                         .corner_radius(theme::RADIUS_CARD)
                         .shadow(t.shadow_popup)
-                        .inner_margin(theme::S3 as i8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(&toast.text);
+                            ui.horizontal(|ui| {
+                                crate::icons::icon_colored(
+                                    ui,
+                                    crate::icons::Icon::CheckCircle,
+                                    20.0,
+                                    t.ok.fg,
+                                );
+                                ui.label(
+                                    egui::RichText::new(&toast.text).text_style(theme::dense()),
+                                );
+                                if crate::icons::icon_button(ui, crate::icons::Icon::Close, "Close")
+                                    .clicked()
+                                {
+                                    close = Some(i);
+                                }
+                            });
                         });
-                    ui.add_space(theme::S2);
+                    ui.add_space(theme::S1);
                 }
             });
+        if let Some(i) = close {
+            self.toasts.remove(i);
+        }
     }
 }
 
@@ -844,7 +777,7 @@ pub(crate) fn theme_frame(c: &theme::StatusColors) -> egui::Frame {
         .fill(c.bg)
         .stroke(egui::Stroke::new(1.0, c.border))
         .corner_radius(theme::RADIUS_CARD)
-        .inner_margin(theme::S3 as i8)
+        .inner_margin(egui::Margin::symmetric(theme::S3 as i8, theme::S2 as i8))
 }
 
 impl eframe::App for App {
@@ -860,32 +793,20 @@ impl App {
     pub(crate) fn skip_sign_in_flag(&mut self) {
         self.skipped_sign_in = true;
     }
+
+    /// Whether Claude is signed in, once that is known.
+    pub(crate) fn signed_in(&self) -> Option<bool> {
+        self.auth
+            .as_ref()
+            .map(|a| matches!(a, auth::Status::SignedIn))
+    }
 }
 
 impl App {
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         self.chat_dialogs(ctx);
         self.board_dialogs(ctx);
-        if self.show_hints {
-            let mut open = true;
-            let t = *theme::current(ctx);
-            egui::Window::new("Tips")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(420.0)
-                .show(ctx, |ui| {
-                    for h in &self.hints {
-                        ui.add(egui::Label::new(&h.message).wrap());
-                        ui.label(
-                            egui::RichText::new(&h.target)
-                                .text_style(theme::dense())
-                                .color(t.text_secondary),
-                        );
-                        ui.separator();
-                    }
-                });
-            self.show_hints = open;
-        }
+        self.shell_dialogs(ctx);
     }
 }
 
@@ -903,5 +824,12 @@ impl App {
             Ok(()) => self.show_models = on,
             Err(e) => self.problem(Problem::new("harness.toml couldn't be written.", e)),
         }
+    }
+}
+
+impl App {
+    /// What is typed in the chat box now (tests read it).
+    pub fn chat_input_text(&self) -> String {
+        self.chat.input_text()
     }
 }

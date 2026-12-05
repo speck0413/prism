@@ -1,199 +1,191 @@
-//! The first-run screens: welcome (open a folder), sign in, set up the folder.
+//! The first-run screens, inside the frame: "this folder is not set up yet" is an empty state;
+//! sign-in is a dialog over the shell. (Welcome is the Dashboard's empty state.)
 
 use crate::app::{App, SignIn};
 use crate::auth::{self, Status};
+use crate::icons::Icon;
 use crate::theme;
 use crate::widgets::*;
 use egui::{RichText, Ui};
 
-fn column(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(theme::S8);
-        ui.allocate_ui(
-            egui::vec2(ui.available_width().min(520.0), ui.available_height()),
-            |ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
-            },
-        );
-    });
-}
-
 impl App {
-    pub(crate) fn welcome(&mut self, ui: &mut Ui) {
-        column(ui, |ui| {
-            heading(ui, "Welcome to Harness");
-            help(ui, "Pick the folder your project lives in. Harness helps you work on it with Claude, and keeps its notes in that folder.");
-            ui.add_space(theme::S4);
-            self.banner_ui(ui);
-            if primary_button(ui, "Open folder").clicked() {
-                self.pick_folder();
-            }
-            let recent = self.settings.recent.clone();
-            if !recent.is_empty() {
-                ui.add_space(theme::S6);
-                subheading(ui, "Recent folders");
-                for p in recent.into_iter().filter(|p| p.is_dir()) {
-                    let name = crate::fmt::folder_name(&p);
-                    let r = ui.add(
-                        egui::Button::new(format!("{name}   {}", p.display()))
-                            .min_size(egui::vec2(ui.available_width(), 36.0)),
-                    );
-                    if named(r, &format!("Open recent folder {name}")).clicked() {
-                        self.open_workspace(&p);
-                    }
-                }
-            }
-        });
-    }
-
-    pub(crate) fn checking(&mut self, ui: &mut Ui) {
-        column(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Checking that you're signed in…");
-            });
-        });
-    }
-
-    pub(crate) fn set_up_screen(&mut self, ui: &mut Ui) {
+    pub(crate) fn not_set_up(&mut self, ui: &mut Ui) {
         let name = self
             .ws()
             .map(|w| crate::fmt::folder_name(&w.root))
             .unwrap_or_default();
-        column(ui, |ui| {
-            heading(ui, "This folder isn't set up yet");
-            help(ui, &format!("Harness will keep its notes and settings in a hidden folder called .harness inside \"{name}\". Nothing else in the folder is changed."));
-            ui.add_space(theme::S4);
+        ui.add_space(ui.available_height() * 0.25);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(460.0);
             self.banner_ui(ui);
-            ui.horizontal(|ui| {
-                if primary_button(ui, "Set up this folder").clicked() {
-                    self.set_up_folder();
-                }
-                if ui.button("Choose a different folder").clicked() {
-                    self.ws = None;
-                }
-            });
+            if empty_state(
+                ui,
+                Icon::NewFolder,
+                "This folder isn't set up yet",
+                &format!("Harness will keep its notes and settings in a hidden folder called .harness inside \"{name}\". Nothing else in the folder is changed."),
+                Some("Set up this folder"),
+            ) {
+                self.set_up_folder();
+            }
+            ui.add_space(4.0);
+            if button(ui, "Choose another folder…").clicked() {
+                self.ws = None;
+            }
         });
     }
 
-    pub(crate) fn sign_in_screen(&mut self, ui: &mut Ui) {
-        let t = theme::current(ui.ctx());
+    /// The sign-in dialog (560 wide): one primary, quiet "Not now", a waiting state.
+    pub(crate) fn sign_in_dialog(&mut self, ctx: &egui::Context) {
+        let t = *theme::current(ctx);
         let not_installed = matches!(self.auth_status(), Some(Status::NotInstalled));
-        column(ui, |ui| {
-            heading(ui, "Sign in");
-            ui.add_space(theme::S3);
-            if not_installed && matches!(self.sign_in, SignIn::Idle) {
-                error_text(ui, "Claude Code isn't installed on this computer yet.");
-                help(
-                    ui,
-                    "Install it from claude.com/claude-code, then come back and check again.",
-                );
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Check again").clicked() {
-                        self.check_auth();
-                    }
-                    if ui.button("Not now").clicked() {
-                        self.skip_sign_in();
-                    }
-                });
-                return;
-            }
-            match &self.sign_in {
-                SignIn::Idle => {
-                    help(ui, "Harness uses your Claude account. A page will open in your browser where you approve it.");
-                    ui.add_space(theme::S3);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Sign in with your Claude account").clicked() {
-                            self.start_sign_in();
-                        }
-                        if ui.button("Not now").clicked() {
-                            self.skip_sign_in();
-                        }
-                    });
-                }
-                SignIn::Done => {
-                    ui.label(
-                        RichText::new("You're signed in")
-                            .text_style(theme::h3())
-                            .color(t.ok.fg),
-                    );
-                    ui.add_space(theme::S3);
-                    if primary_button(ui, "Continue").clicked() {
-                        self.sign_in = SignIn::Idle;
-                    }
-                }
-                SignIn::Waiting(_) => self.waiting_ui(ui),
-            }
-        });
-    }
-
-    fn waiting_ui(&mut self, ui: &mut Ui) {
-        let url_wait = self.cfg.url_wait;
+        let mut start = false;
+        let mut not_now = false;
+        let mut check_again = false;
+        let mut cont = false;
         let mut open_page = false;
         let mut send_code = false;
         let mut terminal = false;
         let mut cancel = false;
         let mut again = false;
-        {
-            let SignIn::Waiting(w) = &mut self.sign_in else {
-                return;
-            };
+        let url_wait = self.cfg.url_wait;
+        let idle = matches!(self.sign_in, SignIn::Idle);
+        let done = matches!(self.sign_in, SignIn::Done);
+        let mut code = String::new();
+        let mut waiting: Option<(bool, bool, Option<String>, std::time::Duration)> = None;
+        if let SignIn::Waiting(w) = &mut self.sign_in {
+            code = std::mem::take(&mut w.code);
             let has_url = w.login.as_ref().is_some_and(auth::Login::has_url);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(if w.terminal {
-                    "Finish signing in in the terminal window, then come back here."
-                } else {
-                    "Finish signing in in your browser, then come back here."
-                });
-            });
-            ui.add_space(theme::S3);
-            if !w.terminal {
-                if ui
-                    .add_enabled(has_url, egui::Button::new("Open sign-in page"))
-                    .clicked()
-                {
-                    open_page = true;
-                }
-                ui.add_space(theme::S4);
-                ui.label(RichText::new("Paste the code").text_style(theme::label()));
-                help(
-                    ui,
-                    "Only needed if the browser shows you a code to copy back.",
-                );
-                let r = field(ui, "Sign-in code", &mut w.code, "");
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui
-                    .add_enabled(!w.code.trim().is_empty(), egui::Button::new("Send code"))
-                    .clicked()
-                    || enter)
-                    && !w.code.trim().is_empty()
-                {
-                    send_code = true;
-                }
-                // No URL in time: offer the terminal instead.
-                if !has_url && w.started.elapsed() >= url_wait {
-                    ui.add_space(theme::S3);
-                    help(ui, "The sign-in page didn't appear. You can sign in using a terminal window instead.");
-                    if ui.button("Sign in using the terminal").clicked() {
-                        terminal = true;
+            waiting = Some((has_url, w.terminal, w.notice.clone(), w.started.elapsed()));
+        }
+        let out = dialog(
+            ctx,
+            "sign_in_dialog",
+            560.0,
+            "Sign in to Claude",
+            |ui| {
+                if not_installed && idle {
+                    error_text(ui, "Claude Code isn't installed on this computer yet.");
+                    help(
+                        ui,
+                        "Install it from claude.com/claude-code, then come back and check again.",
+                    );
+                } else if done {
+                    ui.label(
+                        RichText::new("You're signed in")
+                            .text_style(theme::h3())
+                            .color(t.ok.fg),
+                    );
+                } else if let Some((has_url, term, notice, elapsed)) = &waiting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(if *term {
+                                "Finish signing in in the terminal window, then come back here."
+                            } else {
+                                "Finish signing in in your browser, then come back here."
+                            })
+                            .text_style(theme::dense()),
+                        );
+                    });
+                    if !*term {
+                        ui.add_space(6.0);
+                        if button_enabled(ui, "Open the sign-in page again", *has_url).clicked() {
+                            open_page = true;
+                        }
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            RichText::new("Paste a code instead").text_style(theme::label()),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            help(
+                                ui,
+                                "Only needed if the browser shows you a code to copy back.",
+                            );
+                            let r = field(ui, "Sign-in code", &mut code, "");
+                            let enter =
+                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (button_compact(ui, "Send code", !code.trim().is_empty()).clicked()
+                                || enter)
+                                && !code.trim().is_empty()
+                            {
+                                send_code = true;
+                            }
+                        });
+                        if !*has_url && *elapsed >= url_wait {
+                            ui.add_space(6.0);
+                            help(ui, "The sign-in page didn't appear. You can sign in using a terminal window instead.");
+                            if button(ui, "Sign in using the terminal").clicked() {
+                                terminal = true;
+                            }
+                        } else if !*has_url {
+                            ui.ctx()
+                                .request_repaint_after(url_wait.saturating_sub(*elapsed));
+                        }
                     }
-                } else if !has_url {
-                    ui.ctx()
-                        .request_repaint_after(url_wait.saturating_sub(w.started.elapsed()));
+                    if let Some(n) = notice {
+                        ui.add_space(6.0);
+                        error_text(ui, n);
+                        if button(ui, "Try again").clicked() {
+                            again = true;
+                        }
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Harness uses your Claude account. A page will open in your browser where you approve it.")
+                                .text_style(theme::dense()),
+                        )
+                        .wrap(),
+                    );
                 }
-            }
-            if let Some(n) = &w.notice {
-                ui.add_space(theme::S3);
-                error_text(ui, n);
-                if ui.button("Try again").clicked() {
-                    again = true;
+            },
+            |ui| {
+                if not_installed && idle {
+                    if primary_button(ui, "Check again").clicked() {
+                        check_again = true;
+                    }
+                    if quiet_button(ui, "Not now").clicked() {
+                        not_now = true;
+                    }
+                } else if done {
+                    if primary_button(ui, "Continue").clicked() {
+                        cont = true;
+                    }
+                } else if waiting.is_some() {
+                    if quiet_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                } else {
+                    if primary_button(ui, "Sign in with your Claude account").clicked() {
+                        start = true;
+                    }
+                    if quiet_button(ui, "Not now").clicked() {
+                        not_now = true;
+                    }
                 }
-            }
-            ui.add_space(theme::S4);
-            if ui.button("Cancel").clicked() {
-                cancel = true;
-            }
+            },
+        );
+        if let SignIn::Waiting(w) = &mut self.sign_in {
+            w.code = code;
+        }
+        if out.closed && !done && waiting.is_none() {
+            not_now = true;
+        }
+        if start {
+            self.start_sign_in();
+        }
+        if check_again {
+            self.check_auth();
+        }
+        if not_now {
+            self.log("skipped signing in for now");
+            self.skip_sign_in_flag();
+            self.sign_in_open = false;
+        }
+        if cont {
+            self.sign_in = SignIn::Idle;
+            self.sign_in_open = false;
         }
         if open_page {
             // The URL stays in memory and goes straight to the browser; it is never logged.
@@ -232,10 +224,5 @@ impl App {
             self.sign_in = SignIn::Idle;
             self.start_sign_in();
         }
-    }
-
-    fn skip_sign_in(&mut self) {
-        self.log("skipped signing in for now");
-        self.skip_sign_in_flag();
     }
 }
