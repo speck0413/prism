@@ -40,6 +40,9 @@ enum Command {
         /// Override the configured model
         #[arg(long)]
         model: Option<String>,
+        /// Reload workspace files when they change (polls .harness/ every 2 s)
+        #[arg(long)]
+        watch: bool,
     },
     /// Save a fact to .harness/memory.md (nothing is remembered automatically)
     Remember { fact: String },
@@ -85,6 +88,19 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
+    /// Models from the catalogue: families, newest model, prices, pins; pin or unpin
+    Models {
+        #[command(subcommand)]
+        command: Option<ModelsCommand>,
+    },
+    /// Probe how many input tokens the CLI sends per call and report drift versus the last version
+    Fingerprint,
+    /// Recommendations from the recorded runs (recommend only; nothing is changed)
+    Advise {
+        /// Only runs on or after this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Aggregate runs/dispatches.jsonl
     Stats {
         #[arg(long, value_enum, default_value = "model")]
@@ -92,6 +108,23 @@ enum Command {
         /// Only runs on or after this date (YYYY-MM-DD)
         #[arg(long)]
         since: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Write the currently resolved model of a family into harness.toml (or an agent's file)
+    Pin {
+        family: String,
+        /// Pin in this agent's frontmatter instead
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Revert pinned ids to their family (all, one family, or one agent)
+    Unpin {
+        family: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
     },
 }
 
@@ -238,7 +271,22 @@ fn main() -> Result<()> {
             resume,
             model,
         }) => commands::ask(&prompt, resume, model),
-        Some(Command::Chat { resume, model }) => commands::chat(resume, model),
+        Some(Command::Chat {
+            resume,
+            model,
+            watch,
+        }) => commands::chat(resume, model, watch),
+        Some(Command::Models { command }) => match command {
+            None => commands::models_list(),
+            Some(ModelsCommand::Pin { family, role }) => {
+                commands::models_pin(&family, role.as_deref())
+            }
+            Some(ModelsCommand::Unpin { family, role }) => {
+                commands::models_unpin(family.as_deref(), role.as_deref())
+            }
+        },
+        Some(Command::Fingerprint) => commands::fingerprint_run(),
+        Some(Command::Advise { since }) => commands::advise(since.as_deref()),
         Some(Command::Remember { fact }) => commands::remember(&fact),
         Some(Command::Memory { numbered }) => commands::memory_show(numbered),
         Some(Command::Forget { n }) => commands::forget(n),

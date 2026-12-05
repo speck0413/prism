@@ -1,18 +1,26 @@
 //! The Claude Code CLI backend: builds the `claude` command line, parses its stream-json output
 //! and runs live sessions. The only module that knows Claude's flags and wire format.
 
+pub mod cli;
 mod live;
 pub mod parse;
+mod probe;
 
 use crate::agents;
-use crate::backend::{Backend, CallSpec, Capabilities, SessionRequest, TurnHandle, TurnRequest};
-use crate::engine::{self, ProcessSpec};
+use crate::backend::{
+    Backend, CallSpec, Capabilities, Probe, Runtime, SessionRequest, TranscriptParser, TurnHandle,
+    TurnRequest,
+};
+use crate::engine::{self, ProcessSpec, TurnOutcome};
 use crate::session::SessionHandle;
 use anyhow::Result;
 use std::process::Command;
 
 /// Environment variable that overrides the `claude` binary (tests point it at a fake).
 pub const BIN_ENV: &str = "HARNESS_CLAUDE_BIN";
+
+/// The model catalogue provider of Claude's model ids.
+pub const PROVIDER: &str = "anthropic";
 
 /// Nothing is remembered unless the user asks (`harness remember`).
 const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
@@ -48,6 +56,14 @@ impl ClaudeCli {
         }
     }
 
+    /// The backend for `[backends.<name>] cli = ...`: `latest` (default), a version or a path.
+    pub fn configured(name: &str, cli: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            name: name.to_string(),
+            binary: cli::resolve(cli.unwrap_or("latest"))?,
+        })
+    }
+
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
         ProcessSpec {
             ws: spec.ws.clone(),
@@ -70,6 +86,20 @@ impl ClaudeCli {
             Ok(_) => "version check failed".into(),
             Err(e) => format!("not runnable: {e}"),
         }
+    }
+
+    /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
+    fn version_number(&self) -> Option<String> {
+        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        out.status
+            .success()
+            .then(|| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .next()
+                    .map(String::from)
+            })
+            .flatten()
     }
 }
 
@@ -98,14 +128,61 @@ impl Backend for ClaudeCli {
         live::start(self, req)
     }
 
+    fn provider(&self) -> Option<&str> {
+        Some(PROVIDER)
+    }
+
+    fn model_rejected(&self, outcome: &TurnOutcome) -> bool {
+        outcome.done.as_ref().is_some_and(|d| d.model_rejected)
+            || outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(parse::UNRECOGNIZED_MODEL))
+    }
+
+    fn runtime(&self) -> Option<Runtime> {
+        Some(Runtime {
+            label: "Claude Code".into(),
+            version: self.version_number()?,
+        })
+    }
+
+    fn probe(&self, model: &str) -> Probe {
+        probe::run(
+            &self.binary,
+            model,
+            &crate::catalogue::cache_dir().join("probe"),
+        )
+    }
+
+    fn transcript_parser(&self) -> Option<TranscriptParser> {
+        Some(parse::parse_line)
+    }
+
     fn doctor(&self, req: &TurnRequest) -> Vec<String> {
-        vec![
+        let mut lines = vec![
             format!("claude: {} ({})", self.binary, self.version()),
             format!(
                 "argv: {}",
                 elide(argv(&req.spec, Some(ELIDED), false)).join(" ")
             ),
-        ]
+        ];
+        let installed = cli::installed();
+        if !installed.is_empty() {
+            let using = self.version_number().unwrap_or_default();
+            let shown: Vec<String> = installed
+                .iter()
+                .map(|v| {
+                    if *v == using {
+                        format!("{v} (in use)")
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            lines.push(format!("claude versions installed: {}", shown.join(", ")));
+        }
+        lines
     }
 }
 
@@ -197,6 +274,7 @@ mod tests {
             ws: Workspace::at("/w"),
             backend: "claude".into(),
             model: "sonnet".into(),
+            family: None,
             system_prompt: "SYS".into(),
             tools: ["Read", "Edit", "Write", "Bash"].map(String::from).to_vec(),
             allow: [

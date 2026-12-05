@@ -10,6 +10,12 @@ servers, and the agent loads an item with `harness ctx load <name>` when it need
 attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
 `design:egui`) can be overridden per workspace in `.harness/design/`. See `docs/DESIGN.md`.
 
+Models are never hardcoded: a family (`sonnet`) floats to the newest catalogue model, a full id is
+pinned (`harness models pin`). The Claude CLI can be pinned to an installed version, a fingerprint
+probe reports when an update changes the per-call input, `/reload` and `chat --watch` re-read the
+workspace without a restart, and `harness advise` recommends changes from the recorded runs. See
+`docs/DESIGN.md` (Models, Claude CLI pinning, Reload, Advisor).
+
 Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
 tasks, workflows, the flow runner, the planner and the council retrospective.
 
@@ -20,15 +26,17 @@ tasks, workflows, the flow runner, the planner and the council retrospective.
     cargo clippy --all-targets -- -D warnings
     cargo fmt --check
 
-Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different binary.
+Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different binary. Other
+environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS_CLAUDE_VERSIONS`
+(Claude versions directory), `HARNESS_WATCH_MS` (watch interval), `XDG_CACHE_HOME`.
 
 ## Commands
 
     harness init                                  create .harness/ (never overwrites)
     harness doctor                                backend, capability warnings, workspace, prompt size, argv, MCP, skills, agents
     harness ask <prompt> [--resume ID] [--model M]  stream one turn; prints session, tokens, cost
-    harness chat [--resume ID] [--model M]        live chat: type while the agent works (lines sent mid-turn print [queued]);
-                                                  /remember FACT, /interrupt, /quit, /reload,
+    harness chat [--resume ID] [--model M] [--watch]  live chat: type while the agent works (lines sent mid-turn print [queued]);
+                                                  /remember FACT, /interrupt, /quit, /reload [item|all],
                                                   /skill:NAME /rules:FILE /design:NAME /memory (add to next message),
                                                   /mcp:NAME (attach an MCP server; restarts the session with resume)
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
@@ -47,6 +55,11 @@ Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different bi
     harness flow run ID | --all                   run tasks through their workflow (red/green/redteam/approve)
     harness plan REQUEST                          planner agent splits a request into tasks
     harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
+    harness models                                families: newest model, context, prices, pins, availability
+    harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)
+    harness models unpin [FAMILY] [--role AGENT]  back to the family
+    harness fingerprint                           probe input tokens per call; report drift versus the last CLI version
+    harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
     harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
 
 Run `harness` with no subcommand for help.

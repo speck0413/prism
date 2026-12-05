@@ -90,12 +90,17 @@ fn tool_results(v: &Value) -> Vec<Event> {
             id: str_of(&b["tool_use_id"]),
             is_error: b["is_error"].as_bool().unwrap_or(false),
             preview: preview(&b["content"]),
+            chars: content_text(&b["content"]).chars().count(),
         })
         .collect()
 }
 
 fn preview(content: &Value) -> String {
-    let text = match content {
+    content_text(content).chars().take(PREVIEW_CHARS).collect()
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks
             .iter()
@@ -103,8 +108,7 @@ fn preview(content: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
-    };
-    text.chars().take(PREVIEW_CHARS).collect()
+    }
 }
 
 fn rate_limit(v: &Value) -> Event {
@@ -115,8 +119,22 @@ fn rate_limit(v: &Value) -> Event {
     }
 }
 
+/// The free rejection of an unknown or unavailable model: an API error (status 404, reason
+/// `api_error`) that cost nothing, or one whose text names `unrecognized_model`.
+pub fn model_rejected(v: &Value) -> bool {
+    let free_error =
+        v["is_error"].as_bool() == Some(true) && v["total_cost_usd"].as_f64().unwrap_or(0.0) == 0.0;
+    let not_found = v["api_error_status"].as_u64() == Some(404)
+        && v["terminal_reason"].as_str() == Some("api_error");
+    free_error && (not_found || str_of(&v["result"]).contains(UNRECOGNIZED_MODEL))
+}
+
+/// The marker Claude Code prints for a model it does not recognise.
+pub const UNRECOGNIZED_MODEL: &str = "unrecognized_model";
+
 fn done(v: &Value) -> Done {
     Done {
+        model_rejected: model_rejected(v),
         session_id: str_of(&v["session_id"]),
         is_error: v["is_error"].as_bool().unwrap_or(false),
         num_turns: v["num_turns"].as_u64().unwrap_or(0),

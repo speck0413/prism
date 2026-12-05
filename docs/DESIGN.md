@@ -52,7 +52,7 @@ Workspace root = the nearest ancestor of cwd containing `.harness/`.
 
 ### harness.toml (defaults written by `harness init`)
 ```toml
-model = "sonnet"                 # passed to --model (haiku|sonnet|opus or a full id)
+model = "sonnet"                 # a family floats to the newest model of it; a full id is pinned (see Models)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
 tools = ["Read", "Edit", "Write", "Bash"]
@@ -63,6 +63,15 @@ inline_max_chars = 2000          # rules files and memory up to this size stay i
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
 
+[models]
+catalogue_url = "https://models.dev/api.json"
+
+[backends.claude]
+cli = "latest"                   # latest | <version> | <path> (see Claude CLI pinning)
+
+[advisor]                        # thresholds, see Advisor
+price_ratio = 4.0
+
 [council]
 members = [
   { name = "economist", model = "sonnet", agent = "council-economist" },
@@ -70,6 +79,92 @@ members = [
 ]
 chair = { model = "opus", agent = "council-chair" }
 ```
+
+## Models
+No model id or version appears in the code or the default config. Models come from a public
+catalogue, `https://models.dev/api.json` (`[models] catalogue_url`; `$HARNESS_CATALOGUE_URL`
+overrides it, a `file://` path works for tests). Per provider it lists models with `release_date`,
+`limit {context, output}` and `cost {input, output, cache_read, cache_write}` (USD per million
+tokens). `harness-core/src/catalogue.rs` fetches it with the **`curl` binary** (no TLS dependency in
+harness), caches it in `$XDG_CACHE_HOME/harness/catalogue.json` (else `~/.cache/harness/`) for 24 h,
+and on any error uses the last copy with a one-line warning (or, with no copy, passes model names
+through as written). Each backend names its provider (`claude-cli` -> `anthropic`).
+
+A model setting (`model` in harness.toml, council members, an agent's `model:` frontmatter,
+`--model`) is one of:
+- a **family word** (`haiku`, `sonnet`, `opus`, `fable`, any word that is a segment of the ids), which
+  floats to the newest catalogue model of that family by `release_date`, skipping models known to be
+  unavailable. A family the catalogue lacks is passed to the CLI as written (it accepts aliases).
+- a **full id** (anything with a digit, or listed in the catalogue): pinned, passed as-is. If the
+  catalogue does not list a pinned id, `doctor` and dispatch print a warning and keep using it. It is
+  never switched silently.
+
+Commands: `harness models` lists each family with its resolved newest model, context, prices, where
+it is pinned in config, and known availability. `harness models pin <family> [--role <agent>]` writes
+the currently resolved id over every `model = "<family>"` in harness.toml, or into the agent's
+frontmatter with `--role`. `harness models unpin [<family>] [--role <agent>]` puts the family word
+back.
+
+**Availability is learned lazily.** After each call the harness records `{model_id: status, ts}` in
+`<cache>/availability.json`. A call refused for free (`is_error`, `api_error_status` 404, $0 cost, or
+`unrecognized_model` in the result or stderr) marks the model unavailable. If the setting was a
+family, the harness retries **once** with the cheapest remaining available model of the same family,
+else the newest model of the next family up by catalogue input price, and prints one line saying so
+(`ask`, workflow dispatches and `chat`; in chat the last message is resent). A pinned model fails
+loudly instead. `catalogue::rank_by_price()` orders models by price; a future router and escalation
+use it. No tier order is hardcoded.
+
+## Claude CLI pinning and the drift fingerprint
+`[backends.claude] cli = "latest" | "<version>" | "<path>"`. `latest` runs `$HARNESS_CLAUDE_BIN` or
+`claude` on PATH. A version names an executable in Claude Code's versions directory
+(`~/.local/share/claude/versions/<version>`, `$HARNESS_CLAUDE_VERSIONS` overrides; the auto-updater may
+prune old ones); a missing version is an error listing the installed ones. `harness doctor` shows the
+installed versions and which is in use. This lives in `claude/cli.rs`.
+
+`harness fingerprint` runs a fixed probe: system prompt "Reply with ok.", tools `Read` only, the
+cheapest available catalogue model (the next one if it is refused), prompt "ok". It appends
+`{label, cli_version, model, input_total, ts}` to `<cache>/cli-fingerprints.jsonl`, where
+`input_total = input + cache_read + cache_creation` tokens, and reports the change against the last
+record of another version on the same model, for example "Claude Code 2.1.334 sends +412 tokens per
+call compared with 2.1.333". `ask`, `chat`, `flow run` and `doctor` run it once automatically when
+`claude --version` differs from the last fingerprint (silent when the catalogue lists no priced
+model). The advisor reports the drift too.
+
+## Reload
+`reload::Reloadable` holds the setup (config, prompts, skills, agents, mcp, extensions, workflows,
+memory, design, models) and `reload(items)` re-reads items (`config prompts skills agents mcp
+extensions workflows memory design models`, or all). Its `Report` lists what changed per item, any
+warnings (an invalid config keeps the old one), and whether a live session must restart: true when
+the system prompt, tools, subagents, MCP servers or the resolved model changed. `models` fetches the
+catalogue again regardless of its age.
+- Chat: `/reload [item|all]`. When a restart is needed the session restarts with `--resume` and says it
+  costs one uncached turn; otherwise nothing restarts (workflows, design edits that do not touch the
+  prompt, extensions).
+- `watch::Watch::spawn(ws, interval)` polls the modification times and sizes under `.harness/`
+  (and the root rules files) every 2 s on a thread, no new dependency, and sends the items that
+  changed. `harness chat --watch` turns each batch into a reload ("files changed: reloaded ..."); the
+  TUI and egui can use the same receiver. `$HARNESS_WATCH_MS` changes the interval (tests).
+
+## Advisor
+`harness advise [--since YYYY-MM-DD]` prints recommendations; `chat` prints one `hint[...]` line after
+a turn when a rule fires, each at most once per session. It only recommends; it never changes a file.
+Rules use hard facts (dispatch records, `context.jsonl`, transcripts, catalogue prices, file sizes).
+Thresholds are `[advisor]` keys in harness.toml:
+
+| Rule | Fires when | Key (default) |
+|---|---|---|
+| `expensive-model` | at least N dispatches with output under M tokens and no tool calls ran on a model priced R times the cheapest available | `tiny_turn_min_count` (3), `tiny_turn_max_output_tokens` (300), `price_ratio` (4.0) |
+| `repeated-retries` | a blocked task's state ran max_attempts times, all on the cheapest model | the workflow's `max_attempts` |
+| `skill-unused` | a skill has no load in `context.jsonl` since the oldest of the last N sessions (needs N sessions) | `skill_sessions` (20) |
+| `skill-no-follow-up` | a skill was loaded and was the last tool use of the session, in at least N sessions | `skill_no_tool_min` (3) |
+| `size-limit` | skill body, skill description, or a rules file over its limit | `skill_max_chars` (8000), `skill_description_max_chars` (200), `rules_max_factor` (3, times `[context] inline_max_chars`) |
+| `mcp-unused` | a server in mcp.json was enabled (init event) in at least N sessions with no `mcp__<server>__*` call | `mcp_unused_min_sessions` (3) |
+| `tool-output` | a tool result over N chars (`Event::ToolResult.chars`, from the transcript) | `tool_output_max_chars` (20000) |
+| `cli-drift` | the fingerprint changed by more than N tokens between CLI versions | `fingerprint_drift_tokens` (100) |
+
+Each hint names the file or setting, the numbers and the suggested change, for example
+`hint[expensive-model] .harness/harness.toml (model): 3 turns with under 300 output tokens ... consider model = "haiku"`.
+Transcript rules read the last 50 sessions through the backend's own transcript parser.
 
 ## The Claude call (engine)
 One process per turn: `claude -p <prompt>` with:

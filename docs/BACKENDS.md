@@ -12,7 +12,8 @@ backend = "claude"            # default; the built-in claude-cli needs no entry
 kind = "jsonl-adapter"        # supported kinds: claude-cli, jsonl-adapter
 command = ["my-adapter", "--json"]
 ```
-An unknown kind is an error naming the supported ones. An agent file may set `backend: mine` in its
+`[backends.claude] cli = "latest" | "<version>" | "<path>"` pins the Claude executable (see DESIGN.md);
+an entry for `claude` without `kind` is `claude-cli`. An unknown kind is an error naming the supported ones. An agent file may set `backend: mine` in its
 frontmatter to run that role elsewhere. Every dispatch record has a `backend` field.
 
 ## The trait
@@ -23,6 +24,12 @@ pub trait Backend: Send + Sync {
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle>;      // events over mpsc
     fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle>; // only if live_input
     fn doctor(&self, req: &TurnRequest) -> Vec<String>;                 // lines for `harness doctor`
+    // optional, default to "none":
+    fn provider(&self) -> Option<&str>;             // model catalogue provider id (claude-cli: "anthropic")
+    fn model_rejected(&self, o: &TurnOutcome) -> bool; // refused for free: unknown/unavailable model
+    fn runtime(&self) -> Option<Runtime>;           // label + version of the CLI behind it
+    fn probe(&self, model: &str) -> Probe;          // fingerprint probe (see DESIGN.md)
+    fn transcript_parser(&self) -> Option<TranscriptParser>; // lets the advisor read raw transcripts
 }
 pub struct Capabilities { mcp, pre_tool_hooks, resume, subagents, cost, live_input: bool }
 ```

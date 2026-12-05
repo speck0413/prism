@@ -20,6 +20,67 @@ pub struct Config {
     pub checks: BTreeMap<String, String>,
     pub council: Option<Council>,
     pub context: ContextConfig,
+    pub models: ModelsConfig,
+    pub advisor: AdvisorConfig,
+}
+
+/// `[models]`: where the model catalogue comes from.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ModelsConfig {
+    /// Overridden by `$HARNESS_CATALOGUE_URL`.
+    pub catalogue_url: String,
+}
+
+impl Default for ModelsConfig {
+    fn default() -> Self {
+        Self {
+            catalogue_url: crate::catalogue::DEFAULT_URL.into(),
+        }
+    }
+}
+
+/// `[advisor]`: thresholds of the recommend-only rules (conservative defaults).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AdvisorConfig {
+    /// Tiny turns on one model before the price rule fires.
+    pub tiny_turn_min_count: usize,
+    /// A turn is tiny below this many output tokens (and with no tool calls).
+    pub tiny_turn_max_output_tokens: u64,
+    /// The model must cost at least this many times the cheapest available one.
+    pub price_ratio: f64,
+    /// How many recent sessions the skill rules look at.
+    pub skill_sessions: usize,
+    /// Skill loaded but followed by no tool use, in this many sessions.
+    pub skill_no_tool_min: usize,
+    pub skill_max_chars: usize,
+    pub skill_description_max_chars: usize,
+    /// A rules file over this many times `[context] inline_max_chars`.
+    pub rules_max_factor: usize,
+    /// MCP server enabled but unused in this many sessions.
+    pub mcp_unused_min_sessions: usize,
+    pub tool_output_max_chars: usize,
+    /// A Claude CLI update that adds or removes more input tokens per call than this.
+    pub fingerprint_drift_tokens: u64,
+}
+
+impl Default for AdvisorConfig {
+    fn default() -> Self {
+        Self {
+            tiny_turn_min_count: 3,
+            tiny_turn_max_output_tokens: 300,
+            price_ratio: 4.0,
+            skill_sessions: 20,
+            skill_no_tool_min: 3,
+            skill_max_chars: 8000,
+            skill_description_max_chars: 200,
+            rules_max_factor: 3,
+            mcp_unused_min_sessions: 3,
+            tool_output_max_chars: 20_000,
+            fingerprint_drift_tokens: 100,
+        }
+    }
 }
 
 /// `[context]`: what stays in the system prompt and what is loaded on demand.
@@ -73,6 +134,8 @@ impl Default for Config {
             checks: BTreeMap::new(),
             council: None,
             context: ContextConfig::default(),
+            models: ModelsConfig::default(),
+            advisor: AdvisorConfig::default(),
         }
     }
 }
@@ -151,6 +214,24 @@ mod tests {
         assert_eq!(c.context.inline_max_chars, 5);
         let shipped = Config::parse(include_str!("defaults/harness.toml")).unwrap();
         assert_eq!(shipped.context, ContextConfig::default());
+        assert_eq!(shipped.advisor, AdvisorConfig::default());
+        assert_eq!(shipped.models, ModelsConfig::default());
+        assert_eq!(shipped.backends["claude"].cli.as_deref(), Some("latest"));
+    }
+
+    #[test]
+    fn models_and_advisor_defaults_and_overrides() {
+        let d = Config::default();
+        assert_eq!(d.models.catalogue_url, "https://models.dev/api.json");
+        assert_eq!(d.advisor.price_ratio, 4.0);
+        assert_eq!(d.advisor.tool_output_max_chars, 20_000);
+        let c = Config::parse("[advisor]\nskill_sessions = 5\n[models]\ncatalogue_url = \"u\"")
+            .unwrap();
+        assert_eq!(
+            (c.advisor.skill_sessions, c.advisor.skill_max_chars),
+            (5, 8000)
+        );
+        assert_eq!(c.models.catalogue_url, "u");
     }
 
     #[test]

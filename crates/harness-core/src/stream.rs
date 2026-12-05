@@ -26,6 +26,8 @@ pub struct Done {
     pub usage: Usage,
     pub permission_denials: Vec<Value>,
     pub result: String,
+    /// The backend refused the model for free (unknown or not available to this account).
+    pub model_rejected: bool,
 }
 
 impl Default for Done {
@@ -39,6 +41,7 @@ impl Default for Done {
             usage: Usage::default(),
             permission_denials: Vec::new(),
             result: String::new(),
+            model_rejected: false,
         }
     }
 }
@@ -74,6 +77,9 @@ pub enum Event {
         is_error: bool,
         #[serde(default)]
         preview: String,
+        /// Full size of the result text in characters (the preview is cut).
+        #[serde(default)]
+        chars: usize,
     },
     RateLimit {
         status: String,

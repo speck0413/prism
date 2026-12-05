@@ -1,19 +1,24 @@
 //! Subcommand implementations.
 
 use anyhow::{bail, Context, Result};
-use harness_core::backend::TurnRequest;
+use harness_core::backend::{self, TurnRequest};
 use harness_core::config::Config;
 use harness_core::dispatch::{self, dispatch, Call};
 use harness_core::engine::Meta;
 use harness_core::ext::{self, Extensions, Turn};
+use harness_core::reload::{Item, Reloadable};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
 use harness_core::workspace::Workspace;
 use harness_core::{
-    agents, backend, context, council, flow, init as core_init, mcp, memory, session, skills,
-    tasks, workflow,
+    advisor, agents, catalogue, context, council, fingerprint, flow, init as core_init, mcp,
+    memory, models, session, skills, tasks, workflow,
 };
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 const ELIDED: &str = "<elided>";
 const NOTICE_CHARS: usize = 100;
@@ -32,6 +37,13 @@ fn load_extensions(ws: &Workspace) -> Extensions {
 fn load_setup(ws: &Workspace) -> Result<Setup> {
     context::expose_binary_on_path()?;
     Setup::load(ws)
+}
+
+/// Run the fingerprint probe once per CLI version (silent when there is nothing to probe).
+fn auto_fingerprint(setup: &Setup) {
+    if let Ok(backend) = setup.backend(None) {
+        fingerprint::ensure(backend.as_ref(), &setup.models);
+    }
 }
 
 fn workspace() -> Result<Workspace> {
@@ -58,12 +70,41 @@ pub fn doctor() -> Result<()> {
         "backend: {name} ({})",
         backend::kind_of(&setup.config, name)
     );
+    let provider = backend.provider();
+    for site in models::sites(&ws, &setup.config)? {
+        let Some(p) = provider else { break };
+        let r = setup.models.resolve(p, &site.setting);
+        if let Some(w) = setup.models.pin_warning(&r) {
+            println!("warning: {w}");
+        }
+    }
     let req = TurnRequest {
         spec: setup.spec(&ws, Overrides::default()),
         prompt: ELIDED.into(),
     };
+    println!(
+        "model: {} -> {}{}",
+        setup.config.model,
+        req.spec.model,
+        if req.spec.family.is_some() {
+            " (family, floats to the newest)"
+        } else {
+            " (pinned)"
+        }
+    );
+    println!(
+        "catalogue: {}",
+        catalogue::url(&setup.config.models.catalogue_url)
+    );
     for line in backend.doctor(&req) {
         println!("{line}");
+    }
+    auto_fingerprint(&setup);
+    if let Some(r) = fingerprint::read().last() {
+        println!(
+            "fingerprint: {} input tokens per probe call on {} ({} {})",
+            r.input_total, r.model, r.label, r.cli_version
+        );
     }
     println!("workspace: {}", ws.root.display());
     println!(
@@ -110,6 +151,7 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;
+    auto_fingerprint(&setup);
     let req = setup.turn(
         &ws,
         prompt,
@@ -160,6 +202,10 @@ enum Msg {
     Eof,
     /// The agent asked for these MCP servers and ended its turn.
     Mcp(Vec<String>),
+    /// The backend refused this model for free (unknown or unavailable).
+    Rejected(String),
+    /// These workspace items changed on disk (`--watch`).
+    Watch(Vec<Item>),
 }
 
 /// A running session plus the thread printing its events.
@@ -169,64 +215,224 @@ struct Live {
 }
 
 /// The id of the session so far, shared with the printer thread.
-type SessionId = std::sync::Arc<std::sync::Mutex<String>>;
+type SessionId = Arc<Mutex<String>>;
 
-fn start_live(
-    ws: &Workspace,
-    setup: &Setup,
-    overrides: Overrides,
-    tx: std::sync::mpsc::Sender<Msg>,
+/// The chat session and everything needed to restart it with new settings.
+struct Chat {
+    ws: Workspace,
+    rl: Reloadable,
+    tx: Sender<Msg>,
     sid: SessionId,
-) -> Result<(Live, String, Vec<String>)> {
-    let backend = setup.backend(None)?;
-    let req = setup.session(ws, overrides);
-    backend::preflight(backend.as_ref(), &req.spec)?;
-    let (model, tools) = (req.spec.model.clone(), req.spec.tools.clone());
-    let (control, events) = session::start(&backend, &req)?.into_parts();
-    let ws = ws.clone();
-    let printer = std::thread::spawn(move || {
+    live: Option<Live>,
+    enabled: Vec<String>,
+    /// `--model`, or the model a fallback chose.
+    model_override: Option<String>,
+    /// The session id given with `--resume`.
+    resume: Option<String>,
+    /// A turn of this session has completed (so `--resume` has something to resume).
+    succeeded: Arc<AtomicBool>,
+    model: String,
+    family: Option<String>,
+    tools: Vec<String>,
+    last_prompt: String,
+    /// A fallback model was already tried for the last message.
+    retried: bool,
+    hints_seen: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Chat {
+    /// Start (or restart) the session with the current settings.
+    fn start(&mut self) -> Result<()> {
+        let setup = &self.rl.setup;
+        let backend = setup.backend(None)?;
+        let id = self.sid.lock().unwrap().clone();
+        let resume = if self.succeeded.load(Ordering::SeqCst) && !id.is_empty() {
+            Some(id)
+        } else {
+            self.resume.clone()
+        };
+        let req = setup.session(
+            &self.ws,
+            Overrides {
+                model: self.model_override.as_deref(),
+                resume: resume.as_deref(),
+                enabled_mcp: &self.enabled,
+                ..Overrides::default()
+            },
+        );
+        backend::preflight(backend.as_ref(), &req.spec)?;
+        self.model = req.spec.model.clone();
+        self.family = req.spec.family.clone();
+        self.tools = req.spec.tools.clone();
+        let (control, events) = session::start(&backend, &req)?.into_parts();
+        let printer = Printer {
+            ws: self.ws.clone(),
+            config: setup.config.clone(),
+            model: self.model.clone(),
+            tx: self.tx.clone(),
+            sid: self.sid.clone(),
+            succeeded: self.succeeded.clone(),
+            hints_seen: self.hints_seen.clone(),
+        };
+        let printer = std::thread::spawn(move || printer.run(events));
+        self.live = Some(Live { control, printer });
+        Ok(())
+    }
+
+    /// End the running session and start a new one that resumes it.
+    fn restart(&mut self) -> Result<()> {
+        if let Some(live) = self.live.take() {
+            live.control.close();
+            let _ = live.printer.join();
+        }
+        self.start()
+    }
+
+    fn control(&self) -> Result<&session::SessionControl> {
+        Ok(&self.live.as_ref().context("no session")?.control)
+    }
+
+    /// Re-read `items`, say what changed, and restart the session when it must.
+    fn reload(&mut self, items: &[Item], watched: bool) -> Result<()> {
+        let report = self.rl.reload(items)?;
+        let how = if watched { "files changed: " } else { "" };
+        if items.contains(&Item::Extensions) {
+            println!(
+                "{how}reloaded {} extension file(s)",
+                self.rl.setup.ext.list().len()
+            );
+        }
+        for c in &report.changes {
+            println!("{how}reloaded {}: {}", c.item.name(), c.summary);
+        }
+        for w in &report.warnings {
+            println!("warning: {w}");
+        }
+        if report.changes.is_empty() {
+            println!("{how}nothing changed");
+        }
+        if report.restart {
+            println!(
+                "restarting the session ({} changed): it resumes with the new settings, which costs one uncached turn",
+                report.reasons.join(", ")
+            );
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    /// The backend refused `model`: mark it, then retry once with the fallback when the setting
+    /// was a family.
+    fn rejected(&mut self, model: &str) -> Result<()> {
+        catalogue::mark(model, false);
+        let provider = self.rl.setup.backend(None)?.provider().map(str::to_string);
+        let next = match (&self.family, &provider, self.retried) {
+            (Some(family), Some(p), false) => self.rl.setup.models.fallback(p, model, family),
+            _ => None,
+        };
+        let Some(next) = next else {
+            println!(
+                "error: model {model} was refused and no substitute is chosen (it is pinned, or no other model is available); change it in harness.toml"
+            );
+            return Ok(());
+        };
+        println!(
+            "model {model} is not available to this account; retrying once with {}",
+            next.id
+        );
+        self.retried = true;
+        self.model_override = Some(next.id);
+        self.restart()?;
+        let prompt = self.last_prompt.clone();
+        self.control()?.send(&prompt)?;
+        Ok(())
+    }
+}
+
+/// Prints a session's events, learns model availability and shows advisor hints.
+struct Printer {
+    ws: Workspace,
+    config: Config,
+    model: String,
+    tx: Sender<Msg>,
+    sid: SessionId,
+    succeeded: Arc<AtomicBool>,
+    hints_seen: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Printer {
+    fn run(self, events: std::sync::mpsc::Receiver<Event>) {
+        let models = harness_core::models::Models::new(&self.config);
         for event in events {
             match &event {
-                Event::Init { session_id, .. } => *sid.lock().unwrap() = session_id.clone(),
+                Event::Init { session_id, .. } => *self.sid.lock().unwrap() = session_id.clone(),
+                Event::Done(d) if d.model_rejected => {
+                    *self.sid.lock().unwrap() = d.session_id.clone();
+                    let _ = self.tx.send(Msg::Rejected(self.model.clone()));
+                }
                 Event::Done(d) => {
-                    *sid.lock().unwrap() = d.session_id.clone();
+                    *self.sid.lock().unwrap() = d.session_id.clone();
+                    self.succeeded.store(true, Ordering::SeqCst);
+                    if catalogue::availability(&self.model) != Some(true) {
+                        catalogue::mark(&self.model, true);
+                    }
                     println!("{}", summary(d));
-                    let asked = context::take_mcp_requests(&ws, &d.session_id);
+                    self.hints(&models);
+                    let asked = context::take_mcp_requests(&self.ws, &d.session_id);
                     if !asked.is_empty() {
-                        let _ = tx.send(Msg::Mcp(asked));
+                        let _ = self.tx.send(Msg::Mcp(asked));
                     }
                 }
                 Event::Error { message } => println!("error: {message}"),
                 other => print_event(other),
             }
         }
-    });
-    Ok((Live { control, printer }, model, tools))
+    }
+
+    /// Show each advisor hint once per chat session.
+    fn hints(&self, models: &harness_core::models::Models) {
+        let Ok(hints) = advisor::advise(&self.ws, &self.config, models, None) else {
+            return;
+        };
+        let mut seen = self.hints_seen.lock().unwrap();
+        for h in hints {
+            if seen.insert(h.key()) {
+                println!("{}", h.line());
+            }
+        }
+    }
 }
 
 /// A line-mode chat: type while the agent works; lines sent mid-turn are queued.
 /// `/remember <fact>` saves a memory without sending it, `/interrupt` aborts the running turn,
 /// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` put that item into the next message,
 /// `/mcp:NAME` attaches an MCP server (the session restarts and resumes),
-/// `/quit` (or end of input) finishes outstanding work and exits.
-pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
+/// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
+/// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
+pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Result<()> {
     let ws = workspace()?;
-    let setup = load_setup(&ws)?;
+    context::expose_binary_on_path()?;
+    let rl = Reloadable::load(&ws)?;
+    auto_fingerprint(&rl.setup);
     let (tx, rx) = std::sync::mpsc::channel();
-    let sid: SessionId =
-        std::sync::Arc::new(std::sync::Mutex::new(resume.clone().unwrap_or_default()));
-    let mut enabled: Vec<String> = Vec::new();
-    let (mut live, model, tools) = start_live(
-        &ws,
-        &setup,
-        Overrides {
-            model: model.as_deref(),
-            resume: resume.as_deref(),
-            ..Overrides::default()
-        },
-        tx.clone(),
-        sid.clone(),
-    )?;
+    let mut chat = Chat {
+        ws: ws.clone(),
+        rl,
+        tx: tx.clone(),
+        sid: Arc::new(Mutex::new(resume.clone().unwrap_or_default())),
+        live: None,
+        enabled: Vec::new(),
+        model_override: model,
+        resume,
+        succeeded: Arc::new(AtomicBool::new(false)),
+        model: String::new(),
+        family: None,
+        tools: Vec::new(),
+        last_prompt: String::new(),
+        retried: false,
+        hints_seen: Arc::new(Mutex::new(HashSet::new())),
+    };
+    chat.start()?;
     let lines = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -237,40 +443,37 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
         }
         let _ = lines.send(Msg::Eof);
     });
+    if watch {
+        let w = harness_core::watch::Watch::spawn(&ws, harness_core::watch::interval());
+        let changes = tx.clone();
+        std::thread::spawn(move || {
+            // The whole watcher moves in: dropping it would stop the polling thread.
+            let w = w;
+            for items in w.events {
+                if changes.send(Msg::Watch(items)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     // Items the user forced with /skill:, /rules:, /design:, /memory, for the next message.
     let mut forced: Vec<String> = Vec::new();
-    // Servers enabled so far restart the session; `continue_with` is sent to the new one.
-    let restart =
-        |live: Live, enabled: &[String], tx: std::sync::mpsc::Sender<Msg>| -> Result<Live> {
-            live.control.close();
-            let _ = live.printer.join();
-            let id = sid.lock().unwrap().clone();
-            let resume = (!id.is_empty()).then_some(id);
-            println!(
-                "attaching {}: the session restarts, which costs one uncached turn",
-                enabled.join(", ")
-            );
-            let (live, _, _) = start_live(
-                &ws,
-                &setup,
-                Overrides {
-                    model: Some(&model),
-                    resume: resume.as_deref(),
-                    enabled_mcp: enabled,
-                    ..Overrides::default()
-                },
-                tx,
-                sid.clone(),
-            )?;
-            Ok(live)
-        };
     for msg in rx {
         let line = match msg {
             Msg::Eof => break,
             Msg::Mcp(names) => {
-                add_all(&mut enabled, &names);
-                live = restart(live, &enabled, tx.clone())?;
-                live.control.send(&context::mcp_continuation(&names))?;
+                add_all(&mut chat.enabled, &names);
+                attach_notice(&chat.enabled);
+                chat.restart()?;
+                chat.control()?.send(&context::mcp_continuation(&names))?;
+                continue;
+            }
+            Msg::Rejected(model) => {
+                chat.rejected(&model)?;
+                continue;
+            }
+            Msg::Watch(items) => {
+                chat.reload(&items, true)?;
                 continue;
             }
             Msg::Line(line) => line,
@@ -279,23 +482,29 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
         if line == "/quit" {
             break;
         } else if line == "/interrupt" {
-            live.control.interrupt();
+            chat.control()?.interrupt();
             println!("[interrupted]");
         } else if let Some(fact) = line.strip_prefix("/remember ") {
             match memory::add(&ws, fact) {
                 Ok(()) => println!("remembered"),
                 Err(e) => println!("error: {e:#}"),
             }
-        } else if line == "/reload" {
-            for e in setup.ext.reload(&ws) {
-                println!("warning: {e}; skipped");
+        } else if line == "/reload" || line.starts_with("/reload ") {
+            let arg = line.strip_prefix("/reload").unwrap_or_default();
+            match Item::parse_list(arg) {
+                Some(items) => chat.reload(&items, false)?,
+                None => println!(
+                    "error: unknown item {:?}; use all or one of: {}",
+                    arg.trim(),
+                    Item::ALL.map(Item::name).join(", ")
+                ),
             }
-            println!("reloaded {} extension file(s)", setup.ext.list().len());
         } else if let Some(name) = line.strip_prefix("/mcp:") {
             match context::server_exists(&ws, name) {
                 Ok(()) => {
-                    add_all(&mut enabled, &[name.to_string()]);
-                    live = restart(live, &enabled, tx.clone())?;
+                    add_all(&mut chat.enabled, &[name.to_string()]);
+                    attach_notice(&chat.enabled);
+                    chat.restart()?;
                 }
                 Err(e) => println!("error: {e:#}"),
             }
@@ -308,8 +517,8 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
                 }
                 Err(e) => println!("error: {e:#}"),
             }
-        } else if let Some((name, args)) = extension_command(&setup.ext, line) {
-            match setup.ext.run_command(name, args) {
+        } else if let Some((name, args)) = extension_command(&chat.rl.setup.ext, line) {
+            match chat.rl.setup.ext.run_command(name, args) {
                 Ok(text) if text.is_empty() => {}
                 Ok(text) => println!("{text}"),
                 Err(e) => println!("error: {e:#}"),
@@ -318,22 +527,33 @@ pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
             // Model and tools of a running session cannot change; only the prompt is edited.
             let mut turn = Turn {
                 prompt: line.to_string(),
-                model: model.clone(),
-                tools: tools.clone(),
+                model: chat.model.clone(),
+                tools: chat.tools.clone(),
             };
-            setup.ext.fire_before_turn(&mut turn);
+            chat.rl.setup.ext.fire_before_turn(&mut turn);
             if !forced.is_empty() {
                 forced.push(std::mem::take(&mut turn.prompt));
                 turn.prompt = std::mem::take(&mut forced).join("\n\n");
             }
-            if live.control.send(&turn.prompt)? == session::Delivery::Queued {
+            chat.retried = false;
+            chat.last_prompt = turn.prompt.clone();
+            if chat.control()?.send(&turn.prompt)? == session::Delivery::Queued {
                 println!("[queued]");
             }
         }
     }
-    live.control.close();
-    let _ = live.printer.join();
+    if let Some(live) = chat.live.take() {
+        live.control.close();
+        let _ = live.printer.join();
+    }
     Ok(())
+}
+
+fn attach_notice(enabled: &[String]) {
+    println!(
+        "attaching {}: the session restarts, which costs one uncached turn",
+        enabled.join(", ")
+    );
 }
 
 /// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` name the item to force.
@@ -582,6 +802,7 @@ pub fn task_reject(id: &str, note: &str) -> Result<()> {
 pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
+    auto_fingerprint(&setup);
     let mut log = |line: &str| println!("{line}");
     match (id, all) {
         (Some(id), false) => {
@@ -623,6 +844,135 @@ pub fn retro(since: Option<&str>) -> Result<()> {
     let setup = load_setup(&ws)?;
     let path = council::retro(&ws, &setup, since, &mut |l| println!("{l}"))?;
     println!("wrote {}", path.display());
+    Ok(())
+}
+
+/// The catalogue provider of the configured backend.
+fn provider(setup: &Setup) -> Result<&'static str> {
+    backend::provider_of(&setup.config, &setup.config.backend).with_context(|| {
+        format!(
+            "backend {} has no model catalogue provider",
+            setup.config.backend
+        )
+    })
+}
+
+pub fn models_list() -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let provider = provider(&setup)?;
+    let sites = models::sites(&ws, &setup.config)?;
+    let mut families: Vec<(String, Option<catalogue::Model>)> = setup
+        .models
+        .families(provider)
+        .into_iter()
+        .map(|(f, m)| (f, Some(m)))
+        .collect();
+    // Family words used in the config that the catalogue does not know pass through as written.
+    for s in &sites {
+        let r = setup.models.resolve(provider, &s.setting);
+        if let (Some(f), false) = (r.family, r.known) {
+            if !families.iter().any(|(n, _)| *n == f) {
+                families.push((f, None));
+            }
+        }
+    }
+    println!(
+        "catalogue: {}",
+        catalogue::url(&setup.config.models.catalogue_url)
+    );
+    for (family, model) in families {
+        let Some(m) = model else {
+            println!("{family}\t(not in the catalogue; passed to the CLI as written)");
+            continue;
+        };
+        let pinned: Vec<&str> = sites
+            .iter()
+            .filter(|s| {
+                s.setting == m.id
+                    || catalogue::family_of(&s.setting).as_deref() == Some(&family)
+                        && setup.models.resolve(provider, &s.setting).pinned
+            })
+            .map(|s| s.place.as_str())
+            .collect();
+        let price = |p: Option<f64>| p.map_or("-".to_string(), |v| format!("{v}"));
+        println!(
+            "{family}\t{}\tcontext {}\t$/M in {} out {} cache read {} write {}\tpinned: {}\t{}",
+            m.id,
+            m.context,
+            price(m.input),
+            price(m.output),
+            price(m.cache_read),
+            price(m.cache_write),
+            if pinned.is_empty() {
+                "no".to_string()
+            } else {
+                pinned.join(", ")
+            },
+            match catalogue::availability(&m.id) {
+                Some(true) => "available",
+                Some(false) => "unavailable",
+                None => "availability unknown",
+            }
+        );
+    }
+    let bad = catalogue::unavailable();
+    if !bad.is_empty() {
+        println!("unavailable: {}", bad.join(", "));
+    }
+    Ok(())
+}
+
+pub fn models_pin(family: &str, role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let id = models::pin(&ws, &setup.models, provider(&setup)?, family, role)?;
+    match role {
+        Some(r) => println!("pinned agent {r} to {id}"),
+        None => println!("pinned {family} to {id} in harness.toml"),
+    }
+    Ok(())
+}
+
+pub fn models_unpin(family: Option<&str>, role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let done = models::unpin(&ws, &setup.models, provider(&setup)?, family, role)?;
+    if done.is_empty() {
+        println!("nothing to unpin");
+    }
+    for d in done {
+        println!("unpinned {d}");
+    }
+    Ok(())
+}
+
+pub fn fingerprint_run() -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    let (r, drift) = fingerprint::run(backend.as_ref(), &setup.models)?;
+    println!(
+        "fingerprint: {} {} sends {} input tokens per call on {}",
+        r.label, r.cli_version, r.input_total, r.model
+    );
+    match drift {
+        Some(d) => println!("{}", d.message()),
+        None => println!("no earlier version to compare with"),
+    }
+    Ok(())
+}
+
+pub fn advise(since: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let hints = advisor::advise(&ws, &setup.config, &setup.models, since)?;
+    if hints.is_empty() {
+        println!("no recommendations");
+    }
+    for h in hints {
+        println!("{}", h.line());
+    }
     Ok(())
 }
 

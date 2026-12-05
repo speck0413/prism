@@ -1,4 +1,4 @@
-model = "sonnet"                 # passed to --model (haiku|sonnet|opus or a full id)
+model = "sonnet"                 # a family (haiku|sonnet|opus|...) floats to the newest model of it; a full id is pinned (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
 tools = ["Read", "Edit", "Write", "Bash"]
@@ -16,3 +16,22 @@ members = [
   { name = "skeptic",   model = "opus",   agent = "council-skeptic" },
 ]
 chair = { model = "opus", agent = "council-chair" }
+
+[models]
+catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; cached 24 h; $HARNESS_CATALOGUE_URL overrides
+
+[backends.claude]
+cli = "latest"                # latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path
+
+[advisor]                     # thresholds of `harness advise` and the hints in chat (recommend only)
+tiny_turn_min_count = 3
+tiny_turn_max_output_tokens = 300
+price_ratio = 4.0
+skill_sessions = 20
+skill_no_tool_min = 3
+skill_max_chars = 8000
+skill_description_max_chars = 200
+rules_max_factor = 3
+mcp_unused_min_sessions = 3
+tool_output_max_chars = 20000
+fingerprint_drift_tokens = 100

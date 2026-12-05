@@ -6,7 +6,7 @@
 use crate::agents::Agent;
 use crate::claude::ClaudeCli;
 use crate::config::Config;
-use crate::engine::Meta;
+use crate::engine::{Meta, TurnOutcome};
 use crate::ext::Extensions;
 use crate::session::SessionHandle;
 use crate::stream::Event;
@@ -37,6 +37,29 @@ pub struct Capabilities {
     pub live_input: bool,
 }
 
+/// Turns one line of a raw transcript into events.
+pub type TranscriptParser = fn(&str) -> Vec<Event>;
+
+/// The runtime behind a backend: a display name and its version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Runtime {
+    pub label: String,
+    pub version: String,
+}
+
+/// Result of a fingerprint probe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Probe {
+    /// Everything sent as input: fresh + cached + cache-written tokens.
+    Done {
+        input_total: u64,
+    },
+    /// The model was refused (unknown or unavailable).
+    ModelRejected,
+    Failed(String),
+    Unsupported,
+}
+
 /// Everything a backend needs to run a call, independent of any backend's flags.
 #[derive(Debug, Clone)]
 pub struct CallSpec {
@@ -44,6 +67,8 @@ pub struct CallSpec {
     /// Name of the configured backend running this call (recorded in dispatch records).
     pub backend: String,
     pub model: String,
+    /// Set when `model` came from a family word (it may then fall back if refused).
+    pub family: Option<String>,
     pub system_prompt: String,
     pub tools: Vec<String>,
     pub allow: Vec<String>,
@@ -94,6 +119,29 @@ pub trait Backend: Send + Sync {
         let _ = req;
         bail!("backend {} has no live sessions", self.name())
     }
+    /// The model catalogue provider this backend's model ids come from (`None`: no catalogue).
+    fn provider(&self) -> Option<&str> {
+        None
+    }
+    /// Whether the finished turn was refused for free because the model is unknown or not
+    /// available to this account.
+    fn model_rejected(&self, outcome: &TurnOutcome) -> bool {
+        let _ = outcome;
+        false
+    }
+    /// The runtime behind the backend and its version, when it has one.
+    fn runtime(&self) -> Option<Runtime> {
+        None
+    }
+    /// The fingerprint probe on `model` (see `fingerprint`).
+    fn probe(&self, model: &str) -> Probe {
+        let _ = model;
+        Probe::Unsupported
+    }
+    /// Parser for the lines of this backend's raw transcripts (the advisor reads them).
+    fn transcript_parser(&self) -> Option<TranscriptParser> {
+        None
+    }
     /// Lines for `harness doctor`: the runtime, its version, how the call is built.
     fn doctor(&self, req: &TurnRequest) -> Vec<String> {
         let _ = req;
@@ -108,6 +156,8 @@ pub struct BackendConfig {
     pub kind: String,
     /// `jsonl-adapter` only: the adapter command and its arguments.
     pub command: Vec<String>,
+    /// `claude-cli` only: `latest` (default), a version kept by Claude Code, or a path.
+    pub cli: Option<String>,
 }
 
 /// Build the backend called `name` from the configuration. `claude` needs no entry.
@@ -127,7 +177,8 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
         );
     };
     match entry.kind.as_str() {
-        "claude-cli" => Ok(Arc::new(ClaudeCli::new(name))),
+        "claude-cli" => Ok(Arc::new(ClaudeCli::configured(name, entry.cli.as_deref())?)),
+        "" if name == "claude" => Ok(Arc::new(ClaudeCli::configured(name, entry.cli.as_deref())?)),
         "jsonl-adapter" => {
             if entry.command.is_empty() {
                 bail!("backend {name}: kind jsonl-adapter needs `command = [..]`");
@@ -199,10 +250,20 @@ pub fn capability_warnings(spec: &CallSpec, backend: &str, caps: &Capabilities) 
 
 /// Kind of the configured backend `name` (`claude-cli` for the built-in default).
 pub fn kind_of(config: &Config, name: &str) -> String {
-    config
-        .backends
-        .get(name)
-        .map_or_else(|| "claude-cli".to_string(), |b| b.kind.clone())
+    match config.backends.get(name) {
+        Some(b) if !(b.kind.is_empty() && name == "claude") => b.kind.clone(),
+        _ => "claude-cli".to_string(),
+    }
+}
+
+/// The catalogue provider of a backend kind.
+pub fn provider_for_kind(kind: &str) -> Option<&'static str> {
+    (kind == "claude-cli").then_some(crate::claude::PROVIDER)
+}
+
+/// The catalogue provider of the configured backend `name`.
+pub fn provider_of(config: &Config, name: &str) -> Option<&'static str> {
+    provider_for_kind(&kind_of(config, name))
 }
 
 /// Before starting a call: warn on stderr about features the backend lacks, and refuse to resume

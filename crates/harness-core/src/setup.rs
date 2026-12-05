@@ -7,6 +7,7 @@ use crate::context;
 use crate::engine::Meta;
 use crate::ext::{self, Extensions, Turn};
 use crate::mcp;
+use crate::models::{Models, Resolved};
 use crate::prompt;
 use crate::workspace::Workspace;
 use anyhow::Result;
@@ -21,6 +22,7 @@ pub struct Setup {
     pub system_prompt: String,
     pub agents: Vec<Agent>,
     pub ext: Extensions,
+    pub models: Models,
 }
 
 /// Per-call overrides on top of the workspace defaults.
@@ -50,17 +52,55 @@ impl Setup {
         for e in errors {
             eprintln!("warning: {e}; skipped");
         }
+        let models = Models::new(&config);
         Ok(Self {
             config,
             system_prompt,
             agents,
             ext,
+            models,
         })
     }
 
     /// The model for a call: the override if given, else the configured one.
     pub fn model(&self, model: Option<&str>) -> String {
         model.unwrap_or(&self.config.model).to_string()
+    }
+
+    /// Resolve a model setting (family word or pinned id) for the named backend; warns once about
+    /// a pinned id the catalogue does not list.
+    pub fn resolve_model(&self, backend: &str, setting: &str) -> Resolved {
+        let Some(provider) = backend::provider_of(&self.config, backend) else {
+            return Resolved {
+                id: setting.to_string(),
+                family: None,
+                pinned: true,
+                known: true,
+            };
+        };
+        let r = self.models.resolve(provider, setting);
+        if let Some(w) = self.models.pin_warning(&r) {
+            eprintln!("warning: {w}");
+        }
+        r
+    }
+
+    /// The request to retry with after the backend refused `req`'s model: marks the model
+    /// unavailable and picks the fallback (family settings only). `None` when there is none.
+    pub fn fallback(&self, backend: &dyn Backend, req: &TurnRequest) -> Option<TurnRequest> {
+        crate::catalogue::mark(&req.spec.model, false);
+        let family = req.spec.family.as_deref()?;
+        let next = self
+            .models
+            .fallback(backend.provider()?, &req.spec.model, family)?;
+        println!(
+            "model {} is not available to this account; retrying once with {}",
+            req.spec.model, next.id
+        );
+        let mut retry = req.clone();
+        retry.spec.model = next.id;
+        retry.spec.family = next.family;
+        Some(retry)
     }
 
     /// The backend name for a call: the override, else `backend` in the config.
@@ -79,10 +119,13 @@ impl Setup {
         let mut allow = self.config.allow.clone();
         allow.push(CTX_LOAD_ALLOW.into());
         allow.extend(o.extra_allow.iter().cloned());
+        let backend = self.backend_name(o.backend).to_string();
+        let model = self.resolve_model(&backend, &self.model(o.model));
         let mut spec = CallSpec {
             ws: ws.clone(),
-            backend: self.backend_name(o.backend).to_string(),
-            model: self.model(o.model),
+            backend,
+            model: model.id,
+            family: model.family,
             system_prompt: self.system_prompt.clone(),
             tools: o.tools.map_or_else(
                 || self.config.effective_tools(has_agents),
@@ -170,7 +213,10 @@ impl Setup {
             tools: spec.tools.clone(),
         };
         self.ext.fire_before_turn(&mut turn);
-        spec.model = turn.model;
+        if turn.model != spec.model {
+            let r = self.resolve_model(&spec.backend, &turn.model);
+            (spec.model, spec.family) = (r.id, r.family);
+        }
         spec.tools = turn.tools;
         TurnRequest {
             spec,

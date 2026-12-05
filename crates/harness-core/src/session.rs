@@ -274,6 +274,7 @@ mod tests {
                 ws: Workspace::at("/w"),
                 backend: "mock".into(),
                 model: "m".into(),
+                family: None,
                 system_prompt: String::new(),
                 tools: vec![],
                 allow: vec![],

@@ -6,7 +6,7 @@ use crate::engine::{self, Meta, TurnOutcome};
 use crate::setup::{Overrides, Setup};
 use crate::stream::Event;
 use crate::workspace::Workspace;
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 #[derive(Default)]
 pub struct Call {
@@ -46,7 +46,8 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
 
 /// Run a turn; when the agent asked for MCP servers (`harness ctx load mcp:<name>`) and ended its
 /// turn, run one more turn that resumes the session with those servers attached. The returned
-/// outcome has both turns' text and the last turn's result.
+/// outcome has both turns' text and the last turn's result. A model the backend refuses for free
+/// is marked unavailable; a family setting retries once with the fallback, a pinned one fails.
 pub fn run_with_mcp(
     ws: &Workspace,
     setup: &Setup,
@@ -54,11 +55,51 @@ pub fn run_with_mcp(
     req: &TurnRequest,
     mut on_event: impl FnMut(&Event),
 ) -> Result<TurnOutcome> {
-    let first = engine::run_turn(backend, req, &mut on_event)?;
-    let Some(next) = setup.mcp_resume(ws, req, &first.session_id) else {
+    let (req, first) = run_learning(setup, backend, req, &mut on_event)?;
+    let Some(next) = setup.mcp_resume(ws, &req, &first.session_id) else {
         return Ok(first);
     };
-    let mut second = engine::run_turn(backend, &next, on_event)?;
+    let (_, mut second) = run_learning(setup, backend, &next, &mut on_event)?;
     second.text = format!("{}\n{}", first.text, second.text);
     Ok(second)
+}
+
+/// One turn plus what it teaches about the model's availability; returns the request that
+/// finally ran (the fallback when the model was refused).
+fn run_learning(
+    setup: &Setup,
+    backend: &dyn Backend,
+    req: &TurnRequest,
+    on_event: &mut impl FnMut(&Event),
+) -> Result<(TurnRequest, TurnOutcome)> {
+    let out = engine::run_turn(backend, req, &mut *on_event)?;
+    if !backend.model_rejected(&out) {
+        note_available(&req.spec.model, &out);
+        return Ok((req.clone(), out));
+    }
+    let Some(retry) = setup.fallback(backend, req) else {
+        bail!(
+            "model {} was refused (unrecognized or not available to this account) and is {}; \
+             no substitute is chosen",
+            req.spec.model,
+            if req.spec.family.is_some() {
+                "a family with no other available model"
+            } else {
+                "pinned"
+            }
+        );
+    };
+    let again = engine::run_turn(backend, &retry, &mut *on_event)?;
+    if backend.model_rejected(&again) {
+        crate::catalogue::mark(&retry.spec.model, false);
+        bail!("model {} was refused too; giving up", retry.spec.model);
+    }
+    note_available(&retry.spec.model, &again);
+    Ok((retry, again))
+}
+
+fn note_available(model: &str, out: &TurnOutcome) {
+    if out.done.is_some() && crate::catalogue::availability(model) != Some(true) {
+        crate::catalogue::mark(model, true);
+    }
 }

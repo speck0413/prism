@@ -40,11 +40,18 @@ printf '%s\0' "$@" > "$D/argv.$n"
 echo "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$D/automem.$n"
 sid="live-$n"
 inited=0
+model=""; prev=""
+for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
+echo "$model" >> "$D/models.log"
 content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
   echo "$line" >> "$D/raw.log"
+  if [ -f "$D/rejected" ] && grep -qx "$model" "$D/rejected"; then
+    echo '{"type":"result","session_id":"'$sid'","is_error":true,"api_error_status":404,"total_cost_usd":0,"terminal_reason":"api_error","num_turns":0,"duration_ms":1,"usage":{},"result":"unrecognized_model"}'
+    continue
+  fi
   if [ $inited = 0 ]; then
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
     inited=1
@@ -67,6 +74,35 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A fake claude for models and fingerprints: `--version` comes from `t/version`; models listed in
+/// `t/rejected` get the free unrecognized-model error; the fixed probe (system prompt "Reply with
+/// ok.") reports `t/probe-tokens` input tokens; anything else replays the recorded fixture.
+/// Every call appends `model=<m> sys=<first 14 chars>` to `t/calls.log`.
+const FULL_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then cat "$D/version" 2>/dev/null || echo "9.9.9 (Claude Code)"; exit 0; fi
+model=""; sys=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--model" ] && model="$a"
+  [ "$prev" = "--system-prompt" ] && sys="$a"
+  prev="$a"
+done
+printf '%s\0' "$@" > "$D/last-argv"
+echo "model=$model sys=${sys:0:14}" >> "$D/calls.log"
+if [ -f "$D/rejected" ] && grep -qx "$model" "$D/rejected"; then
+  echo '{"type":"result","session_id":"rej","is_error":true,"api_error_status":404,"total_cost_usd":0,"terminal_reason":"api_error","num_turns":0,"duration_ms":1,"usage":{},"result":"API Error: unrecognized_model"}'
+  exit 0
+fi
+if [ "$sys" = "Reply with ok." ]; then
+  tokens=$(cat "$D/probe-tokens" 2>/dev/null || echo 1000)
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"'$model'","tools":["Read"],"mcp_servers":[]}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{}}}'
+  echo '{"type":"result","session_id":"probe","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$tokens',"output_tokens":4},"result":"ok"}'
+  exit 0
+fi
+cat "$HARNESS_TEST_FIXTURE"
+"#;
+
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -82,13 +118,30 @@ impl Env {
             ("fake-claude", FAKE),
             ("fake-flow", FLOW_FAKE),
             ("fake-live", LIVE_FAKE),
+            ("fake-full", FULL_FAKE),
         ] {
             let script = env.path(name);
             std::fs::write(&script, text).unwrap();
             make_executable(&script);
         }
         std::fs::create_dir_all(env.path("t")).unwrap();
+        env.catalogue("{}");
         env
+    }
+
+    /// Replace the model catalogue every harness process of this env reads.
+    fn catalogue(&self, json: &str) {
+        std::fs::write(self.path("catalogue.json"), json).unwrap();
+    }
+
+    /// The environment that isolates harness from the real network, cache and CLI versions.
+    fn isolate(&self, cmd: &mut Command) {
+        cmd.env(
+            "HARNESS_CATALOGUE_URL",
+            format!("file://{}", self.path("catalogue.json").display()),
+        )
+        .env("XDG_CACHE_HOME", self.path("cache"))
+        .env("HARNESS_CLAUDE_VERSIONS", self.path("versions"));
     }
 
     /// An initialised workspace whose claude is the scripted flow fake and whose e2e check is `e2e`.
@@ -102,11 +155,34 @@ impl Env {
         env
     }
 
+    /// An initialised workspace whose claude is the models/fingerprint fake, with a catalogue.
+    fn full(catalogue: &str) -> Self {
+        let mut env = Self::new();
+        env.bin = "fake-full";
+        env.catalogue(catalogue);
+        env.ok(&["init"]);
+        env.seed_fingerprint();
+        env
+    }
+
+    /// The fakes' default version already has a fingerprint, so only tests that change the version
+    /// see an automatic probe.
+    fn seed_fingerprint(&self) {
+        let dir = self.path("cache/harness");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cli-fingerprints.jsonl"),
+            "{\"label\":\"Claude Code\",\"cli_version\":\"9.9.9\",\"model\":\"seed\",\"input_total\":1,\"ts\":\"t\"}\n",
+        )
+        .unwrap();
+    }
+
     /// An initialised workspace whose claude is the live-session fake.
     fn live() -> Self {
         let mut env = Self::new();
         env.bin = "fake-live";
         env.ok(&["init"]);
+        env.seed_fingerprint();
         env
     }
 
@@ -120,6 +196,10 @@ impl Env {
 
     /// Start `harness chat` with piped stdin and a line channel over stdout.
     fn chat(&self, args: &[&str]) -> Chat {
+        self.chat_with(args, &[])
+    }
+
+    fn chat_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Chat {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
         cmd.arg("chat")
             .args(args)
@@ -129,6 +209,8 @@ impl Env {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        self.isolate(&mut cmd);
+        cmd.envs(envs.iter().copied());
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
@@ -197,15 +279,15 @@ impl Env {
     fn harness(&self, args: &[&str]) -> Output {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../harness-core/tests/fixtures/read_turn.jsonl");
-        Command::new(env!("CARGO_BIN_EXE_harness"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        cmd.args(args)
             .current_dir(self.workspace())
             .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
             .env("HARNESS_TEST_DIR", self.path("t"))
             .env("HARNESS_TEST_ARGV", self.path("argv"))
-            .env("HARNESS_TEST_FIXTURE", fixture)
-            .output()
-            .unwrap()
+            .env("HARNESS_TEST_FIXTURE", fixture);
+        self.isolate(&mut cmd);
+        cmd.output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -1835,4 +1917,744 @@ fn chat_resumes_with_the_server_the_agent_asked_for() {
     let second = env.call_at("t/argv.2");
     assert_eq!(flag_of(&second, "--resume"), "live-1");
     assert!(flag_of(&second, "--mcp-config").contains("mcp-enabled-fs"));
+}
+
+// ---- phase 5b: models, CLI pinning, fingerprint, reload, advisor ----
+
+/// A test catalogue with its own ids: two haiku, one sonnet, one opus, one unrelated provider.
+const CATALOGUE: &str = r#"{
+ "anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "limit": {"context": 200000, "output": 8000},
+     "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}},
+  "claude-haiku-9-0": {"name": "H0", "release_date": "2026-02-01", "limit": {"context": 200000, "output": 8000},
+     "cost": {"input": 0.8, "output": 4.0, "cache_read": 0.08, "cache_write": 1.0}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "limit": {"context": 1000000, "output": 64000},
+     "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
+  "claude-opus-9-1": {"name": "O1", "release_date": "2026-10-03", "limit": {"context": 200000, "output": 32000},
+     "cost": {"input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75}}}},
+ "other": {"models": {"gizmo-1": {"name": "G", "release_date": "2026-01-01", "cost": {"input": 0.01, "output": 0.02}}}}
+}"#;
+
+fn model_arg(env: &Env) -> String {
+    flag_of(&env.call_at("t/last-argv"), "--model").to_string()
+}
+
+fn toml_text(env: &Env) -> String {
+    env.ws_file(".harness/harness.toml")
+}
+
+fn set_toml(env: &Env, text: &str) {
+    std::fs::write(env.workspace().join(".harness/harness.toml"), text).unwrap();
+}
+
+#[test]
+fn models_lists_families_with_newest_model_prices_and_pins() {
+    let env = Env::full(CATALOGUE);
+    let out = env.ok(&["models"]);
+    let haiku = out.lines().find(|l| l.starts_with("haiku")).unwrap();
+    assert!(haiku.contains("claude-haiku-9-1"), "{out}");
+    assert!(haiku.contains("context 200000"), "{out}");
+    assert!(
+        haiku.contains("in 1 out 5 cache read 0.1 write 1.25"),
+        "{out}"
+    );
+    assert!(haiku.contains("pinned: no"), "{out}");
+    assert!(haiku.contains("availability unknown"), "{out}");
+    assert!(out.contains("claude-sonnet-9-1") && out.contains("claude-opus-9-1"));
+    assert!(
+        !out.contains("gizmo"),
+        "other providers are not listed: {out}"
+    );
+    // Cheapest family first.
+    assert!(out.find("haiku").unwrap() < out.find("opus").unwrap());
+}
+
+#[test]
+fn family_floats_to_the_newest_and_a_full_id_is_passed_as_is() {
+    let env = Env::full(CATALOGUE);
+    env.ok(&["ask", "hi"]);
+    assert_eq!(model_arg(&env), "claude-sonnet-9-1");
+    env.ok(&["ask", "hi", "--model", "haiku"]);
+    assert_eq!(model_arg(&env), "claude-haiku-9-1");
+    // A family the catalogue lacks goes to the CLI as written (it accepts aliases).
+    env.ok(&["ask", "hi", "--model", "fable"]);
+    assert_eq!(model_arg(&env), "fable");
+    // A pinned id is passed untouched, even an old one.
+    env.ok(&["ask", "hi", "--model", "claude-haiku-9-0"]);
+    assert_eq!(model_arg(&env), "claude-haiku-9-0");
+    // A newer release moves the family on its own.
+    env.catalogue(&CATALOGUE.replace("\"claude-opus-9-1\": {", "\"claude-sonnet-9-2\": {\"release_date\": \"2026-11-01\", \"cost\": {\"input\": 3.0}}, \"claude-opus-9-1\": {"));
+    env.ok(&["ask", "hi"]);
+    assert_eq!(model_arg(&env), "claude-sonnet-9-2");
+}
+
+#[test]
+fn pin_writes_the_resolved_id_and_unpin_reverts_it() {
+    let env = Env::full(CATALOGUE);
+    let out = env.ok(&["models", "pin", "sonnet"]);
+    assert!(out.contains("claude-sonnet-9-1"), "{out}");
+    let t = toml_text(&env);
+    assert!(t.contains("model = \"claude-sonnet-9-1\""), "{t}");
+    assert!(
+        !t.contains("\"sonnet\""),
+        "the council member's model is pinned too: {t}"
+    );
+    let listed = env.ok(&["models"]);
+    let sonnet = listed.lines().find(|l| l.starts_with("sonnet")).unwrap();
+    assert!(sonnet.contains("pinned: harness.toml: model"), "{listed}");
+    // A newer sonnet appears; the pinned id stays.
+    let newer = CATALOGUE.replace("\"claude-opus-9-1\": {", "\"claude-sonnet-9-3\": {\"release_date\": \"2026-11-01\", \"cost\": {\"input\": 3.0}}, \"claude-opus-9-1\": {");
+    env.catalogue(&newer);
+    env.ok(&["ask", "hi"]);
+    assert_eq!(model_arg(&env), "claude-sonnet-9-1");
+    let out = env.ok(&["models", "unpin"]);
+    assert!(out.contains("claude-sonnet-9-1 -> sonnet"), "{out}");
+    assert!(toml_text(&env).contains("model = \"sonnet\""));
+    assert!(!toml_text(&env).contains("claude-"));
+    env.ok(&["ask", "hi"]);
+    assert_eq!(model_arg(&env), "claude-sonnet-9-3");
+}
+
+#[test]
+fn pin_and_unpin_a_role_edit_only_that_agents_frontmatter() {
+    let env = Env::full(CATALOGUE);
+    env.ok(&[
+        "agent",
+        "new",
+        "scribe",
+        "--description",
+        "d",
+        "--model",
+        "haiku",
+    ]);
+    env.ok(&["agent", "new", "other", "--description", "d"]);
+    env.ok(&["models", "pin", "haiku", "--role", "scribe"]);
+    let scribe = env.ws_file(".harness/agents/scribe.md");
+    assert!(scribe.contains("model: claude-haiku-9-1"), "{scribe}");
+    assert!(toml_text(&env).contains("model = \"sonnet\""));
+    // An agent without a model line gets one.
+    env.ok(&["models", "pin", "opus", "--role", "other"]);
+    assert!(env
+        .ws_file(".harness/agents/other.md")
+        .contains("model: claude-opus-9-1"));
+    let listed = env.ok(&["models"]);
+    assert!(listed.contains("pinned: agents/scribe.md"), "{listed}");
+    env.ok(&["models", "unpin", "--role", "scribe"]);
+    assert!(env
+        .ws_file(".harness/agents/scribe.md")
+        .contains("model: haiku"));
+    assert!(env
+        .ws_file(".harness/agents/other.md")
+        .contains("claude-opus-9-1"));
+    // Unknown families are refused.
+    let out = env.harness(&["models", "pin", "nonesuch"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("nonesuch"));
+}
+
+#[test]
+fn a_pinned_id_missing_from_the_catalogue_warns_but_is_still_used() {
+    let env = Env::full(CATALOGUE);
+    let cfg = toml_text(&env).replace("model = \"sonnet\"", "model = \"claude-sonnet-1-0\"");
+    set_toml(&env, &cfg);
+    let doctor = env.ok(&["doctor"]);
+    assert!(
+        doctor.contains("warning: pinned model claude-sonnet-1-0 is not in the model catalogue"),
+        "{doctor}"
+    );
+    let out = env.harness(&["ask", "hi"]);
+    assert!(out.status.success());
+    assert!(stderr(&out).contains("claude-sonnet-1-0 is not in the model catalogue"));
+    assert_eq!(model_arg(&env), "claude-sonnet-1-0");
+}
+
+#[test]
+fn a_refused_family_model_retries_once_with_the_next_cheapest_and_is_remembered() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/rejected"), "claude-haiku-9-1\n").unwrap();
+    let out = env.ok(&["ask", "hi", "--model", "haiku"]);
+    assert!(
+        out.contains("model claude-haiku-9-1 is not available to this account; retrying once with claude-haiku-9-0"),
+        "{out}"
+    );
+    assert!(out.contains("hello"), "{out}");
+    assert_eq!(env.read("t/calls.log").lines().count(), 2);
+    // Learned: the next call goes straight to the available one.
+    env.ok(&["ask", "hi", "--model", "haiku"]);
+    assert_eq!(model_arg(&env), "claude-haiku-9-0");
+    assert_eq!(env.read("t/calls.log").lines().count(), 3);
+    let listed = env.ok(&["models"]);
+    assert!(listed.contains("unavailable: claude-haiku-9-1"), "{listed}");
+    let cache = env.read("cache/harness/availability.json");
+    assert!(
+        cache.contains("claude-haiku-9-0") && cache.contains("\"unavailable\""),
+        "{cache}"
+    );
+}
+
+#[test]
+fn a_refused_only_model_of_a_family_moves_up_to_the_next_family_by_price() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/rejected"), "claude-sonnet-9-1\n").unwrap();
+    let out = env.ok(&["ask", "hi"]);
+    assert!(out.contains("retrying once with claude-opus-9-1"), "{out}");
+    assert_eq!(model_arg(&env), "claude-opus-9-1");
+}
+
+#[test]
+fn a_refused_pinned_model_fails_loudly_without_a_substitute() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/rejected"), "claude-sonnet-9-1\n").unwrap();
+    let out = env.harness(&["ask", "hi", "--model", "claude-sonnet-9-1"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("pinned"), "{}", stderr(&out));
+    assert_eq!(env.read("t/calls.log").lines().count(), 1, "no retry");
+}
+
+#[test]
+fn chat_retries_a_refused_family_model_with_the_fallback_and_resends() {
+    let env = Env::live();
+    env.catalogue(CATALOGUE);
+    std::fs::write(env.path("t/rejected"), "claude-haiku-9-1\n").unwrap();
+    let mut chat = env.chat(&["--model", "haiku"]);
+    chat.send("hello");
+    chat.wait_for("retrying once with claude-haiku-9-0");
+    chat.wait_for("echo hello");
+    chat.finish();
+    assert_eq!(
+        env.read("t/models.log").lines().collect::<Vec<_>>(),
+        ["claude-haiku-9-1", "claude-haiku-9-0"]
+    );
+}
+
+#[test]
+fn claude_cli_pins_to_an_installed_version_and_doctor_lists_them() {
+    let env = Env::full(CATALOGUE);
+    let versions = env.path("versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    for v in ["2.1.9", "2.1.10"] {
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"{v} (Claude Code)\"; exit 0; fi\ntouch \"$HARNESS_TEST_DIR/ran-{v}\"\ncat \"$HARNESS_TEST_FIXTURE\"\n"
+        );
+        std::fs::write(versions.join(v), script).unwrap();
+        make_executable(&versions.join(v));
+    }
+    set_toml(
+        &env,
+        &toml_text(&env).replace("cli = \"latest\"", "cli = \"2.1.9\""),
+    );
+    env.ok(&["ask", "hi"]);
+    assert!(env.path("t/ran-2.1.9").exists() && !env.path("t/ran-2.1.10").exists());
+    let doctor = env.ok(&["doctor"]);
+    assert!(
+        doctor.contains("claude versions installed: 2.1.9 (in use), 2.1.10"),
+        "{doctor}"
+    );
+    // A missing version is an error that lists what is installed.
+    set_toml(
+        &env,
+        &toml_text(&env).replace("cli = \"2.1.9\"", "cli = \"2.1.5\""),
+    );
+    let out = env.harness(&["ask", "hi"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("2.1.5") && err.contains("2.1.9, 2.1.10"),
+        "{err}"
+    );
+    // A path works too.
+    let path = versions.join("2.1.10");
+    set_toml(
+        &env,
+        &toml_text(&env).replace("cli = \"2.1.5\"", &format!("cli = \"{}\"", path.display())),
+    );
+    env.ok(&["ask", "hi"]);
+    assert!(env.path("t/ran-2.1.10").exists());
+}
+
+fn fingerprints(env: &Env) -> Vec<serde_json::Value> {
+    env.read("cache/harness/cli-fingerprints.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["model"] != "seed")
+        .collect()
+}
+
+#[test]
+fn fingerprint_probes_the_cheapest_model_and_reports_drift_between_versions() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/version"), "2.1.333 (Claude Code)\n").unwrap();
+    std::fs::write(env.path("t/probe-tokens"), "3600").unwrap();
+    let out = env.ok(&["fingerprint"]);
+    assert!(
+        out.contains("sends 3603 input tokens per call on claude-haiku-9-0"),
+        "{out}"
+    );
+    assert!(out.contains("no earlier version"), "{out}");
+    let argv = env.call_at("t/last-argv");
+    assert_eq!(flag_of(&argv, "--system-prompt"), "Reply with ok.");
+    assert_eq!(flag_of(&argv, "--tools"), "Read");
+    assert_eq!(prompt_of(&argv), "ok");
+    assert_eq!(flag_of(&argv, "--model"), "claude-haiku-9-0");
+
+    std::fs::write(env.path("t/version"), "2.1.334 (Claude Code)\n").unwrap();
+    std::fs::write(env.path("t/probe-tokens"), "4012").unwrap();
+    let out = env.ok(&["fingerprint"]);
+    assert!(
+        out.contains("Claude Code 2.1.334 sends +412 tokens per call compared with 2.1.333"),
+        "{out}"
+    );
+    let rec = fingerprints(&env);
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[1]["cli_version"], "2.1.334");
+    assert_eq!(rec[1]["model"], "claude-haiku-9-0");
+    assert_eq!(rec[1]["input_total"], 4015);
+    assert!(rec[1]["ts"].as_str().unwrap().ends_with('Z'));
+}
+
+#[test]
+fn a_new_cli_version_is_fingerprinted_once_automatically() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/version"), "2.1.333 (Claude Code)\n").unwrap();
+    let out = env.ok(&["ask", "hi"]);
+    assert!(out.contains("differs from the last fingerprint"), "{out}");
+    assert_eq!(fingerprints(&env).len(), 1);
+    // Same version: no second probe.
+    let out = env.ok(&["ask", "hi"]);
+    assert!(!out.contains("fingerprint"), "{out}");
+    assert_eq!(fingerprints(&env).len(), 1);
+    std::fs::write(env.path("t/version"), "2.1.334 (Claude Code)\n").unwrap();
+    std::fs::write(env.path("t/probe-tokens"), "1500").unwrap();
+    let out = env.ok(&["ask", "hi"]);
+    assert!(
+        out.contains("sends +500 tokens per call compared with 2.1.333"),
+        "{out}"
+    );
+    assert_eq!(fingerprints(&env).len(), 2);
+}
+
+#[test]
+fn the_probe_skips_a_refused_model_and_marks_it() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(env.path("t/rejected"), "claude-haiku-9-0\n").unwrap();
+    let out = env.ok(&["fingerprint"]);
+    assert!(out.contains("on claude-haiku-9-1"), "{out}");
+    assert!(env
+        .ok(&["models"])
+        .contains("unavailable: claude-haiku-9-0"));
+}
+
+// ---- reload ----
+
+fn starts(env: &Env) -> String {
+    env.read("t/starts").trim().to_string()
+}
+
+#[test]
+fn reload_restarts_with_resume_only_when_the_session_must() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    // A workflow change needs no new process.
+    let wf = env.workspace().join(".harness/workflows/extra.toml");
+    std::fs::write(&wf, "name = \"extra\"\n").unwrap();
+    chat.send("/reload workflows");
+    chat.wait_for("reloaded workflows: added .harness/workflows/extra.toml");
+    chat.send("two");
+    chat.wait_for("echo two");
+    assert_eq!(starts(&env), "1");
+    // Memory is part of the system prompt: the session restarts and resumes.
+    env.ok(&["remember", "the build uses just"]);
+    chat.send("/reload memory");
+    chat.wait_for("reloaded memory: added .harness/memory.md");
+    chat.wait_for("restarting the session (system prompt changed)");
+    chat.send("three");
+    chat.wait_for("echo three");
+    assert_eq!(starts(&env), "2");
+    let second = env.call_at("t/argv.2");
+    assert_eq!(flag_of(&second, "--resume"), "live-1");
+    assert!(flag_of(&second, "--system-prompt").contains("the build uses just"));
+    // Nothing changed: no restart.
+    chat.send("/reload all");
+    chat.wait_for("nothing changed");
+    chat.send("/reload bogus");
+    chat.wait_for("unknown item");
+    chat.finish();
+    assert_eq!(starts(&env), "2");
+}
+
+#[test]
+fn reload_models_picks_up_a_newer_family_model_and_restarts() {
+    let env = Env::live();
+    env.catalogue(CATALOGUE);
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    env.catalogue(&CATALOGUE.replace("claude-sonnet-9-1", "claude-sonnet-9-2"));
+    chat.send("/reload models");
+    chat.wait_for("reloaded models:");
+    chat.wait_for("restarting the session (model changed)");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    assert_eq!(
+        env.read("t/models.log").lines().collect::<Vec<_>>(),
+        ["claude-sonnet-9-1", "claude-sonnet-9-2"]
+    );
+}
+
+#[test]
+fn reload_keeps_the_old_config_when_the_new_one_is_invalid() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    set_toml(&env, "model = ");
+    chat.send("/reload config");
+    chat.wait_for("config not reloaded");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    assert_eq!(starts(&env), "1");
+}
+
+#[test]
+fn watch_reloads_when_files_change() {
+    let env = Env::live();
+    let mut chat = env.chat_with(&["--watch"], &[("HARNESS_WATCH_MS", "50")]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    env.ok(&["remember", "watched fact"]);
+    chat.wait_for("files changed: reloaded memory");
+    chat.wait_for("restarting the session (system prompt changed)");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    assert_eq!(flag_of(&env.call_at("t/argv.2"), "--resume"), "live-1");
+    assert!(flag_of(&env.call_at("t/argv.2"), "--system-prompt").contains("watched fact"));
+}
+
+// ---- advisor ----
+
+fn dispatch_line(
+    ts: &str,
+    session: &str,
+    model: &str,
+    out_tokens: u64,
+    tools: &str,
+    extra: &str,
+) -> String {
+    format!(
+        "{{\"ts\":\"{ts}\",\"session_id\":\"{session}\",\"backend\":\"claude\",\"model\":\"{model}\",\"duration_ms\":1,\"num_turns\":1,\"input_tokens\":10,\"output_tokens\":{out_tokens},\"cache_read_tokens\":0,\"cache_creation_tokens\":0,\"cost_usd\":0.01,\"tool_counts\":{tools},\"is_error\":false,\"permission_denials\":[],\"transcript\":\"x\"{extra}}}\n"
+    )
+}
+
+fn write_dispatches(env: &Env, lines: &[String]) {
+    let dir = env.workspace().join(".harness/runs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("dispatches.jsonl"), lines.concat()).unwrap();
+}
+
+fn write_transcript(env: &Env, session: &str, lines: &[String]) {
+    let dir = env.workspace().join(".harness/runs/transcripts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{session}.jsonl")),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+}
+
+fn init_line(session: &str, servers: &str) -> String {
+    format!(
+        "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"{session}\",\"model\":\"m\",\"tools\":[],\"mcp_servers\":{servers}}}"
+    )
+}
+
+fn tool_use_line(id: &str, name: &str, input: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{input}}}],\"usage\":{{}}}}}}"
+    )
+}
+
+fn tool_result_line(id: &str, chars: usize) -> String {
+    format!(
+        "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"{}\"}}]}}}}",
+        "x".repeat(chars)
+    )
+}
+
+fn opus_tiny_rows() -> Vec<String> {
+    (0..3)
+        .map(|i| {
+            dispatch_line(
+                &format!("2026-12-0{}T10:00:00Z", i + 1),
+                &format!("s{i}"),
+                "claude-opus-9-1",
+                20,
+                "{}",
+                "",
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn advise_flags_expensive_models_on_tiny_turns_and_names_the_setting() {
+    let env = Env::full(CATALOGUE);
+    let rows = opus_tiny_rows();
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[expensive-model] .harness/harness.toml (model): 3 turns with under 300 output tokens and no tool calls ran on claude-opus-9-1, 18.8x the input price of claude-haiku-9-0"),
+        "{out}"
+    );
+    assert!(out.contains("model = \"haiku\""), "{out}");
+    // Two are not enough; tool calls or long answers do not count; --since cuts the window.
+    write_dispatches(&env, &rows[..2]);
+    assert!(env.ok(&["advise"]).contains("no recommendations"));
+    let mixed = [
+        rows[0].clone(),
+        rows[1].clone(),
+        dispatch_line(
+            "2026-12-04T10:00:00Z",
+            "s9",
+            "claude-opus-9-1",
+            20,
+            "{\"Bash\":1}",
+            "",
+        ),
+        dispatch_line(
+            "2026-12-05T10:00:00Z",
+            "s8",
+            "claude-opus-9-1",
+            900,
+            "{}",
+            "",
+        ),
+    ];
+    write_dispatches(&env, &mixed);
+    assert!(env.ok(&["advise"]).contains("no recommendations"));
+    write_dispatches(&env, &rows);
+    assert!(env
+        .ok(&["advise", "--since", "2026-12-02"])
+        .contains("no recommendations"));
+    // Thresholds come from [advisor].
+    set_toml(
+        &env,
+        &toml_text(&env).replace("tiny_turn_min_count = 3", "tiny_turn_min_count = 2"),
+    );
+    assert!(env
+        .ok(&["advise", "--since", "2026-12-02"])
+        .contains("hint[expensive-model]"));
+}
+
+#[test]
+fn advise_names_the_agent_file_for_a_role_that_runs_expensive_tiny_turns() {
+    let env = Env::full(CATALOGUE);
+    let rows: Vec<String> = (0..3)
+        .map(|i| {
+            dispatch_line(
+                "2026-12-01T10:00:00Z",
+                &format!("s{i}"),
+                "claude-opus-9-1",
+                5,
+                "{}",
+                ",\"agent\":\"scribe\"",
+            )
+        })
+        .collect();
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[expensive-model] .harness/agents/scribe.md (model)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn advise_flags_a_blocked_task_that_retried_on_the_cheapest_model() {
+    let env = Env::full(CATALOGUE);
+    env.ok(&["task", "add", "Do it"]);
+    env.ok(&["task", "move", "1", "blocked"]);
+    let rows: Vec<String> = (0..2)
+        .map(|i| {
+            dispatch_line(
+                "2026-12-01T10:00:00Z",
+                &format!("s{i}"),
+                "claude-haiku-9-0",
+                500,
+                "{\"Bash\":2}",
+                ",\"task\":\"0001\",\"state\":\"red\",\"agent\":\"tdd-red\"",
+            )
+        })
+        .collect();
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[repeated-retries] .harness/agents/tdd-red.md (model): task 0001 state red used 2 attempts on claude-haiku-9-0, the cheapest model"),
+        "{out}"
+    );
+}
+
+#[test]
+fn advise_flags_oversized_skills_descriptions_and_rules_files() {
+    let env = Env::full(CATALOGUE);
+    let long_desc = "d".repeat(250);
+    env.ok(&["skill", "new", "wide", "--description", &long_desc]);
+    let skill = env.workspace().join(".harness/skills/wide/SKILL.md");
+    let mut text = std::fs::read_to_string(&skill).unwrap();
+    text.push_str(&"b".repeat(9000));
+    std::fs::write(&skill, text).unwrap();
+    std::fs::write(env.workspace().join("AGENTS.md"), "r".repeat(6500)).unwrap();
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[size-limit] .harness/skills/wide/SKILL.md: skill wide body is"),
+        "{out}"
+    );
+    assert!(out.contains("(limit 8000)"), "{out}");
+    assert!(
+        out.contains("description is 250 chars (limit 200)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("hint[size-limit] AGENTS.md: AGENTS.md is 6500 chars, over 3x [context] inline_max_chars (6000)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn advise_flags_skills_never_loaded_in_the_last_twenty_sessions() {
+    let env = Env::full(CATALOGUE);
+    env.ok(&["skill", "new", "idle", "--description", "never used"]);
+    env.ok(&["skill", "new", "busy", "--description", "used"]);
+    let rows: Vec<String> = (0..20)
+        .map(|i| {
+            dispatch_line(
+                &format!("2026-12-01T10:{i:02}:00Z"),
+                &format!("s{i}"),
+                "claude-sonnet-9-1",
+                900,
+                "{}",
+                "",
+            )
+        })
+        .collect();
+    write_dispatches(&env, &rows[..19]);
+    assert!(
+        !env.ok(&["advise"]).contains("skill-unused"),
+        "needs 20 sessions of evidence"
+    );
+    write_dispatches(&env, &rows);
+    std::fs::write(
+        env.workspace().join(".harness/runs/context.jsonl"),
+        "{\"ts\":\"2026-12-01T10:05:00Z\",\"session_id\":\"\",\"item\":\"skill:busy\",\"bytes\":10}\n",
+    )
+    .unwrap();
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[skill-unused] .harness/skills/idle/SKILL.md: skill idle was never loaded in the last 20 sessions"),
+        "{out}"
+    );
+    assert!(!out.contains("skills/busy"), "{out}");
+}
+
+#[test]
+fn advise_reads_transcripts_for_skills_mcp_and_tool_output() {
+    let env = Env::full(CATALOGUE);
+    env.ok(&["skill", "new", "talky", "--description", "d"]);
+    env.ok(&["mcp", "add", "srv", "--", "true"]);
+    let mut rows = Vec::new();
+    for i in 0..3 {
+        let sid = format!("t{i}");
+        rows.push(dispatch_line(
+            &format!("2026-12-01T10:0{i}:00Z"),
+            &sid,
+            "claude-sonnet-9-1",
+            900,
+            "{}",
+            "",
+        ));
+        write_transcript(
+            &env,
+            &sid,
+            &[
+                init_line(&sid, "[\"srv\"]"),
+                tool_use_line(
+                    "a",
+                    "Bash",
+                    "{\"command\":\"harness ctx load skill:talky\"}",
+                ),
+                tool_result_line("a", 30),
+            ],
+        );
+    }
+    // One session shows a huge Bash result and does use the server.
+    rows.push(dispatch_line(
+        "2026-12-01T10:09:00Z",
+        "t3",
+        "claude-sonnet-9-1",
+        900,
+        "{}",
+        "",
+    ));
+    write_transcript(
+        &env,
+        "t3",
+        &[
+            init_line("t3", "[\"srv\"]"),
+            tool_use_line("b", "Bash", "{\"command\":\"cat big\"}"),
+            tool_result_line("b", 25_000),
+            tool_use_line("c", "mcp__srv__lookup", "{}"),
+        ],
+    );
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[skill-no-follow-up] .harness/skills/talky/SKILL.md: skill talky was loaded in 3 sessions and no tool was used afterwards"),
+        "{out}"
+    );
+    assert!(
+        out.contains("hint[mcp-unused] .harness/mcp.json: MCP server srv was enabled in 3 sessions without a single mcp__srv__* call"),
+        "{out}"
+    );
+    assert!(
+        out.contains("hint[tool-output] tool Bash: 1 results over 20000 chars, the largest 25000 (.harness/runs/transcripts/t3.jsonl)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn advise_reports_cli_fingerprint_drift_over_the_threshold() {
+    let env = Env::full(CATALOGUE);
+    let dir = env.path("cache/harness");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("cli-fingerprints.jsonl"),
+        "{\"label\":\"Claude Code\",\"cli_version\":\"2.1.333\",\"model\":\"m\",\"input_total\":3600,\"ts\":\"t\"}\n{\"label\":\"Claude Code\",\"cli_version\":\"2.1.334\",\"model\":\"m\",\"input_total\":4012,\"ts\":\"t\"}\n",
+    )
+    .unwrap();
+    let out = env.ok(&["advise"]);
+    assert!(out.contains("hint[cli-drift]"), "{out}");
+    assert!(
+        out.contains("Claude Code 2.1.334 sends +412 tokens per call compared with 2.1.333"),
+        "{out}"
+    );
+    assert!(out.contains("cli = \"2.1.333\""), "{out}");
+}
+
+#[test]
+fn chat_shows_each_hint_once_per_session() {
+    let env = Env::live();
+    env.catalogue(CATALOGUE);
+    write_dispatches(&env, &opus_tiny_rows());
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("hint[expensive-model]");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.wait_for("cost $");
+    let all = chat.finish();
+    assert_eq!(all.matches("hint[expensive-model]").count(), 1, "{all}");
 }
