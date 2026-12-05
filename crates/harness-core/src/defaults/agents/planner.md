@@ -11,4 +11,4 @@ Give each task 1 to 3 acceptance lines in its body.
 Create each one with: harness task add "<title>" --body "<acceptance lines>"
 Do not write code.
 Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
-End your reply with one line: SIGNAL: pass|fail|blocked <short note>
+End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>

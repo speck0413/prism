@@ -19,12 +19,15 @@ const TAIL_LINES: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signal {
-    Pass,
-    Fail,
+    /// "I finished my step."
+    Done,
+    /// A reviewer wants changes; the task goes to `on_fail` with the note.
+    ChangesNeeded,
     Blocked,
 }
 
-/// The last `SIGNAL: pass|fail|blocked <note>` line of the text; none at all counts as blocked.
+/// The last `SIGNAL: done|changes_needed|blocked <note>` line of the text; none at all counts as
+/// blocked. The old words stay accepted: `pass` is done, `fail` is changes_needed.
 pub fn parse_signal(text: &str) -> (Signal, String) {
     for line in text.lines().rev() {
         let Some(rest) = line.trim().strip_prefix("SIGNAL:") else {
@@ -33,8 +36,8 @@ pub fn parse_signal(text: &str) -> (Signal, String) {
         let rest = rest.trim();
         let (word, note) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let signal = match word {
-            "pass" => Signal::Pass,
-            "fail" => Signal::Fail,
+            "done" | "pass" => Signal::Done,
+            "changes_needed" | "fail" => Signal::ChangesNeeded,
             "blocked" => Signal::Blocked,
             _ => continue,
         };
@@ -251,8 +254,11 @@ impl Run<'_> {
             let (signal, n) = parse_signal(&out.text);
             match signal {
                 Signal::Blocked => return Ok(Step::Blocked(n)),
-                Signal::Fail => return Ok(Step::Fail(format!("The agent reported: {n}"))),
-                Signal::Pass => note = n,
+                Signal::ChangesNeeded if st.check.is_none() => {
+                    return Ok(Step::Fail(format!("The agent reported: {n}")))
+                }
+                // With a check, the exit code decides; the signal only carries the note.
+                Signal::ChangesNeeded | Signal::Done => note = n,
             }
         }
         let Some(cmd) = &st.check else {
@@ -367,8 +373,14 @@ mod tests {
 
     #[test]
     fn signal_is_the_last_matching_line() {
-        let text = "SIGNAL: fail early\nwork\nSIGNAL: pass all green\n";
-        assert_eq!(parse_signal(text), (Signal::Pass, "all green".into()));
+        let text = "SIGNAL: changes_needed early\nwork\nSIGNAL: done all green\n";
+        assert_eq!(parse_signal(text), (Signal::Done, "all green".into()));
+        assert_eq!(parse_signal("SIGNAL: pass ok").0, Signal::Done);
+        assert_eq!(parse_signal("SIGNAL: fail no").0, Signal::ChangesNeeded);
+        assert_eq!(
+            parse_signal("SIGNAL: changes_needed x").0,
+            Signal::ChangesNeeded
+        );
         assert_eq!(
             parse_signal("SIGNAL: blocked"),
             (Signal::Blocked, "".into())

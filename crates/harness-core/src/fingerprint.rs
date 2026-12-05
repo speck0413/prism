@@ -91,16 +91,14 @@ pub fn run(backend: &dyn Backend, models: &Models) -> Result<(Record, Option<Dri
     let (Some(rt), Some(provider)) = (backend.runtime(), backend.provider()) else {
         bail!("backend {} has no CLI to fingerprint", backend.name());
     };
-    let candidates: Vec<String> = models
-        .ranked_available(provider)
-        .iter()
-        .take(MAX_CANDIDATES)
-        .map(|m| m.id.clone())
-        .collect();
-    if candidates.is_empty() {
+    if models.cheapest_available(provider).is_none() {
         bail!("the model catalogue lists no priced model to probe with");
     }
-    for id in candidates {
+    for _ in 0..MAX_CANDIDATES {
+        // Asked again after each refusal: the refused model is now marked unavailable.
+        let Some(id) = models.cheapest_available(provider).map(|m| m.id.clone()) else {
+            break;
+        };
         match backend.probe(&id) {
             Probe::Done { input_total } => {
                 catalogue::mark(&id, true);

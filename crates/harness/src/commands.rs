@@ -96,6 +96,7 @@ pub fn doctor() -> Result<()> {
         "catalogue: {}",
         catalogue::url(&setup.config.models.catalogue_url)
     );
+    println!("allow: {}", req.spec.allow.join(" "));
     for line in backend.doctor(&req) {
         println!("{line}");
     }

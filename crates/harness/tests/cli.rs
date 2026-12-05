@@ -13,6 +13,18 @@ echo "auto_memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$HARNESS_TEST_ARGV.env"
 cat "$HARNESS_TEST_FIXTURE"
 "#;
 
+/// A fake claude that leaves a "dev server" (`sleep 600`, holding the output pipe) running in the
+/// background and writes its pid to `t/leftover.pid`. After the fixture it either exits (`t/mode`
+/// is `exit`) or keeps running itself (`hang`), as a stuck process would.
+const LEFTOVER_FAKE: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+D="$HARNESS_TEST_DIR"
+sleep 600 &
+echo $! > "$D/leftover.pid"
+cat "$HARNESS_TEST_FIXTURE"
+if [ "$(cat "$D/mode")" = hang ]; then sleep 600; fi
+"#;
+
 /// A fake claude for flows: call N prints `reply.N` (default: a pass signal) as its answer, after
 /// running `hook.N` (side effects such as creating files). It logs its argv to `argv.N`.
 const FLOW_FAKE: &str = r#"#!/bin/sh
@@ -21,7 +33,7 @@ n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
 printf '%s\0' "$@" > "$D/argv.$n"
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
-text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: pass ok")
+text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
 echo '{"type":"system","subtype":"init","session_id":"sess-'$n'","model":"fake","tools":[],"mcp_servers":[]}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
 echo '{"type":"result","session_id":"sess-'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
@@ -117,6 +129,7 @@ impl Env {
         for (name, text) in [
             ("fake-claude", FAKE),
             ("fake-flow", FLOW_FAKE),
+            ("fake-leftover", LEFTOVER_FAKE),
             ("fake-live", LIVE_FAKE),
             ("fake-full", FULL_FAKE),
         ] {
@@ -277,8 +290,13 @@ impl Env {
     }
 
     fn harness(&self, args: &[&str]) -> Output {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let mut fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../harness-core/tests/fixtures/read_turn.jsonl");
+        if let Ok(name) = std::fs::read_to_string(self.path("t/fixture")) {
+            fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../harness-core/tests/fixtures")
+                .join(name.trim());
+        }
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
         cmd.args(args)
             .current_dir(self.workspace())
@@ -389,6 +407,184 @@ fn ask_streams_output_and_records_the_run() {
 
     let stats = env.ok(&["stats", "--by", "model"]);
     assert!(stats.contains("claude-haiku-5-5"), "{stats}");
+}
+
+#[test]
+fn dispatch_records_sum_model_usage_over_all_iterations_and_models() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    std::fs::write(env.path("t/fixture"), "two_iterations.jsonl").unwrap();
+    env.ok(&["ask", "go"]);
+    let log = env.ws_file(".harness/runs/dispatches.jsonl");
+    let rec: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    // `usage` in the result event covers only the last request (3/7/600/50).
+    assert_eq!(rec["input_tokens"], 53);
+    assert_eq!(rec["output_tokens"], 37);
+    assert_eq!(rec["cache_read_tokens"], 700);
+    assert_eq!(rec["cache_creation_tokens"], 550);
+    assert!((rec["cost_usd"].as_f64().unwrap() - 0.0175).abs() < 1e-9);
+    assert_eq!(rec["models"]["claude-sonnet-9-1"]["input_tokens"], 13);
+    assert_eq!(rec["models"]["claude-haiku-9-1"]["output_tokens"], 10);
+    let stats = env.ok(&["stats"]);
+    assert!(stats.contains("53"), "{stats}");
+}
+
+#[test]
+fn cd_is_allowed_by_default_and_doctor_prints_the_allow_list() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let doctor = env.ok(&["doctor"]);
+    let allow = doctor.lines().find(|l| l.starts_with("allow:")).unwrap();
+    assert!(allow.contains("Bash(cd:*)"), "{doctor}");
+    assert!(allow.contains("Bash(cargo:*)"), "{doctor}");
+    assert!(allow.contains("Bash(harness ctx load:*)"), "{doctor}");
+    env.ok(&["ask", "hi"]);
+    assert!(env.argv().contains(&"Bash(cd:*)".to_string()));
+}
+
+/// True while the process exists and is not a zombie. Spins (no sleeping) for a moment, because
+/// the kernel finishes tearing down a killed process just after its pipes close.
+fn gone(pid: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => return true,
+            Ok(s) if s.rsplit(") ").next().is_some_and(|r| r.starts_with('Z')) => return true,
+            Ok(_) => std::thread::yield_now(),
+        }
+    }
+    false
+}
+
+fn leftover_ask(mode: &str, grace_ms: &str) -> (Env, Duration, String) {
+    let mut env = Env::new();
+    env.bin = "fake-leftover";
+    env.ok(&["init"]);
+    std::fs::write(env.path("t/mode"), mode).unwrap();
+    // An unrelated process the harness did not start must survive.
+    let mut bystander = Command::new("sleep").arg("600").spawn().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../harness-core/tests/fixtures/read_turn.jsonl");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+    cmd.args(["ask", "go"])
+        .current_dir(env.workspace())
+        .env("HARNESS_CLAUDE_BIN", env.path(env.bin))
+        .env("HARNESS_TEST_DIR", env.path("t"))
+        .env("HARNESS_TEST_FIXTURE", fixture)
+        .env("HARNESS_KILL_GRACE_MS", grace_ms);
+    env.isolate(&mut cmd);
+    let start = std::time::Instant::now();
+    let out = cmd.output().unwrap();
+    let took = start.elapsed();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let alive = std::fs::read_to_string(format!("/proc/{}/stat", bystander.id())).is_ok();
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+    assert!(alive, "a process the harness did not start was killed");
+    let pid = std::fs::read_to_string(env.path("t/leftover.pid")).unwrap();
+    (env, took, pid.trim().to_string())
+}
+
+#[test]
+fn a_server_left_behind_is_killed_when_the_backend_exits() {
+    let (_env, took, pid) = leftover_ask("exit", "60000");
+    println!("ask returned in {took:?} (backend exited, leftover server killed)");
+    assert!(gone(&pid), "leftover {pid} still running");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
+fn a_hung_backend_is_killed_after_the_grace_period_following_its_result() {
+    let (env, took, pid) = leftover_ask("hang", "300");
+    println!("ask returned in {took:?} (backend hung, grace 300 ms)");
+    assert!(gone(&pid), "leftover {pid} still running");
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // The dispatch was still recorded.
+    assert_eq!(
+        env.ws_file(".harness/runs/dispatches.jsonl")
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn claude_not_on_path_is_found_in_local_bin_then_in_the_versions_dir() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let home = env.path("home");
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    // Builtins only: the PATH is empty, as in a non-interactive SSH login.
+    let fake = home.join(".local/bin/claude");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "7.7.7 (local)"; exit 0; fi
+echo '{"type":"system","subtype":"init","session_id":"s","model":"m","tools":[],"mcp_servers":[]}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"from local bin"}],"usage":{}}}'
+echo '{"type":"result","session_id":"s","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0,"usage":{},"result":"x"}'
+"#,
+    )
+    .unwrap();
+    make_executable(&fake);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        cmd.args(args)
+            .current_dir(env.workspace())
+            .env_clear()
+            .env("PATH", "/nonexistent")
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", env.path("cache"))
+            .env(
+                "HARNESS_CATALOGUE_URL",
+                format!("file://{}", env.path("catalogue.json").display()),
+            );
+        cmd.output().unwrap()
+    };
+    let out = run(&["ask", "hi"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("from local bin"));
+    let doctor = String::from_utf8_lossy(&run(&["doctor"]).stdout).into_owned();
+    assert!(
+        doctor.contains("claude is not on PATH; using ~/.local/bin/claude"),
+        "{doctor}"
+    );
+    assert!(doctor.contains(".local/bin/claude"), "{doctor}");
+
+    // Without ~/.local/bin/claude: the newest version; with neither: an error naming the places.
+    std::fs::remove_file(&fake).unwrap();
+    let versions = home.join(".local/share/claude/versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    std::fs::write(versions.join("2.0.9"), "#!/bin/sh\necho old\n").unwrap();
+    std::fs::write(versions.join("2.1.10"), "#!/bin/sh\necho 2.1.10\n").unwrap();
+    make_executable(&versions.join("2.0.9"));
+    make_executable(&versions.join("2.1.10"));
+    let doctor = String::from_utf8_lossy(&run(&["doctor"]).stdout).into_owned();
+    assert!(
+        doctor.contains("using the newest installed version"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("claude: ") && doctor.contains("2.1.10"),
+        "{doctor}"
+    );
+    std::fs::remove_dir_all(&versions).unwrap();
+    let out = run(&["ask", "hi"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("not on PATH") && err.contains(".local/bin/claude"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -535,9 +731,9 @@ fn init_writes_default_workflow_agents_and_e2e_check() {
         assert!(body.lines().count() <= 8, "{name} is too long");
         let last = if ["tdd-red", "implementer", "red-team"].contains(&name) {
             assert!(body.contains("Block only when a requirement is too ambiguous to test."));
-            "End your reply with one line: SIGNAL: pass|fail|blocked <short note; list assumptions you made>"
+            "End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>"
         } else {
-            "End your reply with one line: SIGNAL: pass|fail|blocked <short note>"
+            "End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>"
         };
         assert!(body.ends_with(last), "{name}");
     }
@@ -627,8 +823,8 @@ fn redteam_fail_goes_back_to_green_with_its_note_then_blocks_at_max_attempts() {
     let env = Env::flow("test -f built");
     env.ok(&["task", "add", "Login"]);
     env.hook(2, "touch built");
-    env.reply(3, "found it\\nSIGNAL: fail empty name crashes");
-    env.reply(5, "SIGNAL: fail still crashes");
+    env.reply(3, "found it\\nSIGNAL: changes_needed empty name crashes");
+    env.reply(5, "SIGNAL: changes_needed still crashes");
     let out = env.ok(&["flow", "run", "1"]);
     // red, green, redteam(fail) -> green, redteam(fail again) -> blocked
     assert_eq!(env.calls(), 5, "{out}");
@@ -638,6 +834,34 @@ fn redteam_fail_goes_back_to_green_with_its_note_then_blocks_at_max_attempts() {
     assert_eq!(flag_of(&back, "--resume"), "sess-2");
     assert_eq!(env.task_state("0001"), "blocked");
     assert!(out.contains("blocked"), "{out}");
+}
+
+#[test]
+fn a_fail_signal_from_a_step_with_a_check_does_not_decide_the_check_does() {
+    // The benchmark bug: red wrote a correctly failing test and said "fail"; the check (expect
+    // fail) must still run and pass the step.
+    for word in ["fail", "changes_needed", "done", "pass"] {
+        let env = Env::flow("test -f built");
+        env.ok(&["task", "add", "Login"]);
+        env.reply(
+            1,
+            &format!("SIGNAL: {word} server.js missing; e2e test cannot start the server"),
+        );
+        env.hook(2, "touch built");
+        let out = env.ok(&["flow", "run", "1"]);
+        assert!(out.contains("waiting for approval"), "{word}: {out}");
+        assert_eq!(env.task_state("0001"), "approve", "{word}");
+        assert_eq!(env.calls(), 3, "{word}");
+    }
+}
+
+#[test]
+fn a_done_signal_does_not_beat_a_check_that_disagrees() {
+    let env = Env::flow("true"); // red expects a failure, the check passes
+    env.ok(&["task", "add", "Login"]);
+    env.reply(1, "SIGNAL: done the test exists");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked");
 }
 
 #[test]
@@ -824,6 +1048,20 @@ fn chat_turns_one_after_another_write_one_record_each() {
         ["recv:one", "result", "recv:two", "result"]
     );
     assert_eq!(dispatch_records(&env).len(), 2);
+}
+
+#[test]
+fn a_live_session_process_is_not_killed_after_a_result() {
+    // The grace period applies to one-shot turns only; a session keeps its process between results.
+    let env = Env::live();
+    let mut chat = env.chat_with(&[], &[("HARNESS_KILL_GRACE_MS", "1")]);
+    chat.send("one");
+    chat.wait_for("session live-1");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    assert_eq!(env.read("t/order.log").lines().count(), 4);
+    assert_eq!(env.read("t/starts").trim().lines().count(), 1);
 }
 
 #[test]
@@ -2187,7 +2425,7 @@ fn fingerprint_probes_the_cheapest_model_and_reports_drift_between_versions() {
     std::fs::write(env.path("t/probe-tokens"), "3600").unwrap();
     let out = env.ok(&["fingerprint"]);
     assert!(
-        out.contains("sends 3603 input tokens per call on claude-haiku-9-0"),
+        out.contains("sends 3603 input tokens per call on claude-haiku-9-1"),
         "{out}"
     );
     assert!(out.contains("no earlier version"), "{out}");
@@ -2195,7 +2433,7 @@ fn fingerprint_probes_the_cheapest_model_and_reports_drift_between_versions() {
     assert_eq!(flag_of(&argv, "--system-prompt"), "Reply with ok.");
     assert_eq!(flag_of(&argv, "--tools"), "Read");
     assert_eq!(prompt_of(&argv), "ok");
-    assert_eq!(flag_of(&argv, "--model"), "claude-haiku-9-0");
+    assert_eq!(flag_of(&argv, "--model"), "claude-haiku-9-1");
 
     std::fs::write(env.path("t/version"), "2.1.334 (Claude Code)\n").unwrap();
     std::fs::write(env.path("t/probe-tokens"), "4012").unwrap();
@@ -2207,7 +2445,7 @@ fn fingerprint_probes_the_cheapest_model_and_reports_drift_between_versions() {
     let rec = fingerprints(&env);
     assert_eq!(rec.len(), 2);
     assert_eq!(rec[1]["cli_version"], "2.1.334");
-    assert_eq!(rec[1]["model"], "claude-haiku-9-0");
+    assert_eq!(rec[1]["model"], "claude-haiku-9-1");
     assert_eq!(rec[1]["input_total"], 4015);
     assert!(rec[1]["ts"].as_str().unwrap().ends_with('Z'));
 }
@@ -2236,12 +2474,12 @@ fn a_new_cli_version_is_fingerprinted_once_automatically() {
 #[test]
 fn the_probe_skips_a_refused_model_and_marks_it() {
     let env = Env::full(CATALOGUE);
-    std::fs::write(env.path("t/rejected"), "claude-haiku-9-0\n").unwrap();
+    std::fs::write(env.path("t/rejected"), "claude-haiku-9-1\n").unwrap();
     let out = env.ok(&["fingerprint"]);
-    assert!(out.contains("on claude-haiku-9-1"), "{out}");
+    assert!(out.contains("on claude-haiku-9-0"), "{out}");
     assert!(env
         .ok(&["models"])
-        .contains("unavailable: claude-haiku-9-0"));
+        .contains("unavailable: claude-haiku-9-1"));
 }
 
 // ---- reload ----
@@ -2407,7 +2645,7 @@ fn advise_flags_expensive_models_on_tiny_turns_and_names_the_setting() {
     write_dispatches(&env, &rows);
     let out = env.ok(&["advise"]);
     assert!(
-        out.contains("hint[expensive-model] .harness/harness.toml (model): 3 turns with under 300 output tokens and no tool calls ran on claude-opus-9-1, 18.8x the input price of claude-haiku-9-0"),
+        out.contains("hint[expensive-model] .harness/harness.toml (model): 3 turns with under 300 output tokens and no tool calls ran on claude-opus-9-1, 15.0x the input price of claude-haiku-9-1"),
         "{out}"
     );
     assert!(out.contains("model = \"haiku\""), "{out}");
@@ -2483,7 +2721,7 @@ fn advise_flags_a_blocked_task_that_retried_on_the_cheapest_model() {
             dispatch_line(
                 "2026-12-01T10:00:00Z",
                 &format!("s{i}"),
-                "claude-haiku-9-0",
+                "claude-haiku-9-1",
                 500,
                 "{\"Bash\":2}",
                 ",\"task\":\"0001\",\"state\":\"red\",\"agent\":\"tdd-red\"",
@@ -2493,7 +2731,7 @@ fn advise_flags_a_blocked_task_that_retried_on_the_cheapest_model() {
     write_dispatches(&env, &rows);
     let out = env.ok(&["advise"]);
     assert!(
-        out.contains("hint[repeated-retries] .harness/agents/tdd-red.md (model): task 0001 state red used 2 attempts on claude-haiku-9-0, the cheapest model"),
+        out.contains("hint[repeated-retries] .harness/agents/tdd-red.md (model): task 0001 state red used 2 attempts on claude-haiku-9-1, the cheapest model"),
         "{out}"
     );
 }

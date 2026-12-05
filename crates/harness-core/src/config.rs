@@ -129,6 +129,7 @@ impl Default for Config {
                 "Bash(git diff:*)",
                 "Bash(ls:*)",
                 "Bash(rg:*)",
+                "Bash(cd:*)",
             ]),
             tools: strings(&["Read", "Edit", "Write", "Bash"]),
             checks: BTreeMap::new(),

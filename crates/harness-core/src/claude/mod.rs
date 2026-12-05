@@ -52,7 +52,7 @@ impl ClaudeCli {
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
-            binary: binary(),
+            binary: cli::resolve("latest").unwrap_or_else(|_| binary()),
         }
     }
 
@@ -167,6 +167,7 @@ impl Backend for ClaudeCli {
                 elide(argv(&req.spec, Some(ELIDED), false)).join(" ")
             ),
         ];
+        lines.extend(cli::fallback_note(&self.binary));
         let installed = cli::installed();
         if !installed.is_empty() {
             let using = self.version_number().unwrap_or_default();

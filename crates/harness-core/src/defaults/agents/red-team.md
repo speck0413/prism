@@ -8,8 +8,8 @@ subagent: false
 
 Try to break the feature as a user would: bad input, empty states, reload, special characters.
 Each acceptance line must have an end-to-end test; add any that are missing.
-If you break it, fail with the exact steps to reproduce.
-If you cannot break it, pass.
+If you break it, reply changes_needed with the exact steps to reproduce.
+If you cannot break it, reply done.
 Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
 Block only when a requirement is too ambiguous to test.
-End your reply with one line: SIGNAL: pass|fail|blocked <short note; list assumptions you made>
+End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>

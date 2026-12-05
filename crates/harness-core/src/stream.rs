@@ -14,6 +14,15 @@ pub struct Usage {
     pub cache_creation_tokens: u64,
 }
 
+/// Usage and cost of one model within a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelUsage {
+    #[serde(flatten)]
+    pub usage: Usage,
+    pub cost_usd: f64,
+}
+
 /// Final result of a call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,7 +32,10 @@ pub struct Done {
     pub num_turns: u64,
     pub duration_ms: u64,
     pub cost_usd: f64,
+    /// Whole-call totals: the sum over `models` when the backend reports them, else its `usage`.
     pub usage: Usage,
+    /// Per-model breakdown (empty when the backend reports none).
+    pub models: std::collections::BTreeMap<String, ModelUsage>,
     pub permission_denials: Vec<Value>,
     pub result: String,
     /// The backend refused the model for free (unknown or not available to this account).
@@ -39,6 +51,7 @@ impl Default for Done {
             duration_ms: 0,
             cost_usd: 0.0,
             usage: Usage::default(),
+            models: Default::default(),
             permission_denials: Vec::new(),
             result: String::new(),
             model_rejected: false,

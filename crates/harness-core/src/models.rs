@@ -134,18 +134,27 @@ impl Models {
         })
     }
 
-    /// The cheapest model of the provider not known to be unavailable.
+    /// The advisor and fingerprint baseline: the cheapest of the newest available model of each
+    /// family (so a retired old model never sets the price).
     pub fn cheapest_available(&self, provider: &str) -> Option<&Model> {
         self.ranked_available(provider).into_iter().next()
     }
 
-    /// Available models, cheapest first (see [`catalogue::rank_by_price`]).
+    /// The newest available model of each family, priced ones only, cheapest first (see
+    /// [`catalogue::rank_by_price`]). Models marked unavailable are skipped, so the next newest of
+    /// their family takes their place.
     pub fn ranked_available(&self, provider: &str) -> Vec<&Model> {
+        let mut fams: Vec<String> = self
+            .catalogue()
+            .models(provider)
+            .iter()
+            .filter_map(|m| catalogue::family_of(&m.id))
+            .collect();
+        fams.sort();
+        fams.dedup();
         catalogue::rank_by_price(
-            self.catalogue()
-                .models(provider)
-                .iter()
-                .filter(|m| catalogue::availability(&m.id) != Some(false)),
+            fams.iter()
+                .filter_map(|f| self.family_models(provider, f).into_iter().next()),
         )
     }
 

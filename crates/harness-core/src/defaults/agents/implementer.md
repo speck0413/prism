@@ -12,4 +12,4 @@ Refactor while the test stays green.
 Run the e2e check yourself before you reply.
 Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
 Block only when a requirement is too ambiguous to test.
-End your reply with one line: SIGNAL: pass|fail|blocked <short note; list assumptions you made>
+End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>

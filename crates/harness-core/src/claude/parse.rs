@@ -1,7 +1,8 @@
 //! Parsing Claude's stream-json lines into normalized [`Event`]s.
 
-use crate::stream::{Done, Event, Usage};
+use crate::stream::{Done, Event, ModelUsage, Usage};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const PREVIEW_CHARS: usize = 400;
 
@@ -132,15 +133,55 @@ pub fn model_rejected(v: &Value) -> bool {
 /// The marker Claude Code prints for a model it does not recognise.
 pub const UNRECOGNIZED_MODEL: &str = "unrecognized_model";
 
+/// The result event's `modelUsage` (camelCase keys) per model; `usage` there covers only the last
+/// API request, so the totals are summed from this map.
+fn model_usage(v: &Value) -> BTreeMap<String, ModelUsage> {
+    let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or(0);
+    v["modelUsage"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, m)| {
+            let u = ModelUsage {
+                usage: Usage {
+                    input_tokens: n(m, "inputTokens"),
+                    output_tokens: n(m, "outputTokens"),
+                    cache_read_tokens: n(m, "cacheReadInputTokens"),
+                    cache_creation_tokens: n(m, "cacheCreationInputTokens"),
+                },
+                cost_usd: m["costUSD"].as_f64().unwrap_or(0.0),
+            };
+            (name.clone(), u)
+        })
+        .collect()
+}
+
 fn done(v: &Value) -> Done {
+    let models = model_usage(v);
+    let (usage, cost_usd) = if models.is_empty() {
+        (
+            usage(&v["usage"]),
+            v["total_cost_usd"].as_f64().unwrap_or(0.0),
+        )
+    } else {
+        let mut t = Usage::default();
+        for m in models.values() {
+            t.input_tokens += m.usage.input_tokens;
+            t.output_tokens += m.usage.output_tokens;
+            t.cache_read_tokens += m.usage.cache_read_tokens;
+            t.cache_creation_tokens += m.usage.cache_creation_tokens;
+        }
+        (t, models.values().map(|m| m.cost_usd).sum())
+    };
     Done {
+        models,
         model_rejected: model_rejected(v),
         session_id: str_of(&v["session_id"]),
         is_error: v["is_error"].as_bool().unwrap_or(false),
         num_turns: v["num_turns"].as_u64().unwrap_or(0),
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0),
-        cost_usd: v["total_cost_usd"].as_f64().unwrap_or(0.0),
-        usage: usage(&v["usage"]),
+        cost_usd,
+        usage,
         permission_denials: v["permission_denials"]
             .as_array()
             .cloned()
@@ -246,5 +287,29 @@ mod tests {
             panic!()
         };
         assert_eq!(mcp_servers, &vec!["fs".to_string()]);
+    }
+
+    #[test]
+    fn result_usage_is_summed_from_model_usage_with_a_fallback() {
+        let text = include_str!("../../tests/fixtures/two_iterations.jsonl");
+        let events: Vec<Event> = text.lines().flat_map(parse_line).collect();
+        let Some(Event::Done(d)) = events.last() else {
+            panic!()
+        };
+        // `usage` (last request only) says 3 input tokens; the models sum to 53.
+        assert_eq!(d.usage.input_tokens, 53);
+        assert_eq!(d.usage.output_tokens, 37);
+        assert_eq!(d.usage.cache_read_tokens, 700);
+        assert_eq!(d.usage.cache_creation_tokens, 550);
+        assert_eq!(d.models.len(), 2);
+        assert!((d.cost_usd - 0.0175).abs() < 1e-9);
+
+        let line = r#"{"type":"result","session_id":"s","total_cost_usd":0.5,"usage":{"input_tokens":3,"output_tokens":4}}"#;
+        let Some(Event::Done(d)) = parse_line(line).pop() else {
+            panic!()
+        };
+        assert_eq!((d.usage.input_tokens, d.usage.output_tokens), (3, 4));
+        assert!(d.models.is_empty());
+        assert_eq!(d.cost_usd, 0.5);
     }
 }

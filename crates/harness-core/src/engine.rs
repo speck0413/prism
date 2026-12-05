@@ -3,7 +3,7 @@
 
 use crate::backend::{Backend, TurnHandle, TurnRequest};
 use crate::ext::Extensions;
-use crate::stream::{Done, Event};
+use crate::stream::{Done, Event, ModelUsage};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STDERR_TAIL_LINES: usize = 20;
 const WAIT_POLL: Duration = Duration::from_millis(5);
+/// How long a one-shot turn's process may linger after its result event before the harness kills
+/// the process group it started (`$HARNESS_KILL_GRACE_MS` overrides, for tests).
+const KILL_GRACE: Duration = Duration::from_secs(10);
+
+fn kill_grace() -> Duration {
+    std::env::var("HARNESS_KILL_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(KILL_GRACE, Duration::from_millis)
+}
+
+/// Kill the process group the harness started for a call: the backend and anything it left
+/// running (a dev server the agent started in the background). Only that group, never other
+/// processes. Unix: the backend is spawned as its own group leader and the group gets SIGKILL.
+/// Windows: `taskkill /T` on the backend's tree (best effort; no Job Object without a new
+/// dependency, so a leftover whose parent already exited is not found there).
+fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("sh")
+            .args(["-c", "kill -s KILL -- -$0 2>/dev/null", &pgid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pgid.to_string(), "/T", "/F"])
+            .output();
+    }
+}
+
+#[cfg(unix)]
+fn own_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn own_group(_: &mut Command) {}
 
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
@@ -77,6 +116,9 @@ pub struct DispatchRecord {
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cost_usd: f64,
+    /// Per-model breakdown of the totals above (absent in older records).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelUsage>,
     pub tool_counts: BTreeMap<String, u64>,
     pub is_error: bool,
     pub permission_denials: Vec<serde_json::Value>,
@@ -104,7 +146,11 @@ pub struct Proc {
 impl Proc {
     /// Kill the process and wait for its reader to drain.
     pub fn kill(self) {
-        let _ = self.child.lock().map(|mut c| c.kill());
+        let _ = self.child.lock().map(|mut c| {
+            let id = c.id();
+            let _ = c.kill();
+            kill_group(id);
+        });
         let _ = self.reader.join();
     }
 }
@@ -129,7 +175,9 @@ fn spawn(
     live: Option<Live>,
     piped_stdin: bool,
 ) -> Result<Proc> {
-    let mut child = Command::new(&spec.binary)
+    let mut cmd = Command::new(&spec.binary);
+    own_group(&mut cmd);
+    let mut child = cmd
         .args(&spec.argv)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&spec.ws.root)
@@ -152,7 +200,18 @@ fn spawn(
     });
     let child = Arc::new(Mutex::new(child));
     let waiter = child.clone();
-    let reader = thread::spawn(move || pump(&waiter, stdout, stderr_reader, spec, tx, live));
+    let result_at = Arc::new(Mutex::new(None));
+    let reaped = Arc::new(AtomicBool::new(false));
+    let one_shot = live.is_none();
+    let (monitored, seen, flag) = (child.clone(), result_at.clone(), reaped.clone());
+    thread::spawn(move || reap_group(&monitored, &seen, &flag, one_shot));
+    let reader = thread::spawn(move || {
+        let end = Ending {
+            result_at: &result_at,
+            reaped: &reaped,
+        };
+        pump(&waiter, stdout, stderr_reader, spec, tx, live, end)
+    });
     Ok(Proc {
         child,
         stdin,
@@ -183,6 +242,46 @@ pub fn run_turn(
     Ok(outcome)
 }
 
+/// Watches one backend process: when it exits, or (one-shot turns only) when the grace period
+/// after its result event has passed, kills its process group so a leftover holding the output
+/// pipe cannot keep the call waiting. A live session's process stays up between results.
+fn reap_group(
+    child: &Mutex<Child>,
+    result_at: &Mutex<Option<Instant>>,
+    reaped: &AtomicBool,
+    one_shot: bool,
+) {
+    let grace = kill_grace();
+    let pgid = match child.lock() {
+        Ok(c) => c.id(),
+        Err(_) => return,
+    };
+    loop {
+        let exited = child
+            .lock()
+            .map(|mut c| c.try_wait())
+            .ok()
+            .and_then(|r| r.ok());
+        if exited.is_some_and(|s| s.is_some()) {
+            kill_group(pgid);
+            return;
+        }
+        let seen = result_at.lock().ok().and_then(|g| *g);
+        if one_shot && seen.is_some_and(|t| t.elapsed() >= grace) {
+            reaped.store(true, Ordering::SeqCst);
+            kill_group(pgid);
+        }
+        thread::sleep(WAIT_POLL);
+    }
+}
+
+/// What the monitor thread tells the reader about how the process ended.
+struct Ending<'a> {
+    result_at: &'a Mutex<Option<Instant>>,
+    /// The harness killed the lingering process after its result: not a failure.
+    reaped: &'a AtomicBool,
+}
+
 fn pump(
     child: &Mutex<Child>,
     stdout: impl Read,
@@ -190,7 +289,9 @@ fn pump(
     spec: ProcessSpec,
     tx: Sender<Event>,
     live: Option<Live>,
+    end: Ending,
 ) {
+    let result_at = end.result_at;
     let name = spec.backend.clone();
     let parse = spec.parse;
     let ext = spec.ext.clone();
@@ -207,7 +308,12 @@ fn pump(
             if let Some(live) = &live {
                 track(live, &event);
             }
-            got_result |= matches!(event, Event::Done(_));
+            if matches!(event, Event::Done(_)) {
+                got_result = true;
+                if let Ok(mut t) = result_at.lock() {
+                    t.get_or_insert_with(Instant::now);
+                }
+            }
             ext.fire_event(&event);
             let _ = tx.send(event);
         }
@@ -222,6 +328,7 @@ fn pump(
         .map_or(!got_result, |l| l.busy.load(Ordering::SeqCst));
     let failure = match status {
         _ if killed => None,
+        _ if got_result && end.reaped.load(Ordering::SeqCst) => None,
         Ok(s) if s.success() => mid_turn.then(|| format!("{name} ended without a result")),
         Ok(s) => Some(format!("{name} exited with {s}: {}", tail(&stderr))),
         Err(e) => Some(format!("waiting for {name}: {e}")),
@@ -364,6 +471,7 @@ impl Recorder {
             cache_read_tokens: done.usage.cache_read_tokens,
             cache_creation_tokens: done.usage.cache_creation_tokens,
             cost_usd: done.cost_usd,
+            models: done.models.clone(),
             tool_counts: std::mem::take(&mut self.tool_counts),
             is_error: done.is_error,
             permission_denials: done.permission_denials.clone(),

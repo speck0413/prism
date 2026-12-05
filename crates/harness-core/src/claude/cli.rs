@@ -20,6 +20,56 @@ pub fn versions_dir() -> PathBuf {
     data.join("claude").join("versions")
 }
 
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+}
+
+/// `~/.local/bin/claude`, where Claude Code installs itself.
+fn local_bin() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude"))
+}
+
+/// Where `claude` is found when it is not on PATH (a non-interactive SSH login has no
+/// `~/.local/bin`): `~/.local/bin/claude`, then the newest file in the versions directory.
+fn fallback() -> Option<PathBuf> {
+    local_bin()
+        .filter(|p| p.is_file())
+        .or_else(|| installed().pop().map(|v| versions_dir().join(v)))
+}
+
+/// `latest`: `$HARNESS_CLAUDE_BIN`, else `claude` on PATH, else the fallback; an error naming what
+/// was searched when none exists.
+fn latest() -> Result<String> {
+    if std::env::var_os(super::BIN_ENV).is_some() || on_path("claude") {
+        return Ok(super::binary());
+    }
+    if let Some(p) = fallback() {
+        return Ok(p.display().to_string());
+    }
+    bail!(
+        "claude is not on PATH and was not found at {} or in {}; install Claude Code or set \
+         $HARNESS_CLAUDE_BIN or [backends.claude] cli",
+        local_bin().map_or("~/.local/bin/claude".into(), |p| p.display().to_string()),
+        versions_dir().display()
+    )
+}
+
+/// For `doctor`: which fallback `binary` came from, when it is one.
+pub fn fallback_note(binary: &str) -> Option<String> {
+    if std::env::var_os(super::BIN_ENV).is_some() || binary == "claude" {
+        return None;
+    }
+    let p = std::path::Path::new(binary);
+    if local_bin().is_some_and(|l| l == p) {
+        Some("claude is not on PATH; using ~/.local/bin/claude".into())
+    } else if p.starts_with(versions_dir()) {
+        Some("claude is not on PATH; using the newest installed version".into())
+    } else {
+        None
+    }
+}
+
 /// Installed versions, oldest first.
 pub fn installed() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(versions_dir())
@@ -49,7 +99,7 @@ pub fn is_version(s: &str) -> bool {
 pub fn resolve(setting: &str) -> Result<String> {
     let setting = setting.trim();
     if setting.is_empty() || setting == "latest" {
-        return Ok(super::binary());
+        return latest();
     }
     if !is_version(setting) {
         return Ok(setting.to_string());

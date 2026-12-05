@@ -54,7 +54,7 @@ Workspace root = the nearest ancestor of cwd containing `.harness/`.
 ```toml
 model = "sonnet"                 # a family floats to the newest model of it; a full id is pinned (see Models)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
-allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)"]
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
@@ -130,6 +130,17 @@ call compared with 2.1.333". `ask`, `chat`, `flow run` and `doctor` run it once 
 `claude --version` differs from the last fingerprint (silent when the catalogue lists no priced
 model). The advisor reports the drift too.
 
+Fallback for `latest`: with `$HARNESS_CLAUDE_BIN` unset and `claude` not on PATH (a non-interactive SSH login
+has no `~/.local/bin`), harness uses `~/.local/bin/claude`, then the newest file in the versions directory;
+`doctor` says which, and the error names both places when neither exists.
+
+## Process cleanup
+Each backend process is spawned as its own process group (Unix). When it exits, or 10 s after a one-shot
+turn's result event (`$HARNESS_KILL_GRACE_MS` overrides), the harness kills that group, so a dev server the
+agent left running in the background cannot hold the call open. Only the group harness started is killed;
+a live session's process is not killed between results, and detached session holders are untouched until
+stopped. Windows: `taskkill /T` on the backend's tree (best effort; no Job Object).
+
 ## Reload
 `reload::Reloadable` holds the setup (config, prompts, skills, agents, mcp, extensions, workflows,
 memory, design, models) and `reload(items)` re-reads items (`config prompts skills agents mcp
@@ -153,7 +164,7 @@ Thresholds are `[advisor]` keys in harness.toml:
 
 | Rule | Fires when | Key (default) |
 |---|---|---|
-| `expensive-model` | at least N dispatches with output under M tokens and no tool calls ran on a model priced R times the cheapest available | `tiny_turn_min_count` (3), `tiny_turn_max_output_tokens` (300), `price_ratio` (4.0) |
+| `expensive-model` | at least N dispatches with output under M tokens and no tool calls ran on a model priced R times the baseline (the cheapest of the newest available model of each family) | `tiny_turn_min_count` (3), `tiny_turn_max_output_tokens` (300), `price_ratio` (4.0) |
 | `repeated-retries` | a blocked task's state ran max_attempts times, all on the cheapest model | the workflow's `max_attempts` |
 | `skill-unused` | a skill has no load in `context.jsonl` since the oldest of the last N sessions (needs N sessions) | `skill_sessions` (20) |
 | `skill-no-follow-up` | a skill was loaded and was the last tool use of the session, in at least N sessions | `skill_no_tool_min` (3) |
@@ -196,7 +207,7 @@ shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. 
   message `usage`
 - `{"type":"user"}` with `tool_result` blocks → `ToolResult { id, is_error, preview }` (first ~400 chars)
 - `{"type":"rate_limit_event"}` → `RateLimit { status, resets_at }`
-- `{"type":"result"}` → `Done { session_id, is_error, num_turns, duration_ms, cost_usd, usage, permission_denials, result }`
+- `{"type":"result"}` → `Done { session_id, is_error, num_turns, duration_ms, cost_usd, usage, models, permission_denials, result }`; the result's `usage` covers only the last API request, so totals are summed from `modelUsage` (per model, kept as `models` in the dispatch record), falling back to `usage` when absent
 - anything else → ignored (kept in the raw transcript)
 
 The engine runs the process on a thread, sends `Event`s over an mpsc channel, writes every raw line
@@ -314,7 +325,7 @@ manifest is one line, "Load an item with `harness ctx load <name>` when the task
 The default system prompt's rules carry three lines: question the user's assumptions and say plainly when
 you disagree or know a better way; do not guess at unclear requirements, ask, and when nobody can answer
 (an unattended run) state the assumption you made; never claim something works unless you checked it.
-The default workflow roles `tdd-red`, `implementer` and `red-team` end with `SIGNAL: pass|fail|blocked
+The default workflow roles `tdd-red`, `implementer` and `red-team` end with `SIGNAL: done|changes_needed|blocked
 <short note; list assumptions you made>` and are told to block only when a requirement is too ambiguous to
 test, so an unattended run records what it assumed instead of stopping or guessing silently.
 
@@ -364,7 +375,7 @@ max_attempts = 3
 id = "redteam"
 kind = "agent"
 agent = "red-team"
-on_fail = "green"         # where a `fail` signal (or failed check) sends the task
+on_fail = "green"         # where a `changes_needed` signal (or failed check) sends the task
 
 [[state]]
 id = "approve"
@@ -373,7 +384,13 @@ kind = "human"
 Rules (ported from PRISM's default policy): advance one state forward on success; on failure go to
 `on_fail` (any earlier state) or retry the same state until `max_attempts` (default 2), then the task
 is `blocked`. Every agent's reply must end with a signal line:
-`SIGNAL: pass|fail|blocked <one-line note>`; a missing signal counts as `blocked`. Command states
+`SIGNAL: done|changes_needed|blocked <one-line note>`; a missing signal counts as `blocked`.
+- `done`: I finished my step. If the state has a `check`, the check then decides by exit code against `expect`.
+- `changes_needed`: used by reviewers such as red-team; with no `check` it sends the task to `on_fail` with the note.
+  In a state with a `check` it carries only the note and the check still runs and decides.
+- `blocked`: cannot proceed; the task is blocked.
+The old words stay accepted: `pass` is `done`, `fail` is `changes_needed`. (A red step that reported
+`fail` because its new test fails, as intended, used to be read as "the step failed"; hence the rename.) Command states
 and checks are judged by exit code only; the agent gets the path to the saved output, not a digest.
 A task's frontmatter `state` is the source of truth; transitions are appended to the task body under
 `## History`.

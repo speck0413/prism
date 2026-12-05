@@ -137,6 +137,7 @@ mod tests {
             cache_read_tokens: 30,
             cache_creation_tokens: 40,
             cost_usd: cost,
+            models: Default::default(),
             tool_counts: tools.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             is_error: false,
             permission_denials: vec![],
