@@ -15,19 +15,38 @@ pub fn versions_dir() -> PathBuf {
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| crate::rpc::home_dir().map(|h| h.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
     data.join("claude").join("versions")
 }
 
-fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+/// The file names an executable can have: with `.exe` and `.cmd` as well on Windows.
+fn exe_names(name: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            name.to_string(),
+        ]
+    } else {
+        vec![name.to_string()]
+    }
 }
 
-/// `~/.local/bin/claude`, where Claude Code installs itself.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p).any(|d| exe_names(name).iter().any(|n| d.join(n).is_file()))
+    })
+}
+
+/// `~/.local/bin/claude` (`claude.exe` on Windows), where Claude Code installs itself.
 fn local_bin() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude"))
+    let name = if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    crate::rpc::home_dir().map(|h| h.join(".local/bin").join(name))
 }
 
 /// Where `claude` is found when it is not on PATH (a non-interactive SSH login has no

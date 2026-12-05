@@ -591,13 +591,21 @@ the line-mode REPL over this; the TUI will use the same handle.
 (`SessionHandle`) and talks only through files under `.harness/runs/live/<id>/`: `inbox.jsonl`
 (user messages, tailed by byte offset), `events.jsonl` (`{"seq","event"}` per normalized event),
 `state.json` (pid, status, heartbeat) and `control` (`interrupt`, `stop`). `session start` launches it
-detached (tmux, else `setsid nohup`, else a Windows detached process group), so it outlives the
+detached (tmux or `setsid nohup` on Unix, a detached process group on Windows), so it outlives the
 starter; `session list|attach|stop` and `chat --detached` use the same files. `harness remote ...`
-runs the same commands on another host with the system `ssh` (BatchMode, `~/.ssh/config`, arguments
-as a vector, no passwords, nothing copied except the harness binary on a confirmed `remote install`)
-and reattaches by sequence number after a dropped connection. Core protocol:
-`harness-core/src/detached.rs`; CLI: `crates/harness/src/{sessions,remote}.rs`. Details:
-`docs/REMOTE.md`.
+runs on another host, of any OS, through one entry point: the client runs `ssh HOST harness rpc` and
+talks newline-delimited JSON-RPC 2.0 on its stdin and stdout (`hello`, `init`, `status`, `sessions`,
+`session.*`, `run`, `logs`, `board`, `context`; typed errors; a protocol version). Everything is
+passed as JSON, never as shell text, so the host's shell (sh, cmd, PowerShell) does not matter, and
+no `tmux`, `uname` or POSIX quoting is needed there. The client finds the host binary on PATH, else at
+`~/.local/bin/harness` (Unix) or `%LOCALAPPDATA%\harness\harness.exe` (Windows), and remembers which
+(and the host's OS) after the first `hello`. It uses the system `ssh` (BatchMode, `~/.ssh/config`, no
+passwords, nothing copied except the harness binary on a confirmed `remote install`) and reattaches
+by sequence number after a dropped connection. The dashboard's remote cards are the host's own
+`status` summary; an unreachable host is `needs_you` / `connection_lost`. Wire types, typed errors
+and per-OS path logic: `harness-core/src/rpc.rs`; session files: `harness-core/src/detached.rs`;
+server: `crates/harness/src/rpc.rs`; client: `crates/harness/src/remote.rs`. Details and the
+method reference: `docs/REMOTE.md`.
 
 ## Memory
 Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
