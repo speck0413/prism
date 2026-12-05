@@ -36,6 +36,35 @@ over SSH (`harness remote chat HOST:PATH`): the session keeps running when you d
 passwords, never copies credentials, and installs harness on the host only when you ask
 (`harness remote install HOST`). `remote stop` ends a session; `remote logs --follow` ends with the run and its exit code. See `docs/REMOTE.md`.
 
+## Desktop app
+
+`harness-gui` (crate `crates/harness-egui`, egui/eframe 0.35) is the app for people who would rather
+not use a terminal: no flags, plain-English messages, buttons. Build it with `cargo build --release -p
+harness-egui`; keep `harness-gui` and `harness` in the same folder (the agent's `harness ...`
+commands are found next to the app). A "Details" switch in the status bar shows what the app is doing
+underneath.
+
+- **First run:** a welcome screen with "Open folder" (a native dialog through `rfd`'s desktop-portal
+  backend, so no system libraries are needed to build; recent folders are kept in the user config
+  folder). Then sign in: the app checks `claude auth status --json` (only `loggedIn` is read). If
+  nobody is signed in, "Sign in with your Claude account" runs `claude auth login` with piped input,
+  lets it open the browser, offers "Open sign-in page" (the first `https://` URL in its output, kept in
+  memory only) and an optional "Paste the code" field, and polls every 2 s until it says "You're signed in".
+  If no URL shows up within 10 s it offers "Sign in using the terminal". A folder without `.harness/`
+  gets "Set up this folder".
+- **Chat** (live session; typing while the agent works says "Queued - will be read at the next step";
+  tool calls are collapsible cards; Stop asks first), **Board** (kanban from `board::snapshot`, live
+  through `events::watch`; right-click or the "More" button gives View conversation, Give feedback,
+  Status & history, Move to, Approve, Reject, Retry, Run now, Open check log), **Runs**, **Context**
+  (Claude desktop style numbers from `context::breakdown`, with a per-model auto-compact override written
+  to `harness.toml`) and **Setup** (memory, MCP servers, subagents, skills, extensions with a trust
+  button, workflows, models, appearance, "Reload everything").
+- Models are routed automatically: the status bar says "Auto" and there are no model pickers or model columns until Setup > "Show model choices (advanced)" (`[ui] show_models` in `harness.toml`, missing means off) is turned on.
+- Light and dark themes, keyboard and screen-reader names throughout, a bottom nav below 600 px width.
+
+Tests (`cargo test -p harness-egui`) drive the real app with `egui_kittest` against a fake `claude`
+and write one PNG per step to `target/egui-shots/` (software Vulkan, lavapipe, is enough).
+
 ## Build and test
 
     cargo build

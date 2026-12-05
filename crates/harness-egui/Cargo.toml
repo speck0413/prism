@@ -1,0 +1,29 @@
+[package]
+name = "harness-egui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop app for harness (egui)"
+
+[lib]
+name = "harness_egui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harness-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+dirs = "6"
+egui = "0.35"
+eframe = { version = "0.35", default-features = false, features = ["glow", "accesskit", "default_fonts", "x11", "wayland"] }
+egui_extras = "0.35"
+harness-core = { path = "../harness-core" }
+rfd = "0.18"
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+egui_kittest = { version = "0.35", features = ["wgpu", "snapshot", "eframe"] }
+tempfile = "3"

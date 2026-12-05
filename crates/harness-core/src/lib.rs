@@ -25,6 +25,7 @@ pub mod flow;
 pub mod frontmatter;
 pub mod guard;
 pub mod init;
+pub mod manage;
 pub mod mcp;
 pub mod memory;
 pub mod models;
