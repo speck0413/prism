@@ -613,13 +613,16 @@ The default workflow roles `tdd-red`, `implementer` and `red-team` end with `SIG
 test, so an unattended run records what it assumed instead of stopping or guessing silently.
 
 ## Design guides
-Three built-in context items, embedded with `include_str!` from `harness-core/src/defaults/design/`:
+Four built-in context items, embedded with `include_str!` from `harness-core/src/defaults/design/`:
 - `design:ui`: the GUI rules (ids `UI-nn`): principles, tokens, layout, phone, components, status colours,
   typography, accessibility, wording, motion, light/dark.
 - `design:markdown`: rules for editing and showing markdown (ids `MD-nn`).
 - `design:egui`: the same guide translated for egui: every colour, size, radius and type token (light and
   dark) mapped to `Visuals`/`Style` values, then which rules carry over, which become egui-specific and
   which do not apply, with reasons.
+- `design:usability`: usability rules for long-session apps (ids `UX-01` to `UX-39`, each with a check and a
+  source key, plus conflicts with the UI guide and a review checklist). It adds to `design:ui`; where they
+  differ the UI guide wins.
 
 `.harness/design/<name>.md` overrides the built-in guide of the same name (the workspace file wins) and a
 new name adds an item. Rule ids are kept so findings can cite them. The guides drop only instructions
@@ -845,6 +848,33 @@ tier of every task the planner adds (`auto`, the default, keeps its choice).
   full-page screenshots under `.harness/runs/shots/`, looks at them, judges them against the card and
   replies `changes_needed` with the rule ids broken, each as a fix task. This needs Playwright; the
   review prompt otherwise falls back to the e2e tests.
+
+**Design kit and kickoff.**
+- `harness design kit <dir>` writes the whole kit: `guide/ui-guide.md` (the full built-in `ui.md`, HS rules
+  included), `guide/markdown-guide.md`, `guide/usability.md`, `guide/egui.md`, `cards/ui-card.md`,
+  `cards/egui-card.md`, `web/tokens.css`, `web/base.css`, `web/shell.html`, `web/tokens.ts` (the tokens as
+  data, light and dark, with `muiThemeOptions(mode)` for MUI `createTheme`, `--ui-*` names), `egui/theme.rs`
+  (a standalone `apply_house_style(ctx: &egui::Context, dark: bool)`; egui is its only import; it also has
+  `apply_house_style_with(ctx, dark, touch, reduced_motion)` and `install_fonts`), `README.md` (web, React,
+  egui, `harness ui-check`) and `NOTICE` (font and icon licences; the kit bundles no font files). It refuses
+  to overwrite any existing kit file unless `--force`, and writes nothing then. Code: `harness-core/src/kit.rs`.
+  The kit is built from the same built-in texts as `harness ctx load` and `harness design tokens|base|shell`,
+  so the harness is the single source of truth (a portable folder can be regenerated with
+  `harness design kit . --force`). A unit test parses `theme.rs` with `syn`.
+- Both cards end with a usability must-list (at most 8 lines: 2 clicks or 1 shortcut, command palette, settings
+  categories with search, full keyboard and visible focus, shortcuts shown, progressive disclosure, undo over
+  confirm, plain errors with a fix). Sizes: ui-card 5473 bytes, egui-card 5149 bytes (were 4837 and 4513).
+- `harness init` detects the UI type and records `[design] ui = "web" | "web-react" | "egui" | "none"` in
+  `harness.toml`: `package.json` naming react gives `web-react`, vue or svelte `web`; else `Cargo.toml`
+  naming egui or eframe gives `egui`; else any `.html` file in the root or in `public`, `src`, `static`, `web`,
+  `app`, `ui` gives `web`; else `none`. The value is yours to change; an existing file is never rewritten. It
+  also picks the card (`egui` gives the egui card, `web` and `web-react` the web card; `none` or absent falls back
+  to looking at `Cargo.toml`).
+- The planner prompt and the rubric: when `[design] ui` is not `none`, the first milestone starts with a task
+  "Apply the house style" (`--ui --workflow standard`). Acceptance: the `harness design kit` assets are in place
+  (tokens, base and shell, or theme.rs, as fits), the app frame follows the shell, `harness ui-check` passes.
+- The dispatch of any `ui: true` task names `design:usability` next to `design:ui` in its card line, so the
+  agent can load it.
 
 **Allow list.** The defaults add `Bash(mkdir:*)`, `Bash(git add:*)`, `Bash(git commit:*)` and
 `Bash(git log:*)` (agents were denied them about 50 times per benchmark run). No `python3`, `node` or other

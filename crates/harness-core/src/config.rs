@@ -27,6 +27,7 @@ pub struct Config {
     pub flow: FlowConfig,
     pub auto: AutoConfig,
     pub ui: UiConfig,
+    pub design: DesignConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -79,6 +80,14 @@ pub struct UiConfig {
     /// Show model lists, pickers and model columns (default off: auto mode picks the model).
     /// The TUI and egui read it through [`Config::show_models`].
     pub show_models: bool,
+}
+
+/// `[design]`: what kind of UI the project builds (written by `harness init`, yours to change).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct DesignConfig {
+    /// `web`, `web-react`, `egui` or `none`; empty when never recorded.
+    pub ui: String,
 }
 
 /// `[models]`: where the model catalogue comes from.
@@ -229,6 +238,7 @@ impl Default for Config {
             flow: FlowConfig::default(),
             auto: AutoConfig::default(),
             ui: UiConfig::default(),
+            design: DesignConfig::default(),
         }
     }
 }

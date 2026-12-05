@@ -147,10 +147,15 @@ enum Command {
         #[arg(long, default_value_t = harness_core::uicheck::DEFAULT_FLOOR)]
         floor: f64,
     },
-    /// Print a file of the UI kit: `tokens` (tokens.css), `base` (base.css), `shell` (starter page) or `shots` (screenshot spec)
+    /// Print a file of the UI kit (`tokens`, `base`, `shell`, `shots`), or `kit DIR` to write the whole kit
     Design {
-        #[arg(value_parser = ["tokens", "base", "shell", "shots"])]
+        #[arg(value_parser = ["tokens", "base", "shell", "shots", "kit"])]
         what: String,
+        /// Folder for `kit` (guides, cards, web and egui files, README, NOTICE)
+        dir: Option<std::path::PathBuf>,
+        /// Overwrite the files of an existing kit
+        #[arg(long)]
+        force: bool,
     },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
     Retro {
@@ -627,10 +632,7 @@ fn main() -> Result<()> {
             theme,
             floor,
         }) => flowcmds::ui_check(paths, theme, floor),
-        Some(Command::Design { what }) => {
-            flowcmds::design(&what);
-            Ok(())
-        }
+        Some(Command::Design { what, dir, force }) => flowcmds::design(&what, dir, force),
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
     }

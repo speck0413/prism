@@ -6971,3 +6971,275 @@ fn the_planner_prompt_and_rubric_tell_it_to_scope_tasks() {
     );
     assert!(rubric.contains("to be tuned by the benchmark"));
 }
+
+// ---- design kit, usability guide and the UI kickoff ----
+
+const KIT_FILES: [&str; 13] = [
+    "guide/ui-guide.md",
+    "guide/markdown-guide.md",
+    "guide/usability.md",
+    "guide/egui.md",
+    "cards/ui-card.md",
+    "cards/egui-card.md",
+    "web/tokens.css",
+    "web/base.css",
+    "web/shell.html",
+    "web/tokens.ts",
+    "egui/theme.rs",
+    "README.md",
+    "NOTICE",
+];
+
+#[test]
+fn design_kit_writes_every_file_and_refuses_to_overwrite_without_force() {
+    let env = Env::new();
+    env.init_plain();
+    let dir = env.path("kit");
+    let d = dir.to_str().unwrap();
+    env.ok(&["design", "kit", d]);
+    for f in KIT_FILES {
+        let text = std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        assert!(!text.trim().is_empty(), "{f} is missing or empty");
+    }
+    // The guides are the built-in text, byte for byte.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("guide/ui-guide.md")).unwrap(),
+        env.ok(&["ctx", "load", "design:ui"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("web/tokens.css")).unwrap(),
+        env.ok(&["design", "tokens"])
+    );
+    assert!(std::fs::read_to_string(dir.join("guide/ui-guide.md"))
+        .unwrap()
+        .contains("HS-01"));
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+    for word in ["harness ui-check", "React", "egui", "tokens.ts", "theme.rs"] {
+        assert!(readme.contains(word), "README lacks {word}");
+    }
+    // A second run refuses, names the flag and leaves the files alone.
+    std::fs::write(dir.join("README.md"), "mine").unwrap();
+    let again = env.harness(&["design", "kit", d]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).unwrap(),
+        "mine"
+    );
+    env.ok(&["design", "kit", d, "--force"]);
+    assert!(std::fs::read_to_string(dir.join("README.md"))
+        .unwrap()
+        .contains("harness ui-check"));
+    // A directory is required.
+    assert!(!env.harness(&["design", "kit"]).status.success());
+}
+
+#[test]
+fn the_kit_tokens_ts_and_theme_rs_carry_the_same_colours_as_tokens_css() {
+    let env = Env::new();
+    env.init_plain();
+    let dir = env.path("kit");
+    env.ok(&["design", "kit", dir.to_str().unwrap()]);
+    let css = std::fs::read_to_string(dir.join("web/tokens.css")).unwrap();
+    let ts = std::fs::read_to_string(dir.join("web/tokens.ts")).unwrap();
+    let rs = std::fs::read_to_string(dir.join("egui/theme.rs")).unwrap();
+    assert!(!ts.contains("--prism-") && !ts.contains("PRISM_TOKENS"));
+    assert!(
+        ts.contains("--ui-surface-app") || ts.contains("--ui-"),
+        "{ts}"
+    );
+    assert!(ts.contains("muiThemeOptions") && ts.contains("light") && ts.contains("dark"));
+    assert!(rs.contains("pub fn apply_house_style(ctx: &egui::Context, dark: bool)"));
+    assert!(!rs.contains("harness_"), "no harness crates");
+    for hex in css
+        .match_indices('#')
+        .filter_map(|(i, _)| css.get(i..i + 7))
+    {
+        if hex[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+            let up = hex.to_uppercase();
+            assert!(
+                ts.to_uppercase().contains(&up),
+                "tokens.ts lacks {hex} from tokens.css"
+            );
+            let bare = &up[1..];
+            assert!(
+                rs.to_uppercase().contains(bare)
+                    || rs.to_uppercase().contains(&format!("0x{bare}")),
+                "theme.rs lacks {hex} from tokens.css"
+            );
+        }
+    }
+    // The kit's web files pass the kit's own check.
+    let web = env.path("app");
+    std::fs::create_dir_all(web.join("src/theme")).unwrap();
+    std::fs::copy(dir.join("web/tokens.css"), web.join("src/theme/tokens.css")).unwrap();
+    std::fs::copy(dir.join("web/base.css"), web.join("src/theme/base.css")).unwrap();
+    std::fs::copy(dir.join("web/tokens.ts"), web.join("src/theme/tokens.ts")).unwrap();
+    std::fs::copy(dir.join("web/shell.html"), web.join("index.html")).unwrap();
+    let check = harness_cmd()
+        .arg("ui-check")
+        .current_dir(&web)
+        .env("HARNESS_STATE_DIR", env.path("state"))
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn design_usability_is_a_built_in_item_with_ids_and_sources() {
+    let env = Env::new();
+    env.init_plain();
+    assert!(env.ok(&["ctx", "list"]).contains("- design:usability: "));
+    let g = env.ok(&["ctx", "load", "design:usability"]);
+    for n in 1..=39 {
+        assert!(g.contains(&format!("**UX-{n:02}**")), "UX-{n:02}");
+    }
+    assert!(g.contains("## 5. Sources") && g.contains("[S1]"));
+}
+
+#[test]
+fn both_cards_end_with_a_short_usability_must_list() {
+    let env = Env::new();
+    env.init_plain();
+    let dir = env.path("kit");
+    env.ok(&["design", "kit", dir.to_str().unwrap()]);
+    for card in ["cards/ui-card.md", "cards/egui-card.md"] {
+        let text = std::fs::read_to_string(dir.join(card)).unwrap();
+        let (_, tail) = text.split_once("Usability (must").expect(card);
+        assert!(tail.trim().lines().count() <= 8, "{card}: {tail}");
+        let lower = tail.to_lowercase();
+        for w in [
+            "2 clicks",
+            "palette",
+            "search",
+            "keyboard",
+            "focus",
+            "shortcut",
+            "disclosure",
+            "undo",
+            "error",
+        ] {
+            assert!(lower.contains(w), "{card} lacks {w}");
+        }
+        assert!(text.contains("design:usability"), "{card}");
+    }
+}
+
+#[test]
+fn a_ui_dispatch_names_the_usability_guide() {
+    let env = Env::tiers("true");
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&["flow", "run", "--all"]);
+    let p = prompt_of(&env.call(1)).to_string();
+    assert!(
+        p.contains("design:usability") && p.contains("design:ui"),
+        "{p}"
+    );
+}
+
+fn detect_ui_in(files: &[(&str, &str)]) -> String {
+    let env = Env::new();
+    for (name, text) in files {
+        let p = env.workspace().join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    env.ok(&["init"]);
+    let cfg = env.ws_file(".harness/harness.toml");
+    let cfg: toml::Value = cfg.parse().unwrap();
+    cfg["design"]["ui"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn init_records_the_ui_type_of_the_project() {
+    let pkg = |deps: &str| format!("{{\"dependencies\":{{{deps}}}}}");
+    assert_eq!(
+        detect_ui_in(&[("package.json", &pkg("\"react\":\"18\""))]),
+        "web-react"
+    );
+    assert_eq!(
+        detect_ui_in(&[("package.json", &pkg("\"vue\":\"3\""))]),
+        "web"
+    );
+    assert_eq!(
+        detect_ui_in(&[("package.json", &pkg("\"svelte\":\"4\""))]),
+        "web"
+    );
+    assert_eq!(
+        detect_ui_in(&[("package.json", &pkg("\"left-pad\":\"1\""))]),
+        "none"
+    );
+    assert_eq!(detect_ui_in(&[("index.html", "<html></html>")]), "web");
+    assert_eq!(
+        detect_ui_in(&[("public/index.html", "<html></html>")]),
+        "web"
+    );
+    assert_eq!(
+        detect_ui_in(&[("Cargo.toml", "[dependencies]\neframe = \"0.31\"\n")]),
+        "egui"
+    );
+    assert_eq!(
+        detect_ui_in(&[("Cargo.toml", "[dependencies]\negui = \"0.31\"\n")]),
+        "egui"
+    );
+    assert_eq!(
+        detect_ui_in(&[("Cargo.toml", "[dependencies]\nserde = \"1\"\n")]),
+        "none"
+    );
+    assert_eq!(detect_ui_in(&[("README.md", "x")]), "none");
+}
+
+#[test]
+fn the_recorded_ui_type_can_be_overridden_and_init_keeps_it() {
+    let env = Env::new();
+    std::fs::write(env.workspace().join("index.html"), "<html></html>").unwrap();
+    env.ok(&["init"]);
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text.replace("ui = \"web\"", "ui = \"egui\"")).unwrap();
+    env.ok(&["init"]);
+    assert!(env
+        .ws_file(".harness/harness.toml")
+        .contains("ui = \"egui\""));
+}
+
+#[test]
+fn the_recorded_ui_type_picks_the_card_even_without_cargo_toml() {
+    let env = Env::tiers("true");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("ui = \"none\""), "{text}");
+    std::fs::write(&cfg, text.replace("ui = \"none\"", "ui = \"egui\"")).unwrap();
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&["flow", "run", "1"]);
+    let p = prompt_of(&env.call(1)).to_string();
+    assert!(p.contains("theme.rs") && p.contains("Color32"), "{p}");
+}
+
+#[test]
+fn the_planner_and_rubric_start_a_ui_project_with_the_house_style_task() {
+    let env = Env::new();
+    env.init_plain();
+    let planner = env.ws_file(".harness/agents/planner.md");
+    let body = planner.split("---\n").nth(2).unwrap().trim();
+    assert!(body.lines().count() <= 12, "{body}");
+    for w in ["Apply the house style", "[design] ui", "design kit"] {
+        assert!(body.contains(w), "planner lacks {w}");
+    }
+    let rubric = env.ok(&["ctx", "load", "rubric:flow"]);
+    for w in [
+        "Apply the house style",
+        "--ui",
+        "--workflow standard",
+        "harness design kit",
+        "harness ui-check",
+        "shell",
+        "theme.rs",
+    ] {
+        assert!(rubric.contains(w), "rubric lacks {w}");
+    }
+}

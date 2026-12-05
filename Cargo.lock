@@ -1677,6 +1677,7 @@ dependencies = [
  "ratatui",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1687,6 +1688,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "toml 0.8.23",
 ]

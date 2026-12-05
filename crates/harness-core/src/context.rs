@@ -25,7 +25,7 @@ pub fn breakdown(
 pub const RULES_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
 /// Built-in design guides: `(name, description, text)`.
-const DESIGN: [(&str, &str, &str); 3] = [
+const DESIGN: [(&str, &str, &str); 4] = [
     (
         "ui",
         "GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark",
@@ -41,24 +41,39 @@ const DESIGN: [(&str, &str, &str); 3] = [
         "UI guide for egui: tokens as Visuals/Style, which rules apply",
         include_str!("defaults/design/egui.md"),
     ),
+    (
+        "usability",
+        "usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources",
+        include_str!("defaults/design/usability.md"),
+    ),
 ];
 
 /// The condensed UI rules put in front of agents working on a `ui: true` task, and the files
 /// `harness design` prints.
-const UI_CARD: &str = include_str!("defaults/design/ui-card.md");
-const EGUI_CARD: &str = include_str!("defaults/design/egui-card.md");
+pub const UI_CARD: &str = include_str!("defaults/design/ui-card.md");
+pub const EGUI_CARD: &str = include_str!("defaults/design/egui-card.md");
 pub const UI_TOKENS: &str = include_str!("defaults/design/tokens.css");
 pub const UI_BASE: &str = include_str!("defaults/design/base.css");
 pub const UI_SHELL: &str = include_str!("defaults/design/shell.html");
 pub const UI_SHOTS: &str = include_str!("defaults/design/ui-shots.spec.ts");
+/// The built-in text of the design guide `name` (`ui`, `markdown`, `egui`, `usability`).
+pub fn builtin_design(name: &str) -> Option<&'static str> {
+    DESIGN.iter().find(|(n, _, _)| *n == name).map(|d| d.2)
+}
+
 /// The flow rubric the planner loads (`rubric:flow`); `.harness/prompts/flow-rubric.md` wins.
 pub const FLOW_RUBRIC: &str = include_str!("defaults/prompts/flow-rubric.md");
 
-/// The UI card for the project: the egui one when `Cargo.toml` names egui or eframe, else the
-/// web one. A `.harness/design/<name>.md` file with the card's name replaces the built-in text.
+/// The UI card for the project: the egui one when `[design] ui = "egui"`, or, with nothing
+/// recorded, when `Cargo.toml` names egui or eframe; else the web one. A
+/// `.harness/design/<name>.md` file with the card's name replaces the built-in text.
 pub fn ui_card(ws: &Workspace) -> String {
-    let egui = std::fs::read_to_string(ws.root.join("Cargo.toml"))
-        .is_ok_and(|t| t.contains("eframe") || t.contains("egui"));
+    let egui = match crate::config::Config::load(ws).map(|c| c.design.ui) {
+        Ok(ui) if matches!(ui.as_str(), "egui") => true,
+        Ok(ui) if matches!(ui.as_str(), "web" | "web-react") => false,
+        _ => std::fs::read_to_string(ws.root.join("Cargo.toml"))
+            .is_ok_and(|t| t.contains("eframe") || t.contains("egui")),
+    };
     let (name, built_in) = if egui {
         ("egui-card", EGUI_CARD)
     } else {

@@ -85,6 +85,53 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
 /// The default config with `[checks]` that fit the project in `root`. A folder with no sign of a
 /// project keeps the Playwright defaults, which the user then edits.
 fn config_for(root: &Path) -> String {
+    let mut text = checks_for(root);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "\n[design]                       # what UI the project builds: web | web-react | egui | none (found by init; change it freely)\nui = \"{}\"\n",
+        detect_ui(root)
+    ));
+    text
+}
+
+/// The kind of UI the project in `root` builds: `web-react` (package.json names react), `web`
+/// (vue or svelte, or `.html` files), `egui` (Cargo.toml names egui or eframe) or `none`.
+pub fn detect_ui(root: &Path) -> &'static str {
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap_or_default();
+    let pkg = read("package.json");
+    let dep =
+        |name: &str| pkg.contains(&format!("\"{name}\"")) || pkg.contains(&format!("\"@{name}/"));
+    if dep("react") {
+        return "web-react";
+    }
+    if dep("vue") || dep("svelte") {
+        return "web";
+    }
+    let cargo = read("Cargo.toml");
+    if cargo.contains("egui") || cargo.contains("eframe") {
+        return "egui";
+    }
+    let has_html = |dir: &Path| {
+        std::fs::read_dir(dir).is_ok_and(|d| {
+            d.filter_map(|e| e.ok())
+                .any(|e| e.path().extension().is_some_and(|x| x == "html"))
+        })
+    };
+    let html = has_html(root)
+        || ["public", "src", "static", "web", "app", "ui"]
+            .iter()
+            .any(|d| has_html(&root.join(d)));
+    if html {
+        "web"
+    } else {
+        "none"
+    }
+}
+
+/// The default config with `[checks]` that fit the project.
+fn checks_for(root: &Path) -> String {
     let has = |f: &str| root.join(f).exists();
     let playwright = has("playwright.config.ts")
         || has("playwright.config.js")

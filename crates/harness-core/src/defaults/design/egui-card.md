@@ -38,3 +38,12 @@ House style (must; full text in `design:ui`, HS-nn)
 - HS-21 Models, raw config and logs hidden by default (model reads "Auto"; "Details" toggle).
 - HS-30 Content spans the window; no centred fixed column, no split preview.
 - HS-40 Enter sends; Shift+Enter or Ctrl+J adds a line; Esc never interrupts; typing while work runs is queued.
+
+Usability (must; full text `harness ctx load design:usability`, UX-nn)
+- UX-01 Frequent actions are within 2 clicks or 1 shortcut; the rest sit in the command palette (UX-02).
+- UX-08 Settings in named categories with a live search box; a change applies at once.
+- UX-18 to UX-20 Everything works by keyboard, with a visible focus ring and no trap.
+- UX-22 Shortcuts are shown in every menu, tooltip and the palette.
+- UX-13 Progressive disclosure: simple by default, the rest behind one labelled control.
+- UX-31 Undo over confirm; confirm only the irreversible (UX-32).
+- UX-30 Errors in plain words with a fix, next to what failed.

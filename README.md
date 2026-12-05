@@ -8,7 +8,7 @@ only from `<workspace>/.harness/`, and records every call (tokens, cache, cost, 
 Context is lazy: the system prompt carries a manifest of skills, rules, memory, design guides and MCP
 servers, and the agent loads an item with `harness ctx load <name>` when it needs it. MCP servers are
 attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
-`design:egui`) can be overridden per workspace in `.harness/design/`. See `docs/DESIGN.md`.
+`design:egui`, `design:usability`) can be overridden per workspace in `.harness/design/`. `harness init` records the project's UI type (`[design] ui`), and for a UI project the planner starts with an "Apply the house style" task built on `harness design kit`. See `docs/DESIGN.md`.
 
 Subagents are on by default: `harness init` writes `worker` (sonnet) and `explorer` (haiku), and the
 system prompt tells the main agent to split larger work into self-contained briefs and orchestrate,
@@ -167,7 +167,8 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness flow run ID | --all                   run tasks through their workflow; --all also runs each review group's red team once its last task is done
     harness plan REQUEST [--flow quick|standard|full|auto]   planner splits a request into tasks (--flow forces the tier)
     harness ui-check [PATHS] [--theme DIR] [--floor PX]      UI style lint (UI-10/11/15/17/36/72/81); exit 1 on findings
-    harness design tokens | shots                 print the UI guide's tokens.css / the Playwright screenshot spec
+    harness design tokens | base | shell | shots  print the UI guide's tokens.css / base.css / starter page / the Playwright screenshot spec
+    harness design kit DIR [--force]              write the whole house-style kit (guides, cards, web, MUI and egui themes, README, NOTICE)
     harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
     harness models                                families: newest model, context, prices, pins, availability
     harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)

@@ -1,7 +1,7 @@
 //! `harness ui-check` and `harness design`: the UI style lint and the files that go with the UI guide.
 
 use anyhow::Result;
-use harness_core::{context, uicheck};
+use harness_core::{context, kit, uicheck};
 use std::path::PathBuf;
 
 pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Result<()> {
@@ -32,12 +32,21 @@ pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Resu
     std::process::exit(1);
 }
 
-/// `harness design tokens|base|shell|shots`: print a file of the UI guide's kit.
-pub fn design(what: &str) {
+/// `harness design tokens|base|shell|shots`: print a file of the UI guide's kit; `kit DIR`
+/// writes the whole kit into DIR.
+pub fn design(what: &str, dir: Option<PathBuf>, force: bool) -> Result<()> {
     match what {
+        "kit" => {
+            let Some(dir) = dir else {
+                anyhow::bail!("`harness design kit` needs a folder: harness design kit <dir>");
+            };
+            let written = kit::write(&dir, force)?;
+            println!("wrote {} files under {}", written.len(), dir.display());
+        }
         "tokens" => print!("{}", context::UI_TOKENS),
         "base" => print!("{}", context::UI_BASE),
         "shell" => print!("{}", context::UI_SHELL),
         _ => print!("{}", context::UI_SHOTS),
     }
+    Ok(())
 }

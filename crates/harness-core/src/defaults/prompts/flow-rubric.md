@@ -32,6 +32,8 @@ Give each task the least it needs (least privilege): every tool, skill and serve
 
 Add `--ui` when the task changes anything a user sees or touches: a screen, a control, wording, layout, a theme. Those tasks get the UI card in their prompt and the ui style check as a gate. A UI task is at least standard.
 
+**UI project kickoff.** When `[design] ui` in `.harness/harness.toml` is `web`, `web-react` or `egui` (`harness init` records it; the owner may change it), the first milestone starts with a task titled "Apply the house style", added with `--ui --workflow standard`. Acceptance lines: (1) the kit assets are in place, from `harness design kit <dir>` (tokens.css, base.css and shell.html for web, plus tokens.ts for React with MUI; theme.rs for egui); (2) the app frame follows the shell (tab row, ribbon, sidebar, tabbed main, bottom panel, status bar); (3) `harness ui-check` passes. Every other UI task comes after it. Every `--ui` task is told about `design:usability`; the agent loads it when the task touches navigation, settings, keyboard, errors or empty states.
+
 ## Review (`--review`, `--review-group`, `--milestone`; `review_group` in the task file)
 
 Review is a judgement call. It need not run per task: it can cover a group of tasks or a whole milestone. Tasks sharing a `--review-group` are reviewed together once all are done; without one, the milestone is the group.

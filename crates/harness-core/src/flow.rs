@@ -861,7 +861,7 @@ impl Run<'_> {
             );
             if t.ui {
                 p.push_str(&format!(
-                    "\nUI task. Rules to follow (the full guide: `harness ctx load design:ui`):\n{}\n",
+                    "\nUI task. Rules to follow (full guides: `harness ctx load design:ui`, `design:usability`):\n{}\n",
                     crate::context::ui_card(self.ws).trim_end()
                 ));
             }
@@ -911,7 +911,7 @@ impl Run<'_> {
         }
         if group.ui() {
             p.push_str(&format!(
-                "\nUI rules (the full guide: `harness ctx load design:ui`):\n{}\n",
+                "\nUI rules (full guides: `harness ctx load design:ui`, `design:usability`):\n{}\n",
                 crate::context::ui_card(self.ws).trim_end()
             ));
         }

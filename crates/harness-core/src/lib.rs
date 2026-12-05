@@ -28,6 +28,7 @@ pub mod flow;
 pub mod frontmatter;
 pub mod guard;
 pub mod init;
+pub mod kit;
 pub mod lineedit;
 pub mod mcp;
 pub mod memory;
