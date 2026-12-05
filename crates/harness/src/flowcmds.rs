@@ -32,10 +32,12 @@ pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Resu
     std::process::exit(1);
 }
 
-/// `harness design tokens|shots`: print a file of the UI guide's kit.
+/// `harness design tokens|base|shell|shots`: print a file of the UI guide's kit.
 pub fn design(what: &str) {
     match what {
         "tokens" => print!("{}", context::UI_TOKENS),
+        "base" => print!("{}", context::UI_BASE),
+        "shell" => print!("{}", context::UI_SHELL),
         _ => print!("{}", context::UI_SHOTS),
     }
 }

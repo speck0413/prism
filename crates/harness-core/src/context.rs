@@ -48,6 +48,8 @@ const DESIGN: [(&str, &str, &str); 3] = [
 const UI_CARD: &str = include_str!("defaults/design/ui-card.md");
 const EGUI_CARD: &str = include_str!("defaults/design/egui-card.md");
 pub const UI_TOKENS: &str = include_str!("defaults/design/tokens.css");
+pub const UI_BASE: &str = include_str!("defaults/design/base.css");
+pub const UI_SHELL: &str = include_str!("defaults/design/shell.html");
 pub const UI_SHOTS: &str = include_str!("defaults/design/ui-shots.spec.ts");
 /// The flow rubric the planner loads (`rubric:flow`); `.harness/prompts/flow-rubric.md` wins.
 pub const FLOW_RUBRIC: &str = include_str!("defaults/prompts/flow-rubric.md");

@@ -1673,6 +1673,7 @@ dependencies = [
  "clap",
  "crossterm",
  "harness-core",
+ "libc",
  "ratatui",
  "serde_json",
  "tempfile",

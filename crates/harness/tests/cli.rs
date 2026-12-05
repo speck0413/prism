@@ -6,6 +6,17 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+/// The harness binary, with the per-user registry of opened workspaces kept out of the real one.
+fn harness_cmd() -> Command {
+    static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let dir = STATE.get_or_init(|| {
+        std::env::temp_dir().join(format!("harness-test-state-{}", std::process::id()))
+    });
+    let mut c = Command::new(env!("CARGO_BIN_EXE_harness"));
+    c.env("HARNESS_STATE_DIR", dir);
+    c
+}
+
 const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 prompt=$(cat); shift; printf '%s\0' -p "$prompt" "$@" > "$HARNESS_TEST_ARGV"
@@ -382,6 +393,8 @@ impl Env {
             format!("file://{}", self.path("catalogue.json").display()),
         )
         .env("XDG_CACHE_HOME", self.path("cache"))
+        // The registry of opened workspaces is per user: keep tests out of the real one.
+        .env("HARNESS_STATE_DIR", self.path("state"))
         .env("HARNESS_CLAUDE_VERSIONS", self.path("versions"));
     }
 
@@ -492,7 +505,7 @@ impl Env {
     }
 
     fn chat_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Chat {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut cmd = harness_cmd();
         cmd.arg("chat")
             .args(args)
             .current_dir(self.workspace())
@@ -585,7 +598,7 @@ impl Env {
                 .join("../harness-core/tests/fixtures")
                 .join(name.trim());
         }
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut cmd = harness_cmd();
         cmd.args(args)
             .current_dir(self.workspace())
             .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
@@ -843,7 +856,7 @@ fn leftover_ask(mode: &str, grace_ms: &str) -> (Env, Duration, String) {
     let mut bystander = Command::new("sleep").arg("600").spawn().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../harness-core/tests/fixtures/read_turn.jsonl");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+    let mut cmd = harness_cmd();
     cmd.args(["ask", "go"])
         .current_dir(env.workspace())
         .env("HARNESS_CLAUDE_BIN", env.path(env.bin))
@@ -911,7 +924,7 @@ echo '{"type":"result","session_id":"s","is_error":false,"num_turns":1,"duration
     .unwrap();
     make_executable(&fake);
     let run = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut cmd = harness_cmd();
         cmd.args(args)
             .current_dir(env.workspace())
             .env_clear()
@@ -2047,7 +2060,7 @@ fn chat_applies_before_turn_to_each_message() {
 }
 
 fn mcp_session(env: &Env, lines: &[&str]) -> Vec<serde_json::Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut child = harness_cmd()
         .arg("mcp-serve")
         .current_dir(env.workspace())
         .stdin(Stdio::piped())
@@ -2193,7 +2206,7 @@ fn pre_tool_handlers_add_the_claude_hook_settings() {
 }
 
 fn hook(env: &Env, input: &str) -> (bool, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut child = harness_cmd()
         .args(["hook", "pre_tool"])
         .current_dir(env.workspace())
         .stdin(Stdio::piped())
@@ -2414,7 +2427,7 @@ fn design_guides_are_built_in_and_a_workspace_file_wins() {
         assert!(ui.contains(&format!("**{id}**")), "{id}");
     }
     let lower = ui.to_lowercase();
-    for word in ["prism", "slice"] {
+    for word in ["slice", "scaffold"] {
         assert!(!lower.contains(word), "{word}");
     }
     assert!(env
@@ -2554,7 +2567,7 @@ fn chat_resumes_with_the_server_the_agent_asked_for() {
     let env = Env::live();
     add_server(&env);
     // The request exists before the first turn ends, as if the agent had loaded the server.
-    let mut load = Command::new(env!("CARGO_BIN_EXE_harness"));
+    let mut load = harness_cmd();
     load.args(["ctx", "load", "mcp:fs"])
         .current_dir(env.workspace())
         .env("HARNESS_SESSION", "live-1");
@@ -4581,7 +4594,7 @@ fn an_untrusted_extension_does_not_load_and_adds_no_tool_permission() {
 // ---- council audit B2: the pre_tool guard fails closed ----
 
 fn hook_in(dir: &Path, envs: &[(&str, &str)], input: &str) -> (bool, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+    let mut cmd = harness_cmd();
     cmd.args(["hook", "pre_tool"])
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -5084,7 +5097,7 @@ fn two_sessions_in_one_workspace_each_get_only_their_own_server() {
     )
     .unwrap();
     let run = |dir: &Path| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut cmd = harness_cmd();
         cmd.args(["ask", "hi"])
             .current_dir(env.workspace())
             .env("HARNESS_CLAUDE_BIN", env.path("fake-flow"))
@@ -5197,7 +5210,7 @@ fn a_prompt_that_looks_like_a_flag_is_sent_on_stdin_not_in_the_argument_list() {
 impl Env {
     /// Start `harness args` with its stdout as a channel of lines (for `--watch` and `--follow`).
     fn spawn_lines(&self, args: &[&str]) -> (Child, Receiver<String>) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut cmd = harness_cmd();
         cmd.args(args)
             .current_dir(self.workspace())
             .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
@@ -5525,12 +5538,13 @@ fn run_now_starts_a_flow_run_and_returns_before_it_ends() {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexport HARNESS_CLAUDE_BIN='{}' HARNESS_TEST_DIR='{}' HARNESS_CATALOGUE_URL='file://{}' XDG_CACHE_HOME='{}' HARNESS_CLAUDE_VERSIONS='{}'\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nexport HARNESS_CLAUDE_BIN='{}' HARNESS_TEST_DIR='{}' HARNESS_CATALOGUE_URL='file://{}' XDG_CACHE_HOME='{}' HARNESS_CLAUDE_VERSIONS='{}' HARNESS_STATE_DIR='{}'\nexec '{}' \"$@\"\n",
             env.path(env.bin).display(),
             env.path("t").display(),
             env.path("catalogue.json").display(),
             env.path("cache").display(),
             env.path("versions").display(),
+            env.path("state").display(),
             env!("CARGO_BIN_EXE_harness"),
         ),
     )
@@ -6140,7 +6154,8 @@ fn ui_check_passes_clean_files_ignores_lookalikes_and_allows_colours_in_the_them
     let css = "#main { color: var(--ui-text-primary); font: var(--ui-type-body); }\n\
                a:focus-visible { outline: 2px solid var(--ui-accent-fg); }\n\
                /* color: #ff0000; font-size: 9px */\n\
-               .x { font-size: 1rem; }\n";
+               .x { font-size: 1rem; }\n\
+               @media (prefers-color-scheme: dark) { .x { margin: 0; } }\n";
     let js = "const c = document.querySelector('#count'); // color: red\nclass A { #n = 1; }\n";
     let html = "<html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\"></head><body><a href=\"#top\">up</a></body></html>";
     let theme = "src/theme/tokens.css";
@@ -6690,4 +6705,44 @@ fn the_floor_review_raise_leaves_stronger_models_and_a_disabled_rule_alone() {
     env.ok(&["flow", "run", "--all"]);
     assert_eq!(env.calls(), 1);
     assert!(handoffs(&env, "1").is_empty());
+}
+
+#[test]
+fn design_prints_the_prism_kit_and_the_shell_passes_ui_check() {
+    let env = Env::new();
+    let out = |what: &str| {
+        let o = env.harness(&["design", what]);
+        assert!(o.status.success(), "design {what}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let (tokens, base, shell) = (out("tokens"), out("base"), out("shell"));
+    assert!(tokens.contains("--ui-surface-app") && !tokens.contains("--prism-"));
+    assert!(tokens.contains("--ui-status-needs-you-solid"));
+    assert!(base.contains(".ui-btn-primary") && base.contains(".ui-statusbar"));
+    for part in [
+        "ui-appbar",
+        "ui-ribbon",
+        "ui-side",
+        "shell-tabstrip",
+        "shell-panel",
+        "ui-statusbar",
+    ] {
+        assert!(shell.contains(part), "shell lacks {part}");
+    }
+    let dir = env.path("kit");
+    std::fs::create_dir_all(dir.join("src/theme")).unwrap();
+    std::fs::write(dir.join("src/theme/tokens.css"), tokens).unwrap();
+    std::fs::write(dir.join("src/theme/base.css"), base).unwrap();
+    std::fs::write(dir.join("index.html"), shell).unwrap();
+    let check = harness_cmd()
+        .arg("ui-check")
+        .current_dir(&dir)
+        .env("HARNESS_STATE_DIR", env.path("state"))
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
 }

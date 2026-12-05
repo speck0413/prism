@@ -1,5 +1,6 @@
 //! `harness` command line.
 
+mod chatinput;
 mod commands;
 mod flowcmds;
 mod remote;
@@ -122,6 +123,12 @@ enum Command {
         #[arg(long)]
         watch: bool,
     },
+    /// Every known workspace, local and remote, one line each: needs you first
+    Dashboard {
+        /// One JSON array of summaries
+        #[arg(long)]
+        json: bool,
+    },
     /// Have the planner agent split a request into tasks
     Plan {
         request: String,
@@ -140,9 +147,9 @@ enum Command {
         #[arg(long, default_value_t = harness_core::uicheck::DEFAULT_FLOOR)]
         floor: f64,
     },
-    /// Print a file of the UI guide's kit: `tokens` (tokens.css) or `shots` (the screenshot spec)
+    /// Print a file of the UI kit: `tokens` (tokens.css), `base` (base.css), `shell` (starter page) or `shots` (screenshot spec)
     Design {
-        #[arg(value_parser = ["tokens", "shots"])]
+        #[arg(value_parser = ["tokens", "base", "shell", "shots"])]
         what: String,
     },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
@@ -598,6 +605,7 @@ fn main() -> Result<()> {
         },
         Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
         Some(Command::Board { json, watch }) => commands::board_show(json, watch),
+        Some(Command::Dashboard { json }) => commands::dashboard(json),
         Some(Command::Plan { request, flow }) => commands::plan(&request, &flow),
         Some(Command::UiCheck {
             paths,

@@ -968,3 +968,82 @@ fn remote_output_has_its_terminal_control_characters_removed() {
     let plain = t.ok(&["remote", "logs", &t.target()]);
     assert!(!plain.contains('\u{1b}'), "{plain:?}");
 }
+
+fn dashboard(t: &T) -> Vec<serde_json::Value> {
+    let out = t.ok(&["dashboard", "--json"]);
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+fn find<'a>(v: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    v.iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {v:?}"))
+}
+
+#[test]
+fn every_command_that_opens_a_workspace_records_it_and_the_dashboard_sorts_them() {
+    let t = T::new();
+    // `init` in ws and proj (done by T::new) recorded both, per user, outside the projects.
+    let state = std::fs::read_to_string(t.p("state/workspaces.json")).unwrap();
+    assert!(
+        state.contains("/ws") && state.contains("/rhome/proj"),
+        "{state}"
+    );
+    assert!(!t.ws().join(".harness/workspaces.json").exists());
+
+    // A second project with a task waiting for approval needs the person: it sorts first.
+    let other = t.p("other");
+    std::fs::create_dir_all(&other).unwrap();
+    t.ok_in(&other, &["init"]);
+    t.ok_in(&other, &["task", "add", "Login page", "--workflow", "tdd"]);
+    t.ok_in(&other, &["task", "move", "1", "approve"]);
+
+    let v = dashboard(&t);
+    assert_eq!(v[0]["name"], "other");
+    assert_eq!(v[0]["state"], "needs_you");
+    assert_eq!(v[0]["needs_you_reason"], "approval");
+    assert_eq!(v[0]["colour"], "needs_you");
+    assert_eq!(v[0]["task"]["title"], "Login page");
+    assert_eq!(v[0]["host"], serde_json::Value::Null);
+    assert_eq!(find(&v, "ws")["state"], "idle");
+
+    // Text output has a line per workspace.
+    let text = t.ok(&["dashboard"]);
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .contains("needs you (approval)"),
+        "{text}"
+    );
+    assert_eq!(text.lines().count(), v.len());
+}
+
+#[test]
+fn remote_workspaces_are_recorded_by_remote_commands_and_asked_over_ssh() {
+    let t = T::new();
+    t.ok(&["remote", "sessions", &t.target()]);
+    let v = dashboard(&t);
+    let remote = v
+        .iter()
+        .find(|s| s["host"] == "fakehost")
+        .expect("remote card");
+    assert_eq!(remote["name"], "proj");
+    assert_eq!(remote["state"], "idle");
+
+    // A host that refuses: the card needs the person to reconnect.
+    let out = t.run(&t.ws(), &["remote", "sessions", "nopass:/x"]);
+    assert!(!out.status.success());
+    let v = dashboard(&t);
+    let lost = v
+        .iter()
+        .find(|s| s["host"] == "nopass")
+        .expect("nopass card");
+    assert_eq!(lost["state"], "needs_you");
+    assert_eq!(lost["needs_you_reason"], "connection_lost");
+    assert!(lost["detail"].as_str().unwrap().contains("nopass"));
+    assert_eq!(
+        v[0]["host"], "nopass",
+        "needs you sorts before the idle ones"
+    );
+}

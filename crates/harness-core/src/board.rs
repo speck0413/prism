@@ -197,6 +197,18 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
     Ok(Board { columns, cards })
 }
 
+/// A task's stage in plain words; the state id when there is no plain word for it. Both front ends
+/// and the dashboard use this one mapping.
+pub fn stage_word(state: &str) -> String {
+    match state {
+        "red" => "Writing tests",
+        "green" => "Making it pass",
+        "review" | "redteam" => "Reviewing",
+        other => other,
+    }
+    .to_string()
+}
+
 fn status_of(t: &Task, human: bool, entries: &[thread::Entry]) -> Status {
     match t.state.as_str() {
         DONE => return Status::Done,

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>App shell</title>
+    <!-- Starter shell in PRISM's layout (UI-20 to UI-32): tab row and command ribbon on top, sidebar,
+         tabbed main area, bottom panel, status bar; on a phone a top bar and a bottom bar.
+         Save tokens.css and base.css next to this file (`harness design tokens`, `harness design base`).
+         Replace the placeholder names and commands; keep the structure and the ui-* classes. -->
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="base.css" />
+    <style>
+      .shell-mark { width: 24px; height: 24px; border-radius: var(--ui-radius-card); background: var(--ui-primary); flex: none; }
+      .shell-search { max-width: 300px; }
+      .shell-column { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+      .shell-tabstrip { flex: none; display: flex; gap: var(--ui-space-1); padding: 0 var(--ui-space-2); background: var(--ui-surface-paper); border-bottom: 1px solid var(--ui-border-hairline); }
+      .shell-view { flex: 1; min-height: 0; overflow: auto; padding: var(--ui-space-4); }
+      .shell-page { display: grid; gap: var(--ui-space-4); max-width: var(--ui-reading-w); }
+      .shell-panel { flex: none; height: 200px; display: flex; flex-direction: column; background: var(--ui-surface-paper); border-top: 1px solid var(--ui-border-hairline); }
+      .shell-panel-body { flex: 1; overflow: auto; padding: var(--ui-space-2) var(--ui-space-4); font: var(--ui-type-dense); }
+      .shell-side-title { padding: var(--ui-space-2) var(--ui-space-3); font: var(--ui-type-label); color: var(--ui-text-secondary); }
+      .shell-side .ui-list > li { min-height: 28px; padding: var(--ui-space-1) var(--ui-space-3); border-bottom: 0; }
+      @media (max-width: 599px) { .shell-panel { display: none; } .shell-tabstrip { overflow-x: auto; } }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" class="ui-sr-only" aria-hidden="true">
+      <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m20 20-4.5-4.5" /></symbol>
+      <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></symbol>
+      <symbol id="i-theme" viewBox="0 0 24 24"><path d="M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z" /></symbol>
+      <symbol id="i-ok" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10" /></symbol>
+      <symbol id="i-run" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5m2-3v4h-4M20 12a8 8 0 0 1-14 5m-2 3v-4h4" /></symbol>
+    </svg>
+
+    <div class="ui-app" data-shell="workspace">
+      <!-- Tab row: mark, workspace name, command groups, search, theme (UI-22, UI-24) -->
+      <header class="ui-appbar">
+        <span class="shell-mark" aria-hidden="true"></span>
+        <h1 class="ui-appbar-title">My workspace</h1>
+        <div class="ui-tabs" role="tablist" aria-label="Command groups">
+          <button class="ui-tab" role="tab" aria-selected="true" data-group="home">Home</button>
+          <button class="ui-tab" role="tab" aria-selected="false" data-group="view">View</button>
+        </div>
+        <input class="ui-input shell-search ui-wide-only" type="search" placeholder="Search commands (Ctrl+K)" aria-label="Search commands" />
+        <button class="ui-btn ui-btn-quiet ui-btn-icon ui-phone-only" aria-label="Search"><svg><use href="#i-search" /></svg></button>
+        <button class="ui-btn ui-btn-quiet ui-btn-icon" id="theme" aria-label="Switch theme" title="Switch theme"><svg><use href="#i-theme" /></svg></button>
+      </header>
+
+      <!-- Command row: the selected tab's commands, icon + label, in named groups (UI-24, UI-25) -->
+      <div class="ui-ribbon" role="toolbar" aria-label="Home commands">
+        <div class="ui-ribbon-group" role="group" aria-label="File">
+          <button class="ui-btn ui-btn-quiet ui-btn-compact" data-cmd="file.open"><svg><use href="#i-open" /></svg><span>Open…</span></button>
+          <button class="ui-btn ui-btn-quiet ui-btn-compact" data-cmd="item.add"><svg><use href="#i-add" /></svg><span>New</span></button>
+        </div>
+        <div class="ui-ribbon-group" role="group" aria-label="Find">
+          <button class="ui-btn ui-btn-quiet ui-btn-compact ui-low" data-cmd="find.open"><svg><use href="#i-search" /></svg><span>Find</span></button>
+        </div>
+        <button class="ui-btn ui-btn-quiet ui-btn-compact ui-btn-icon" aria-label="More commands" title="More commands" data-open="more"><svg><use href="#i-more" /></svg></button>
+      </div>
+
+      <!-- Status header: only while a job runs or the person must act (UI-47). Remove it when idle. -->
+      <section class="ui-status-header" aria-live="polite" data-status="running">
+        <span class="ui-status"><svg class="ui-icon"><use href="#i-run" /></svg>Running</span>
+        <span class="ui-secondary ui-num">3 of 9 tasks done</span>
+        <div class="ui-progress" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="9" aria-valuenow="3"><span style="width: 33%"></span></div>
+        <button class="ui-btn">Stop</button>
+      </section>
+
+      <div class="ui-body">
+        <!-- Sidebar 240 -->
+        <aside class="ui-side shell-side" aria-label="Navigation">
+          <div class="shell-side-title">Items</div>
+          <ul class="ui-list">
+            <li>First item</li>
+            <li>Second item</li>
+            <li>Third item</li>
+          </ul>
+        </aside>
+
+        <!-- Main area: tab strip, the open view, bottom panel -->
+        <main class="ui-main shell-column">
+          <div class="shell-tabstrip" role="tablist" aria-label="Open views">
+            <button class="ui-tab" role="tab" aria-selected="true">Dashboard</button>
+            <button class="ui-tab" role="tab" aria-selected="false">Board</button>
+          </div>
+          <div class="shell-view">
+            <div class="shell-page">
+              <h2>Dashboard</h2>
+              <article class="ui-card" data-status="running">
+                <span class="ui-status"><svg class="ui-icon"><use href="#i-run" /></svg>Running</span>
+                <h3 class="ui-card-title">First item</h3>
+                <div class="ui-actions"><button class="ui-btn ui-btn-primary">Open</button></div>
+              </article>
+              <div class="ui-state">
+                <span class="ui-state-icon"><svg class="ui-icon"><use href="#i-open" /></svg></span>
+                <h3>Nothing open yet</h3>
+                <p>Open an item to see it here.</p>
+                <button class="ui-btn ui-btn-primary">Open an item…</button>
+              </div>
+            </div>
+          </div>
+          <section class="shell-panel" aria-label="Bottom panel">
+            <div class="shell-tabstrip" role="tablist" aria-label="Panel">
+              <button class="ui-tab" role="tab" aria-selected="true">Details</button>
+              <button class="ui-tab" role="tab" aria-selected="false">Logs</button>
+              <button class="ui-tab" role="tab" aria-selected="false">History</button>
+            </div>
+            <div class="shell-panel-body ui-secondary">Nothing to show yet.</div>
+          </section>
+        </main>
+      </div>
+
+      <!-- Status bar: facts only (UI-22) -->
+      <footer class="ui-statusbar"><span><svg class="ui-icon"><use href="#i-ok" /></svg> Ready</span><span>3 of 9 tasks</span></footer>
+
+      <!-- Phone: the bar replaces the ribbon and the status bar (UI-30 to UI-32) -->
+      <nav class="ui-bottombar" aria-label="Main commands">
+        <button class="ui-bottombar-item" data-cmd="file.open"><svg><use href="#i-open" /></svg>Open</button>
+        <button class="ui-bottombar-item" data-cmd="item.add"><svg><use href="#i-add" /></svg>New</button>
+        <button class="ui-bottombar-item" data-cmd="find.open"><svg><use href="#i-search" /></svg>Find</button>
+        <button class="ui-bottombar-item" data-open="more"><svg><use href="#i-more" /></svg>More</button>
+      </nav>
+    </div>
+
+    <dialog class="ui-sheet" id="more" aria-labelledby="more-title">
+      <div class="ui-dialog-head"><h2 id="more-title">All commands</h2><button class="ui-btn ui-btn-quiet" data-close>Close</button></div>
+      <div class="ui-dialog-body">
+        <div class="ui-field"><label class="ui-sr-only" for="q">Search commands</label><input class="ui-input" id="q" type="search" placeholder="Search commands" enterkeyhint="search" /></div>
+        <div class="ui-menu" role="menu">
+          <div class="ui-menu-heading">Home</div>
+          <button class="ui-menu-item" role="menuitem"><svg class="ui-icon"><use href="#i-open" /></svg>Open…<span class="ui-kbd ui-wide-only">Ctrl+O</span></button>
+          <button class="ui-menu-item" role="menuitem"><svg class="ui-icon"><use href="#i-add" /></svg>New</button>
+          <div class="ui-menu-heading">View</div>
+          <button class="ui-menu-item" role="menuitem">Theme: system</button>
+        </div>
+      </div>
+      <div></div>
+    </dialog>
+
+    <script>
+      const root = document.documentElement;
+      document.getElementById('theme').addEventListener('click', () => {
+        const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+        root.dataset.theme = dark ? 'light' : 'dark';
+      });
+      for (const strip of document.querySelectorAll('[role="tablist"]')) {
+        strip.addEventListener('click', (e) => {
+          const tab = e.target.closest('[role="tab"]');
+          if (!tab) return;
+          for (const t of strip.querySelectorAll('[role="tab"]')) t.setAttribute('aria-selected', String(t === tab));
+        });
+      }
+      for (const b of document.querySelectorAll('[data-open]')) b.addEventListener('click', () => document.getElementById(b.dataset.open).showModal());
+      for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', () => b.closest('dialog').close());
+    </script>
+  </body>
+</html>

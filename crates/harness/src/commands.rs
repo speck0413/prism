@@ -53,12 +53,17 @@ fn auto_fingerprint(setup: &Setup) {
     }
 }
 
+/// The workspace of the current directory; it is remembered for the dashboard.
 pub(crate) fn workspace() -> Result<Workspace> {
-    Workspace::find(&std::env::current_dir()?)
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    harness_core::registry::record_local(&ws.root);
+    Ok(ws)
 }
 
 pub fn init() -> Result<()> {
-    let created = core_init::init(&std::env::current_dir()?)?;
+    let cwd = std::env::current_dir()?;
+    let created = core_init::init(&cwd)?;
+    harness_core::registry::record_local(&cwd);
     if created.is_empty() {
         println!("already initialised");
     }
@@ -544,7 +549,21 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
     );
     chat.start()?;
     let lines = tx.clone();
+    // On a terminal, the line editor (Enter sends, Shift+Enter or Ctrl+J adds a line); otherwise
+    // plain lines from stdin.
+    let on_terminal = crate::chatinput::interactive();
+    let _restore = on_terminal.then_some(crate::chatinput::RestoreOnExit);
     std::thread::spawn(move || {
+        if on_terminal {
+            let mut reader = crate::chatinput::Reader::new();
+            while let Some(text) = reader.read() {
+                if lines.send(Msg::Line(text)).is_err() {
+                    return;
+                }
+            }
+            let _ = lines.send(Msg::Eof);
+            return;
+        }
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
             if lines.send(Msg::Line(line)).is_err() {
@@ -1351,6 +1370,56 @@ fn print_row(r: &Row) {
         r.cost_usd,
         r.compactions
     );
+}
+
+/// `harness dashboard [--json]`: a summary of every workspace in the user's registry.
+pub fn dashboard(json: bool) -> Result<()> {
+    use harness_core::dashboard::{self, Context, State};
+    let entries = harness_core::registry::Registry::user().list();
+    let probe = crate::remote::SshProbe;
+    let cx = Context {
+        remote: Some(&probe),
+        ..Context::default()
+    };
+    let list = dashboard::list_with(&entries, &cx);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!("no workspaces yet: run `harness init` in a folder, or open one");
+        return Ok(());
+    }
+    for s in &list {
+        let word = match (s.state, s.needs_you_reason) {
+            (State::NeedsYou, Some(r)) => format!(
+                "needs you ({})",
+                serde_json::to_value(r)?.as_str().unwrap_or("")
+            ),
+            (st, _) => serde_json::to_value(st)?
+                .as_str()
+                .unwrap_or("")
+                .replace('_', " "),
+        };
+        let place = s
+            .host
+            .as_deref()
+            .map_or("local".to_string(), |h| format!("{h}:{}", s.path));
+        let task = match &s.task {
+            Some(t) => format!("#{} {} · {}", t.id, t.title, t.step),
+            None => s.detail.clone().unwrap_or_default(),
+        };
+        println!(
+            "{word:<24} {:<18} {place:<24} {}/{} tasks  ${:.2} today  {}  {task}",
+            s.name,
+            s.tasks_done,
+            s.tasks_total,
+            s.cost_today_usd,
+            s.context_pct
+                .map_or("ctx -".to_string(), |p| format!("ctx {p}%")),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

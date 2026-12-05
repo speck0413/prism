@@ -44,6 +44,52 @@ fn parse_target(s: &str) -> Result<Target> {
     })
 }
 
+/// `parse_target`, and the workspace is remembered for the dashboard.
+fn open_target(s: &str) -> Result<Target> {
+    let t = parse_target(s)?;
+    harness_core::registry::record_remote(&t.host, &t.path);
+    Ok(t)
+}
+
+/// Asks a remote host for the dashboard over the same ssh as the other remote commands
+/// (`harness session list` in the workspace). A future `status` rpc replaces the body with one
+/// call that returns `RemoteStatus::Summary`.
+pub struct SshProbe;
+
+impl harness_core::dashboard::RemoteProbe for SshProbe {
+    fn status(
+        &self,
+        host: &str,
+        path: &str,
+    ) -> Result<harness_core::dashboard::RemoteStatus, harness_core::dashboard::RemoteError> {
+        use harness_core::dashboard::{RemoteError, RemoteSession, RemoteStatus};
+        let t = Target {
+            host: parse_host(host).map_err(|e| RemoteError::Unsupported(e.to_string()))?,
+            path: path.to_string(),
+        };
+        match list_rows(&t) {
+            Ok((_, rows)) => Ok(RemoteStatus::Sessions(
+                rows.into_iter()
+                    .map(|r| RemoteSession {
+                        id: r.id,
+                        status: r.status,
+                        stale: r.stale,
+                    })
+                    .collect(),
+            )),
+            Err(e) => {
+                let msg = clean(&format!("{e:#}"));
+                let first = msg.lines().next().unwrap_or("").to_string();
+                if msg.contains("is not installed on") {
+                    Err(RemoteError::Unsupported(first))
+                } else {
+                    Err(RemoteError::ConnectionLost(first))
+                }
+            }
+        }
+    }
+}
+
 impl Target {
     fn show(&self) -> String {
         format!("{}:{}", self.host, self.path)
@@ -180,7 +226,7 @@ fn field<'a>(text: &'a str, key: &str) -> &'a str {
 pub fn check(target: &str) -> Result<()> {
     let (host, path) = match target.split_once(':') {
         Some(_) => {
-            let t = parse_target(target)?;
+            let t = open_target(target)?;
             (t.host, Some(t.path))
         }
         None => (parse_host(target)?, None),
@@ -266,7 +312,7 @@ pub fn install(host: &str, yes: bool) -> Result<()> {
 }
 
 pub fn init(target: &str) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     print!("{}", clean(&run_harness(&t, &["init"])?));
     Ok(())
 }
@@ -303,7 +349,7 @@ fn active(rows: &[Row]) -> Option<&Row> {
 }
 
 pub fn sessions(target: &str) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let (text, _) = list_rows(&t)?;
     if text.trim().is_empty() {
         println!("no sessions in {}", t.show());
@@ -315,7 +361,7 @@ pub fn sessions(target: &str) -> Result<()> {
 
 /// Stop a session (default: the newest one that is not stopped) and show its final status.
 pub fn stop(target: &str, id: Option<&str>) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let id = match id {
         Some(id) => id.to_string(),
         None => {
@@ -370,7 +416,7 @@ fn login_hint(message: &str) -> &'static str {
 }
 
 pub fn chat(target: &str, model: Option<&str>) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let (_, rows) = list_rows(&t)?;
     let id = if let Some(r) = active(&rows) {
         eprintln!("reusing session {}", r.id);
@@ -391,7 +437,7 @@ pub fn chat(target: &str, model: Option<&str>) -> Result<()> {
 }
 
 pub fn attach(target: &str, id: Option<&str>) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let id = match id {
         Some(id) => id.to_string(),
         None => {
@@ -497,7 +543,7 @@ fn show(event: &Event) {
 // ---- detached runs ----
 
 pub fn run(target: &str, args: &[String]) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let mut full = vec!["detach", "--"];
     full.extend(args.iter().map(String::as_str));
     let out = run_harness(&t, &full)?;
@@ -510,7 +556,7 @@ pub fn run(target: &str, args: &[String]) -> Result<()> {
 const EXIT_MARK: &str = "@@harness-exit@@ ";
 
 pub fn logs(target: &str, follow: bool) -> Result<()> {
-    let t = parse_target(target)?;
+    let t = open_target(target)?;
     let find = format!(
         "cd {} || exit 126; f=$(ls -t .harness/runs/remote-*.log 2>/dev/null | head -n 1); \
          [ -n \"$f\" ] || {{ echo 'no remote run logs here; start one with: harness remote run' >&2; exit 1; }}; ",
@@ -566,28 +612,8 @@ pub fn logs(target: &str, follow: bool) -> Result<()> {
 mod seq {
     use super::*;
 
-    /// `$HARNESS_STATE_DIR`, `$XDG_STATE_HOME/harness`, `%LOCALAPPDATA%\harness`, or
-    /// `~/.local/state/harness`.
     pub fn state_dir() -> PathBuf {
-        let env = |k: &str| {
-            std::env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        if let Some(d) = env("HARNESS_STATE_DIR") {
-            return d;
-        }
-        if let Some(d) = env("XDG_STATE_HOME") {
-            return d.join("harness");
-        }
-        if cfg!(windows) {
-            if let Some(d) = env("LOCALAPPDATA") {
-                return d.join("harness");
-            }
-        }
-        env("HOME")
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".local/state/harness")
+        harness_core::registry::state_dir()
     }
 
     fn file() -> PathBuf {

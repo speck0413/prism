@@ -9,6 +9,9 @@
 //! - UI-36 a page without the phone viewport, or one that switches zooming off
 //! - UI-72 a focus outline that is switched off
 //! - UI-81 text forced to upper case
+//! - HS-20 an internal id (`tdd-red`, `human_note`, ...) in a sentence-like string literal or in
+//!   the text of an HTML page: the house style says plain words
+//! - UI-94 a project with styles but no `prefers-color-scheme` or `data-theme` anywhere
 //!
 //! Not ported: the allow-list file (`scripts/ui-style-allowlist.json`) and the `--src`/`--html`
 //! defaults tied to PRISM's folder layout; here the paths are arguments. No regex library is
@@ -696,6 +699,75 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
     }
 }
 
+/// Internal ids a person must never read (HS-20).
+const INTERNAL_IDS: [&str; 8] = [
+    "tdd-red",
+    "tdd_red",
+    "redteam",
+    "red-team",
+    "human_note",
+    "attempt_started",
+    "changes_needed",
+    "milestone-red-team",
+];
+
+fn has_internal_id(s: &str) -> Option<&'static str> {
+    let lower = s.to_ascii_lowercase();
+    INTERNAL_IDS.into_iter().find(|id| {
+        lower.match_indices(id).any(|(i, _)| {
+            let before = lower[..i].chars().next_back();
+            let after = lower[i + id.len()..].chars().next();
+            !before.is_some_and(|c| is_word(c) || c == '-')
+                && !after.is_some_and(|c| is_word(c) || c == '-')
+        })
+    })
+}
+
+/// HS-20: internal ids in UI text. In script files only a string literal with a space in it (a
+/// sentence, not a code constant such as `state === 'tdd-red'`) counts; in HTML, any text between
+/// tags does.
+fn internal_ids(code: &str, file: &str, hits: &mut Vec<Hit>) {
+    let html = file.ends_with(".html") || file.ends_with(".htm");
+    let script = ["js", "jsx", "ts", "tsx", "mjs", "vue", "svelte"]
+        .iter()
+        .any(|e| file.ends_with(&format!(".{e}")));
+    if !html && !script {
+        return;
+    }
+    for (i, line) in code.lines().enumerate() {
+        let mut found = None;
+        if html || file.ends_with(".vue") || file.ends_with(".svelte") || file.ends_with("sx") {
+            // Text between `>` and `<`.
+            for part in line.split('>').skip(1) {
+                let text = part.split('<').next().unwrap_or("");
+                found = found.or_else(|| has_internal_id(text));
+            }
+        }
+        let mut chars = line.char_indices().peekable();
+        while let Some((at, q)) = chars.next() {
+            if !matches!(q, '\'' | '"' | '`') {
+                continue;
+            }
+            let rest = &line[at + 1..];
+            let Some(end) = rest.find(q) else { break };
+            let lit = &rest[..end];
+            if lit.contains(' ') {
+                found = found.or_else(|| has_internal_id(lit));
+            }
+            while chars.peek().is_some_and(|(j, _)| *j <= at + end + 1) {
+                chars.next();
+            }
+        }
+        if let Some(id) = found {
+            hits.push(Hit {
+                line: i + 1,
+                rule: "HS-20",
+                what: format!("internal id \"{id}\" in text a person reads: use plain words (Writing tests, Reviewing, Waiting for you)"),
+            });
+        }
+    }
+}
+
 /// Findings of one file. `in_theme` is true for files of the theme folder: colours are allowed
 /// there, the font floor is not lifted.
 pub fn scan(text: &str, file: &str, in_theme: bool, floor: f64) -> Vec<Hit> {
@@ -749,6 +821,9 @@ pub fn scan(text: &str, file: &str, in_theme: bool, floor: f64) -> Vec<Hit> {
                 }
             }
         }
+    }
+    if !in_theme {
+        internal_ids(&code, file, &mut hits);
     }
     hits.sort_by_key(|h| h.line);
     hits
@@ -831,6 +906,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Report> {
     }
     let mut files = Vec::new();
     let mut lines = Vec::new();
+    let (mut styled, mut themed) = (false, false);
     for t in &targets {
         let full = root.join(t);
         if full.is_dir() {
@@ -849,6 +925,13 @@ pub fn run(root: &Path, opts: &Options) -> Result<Report> {
         for h in scan(&text, &name, is_theme(rel, &opts.theme), opts.floor) {
             lines.push(format!("{name}:{}: [{}] {}", h.line, h.rule, h.what));
         }
+        styled |= ["css", "scss", "html", "htm"]
+            .iter()
+            .any(|e| name.ends_with(&format!(".{e}")));
+        themed |= text.contains("prefers-color-scheme") || text.contains("data-theme");
+    }
+    if styled && !themed {
+        lines.push("[UI-94] no prefers-color-scheme or data-theme in any checked file: support light, dark and system (start from `harness design tokens`)".into());
     }
     Ok(Report {
         lines,
@@ -921,5 +1004,72 @@ mod tests {
         let hits = scan(css, "src/theme/t.css", true, 12.0);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rule, "UI-11");
+    }
+
+    #[test]
+    fn internal_ids_in_sentences_and_html_text_are_flagged_but_code_constants_are_not() {
+        assert_eq!(
+            rules("const m = 'Stage: tdd-red is running';", "a.ts"),
+            [(1, "HS-20")]
+        );
+        assert_eq!(rules("if (s === 'tdd-red') go();", "a.ts"), []);
+        assert_eq!(
+            rules("<p>Waiting on human_note</p>", "a.html"),
+            [(1, "HS-20")]
+        );
+        assert_eq!(rules("<p data-s=\"redteam\">Reviewing</p>", "a.html"), []);
+        assert_eq!(rules("const m = 'Reviewing the code';", "a.ts"), []);
+        assert_eq!(rules("const m = 'the tdd-reduce step';", "a.ts"), []);
+    }
+
+    #[test]
+    fn a_styled_project_without_theme_handling_is_flagged_once() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("a.css"),
+            "a { color: var(--ui-text-primary) }",
+        )
+        .unwrap();
+        let opts = Options {
+            paths: vec![],
+            theme: None,
+            floor: DEFAULT_FLOOR,
+        };
+        let r = run(d.path(), &opts).unwrap();
+        assert_eq!(r.lines.len(), 0, "css alone is not scanned without src/");
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::write(
+            d.path().join("src/a.css"),
+            "a { color: var(--ui-text-primary) }",
+        )
+        .unwrap();
+        let r = run(d.path(), &opts).unwrap();
+        assert_eq!(r.lines.len(), 1);
+        assert!(r.lines[0].contains("UI-94"));
+        std::fs::write(
+            d.path().join("src/b.css"),
+            "@media (prefers-color-scheme: dark) { a { x: 1 } }",
+        )
+        .unwrap();
+        assert!(run(d.path(), &opts).unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn the_shipped_shell_tokens_and_base_pass_the_check() {
+        use crate::context::{UI_BASE, UI_SHELL, UI_TOKENS};
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::create_dir(d.path().join("src/theme")).unwrap();
+        std::fs::write(d.path().join("src/theme/tokens.css"), UI_TOKENS).unwrap();
+        std::fs::write(d.path().join("src/theme/base.css"), UI_BASE).unwrap();
+        std::fs::write(d.path().join("index.html"), UI_SHELL).unwrap();
+        let opts = Options {
+            paths: vec![],
+            theme: None,
+            floor: DEFAULT_FLOOR,
+        };
+        let r = run(d.path(), &opts).unwrap();
+        assert!(r.lines.is_empty(), "{:?}", r.lines);
+        assert_eq!(r.files, 3);
     }
 }
