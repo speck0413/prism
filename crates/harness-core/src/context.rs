@@ -37,6 +37,39 @@ const PREFACE: &str = "Load an item with `harness ctx load <name>` when the task
 /// Environment variable naming the session a `harness` command runs under (set by the backend).
 pub const SESSION_ENV: &str = "HARNESS_SESSION";
 
+/// A fresh random (version 4) UUID for a new session.
+pub fn new_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let local = 0u8;
+    let seed = format!(
+        "{nanos}-{}-{}-{:p}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst),
+        &local
+    );
+    let mut b: Vec<u8> = crate::trust::sha256(seed.as_bytes())
+        .as_bytes()
+        .chunks(2)
+        .take(16)
+        .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap_or("0"), 16).unwrap_or(0))
+        .collect();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex[0..4].concat(),
+        hex[4..6].concat(),
+        hex[6..8].concat(),
+        hex[8..10].concat(),
+        hex[10..16].concat()
+    )
+}
+
 /// One context item as listed in the manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -304,8 +337,7 @@ pub fn request_mcp(ws: &Workspace, name: &str) -> Result<String> {
     ))
 }
 
-/// Take the pending MCP requests that belong to `session_id` (or to a session that was not yet
-/// known when the request was made). Returns the server names, sorted.
+/// Take the pending MCP requests that belong to `session_id`. Returns the server names, sorted.
 pub fn take_mcp_requests(ws: &Workspace, session_id: &str) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(ws.mcp_requests_dir()) else {
         return Vec::new();
@@ -320,7 +352,7 @@ pub fn take_mcp_requests(ws: &Workspace, session_id: &str) -> Vec<String> {
             continue;
         };
         let sid = rec["session_id"].as_str().unwrap_or_default();
-        if sid.is_empty() || sid == session_id {
+        if sid == session_id {
             if let Some(name) = rec["name"].as_str() {
                 names.push(name.to_string());
             }

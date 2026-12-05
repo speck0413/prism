@@ -44,6 +44,17 @@ pub struct State {
     pub agent: Option<String>,
     /// Shell command with `{{checks.x}}` already filled in.
     pub check: Option<String>,
+    /// Shell command that must exit 0 before `check` means anything (for example "list the
+    /// tests", so a missing runner is not taken for a valid red).
+    pub precheck: Option<String>,
+    /// Space-separated globs of files to hash once this state passes (the tests written in red).
+    pub freeze: Option<String>,
+    /// The frozen files must be unchanged after this state's agent ran.
+    #[serde(default)]
+    pub frozen: bool,
+    /// A `changes_needed` signal fails the state even when its check passes (a reviewer's say).
+    #[serde(default)]
+    pub signal_fails: bool,
     #[serde(default = "pass")]
     pub expect: Expect,
     pub on_fail: Option<String>,
@@ -90,6 +101,27 @@ pub fn load(ws: &Workspace, name: &str, ext_kinds: &[String]) -> Result<Workflow
     parse(&text, &config.checks, &known, ext_kinds).with_context(|| path.display().to_string())
 }
 
+/// Like [`load`], for readers that only look at the states (the advisor): a state kind an
+/// extension would register is accepted without the extension being loaded.
+pub fn load_lenient(ws: &Workspace, name: &str) -> Result<Workflow> {
+    check_name(name)?;
+    let path = ws.workflows_dir().join(format!("{name}.toml"));
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading workflow {name} ({})", path.display()))?;
+    let kinds: Vec<String> = toml::from_str::<Workflow>(&text)
+        .map(|w| {
+            w.states
+                .into_iter()
+                .filter_map(|s| match s.kind {
+                    Kind::Ext(k) => Some(k),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    load(ws, name, &kinds)
+}
+
 pub fn parse(
     text: &str,
     checks: &BTreeMap<String, String>,
@@ -126,8 +158,10 @@ pub fn parse(
                 bail!("state {}: on_fail {target} is not an earlier state", s.id);
             }
         }
-        if let Some(check) = &s.check {
-            s.check = Some(fill(check, checks).with_context(|| format!("state {}", s.id))?);
+        for field in [&mut s.check, &mut s.precheck, &mut s.freeze] {
+            if let Some(text) = field {
+                *field = Some(fill(text, checks).with_context(|| format!("state {}", s.id))?);
+            }
         }
     }
     Ok(wf)

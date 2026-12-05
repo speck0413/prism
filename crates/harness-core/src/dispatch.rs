@@ -27,9 +27,14 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let tools = agent.and_then(|a| a.tools.clone());
     let backend_name = agent.and_then(|a| a.backend.clone());
     let backend = setup.backend(backend_name.as_deref())?;
+    // The role's text is added here and nowhere else.
+    let prompt = match agent {
+        Some(a) if !a.prompt.is_empty() => format!("{}\n\n{}", a.prompt, call.prompt),
+        _ => call.prompt.clone(),
+    };
     let req = setup.turn(
         ws,
-        &call.prompt,
+        &prompt,
         Overrides {
             model: model.as_deref(),
             tools: tools.as_deref(),
@@ -61,6 +66,9 @@ pub fn run_with_mcp(
     };
     let (_, mut second) = run_learning(setup, backend, &next, &mut on_event)?;
     second.text = format!("{}\n{}", first.text, second.text);
+    if second.rate_limit.is_none() {
+        second.rate_limit = first.rate_limit;
+    }
     Ok(second)
 }
 

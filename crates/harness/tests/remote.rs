@@ -745,7 +745,7 @@ fn remote_chat_stops_with_a_clear_message_when_claude_is_unavailable() {
     let c = t.spawn(&t.ws(), &["remote", "chat", &t.target()]);
     let (out, ok) = c.finish();
     assert!(!ok);
-    assert!(out.contains("not available or not logged in"), "{out}");
+    assert!(out.contains("failed to start"), "{out}");
     assert!(out.contains("never copies credentials"), "{out}");
 }
 
@@ -944,4 +944,23 @@ fn remote_stop_stops_the_newest_live_session_or_the_named_one() {
     assert!(!none.status.success());
     let out = t.ok(&["remote", "stop", &t.target(), &id]);
     assert!(out.contains("stopped"), "{out}");
+}
+
+// ---- council audit B12: text from the remote is printed without terminal control characters ----
+
+#[test]
+fn remote_output_has_its_terminal_control_characters_removed() {
+    let t = T::new();
+    t.ok_in(&t.proj(), &["task", "add", "evil\u{1b}[2Jtitle\u{7}"]);
+    let out = t.ok(&["remote", "run", &t.target(), "--", "task", "list"]);
+    assert!(out.contains("--follow"), "{out}");
+    let followed = t.run(&t.ws(), &["remote", "logs", &t.target(), "--follow"]);
+    let text = String::from_utf8_lossy(&followed.stdout);
+    assert!(text.contains("evil[2Jtitle"), "{text:?}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
+    let plain = t.ok(&["remote", "logs", &t.target()]);
+    assert!(!plain.contains('\u{1b}'), "{plain:?}");
 }

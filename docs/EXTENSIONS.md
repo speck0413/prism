@@ -3,7 +3,7 @@
 Extensions are JavaScript files in `.harness/extensions/*.js` (workspace only), run by an embedded
 QuickJS engine; there is nothing to install. They are loaded in name order as ES modules; the
 default export is a synchronous function that receives `h`. `harness ext new <name>` writes a
-commented starter that uses every hook; `harness ext list` (or `reload`) shows what each file
+commented starter that uses every hook (it loads after `harness ext trust`, see Trust); `harness ext list` (or `reload`) shows what each file
 registered; `harness doctor` lists them too. In `harness chat`, `/reload` reloads the files.
 
 A file that fails to load (syntax error, throws while registering, duplicate name, time limit) is
@@ -80,11 +80,21 @@ Host API (`h.*` and `ctx.*`):
 - `log(msg)` prints `[file.js] msg` to stderr. `config` is `harness.toml` as an object (extension
   settings can live there under their own table). `workspace` is the root path.
 
+## Trust
+
+Extensions are **trusted code**. `exec` starts any program with your rights and is not confined to
+the workspace (only `read` and `write` are), and the extension's tools are allowed without a prompt.
+So an extension loads only after you ran `harness ext trust`, which stores the sha-256 of each file
+in `$XDG_DATA_HOME/harness/trust/` (outside the workspace). A new or edited file shows as `FAILED ...
+not trusted` in `harness ext list` and does not load; read it, then trust it again. An agent that
+writes an extension therefore cannot make it run. See "Trust boundary" in DESIGN.md.
+
 ## Limits
 
 - Handlers are synchronous: no `async`, promises or timers (a handler returning a promise is an error).
   No `import`s (one file per extension, no npm), no `fetch`, no `process`.
-- CPU time per hook call: 2 seconds (time inside `exec` is not counted). An overrun aborts that
+- CPU time per hook call: 2 seconds (time inside `exec` is not counted); wall-clock time per hook
+  call, `exec` waits included: 30 seconds (`exec` throws after that). An overrun aborts that
   call (the interrupt cannot be caught, so other handlers of the same call are skipped) and is
   reported with the extension's name. At load time the limit applies per file.
 - Memory: 64 MiB for the whole runtime; exceeding it aborts the call like a timeout.
@@ -109,7 +119,10 @@ Host API (`h.*` and `ctx.*`):
   Claude Code's hook JSON on stdin (`tool_name`, `tool_input`, ...), runs the handlers and answers:
   - allow: exit 0 with no output;
   - deny: exit 0 with `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<reason>"}}` on stdout;
-  - it fails closed: a handler that throws or times out, or unreadable input, denies.
+  - it fails closed: a handler that throws or times out, unreadable input, no workspace, any
+    error in the hook itself, or an extension that failed to load (including one that is not
+    trusted) denies, always with exit 0, because Claude Code treats a hook that exits non-zero
+    without a decision as allow. A hook call, `exec` waits included, may take at most 30 s.
 
   **Verify against the real CLI:** this contract follows Claude Code's documented PreToolUse hook
   format, but the tests use a fake `claude`, which only checks the flags.

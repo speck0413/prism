@@ -267,7 +267,7 @@ pub fn install(host: &str, yes: bool) -> Result<()> {
 
 pub fn init(target: &str) -> Result<()> {
     let t = parse_target(target)?;
-    print!("{}", run_harness(&t, &["init"])?);
+    print!("{}", clean(&run_harness(&t, &["init"])?));
     Ok(())
 }
 
@@ -308,7 +308,7 @@ pub fn sessions(target: &str) -> Result<()> {
     if text.trim().is_empty() {
         println!("no sessions in {}", t.show());
     } else {
-        print!("{text}");
+        print!("{}", clean(&text));
     }
     Ok(())
 }
@@ -326,7 +326,7 @@ pub fn stop(target: &str, id: Option<&str>) -> Result<()> {
             }
         }
     };
-    print!("{}", run_harness(&t, &["session", "stop", &id])?);
+    print!("{}", clean(&run_harness(&t, &["session", "stop", &id])?));
     let (_, rows) = list_rows(&t)?;
     let status = rows.iter().find(|r| r.id == id).map_or("unknown", |r| {
         if r.stale && r.status != "stopped" {
@@ -337,6 +337,36 @@ pub fn stop(target: &str, id: Option<&str>) -> Result<()> {
     });
     println!("session {id}: {status}");
     Ok(())
+}
+
+/// Text that came from another machine, safe to print: terminal control characters (escape
+/// sequences that rewrite the screen, set the title or fake prompts) are dropped; newlines and
+/// tabs stay.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+/// The login advice, only when the error reads like a login problem.
+fn login_hint(message: &str) -> &'static str {
+    let m = message.to_lowercase();
+    let auth = [
+        "login",
+        "log in",
+        "logged in",
+        "auth",
+        "credential",
+        "api key",
+        "sign in",
+    ];
+    let missing =
+        m.contains("no such file") || m.contains("not found") || m.contains("not runnable");
+    if auth.iter().any(|w| m.contains(w)) || missing {
+        "\nclaude may be missing or not logged in there: log in on that host yourself (run `claude` there); harness never copies credentials or logs in for you."
+    } else {
+        ""
+    }
 }
 
 pub fn chat(target: &str, model: Option<&str>) -> Result<()> {
@@ -420,8 +450,10 @@ fn follow(t: &Target, id: &str) -> Result<()> {
                 let _ = child.wait();
                 saver.finish();
                 bail!(
-                    "claude is not available or not logged in on {}: {message}\nLog in on that host yourself (run `claude` there); harness never copies credentials or logs in for you.",
-                    t.host
+                    "the remote session on {} failed to start: {}{}",
+                    t.host,
+                    clean(message),
+                    login_hint(message)
                 );
             }
             show(&event);
@@ -432,7 +464,7 @@ fn follow(t: &Target, id: &str) -> Result<()> {
         {
             ended = true;
         } else {
-            println!("{line}");
+            println!("{}", clean(line));
         }
     }
     saver.finish();
@@ -458,7 +490,7 @@ fn show(event: &Event) {
         other => crate::commands::render_event(other),
     };
     if let Some(l) = line {
-        println!("{l}");
+        println!("{}", clean(&l));
     }
 }
 
@@ -486,8 +518,8 @@ pub fn logs(target: &str, follow: bool) -> Result<()> {
     );
     if !follow {
         let out = capture(&t.host, &format!("{find}exec tail -n +1 \"$f\""))?;
-        std::io::stdout().write_all(&out.stdout)?;
-        std::io::stderr().write_all(&out.stderr)?;
+        std::io::stdout().write_all(clean(&String::from_utf8_lossy(&out.stdout)).as_bytes())?;
+        std::io::stderr().write_all(clean(&String::from_utf8_lossy(&out.stderr)).as_bytes())?;
         if !out.status.success() {
             bail!("could not read the remote log ({})", out.status);
         }
@@ -512,7 +544,10 @@ pub fn logs(target: &str, follow: bool) -> Result<()> {
         let Ok(line) = line else { break };
         if let Some(c) = line.strip_prefix(EXIT_MARK) {
             code = c.trim().parse::<i32>().ok();
-        } else if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+        } else if writeln!(out, "{}", clean(&line))
+            .and_then(|()| out.flush())
+            .is_err()
+        {
             break;
         }
     }
@@ -653,6 +688,18 @@ mod seq {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_login_like_errors_get_the_login_advice() {
+        assert!(login_hint("Invalid API key").contains("log in on that host"));
+        assert!(login_hint("starting claude: No such file or directory").contains("claude"));
+        assert_eq!(login_hint("model overloaded"), "");
+    }
+
+    #[test]
+    fn control_characters_are_dropped_and_newlines_stay() {
+        assert_eq!(clean("a\u{1b}[31mb\u{7}\r\nc\td"), "a[31mb\nc\td");
+    }
 
     #[test]
     fn targets_split_at_the_first_colon() {

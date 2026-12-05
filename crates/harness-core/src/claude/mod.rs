@@ -32,13 +32,16 @@ const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// Unverified: found in the binary, not yet seen to work.
 const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
+/// Permission rules that deny the built-in edit tools on the workspace's `.harness/` folder.
+const DENY_EDIT: [&str; 2] = ["Edit(.harness/**)", "Write(.harness/**)"];
+
 const ELIDED: &str = "<elided>";
 
 /// Environment for the process: no auto memory, and the session id when the call resumes one, so
 /// `harness ctx load` can tell which session asked.
 fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
     let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
-    if let Some(id) = &spec.resume {
+    if let Some(id) = spec.resume.as_ref().or(spec.session_id.as_ref()) {
         env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
     }
     match spec.compaction {
@@ -79,6 +82,7 @@ impl ClaudeCli {
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
         ProcessSpec {
+            stdin: None,
             ws: spec.ws.clone(),
             backend: self.name.clone(),
             binary: self.binary.clone(),
@@ -139,8 +143,13 @@ impl Backend for ClaudeCli {
     }
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
-        let argv = argv(&req.spec, Some(&req.prompt), false);
-        engine::spawn_turn(self.process(&req.spec, argv))
+        let spec = with_session_id(&req.spec);
+        let argv = argv(&spec, false);
+        let mut process = self.process(&spec, argv);
+        // On stdin, so a prompt that starts with `--` is never read as a flag and its size is
+        // not limited by the argument list.
+        process.stdin = Some(req.prompt.clone());
+        engine::spawn_turn(process)
     }
 
     fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle> {
@@ -166,10 +175,11 @@ impl Backend for ClaudeCli {
         })
     }
 
-    fn probe(&self, model: &str) -> Probe {
+    fn probe(&self, model: &str, tools: &[String]) -> Probe {
         probe::run(
             &self.binary,
             model,
+            tools,
             &crate::catalogue::cache_dir().join("probe"),
         )
     }
@@ -181,10 +191,7 @@ impl Backend for ClaudeCli {
     fn doctor(&self, req: &TurnRequest) -> Vec<String> {
         let mut lines = vec![
             format!("claude: {} ({})", self.binary, self.version()),
-            format!(
-                "argv: {}",
-                elide(argv(&req.spec, Some(ELIDED), false)).join(" ")
-            ),
+            format!("argv: {}", elide(argv(&req.spec, false)).join(" ")),
         ];
         lines.extend(cli::fallback_note(&self.binary));
         let installed = cli::installed();
@@ -206,12 +213,22 @@ impl Backend for ClaudeCli {
     }
 }
 
-/// Arguments for `claude` (without the binary itself). `prompt` is the first message of a
-/// one-shot turn; a live session passes none and feeds messages on stdin.
-fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
+/// The spec with a fresh session id when the call starts a new session (a resumed one has its
+/// id already). Claude creates the session under that id, so it is known from the first turn.
+pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
+    let mut spec = spec.clone();
+    if spec.resume.is_none() {
+        spec.session_id = Some(crate::context::new_session_id());
+    }
+    spec
+}
+
+/// Arguments for `claude` (without the binary itself); the prompt is never among them.
+fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
     let s = |v: &str| v.to_string();
+    // `-p` alone: a one-shot call's prompt is sent on stdin (see `start_turn`), a live
+    // session's messages follow on stdin too.
     let mut a = vec![s("-p")];
-    a.extend(prompt.map(s));
     a.extend([s("--output-format"), s("stream-json")]);
     if live {
         a.extend([s("--input-format"), s("stream-json")]);
@@ -240,6 +257,9 @@ fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
         a.push(s("--allowedTools"));
         a.extend(spec.allow.iter().cloned());
     }
+    // The agent never edits the files that judge and permit it (see DESIGN.md, Trust boundary).
+    a.push(s("--disallowedTools"));
+    a.extend(DENY_EDIT.iter().map(|d| s(d)));
     if let Some(exe) = &spec.hook_exe {
         a.extend([s("--settings"), settings_json(exe)]);
     }
@@ -248,6 +268,8 @@ fn argv(spec: &CallSpec, prompt: Option<&str>, live: bool) -> Vec<String> {
     }
     if let Some(id) = &spec.resume {
         a.extend([s("--resume"), s(id)]);
+    } else if let Some(id) = &spec.session_id {
+        a.extend([s("--session-id"), s(id)]);
     }
     // A live session's cost accumulates over many turns, so only one-shot calls carry the limit.
     if !live && spec.guard.max_budget_usd_per_call > 0.0 {
@@ -276,9 +298,7 @@ fn settings_json(exe: &std::path::Path) -> String {
 /// Replace the user prompt and system prompt values so the argv stays readable.
 fn elide(mut argv: Vec<String>) -> Vec<String> {
     if let Some(i) = argv.iter().position(|a| a == "-p") {
-        if argv.get(i + 1).is_some_and(|v| !v.starts_with("--")) {
-            argv[i + 1] = ELIDED.into();
-        }
+        argv.insert(i + 1, "<prompt on stdin>".into());
     }
     if let Some(i) = argv.iter().position(|a| a == "--system-prompt") {
         argv[i + 1] = ELIDED.into();
@@ -318,6 +338,7 @@ mod tests {
             enabled_mcp: vec![],
             agents: vec![],
             resume: None,
+            session_id: None,
             meta: Meta::default(),
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
@@ -334,10 +355,9 @@ mod tests {
 
     #[test]
     fn default_argv_is_exact() {
-        let argv = argv(&spec(), Some("hi"), false);
+        let argv = argv(&spec(), false);
         let expected = [
             "-p",
-            "hi",
             "--output-format",
             "stream-json",
             "--verbose",
@@ -359,6 +379,9 @@ mod tests {
             "Bash(git diff:*)",
             "Bash(ls:*)",
             "Bash(rg:*)",
+            "--disallowedTools",
+            "Edit(.harness/**)",
+            "Write(.harness/**)",
             "--max-budget-usd",
             "5",
         ];
@@ -367,7 +390,7 @@ mod tests {
 
     #[test]
     fn never_bypasses_permissions_or_uses_bare() {
-        let argv = argv(&spec(), Some("hi"), false);
+        let argv = argv(&spec(), false);
         assert!(!argv.iter().any(|a| a == "--bare" || a.contains("bypass")));
     }
 
@@ -376,7 +399,7 @@ mod tests {
         let mut sp = spec();
         sp.resume = Some("abc".into());
         sp.model = "opus".into();
-        let argv = argv(&sp, Some("hi"), false);
+        let argv = argv(&sp, false);
         assert_eq!(argv[pos(&argv, "--model") + 1], "opus");
         assert_eq!(argv[pos(&argv, "--resume") + 1], "abc");
     }
@@ -385,7 +408,7 @@ mod tests {
     fn mcp_config_only_with_servers() {
         let mut s = spec();
         s.mcp_config = Some(PathBuf::from("/w/.harness/mcp.json"));
-        let argv = argv(&s, Some("hi"), false);
+        let argv = argv(&s, false);
         assert_eq!(argv[pos(&argv, "--mcp-config") + 1], "/w/.harness/mcp.json");
         assert!(argv.contains(&"--strict-mcp-config".to_string()));
     }
@@ -402,7 +425,7 @@ mod tests {
             backend: None,
             prompt: "p".into(),
         }];
-        let argv = argv(&s, Some("hi"), false);
+        let argv = argv(&s, false);
         assert!(argv[pos(&argv, "--agents") + 1].contains("\"r\""));
     }
 
@@ -410,14 +433,14 @@ mod tests {
     fn empty_allowlist_omits_flag() {
         let mut s = spec();
         s.allow.clear();
-        assert!(!argv(&s, Some("hi"), false).contains(&"--allowedTools".to_string()));
+        assert!(!argv(&s, false).contains(&"--allowedTools".to_string()));
     }
 
     #[test]
     fn pre_tool_hook_adds_settings_with_the_hook_command() {
         let mut s = spec();
         s.hook_exe = Some(PathBuf::from("/opt/my dir/harness"));
-        let argv = argv(&s, Some("hi"), false);
+        let argv = argv(&s, false);
         let v: serde_json::Value =
             serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
         assert_eq!(v["autoMemoryEnabled"], false);
@@ -428,7 +451,7 @@ mod tests {
             hook["hooks"][0]["command"],
             "'/opt/my dir/harness' hook pre_tool"
         );
-        assert!(!super::argv(&spec(), Some("hi"), false).contains(&"--settings".to_string()));
+        assert!(!super::argv(&spec(), false).contains(&"--settings".to_string()));
     }
 
     #[test]
@@ -442,11 +465,11 @@ mod tests {
     fn budget_flag_follows_the_guard_and_is_left_off_live_sessions() {
         let mut s = spec();
         s.guard.max_budget_usd_per_call = 0.25;
-        let a = argv(&s, Some("hi"), false);
+        let a = argv(&s, false);
         assert_eq!(a[pos(&a, "--max-budget-usd") + 1], "0.25");
-        assert!(!argv(&s, None, true).contains(&"--max-budget-usd".to_string()));
+        assert!(!argv(&s, true).contains(&"--max-budget-usd".to_string()));
         s.guard.max_budget_usd_per_call = 0.0;
-        assert!(!argv(&s, Some("hi"), false).contains(&"--max-budget-usd".to_string()));
+        assert!(!argv(&s, false).contains(&"--max-budget-usd".to_string()));
     }
 
     #[test]
@@ -459,14 +482,12 @@ mod tests {
         s.compaction = Compaction::Off;
         assert!(process_env(&s).contains(&(COMPACT_OFF_ENV.into(), "1".into())));
         assert!(!has(&s, COMPACT_WINDOW_ENV));
-        assert!(!argv(&s, Some("hi"), false)
-            .iter()
-            .any(|a| a.contains("autoCompact")));
+        assert!(!argv(&s, false).iter().any(|a| a.contains("autoCompact")));
     }
 
     #[test]
     fn live_argv_has_stream_json_input_and_no_prompt() {
-        let argv = argv(&spec(), None, true);
+        let argv = argv(&spec(), true);
         assert_eq!(
             &argv[..5],
             [
@@ -482,19 +503,12 @@ mod tests {
 
     #[test]
     fn elide_hides_prompts_and_quotes_empty_values() {
-        let argv = [
-            "-p",
-            "secret",
-            "--system-prompt",
-            "long",
-            "--setting-sources",
-            "",
-        ]
-        .map(String::from)
-        .to_vec();
+        let argv = ["-p", "--system-prompt", "long", "--setting-sources", ""]
+            .map(String::from)
+            .to_vec();
         assert_eq!(
             elide(argv).join(" "),
-            "-p <elided> --system-prompt <elided> --setting-sources \"\""
+            "-p <prompt on stdin> --system-prompt <elided> --setting-sources \"\""
         );
     }
 }

@@ -87,7 +87,11 @@ pub fn drift(records: &[Record], label: &str) -> Option<Drift> {
 
 /// Run the probe on the cheapest available model (trying the next when one is refused), append
 /// the record and return it with the drift against the previous version.
-pub fn run(backend: &dyn Backend, models: &Models) -> Result<(Record, Option<Drift>)> {
+pub fn run(
+    backend: &dyn Backend,
+    models: &Models,
+    tools: &[String],
+) -> Result<(Record, Option<Drift>)> {
     let (Some(rt), Some(provider)) = (backend.runtime(), backend.provider()) else {
         bail!("backend {} has no CLI to fingerprint", backend.name());
     };
@@ -99,7 +103,7 @@ pub fn run(backend: &dyn Backend, models: &Models) -> Result<(Record, Option<Dri
         let Some(id) = models.cheapest_available(provider).map(|m| m.id.clone()) else {
             break;
         };
-        match backend.probe(&id) {
+        match backend.probe(&id, tools) {
             Probe::Done { input_total } => {
                 catalogue::mark(&id, true);
                 let record = Record {
@@ -123,7 +127,7 @@ pub fn run(backend: &dyn Backend, models: &Models) -> Result<(Record, Option<Dri
 
 /// Once per CLI version: when the version differs from the last fingerprint, run the probe and
 /// print what changed. Silent when the backend has no CLI or the catalogue has no model.
-pub fn ensure(backend: &dyn Backend, models: &Models) {
+pub fn ensure(backend: &dyn Backend, models: &Models, tools: &[String]) {
     // Cheap checks first: asking the CLI for its version starts a process.
     let Some(provider) = backend.provider() else {
         return;
@@ -139,7 +143,7 @@ pub fn ensure(backend: &dyn Backend, models: &Models) {
         "{} {} differs from the last fingerprint; running the fingerprint probe",
         rt.label, rt.version
     );
-    match run(backend, models) {
+    match run(backend, models, tools) {
         Ok((r, d)) => {
             println!("fingerprint: {} input tokens on {}", r.input_total, r.model);
             if let Some(d) = d {

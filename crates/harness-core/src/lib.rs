@@ -31,6 +31,7 @@ pub mod skills;
 pub mod stats;
 pub mod stream;
 pub mod tasks;
+pub mod trust;
 pub mod watch;
 pub mod workflow;
 pub mod workspace;

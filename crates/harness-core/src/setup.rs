@@ -10,6 +10,7 @@ use crate::ext::{self, Extensions, Turn};
 use crate::mcp;
 use crate::models::{Models, Resolved};
 use crate::prompt;
+use crate::trust::Gates;
 use crate::workspace::Workspace;
 use anyhow::Result;
 use std::sync::Arc;
@@ -24,6 +25,8 @@ pub struct Setup {
     pub agents: Vec<Agent>,
     pub ext: Extensions,
     pub models: Models,
+    /// The gate files as they were when this setup was loaded (see `trust`).
+    pub gates: Gates,
 }
 
 /// Per-call overrides on top of the workspace defaults.
@@ -43,6 +46,7 @@ pub struct Overrides<'a> {
 impl Setup {
     /// Read config, agents, MCP and the rendered system prompt from the workspace.
     pub fn load(ws: &Workspace) -> Result<Self> {
+        let gates = Gates::take(ws);
         let config = Config::load(ws)?;
         let agents: Vec<Agent> = agents::list(ws)?
             .into_iter()
@@ -60,6 +64,7 @@ impl Setup {
             agents,
             ext,
             models,
+            gates,
         })
     }
 
@@ -141,6 +146,7 @@ impl Setup {
             enabled_mcp: Vec::new(),
             agents: self.agents.clone(),
             resume: o.resume.map(String::from),
+            session_id: None,
             meta: o.meta,
             ext: self.ext.clone(),
             hook_exe: None,

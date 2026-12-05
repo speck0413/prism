@@ -150,6 +150,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rate_limit_events_never_count_as_a_runaway() {
+        let mut t = Tracker::new(GuardConfig {
+            max_turns_per_call: 1,
+            repeat_tool_limit: 1,
+            ..GuardConfig::default()
+        });
+        for _ in 0..20 {
+            let ev = Event::RateLimit {
+                status: "rejected".into(),
+                resets_at: Some(1),
+            };
+            assert_eq!(t.observe(&ev), None);
+        }
+        assert_eq!(t.turns(), 0);
+    }
+
     fn result() -> Event {
         Event::ToolResult {
             id: "t".into(),

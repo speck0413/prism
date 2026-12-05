@@ -10,17 +10,17 @@ use std::process::{Command, Stdio};
 pub const SYSTEM: &str = "Reply with ok.";
 
 /// Run the probe with `binary` on `model` from `cwd`.
-pub(super) fn run(binary: &str, model: &str, cwd: &std::path::Path) -> Probe {
+pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::Path) -> Probe {
     let _ = std::fs::create_dir_all(cwd);
-    let out = Command::new(binary)
-        .args(["-p", "ok", "--output-format", "stream-json", "--verbose"])
+    let child = Command::new(binary)
+        .args(["-p", "--output-format", "stream-json", "--verbose"])
         .args([
             "--model",
             model,
             "--system-prompt",
             SYSTEM,
             "--tools",
-            "Read",
+            &tools.join(","),
         ])
         .args([
             "--setting-sources",
@@ -30,8 +30,16 @@ pub(super) fn run(binary: &str, model: &str, cwd: &std::path::Path) -> Probe {
         ])
         .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let out = child.and_then(|mut c| {
+        if let Some(mut stdin) = c.stdin.take() {
+            let _ = std::io::Write::write_all(&mut stdin, b"ok");
+        }
+        c.wait_with_output()
+    });
     let out = match out {
         Ok(o) => o,
         Err(e) => return Probe::Failed(format!("starting {binary}: {e}")),

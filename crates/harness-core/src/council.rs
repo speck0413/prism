@@ -111,6 +111,15 @@ fn ask(ws: &Workspace, setup: &Setup, m: &Member, prompt: String) -> Result<Stri
     Ok(out.text.trim().to_string())
 }
 
+/// The evidence pointer followed by each earlier member's reply.
+fn with_replies(shown: &str, replies: &[(String, String, String)]) -> String {
+    let mut prompt = format!("Evidence file: {shown}\n");
+    for (name, _, text) in replies {
+        prompt.push_str(&format!("\nReply from {name}:\n{text}\n"));
+    }
+    prompt
+}
+
 fn first_lines(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = lines[..lines.len().min(APPENDIX_LINES)].join("\n");
@@ -141,13 +150,11 @@ pub fn retro(
     for m in &council.members {
         let name = if m.name.is_empty() { &m.agent } else { &m.name };
         log(&format!("council: {name}"));
-        let text = ask(ws, setup, m, format!("Evidence file: {shown}\n"))?;
+        // Members run in order, each seeing the replies before it.
+        let text = ask(ws, setup, m, with_replies(&shown, &replies))?;
         replies.push((name.clone(), m.model.clone(), text));
     }
-    let mut prompt = format!("Evidence file: {shown}\n");
-    for (name, _, text) in &replies {
-        prompt.push_str(&format!("\nReply from {name}:\n{text}\n"));
-    }
+    let prompt = with_replies(&shown, &replies);
     log("council: chair");
     let merged = ask(ws, setup, &council.chair, prompt)?;
     let mut report = format!("{merged}\n\n## Members\n");

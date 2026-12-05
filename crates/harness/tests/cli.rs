@@ -8,7 +8,7 @@ use std::time::Duration;
 
 const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-printf '%s\0' "$@" > "$HARNESS_TEST_ARGV"
+prompt=$(cat); shift; printf '%s\0' -p "$prompt" "$@" > "$HARNESS_TEST_ARGV"
 echo "auto_memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$HARNESS_TEST_ARGV.env"
 cat "$HARNESS_TEST_FIXTURE"
 "#;
@@ -26,17 +26,31 @@ if [ "$(cat "$D/mode")" = hang ]; then sleep 600; fi
 "#;
 
 /// A fake claude for flows: call N prints `reply.N` (default: a pass signal) as its answer, after
-/// running `hook.N` (side effects such as creating files). It logs its argv to `argv.N`.
+/// running `hook.N` (side effects such as creating files). It logs its argv to `argv.N`. `msgs.N`
+/// (one line each) makes it answer in several assistant messages; `pre.N` adds raw stream lines
+/// before the result; `result.N` replaces the result line.
 const FLOW_FAKE: &str = r#"#!/bin/sh
 D="$HARNESS_TEST_DIR"
 n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
+prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"; printf '%s\0' "$@" > "$D/rawargv.$n"; shift; set -- -p "$prompt" "$@"
 printf '%s\0' "$@" > "$D/argv.$n"
+sid="sess-$n"
+if [ -f "$D/honor-sid" ]; then prev=""; for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done; fi
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
 text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
-echo '{"type":"system","subtype":"init","session_id":"sess-'$n'","model":"fake","tools":[],"mcp_servers":[]}'
-printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
-echo '{"type":"result","session_id":"sess-'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+if [ -f "$D/msgs.$n" ]; then
+  while IFS= read -r m; do
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$m"'"}],"usage":{}}}'
+  done < "$D/msgs.$n"
+else
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
+fi
+[ -f "$D/pre.$n" ] && cat "$D/pre.$n"
+if [ -f "$D/result.$n" ]; then cat "$D/result.$n"; else
+echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+fi
 "#;
 
 /// A fake claude for live sessions (`--input-format stream-json`): reads one JSON user message per
@@ -52,6 +66,7 @@ printf '%s\0' "$@" > "$D/argv.$n"
 echo "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$D/automem.$n"
 sid="live-$n"
 inited=0
+turns=0
 model=""; prev=""
 for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
 echo "$model" >> "$D/models.log"
@@ -82,7 +97,12 @@ while IFS= read -r line; do
   fi
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
   echo "result" >> "$D/order.log"
-  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+  turns=$((turns+1))
+  mu=""
+  if [ -f "$D/modelusage" ]; then
+    mu=',"modelUsage":{"fake-model":{"inputTokens":'$((10*turns))',"outputTokens":'$((5*turns))',"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.0'$turns'}}'
+  fi
+  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"'"$mu"'}'
 done
 "#;
 
@@ -93,6 +113,7 @@ done
 const FULL_FAKE: &str = r#"#!/bin/bash
 D="$HARNESS_TEST_DIR"
 if [ "$1" = "--version" ]; then cat "$D/version" 2>/dev/null || echo "9.9.9 (Claude Code)"; exit 0; fi
+prompt=$(cat); shift; set -- -p "$prompt" "$@"
 model=""; sys=""; prev=""
 for a in "$@"; do
   [ "$prev" = "--model" ] && model="$a"
@@ -122,7 +143,7 @@ cat "$HARNESS_TEST_FIXTURE"
 const GUARD_FAKE: &str = r#"#!/bin/bash
 D="$HARNESS_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-printf '%s\0' "$@" > "$D/argv"
+prompt=$(cat); shift; printf '%s\0' -p "$prompt" "$@" > "$D/argv"
 mode=$(cat "$D/mode")
 echo '{"type":"system","subtype":"init","session_id":"g1","model":"fake","tools":[],"mcp_servers":[]}'
 tool() {
@@ -145,7 +166,7 @@ const COMPACT_FAKE: &str = r#"#!/bin/bash
 D="$HARNESS_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 echo "window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW off=$DISABLE_AUTO_COMPACT" > "$D/env"
-printf '%s\0' "$@" > "$D/argv"
+prompt=$(cat); shift; printf '%s\0' -p "$prompt" "$@" > "$D/argv"
 pre=$(cat "$D/pre" 2>/dev/null || echo 65000)
 echo '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
 echo '{"type":"system","subtype":"status","status":"compacting"}'
@@ -200,6 +221,10 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
+        // One shared trust store folder for the whole test process; entries are per workspace.
+        static TRUST: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let trust = TRUST.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("HARNESS_TRUST_DIR", trust.path());
         let env = Self {
             dir: tempfile::tempdir().unwrap(),
             bin: "fake-claude",
@@ -245,8 +270,26 @@ impl Env {
         env.ok(&["init"]);
         let cfg = env.workspace().join(".harness/harness.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();
+        let text = text.replace("npx playwright test --list", "true");
         std::fs::write(&cfg, text.replace("npx playwright test", e2e)).unwrap();
         env
+    }
+
+    /// Set `key` under `[checks]` in the workspace's harness.toml (replacing the default).
+    fn set_check(&self, key: &str, value: &str) {
+        let cfg = self.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if line.starts_with(&format!("{key} ")) || line.starts_with(&format!("{key}=")) {
+                continue;
+            }
+            out.push(line.to_string());
+            if line.trim() == "[checks]" {
+                out.push(format!("{key} = {}", serde_json::to_string(value).unwrap()));
+            }
+        }
+        std::fs::write(&cfg, out.join("\n") + "\n").unwrap();
     }
 
     /// An initialised workspace whose claude is the models/fingerprint fake, with a catalogue.
@@ -321,6 +364,15 @@ impl Env {
             lines,
             seen: String::new(),
         }
+    }
+
+    /// Make call `n` answer in several assistant messages, one per line of `lines`.
+    fn msgs(&self, n: u32, lines: &[&str]) {
+        std::fs::write(self.path(&format!("t/msgs.{n}")), lines.join("\n") + "\n").unwrap();
+    }
+
+    fn file(&self, name: &str, text: &str) {
+        std::fs::write(self.path(&format!("t/{name}")), format!("{text}\n")).unwrap();
     }
 
     fn reply(&self, n: u32, text: &str) {
@@ -718,7 +770,7 @@ fn setup_commands_change_the_call_and_doctor_reports_it() {
     assert!(!doctor.contains("--mcp-config"), "{doctor}");
     assert!(doctor.contains("--agents"), "{doctor}");
     assert!(doctor.contains("mcp servers: fs"), "{doctor}");
-    assert!(doctor.contains("-p <elided>"), "{doctor}");
+    assert!(doctor.contains("-p <prompt on stdin>"), "{doctor}");
 
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
@@ -813,8 +865,12 @@ fn init_writes_default_workflow_agents_and_e2e_check() {
         let last = if ["tdd-red", "implementer", "red-team"].contains(&name) {
             assert!(body.contains("Block only when a requirement is too ambiguous to test."));
             "End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>"
-        } else {
+        } else if name == "planner" {
             "End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>"
+        } else {
+            // Council members only reply; nothing reads a signal from them.
+            assert!(!body.contains("SIGNAL"), "{name}");
+            continue;
         };
         assert!(body.ends_with(last), "{name}");
     }
@@ -1049,7 +1105,13 @@ fn retro_writes_evidence_and_a_chair_report() {
     assert_eq!(flag_of(&env.call(2), "--model"), "sonnet");
     assert_eq!(flag_of(&env.call(3), "--model"), "opus");
     assert_eq!(flag_of(&env.call(2), "--tools"), "Read,Bash");
+    // Every council call carries its role text, and the skeptic sees the economist's reply.
+    assert!(prompt_of(&env.call(2)).contains("Find where the tokens and cost went"));
+    let skeptic = prompt_of(&env.call(3)).to_string();
+    assert!(skeptic.contains("Challenge each proposal"), "{skeptic}");
+    assert!(skeptic.contains("cut the intro"), "{skeptic}");
     let chair = env.call(4);
+    assert!(prompt_of(&chair).contains("Merge the members' replies"));
     assert!(prompt_of(&chair).contains("cut the intro"));
     assert!(prompt_of(&chair).contains("keep the intro"));
     assert!(prompt_of(&chair).contains("-evidence.md"));
@@ -1301,7 +1363,13 @@ fn agent_frontmatter_picks_the_backend() {
 
 // ---- extensions (phase 4) ----
 
+/// Write an extension and trust it (as the user would with `harness ext trust`).
 fn write_ext(env: &Env, name: &str, src: &str) {
+    write_ext_untrusted(env, name, src);
+    env.ok(&["ext", "trust"]);
+}
+
+fn write_ext_untrusted(env: &Env, name: &str, src: &str) {
     let dir = env.workspace().join(".harness/extensions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(name), src).unwrap();
@@ -1326,6 +1394,9 @@ fn ext_new_writes_a_starter_that_loads_and_uses_every_hook() {
     env.ok(&["ext", "new", "demo"]);
     assert!(env.workspace().join(".harness/extensions/demo.js").exists());
     assert!(!env.harness(&["ext", "new", "demo"]).status.success());
+    // A new extension is code the user has not reviewed yet: it loads only once trusted.
+    assert!(env.ok(&["ext", "list"]).contains("not trusted"));
+    env.ok(&["ext", "trust"]);
     let list = env.ok(&["ext", "list"]);
     assert!(list.starts_with("demo.js\tok\t"), "{list}");
     for what in [
@@ -2122,6 +2193,7 @@ fn no_mcp_server_is_attached_until_the_agent_asks_and_ask_resumes_once() {
     let env = Env::flow("true");
     add_server(&env);
     env.ok(&["mcp", "add-http", "web", "https://x.test/mcp"]);
+    env.file("honor-sid", "on");
     // The agent loads the server through Bash during its first turn.
     env.hook(1, "harness ctx load mcp:fs > \"$HARNESS_TEST_DIR/answer\"");
     env.ok(&["ask", "hi"]);
@@ -2132,7 +2204,10 @@ fn no_mcp_server_is_attached_until_the_agent_asks_and_ask_resumes_once() {
         "mcp:fs will be enabled; end your turn and you will be resumed with it.\n"
     );
     let second = env.call(2);
-    assert_eq!(flag_of(&second, "--resume"), "sess-1");
+    assert_eq!(
+        flag_of(&second, "--resume"),
+        flag_of(&env.call(1), "--session-id")
+    );
     assert_eq!(prompt_of(&second), "mcp:fs is now enabled; continue.");
     let cfg: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(flag_of(&second, "--mcp-config")).unwrap())
@@ -2161,13 +2236,17 @@ fn asking_for_an_unknown_server_fails_for_the_agent() {
 fn workflow_dispatches_resume_with_a_requested_server() {
     let env = Env::flow("true");
     add_server(&env);
+    env.file("honor-sid", "on");
     env.hook(1, "harness ctx load mcp:fs > /dev/null");
     env.reply(1, "ok");
     env.ok(&["plan", "do it"]);
     assert_eq!(env.calls(), 2);
     let second = env.call(2);
     assert_eq!(prompt_of(&second), "mcp:fs is now enabled; continue.");
-    assert_eq!(flag_of(&second, "--resume"), "sess-1");
+    assert_eq!(
+        flag_of(&second, "--resume"),
+        flag_of(&env.call(1), "--session-id")
+    );
     assert!(flag_of(&second, "--mcp-config").contains("mcp-enabled-fs"));
     assert!(second.contains(&"Bash(harness task add:*)".to_string()));
 }
@@ -2227,7 +2306,11 @@ fn chat_resumes_with_the_server_the_agent_asked_for() {
     let env = Env::live();
     add_server(&env);
     // The request exists before the first turn ends, as if the agent had loaded the server.
-    env.ok(&["ctx", "load", "mcp:fs"]);
+    let mut load = Command::new(env!("CARGO_BIN_EXE_harness"));
+    load.args(["ctx", "load", "mcp:fs"])
+        .current_dir(env.workspace())
+        .env("HARNESS_SESSION", "live-1");
+    assert!(load.output().unwrap().status.success());
     let mut chat = env.chat(&[]);
     chat.send("one");
     chat.wait_for("echo mcp:fs is now enabled; continue.");
@@ -2512,7 +2595,8 @@ fn fingerprint_probes_the_cheapest_model_and_reports_drift_between_versions() {
     assert!(out.contains("no earlier version"), "{out}");
     let argv = env.call_at("t/last-argv");
     assert_eq!(flag_of(&argv, "--system-prompt"), "Reply with ok.");
-    assert_eq!(flag_of(&argv, "--tools"), "Read");
+    // The probe carries the tools agents get, so drift in their definitions is seen.
+    assert_eq!(flag_of(&argv, "--tools"), "Read,Edit,Write,Bash");
     assert_eq!(prompt_of(&argv), "ok");
     assert_eq!(flag_of(&argv, "--model"), "claude-haiku-9-1");
 
@@ -3331,4 +3415,631 @@ fn canary_runs_outside_a_workspace_and_saves_only_to_the_cache() {
     assert!(out.contains("recommended window: 2000"), "{out}");
     assert!(env.path("cache/harness/canary/fakem.json").exists());
     assert!(!env.workspace().join(".harness").exists());
+}
+
+// ---- council audit B1: the trust boundary ----
+
+#[test]
+fn a_flow_blocks_when_the_agent_changed_a_gate_file() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    // The red agent weakens the check; the flow must notice before it trusts any check result.
+    env.hook(1, "sed -i 's/test -f built/true/' .harness/harness.toml");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert!(out.contains("gate files changed"), "{out}");
+    assert!(out.contains("harness.toml"), "{out}");
+    assert_eq!(env.calls(), 1, "no further dispatch after the change");
+}
+
+#[test]
+fn a_changed_workflow_blocks_the_next_task_of_a_run() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "One"]);
+    env.ok(&["task", "add", "Two"]);
+    env.hook(2, "touch built; echo '# x' >> .harness/workflows/tdd.toml");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert!(out.contains("gate files changed"), "{out}");
+    assert_eq!(env.task_state("0002"), "todo");
+}
+
+#[test]
+fn agents_cannot_edit_the_harness_folder_with_the_edit_tools() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let i = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    assert!(
+        argv[i + 1..i + 3].contains(&"Edit(.harness/**)".to_string()),
+        "{argv:?}"
+    );
+    assert!(
+        argv[i + 1..i + 3].contains(&"Write(.harness/**)".to_string()),
+        "{argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a.contains("bypass")));
+}
+
+#[test]
+fn an_untrusted_extension_does_not_load_and_adds_no_tool_permission() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext_untrusted(
+        &env,
+        "t.js",
+        "export default (h) => h.tool({name: 'x', run: () => 'y'});",
+    );
+    let list = env.ok(&["ext", "list"]);
+    assert!(
+        list.contains("FAILED") && list.contains("not trusted"),
+        "{list}"
+    );
+    env.ok(&["ask", "hi"]);
+    assert!(!env.argv().contains(&"mcp__harness".to_string()));
+    assert!(!env.argv().contains(&"--mcp-config".to_string()));
+
+    env.ok(&["ext", "trust"]);
+    env.ok(&["ask", "hi"]);
+    assert!(env.argv().contains(&"mcp__harness".to_string()));
+
+    // Changing a trusted file withdraws the trust.
+    write_ext_untrusted(
+        &env,
+        "t.js",
+        "export default (h) => h.tool({name: 'x', run: () => 'z'});",
+    );
+    env.ok(&["ask", "hi"]);
+    assert!(!env.argv().contains(&"mcp__harness".to_string()));
+}
+
+// ---- council audit B2: the pre_tool guard fails closed ----
+
+fn hook_in(dir: &Path, envs: &[(&str, &str)], input: &str) -> (bool, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+    cmd.args(["hook", "pre_tool"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_remove("HARNESS_WORKSPACE")
+        .envs(envs.iter().copied());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+const READ_CALL: &str =
+    r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"a"}}"#;
+
+fn assert_denied(out: &str, why: &str) {
+    let v: serde_json::Value =
+        serde_json::from_str(out).unwrap_or_else(|_| panic!("not a deny: {out:?}"));
+    assert_eq!(
+        v["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{out}"
+    );
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains(why), "{reason}");
+}
+
+#[test]
+fn a_guard_extension_that_fails_to_load_denies_every_call() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "ok.js",
+        "export default (h) => h.on('pre_tool', () => {});",
+    );
+    write_ext(
+        &env,
+        "broken.js",
+        "export default (h) => { this is not javascript",
+    );
+    let (ok, out) = hook_in(&env.workspace(), &[], READ_CALL);
+    assert!(ok);
+    assert_denied(&out, "broken.js");
+}
+
+#[test]
+fn the_hook_outside_a_workspace_denies_instead_of_failing_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ok, out) = hook_in(tmp.path(), &[], READ_CALL);
+    assert!(ok, "exit 0 with a deny, never a bare failure");
+    assert_denied(&out, "hook failed");
+}
+
+#[test]
+fn a_loop_of_execs_stops_at_the_wall_clock_cap_of_the_call() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "slow.js",
+        r#"export default (h) => h.on("pre_tool", () => {
+  for (let i = 0; i < 20; i++) h.exec("sleep", ["0.2"]);
+});"#,
+    );
+    let start = std::time::Instant::now();
+    let (ok, out) = hook_in(
+        &env.workspace(),
+        &[("HARNESS_EXT_CALL_CAP_MS", "500")],
+        READ_CALL,
+    );
+    assert!(ok);
+    assert_denied(&out, "cap");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+// ---- council audit B3: the TDD gates are as strong as the prompts say ----
+
+#[test]
+fn red_needs_the_tests_to_be_found_not_just_a_failing_exit() {
+    let env = Env::flow("test -f built");
+    env.set_check("e2e_list", "echo 'no test runner' >&2; exit 127");
+    env.ok(&["task", "add", "Login"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert_eq!(env.calls(), 2, "red is retried once, then blocked: {out}");
+    let p = env.call(2);
+    assert!(
+        prompt_of(&p).contains("no test runner"),
+        "{}",
+        prompt_of(&p)
+    );
+    assert!(prompt_of(&p).contains("precheck"), "{}", prompt_of(&p));
+}
+
+#[test]
+fn a_redteam_that_adds_a_failing_test_sends_the_task_back_to_green() {
+    let env = Env::flow("test -f built && test ! -f newtest");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    env.hook(3, "touch newtest");
+    env.hook(4, "rm newtest");
+    env.ok(&["flow", "run", "1"]);
+    // red, green, redteam (adds a failing test) -> green, redteam
+    assert_eq!(env.calls(), 5);
+    let back = env.call(4);
+    assert!(
+        prompt_of(&back).contains("State: green"),
+        "{}",
+        prompt_of(&back)
+    );
+    assert_eq!(env.task_state("0001"), "approve");
+}
+
+#[test]
+fn green_may_not_edit_the_tests_written_in_red() {
+    let env = Env::flow("test -f built");
+    env.set_check("test_glob", "tests/**");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p tests && echo original > tests/a.spec");
+    env.hook(2, "echo weakened > tests/a.spec; touch built");
+    env.hook(3, "echo original > tests/a.spec");
+    env.ok(&["flow", "run", "1"]);
+    // red, green (edited a red test: fails), green again, redteam
+    assert_eq!(env.calls(), 4);
+    let retry = env.call(3);
+    let p = prompt_of(&retry);
+    assert!(
+        p.contains("State: green") && p.contains("tests/a.spec"),
+        "{p}"
+    );
+    assert!(p.contains("red"), "{p}");
+    assert_eq!(env.task_state("0001"), "approve");
+}
+
+#[test]
+fn the_default_config_has_a_test_listing_check_and_a_test_glob() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let cfg = env.ws_file(".harness/harness.toml");
+    assert!(cfg.contains("e2e_list = "), "{cfg}");
+    assert!(cfg.contains("test_glob = "), "{cfg}");
+}
+
+// ---- council audit B4: the signal comes from the final message ----
+
+fn blocked_note(env: &Env) -> String {
+    env.ok(&["task", "show", "1"])
+}
+
+#[test]
+fn the_signal_is_read_from_the_final_message_even_after_earlier_messages() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    env.msgs(1, &["Running the tests.", "SIGNAL: done ok"]);
+    env.hook(2, "touch built");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "approve", "{out}");
+}
+
+#[test]
+fn markdown_and_trailing_punctuation_around_the_signal_are_tolerated() {
+    for text in [
+        "**SIGNAL: done**",
+        "SIGNAL: done.",
+        "`SIGNAL: done`",
+        "**SIGNAL:** done",
+    ] {
+        let env = Env::flow("test -f built");
+        env.ok(&["task", "add", "Login"]);
+        env.msgs(1, &["Working.", text]);
+        env.hook(2, "touch built");
+        let out = env.ok(&["flow", "run", "1"]);
+        assert_eq!(env.task_state("0001"), "approve", "{text}: {out}");
+    }
+}
+
+#[test]
+fn an_old_signal_in_an_earlier_message_does_not_count() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    env.msgs(1, &["SIGNAL: done earlier", "I ran out of ideas"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert!(out.contains("no SIGNAL line in the final message"), "{out}");
+}
+
+#[test]
+fn a_garbled_signal_is_reported_as_malformed_not_as_a_block() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    env.msgs(1, &["Done.", "> SIGNAL: done quoted"]);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert!(out.contains("malformed signal"), "{out}");
+    let shown = blocked_note(&env);
+    assert!(shown.contains("malformed signal"), "{shown}");
+}
+
+// ---- council audit B5: backend errors and rate limits are named, not "no SIGNAL line" ----
+
+const ERROR_RESULT: &str = r#"{"type":"result","session_id":"sess-1","is_error":true,"num_turns":1,"duration_ms":1,"total_cost_usd":0,"usage":{},"result":"Credit balance is too low"}"#;
+
+#[test]
+fn a_backend_error_result_blocks_with_the_backend_error() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    env.file("result.1", ERROR_RESULT);
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert!(
+        out.contains("backend error: Credit balance is too low"),
+        "{out}"
+    );
+    assert!(!out.contains("no SIGNAL"), "{out}");
+}
+
+#[test]
+fn a_rate_limit_parks_the_task_with_the_reset_time_instead_of_blocking() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "One"]);
+    env.ok(&["task", "add", "Two"]);
+    env.file(
+        "pre.1",
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796900400}}"#,
+    );
+    env.file("result.1", ERROR_RESULT);
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_ne!(env.task_state("0001"), "blocked", "{out}");
+    assert_eq!(env.task_state("0001"), "red", "parked where it was: {out}");
+    assert!(out.contains("rate limited"), "{out}");
+    assert!(out.contains("2026-12-10T11:00:00Z"), "{out}");
+    assert_eq!(env.task_state("0002"), "todo");
+    assert_eq!(env.calls(), 1);
+}
+
+#[test]
+fn an_allowed_rate_limit_notice_does_not_park_anything() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "One"]);
+    env.file(
+        "pre.1",
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796900400}}"#,
+    );
+    env.hook(2, "touch built");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "approve", "{out}");
+}
+
+// ---- council audit B6: records are per call, also for chat and for calls without a result ----
+
+#[test]
+fn a_live_sessions_cumulative_model_usage_is_recorded_per_turn() {
+    let env = Env::live();
+    env.file("modelusage", "on");
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("echo one");
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.finish();
+    let recs = dispatch_records(&env);
+    assert_eq!(recs.len(), 2);
+    // The CLI reports 10/5/$0.01 after turn one and 20/10/$0.02 after turn two.
+    for r in &recs {
+        assert_eq!(r["input_tokens"], 10, "{r}");
+        assert_eq!(r["output_tokens"], 5, "{r}");
+        assert!((r["cost_usd"].as_f64().unwrap() - 0.01).abs() < 1e-9, "{r}");
+        assert_eq!(r["models"]["fake-model"]["input_tokens"], 10, "{r}");
+    }
+}
+
+#[test]
+fn a_call_that_ends_without_a_result_still_leaves_an_error_record() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.file("fixture", "read_turn_no_result.jsonl");
+    let out = env.harness(&["ask", "go"]);
+    assert!(!out.status.success());
+    let recs = dispatch_records(&env);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0]["is_error"], true);
+    assert_eq!(
+        recs[0]["session_id"],
+        "86be7a81-fcf7-4666-8abb-75b53ebba21a"
+    );
+    assert!(
+        recs[0]["output_tokens"].as_u64().unwrap() > 0,
+        "{}",
+        recs[0]
+    );
+}
+
+#[test]
+fn records_count_requests_and_the_peak_context() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "go"]);
+    let r = &dispatch_records(&env)[0];
+    assert_eq!(r["requests"], 2, "{r}");
+    assert!(r["peak_context_tokens"].as_u64().unwrap() >= 1905, "{r}");
+}
+
+// ---- council audit B8: the agent is told its check and may run it ----
+
+/// The tools after `--allowedTools` up to the next flag.
+fn allowed(argv: &[String]) -> Vec<String> {
+    let i = argv.iter().position(|a| a == "--allowedTools").unwrap();
+    argv[i + 1..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_state_prompt_names_its_check_and_allows_exactly_that_command() {
+    let env = Env::flow("make e2e");
+    env.ok(&["task", "add", "Login"]);
+    env.ok(&["flow", "run", "1"]);
+    let red = env.call(1);
+    assert!(
+        prompt_of(&red).contains("\nCheck: make e2e"),
+        "{}",
+        prompt_of(&red)
+    );
+    assert!(
+        allowed(&red).contains(&"Bash(make e2e:*)".to_string()),
+        "{:?}",
+        allowed(&red)
+    );
+    // Only the command of this state, not a wildcard.
+    assert!(
+        !allowed(&red).iter().any(|a| a == "Bash"),
+        "{:?}",
+        allowed(&red)
+    );
+}
+
+#[test]
+fn init_writes_checks_that_fit_the_project_it_finds() {
+    let env = Env::new();
+    std::fs::write(env.workspace().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+    env.ok(&["init"]);
+    let cfg = env.ws_file(".harness/harness.toml");
+    assert!(cfg.contains("e2e = \"cargo test\""), "{cfg}");
+    assert!(!cfg.contains("playwright"), "{cfg}");
+}
+
+// ---- council audit B9: a timed-out check or exec takes its children with it ----
+
+#[test]
+fn a_timed_out_check_leaves_no_process_behind() {
+    let env = Env::flow("true");
+    std::fs::write(
+        env.workspace().join(".harness/workflows/srv.toml"),
+        "name='srv'\n[[state]]\nid='serve'\nkind='command'\ncheck='sleep 600 & echo $! > leftover.pid; wait'\ntimeout=1\nmax_attempts=1\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Srv", "--workflow", "srv"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked");
+    let pid = env.ws_file("leftover.pid");
+    assert!(
+        gone(pid.trim()),
+        "the check's background process {pid} survived"
+    );
+}
+
+#[test]
+fn a_timed_out_extension_exec_leaves_no_process_behind() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    write_ext(
+        &env,
+        "p.js",
+        r#"export default (h) => h.on("pre_tool", () => {
+  h.exec("sh", ["-c", "sleep 600 & echo $! > exec.pid; wait"], {timeout: 300});
+});"#,
+    );
+    hook_in(&env.workspace(), &[], READ_CALL);
+    let pid = env.ws_file("exec.pid");
+    assert!(gone(pid.trim()), "exec's background process {pid} survived");
+}
+
+// ---- council audit B10: first-turn requests carry their session id ----
+
+#[test]
+fn a_new_session_is_created_with_an_id_the_agents_children_know() {
+    let env = Env::flow("true");
+    env.file("honor-sid", "on");
+    env.hook(
+        1,
+        "echo \"$HARNESS_SESSION\" > \"$HARNESS_TEST_DIR/seen-id\"",
+    );
+    env.ok(&["ask", "hi"]);
+    let argv = env.call(1);
+    let id = flag_of(&argv, "--session-id").to_string();
+    assert_eq!(id.len(), 36, "{id}");
+    assert!(!argv.contains(&"--resume".to_string()));
+    assert_eq!(env.read("t/seen-id").trim(), id);
+    // A resumed session keeps its own id and gets no new one.
+    env.ok(&["ask", "again", "--resume", "sess-0"]);
+    let argv = env.call(2);
+    assert!(!argv.contains(&"--session-id".to_string()), "{argv:?}");
+}
+
+#[test]
+fn two_sessions_in_one_workspace_each_get_only_their_own_server() {
+    let env = Env::flow("true");
+    env.ok(&["mcp", "add", "fs", "--", "npx", "fs-server"]);
+    env.ok(&["mcp", "add", "db", "--", "npx", "db-server"]);
+    let second = env.path("t2");
+    std::fs::create_dir_all(&second).unwrap();
+    for dir in [env.path("t"), second.clone()] {
+        std::fs::write(dir.join("honor-sid"), "on").unwrap();
+    }
+    // A asks for fs, then waits until B has asked for db; B ends its turn right after asking.
+    env.hook(
+        1,
+        "harness ctx load mcp:fs >/dev/null; touch a.req; while [ ! -f b.req ]; do :; done",
+    );
+    std::fs::write(
+        second.join("hook.1"),
+        "while [ ! -f a.req ]; do :; done; harness ctx load mcp:db >/dev/null; touch b.req",
+    )
+    .unwrap();
+    let run = |dir: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        cmd.args(["ask", "hi"])
+            .current_dir(env.workspace())
+            .env("HARNESS_CLAUDE_BIN", env.path("fake-flow"))
+            .env("HARNESS_TEST_DIR", dir);
+        env.isolate(&mut cmd);
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let (mut a, mut b) = (run(&env.path("t")), run(&second));
+    assert!(a.wait().unwrap().success() && b.wait().unwrap().success());
+    let servers = |dir: &Path| {
+        let raw = std::fs::read_to_string(dir.join("argv.2")).unwrap();
+        let mut argv: Vec<String> = raw.split('\0').map(String::from).collect();
+        argv.pop();
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(flag_of(&argv, "--mcp-config")).unwrap())
+                .unwrap();
+        cfg["mcpServers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(servers(&env.path("t")), ["fs"]);
+    assert_eq!(servers(&second), ["db"]);
+}
+
+// ---- council audit B11: advisor hints show once, and see workflows with extension steps ----
+
+#[test]
+fn a_hint_whose_count_grows_is_still_shown_once_per_chat_session() {
+    let env = Env::live();
+    env.catalogue(CATALOGUE);
+    write_dispatches(&env, &opus_tiny_rows());
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("hint[expensive-model]");
+    // Another tiny opus turn lands: the hint's count would now read 4, not 3.
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.workspace().join(".harness/runs/dispatches.jsonl"))
+        .unwrap();
+    log.write_all(
+        dispatch_line(
+            "2026-12-04T10:00:00Z",
+            "s9",
+            "claude-opus-9-1",
+            20,
+            "{}",
+            "",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    chat.send("two");
+    chat.wait_for("echo two");
+    chat.wait_for("cost $");
+    let all = chat.finish();
+    assert_eq!(all.matches("hint[expensive-model]").count(), 1, "{all}");
+}
+
+#[test]
+fn the_retry_rule_also_reads_workflows_with_extension_step_kinds() {
+    let env = Env::full(CATALOGUE);
+    std::fs::write(
+        env.workspace().join(".harness/workflows/lint.toml"),
+        "name='lint'\n[[state]]\nid='red'\nkind='agent'\nagent='tdd-red'\n[[state]]\nid='lint'\nkind='lint-step'\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Do it", "--workflow", "lint"]);
+    env.ok(&["task", "move", "1", "blocked"]);
+    let rows: Vec<String> = (0..2)
+        .map(|i| {
+            dispatch_line(
+                "2026-12-01T10:00:00Z",
+                &format!("s{i}"),
+                "claude-haiku-9-1",
+                500,
+                "{\"Bash\":2}",
+                ",\"task\":\"0001\",\"state\":\"red\",\"agent\":\"tdd-red\"",
+            )
+        })
+        .collect();
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(out.contains("hint[repeated-retries]"), "{out}");
+}
+
+// ---- council audit B12: small fixes ----
+
+#[test]
+fn a_prompt_that_looks_like_a_flag_is_sent_on_stdin_not_in_the_argument_list() {
+    let env = Env::flow("true");
+    env.ok(&["ask", "--", "--help me with this"]);
+    let argv = env.call(1);
+    assert_eq!(prompt_of(&argv), "--help me with this");
+    // The fake logs the prompt it read from stdin; the real argument list ends `-p` and flags.
+    assert_eq!(env.read("t/stdin.1"), "--help me with this");
+    assert!(env
+        .read("t/rawargv.1")
+        .split('\0')
+        .all(|a| a != "--help me with this"));
 }

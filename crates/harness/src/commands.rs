@@ -40,10 +40,15 @@ fn load_setup(ws: &Workspace) -> Result<Setup> {
     Setup::load(ws)
 }
 
+/// The tools the fingerprint probe gives the model: the ones agents get.
+fn probe_tools(setup: &Setup) -> Vec<String> {
+    setup.config.effective_tools(!setup.agents.is_empty())
+}
+
 /// Run the fingerprint probe once per CLI version (silent when there is nothing to probe).
 fn auto_fingerprint(setup: &Setup) {
     if let Ok(backend) = setup.backend(None) {
-        fingerprint::ensure(backend.as_ref(), &setup.models);
+        fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(setup));
     }
 }
 
@@ -733,6 +738,19 @@ pub fn mcp_rm(name: &str) -> Result<()> {
 pub fn ext_new(name: &str) -> Result<()> {
     let path = ext::new_extension(&workspace()?, name)?;
     println!("created {}", path.display());
+    println!("it loads once you have read it and run `harness ext trust`");
+    Ok(())
+}
+
+/// Trust the extension files as they are now; only trusted extensions load.
+pub fn ext_trust() -> Result<()> {
+    let names = harness_core::trust::trust_extensions(&workspace()?)?;
+    if names.is_empty() {
+        println!("no extensions to trust");
+    }
+    for n in names {
+        println!("trusted {n}");
+    }
     Ok(())
 }
 
@@ -763,13 +781,26 @@ pub fn mcp_serve() -> Result<()> {
 }
 
 /// PreToolUse hook command: hook JSON on stdin, deny decision (if any) on stdout.
+/// The guard fails closed: any error, an extension that did not load, or an unreadable input
+/// denies the call. Claude Code treats a hook that exits non-zero without a decision as allow.
 pub fn hook_pre_tool() -> Result<()> {
+    let out = pre_tool_answer()
+        .unwrap_or_else(|e| ext::hook::deny(&format!("harness: pre_tool hook failed: {e:#}")));
+    print!("{out}");
+    Ok(())
+}
+
+fn pre_tool_answer() -> Result<String> {
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
     let ws = Workspace::locate(&std::env::current_dir()?)?;
-    let ext = load_extensions(&ws);
-    print!("{}", ext::hook::pre_tool(&ext, &input));
-    Ok(())
+    let (ext, errors) = Extensions::load(&ws);
+    if let Some(e) = errors.first() {
+        return Ok(ext::hook::deny(&format!(
+            "harness: {e}; every tool call is denied until it is fixed or removed"
+        )));
+    }
+    Ok(ext::hook::pre_tool(&ext, &input))
 }
 
 pub fn agent_new(
@@ -890,7 +921,7 @@ pub fn plan(request: &str) -> Result<()> {
         .find(|a| a.name == "planner")
         .context("no .harness/agents/planner.md; run `harness init`")?;
     let call = Call {
-        prompt: format!("{}\n\nRequest: {request}\n", planner.prompt),
+        prompt: format!("Request: {request}\n"),
         meta: Meta {
             agent: Some(planner.name.clone()),
             ..Meta::default()
@@ -1022,7 +1053,7 @@ pub fn fingerprint_run() -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;
-    let (r, drift) = fingerprint::run(backend.as_ref(), &setup.models)?;
+    let (r, drift) = fingerprint::run(backend.as_ref(), &setup.models, &probe_tools(&setup))?;
     println!(
         "fingerprint: {} {} sends {} input tokens per call on {}",
         r.label, r.cli_version, r.input_total, r.model
@@ -1058,6 +1089,7 @@ pub fn canary(
         ext: Extensions::none(),
         models,
         config,
+        gates: Default::default(),
     };
     let backend_name = setup.config.backend.clone();
     let id = setup.resolve_model(&backend_name, model).id;

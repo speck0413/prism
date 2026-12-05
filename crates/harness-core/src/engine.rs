@@ -36,7 +36,7 @@ fn kill_grace() -> Duration {
 /// processes. Unix: the backend is spawned as its own group leader and the group gets SIGKILL.
 /// Windows: `taskkill /T` on the backend's tree (best effort; no Job Object without a new
 /// dependency, so a leftover whose parent already exited is not found there).
-fn kill_group(pgid: u32) {
+pub(crate) fn kill_group(pgid: u32) {
     #[cfg(unix)]
     {
         let _ = Command::new("sh")
@@ -52,13 +52,13 @@ fn kill_group(pgid: u32) {
 }
 
 #[cfg(unix)]
-fn own_group(cmd: &mut Command) {
+pub(crate) fn own_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn own_group(_: &mut Command) {}
+pub(crate) fn own_group(_: &mut Command) {}
 
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
@@ -76,6 +76,8 @@ pub struct ProcessSpec {
     pub backend: String,
     pub binary: String,
     pub argv: Vec<String>,
+    /// Text written to the process's stdin, which is then closed (a one-shot call's prompt).
+    pub stdin: Option<String>,
     pub env: Vec<(String, String)>,
     /// Model name to record if the stream never reports one.
     pub model: String,
@@ -94,11 +96,16 @@ pub struct ProcessSpec {
 #[derive(Debug, Default)]
 pub struct TurnOutcome {
     pub session_id: String,
+    /// All of the assistant's text, messages separated by a newline.
     pub text: String,
+    /// The text of the final assistant message only (what a signal is read from).
+    pub last_text: String,
     pub done: Option<Done>,
     pub error: Option<String>,
     /// The `[guard]` rule that stopped the call, if one did.
     pub guard_tripped: Option<String>,
+    /// The backend refused the call for a usage limit: `(status, reset time as unix seconds)`.
+    pub rate_limit: Option<(String, Option<u64>)>,
 }
 
 /// One line of `runs/dispatches.jsonl`.
@@ -133,6 +140,12 @@ pub struct DispatchRecord {
     /// Auto-compactions during the call.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub compactions: u64,
+    /// API requests the call made (one per assistant message).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub requests: u64,
+    /// The largest context any one request carried (input plus cached tokens).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub peak_context_tokens: u64,
     /// The `[guard]` rule that stopped the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_tripped: Option<String>,
@@ -176,8 +189,15 @@ impl Proc {
 /// record has been written.
 pub fn spawn_turn(spec: ProcessSpec) -> Result<TurnHandle> {
     let (tx, rx) = mpsc::channel();
-    let proc = spawn(spec, tx, None, false)?;
-    drop(proc.stdin);
+    let input = spec.stdin.clone();
+    let mut proc = spawn(spec, tx, None, input.is_some())?;
+    if let (Some(text), Some(mut stdin)) = (input, proc.stdin.take()) {
+        // On a thread: a prompt larger than the pipe must not block the reader, and a process
+        // that never reads it must not block the call.
+        thread::spawn(move || {
+            let _ = stdin.write_all(text.as_bytes());
+        });
+    }
     Ok(TurnHandle { events: rx })
 }
 
@@ -256,11 +276,31 @@ pub fn run_turn(
     mut on_event: impl FnMut(&Event),
 ) -> Result<TurnOutcome> {
     let mut outcome = TurnOutcome::default();
+    // A new assistant message starts at the first text after a usage, tool use or tool result.
+    let mut boundary = true;
     for event in backend.start_turn(req)?.events {
         on_event(&event);
         match event {
             Event::Init { session_id, .. } => outcome.session_id = session_id,
-            Event::Text { text } => outcome.text.push_str(&text),
+            Event::Text { text } => {
+                if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
+                    outcome.text.push('\n');
+                }
+                outcome.text.push_str(&text);
+                if boundary {
+                    outcome.last_text.clear();
+                    boundary = false;
+                } else if !outcome.last_text.is_empty() {
+                    outcome.last_text.push('\n');
+                }
+                outcome.last_text.push_str(&text);
+            }
+            Event::Usage(_) | Event::ToolUse { .. } | Event::ToolResult { .. } => boundary = true,
+            Event::RateLimit { status, resets_at } => {
+                if status != "allowed" && !status.starts_with("allowed_") {
+                    outcome.rate_limit = Some((status, resets_at));
+                }
+            }
             Event::Done(d) => {
                 outcome.session_id = d.session_id.clone();
                 outcome.done = Some(d);
@@ -305,7 +345,9 @@ fn reap_group(
             }
         }
         let seen = result_at.lock().ok().and_then(|g| *g);
-        if one_shot && seen.is_some_and(|t| t.elapsed() >= grace) {
+        if one_shot && seen.is_some_and(|t| t.elapsed() >= grace) && !reaped.load(Ordering::SeqCst)
+        {
+            // Kill once, then wait for the exit; killing every few milliseconds is not stronger.
             reaped.store(true, Ordering::SeqCst);
             kill_group(pgid);
         }
@@ -419,7 +461,7 @@ fn pump(
         // A call whose result already arrived has its record; the guard only reports it.
         if !(got_result && live.is_none()) {
             let started = watch.turn_start.lock().ok().and_then(|t| *t);
-            rec.finish_tripped(rule, tracker.turns(), started);
+            rec.finish_unfinished(Some(rule), tracker.turns(), started);
             let _ = tx.send(Event::GuardTripped {
                 rule: rule.clone(),
                 message: message.clone(),
@@ -445,6 +487,12 @@ fn pump(
         live.busy.store(false, Ordering::SeqCst);
     }
     if let Some(message) = failure {
+        // No result came for this call; it still cost something, so it still gets a record.
+        let unrecorded = live.as_ref().map_or(!got_result, |_| mid_turn);
+        if unrecorded && tripped.is_none() {
+            let started = watch.turn_start.lock().ok().and_then(|t| *t);
+            rec.finish_unfinished(None, tracker.turns(), started);
+        }
         let _ = tx.send(Event::Error { message });
     }
 }
@@ -495,6 +543,11 @@ struct Recorder {
     guard: Option<String>,
     /// Sum of the assistant messages' usage so far: stands in for a result that never came.
     usage: Usage,
+    requests: u64,
+    peak_context: u64,
+    /// The per-model totals the last result reported. A live session reports running totals, so
+    /// each record keeps only what came since.
+    reported: BTreeMap<String, ModelUsage>,
 }
 
 impl Recorder {
@@ -509,6 +562,9 @@ impl Recorder {
             compactions: 0,
             guard: None,
             usage: Usage::default(),
+            requests: 0,
+            peak_context: 0,
+            reported: BTreeMap::new(),
         }
     }
 
@@ -531,6 +587,10 @@ impl Recorder {
                     self.usage.output_tokens += u.output_tokens;
                     self.usage.cache_read_tokens += u.cache_read_tokens;
                     self.usage.cache_creation_tokens += u.cache_creation_tokens;
+                    self.requests += 1;
+                    self.peak_context = self
+                        .peak_context
+                        .max(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
                 }
                 Event::GuardTripped { rule, .. } => self.guard = Some(rule.clone()),
                 Event::Compacted {
@@ -561,7 +621,7 @@ impl Recorder {
     /// Buffer the line until the session id is known, then write straight through.
     fn write_line(&mut self, line: &str) -> Result<()> {
         self.pending.push(line.to_string());
-        let Some(id) = self.session_id.clone() else {
+        let Some(id) = self.session_id.as_deref().map(safe_file_name) else {
             return Ok(());
         };
         if self.transcript.is_none() {
@@ -583,10 +643,11 @@ impl Recorder {
         Ok(())
     }
 
-    /// Write the record of a call the guard cut off: no result arrived, so the totals are what the
-    /// stream showed (token usage summed over its messages, cost unknown and recorded as 0).
-    fn finish_tripped(&mut self, rule: &str, turns: u64, started: Option<Instant>) {
-        self.guard = Some(rule.to_string());
+    /// Write the record of a call that ended without a result (cut off by the guard, or the
+    /// process died): the totals are what the stream showed (token usage summed over its
+    /// messages, cost unknown and recorded as 0).
+    fn finish_unfinished(&mut self, rule: Option<&str>, turns: u64, started: Option<Instant>) {
+        self.guard = rule.map(String::from).or(self.guard.take());
         let done = Done {
             session_id: self
                 .session_id
@@ -601,8 +662,65 @@ impl Recorder {
         let _ = self.finish(&done);
     }
 
+    /// The reported per-model totals minus what the previous result already counted. A total
+    /// that went down means the process started over, so it is taken as it is.
+    fn since_last(&mut self, done: &Done) -> Done {
+        if done.models.is_empty() {
+            return done.clone();
+        }
+        let reset = done.models.iter().any(|(k, m)| {
+            self.reported.get(k).is_some_and(|p| {
+                m.usage.input_tokens < p.usage.input_tokens
+                    || m.usage.output_tokens < p.usage.output_tokens
+                    || m.cost_usd < p.cost_usd
+            })
+        });
+        let previous = if reset {
+            BTreeMap::new()
+        } else {
+            std::mem::take(&mut self.reported)
+        };
+        let mut out = done.clone();
+        out.models = done
+            .models
+            .iter()
+            .map(|(k, m)| {
+                let p = previous.get(k).copied().unwrap_or_default();
+                let sub = |a: u64, b: u64| a.saturating_sub(b);
+                let diff = ModelUsage {
+                    usage: Usage {
+                        input_tokens: sub(m.usage.input_tokens, p.usage.input_tokens),
+                        output_tokens: sub(m.usage.output_tokens, p.usage.output_tokens),
+                        cache_read_tokens: sub(
+                            m.usage.cache_read_tokens,
+                            p.usage.cache_read_tokens,
+                        ),
+                        cache_creation_tokens: sub(
+                            m.usage.cache_creation_tokens,
+                            p.usage.cache_creation_tokens,
+                        ),
+                    },
+                    cost_usd: (m.cost_usd - p.cost_usd).max(0.0),
+                };
+                (k.clone(), diff)
+            })
+            .collect();
+        self.reported = done.models.clone();
+        let mut total = Usage::default();
+        for m in out.models.values() {
+            total.input_tokens += m.usage.input_tokens;
+            total.output_tokens += m.usage.output_tokens;
+            total.cache_read_tokens += m.usage.cache_read_tokens;
+            total.cache_creation_tokens += m.usage.cache_creation_tokens;
+        }
+        out.usage = total;
+        out.cost_usd = out.models.values().map(|m| m.cost_usd).sum();
+        out
+    }
+
     /// Write the record for a result and start counting afresh.
     fn finish(&mut self, done: &Done) -> Result<()> {
+        let done = &self.since_last(done);
         let id = &done.session_id;
         let record = DispatchRecord {
             ts: now_iso(),
@@ -618,6 +736,8 @@ impl Recorder {
             duration_ms: done.duration_ms,
             num_turns: done.num_turns,
             compactions: std::mem::take(&mut self.compactions),
+            requests: std::mem::take(&mut self.requests),
+            peak_context_tokens: std::mem::take(&mut self.peak_context),
             guard_tripped: self.guard.take(),
             input_tokens: done.usage.input_tokens,
             output_tokens: done.usage.output_tokens,
@@ -628,7 +748,7 @@ impl Recorder {
             tool_counts: std::mem::take(&mut self.tool_counts),
             is_error: done.is_error,
             permission_denials: done.permission_denials.clone(),
-            transcript: format!(".harness/runs/transcripts/{id}.jsonl"),
+            transcript: format!(".harness/runs/transcripts/{}.jsonl", safe_file_name(id)),
         };
         self.usage = Usage::default();
         append_record(&self.spec.ws, &record)?;
@@ -647,6 +767,20 @@ fn append_record(ws: &Workspace, record: &DispatchRecord) -> Result<()> {
         .with_context(|| format!("opening {}", path.display()))?;
     writeln!(file, "{}", serde_json::to_string(record)?)?;
     Ok(())
+}
+
+/// A session id as a file name: ids are UUIDs, but they come from the backend's output, so
+/// anything that is not letters, digits, `-` or `_` is replaced by a hash of it.
+fn safe_file_name(id: &str) -> String {
+    let plain = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if plain {
+        id.to_string()
+    } else {
+        format!("session-{}", &crate::trust::sha256(id.as_bytes())[..16])
+    }
 }
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -695,6 +829,7 @@ mod tests {
             backend: "claude".into(),
             binary: "sh".into(),
             argv: vec![script_path.display().to_string()],
+            stdin: None,
             env: vec![],
             model: "sonnet".into(),
             meta,
@@ -774,7 +909,10 @@ mod tests {
         let ws = req.ws.clone();
         let err = collect(req).outcome.error.unwrap();
         assert!(err.contains("boom"), "{err}");
-        assert!(!ws.dispatches_path().exists());
+        // The call produced no result, but it still leaves an error record.
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        let rec: DispatchRecord = serde_json::from_str(text.trim()).unwrap();
+        assert!(rec.is_error);
     }
 
     #[test]
@@ -783,6 +921,16 @@ mod tests {
         let mut req = request(tmp.path(), "", Meta::default());
         req.binary = "/nonexistent/claude".into();
         assert!(spawn_turn(req).is_err());
+    }
+
+    #[test]
+    fn a_session_id_cannot_leave_the_transcripts_folder() {
+        assert_eq!(safe_file_name("86be7a81-fcf7"), "86be7a81-fcf7");
+        for bad in ["../../etc/x", "a/b", "", "a b", "..", "x\0y"] {
+            let name = safe_file_name(bad);
+            assert!(name.starts_with("session-"), "{bad:?} -> {name}");
+            assert!(!name.contains(['/', '.', '\\']), "{name}");
+        }
     }
 
     #[test]

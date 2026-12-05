@@ -261,6 +261,8 @@ enum CtxCommand {
 enum ExtCommand {
     /// Write a commented starter extension that uses every hook
     New { name: String },
+    /// Trust the extension files as they are now (only trusted extensions load)
+    Trust,
     /// List extensions and what each registered (failing ones are reported)
     List,
     /// Reload the extension files and list them
@@ -461,6 +463,7 @@ fn main() -> Result<()> {
         },
         Some(Command::Ext(c)) => match c {
             ExtCommand::New { name } => commands::ext_new(&name),
+            ExtCommand::Trust => commands::ext_trust(),
             ExtCommand::List | ExtCommand::Reload => commands::ext_list(),
             ExtCommand::Status => commands::ext_status(),
         },

@@ -28,9 +28,9 @@ pub struct Hint {
 }
 
 impl Hint {
-    /// Identity for "at most once per session".
+    /// Identity for "at most once per session": the message carries counts that grow.
     pub fn key(&self) -> String {
-        format!("{}|{}|{}", self.rule, self.target, self.message)
+        format!("{}|{}", self.rule, self.target)
     }
 
     pub fn line(&self) -> String {
@@ -152,7 +152,7 @@ fn repeated_retries(
         return;
     };
     for task in tasks.iter().filter(|t| t.state == crate::tasks::BLOCKED) {
-        let Ok(wf) = crate::workflow::load(ws, &task.workflow, &[]) else {
+        let Ok(wf) = crate::workflow::load_lenient(ws, &task.workflow) else {
             continue;
         };
         let id = format!("{:04}", task.id);

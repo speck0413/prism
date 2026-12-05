@@ -40,7 +40,7 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
         make_dir(&ws.dir().join(dir), &mut created)?;
     }
     make_dir(&ws.dir().join("prompts"), &mut created)?;
-    write_new(&ws.config_path(), CONFIG, &mut created)?;
+    write_new(&ws.config_path(), &config_for(root), &mut created)?;
     write_new(&ws.system_prompt_path(), SYSTEM, &mut created)?;
     write_new(&ws.mcp_path(), MCP, &mut created)?;
     write_new(&ws.dir().join(".gitignore"), GITIGNORE, &mut created)?;
@@ -53,6 +53,54 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
         )?;
     }
     Ok(created)
+}
+
+/// The default config with `[checks]` that fit the project in `root`. A folder with no sign of a
+/// project keeps the Playwright defaults, which the user then edits.
+fn config_for(root: &Path) -> String {
+    let has = |f: &str| root.join(f).exists();
+    let playwright = has("playwright.config.ts")
+        || has("playwright.config.js")
+        || std::fs::read_to_string(root.join("package.json"))
+            .is_ok_and(|t| t.contains("playwright"));
+    let fit: Option<[&str; 3]> = if playwright {
+        None
+    } else if has("Cargo.toml") {
+        Some(["cargo test", "cargo test -- --list", "tests/**"])
+    } else if has("package.json") {
+        Some([
+            "npm test",
+            "npm test -- --listTests",
+            "test/** tests/** **/*.test.*",
+        ])
+    } else if has("pyproject.toml") || has("pytest.ini") || has("requirements.txt") {
+        Some([
+            "pytest",
+            "pytest --collect-only -q",
+            "tests/** **/test_*.py",
+        ])
+    } else {
+        None
+    };
+    let Some([e2e, list, glob]) = fit else {
+        return CONFIG.to_string();
+    };
+    CONFIG
+        .lines()
+        .map(|l| {
+            if l.starts_with("e2e = ") {
+                format!("e2e = \"{e2e}\"")
+            } else if l.starts_with("e2e_list = ") {
+                format!("e2e_list = \"{list}\"")
+            } else if l.starts_with("test_glob = ") {
+                format!("test_glob = \"{glob}\"")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }
 
 fn make_dir(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
@@ -103,6 +151,31 @@ mod tests {
         assert!(std::fs::read_to_string(h.join("harness.toml"))
             .unwrap()
             .contains("permission_mode"));
+    }
+
+    #[test]
+    fn checks_follow_the_project_found() {
+        for (file, e2e) in [
+            ("Cargo.toml", "cargo test"),
+            ("package.json", "npm test"),
+            ("pyproject.toml", "pytest"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join(file), "").unwrap();
+            init(tmp.path()).unwrap();
+            let cfg = std::fs::read_to_string(tmp.path().join(".harness/harness.toml")).unwrap();
+            assert!(cfg.contains(&format!("e2e = \"{e2e}\"")), "{file}: {cfg}");
+            crate::config::Config::parse(&cfg).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            "{\"devDependencies\":{\"@playwright/test\":\"1\"}}",
+        )
+        .unwrap();
+        init(tmp.path()).unwrap();
+        let cfg = std::fs::read_to_string(tmp.path().join(".harness/harness.toml")).unwrap();
+        assert!(cfg.contains("e2e = \"npx playwright test\""), "{cfg}");
     }
 
     #[test]

@@ -5,8 +5,10 @@ description = "red -> green -> red team -> human approval"
 id = "red"
 kind = "agent"
 agent = "tdd-red"
+precheck = "{{checks.e2e_list}}"
 check = "{{checks.e2e}}"
 expect = "fail"
+freeze = "{{checks.test_glob}}"
 
 [[state]]
 id = "green"
@@ -14,12 +16,17 @@ kind = "agent"
 agent = "implementer"
 check = "{{checks.e2e}}"
 expect = "pass"
+frozen = true
 max_attempts = 3
 
 [[state]]
 id = "redteam"
 kind = "agent"
 agent = "red-team"
+check = "{{checks.e2e}}"
+expect = "pass"
+frozen = true
+signal_fails = true
 on_fail = "green"
 
 [[state]]

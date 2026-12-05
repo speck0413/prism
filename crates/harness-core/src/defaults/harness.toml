@@ -9,6 +9,8 @@ inline_max_chars = 2000       # rules files and memory up to this size stay in t
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
 e2e = "npx playwright test"      # end-to-end check used by the default tdd workflow
+e2e_list = "npx playwright test --list"   # must exit 0 in red: the tests are found (a missing runner is not a red)
+test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; green and red-team may not change them
 
 [council]
 members = [

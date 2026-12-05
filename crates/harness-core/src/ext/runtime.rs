@@ -73,11 +73,24 @@ pub(super) fn start(
 }
 
 type Ready = Result<(Vec<LoadError>, String), String>;
-type Deadline = Arc<Mutex<Instant>>;
+/// (CPU deadline, when the call started). Waiting in `exec` pushes the first back, but never
+/// past the wall-clock cap of the call.
+type Deadline = Arc<Mutex<(Instant, Instant)>>;
+
+/// The most wall-clock time one hook call may take, `exec` waits included
+/// (`$HARNESS_EXT_CALL_CAP_MS` overrides, for tests).
+fn call_cap() -> Duration {
+    std::env::var("HARNESS_EXT_CALL_CAP_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(CALL_CAP, Duration::from_millis)
+}
+const CALL_CAP: Duration = Duration::from_secs(30);
 
 fn arm(deadline: &Deadline) {
     if let Ok(mut d) = deadline.lock() {
-        *d = Instant::now() + TIME_LIMIT;
+        let now = Instant::now();
+        *d = (now + TIME_LIMIT, now);
     }
 }
 
@@ -88,14 +101,14 @@ fn run(
     ready: Sender<Ready>,
     rx: Receiver<Msg>,
 ) {
-    let deadline: Deadline = Arc::new(Mutex::new(Instant::now()));
+    let deadline: Deadline = Arc::new(Mutex::new((Instant::now(), Instant::now())));
     let setup = || -> Result<(Runtime, Context), String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_memory_limit(MEMORY_LIMIT);
         rt.set_max_stack_size(STACK_LIMIT);
         let d = deadline.clone();
         rt.set_interrupt_handler(Some(Box::new(move || {
-            d.lock().map_or(true, |d| Instant::now() > *d)
+            d.lock().map_or(true, |d| Instant::now() > d.0)
         })));
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         Ok((rt, ctx))
@@ -199,7 +212,7 @@ fn load_one<'js>(ctx: &Ctx<'js>, name: &str, source: &str) -> Result<(), CaughtE
 }
 
 fn describe(e: &CaughtError, deadline: &Deadline) -> String {
-    let late = deadline.lock().is_ok_and(|d| Instant::now() > *d);
+    let late = deadline.lock().is_ok_and(|d| Instant::now() > d.0);
     match e {
         _ if late => format!("time limit of {:?} exceeded", TIME_LIMIT),
         CaughtError::Exception(ex) => ex.message().unwrap_or_else(|| ex.to_string()),
@@ -252,11 +265,20 @@ fn install<'js>(
                     .and_then(|o| o.get("timeout").and_then(serde_json::Value::as_u64))
                     .unwrap_or(host::DEFAULT_EXEC_MS)
                     .min(host::MAX_EXEC_MS);
+                let cap = call_cap();
+                let used = d.lock().map_or(cap, |dl| dl.1.elapsed());
+                if used >= cap {
+                    return Err(Exception::throw_message(
+                        &c,
+                        &format!("hook wall-clock cap of {cap:?} exceeded"),
+                    ));
+                }
                 let started = Instant::now();
-                let out = host::exec(&r, &cmd, &args, Duration::from_millis(ms));
+                let ms = Duration::from_millis(ms).min(cap - used);
+                let out = host::exec(&r, &cmd, &args, ms);
                 // Waiting for the process is not the extension's CPU time.
                 if let Ok(mut dl) = d.lock() {
-                    *dl += started.elapsed();
+                    dl.0 += started.elapsed();
                 }
                 let out = out.map_err(|e| Exception::throw_message(&c, &e))?;
                 Ok::<_, rquickjs::Error>(

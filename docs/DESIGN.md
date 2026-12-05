@@ -14,15 +14,18 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 2. **Workspace only.** MCP servers, skills, subagents, prompts, tasks and workflows come only from
    `<workspace>/.harness/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
    user settings, plugins or global MCP.
-3. **Everything editable.** Every word an agent reads is a markdown file under `.harness/`. `harness
-   init` writes defaults; the code never hardcodes prompt text beyond those defaults.
+3. **Everything editable.** The words an agent reads are markdown files under `.harness/`: roles
+   (`agents/`), the system prompt, skills, rules, design guides. `harness init` writes defaults. Two
+   small frames stay in the code, because the flow runner must be able to rely on them: the state
+   prompt (`Task NNNN: title`, body, `State:`, `Check:`, and the feedback block after a failed check)
+   and the council's evidence pointer and reply headings.
 4. **Orchestrate, don't think.** The core is a state machine plus known prompts. Agents decide and
    signal back. A check's verdict is its exit code. The core never parses agent prose beyond the
    signal line.
 5. **Measure.** Every dispatch is recorded (tokens, cache, cost, turns, tools, duration). Prompt text
    must earn its tokens.
 6. **Light dependencies.** Plain threads + `std::sync::mpsc`, no async runtime. `clap`, `serde`,
-   `serde_json`, `toml`, `anyhow`, `ratatui`/`crossterm` (TUI crate only), `eframe` (egui crate only).
+   `serde_json`, `toml`, `anyhow`, `rquickjs` (embedded JavaScript for extensions), `ratatui`/`crossterm` (TUI crate only), `eframe` (egui crate only).
 
 ## Layout
 ```
@@ -62,6 +65,10 @@ inline_max_chars = 2000          # rules files and memory up to this size stay i
 
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
+e2e = "npx playwright test"      # the default tdd workflow's check, {{checks.e2e}}; `harness init` writes
+                                 # one that fits the project it finds (Cargo.toml, package.json, pytest)
+e2e_list = "npx playwright test --list"   # red's precheck: the tests are found
+test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; later states may not change them
 
 [models]
 catalogue_url = "https://models.dev/api.json"
@@ -447,21 +454,28 @@ description = "red -> green -> red team -> human approval"
 id = "red"
 kind = "agent"            # agent | command | human
 agent = "tdd-red"
-check = "{{checks.test}}" # optional; run after the agent
+precheck = "{{checks.e2e_list}}"  # optional; must exit 0 first (the tests are found, so a missing runner is not a red)
+check = "{{checks.e2e}}"  # optional; run after the agent
 expect = "fail"           # pass | fail: what the check must do to advance
+freeze = "{{checks.test_glob}}"   # optional; hash these files once the state passes
 
 [[state]]
 id = "green"
 kind = "agent"
 agent = "implementer"
-check = "{{checks.test}}"
+check = "{{checks.e2e}}"
 expect = "pass"
+frozen = true             # the frozen files must be unchanged, or the attempt fails
 max_attempts = 3
 
 [[state]]
 id = "redteam"
 kind = "agent"
 agent = "red-team"
+check = "{{checks.e2e}}"  # tests it adds must pass, or the task goes back to green
+expect = "pass"
+frozen = true
+signal_fails = true       # a `changes_needed` signal fails the state even when the check passes
 on_fail = "green"         # where a `changes_needed` signal (or failed check) sends the task
 
 [[state]]
@@ -470,8 +484,13 @@ kind = "human"
 ```
 Rules (ported from PRISM's default policy): advance one state forward on success; on failure go to
 `on_fail` (any earlier state) or retry the same state until `max_attempts` (default 2), then the task
-is `blocked`. Every agent's reply must end with a signal line:
-`SIGNAL: done|changes_needed|blocked <one-line note>`; a missing signal counts as `blocked`.
+is `blocked`. Every agent's final message must end with a signal line:
+`SIGNAL: done|changes_needed|blocked <one-line note>`. Only the final assistant message is read
+(text earlier in the turn is ignored, so a quoted old signal cannot win); `**bold**`, backticks and
+punctuation after the word are tolerated. A final message with no signal, or a garbled one, blocks the
+task with its own reason ("no SIGNAL line in the final message", "malformed signal ..."), distinct
+from an agent's own `blocked`. A result with `is_error` blocks with "backend error: ..."; a usage
+limit (a non-allowed `rate_limit_event`) parks the task where it is and prints the reset time.
 - `done`: I finished my step. If the state has a `check`, the check then decides by exit code against `expect`.
 - `changes_needed`: used by reviewers such as red-team; with no `check` it sends the task to `on_fail` with the note.
   In a state with a `check` it carries only the note and the check still runs and decides.
@@ -488,12 +507,15 @@ app the way a user does**: a browser app through Playwright, a CLI through its b
 through HTTP. They cover more behaviour per token than unit tests and test what users actually do.
 - `red` writes the smallest failing end-to-end test for the task's behaviour (one user story, real
   entry point, no mocks of the app's own code).
-- `green` makes it pass without editing that test.
+- `green` makes it pass without editing that test; the flow hashes the files matching `test_glob`
+  when red passes and fails green or red-team attempts that changed any of them.
 - Unit tests only for pure logic whose edge cases are too many or too slow to reach end to end; the
   agent must say why in its signal note.
 - `redteam` checks that each acceptance behaviour has an end-to-end test, tries to break the app as
   a user would (bad input, empty states, reload, two tabs), and fails the task with the exact steps.
 - `[checks]` gains `e2e` (e.g. `npx playwright test`) and workflows use `{{checks.e2e}}` by default.
+- Each agent state's prompt ends with `Check: <command>`, and that exact command (and the precheck)
+  is added to the call's allow list as `Bash(<command>:*)`, so the agent can run what judges it.
 
 
 ## Telemetry and monitoring
@@ -560,4 +582,35 @@ How each hook reaches Claude:
 
 `harness ext new <name>` writes a commented starter file that uses every hook once.
 `harness ext list` shows each extension and what it registered; a failing extension is
-reported and skipped, never fatal.
+reported and skipped, never fatal, except that a failing extension makes the `pre_tool` guard deny
+every tool call (see Trust boundary). An extension loads only after `harness ext trust`.
+
+## Trust boundary
+The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
+and permit it. Those files are: `harness.toml` (checks, allow list, permission mode), `workflows/`,
+`agents/`, `prompts/`, `extensions/` and `mcp.json`. What holds, whatever the agent tries:
+1. **Snapshot per run.** `Setup::load` hashes the gate files when a flow run (or any command) starts.
+   Before every dispatch, every precheck and check, and before each task of `flow run --all` loads
+   its workflow, the flow compares them with the snapshot. A change blocks the task with
+   "gate files changed during the run: <files>"; nothing that the agent changed is ever used as a
+   verdict. This holds when the agent writes through Bash.
+2. **No Edit or Write on `.harness/`.** Every call passes `--disallowedTools Edit(.harness/**)
+   Write(.harness/**)`, so the built-in edit tools cannot touch the folder at all (tasks are changed
+   with `harness task ...`). Bash is not blocked (it is how the agent builds and tests); item 1
+   covers it.
+3. **Extensions are trusted code.** A `.js` extension runs with the user's rights: `exec` starts any
+   program and is not confined to the workspace (only `read` and `write` are), and its tools are
+   allowed without a prompt. So an extension loads only when its sha-256 is in the user's trust store
+   (`$XDG_DATA_HOME/harness/trust/`, outside the workspace, one file per workspace), written by
+   `harness ext trust` after the user has read the files. A new or changed file is reported as "not
+   trusted" and does not load, so an agent-written extension never runs and `mcp__harness` is not
+   added to the allow list for it.
+4. **The checks that judge are also the ones the agent may run.** The allow list gains only the exact
+   check and precheck commands of the current state, never a wildcard.
+5. **The guard fails closed.** `harness hook pre_tool` denies on any error (unreadable input, no
+   workspace, an extension that failed to load, a handler that threw or timed out). Claude Code reads
+   a hook that exits non-zero without a decision as "allow", so the hook always exits 0 with the
+   decision. One hook call may run at most 30 s of wall-clock time, `exec` waits included.
+Not covered: interactive sessions (`chat`) do not freeze the files; they rely on items 2 to 5 and on
+the user watching. A hash check cannot stop an agent that changes a gate file and puts it back
+between two checks.

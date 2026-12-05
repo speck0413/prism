@@ -55,13 +55,14 @@ impl Session {
     fn spawn(&mut self) -> Result<()> {
         let mut spec = self.req.spec.clone();
         spec.resume = self.session_id.lock().ok().and_then(|s| s.clone());
+        let spec = super::with_session_id(&spec);
         let killed = Arc::new(AtomicBool::new(false));
         let live = Live {
             busy: self.busy.clone(),
             killed: killed.clone(),
             session_id: self.session_id.clone(),
         };
-        let process = self.cli.process(&spec, argv(&spec, None, true));
+        let process = self.cli.process(&spec, argv(&spec, true));
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
         self.proc = Some((proc, killed));
         Ok(())

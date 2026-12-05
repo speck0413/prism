@@ -6,6 +6,7 @@ use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
+use crate::trust;
 use crate::workflow::{self, Expect, Kind, State, Workflow};
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
@@ -24,26 +25,52 @@ pub enum Signal {
     /// A reviewer wants changes; the task goes to `on_fail` with the note.
     ChangesNeeded,
     Blocked,
+    /// The final message had no usable signal; the task blocks, with the reason as its note.
+    Malformed,
 }
 
-/// The last `SIGNAL: done|changes_needed|blocked <note>` line of the text; none at all counts as
-/// blocked. The old words stay accepted: `pass` is done, `fail` is changes_needed.
+/// The signal of an agent's final message: its last `SIGNAL: done|changes_needed|blocked <note>`
+/// line. Markdown marks (`**`, backticks) and punctuation after the word are tolerated; the old
+/// words stay accepted (`pass` is done, `fail` is changes_needed). A final message with no
+/// signal, or a garbled one, is [`Signal::Malformed`] with the reason as its note; only an
+/// explicit `blocked` is a block.
 pub fn parse_signal(text: &str) -> (Signal, String) {
+    let mut garbled = None;
     for line in text.lines().rev() {
-        let Some(rest) = line.trim().strip_prefix("SIGNAL:") else {
+        let line: String = line.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("SIGNAL:") else {
+            if line.contains("SIGNAL:") && garbled.is_none() {
+                garbled = Some(line.to_string());
+            }
             continue;
         };
         let rest = rest.trim();
         let (word, note) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let word = word.trim_end_matches(['.', ',', ';', ':', '!']);
         let signal = match word {
             "done" | "pass" => Signal::Done,
             "changes_needed" | "fail" => Signal::ChangesNeeded,
             "blocked" => Signal::Blocked,
-            _ => continue,
+            _ => {
+                return (
+                    Signal::Malformed,
+                    format!("malformed signal in the final message: {line}"),
+                )
+            }
         };
         return (signal, note.trim().to_string());
     }
-    (Signal::Blocked, "no SIGNAL line in the reply".into())
+    match garbled {
+        Some(line) => (
+            Signal::Malformed,
+            format!("malformed signal in the final message: {line}"),
+        ),
+        None => (
+            Signal::Malformed,
+            "no SIGNAL line in the final message".into(),
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,7 +91,10 @@ pub fn check_ok(expect: Expect, result: CheckResult) -> bool {
 pub fn run_check(ws: &Workspace, cmd: &str, log: &Path, timeout: Duration) -> Result<CheckResult> {
     std::fs::create_dir_all(log.parent().context("log path")?)?;
     let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let mut child = Command::new("sh")
+    let mut command = Command::new("sh");
+    // Its own process group, so whatever the check started can be stopped with it.
+    crate::engine::own_group(&mut command);
+    let mut child = command
         .args(["-c", cmd])
         .current_dir(&ws.root)
         .stdin(Stdio::null())
@@ -75,10 +105,13 @@ pub fn run_check(ws: &Workspace, cmd: &str, log: &Path, timeout: Duration) -> Re
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            // A server the check left running would hold its port against the next attempt.
+            crate::engine::kill_group(child.id());
             return Ok(CheckResult::Exit(status.code().unwrap_or(-1)));
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
+            crate::engine::kill_group(child.id());
             let _ = child.wait();
             return Ok(CheckResult::TimedOut);
         }
@@ -89,11 +122,23 @@ pub fn run_check(ws: &Workspace, cmd: &str, log: &Path, timeout: Duration) -> Re
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Done,
-    Blocked { state: String, note: String },
-    Waiting { state: String },
+    /// The backend's usage limit was hit; the task stays in `state` and can run again after
+    /// `resets_at` (unix seconds, when the backend said).
+    RateLimited {
+        state: String,
+        resets_at: Option<u64>,
+    },
+    Blocked {
+        state: String,
+        note: String,
+    },
+    Waiting {
+        state: String,
+    },
 }
 
 enum Step {
+    RateLimited(Option<u64>),
     Pass(String),
     Fail(String),
     Blocked(String),
@@ -105,6 +150,8 @@ struct Run<'a> {
     wf: Workflow,
     agents: Vec<Agent>,
     task: Task,
+    /// Hashes of the files a `freeze` state recorded (the tests red wrote).
+    frozen: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
 }
 
 /// Run one task from its current state until it is done, blocked or waiting for a human.
@@ -115,12 +162,23 @@ pub fn run_task(
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let task = tasks::get(ws, id)?;
+    if task.state == DONE {
+        return Ok(Outcome::Done);
+    }
+    if task.state == BLOCKED {
+        bail!("task {id} is blocked; fix the cause, then `harness task move {id} <state>`")
+    }
+    // Workflows and `[checks]` are read only while they still match the start of the run.
+    if let Err(note) = setup.gates.verify(ws) {
+        move_task(ws, &setup.ext, id, BLOCKED, &note)?;
+        log(&format!("task {id}: blocked: {note}"));
+        return Ok(Outcome::Blocked {
+            state: task.state,
+            note,
+        });
+    }
     let wf = workflow::load(ws, &task.workflow, &setup.ext.step_kinds())?;
     let start = match task.state.as_str() {
-        DONE => return Ok(Outcome::Done),
-        BLOCKED => {
-            bail!("task {id} is blocked; fix the cause, then `harness task move {id} <state>`")
-        }
         TODO => 0,
         s => wf.index(s).with_context(|| {
             format!(
@@ -135,6 +193,7 @@ pub fn run_task(
         wf,
         agents: agents::list(ws)?,
         task,
+        frozen: Default::default(),
     };
     run.walk(start, log)
 }
@@ -168,6 +227,9 @@ impl Run<'_> {
                     log(&format!("task {}: {} passed", self.task.id, st.id));
                     feedback.clear();
                     note = n;
+                    if let Some(patterns) = &st.freeze {
+                        *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
+                    }
                     if idx + 1 == self.wf.states.len() {
                         move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
                         return Ok(Outcome::Done);
@@ -175,6 +237,19 @@ impl Run<'_> {
                     idx += 1;
                 }
                 Step::Blocked(n) => return self.block(&st.id, n, log),
+                Step::RateLimited(resets_at) => {
+                    let when = resets_at.map_or("at an unknown time".to_string(), |t| {
+                        format!("at {}", crate::engine::iso_from_unix(t))
+                    });
+                    log(&format!(
+                        "task {}: rate limited in {}; try again after the limit resets {when}",
+                        self.task.id, st.id
+                    ));
+                    return Ok(Outcome::RateLimited {
+                        state: st.id,
+                        resets_at,
+                    });
+                }
                 Step::Fail(text) => {
                     log(&format!("task {}: {} failed", self.task.id, st.id));
                     if attempt >= st.max_attempts {
@@ -218,7 +293,11 @@ impl Run<'_> {
         sessions: &mut HashMap<String, String>,
     ) -> Result<Step> {
         let mut note = String::from("check passed");
+        let mut flagged = None;
         if let Kind::Ext(kind) = &st.kind {
+            if let Err(why) = self.setup.gates.verify(self.ws) {
+                return Ok(Step::Blocked(why));
+            }
             match self.setup.ext.run_step(kind, &self.task) {
                 Ok(StepResult::Pass) => note = format!("{kind} passed"),
                 Ok(StepResult::Fail) => return Ok(Step::Fail(format!("Step {kind} failed."))),
@@ -227,6 +306,9 @@ impl Run<'_> {
             }
         }
         if st.kind == Kind::Agent {
+            if let Err(why) = self.setup.gates.verify(self.ws) {
+                return Ok(Step::Blocked(why));
+            }
             let name = st.agent.as_deref().unwrap_or_default();
             let agent = self
                 .agents
@@ -234,7 +316,13 @@ impl Run<'_> {
                 .find(|a| a.name == name)
                 .with_context(|| format!("unknown agent {name}"))?;
             let call = Call {
-                prompt: self.prompt(agent, st, feedback),
+                prompt: self.prompt(st, feedback),
+                // The agent may run exactly the commands that judge it, nothing broader.
+                extra_allow: [&st.check, &st.precheck]
+                    .into_iter()
+                    .flatten()
+                    .map(|c| format!("Bash({c}:*)"))
+                    .collect(),
                 agent: Some(agent.clone()),
                 resume: sessions.get(&st.id).cloned(),
                 meta: Meta {
@@ -254,38 +342,110 @@ impl Run<'_> {
             if let Some(e) = out.error {
                 return Ok(Step::Blocked(format!("claude call failed: {e}")));
             }
-            let (signal, n) = parse_signal(&out.text);
+            if let Some(d) = out.done.as_ref().filter(|d| d.is_error) {
+                if let Some((_, resets_at)) = out.rate_limit {
+                    return Ok(Step::RateLimited(resets_at));
+                }
+                return Ok(Step::Blocked(format!("backend error: {}", d.result)));
+            }
+            let final_text = if out.last_text.is_empty() {
+                out.done.as_ref().map_or("", |d| d.result.as_str())
+            } else {
+                &out.last_text
+            };
+            let (signal, n) = parse_signal(final_text);
             match signal {
-                Signal::Blocked => return Ok(Step::Blocked(n)),
+                Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
                 Signal::ChangesNeeded if st.check.is_none() => {
                     return Ok(Step::Fail(format!("The agent reported: {n}")))
                 }
                 // With a check, the exit code decides; the signal only carries the note.
-                Signal::ChangesNeeded | Signal::Done => note = n,
+                Signal::ChangesNeeded => {
+                    flagged = Some(n.clone());
+                    note = n;
+                }
+                Signal::Done => note = n,
+            }
+            if st.frozen {
+                let changed = self.changed_frozen();
+                if !changed.is_empty() {
+                    return Ok(Step::Fail(format!(
+                        "You changed tests that the red step wrote: {}. Restore them and \
+                         change the code instead; add new tests if you need more.",
+                        changed.join(", ")
+                    )));
+                }
             }
         }
         let Some(cmd) = &st.check else {
             return Ok(Step::Pass(note));
         };
+        // The agent may have changed `[checks]` or the workflow while it worked.
+        if let Err(why) = self.setup.gates.verify(self.ws) {
+            return Ok(Step::Blocked(why));
+        }
         let log = self
             .ws
             .checks_dir()
             .join(format!("{:04}-{}-{attempt}.log", self.task.id, st.id));
-        let result = run_check(self.ws, cmd, &log, Duration::from_secs(st.timeout))?;
+        let timeout = Duration::from_secs(st.timeout);
+        if let Some(pre) = &st.precheck {
+            let plog = self.ws.checks_dir().join(format!(
+                "{:04}-{}-{attempt}-precheck.log",
+                self.task.id, st.id
+            ));
+            let result = run_check(self.ws, pre, &plog, timeout)?;
+            if !check_ok(Expect::Pass, result) {
+                return Ok(Step::Fail(check_feedback(
+                    self.ws,
+                    "precheck",
+                    pre,
+                    Expect::Pass,
+                    result,
+                    &plog,
+                    &note,
+                )));
+            }
+        }
+        let result = run_check(self.ws, cmd, &log, timeout)?;
         if check_ok(st.expect, result) {
-            return Ok(Step::Pass(note));
+            return match flagged {
+                Some(n) if st.signal_fails => Ok(Step::Fail(format!("The agent reported: {n}"))),
+                _ => Ok(Step::Pass(note)),
+            };
         }
         Ok(Step::Fail(check_feedback(
-            self.ws, cmd, st.expect, result, &log, &note,
+            self.ws, "check", cmd, st.expect, result, &log, &note,
         )))
     }
 
-    fn prompt(&self, agent: &Agent, st: &State, feedback: &str) -> String {
+    /// Files the red step froze that changed or vanished since.
+    fn changed_frozen(&self) -> Vec<String> {
+        let frozen = self.frozen.borrow();
+        if frozen.is_empty() {
+            return Vec::new();
+        }
+        frozen
+            .iter()
+            .filter(|(k, v)| {
+                std::fs::read(self.ws.root.join(k))
+                    .ok()
+                    .map(|b| trust::sha256(&b))
+                    != Some((*v).clone())
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn prompt(&self, st: &State, feedback: &str) -> String {
         let t = &self.task;
         let mut p = format!(
-            "{}\n\nTask {:04}: {}\n{}\n\nState: {}\n",
-            agent.prompt, t.id, t.title, t.body, st.id
+            "Task {:04}: {}\n{}\n\nState: {}\n",
+            t.id, t.title, t.body, st.id
         );
+        if let Some(check) = &st.check {
+            p.push_str(&format!("Check: {check}\n"));
+        }
         if !feedback.is_empty() {
             p.push_str(&format!("\nFeedback from the last attempt:\n{feedback}\n"));
         }
@@ -296,6 +456,7 @@ impl Run<'_> {
 /// What an agent sees after a failed check: exit code, log path and the last lines. Nothing else.
 fn check_feedback(
     ws: &Workspace,
+    what: &str,
     cmd: &str,
     expect: Expect,
     result: CheckResult,
@@ -316,7 +477,7 @@ fn check_feedback(
     let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
     let shown = log.strip_prefix(&ws.root).unwrap_or(log).display();
     format!(
-        "Your note was: {note}\nCheck `{cmd}` {got} (expected exit {wanted}).\nFull output: {shown}\nLast {TAIL_LINES} lines:\n{tail}"
+        "Your note was: {note}\nThe {what} `{cmd}` {got} (expected exit {wanted}).\nFull output: {shown}\nLast {TAIL_LINES} lines:\n{tail}"
     )
 }
 
@@ -375,7 +536,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signal_is_the_last_matching_line() {
+    fn signal_is_the_last_signal_line_of_the_text() {
         let text = "SIGNAL: changes_needed early\nwork\nSIGNAL: done all green\n";
         assert_eq!(parse_signal(text), (Signal::Done, "all green".into()));
         assert_eq!(parse_signal("SIGNAL: pass ok").0, Signal::Done);
@@ -391,10 +552,38 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_malformed_signal_is_blocked() {
-        assert_eq!(parse_signal("done").0, Signal::Blocked);
-        assert_eq!(parse_signal("SIGNAL: maybe ok").0, Signal::Blocked);
-        assert_eq!(parse_signal("").0, Signal::Blocked);
+    fn markdown_and_punctuation_around_the_signal_are_tolerated() {
+        for t in [
+            "**SIGNAL: done**",
+            "SIGNAL: done.",
+            "`SIGNAL: done`",
+            "**SIGNAL:** done!",
+        ] {
+            assert_eq!(parse_signal(t).0, Signal::Done, "{t}");
+        }
+        assert_eq!(
+            parse_signal("**SIGNAL: changes_needed** login breaks"),
+            (Signal::ChangesNeeded, "login breaks".into())
+        );
+    }
+
+    #[test]
+    fn missing_or_malformed_signal_is_its_own_reason() {
+        let (s, why) = parse_signal("done");
+        assert_eq!(
+            (s, why.as_str()),
+            (Signal::Malformed, "no SIGNAL line in the final message")
+        );
+        assert_eq!(parse_signal("").0, Signal::Malformed);
+        for t in [
+            "SIGNAL: maybe ok",
+            "> SIGNAL: done",
+            "I wrote SIGNAL: done above",
+        ] {
+            let (s, why) = parse_signal(t);
+            assert_eq!(s, Signal::Malformed, "{t}");
+            assert!(why.starts_with("malformed signal"), "{why}");
+        }
     }
 
     #[test]

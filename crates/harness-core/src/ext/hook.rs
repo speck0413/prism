@@ -11,14 +11,6 @@ use serde_json::{json, Value};
 /// The stdout text for the hook input `stdin`: empty to allow, a JSON line to deny. Input that
 /// does not parse is denied (fail closed).
 pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
-    let deny = |reason: &str| {
-        json!({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        }})
-        .to_string()
-    };
     let Ok(input) = serde_json::from_str::<Value>(stdin) else {
         return deny("harness: unreadable PreToolUse hook input");
     };
@@ -27,4 +19,14 @@ pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
         PreTool::Allow => String::new(),
         PreTool::Deny(reason) => deny(&reason),
     }
+}
+
+/// The stdout text that denies the tool call (exit 0, as Claude Code expects).
+pub fn deny(reason: &str) -> String {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+    .to_string()
 }

@@ -81,7 +81,9 @@ pub(super) fn exec(
     args: &[String],
     timeout: Duration,
 ) -> Result<ExecOut, String> {
-    let mut child = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    crate::engine::own_group(&mut command);
+    let mut child = command
         .args(args)
         .current_dir(root)
         .stdin(Stdio::null())
@@ -94,9 +96,14 @@ pub(super) fn exec(
     let start = Instant::now();
     let (code, timed_out) = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
-            Some(s) => break (s.code().unwrap_or(-1), false),
+            Some(s) => {
+                // Anything it left running would hold the pipes open.
+                crate::engine::kill_group(child.id());
+                break (s.code().unwrap_or(-1), false);
+            }
             None if start.elapsed() >= timeout => {
                 let _ = child.kill();
+                crate::engine::kill_group(child.id());
                 let _ = child.wait();
                 break (-1, true);
             }

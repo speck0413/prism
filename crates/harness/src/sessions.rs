@@ -92,7 +92,9 @@ fn detached_command(exe: &Path, args: &[OsString]) -> Command {
     cmd
 }
 
-/// The tmux server has its own environment, so pass along what the holder needs.
+/// The tmux server has its own environment, so the holder gets this process's whole environment
+/// (as the other holder does) through a private file that the command sources and deletes. Values
+/// never appear on a command line, where `ps` would show them.
 fn spawn_tmux(
     tmux: &Path,
     name: &str,
@@ -101,23 +103,21 @@ fn spawn_tmux(
     cwd: &Path,
     log: &Path,
 ) -> bool {
-    let mut line = String::from("env");
-    for (k, v) in std::env::vars() {
-        let keep = k == "PATH"
-            || k == "HOME"
-            || k == "TMPDIR"
-            || k.starts_with("HARNESS_")
-            || k.starts_with("XDG_");
-        if keep && !k.contains('=') {
-            line.push_str(&format!(" {}", shell_quote(&format!("{k}={v}"))));
-        }
+    let env_file = log.with_extension("env");
+    if write_env_file(&env_file).is_err() {
+        let _ = std::fs::remove_file(&env_file);
+        return false;
     }
-    line.push_str(&format!(" {}", shell_quote(&exe.to_string_lossy())));
+    let file = shell_quote(&env_file.to_string_lossy());
+    let mut line = format!(
+        ". {file}; rm -f {file}; exec {}",
+        shell_quote(&exe.to_string_lossy())
+    );
     for a in args {
         line.push_str(&format!(" {}", shell_quote(&a.to_string_lossy())));
     }
     line.push_str(&format!(" >> {} 2>&1", shell_quote(&log.to_string_lossy())));
-    Command::new(tmux)
+    let started = Command::new(tmux)
         .args(["new-session", "-d", "-s", name, "-c"])
         .arg(cwd)
         .arg(line)
@@ -125,7 +125,34 @@ fn spawn_tmux(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    if !started {
+        let _ = std::fs::remove_file(&env_file);
+    }
+    started
+}
+
+/// Write `export NAME='value'` for every variable of this process to `path`, readable by the
+/// owner only.
+fn write_env_file(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    for (k, v) in std::env::vars() {
+        let valid = !k.is_empty()
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid {
+            writeln!(f, "export {k}={}", shell_quote(&v))?;
+        }
+    }
+    Ok(())
 }
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
@@ -470,4 +497,54 @@ pub fn detach_exec(file: &str, args: &[String]) -> Result<()> {
     std::fs::write(&tmp, format!("{code}\n"))?;
     std::fs::rename(&tmp, file)?;
     std::process::exit(code);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tmux_holder_gets_the_whole_environment_through_a_private_file_not_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("tmux-args");
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("ZZ_TMUX_TEST_SECRET", "hun'ter2");
+        let log = dir.path().join("run.log");
+        let ok = spawn_tmux(
+            &fake,
+            "n",
+            Path::new("/bin/harness"),
+            &["session".into(), "serve".into()],
+            dir.path(),
+            &log,
+        );
+        assert!(ok);
+        let args = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            !args.contains("hun"),
+            "a value reached the command line: {args}"
+        );
+        let env_file = log.with_extension("env");
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        assert!(
+            text.contains("export ZZ_TMUX_TEST_SECRET='hun'\\''ter2'"),
+            "{text}"
+        );
+        let mode = std::fs::metadata(&env_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the env file must be private: {mode:o}");
+        assert!(
+            args.contains(&format!("rm -f '{}'", env_file.display())),
+            "{args}"
+        );
+    }
 }

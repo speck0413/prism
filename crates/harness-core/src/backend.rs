@@ -82,6 +82,9 @@ pub struct CallSpec {
     pub agents: Vec<Agent>,
     /// Continue this session.
     pub resume: Option<String>,
+    /// The id a new session is created with, so everything the agent does under it (context
+    /// loads, MCP requests) names its session from the first turn. Set by the backend.
+    pub session_id: Option<String>,
     pub meta: Meta,
     /// Loaded extensions: the engine feeds them events and finished dispatch records.
     pub ext: Extensions,
@@ -139,9 +142,10 @@ pub trait Backend: Send + Sync {
     fn runtime(&self) -> Option<Runtime> {
         None
     }
-    /// The fingerprint probe on `model` (see `fingerprint`).
-    fn probe(&self, model: &str) -> Probe {
-        let _ = model;
+    /// The fingerprint probe on `model` with the tools the workspace gives its agents (see
+    /// `fingerprint`), so a change in any of their definitions shows up.
+    fn probe(&self, model: &str, tools: &[String]) -> Probe {
+        let _ = (model, tools);
         Probe::Unsupported
     }
     /// Parser for the lines of this backend's raw transcripts (the advisor reads them).

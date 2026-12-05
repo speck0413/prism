@@ -146,6 +146,8 @@ mod tests {
             permission_denials: vec![],
             transcript: String::new(),
             compactions: 0,
+            requests: 0,
+            peak_context_tokens: 0,
             guard_tripped: None,
         }
     }
