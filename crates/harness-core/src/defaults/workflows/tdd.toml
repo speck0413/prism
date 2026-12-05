@@ -1,0 +1,28 @@
+name = "tdd"
+description = "red -> green -> red team -> human approval"
+
+[[state]]
+id = "red"
+kind = "agent"
+agent = "tdd-red"
+check = "{{checks.e2e}}"
+expect = "fail"
+
+[[state]]
+id = "green"
+kind = "agent"
+agent = "implementer"
+check = "{{checks.e2e}}"
+expect = "pass"
+max_attempts = 3
+
+[[state]]
+id = "redteam"
+kind = "agent"
+agent = "red-team"
+on_fail = "green"
+
+[[state]]
+id = "approve"
+kind = "human"
+on_fail = "green"

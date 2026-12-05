@@ -47,6 +47,18 @@ impl Workspace {
     pub fn agents_dir(&self) -> PathBuf {
         self.dir().join("agents")
     }
+    pub fn tasks_dir(&self) -> PathBuf {
+        self.dir().join("tasks")
+    }
+    pub fn workflows_dir(&self) -> PathBuf {
+        self.dir().join("workflows")
+    }
+    pub fn retros_dir(&self) -> PathBuf {
+        self.dir().join("retros")
+    }
+    pub fn checks_dir(&self) -> PathBuf {
+        self.runs_dir().join("checks")
+    }
     pub fn runs_dir(&self) -> PathBuf {
         self.dir().join("runs")
     }

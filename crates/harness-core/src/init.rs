@@ -6,6 +6,28 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
+const TDD: &str = include_str!("defaults/workflows/tdd.toml");
+const AGENTS: [(&str, &str); 7] = [
+    ("planner", include_str!("defaults/agents/planner.md")),
+    ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
+    (
+        "implementer",
+        include_str!("defaults/agents/implementer.md"),
+    ),
+    ("red-team", include_str!("defaults/agents/red-team.md")),
+    (
+        "council-economist",
+        include_str!("defaults/agents/council-economist.md"),
+    ),
+    (
+        "council-skeptic",
+        include_str!("defaults/agents/council-skeptic.md"),
+    ),
+    (
+        "council-chair",
+        include_str!("defaults/agents/council-chair.md"),
+    ),
+];
 const MCP: &str = "{\"mcpServers\":{}}\n";
 const GITIGNORE: &str = "runs/\n";
 const EMPTY_DIRS: [&str; 5] = ["skills", "agents", "workflows", "tasks", "retros"];
@@ -22,6 +44,14 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
     write_new(&ws.system_prompt_path(), SYSTEM, &mut created)?;
     write_new(&ws.mcp_path(), MCP, &mut created)?;
     write_new(&ws.dir().join(".gitignore"), GITIGNORE, &mut created)?;
+    write_new(&ws.workflows_dir().join("tdd.toml"), TDD, &mut created)?;
+    for (name, text) in AGENTS {
+        write_new(
+            &ws.agents_dir().join(format!("{name}.md")),
+            text,
+            &mut created,
+        )?;
+    }
     Ok(created)
 }
 

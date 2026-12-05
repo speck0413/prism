@@ -5,7 +5,8 @@ A lean, workspace-scoped coding harness around the Claude Code CLI, written in R
 only from `<workspace>/.harness/`, and records every call (tokens, cache, cost, tools). See
 `docs/DESIGN.md` for the full design.
 
-Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`).
+Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
+tasks, workflows, the flow runner, the planner and the council retrospective.
 
 ## Build and test
 
@@ -28,6 +29,11 @@ Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different bi
     harness agent list
     harness skill new NAME --description D
     harness skill list
+    harness task add TITLE [--body T] [--workflow tdd]   task list [--state S] | show ID | rm ID
+    harness task move ID STATE [--note N]         task approve ID [--note N] | reject ID --note N
+    harness flow run ID | --all                   run tasks through their workflow (red/green/redteam/approve)
+    harness plan REQUEST                          planner agent splits a request into tasks
+    harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
     harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
 
 Run `harness` with no subcommand for help.

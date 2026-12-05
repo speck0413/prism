@@ -255,7 +255,7 @@ fn append_record(ws: &Workspace, record: &DispatchRecord) -> Result<()> {
 }
 
 /// Current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
-fn now_iso() -> String {
+pub fn now_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -263,7 +263,7 @@ fn now_iso() -> String {
     iso_from_unix(secs)
 }
 
-fn iso_from_unix(secs: u64) -> String {
+pub fn iso_from_unix(secs: u64) -> String {
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil-from-days (Howard Hinnant's algorithm), days since 1970-01-01.
     let z = days as i64 + 719_468;

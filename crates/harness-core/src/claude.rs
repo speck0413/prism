@@ -29,7 +29,10 @@ impl Setup {
     /// Read config, agents, MCP and the rendered system prompt from the workspace.
     pub fn load(ws: &Workspace) -> Result<Self> {
         let config = Config::load(ws)?;
-        let agents = agents::list(ws)?;
+        let agents: Vec<Agent> = agents::list(ws)?
+            .into_iter()
+            .filter(|a| a.subagent)
+            .collect();
         let system_prompt = prompt::render_workspace(ws, &config, !agents.is_empty())?;
         let mcp_config = (!mcp::list(ws)?.is_empty()).then(|| ws.mcp_path());
         Ok(Self {
@@ -47,6 +50,18 @@ impl Setup {
 
     /// Arguments for `claude` (without the binary itself).
     pub fn argv(&self, prompt: &str, resume: Option<&str>, model: Option<&str>) -> Vec<String> {
+        self.argv_with(prompt, resume, model, None, &[])
+    }
+
+    /// Like `argv`, with a tool list replacing the configured one and extra allow rules appended.
+    pub fn argv_with(
+        &self,
+        prompt: &str,
+        resume: Option<&str>,
+        model: Option<&str>,
+        tools: Option<&[String]>,
+        extra_allow: &[String],
+    ) -> Vec<String> {
         let s = |v: &str| v.to_string();
         let has_agents = !self.agents.is_empty();
         let mut a = vec![
@@ -60,7 +75,12 @@ impl Setup {
             s("--system-prompt"),
             self.system_prompt.clone(),
             s("--tools"),
-            self.config.effective_tools(has_agents).join(","),
+            tools
+                .map_or_else(
+                    || self.config.effective_tools(has_agents),
+                    <[String]>::to_vec,
+                )
+                .join(","),
             s("--setting-sources"),
             s(""),
             s("--strict-mcp-config"),
@@ -73,9 +93,9 @@ impl Setup {
             s("--permission-mode"),
             self.config.permission_mode.clone(),
         ]);
-        if !self.config.allow.is_empty() {
+        if !self.config.allow.is_empty() || !extra_allow.is_empty() {
             a.push(s("--allowedTools"));
-            a.extend(self.config.allow.iter().cloned());
+            a.extend(self.config.allow.iter().chain(extra_allow).cloned());
         }
         if has_agents {
             a.extend([s("--agents"), agents::agents_json(&self.agents).to_string()]);
@@ -167,6 +187,7 @@ mod tests {
             description: "d".into(),
             model: None,
             tools: None,
+            subagent: true,
             prompt: "p".into(),
         }];
         let argv = s.argv("hi", None, None);

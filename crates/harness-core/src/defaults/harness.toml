@@ -5,6 +5,7 @@ tools = ["Read", "Edit", "Write", "Bash"]
 
 [checks]
 test = "cargo test"              # used by workflows as {{checks.test}}
+e2e = "npx playwright test"      # end-to-end check used by the default tdd workflow
 
 [council]
 members = [

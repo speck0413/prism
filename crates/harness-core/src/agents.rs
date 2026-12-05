@@ -13,6 +13,8 @@ pub struct Agent {
     pub description: String,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// False for workflow roles that must not be offered to Claude as subagents.
+    pub subagent: bool,
     pub prompt: String,
 }
 
@@ -49,6 +51,7 @@ fn load(path: &Path) -> Result<Agent> {
             .get("tools")
             .filter(|t| !t.is_empty())
             .map(|t| t.split(',').map(|s| s.trim().to_string()).collect()),
+        subagent: fields.get("subagent").is_none_or(|v| v != "false"),
         prompt: body.trim().to_string(),
     })
 }
@@ -148,6 +151,7 @@ mod tests {
             description: "d".into(),
             model: Some("haiku".into()),
             tools: Some(vec!["Read".into()]),
+            subagent: true,
             prompt: "p".into(),
         }];
         let v = agents_json(&agents);

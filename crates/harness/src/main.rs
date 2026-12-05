@@ -41,6 +41,20 @@ enum Command {
     /// Manage skills in .harness/skills
     #[command(subcommand)]
     Skill(SkillCommand),
+    /// Manage tasks in .harness/tasks
+    #[command(subcommand)]
+    Task(TaskCommand),
+    /// Run tasks through their workflow
+    #[command(subcommand)]
+    Flow(FlowCommand),
+    /// Have the planner agent split a request into tasks
+    Plan { request: String },
+    /// Council retrospective on token use: writes .harness/retros/<date>.md
+    Retro {
+        /// Only runs on or after this date (YYYY-MM-DD)
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Aggregate runs/dispatches.jsonl
     Stats {
         #[arg(long, value_enum, default_value = "model")]
@@ -84,6 +98,56 @@ enum AgentCommand {
     },
     /// List agents
     List,
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Add a task in state todo
+    Add {
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long, default_value = "tdd")]
+        workflow: String,
+    },
+    /// List tasks
+    List {
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Print a task file
+    Show { id: String },
+    /// Move a task to a state
+    Move {
+        id: String,
+        state: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Delete a task
+    Rm { id: String },
+    /// Approve a task waiting in a human state
+    Approve {
+        id: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Send a task waiting in a human state back
+    Reject {
+        id: String,
+        #[arg(long)]
+        note: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum FlowCommand {
+    /// Run one task, or every unfinished task with --all
+    Run {
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -135,6 +199,22 @@ fn main() -> Result<()> {
             SkillCommand::New { name, description } => commands::skill_new(&name, &description),
             SkillCommand::List => commands::skill_list(),
         },
+        Some(Command::Task(c)) => match c {
+            TaskCommand::Add {
+                title,
+                body,
+                workflow,
+            } => commands::task_add(&title, &body, &workflow),
+            TaskCommand::List { state } => commands::task_list(state.as_deref()),
+            TaskCommand::Show { id } => commands::task_show(&id),
+            TaskCommand::Move { id, state, note } => commands::task_move(&id, &state, &note),
+            TaskCommand::Rm { id } => commands::task_rm(&id),
+            TaskCommand::Approve { id, note } => commands::task_approve(&id, &note),
+            TaskCommand::Reject { id, note } => commands::task_reject(&id, &note),
+        },
+        Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
+        Some(Command::Plan { request }) => commands::plan(&request),
+        Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
     }
 }

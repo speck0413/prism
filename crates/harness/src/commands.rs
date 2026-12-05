@@ -2,11 +2,12 @@
 
 use anyhow::{bail, Context, Result};
 use harness_core::claude::{self, Setup};
+use harness_core::dispatch::{dispatch, Call};
 use harness_core::engine::{self, Meta, TurnRequest};
 use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::Event;
 use harness_core::workspace::Workspace;
-use harness_core::{agents, init as core_init, mcp, skills};
+use harness_core::{agents, council, flow, init as core_init, mcp, skills, tasks, workflow};
 use std::process::Command;
 
 const ELIDED: &str = "<elided>";
@@ -183,6 +184,122 @@ pub fn skill_list() -> Result<()> {
     for s in skills::list(&workspace()?)? {
         println!("{}\t{}", s.name, s.description);
     }
+    Ok(())
+}
+
+pub fn task_add(title: &str, body: &str, workflow: &str) -> Result<()> {
+    let t = tasks::add(&workspace()?, title, body, workflow)?;
+    println!("added task {:04}: {}", t.id, t.title);
+    Ok(())
+}
+
+pub fn task_list(state: Option<&str>) -> Result<()> {
+    for t in tasks::list(&workspace()?)? {
+        if state.is_none_or(|s| s == t.state) {
+            println!("{:04}\t{}\t{}", t.id, t.state, t.title);
+        }
+    }
+    Ok(())
+}
+
+pub fn task_show(id: &str) -> Result<()> {
+    print!(
+        "{}",
+        tasks::get(&workspace()?, tasks::parse_id(id)?)?.render()
+    );
+    Ok(())
+}
+
+pub fn task_move(id: &str, state: &str, note: &str) -> Result<()> {
+    let ws = workspace()?;
+    let id = tasks::parse_id(id)?;
+    let task = tasks::get(&ws, id)?;
+    let mut valid = vec![
+        tasks::TODO.to_string(),
+        tasks::BLOCKED.into(),
+        tasks::DONE.into(),
+    ];
+    if let Ok(wf) = workflow::load(&ws, &task.workflow) {
+        valid.extend(wf.states.into_iter().map(|s| s.id));
+    }
+    if !valid.iter().any(|v| v == state) {
+        bail!("unknown state {state:?}; use one of: {}", valid.join(", "));
+    }
+    tasks::set_state(&ws, id, state, note)?;
+    println!("task {id:04}: {} -> {state}", task.state);
+    Ok(())
+}
+
+pub fn task_rm(id: &str) -> Result<()> {
+    tasks::remove(&workspace()?, tasks::parse_id(id)?)?;
+    println!("removed task {id}");
+    Ok(())
+}
+
+pub fn task_approve(id: &str, note: &str) -> Result<()> {
+    let t = flow::approve(&workspace()?, tasks::parse_id(id)?, note)?;
+    println!("task {:04} is now {}", t.id, t.state);
+    Ok(())
+}
+
+pub fn task_reject(id: &str, note: &str) -> Result<()> {
+    let t = flow::reject(&workspace()?, tasks::parse_id(id)?, note)?;
+    println!("task {:04} is now {}", t.id, t.state);
+    Ok(())
+}
+
+pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let mut log = |line: &str| println!("{line}");
+    match (id, all) {
+        (Some(id), false) => {
+            flow::run_task(&ws, &setup, tasks::parse_id(id)?, &mut log)?;
+            Ok(())
+        }
+        (None, true) => flow::run_all(&ws, &setup, &mut log),
+        _ => bail!("give a task id or --all"),
+    }
+}
+
+pub fn plan(request: &str) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let planner = agents::list(&ws)?
+        .into_iter()
+        .find(|a| a.name == "planner")
+        .context("no .harness/agents/planner.md; run `harness init`")?;
+    // The planner calls `harness task add`; make sure that resolves to this binary.
+    if let Some(dir) = std::env::current_exe()?.parent() {
+        let mut paths = vec![dir.to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::set_var("PATH", std::env::join_paths(paths)?);
+    }
+    let call = Call {
+        prompt: format!("{}\n\nRequest: {request}\n", planner.prompt),
+        meta: Meta {
+            agent: Some(planner.name.clone()),
+            ..Meta::default()
+        },
+        agent: Some(planner),
+        extra_allow: vec!["Bash(harness task add:*)".into()],
+        ..Call::default()
+    };
+    let out = dispatch(&ws, &setup, call)?;
+    if let Some(e) = out.error {
+        bail!(e);
+    }
+    println!("{}", out.text.trim());
+    task_list(Some(tasks::TODO))
+}
+
+pub fn retro(since: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let path = council::retro(&ws, &setup, since, &mut |l| println!("{l}"))?;
+    println!("wrote {}", path.display());
     Ok(())
 }
 
