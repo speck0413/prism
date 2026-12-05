@@ -108,6 +108,9 @@ pub enum Cmd {
     ToggleSidebar,
     ToggleTheme,
     ToggleModels,
+    ToggleDetails,
+    /// Go to the first task that waits for the person.
+    Review,
     ReloadAll,
     AddTask,
     Task(Act),
@@ -129,6 +132,48 @@ pub(super) enum Hit {
 pub(super) struct Palette {
     pub input: Input,
     pub sel: usize,
+}
+
+/// A line of the Ctrl+K search: a command or a task.
+pub(super) enum PItem {
+    Cmd(&'static super::commands::CmdDef),
+    Task(u32, String),
+}
+
+pub(super) enum Target {
+    Cmd(Cmd),
+    Task(u32),
+}
+
+impl PItem {
+    pub fn label(&self) -> &str {
+        match self {
+            PItem::Cmd(d) => d.label,
+            PItem::Task(_, l) => l,
+        }
+    }
+
+    /// The dim left column: where the command lives.
+    pub fn group(&self) -> &'static str {
+        match self {
+            PItem::Cmd(d) => d.ribbon.title(),
+            PItem::Task(..) => "Task",
+        }
+    }
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            PItem::Cmd(d) => d.key,
+            PItem::Task(..) => "",
+        }
+    }
+
+    fn target(&self) -> Target {
+        match self {
+            PItem::Cmd(d) => Target::Cmd(d.cmd),
+            PItem::Task(id, _) => Target::Task(*id),
+        }
+    }
 }
 
 /// The lists of the Setup view.
@@ -203,6 +248,8 @@ pub struct App {
     pub(super) panel_focus: bool,
     pub(super) logs_up: usize,
     pub(super) history_up: usize,
+    /// Raw details (ids, prompts, tokens, formulas) shown beside the plain words.
+    pub(super) details: bool,
     pub(super) palette: Option<Palette>,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) frame_no: usize,
@@ -240,6 +287,7 @@ impl App {
             panel_focus: false,
             logs_up: 0,
             history_up: 0,
+            details: false,
             palette: None,
             hits: Vec::new(),
             frame_no: 0,
@@ -353,6 +401,9 @@ impl App {
             Msg::SessionEnded { gen } => self.chat_ended(gen),
             Msg::Ws(e) => self.on_ws(e),
             Msg::Auth(r) => {
+                if self.signed_in == Some(false) && r == Some(true) {
+                    self.set_flash("✓ You're signed in", false);
+                }
                 self.auth_checked = true;
                 self.signed_in = r;
                 self.dash.refresh(&self.registry, &self.ws, r);
@@ -437,19 +488,19 @@ impl App {
         match self.rl.reload(items) {
             Ok(report) => {
                 for c in &report.changes {
-                    self.chat_note(format!("reloaded {}: {}", c.item.name(), c.summary));
+                    self.chat_log(format!("reloaded {}: {}", c.item.name(), c.summary));
                 }
                 for w in &report.warnings {
-                    self.chat_note(format!("warning: {w}"));
+                    self.chat_log(format!("warning: {w}"));
                 }
                 if report.changes.is_empty() {
-                    self.chat_note("nothing changed".to_string());
+                    self.chat_log("nothing changed".to_string());
                 }
                 for i in items {
                     self.pending_reload.remove(i.name());
                 }
                 if report.restart {
-                    self.chat_note(format!(
+                    self.chat_log(format!(
                         "restarting the session ({} changed): it resumes with the new settings, which costs one uncached turn",
                         report.reasons.join(", ")
                     ));
@@ -459,15 +510,15 @@ impl App {
                 self.setup.refresh(&self.ws, &self.rl);
                 let n = report.changes.len();
                 self.set_flash(
-                    if n == 0 {
-                        "reloaded: nothing changed".to_string()
-                    } else {
-                        format!("reloaded {n} item(s)")
+                    match n {
+                        0 => "Nothing had changed.".to_string(),
+                        1 => "Reloaded 1 setting.".to_string(),
+                        n => format!("Reloaded {n} settings."),
                     },
                     false,
                 );
             }
-            Err(e) => self.set_flash(format!("error: {e:#}"), true),
+            Err(e) => self.set_flash(format!("Could not reload: {e:#}"), true),
         }
     }
 
@@ -509,6 +560,7 @@ impl App {
                 KeyCode::Char('k') => return self.open_palette(),
                 KeyCode::Char('b') => return self.run_cmd(Cmd::ToggleSidebar),
                 KeyCode::Char('t') => return self.run_cmd(Cmd::ToggleTheme),
+                KeyCode::Char('d') => return self.run_cmd(Cmd::ToggleDetails),
                 _ => {}
             }
         }
@@ -523,15 +575,8 @@ impl App {
                     _ => {}
                 }
             }
-            let plain = !k
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            let nothing_typed = self.view != View::Chat || self.chat.input.is_empty();
-            if plain
-                && nothing_typed
-                && self.signed_in == Some(false)
-                && matches!(k.code, KeyCode::Char('S' | 's'))
-            {
+            // Ctrl+S, never a bare letter: the composer may have the focus.
+            if ctrl && self.signed_in == Some(false) && k.code == KeyCode::Char('s') {
                 self.effect = Some(Effect::SignIn);
                 return;
             }
@@ -624,6 +669,8 @@ impl App {
             Cmd::ToggleSidebar => self.sidebar = !self.sidebar,
             Cmd::ToggleTheme => self.theme.toggle_mode(),
             Cmd::ToggleModels => self.setup_toggle_models(),
+            Cmd::ToggleDetails => self.details = !self.details,
+            Cmd::Review => self.review_waiting(),
             Cmd::ReloadAll => self.reload(&Item::ALL),
             Cmd::AddTask => {
                 self.switch(View::Board);
@@ -633,7 +680,7 @@ impl App {
                 self.switch(View::Board);
                 match self.board_selected() {
                     Some(id) => self.run_act(act, id),
-                    None => self.set_flash("Select a task first", true),
+                    None => self.set_flash("Select a task first.", true),
                 }
             }
             Cmd::Section(s) => {
@@ -680,12 +727,12 @@ impl App {
         });
     }
 
-    /// The commands the palette lists for `query`: every command of the registry whose label
-    /// contains it, models-only entries hidden while models are.
-    pub(super) fn palette_items(&self, query: &str) -> Vec<&'static super::commands::CmdDef> {
+    /// What the palette lists for `query`: every command of the registry whose label contains
+    /// it (models-only entries hidden while models are), then the tasks.
+    pub(super) fn palette_items(&self, query: &str) -> Vec<PItem> {
         let q = query.to_lowercase();
         let mut seen: Vec<Cmd> = Vec::new();
-        super::commands::CMDS
+        let mut out: Vec<PItem> = super::commands::CMDS
             .iter()
             .filter(|d| self.cmd_available(d.cmd))
             .filter(|d| q.is_empty() || d.label.to_lowercase().contains(&q))
@@ -694,7 +741,34 @@ impl App {
                 seen.push(d.cmd);
                 fresh
             })
-            .collect()
+            .map(PItem::Cmd)
+            .collect();
+        if let Some(b) = self.board.snapshot() {
+            for c in &b.cards {
+                let label = format!("{} {}", super::words::task_ref(c.id), c.title);
+                if q.is_empty() || label.to_lowercase().contains(&q) {
+                    out.push(PItem::Task(c.id, label));
+                }
+            }
+        }
+        out
+    }
+
+    /// Jump to the first task that waits for the person (F9, from every view).
+    pub(super) fn review_waiting(&mut self) {
+        let first = self.board.snapshot().and_then(|b| {
+            b.cards
+                .iter()
+                .find(|c| c.waiting_for_human && c.status != harness_core::board::Status::Done)
+                .map(|c| c.id)
+        });
+        match first {
+            Some(id) => {
+                self.switch(View::Board);
+                self.board_select(id);
+            }
+            None => self.set_flash("Nothing is waiting for you.", false),
+        }
     }
 
     pub(super) fn cmd_available(&self, c: Cmd) -> bool {
@@ -711,7 +785,7 @@ impl App {
         let items = self.palette_items(&q);
         let n = items.len();
         let sel = self.palette.as_ref().map_or(0, |p| p.sel);
-        let chosen = items.get(sel).map(|d| d.cmd);
+        let chosen = items.get(sel).map(PItem::target);
         let Some(p) = &mut self.palette else {
             return;
         };
@@ -721,8 +795,13 @@ impl App {
             KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
             KeyCode::Enter => {
                 self.palette = None;
-                if let Some(c) = chosen {
-                    self.run_cmd(c);
+                match chosen {
+                    Some(Target::Cmd(c)) => self.run_cmd(c),
+                    Some(Target::Task(id)) => {
+                        self.switch(View::Board);
+                        self.board_select(id);
+                    }
+                    None => {}
                 }
             }
             _ => {
@@ -790,6 +869,7 @@ fn global_cmd(k: KeyEvent, bare_digits: bool) -> Option<Cmd> {
         KeyCode::F(6) => Some(Cmd::ShowPanel(Panel::Context)),
         KeyCode::F(7) => Some(Cmd::ShowPanel(Panel::Logs)),
         KeyCode::F(8) => Some(Cmd::ShowPanel(Panel::History)),
+        KeyCode::F(9) => Some(Cmd::Review),
         KeyCode::F(12) => Some(Cmd::TogglePanel),
         KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::ALT) => by_digit(c),
         KeyCode::Char(c) if bare_digits && k.modifiers.is_empty() => by_digit(c),

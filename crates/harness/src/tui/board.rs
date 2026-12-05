@@ -5,12 +5,13 @@
 use super::app::App;
 use super::theme::{Look, Theme, Tok};
 use super::widgets::{centered, contains, pad, trunc, wrap, Input};
-use super::words::{kind_word, plain_state, task_ref};
+use super::words::{clock_iso, count, kind_word, money, plain_state, task_ref};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use harness_core::board::{self, Board, Card, Status};
 use harness_core::conversation::{self, Turn};
 use harness_core::ext::Extensions;
 use harness_core::thread::{self, Delivery, Entry, Kind};
+use harness_core::words as plain;
 use harness_core::workspace::Workspace;
 use harness_core::{actions, tasks};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -277,6 +278,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.board.go(0, -1),
             KeyCode::Down | KeyCode::Char('j') => self.board.go(0, 1),
             KeyCode::Enter => self.open_menu(),
+            KeyCode::Char('d') => self.details = !self.details,
             KeyCode::Char('r') => self.board.refresh(&self.ws),
             _ => {}
         }
@@ -410,7 +412,40 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
+    /// Why `act` does not apply to task `id`, in a plain sentence; `None` when it does.
+    pub(super) fn act_block(&self, act: Act, id: u32) -> Option<&'static str> {
+        let card = self
+            .board
+            .board
+            .as_ref()
+            .and_then(|b| b.cards.iter().find(|c| c.id == id))?;
+        let waiting = card.waiting_for_human && card.status != Status::Done;
+        match act {
+            Act::Approve | Act::Reject if !waiting => {
+                Some("Approve and Reject are for tasks that wait for you.")
+            }
+            Act::Retry if card.status != Status::Failed => {
+                Some("Retry is for tasks that failed or are blocked.")
+            }
+            Act::RunNow if card.status != Status::Queued => {
+                Some("Run now starts a task that is queued.")
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the ribbon and the menu show `act` as available for the selected task.
+    pub(super) fn act_enabled(&self, act: Act) -> bool {
+        match self.board.selected() {
+            Some(id) => self.act_block(act, id).is_none(),
+            None => false,
+        }
+    }
+
     pub(super) fn run_act(&mut self, act: Act, id: u32) {
+        if let Some(why) = self.act_block(act, id) {
+            return self.set_flash(why, true);
+        }
         let result: anyhow::Result<()> = (|| {
             match act {
                 Act::Conversation => {
@@ -437,40 +472,45 @@ impl App {
                 Act::Approve => {
                     let t = actions::approve(&self.ws, &self.ext(), id, "")?;
                     self.set_flash(
-                        format!("{} approved: now {}", task_ref(id), plain_state(&t.state)),
+                        format!(
+                            "{} approved. Next: {}.",
+                            task_ref(id),
+                            plain_state(&t.state)
+                        ),
                         false,
                     );
                 }
                 Act::Retry => {
                     let t = actions::retry(&self.ws, &self.ext(), id, "")?;
                     self.set_flash(
-                        format!("{} retried: now {}", task_ref(id), plain_state(&t.state)),
+                        format!(
+                            "{} is trying again: {}.",
+                            task_ref(id),
+                            plain_state(&t.state)
+                        ),
                         false,
                     );
                 }
                 Act::RunNow => {
-                    let log = actions::run_now(&self.ws, &actions::harness_exe(), id)?;
-                    self.set_flash(
-                        format!("{} is running; log {}", task_ref(id), log.display()),
-                        false,
-                    );
+                    actions::run_now(&self.ws, &actions::harness_exe(), id)?;
+                    self.set_flash(format!("{} is running.", task_ref(id)), false);
                 }
                 Act::CheckLog => match check_log(&self.ws, id) {
                     Some(path) => {
                         let text = std::fs::read_to_string(&path)?;
                         self.board.overlay = Some(Overlay::Text {
-                            title: format!("Check log of {}: {}", task_ref(id), path.display()),
+                            title: format!("Check log of {}", self.task_label(id)),
                             lines: text.lines().map(String::from).collect(),
                             up: 0,
                         });
                     }
-                    None => self.set_flash(format!("no check log for {} yet", task_ref(id)), true),
+                    None => self.set_flash(format!("{} has no check log yet.", task_ref(id)), true),
                 },
             }
             Ok(())
         })();
         if let Err(e) = result {
-            self.set_flash(format!("error: {e:#}"), true);
+            self.set_flash(format!("{e:#}"), true);
         }
         self.board.refresh(&self.ws);
     }
@@ -488,23 +528,24 @@ impl App {
         let ext = self.ext();
         let r: anyhow::Result<String> = match kind {
             PromptKind::Feedback => actions::note(&self.ws, id, text).map(|d| match d {
-                Delivery::Session(s) => {
-                    format!("{}: feedback delivered to live session {s}", task_ref(id))
-                }
-                Delivery::Pending => {
-                    format!("{}: feedback queued for the next run", task_ref(id))
-                }
+                Delivery::Session(_) => "Feedback sent. Claude has it now.".to_string(),
+                Delivery::Pending => "Feedback saved. Claude reads it next run.".to_string(),
             }),
             PromptKind::Add => tasks::add(&self.ws, text, "", "standard")
-                .map(|t| format!("added {} {}", task_ref(t.id), t.title)),
+                .map(|t| format!("Added {} {}.", task_ref(t.id), t.title)),
             PromptKind::Move => actions::move_to(&self.ws, &ext, id, &self.state_id(text), "")
-                .map(|t| format!("{} moved to {}", task_ref(id), plain_state(&t.state))),
-            PromptKind::Reject => actions::reject(&self.ws, &ext, id, text)
-                .map(|t| format!("{} rejected: now {}", task_ref(id), plain_state(&t.state))),
+                .map(|t| format!("{} moved to {}.", task_ref(id), plain_state(&t.state))),
+            PromptKind::Reject => actions::reject(&self.ws, &ext, id, text).map(|t| {
+                format!(
+                    "{} sent back. Next: {}.",
+                    task_ref(id),
+                    plain_state(&t.state)
+                )
+            }),
         };
         match r {
             Ok(m) => self.set_flash(m, false),
-            Err(e) => self.set_flash(format!("error: {e:#}"), true),
+            Err(e) => self.set_flash(format!("{e:#}"), true),
         }
         self.board.overlay = None;
         self.board.refresh(&self.ws);
@@ -544,6 +585,7 @@ impl App {
         }
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => self.board.overlay = None,
+            KeyCode::Char('d') => self.details = !self.details,
             KeyCode::PageUp => self.overlay_scroll(10),
             KeyCode::PageDown => self.overlay_scroll(-10),
             KeyCode::Up => match &mut self.board.overlay {
@@ -588,6 +630,7 @@ impl App {
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
         let body = rows[0];
         let show_models = self.rl.setup.config.show_models();
+        let details = self.details;
         let b = &mut self.board;
         let Some(board) = b.board.clone() else {
             let msg = b.error.clone().unwrap_or_else(|| "loading…".into());
@@ -662,7 +705,7 @@ impl App {
             let avail = body.height.saturating_sub(1);
             let heights: Vec<u16> = cards
                 .iter()
-                .map(|c| card_lines(c, w as usize, false, show_models, &th).len() as u16)
+                .map(|c| card_lines(c, w as usize, false, show_models, details, &th).len() as u16)
                 .collect();
             // Scroll so that the selected card is the last one that has to fit.
             let mut skip = 0;
@@ -683,7 +726,7 @@ impl App {
                 }
                 let selected = here && b.cur_id == Some(card.id);
                 let r = Rect::new(x, y, w, *h);
-                let lines = card_lines(card, w as usize, selected, show_models, &th);
+                let lines = card_lines(card, w as usize, selected, show_models, details, &th);
                 let style = if selected {
                     Style::default().bg(th.c(Tok::Selected))
                 } else {
@@ -704,11 +747,20 @@ impl App {
                 x += 1;
             }
         }
-        let help = format!(
-            " ←→ column  ↑↓ task  Enter or right-click: menu  r refresh · columns {}-{} of {n}",
-            b.offset + 1,
-            last + 1
-        );
+        let (offset, shown_last) = (b.offset, last);
+        let reason = self
+            .board
+            .menu
+            .as_ref()
+            .and_then(|m| self.act_block(MENU[m.sel].1, m.task));
+        let help = match reason {
+            Some(why) => format!(" {why}"),
+            None => format!(
+                " ←→ column  ↑↓ task  Enter or right-click: menu  d details · columns {}-{} of {n}",
+                offset + 1,
+                shown_last + 1
+            ),
+        };
         f.render_widget(Paragraph::new(help).style(th.dim()), rows[1]);
         self.draw_menu(f, body);
     }
@@ -719,6 +771,10 @@ impl App {
             return;
         };
         let title = self.task_label(task);
+        let enabled: Vec<bool> = MENU
+            .iter()
+            .map(|(_, a)| self.act_block(*a, task).is_none())
+            .collect();
         let Some(m) = &mut self.board.menu else {
             return;
         };
@@ -735,7 +791,11 @@ impl App {
         m.items.clear();
         for (i, (label, _)) in MENU.iter().enumerate() {
             let r = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
-            let style = if i == m.sel { th.selected() } else { th.text() };
+            let style = match (i == m.sel, enabled[i]) {
+                (true, _) => th.selected(),
+                (false, true) => th.text(),
+                (false, false) => th.dim(),
+            };
             f.render_widget(Paragraph::new(format!(" {label}")).style(style), r);
             m.items.push(r);
         }
@@ -744,6 +804,7 @@ impl App {
     fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
         let th = self.theme;
         let show_models = self.rl.setup.config.show_models();
+        let details = self.details;
         let label_of = |id: u32, app: &App| app.task_label(id);
         let prompt_title = match &self.board.overlay {
             Some(Overlay::Prompt { kind, task, .. }) => Some(match kind {
@@ -807,38 +868,52 @@ impl App {
                 let mut header_at = Vec::new();
                 for (i, t) in turns.iter().enumerate() {
                     header_at.push(lines.len());
-                    lines.extend(turn_lines(t, open[i], i == *sel, w, show_models, &th));
+                    lines.extend(turn_lines(
+                        t,
+                        open[i],
+                        i == *sel,
+                        w,
+                        show_models,
+                        details,
+                        &th,
+                    ));
                 }
                 if turns.is_empty() {
-                    lines.push(Line::styled(" no dispatches yet for this task", th.dim()));
+                    lines.push(Line::styled(
+                        " Nothing has run for this task yet.",
+                        th.dim(),
+                    ));
                 }
                 let top = header_at.get(*sel).copied().unwrap_or(0) + *scroll;
                 let h = area.height.saturating_sub(3) as usize;
                 let top = top.min(lines.len().saturating_sub(h.min(lines.len())));
                 let shown: Vec<Line> = lines.into_iter().skip(top).take(h).collect();
                 (
-                    format!("Conversation of {conv_label} ({} turns)", turns.len()),
+                    format!(
+                        "Conversation · {conv_label} · {}",
+                        count(turns.len(), "step", "steps")
+                    ),
                     shown,
-                    "↑↓ turn  Enter collapse/expand  PgUp/PgDn scroll  Esc back",
+                    "↑↓ step  Enter open or close  d details  PgUp/PgDn scroll  Esc back",
                 )
             }
             Overlay::Thread { entries, up, .. } => {
-                let all = thread_lines(entries, w, &th);
+                let all = thread_lines(entries, w, &th, details);
                 let h = area.height.saturating_sub(3) as usize;
                 *up = (*up).min(all.len().saturating_sub(h));
                 let end = all.len() - *up;
                 let start = end.saturating_sub(h);
                 (
                     format!(
-                        "Status and history of {conv_label} ({})",
+                        "Status and history · {conv_label} ({})",
                         if *up == 0 {
-                            "following"
+                            "live"
                         } else {
-                            "paused; End follows"
+                            "paused; End goes live"
                         }
                     ),
                     all[start..end].to_vec(),
-                    "↑↓ PgUp/PgDn scroll  End follow  Esc back",
+                    "↑↓ PgUp/PgDn scroll  End live  d details  Esc back",
                 )
             }
             Overlay::Text { title, lines, up } => {
@@ -881,20 +956,19 @@ impl App {
     }
 }
 
-/// What happened to the card's model and review on the way, one short mark each: an escalation
-/// (`↑sonnet`, or `↑ escalated` while models are hidden) and the floor audit's raise
-/// (`audit:full`).
-fn marks(c: &Card, show_models: bool) -> Vec<String> {
+/// What happened on the way, in plain words: a stronger model was used (and which, while model
+/// choices are shown), and the extra review the floor audit asked for (details only).
+fn marks(c: &Card, show_models: bool, details: bool) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(to) = &c.escalated_to {
         out.push(if show_models {
-            format!("↑{to}")
+            format!("↑ Stronger model ({to})")
         } else {
-            "↑ escalated".to_string()
+            "↑ Stronger model".to_string()
         });
     }
-    if let Some(r) = &c.review_raised_to {
-        out.push(format!("audit:{r}"));
+    if c.review_raised_to.is_some() && details {
+        out.push("Extra review".to_string());
     }
     out
 }
@@ -906,6 +980,7 @@ fn card_lines(
     w: usize,
     selected: bool,
     show_models: bool,
+    details: bool,
     th: &Theme,
 ) -> Vec<Line<'static>> {
     let look = card_look(c);
@@ -936,7 +1011,7 @@ fn card_lines(
     // The step is the plain word of what it is doing; Needs you adds the reason.
     let word = match look {
         Look::Running => plain_state(&c.state),
-        Look::NeedsYou => format!("{} · {}", status_word(c), plain_state(&c.state)),
+        Look::NeedsYou => format!("{}: approval", status_word(c)),
         _ => status_word(c).to_string(),
     };
     let status = trunc(&format!("  {} {}", look.glyph(), word), w);
@@ -947,21 +1022,21 @@ fn card_lines(
             bg(th.bold(look.tok())),
         )),
     ];
-    let mut facts: Vec<(String, Tok)> = marks(c, show_models)
+    let mut facts: Vec<(String, Tok)> = marks(c, show_models, details)
         .into_iter()
         .map(|m| (m, Tok::Usage))
         .collect();
-    if let (Some(a), true) = (&c.agent, facts.is_empty()) {
-        facts.push((a.clone(), Tok::Secondary));
+    if let (Some(a), true) = (&c.agent, details) {
+        facts.push((plain::actor(a).to_string(), Tok::Secondary));
     }
     if let (Some(m), true) = (&c.model, show_models) {
         facts.push((m.clone(), Tok::Secondary));
     }
-    if c.attempt > 0 {
-        facts.push((format!("try {}", c.attempt), Tok::Secondary));
+    if c.attempt > 1 {
+        facts.push((format!("Attempt {}", c.attempt), Tok::Secondary));
     }
     if c.cost_usd > 0.0 {
-        facts.push((format!("${:.2}", c.cost_usd), Tok::Secondary));
+        facts.push((money(c.cost_usd), Tok::Secondary));
     }
     if !facts.is_empty() {
         let mut spans = vec![Span::styled("  ", bg(th.dim()))];
@@ -992,29 +1067,36 @@ fn turn_lines(
     selected: bool,
     w: usize,
     show_models: bool,
+    details: bool,
     th: &Theme,
 ) -> Vec<Line<'static>> {
-    let head = format!(
-        " {} {}{} · {}{} · ${:.2} · {} in / {} out · {} tool call(s){}",
+    let step = t.state.as_deref().map_or("Step".to_string(), plain_state);
+    let mut head = format!(
+        " {} {}{} · {}{}",
         if open { "▾" } else { "▸" },
-        t.state.as_deref().map_or("-".into(), plain_state),
-        if t.attempt > 0 {
-            format!(" #{}", t.attempt)
+        step,
+        if t.attempt > 1 {
+            format!(" (attempt {})", t.attempt)
         } else {
             String::new()
         },
-        t.agent.clone().unwrap_or_else(|| "-".into()),
-        if show_models {
-            format!(" · {}", t.model)
-        } else {
-            String::new()
-        },
-        t.cost_usd,
-        t.input_tokens,
-        t.output_tokens,
-        t.tools.len(),
-        if t.is_error { " · ERROR" } else { "" }
+        money(t.cost_usd),
+        if t.is_error { " · Failed" } else { "" }
     );
+    if details {
+        head.push_str(&format!(
+            " · {} · {}{} in / {} out · {}",
+            plain::actor(t.agent.as_deref().unwrap_or("-")),
+            if show_models {
+                format!("{} · ", t.model)
+            } else {
+                String::new()
+            },
+            t.input_tokens,
+            t.output_tokens,
+            count(t.tools.len(), "tool call", "tool calls")
+        ));
+    }
     let mut style = th.bold(if t.is_error { Tok::Error } else { Tok::Text });
     if selected {
         style = style.bg(th.c(Tok::Selected));
@@ -1023,32 +1105,54 @@ fn turn_lines(
     if open {
         let dim = th.dim();
         let mut push = |label: &str, text: &str, max: usize| {
-            let lines = wrap(text, w.saturating_sub(7).max(1));
+            let lines = wrap(text, w.saturating_sub(10).max(1));
             for (i, l) in lines.iter().take(max).enumerate() {
                 let tag = if i == 0 { label } else { "" };
                 out.push(Line::from(vec![
-                    Span::styled(format!("   {tag:<4} "), dim),
+                    Span::styled(format!("   {tag:<6} "), dim),
                     Span::styled(l.clone(), th.text()),
                 ]));
             }
             if lines.len() > max {
-                out.push(Line::from(Span::styled("        …", dim)));
+                out.push(Line::from(Span::styled("          …", dim)));
             }
         };
-        push("user", &t.user, 6);
-        push("ai", &t.assistant, 40);
-        for c in &t.tools {
-            let res = c.result_preview.clone().unwrap_or_default();
+        if details {
+            push("Prompt", &t.user, 6);
+            push("Reply", &t.assistant, 40);
+        } else {
+            let reply: Vec<&str> = t
+                .assistant
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("SIGNAL:"))
+                .collect();
+            let reply = reply.join("\n");
+            let reply = reply.trim();
+            let done = t.assistant.contains("SIGNAL: done");
+            let fallback = if done { "Finished." } else { "(no message)" };
             push(
-                "tool",
-                &format!(
-                    "[{}] {} → {}",
-                    c.name,
-                    trunc(&c.input, 120),
-                    trunc(&res, 120)
-                ),
-                3,
+                "Claude",
+                if reply.is_empty() { fallback } else { reply },
+                40,
             );
+        }
+        if !t.tools.is_empty() {
+            push("Tools", &count(t.tools.len(), "tool call", "tool calls"), 1);
+        }
+        if details {
+            for c in &t.tools {
+                let res = c.result_preview.clone().unwrap_or_default();
+                push(
+                    "Tool",
+                    &format!(
+                        "[{}] {} → {}",
+                        c.name,
+                        trunc(&c.input, 120),
+                        trunc(&res, 120)
+                    ),
+                    3,
+                );
+            }
         }
     }
     out
@@ -1069,13 +1173,15 @@ fn plainify(text: &str) -> String {
         .join(" ")
 }
 
-pub(super) fn thread_lines(entries: &[Entry], w: usize, th: &Theme) -> Vec<Line<'static>> {
+pub(super) fn thread_lines(
+    entries: &[Entry],
+    w: usize,
+    th: &Theme,
+    details: bool,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for e in entries {
-        let time =
-            e.ts.split('T')
-                .nth(1)
-                .map_or(e.ts.as_str(), |t| t.get(..8).unwrap_or(t));
+        let time = clock_iso(&e.ts);
         let passed = e.refs.get("passed").and_then(|p| p.as_bool());
         let tok = match e.kind {
             Kind::HumanNote => Tok::Accent,
@@ -1085,20 +1191,44 @@ pub(super) fn thread_lines(entries: &[Entry], w: usize, th: &Theme) -> Vec<Line<
             Kind::Signal if e.ref_str("signal") == Some("done") => Tok::Ok,
             Kind::Signal => Tok::Error,
             Kind::Transition => Tok::Accent,
-            Kind::AttemptStarted => Tok::NeedsYou,
+            Kind::AttemptStarted => Tok::Running,
             _ => Tok::Secondary,
         };
-        out.push(Line::from(vec![
-            Span::styled(format!(" {time} "), th.dim()),
-            Span::styled(e.from.to_string(), th.bold(tok)),
-            Span::styled(format!("  {}", kind_word(e.kind)), th.dim()),
-        ]));
+        let who = plain::actor(&e.from);
+        let mut head = vec![Span::styled(format!(" {time} "), th.dim())];
+        if e.kind == Kind::HumanNote {
+            head.push(Span::styled(format!("{who} left a note"), th.bold(tok)));
+        } else {
+            head.push(Span::styled(who.to_string(), th.bold(tok)));
+            head.push(Span::styled(format!("  {}", kind_word(e.kind)), th.dim()));
+        }
+        if details {
+            head.push(Span::styled(
+                format!("  [{} · {:?}]", e.from, e.kind),
+                th.dim(),
+            ));
+        }
+        out.push(Line::from(head));
         // A move names its steps in plain words instead of the state ids.
         let mut text = if e.kind == Kind::HumanNote {
             e.text.clone()
         } else {
             plainify(&e.text)
         };
+        if e.kind == Kind::Signal && !details {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("SIGNAL:"))
+                .collect();
+            text = kept.join(" ");
+            if text.trim().is_empty() {
+                text = if e.ref_str("signal") == Some("done") {
+                    "Finished.".to_string()
+                } else {
+                    "Could not finish.".to_string()
+                };
+            }
+        }
         if e.kind == Kind::Transition {
             if let (Some(from), Some(to)) = (e.ref_str("from"), e.ref_str("to")) {
                 let moved = format!("{} → {}", plain_state(from), plain_state(to));
@@ -1116,7 +1246,7 @@ pub(super) fn thread_lines(entries: &[Entry], w: usize, th: &Theme) -> Vec<Line<
         }
     }
     if out.is_empty() {
-        out.push(Line::styled(" no entries yet", th.dim()));
+        out.push(Line::styled(" Nothing has happened yet.", th.dim()));
     }
     out
 }

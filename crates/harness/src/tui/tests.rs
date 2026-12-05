@@ -280,6 +280,7 @@ impl T {
         self.key(KeyCode::F(5));
         self.app.select_section(Section::Options);
         self.assert_frame("Show model choices (advanced): off");
+        self.key(KeyCode::Down);
         self.key(KeyCode::Enter);
         self.assert_frame("Show model choices (advanced): on");
     }
@@ -344,16 +345,17 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     let mut t = T::new();
     t.wait("sign-in check", |a| a.auth_known());
     // Models are hidden by default: the status line says only "auto".
-    let frame = t.assert_frame("model auto");
+    let frame = t.assert_frame("Auto  $0.00");
     assert!(!frame.contains("claude-"), "{frame}");
-    assert!(frame.contains("signed in"), "{frame}");
+    assert!(frame.contains("Signed in"), "{frame}");
     // The first message goes to the router (the first one-shot call), which picks haiku.
     std::fs::write(t.path("t/reply.1"), "MODEL: haiku").unwrap();
 
     t.type_text("slow");
     t.key(KeyCode::Enter);
-    let frame = t.wait_frame("Bash");
+    let frame = t.wait_frame("Command  Running");
     assert!(frame.contains("slow"), "{frame}");
+    assert!(frame.contains("You "), "speaker labels\n{frame}");
     assert!(
         !frame.contains("\"command\""),
         "tool calls start collapsed\n{frame}"
@@ -362,13 +364,14 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     // Typing is possible while the agent works; the message is queued.
     t.type_text("second");
     t.key(KeyCode::Enter);
-    let frame = t.assert_frame("[queued]");
+    let frame = t.assert_frame("Queued – read at the next step");
     assert!(frame.contains("second"), "{frame}");
     t.shot("chat-queued");
 
     // The agent answers both in one turn, so the tag goes away.
     let frame = t.wait_frame("handled slow and second");
-    assert!(!frame.contains("[queued]"), "{frame}");
+    assert!(!frame.contains("Queued – read"), "{frame}");
+    assert!(frame.contains("Claude "), "speaker label\n{frame}");
     let order = std::fs::read_to_string(t.path("t/order.log")).unwrap();
     assert_eq!(
         order.lines().collect::<Vec<_>>(),
@@ -378,9 +381,14 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     t.wait("the turn to end", |a| !a.chat_busy());
     let frame = t.assert_frame("$0.01");
     assert!(
-        frame.contains("ctx 1.0%"),
+        frame.contains("Context 1%"),
         "context percent of haiku's 200000 (the router picked haiku)\n{frame}"
     );
+    // The tool row closed with the turn; nothing still says it is running.
+    assert!(frame.contains("✓ Command  Done"), "{frame}");
+    assert!(!frame.contains("  Running"), "{frame}");
+    // The router's note is in the Logs panel, not in the chat.
+    assert!(!frame.contains("router"), "{frame}");
     t.shot("chat-answered");
     // With models shown, the status line names what the router picked.
     t.show_models();
@@ -389,11 +397,18 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
 
     // Enter on an empty input expands the selected tool call.
     t.key(KeyCode::Enter);
-    let frame = t.assert_frame("\"command\"");
+    let frame = t.assert_frame("Command: ");
     assert!(frame.contains("sleep"), "{frame}");
+    assert!(
+        !frame.contains("\"command\""),
+        "raw input is a detail\n{frame}"
+    );
     t.shot("chat-tool-expanded");
+    t.ctrl('d');
+    t.assert_frame("Raw input:");
+    t.ctrl('d');
     t.key(KeyCode::Enter);
-    t.assert_not_frame("\"command\"");
+    t.assert_not_frame("Command: ");
 }
 
 #[test]
@@ -401,21 +416,23 @@ fn esc_never_interrupts_and_ctrl_c_asks_first() {
     let mut t = T::new();
     t.type_text("slow");
     t.key(KeyCode::Enter);
-    t.wait_frame("Bash");
+    t.wait_frame("Command  Running");
     t.key(KeyCode::Esc);
     assert!(t.app.chat_busy(), "Esc must not interrupt");
-    t.assert_not_frame("[interrupted]");
+    t.assert_not_frame("Stopped. Changes");
 
     t.ctrl('c');
-    t.assert_frame("Interrupt the running turn? (y/n)");
+    t.assert_frame(
+        "Stop Claude? It stops now; changes made so far stay. (y = stop, n = keep going)",
+    );
     t.shot("chat-confirm-interrupt");
     t.key(KeyCode::Char('n'));
-    t.assert_not_frame("Interrupt the running turn?");
+    t.assert_not_frame("Stop Claude?");
     assert!(t.app.chat_busy());
 
     t.ctrl('c');
     t.key(KeyCode::Char('y'));
-    t.assert_frame("[interrupted]");
+    t.assert_frame("Stopped. Changes made so far stay.");
 }
 
 #[test]
@@ -423,25 +440,30 @@ fn slash_commands_remember_model_reload_and_unknown() {
     let mut t = T::new();
     t.type_text("/remember the build uses cargo");
     t.key(KeyCode::Enter);
-    t.assert_frame("remembered");
+    t.assert_frame("Remembered.");
     assert!(std::fs::read_to_string(t.ws.memory_path())
         .unwrap()
         .contains("the build uses cargo"));
     t.type_text("/model");
     t.key(KeyCode::Enter);
-    t.assert_frame("model: auto");
+    t.assert_frame("model: Auto");
     t.type_text("/model auto");
     t.key(KeyCode::Enter);
-    t.assert_frame("the router picks the model for your next message");
+    t.assert_frame("Auto: the next message picks its own model.");
     t.type_text("/reload");
     t.key(KeyCode::Enter);
+    // The reload summary is a message in the status bar; the details are in Logs, not the chat.
+    let frame = t.assert_frame("Reloaded 1 setting.");
+    assert!(!frame.contains("reloaded memory"), "{frame}");
+    t.key(KeyCode::F(7));
     t.assert_frame("reloaded memory");
+    t.key(KeyCode::Esc);
     t.type_text("/nonsense");
     t.key(KeyCode::Enter);
     t.assert_frame("unknown command /nonsense");
     t.type_text("/skill:nothing");
     t.key(KeyCode::Enter);
-    t.assert_frame("error:");
+    t.assert_frame("✗ ");
 }
 
 // ---------------------------------------------------------------- tabs
@@ -531,11 +553,27 @@ fn the_board_moves_a_card_live_when_a_flow_run_advances() {
     });
     run.join().unwrap();
     let frame = t.assert_frame("Needs you");
-    assert!(card_is_under(&mut t, "Approve", "#1"), "{frame}");
+    assert!(card_is_under(&mut t, "Waiting for you", "#1"), "{frame}");
     assert!(
-        frame.contains("! Needs you · Approve"),
+        frame.contains("! Needs you: approval"),
         "the reason\n{frame}"
     );
+    // The badge is sentence case: no shouting, no step id under the card.
+    assert!(frame.contains("! Approval"), "{frame}");
+    assert!(
+        !frame.contains("APPROVE") && !frame.contains("NEEDS YOU"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("tdd-red") && !frame.contains("implementer"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("1 task is waiting for your approval. Press F9 to review."),
+        "{frame}"
+    );
+    // The status bar's cost is what the cards and Runs say.
+    assert!(frame.contains("$0.03  │  Logs"), "{frame}");
     t.shot("board-after-run");
     // The marker is a glyph and a word, never only colour; its colour is red, like failed.
     let (x, y) = t.find("! Needs you");
@@ -577,7 +615,7 @@ fn right_click_menu_give_feedback_then_the_thread_shows_it() {
     t.assert_frame("Feedback for #1 Login");
     t.type_text("please use sqlite");
     t.key(KeyCode::Enter);
-    t.assert_frame("feedback queued for the next run");
+    t.assert_frame("Feedback saved. Claude reads it next run.");
     t.shot("board-feedback-queued");
 
     // Status & history is the thread as a message board and follows new entries live.
@@ -588,7 +626,12 @@ fn right_click_menu_give_feedback_then_the_thread_shows_it() {
         !frame.contains("human_note"),
         "kinds are plain words\n{frame}"
     );
-    assert!(frame.contains("owner"), "{frame}");
+    assert!(frame.contains("You left a note"), "{frame}");
+    assert!(
+        !frame.contains("owner") && !frame.contains("following"),
+        "{frame}"
+    );
+    assert!(frame.contains("live"), "{frame}");
     t.shot("board-thread");
     thread::add_note(&t.ws, id, "second thought: use postgres").unwrap();
     t.wait_frame("second thought: use postgres");
@@ -613,8 +656,7 @@ fn feedback_to_a_task_with_a_live_session_says_it_was_delivered() {
     t.click_last(MouseButton::Left, "Give feedback");
     t.type_text("check the edge case");
     t.key(KeyCode::Enter);
-    let frame = t.assert_frame("delivered to live session");
-    assert!(frame.contains(&sid), "{frame}");
+    t.assert_frame("Feedback sent. Claude has it now.");
     assert!(std::fs::read_to_string(paths.inbox())
         .unwrap()
         .contains("check the edge case"));
@@ -633,23 +675,44 @@ fn view_conversation_shows_collapsible_turns() {
     t.wait_frame("#1");
     t.key(KeyCode::Enter);
     t.click_last(MouseButton::Left, "View conversation");
-    let frame = t.assert_frame("Conversation of #1 Login");
+    let frame = t.assert_frame("Conversation · #1 Login · 3 steps");
     assert!(
         frame.contains("Writing tests")
             && frame.contains("Making it pass")
             && frame.contains("Reviewing"),
         "{frame}"
     );
-    assert!(!frame.contains("redteam"), "{frame}");
-    assert!(
-        !frame.contains("SIGNAL: done ok"),
-        "turns start collapsed\n{frame}"
-    );
+    for machinery in [
+        "redteam",
+        "tdd-red",
+        "implementer",
+        "red-team",
+        "SIGNAL",
+        "tool call(s)",
+    ] {
+        assert!(!frame.contains(machinery), "{machinery}\n{frame}");
+    }
+    assert!(frame.contains("Writing tests · $0.01"), "{frame}");
     t.key(KeyCode::Enter);
-    t.assert_frame("SIGNAL: done ok");
+    let frame = t.assert_frame("Claude ");
+    for machinery in ["SIGNAL", "Write the smallest failing", "Prompt"] {
+        assert!(
+            !frame.contains(machinery),
+            "{machinery} is a detail\n{frame}"
+        );
+    }
     t.shot("board-conversation");
+    // Details (d) bring back the prompt, the signal and who ran it.
+    t.key(KeyCode::Char('d'));
+    let frame = t.assert_frame("SIGNAL: done ok");
+    assert!(
+        frame.contains("Test writer") && frame.contains("Prompt"),
+        "{frame}"
+    );
+    t.shot("board-conversation-details");
+    t.key(KeyCode::Char('d'));
     t.key(KeyCode::Enter);
-    t.assert_not_frame("SIGNAL: done ok");
+    t.assert_not_frame("Claude   ");
     t.key(KeyCode::Esc);
     assert_eq!(t.app.view(), View::Board);
 }
@@ -678,11 +741,11 @@ fn menu_actions_move_reject_retry_and_open_the_check_log() {
     // Approving a task that waits for nobody reports the core's error.
     t.key(KeyCode::Enter);
     t.click_last(MouseButton::Left, "Approve");
-    t.assert_frame("error:");
+    t.assert_frame("Approve and Reject are for tasks that wait for you.");
     // Open check log with no log yet says so.
     t.key(KeyCode::Enter);
     t.click_last(MouseButton::Left, "Open check log");
-    t.assert_frame("no check log");
+    t.assert_frame("has no check log yet");
 }
 
 // ---------------------------------------------------------------- runs
@@ -698,12 +761,30 @@ fn runs_view_lists_dispatches_and_totals_by_model() {
     run.join().unwrap();
     t.show_models();
     t.key(KeyCode::F(4));
-    let frame = t.wait_frame("tdd-red");
-    for needle in [
+    let frame = t.wait_frame("Runs · 3");
+    for needle in ["Time", "Task", "Step", "Took", "Cost", "Reviewing", "$0.01"] {
+        assert!(frame.contains(needle), "{needle} missing\n{frame}");
+    }
+    for hidden in [
+        "Dispatches",
+        "Agent",
+        "Marks",
+        "Totals",
+        "tdd-red",
         "implementer",
-        "red-team",
-        "Reviewing",
-        "Totals by model",
+        "$0.0100",
+    ] {
+        assert!(!frame.contains(hidden), "{hidden} is a detail\n{frame}");
+    }
+    t.shot("runs-plain");
+    // Details bring back the agent, the tokens and the totals by model.
+    t.key(KeyCode::Char('d'));
+    let frame = t.assert_frame("Totals by model");
+    for needle in [
+        "Test writer",
+        "Builder",
+        "Reviewer",
+        "Tokens in/out",
         "total",
         "$0.03",
     ] {
@@ -730,20 +811,39 @@ fn context_view_shows_the_breakdown_numbers() {
     let mut t = T::new();
     write_transcript(&t, "ctx1", 6000);
     t.key(KeyCode::F(6));
-    let frame = t.wait_frame("6000 / 200000");
-    for needle in [
-        "3.0%",
+    let frame = t.wait_frame("6,000 of 200,000 (3%)");
+    // One summary line and the bar: no formula, no model name, no category table.
+    for hidden in [
         "Auto-compact",
         "Messages",
-        "≈2001",
-        "Free space",
+        "claude-haiku",
         "194000",
-        "last compaction: none",
+        "Session on",
+    ] {
+        assert!(!frame.contains(hidden), "{hidden} is a detail\n{frame}");
+    }
+    assert!(frame.contains("█") && frame.contains("░"), "{frame}");
+    t.shot("context");
+    // The status bar says the same number.
+    t.assert_frame("Context 3%");
+    t.key(KeyCode::Char('d'));
+    let frame = t.assert_frame("Auto-compact");
+    for needle in [
+        "Messages",
+        "≈2,001",
+        "Free space",
+        "194,000",
+        "Last compaction: none",
     ] {
         assert!(frame.contains(needle), "{needle} missing\n{frame}");
     }
+    for line in frame.lines() {
+        assert!(
+            line.chars().count() <= 120,
+            "a line runs past the edge: {line}"
+        );
+    }
     t.assert_frame("Context use");
-    t.shot("context");
     // The panel is short: scroll for the lists.
     t.key(KeyCode::PageDown);
     let frame = t.draw();
@@ -769,11 +869,22 @@ fn context_view_says_why_there_are_no_numbers() {
 fn setup_adds_and_removes_mcp_servers_agents_skills_and_workflows() {
     let mut t = T::new();
     t.key(KeyCode::F(5));
-    t.assert_frame("MCP servers");
+    let frame = t.assert_frame("MCP servers");
+    // The list order is the ribbon's: Memory first.
+    assert!(
+        frame.find("Memory").unwrap() < frame.find("MCP servers").unwrap(),
+        "{frame}"
+    );
+    t.app.select_section(Section::Mcp);
     t.key(KeyCode::Char('a'));
     t.type_text("fs echo hello");
     t.key(KeyCode::Enter);
-    t.assert_frame("added fs");
+    let frame = t.assert_frame("Added fs.");
+    assert!(
+        frame.contains("runs a program") && !frame.contains("stdio"),
+        "{frame}"
+    );
+    assert!(!frame.contains("harness.toml"), "{frame}");
     assert!(std::fs::read_to_string(t.ws.mcp_path())
         .unwrap()
         .contains("\"fs\""));
@@ -781,7 +892,7 @@ fn setup_adds_and_removes_mcp_servers_agents_skills_and_workflows() {
     t.key(KeyCode::Char('d'));
     t.assert_frame("Remove fs? (y/n)");
     t.key(KeyCode::Char('y'));
-    t.assert_frame("removed fs");
+    t.assert_frame("Removed fs.");
     assert!(!std::fs::read_to_string(t.ws.mcp_path())
         .unwrap()
         .contains("\"fs\""));
@@ -795,34 +906,38 @@ fn setup_agents_skills_workflows_extensions_and_trust() {
     t.key(KeyCode::Char('a'));
     t.type_text("scout | looks around");
     t.key(KeyCode::Enter);
-    t.assert_frame("added scout");
+    t.assert_frame("Added scout.");
     t.key(KeyCode::Char('d'));
     t.key(KeyCode::Char('y'));
-    t.assert_frame("removed scout");
+    t.assert_frame("Removed scout.");
 
     t.app.select_section(Section::Skills);
     t.key(KeyCode::Char('a'));
     t.type_text("review | reviews code");
     t.key(KeyCode::Enter);
-    t.assert_frame("added review");
+    t.assert_frame("Added review.");
 
     t.app.select_section(Section::Workflows);
     t.assert_frame("standard");
     t.key(KeyCode::Char('a'));
     t.type_text("mine | one step");
     t.key(KeyCode::Enter);
-    t.assert_frame("added mine");
+    t.assert_frame("Added mine.");
 
     t.app.select_section(Section::Extensions);
     t.key(KeyCode::Char('a'));
     t.type_text("hello");
     t.key(KeyCode::Enter);
-    t.assert_frame("added hello");
-    t.assert_frame("untrusted");
+    t.assert_frame("Added hello.");
+    let frame = t.assert_frame("Not trusted. Read it, then press t to trust it");
+    assert!(
+        frame.contains("Extensions are code that runs with your rights"),
+        "{frame}"
+    );
     t.shot("setup-extensions-untrusted");
     t.key(KeyCode::Char('t'));
-    let frame = t.assert_frame("trusted hello");
-    assert!(!frame.contains("untrusted"), "{frame}");
+    let frame = t.assert_frame("Trusted hello.");
+    assert!(!frame.contains("Not trusted"), "{frame}");
     t.shot("setup-extensions-trusted");
 }
 
@@ -832,23 +947,27 @@ fn setup_models_pin_unpin_memory_and_reload_all() {
     t.show_models();
     t.app.select_section(Section::Models);
     let frame = t.assert_frame("claude-sonnet-9-1");
-    assert!(frame.contains("latest"), "{frame}");
+    assert!(
+        frame.contains("Follows the latest") && !frame.contains("ctx 1"),
+        "{frame}"
+    );
     t.key(KeyCode::Down); // haiku is cheaper, so it is listed first
     t.key(KeyCode::Char('p'));
-    t.assert_frame("pinned sonnet to claude-sonnet-9-1");
+    let frame = t.assert_frame("Pinned sonnet to claude-sonnet-9-1.");
+    assert!(!frame.contains("harness.toml"), "{frame}");
     assert!(std::fs::read_to_string(t.ws.config_path())
         .unwrap()
         .contains("model = \"claude-sonnet-9-1\""));
     t.shot("setup-models-pinned");
     t.key(KeyCode::Char('u'));
-    t.assert_frame("unpinned");
+    t.assert_frame("Stopped pinning");
     t.app.select_section(Section::Memory);
     t.key(KeyCode::Char('a'));
     t.type_text("tabs not spaces");
     t.key(KeyCode::Enter);
     t.assert_frame("tabs not spaces");
     t.key(KeyCode::Char('R'));
-    t.assert_frame("reloaded");
+    t.assert_frame("Reloaded");
 }
 
 // ---------------------------------------------------------------- status line
@@ -856,12 +975,18 @@ fn setup_models_pin_unpin_memory_and_reload_all() {
 #[test]
 fn the_status_line_shows_the_reload_indicator_when_files_change() {
     let mut t = T::new();
-    t.assert_frame("reload: ok");
+    // Reload is shown only when something needs it; "tips" and "reload: ok" are gone.
+    let frame = t.assert_frame("Nothing needs you");
+    assert!(
+        !frame.contains("reload: ok") && !frame.contains("tips"),
+        "{frame}"
+    );
     std::fs::write(t.ws.memory_path(), "- a new fact\n").unwrap();
-    t.wait_frame("reload pending: memory");
+    t.wait_frame("Settings changed: press R in Settings to reload");
     t.type_text("/reload");
     t.key(KeyCode::Enter);
-    t.wait_frame("reload: ok");
+    t.wait("the reload", |a| a.pending_reload.is_empty());
+    t.assert_not_frame("Settings changed");
 }
 
 // ---------------------------------------------------------------- sign-in
@@ -870,14 +995,24 @@ fn the_status_line_shows_the_reload_indicator_when_files_change() {
 fn not_signed_in_shows_a_prompt_and_s_runs_the_login_then_checks_again() {
     let mut t = T::build(false);
     t.wait("sign-in check", |a| a.auth_known());
-    let frame = t.assert_frame("Not signed in to Claude. Press S to sign in.");
-    assert!(frame.contains("NOT signed in"), "{frame}");
+    let frame = t.assert_frame("Claude needs you to sign in. Press Ctrl+S.");
+    assert!(frame.contains("! Not signed in"), "{frame}");
+    assert!(
+        !frame.contains("NOT signed in") && !frame.contains("NEEDS YOU"),
+        "{frame}"
+    );
     t.shot("signin-prompt");
     // The prompt is on every view.
     t.key(KeyCode::F(3));
-    t.assert_frame("Not signed in to Claude. Press S to sign in.");
-
+    t.assert_frame("Claude needs you to sign in. Press Ctrl+S.");
+    // A bare letter never signs in: the composer may have the focus.
+    t.key(KeyCode::F(2));
     t.key(KeyCode::Char('S'));
+    assert_eq!(t.app.take_effect(), None);
+    assert_eq!(t.app.chat_input(), "S");
+    t.key(KeyCode::Backspace);
+
+    t.ctrl('s');
     assert_eq!(t.app.take_effect(), Some(Effect::SignIn));
     struct Screen(std::cell::Cell<u32>);
     impl super::Screen for Screen {
@@ -894,9 +1029,9 @@ fn not_signed_in_shows_a_prompt_and_s_runs_the_login_then_checks_again() {
     super::sign_in(&mut t.app, &screen);
     assert_eq!(screen.0.get(), 11, "leaves the screen, then restores it");
     t.wait("signed in", |a| a.signed_in() == Some(true));
-    t.assert_not_frame("Press S to sign in");
-    let frame = t.assert_frame("signed in");
-    assert!(!frame.contains("NOT signed in"), "{frame}");
+    t.assert_not_frame("Press Ctrl+S");
+    let frame = t.assert_frame("✓ You're signed in");
+    assert!(!frame.contains("Not signed in"), "{frame}");
     t.shot("signin-done");
 }
 
@@ -927,16 +1062,18 @@ fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
         .show_models());
 
     // Status line, Runs, Setup and the board show no model.
-    let frame = t.assert_frame("model auto");
+    let frame = t.assert_frame("Auto  ");
     assert!(!frame.contains("claude-"), "{frame}");
     t.key(KeyCode::F(4));
-    let frame = t.wait_frame("tdd-red");
+    let frame = t.wait_frame("Runs · 3");
     assert!(
         !frame.contains("claude-") && !frame.contains("fake"),
         "{frame}"
     );
+    t.key(KeyCode::Char('d'));
+    let frame = t.assert_frame("Tokens in/out");
     let header = frame.lines().find(|l| l.contains("Tokens in/out")).unwrap();
-    assert!(!header.contains("model"), "no model column\n{frame}");
+    assert!(!header.contains("Model"), "no model column\n{frame}");
     assert!(!frame.contains("by model"), "no totals by model\n{frame}");
     assert!(frame.contains("Totals"), "{frame}");
     t.shot("runs-models-hidden");
@@ -957,24 +1094,25 @@ fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
     t.key(KeyCode::Esc);
     t.app.select_section(Section::Options);
     let frame = t.assert_frame("Show model choices (advanced): off");
+    assert!(frame.contains("Theme: Dark"), "{frame}");
     t.shot("setup-options-models-hidden");
     assert!(!frame.contains("claude-"), "{frame}");
 
     // The toggle writes [ui] show_models through core and everything shows models at once.
+    t.key(KeyCode::Down);
     t.key(KeyCode::Enter);
     let frame = t.assert_frame("Show model choices (advanced): on");
     assert!(frame.contains("Models"), "the Models list is back\n{frame}");
     assert!(
-        frame.contains("auto (router picks)"),
-        "status line says the router has not picked yet\n{frame}"
+        frame.contains("Auto  "),
+        "status line says Auto until the router has picked\n{frame}"
     );
     assert!(std::fs::read_to_string(t.ws.config_path())
         .unwrap()
         .contains("show_models = true"));
     t.shot("setup-options-models-shown");
     t.key(KeyCode::F(4));
-    let frame = t.assert_frame("model");
-    assert!(frame.contains("Totals by model"), "{frame}");
+    let frame = t.assert_frame("Totals by model");
     assert!(frame.contains("fake"), "the model column is back\n{frame}");
     t.shot("runs-models-shown");
 
@@ -990,7 +1128,13 @@ fn the_default_board_is_the_standard_tier_with_no_redteam_or_approve_column() {
     let mut t = T::new();
     t.key(KeyCode::F(3));
     let frame = t.wait_frame("To do");
-    for hidden in ["Reviewing 0", "Approve 0", "redteam", "approve"] {
+    for hidden in [
+        "Reviewing 0",
+        "Waiting for you 0",
+        "Approve 0",
+        "redteam",
+        "approve",
+    ] {
         assert!(!frame.contains(hidden), "{hidden} column\n{frame}");
     }
     assert!(
@@ -1030,14 +1174,23 @@ fn cards_show_escalations_and_the_floor_audit_raise() {
     t.key(KeyCode::F(3));
     t.key(KeyCode::Char('r'));
     // Models hidden: the mark says an escalation happened, not which model.
-    let frame = t.assert_frame("↑ escalated");
-    assert!(frame.contains("audit:light"), "{frame}");
-    assert!(!frame.contains("↑sonnet"), "{frame}");
+    let frame = t.assert_frame("↑ Stronger model");
+    assert!(
+        !frame.contains("sonnet") && !frame.contains("audit:"),
+        "{frame}"
+    );
     t.show_models();
     t.key(KeyCode::F(3));
-    let frame = t.assert_frame("↑sonnet");
-    assert!(frame.contains("audit:light"), "{frame}");
+    let frame = t.assert_frame("↑ Stronger model (sonnet)");
+    assert!(
+        !frame.contains("audit:") && !frame.contains("↑sonnet"),
+        "{frame}"
+    );
     t.shot("board-escalated");
+    t.key(KeyCode::Char('d'));
+    t.assert_frame("Extra review");
+    t.shot("board-escalated-details");
+    t.key(KeyCode::Char('d'));
 }
 
 // ---------------------------------------------------------------- frame
@@ -1051,7 +1204,20 @@ fn assert_no_boxes(frame: &str, what: &str) {
 
 /// Internal ids never reach the screen.
 fn assert_plain_words(frame: &str, what: &str) {
-    for id in ["0001", "0002", "human_note", "attempt_started", "redteam"] {
+    for id in [
+        "0001",
+        "0002",
+        "human_note",
+        "attempt_started",
+        "redteam",
+        "tdd-red",
+        "implementer",
+        "red-team",
+        "SIGNAL:",
+        "Dispatches",
+        "APPROVE",
+        "NEEDS YOU",
+    ] {
         assert!(!frame.contains(id), "{what} shows {id:?}\n{frame}");
     }
 }
@@ -1082,16 +1248,13 @@ fn the_frame_has_tabs_commands_sidebar_panel_and_status_bar_and_no_boxes() {
         "{frame}"
     );
     let last = rows.last().unwrap();
-    for needle in [
-        "✓ signed in",
-        "needs you",
-        "tips",
-        "model auto",
-        "$0.00",
-        "Logs",
-    ] {
+    for needle in ["✓ Signed in", "Nothing needs you", "Auto", "$0.00", "Logs"] {
         assert!(last.contains(needle), "{needle} in the status bar\n{frame}");
     }
+    assert!(
+        !last.contains("tips") && !last.contains("reload") && !last.contains("ctx"),
+        "{last}"
+    );
     assert_no_boxes(&frame, "the board");
     assert_plain_words(&frame, "the board");
     // The command row follows the tab: View has the panel commands with their keys.
@@ -1134,7 +1297,8 @@ fn the_history_tab_shows_the_selected_tasks_thread_in_plain_words() {
     t.wait_frame("▌#1");
     t.key(KeyCode::F(8));
     let frame = t.assert_frame("use sqlite please");
-    assert!(frame.contains("owner") && frame.contains("note"), "{frame}");
+    assert!(frame.contains("You left a note"), "{frame}");
+    assert!(!frame.contains("owner"), "{frame}");
     assert_plain_words(&frame, "the history tab");
     t.shot("frame-history-tab");
     // Esc gives the keys back to the board.
@@ -1157,7 +1321,7 @@ fn every_view_uses_plain_words_no_boxes_and_the_token_colours() {
         (KeyCode::F(1), "Your workspaces"),
         (KeyCode::F(2), "Message"),
         (KeyCode::F(3), "Needs you"),
-        (KeyCode::F(4), "Dispatches"),
+        (KeyCode::F(4), "Runs · "),
         (KeyCode::F(5), "MCP servers"),
     ] {
         t.key(key);
@@ -1278,7 +1442,7 @@ fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
     t.type_text("/model");
     t.key(KeyCode::Enter);
     assert_eq!(t.app.chat_input(), "");
-    t.assert_frame("model: auto");
+    t.assert_frame("model: Auto");
 }
 
 #[test]
@@ -1291,7 +1455,7 @@ fn the_input_grows_to_six_rows_and_then_scrolls() {
         // The input rows run from the hairline to the bottom panel or status bar.
         rows[line + 1..]
             .iter()
-            .take_while(|l| !l.contains("model auto") && !l.contains("Context use"))
+            .take_while(|l| !l.contains("Nothing needs you") && !l.contains("Context use"))
             .count()
     };
     assert_eq!(input_rows(&mut t), 1);
@@ -1315,6 +1479,7 @@ fn the_input_grows_to_six_rows_and_then_scrolls() {
         !frame.contains("› one"),
         "the oldest rows scroll away\n{frame}"
     );
+    assert!(frame.contains("↑ 3 more lines"), "{frame}");
     t.shot("chat-input-six-rows");
 }
 
@@ -1365,9 +1530,9 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
     // One line per workspace with the facts in plain words.
     let line = rows[at("web-shop")];
     for needle in [
-        "! APPROVE",
+        "! Approval",
         "local",
-        "#1 Login page · Approve",
+        "#1 Login page · Waiting for you",
         "0/1",
         "$0.00",
     ] {
@@ -1381,14 +1546,16 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
     assert!(rows[at("quiet")].contains("○ Idle") && rows[at("quiet")].contains("Nothing running"));
     assert!(rows[at("api")].contains("✓ Done") && rows[at("api")].contains("1/1"));
     assert!(
-        rows[at("buildbox")].contains("Unknown"),
+        rows[at("buildbox")].contains("No answer")
+            && rows[at("buildbox")].contains("Can't reach buildbox")
+            && rows[at("buildbox")].contains("never"),
         "{}",
         rows[at("buildbox")]
     );
     t.shot("dashboard");
 
     // Colours: the needs-you chip is the solid, the glyph colours follow the convention.
-    let (x, y) = t.find("! APPROVE");
+    let (x, y) = t.find("! Approval");
     assert_eq!(t.last[(x, y)].bg, Color::Rgb(0xE5, 0x59, 0x4B));
     assert_eq!(t.last[(x, y)].fg, Color::Rgb(0x1F, 0x05, 0x03));
     let (x, y) = t.find("✕ Blocked");
@@ -1440,6 +1607,7 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
         !frame.contains("quiet") && !frame.contains("broken"),
         "{frame}"
     );
+    t.assert_frame("2 of 6");
     t.shot("dashboard-search");
     t.key(KeyCode::Esc);
     t.assert_frame("quiet");

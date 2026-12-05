@@ -17,14 +17,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+/// The order of the ribbon and of the desktop app: Memory first.
 const SECTIONS: [(Section, &str); 8] = [
+    (Section::Memory, "Memory"),
     (Section::Mcp, "MCP servers"),
     (Section::Agents, "Subagents"),
     (Section::Skills, "Skills"),
     (Section::Extensions, "Extensions"),
     (Section::Workflows, "Workflows"),
     (Section::Models, "Models"),
-    (Section::Memory, "Memory"),
     (Section::Options, "Options"),
 ];
 
@@ -55,7 +56,7 @@ pub struct SetupState {
 impl Default for SetupState {
     fn default() -> Self {
         SetupState {
-            section: Section::Mcp,
+            section: Section::Memory,
             sel: 0,
             rows: Vec::new(),
             error: None,
@@ -111,20 +112,30 @@ fn rows(ws: &Workspace, rl: &Reloadable, section: Section) -> Result<Vec<Row>> {
     Ok(match section {
         Section::Mcp => mcp::list(ws)?
             .into_iter()
-            .map(|(n, s)| row(&n, s, &n))
-            .collect(),
-        Section::Options => vec![row(
-            &format!(
-                "Show model choices (advanced): {}",
-                if rl.setup.config.show_models() {
-                    "on"
+            .map(|(n, s)| {
+                let what = if s.starts_with("http") {
+                    "connects to a web address"
                 } else {
-                    "off"
-                }
+                    "runs a program"
+                };
+                row(&n, what.to_string(), &n)
+            })
+            .collect(),
+        Section::Options => vec![
+            row("Theme", String::new(), "theme"),
+            row(
+                &format!(
+                    "Show model choices (advanced): {}",
+                    if rl.setup.config.show_models() {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                String::new(),
+                "show_models",
             ),
-            String::new(),
-            "show_models",
-        )],
+        ],
         Section::Agents => agents::list(ws)?
             .into_iter()
             .map(|a| {
@@ -133,7 +144,11 @@ fn rows(ws: &Workspace, rl: &Reloadable, section: Section) -> Result<Vec<Row>> {
                     .filter(|_| rl.setup.config.show_models())
                     .map(|m| format!(" [{m}]"))
                     .unwrap_or_default();
-                let sub = if a.subagent { "" } else { " (workflow role)" };
+                let sub = if a.subagent {
+                    ""
+                } else {
+                    " (used in task steps)"
+                };
                 row(&a.name, format!("{}{model}{sub}", a.description), &a.name)
             })
             .collect(),
@@ -149,10 +164,10 @@ fn rows(ws: &Workspace, rl: &Reloadable, section: Section) -> Result<Vec<Row>> {
                     let stem = e.file.strip_suffix(".js").unwrap_or(&e.file).to_string();
                     let detail = match &e.error {
                         Some(err) if err.contains("not trusted") => {
-                            "untrusted (review it, then press t)".to_string()
+                            "Not trusted. Read it, then press t to trust it".to_string()
                         }
-                        Some(err) => format!("FAILED: {err}"),
-                        None => format!("trusted  {}", e.registered.join(" ")),
+                        Some(err) => format!("Failed: {err}"),
+                        None => "Trusted".to_string(),
                     };
                     row(&e.file, detail, &stem)
                 })
@@ -184,20 +199,15 @@ fn rows(ws: &Workspace, rl: &Reloadable, section: Section) -> Result<Vec<Row>> {
                         .map(|s| s.place.as_str())
                         .collect();
                     let state = if pinned.is_empty() {
-                        "latest (floats)".to_string()
+                        "Follows the latest"
                     } else {
-                        format!("pinned: {}", pinned.join(", "))
+                        "Pinned"
                     };
                     let avail = match catalogue::availability(&m.id) {
-                        Some(true) => "available",
-                        Some(false) => "unavailable",
-                        None => "availability unknown",
+                        Some(false) => " · Not available to you",
+                        _ => "",
                     };
-                    row(
-                        &family,
-                        format!("{}  ctx {}  {state}  {avail}", m.id, m.context),
-                        &family,
-                    )
+                    row(&family, format!("{} · {state}{avail}", m.id), &family)
                 })
                 .collect()
         }
@@ -257,21 +267,25 @@ impl App {
                 if add_hint(s.section).is_some() {
                     s.prompt = Some(Input::default());
                 } else {
-                    self.set_flash("models are not added; pin (p) or unpin (u) a family", true);
+                    self.set_flash("Models are not added. Pin (p) or unpin (u) one.", true);
                 }
             }
             KeyCode::Char('d') => match s.selected() {
                 Some(r) if !matches!(s.section, Section::Models | Section::Options) => {
                     s.confirm = Some(r.key.clone());
                 }
-                _ => self.set_flash("nothing to remove here", true),
+                _ => self.set_flash("There is nothing to remove here.", true),
             },
             KeyCode::Char('t') if s.section == Section::Extensions => self.setup_trust(),
             KeyCode::Char('p') if s.section == Section::Models => self.setup_pin(true),
             KeyCode::Char('u') if s.section == Section::Models => self.setup_pin(false),
             KeyCode::Char('R') => self.reload(&Item::ALL),
             KeyCode::Enter | KeyCode::Char(' ') if s.section == Section::Options => {
-                self.setup_toggle_models()
+                if s.selected().is_some_and(|r| r.key == "theme") {
+                    self.run_cmd(super::app::Cmd::ToggleTheme);
+                } else {
+                    self.setup_toggle_models();
+                }
             }
             _ => {}
         }
@@ -289,13 +303,13 @@ impl App {
     pub(super) fn setup_toggle_models(&mut self) {
         let on = !self.rl.setup.config.show_models();
         if let Err(e) = edit::set_show_models(&self.ws, on) {
-            return self.set_flash(format!("error: {e:#}"), true);
+            return self.set_flash(format!("{e:#}"), true);
         }
         self.reload(&[Item::Config]);
         self.setup.refresh(&self.ws, &self.rl);
         self.set_flash(
             format!(
-                "model choices are now {}",
+                "Model choices are now {}.",
                 if on { "shown" } else { "hidden" }
             ),
             false,
@@ -305,7 +319,7 @@ impl App {
     fn setup_done(&mut self, r: Result<String>) {
         match r {
             Ok(m) => self.set_flash(m, false),
-            Err(e) => self.set_flash(format!("error: {e:#}"), true),
+            Err(e) => self.set_flash(format!("{e:#}"), true),
         }
         self.setup.refresh(&self.ws, &self.rl);
     }
@@ -324,25 +338,25 @@ impl App {
                 let parts: Vec<&str> = text.split_whitespace().collect();
                 match parts.as_slice() {
                     [name, url] if url.starts_with("http://") || url.starts_with("https://") => {
-                        mcp::add_http(&ws, name, url).map(|_| format!("added {name}"))
+                        mcp::add_http(&ws, name, url).map(|_| format!("Added {name}."))
                     }
                     [name, cmd, args @ ..] => {
                         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-                        mcp::add_stdio(&ws, name, cmd, &args, &[]).map(|_| format!("added {name}"))
+                        mcp::add_stdio(&ws, name, cmd, &args, &[]).map(|_| format!("Added {name}."))
                     }
                     _ => Err(anyhow::anyhow!("give NAME COMMAND [ARGS] or NAME URL")),
                 }
             }
             Section::Agents => {
-                agents::new_agent(&ws, name, desc, None, &[]).map(|_| format!("added {name}"))
+                agents::new_agent(&ws, name, desc, None, &[]).map(|_| format!("Added {name}."))
             }
-            Section::Skills => skills::new_skill(&ws, name, desc).map(|_| format!("added {name}")),
+            Section::Skills => skills::new_skill(&ws, name, desc).map(|_| format!("Added {name}.")),
             Section::Extensions => harness_core::ext::new_extension(&ws, name)
-                .map(|_| format!("added {name} (untrusted: review it, then press t)")),
+                .map(|_| format!("Added {name}. It is not trusted yet: read it, then press t.")),
             Section::Workflows => {
-                edit::new_workflow(&ws, name, desc).map(|_| format!("added {name}"))
+                edit::new_workflow(&ws, name, desc).map(|_| format!("Added {name}."))
             }
-            Section::Memory => memory::add(&ws, text).map(|_| "remembered".to_string()),
+            Section::Memory => memory::add(&ws, text).map(|_| "Remembered.".to_string()),
             Section::Models | Section::Options => Err(anyhow::anyhow!("nothing to add here")),
         };
         let added = r.is_ok();
@@ -372,16 +386,16 @@ impl App {
                 .map(|_| ()),
             Section::Models | Section::Options => Ok(()),
         }
-        .map(|_| format!("removed {key}"));
+        .map(|_| format!("Removed {key}."));
         self.setup_done(r);
     }
 
     fn setup_trust(&mut self) {
         let r = trust::trust_extensions(&self.ws).map(|names| {
             if names.is_empty() {
-                "no extensions to trust".to_string()
+                "There is no extension to trust.".to_string()
             } else {
-                format!("trusted {}", names.join(", "))
+                format!("Trusted {}.", names.join(", "))
             }
         });
         self.setup_done(r);
@@ -393,18 +407,18 @@ impl App {
         };
         let config = &self.rl.setup.config;
         let Some(provider) = backend::provider_of(config, &config.backend) else {
-            return self.set_flash("this backend has no model catalogue", true);
+            return self.set_flash("This backend has no model list.", true);
         };
         let m = &self.rl.setup.models;
         let r = if pin {
             models::pin(&self.ws, m, provider, &family, None)
-                .map(|id| format!("pinned {family} to {id} in harness.toml"))
+                .map(|id| format!("Pinned {family} to {id}."))
         } else {
             models::unpin(&self.ws, m, provider, Some(&family), None).map(|done| {
                 if done.is_empty() {
-                    "nothing to unpin".to_string()
+                    "Nothing was pinned.".to_string()
                 } else {
-                    format!("unpinned {}", done.join(", "))
+                    format!("Stopped pinning {}.", done.join(", "))
                 }
             })
         };
@@ -451,28 +465,48 @@ impl App {
             Paragraph::new(format!(" {title} · {}", s.rows.len())).style(th.bold(Tok::Text)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
+        let warn = u16::from(s.section == Section::Extensions);
+        if warn == 1 {
+            f.render_widget(
+                Paragraph::new(trunc(
+                    " Extensions are code that runs with your rights.",
+                    inner.width as usize,
+                ))
+                .style(th.fg(Tok::Running)),
+                Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            );
+        }
         let list = Rect::new(
             inner.x,
-            inner.y + 1,
+            inner.y + 1 + warn,
             inner.width,
-            inner.height.saturating_sub(1),
+            inner.height.saturating_sub(1 + warn),
         );
         let h = list.height as usize;
         let skip = s.sel.saturating_sub(h.saturating_sub(1));
         let mut lines: Vec<Line> = Vec::new();
         if let Some(e) = &s.error {
-            lines.push(Line::styled(format!(" error: {e}"), th.fg(Tok::Error)));
+            lines.push(Line::styled(format!(" {e}"), th.fg(Tok::Error)));
         }
         if s.rows.is_empty() && s.error.is_none() {
-            lines.push(Line::styled(" none yet", th.dim()));
+            lines.push(Line::styled(" Nothing here yet.", th.dim()));
         }
         let w = list.width as usize;
         for (i, r) in s.rows.iter().enumerate().skip(skip).take(h) {
             let style = if i == s.sel { th.selected() } else { th.text() };
-            let text = if r.detail.is_empty() {
+            let text = if r.key == "theme" {
+                format!(
+                    " Theme: {} (Enter switches)",
+                    if self.theme.mode == super::theme::Mode::Dark {
+                        "Dark"
+                    } else {
+                        "Light"
+                    }
+                )
+            } else if r.detail.is_empty() {
                 format!(" {}", r.label)
             } else {
-                format!(" {:<24} {}", trunc(&r.label, 24), r.detail)
+                format!(" {:<18} {}", trunc(&r.label, 18), r.detail)
             };
             lines.push(Line::styled(pad(&trunc(&text, w), w), style));
         }

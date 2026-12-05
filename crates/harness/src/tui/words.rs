@@ -1,15 +1,12 @@
 //! Plain words for what the screen shows: step names, thread entry kinds, task references and
 //! times. Internal ids (`0001`, `human_note`, `redteam`) never reach the screen.
 
-use harness_core::board::stage_word;
 use harness_core::thread::Kind;
+use harness_core::words;
 
 /// A workflow state or column as a person says it ("To do", "Writing tests", "Approve").
 pub fn plain_state(state: &str) -> String {
-    let word = match state {
-        "todo" => "To do".to_string(),
-        other => stage_word(other),
-    };
+    let word = words::step(state).to_string();
     let mut c = word.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -28,16 +25,79 @@ pub fn task_ref_text(text: &str) -> String {
 }
 
 pub fn kind_word(k: Kind) -> &'static str {
-    match k {
-        Kind::AttemptStarted => "started",
+    let id = match k {
+        Kind::AttemptStarted => "attempt_started",
         Kind::Signal => "signal",
         Kind::Check => "check",
-        Kind::Transition => "moved",
-        Kind::HumanNote => "note",
+        Kind::Transition => "transition",
+        Kind::HumanNote => "human_note",
         Kind::Handoff => "handoff",
         Kind::Guard => "guard",
         Kind::Error => "error",
         Kind::Compaction => "compaction",
+    };
+    words::event(id)
+}
+
+/// Thousands separators: `194000` is `194,000`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `no tool calls`, `1 tool call`, `3 tool calls`.
+pub fn count(n: usize, one: &str, many: &str) -> String {
+    match n {
+        0 => format!("no {many}"),
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    }
+}
+
+/// A cost for people: `$0.01`.
+pub fn money(usd: f64) -> String {
+    format!("${usd:.2}")
+}
+
+/// `18:24` on the clock of this machine for `unix` seconds (UTC where the zone is unknown).
+pub fn clock(unix: u64) -> String {
+    #[cfg(unix)]
+    {
+        let t = unix as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers are valid for the call; localtime_r only writes into `tm`.
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    let s = unix % 86_400;
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
+/// `18:24` for a log timestamp (`2026-12-05T10:00:00.123Z`); `-` when it has none.
+pub fn clock_iso(iso: &str) -> String {
+    unix_from_iso(iso).map_or("-".into(), clock)
+}
+
+/// `now` as `18:24`.
+pub fn clock_now() -> String {
+    clock(harness_core::detached::now())
+}
+
+/// How long a call took: `3s`, `2m 5s`.
+pub fn took(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{}s", s.max(1))
+    } else {
+        format!("{}m {}s", s / 60, s % 60)
     }
 }
 
@@ -84,7 +144,15 @@ mod tests {
         assert_eq!(plain_state("todo"), "To do");
         assert_eq!(plain_state("red"), "Writing tests");
         assert_eq!(plain_state("redteam"), "Reviewing");
-        assert_eq!(plain_state("approve"), "Approve");
+        assert_eq!(plain_state("approve"), "Waiting for you");
+        assert_eq!(thousands(194_000), "194,000");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(took(400), "1s");
+        assert_eq!(took(125_000), "2m 5s");
+        assert_eq!(clock_iso("nope"), "-");
+        assert_eq!(count(0, "tool call", "tool calls"), "no tool calls");
+        assert_eq!(count(1, "tool call", "tool calls"), "1 tool call");
+        assert_eq!(count(2, "tool call", "tool calls"), "2 tool calls");
         assert_eq!(task_ref(1), "#1");
         assert_eq!(task_ref_text("0007"), "#7");
         assert_eq!(task_ref_text("x"), "-");

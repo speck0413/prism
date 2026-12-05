@@ -33,6 +33,13 @@ pub const CMDS: &[CmdDef] = &[
     d(Cmd::AddTask, Ribbon::Tasks, 0, "Add task…", ""),
     d(Cmd::Task(Act::RunNow), Ribbon::Tasks, 0, "Run now", ""),
     d(Cmd::Task(Act::Retry), Ribbon::Tasks, 0, "Retry", ""),
+    d(
+        Cmd::Review,
+        Ribbon::Tasks,
+        1,
+        "Review what is waiting",
+        "F9",
+    ),
     d(Cmd::Task(Act::Approve), Ribbon::Tasks, 1, "Approve", ""),
     d(Cmd::Task(Act::Reject), Ribbon::Tasks, 1, "Reject…", ""),
     d(
@@ -86,6 +93,7 @@ pub const CMDS: &[CmdDef] = &[
         "Light or dark theme",
         "Ctrl+T",
     ),
+    d(Cmd::ToggleDetails, Ribbon::View, 2, "Details", "Ctrl+D"),
     d(Cmd::ToggleModels, Ribbon::View, 2, "Show model choices", ""),
     d(
         Cmd::Section(Section::Memory),

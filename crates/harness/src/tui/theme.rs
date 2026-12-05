@@ -31,20 +31,84 @@ pub enum Tok {
     Hairline,
     Accent,
     Primary,
-    /// Yellow: running and in progress. Needs you is red (Error) with a marker and a reason.
-    NeedsYou,
+    /// `running-fg`: yellow, for running and in progress. Needs you is red (`needs-you` equals
+    /// `error`) with a marker and a reason.
+    Running,
+    /// `error-solid`: the solid red of the left edge and the attention chip.
     ErrorSolid,
-    OnError,
+    /// `error-on-solid`: text on the solid red.
+    OnErrorSolid,
+    /// `waiting-fg`: grey, queued and idle.
     Waiting,
+    /// `usage-fg`: purple.
     Usage,
+    /// `ok-fg`: green.
     Ok,
+    /// `error-fg`: red text.
     Error,
+}
+
+impl Tok {
+    /// The shared status token this colour is: `--ui-status-<role>-<part>` in the design kit's
+    /// `tokens.css`. The other colours are the terminal's own chrome.
+    fn kit(self) -> Option<&'static str> {
+        Some(match self {
+            Tok::Running => "running-fg",
+            Tok::ErrorSolid => "error-solid",
+            Tok::OnErrorSolid => "error-on-solid",
+            Tok::Waiting => "waiting-fg",
+            Tok::Usage => "usage-fg",
+            Tok::Ok => "ok-fg",
+            Tok::Error => "error-fg",
+            _ => return None,
+        })
+    }
+}
+
+/// The status tokens of the kit's `tokens.css`, read once: `(name, scope)` to hex, where the
+/// scope is 0 for light and 1 for dark (the first dark block, the media query).
+fn kit_status(name: &str, dark: bool) -> Option<u32> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static TOKENS: OnceLock<HashMap<(String, usize), u32>> = OnceLock::new();
+    let map = TOKENS.get_or_init(|| {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut out = HashMap::new();
+        for line in harness_core::context::UI_TOKENS.lines() {
+            let Some(rest) = line.trim().strip_prefix("--ui-status-") else {
+                continue;
+            };
+            let Some((key, value)) = rest.split_once(':') else {
+                continue;
+            };
+            let hex = value.trim().trim_end_matches(';').trim_start_matches('#');
+            let Ok(hex) = u32::from_str_radix(hex, 16) else {
+                continue;
+            };
+            let n = seen.entry(key.to_string()).or_insert(0);
+            out.insert((key.to_string(), *n), hex);
+            *n += 1;
+        }
+        out
+    });
+    map.get(&(name.to_string(), usize::from(dark))).copied()
 }
 
 /// (hex, xterm-256 index, 16-colour name) of a token in one mode.
 type Def = (u32, u8, Color);
 
 fn def(t: Tok, m: Mode) -> Def {
+    let dark = m == Mode::Dark;
+    let (hex, idx, named) = literal(t, m);
+    // The status colours are the kit's tokens, read by their names; the literal is the fallback.
+    (
+        t.kit().and_then(|k| kit_status(k, dark)).unwrap_or(hex),
+        idx,
+        named,
+    )
+}
+
+fn literal(t: Tok, m: Mode) -> Def {
     use Color::*;
     let dark = m == Mode::Dark;
     macro_rules! pick {
@@ -64,9 +128,9 @@ fn def(t: Tok, m: Mode) -> Def {
         Tok::Hairline => pick!((0x2E333D, 237, DarkGray), (0xE1E4EA, 254, Gray)),
         Tok::Accent => pick!((0x8FB0FF, 111, LightBlue), (0x1D49B3, 25, Blue)),
         Tok::Primary => pick!((0x3564DB, 62, Blue), (0x2458D3, 26, Blue)),
-        Tok::NeedsYou => pick!((0xFFC66B, 221, Yellow), (0x8A4B00, 94, Yellow)),
+        Tok::Running => pick!((0xFFC66B, 221, Yellow), (0x8A4B00, 94, Yellow)),
         Tok::ErrorSolid => pick!((0xE5594B, 167, Red), (0xB3261E, 124, Red)),
-        Tok::OnError => pick!((0x1F0503, 233, Black), (0xFFFFFF, 231, White)),
+        Tok::OnErrorSolid => pick!((0x1F0503, 233, Black), (0xFFFFFF, 231, White)),
         Tok::Waiting => pick!((0xB4BCC9, 250, Gray), (0x4A5362, 240, DarkGray)),
         Tok::Usage => pick!((0xC9AEFF, 183, Magenta), (0x6B35C2, 61, Magenta)),
         Tok::Ok => pick!((0x6FD9A4, 79, Green), (0x17693F, 23, Green)),
@@ -166,7 +230,7 @@ impl Theme {
 
     /// The reverse-video attention chip: on-solid text on the needs-you solid.
     pub fn chip(&self) -> Style {
-        self.on(Tok::OnError, Tok::ErrorSolid)
+        self.on(Tok::OnErrorSolid, Tok::ErrorSolid)
             .add_modifier(Modifier::BOLD)
     }
 
@@ -202,7 +266,7 @@ impl Look {
 
     pub fn tok(self) -> Tok {
         match self {
-            Look::Running => Tok::NeedsYou,
+            Look::Running => Tok::Running,
             Look::Done => Tok::Ok,
             Look::Failed | Look::NeedsYou => Tok::Error,
             Look::Idle => Tok::Waiting,
@@ -235,13 +299,51 @@ mod tests {
     }
 
     #[test]
+    fn status_colours_are_the_kits_tokens_and_did_not_change() {
+        for (m, want) in [
+            (
+                Mode::Dark,
+                [
+                    0xFFC66B, 0xE5594B, 0x1F0503, 0xB4BCC9, 0xC9AEFF, 0x6FD9A4, 0xFF9A8D,
+                ],
+            ),
+            (
+                Mode::Light,
+                [
+                    0x8A4B00, 0xB3261E, 0xFFFFFF, 0x4A5362, 0x6B35C2, 0x17693F, 0xB3261E,
+                ],
+            ),
+        ] {
+            let toks = [
+                Tok::Running,
+                Tok::ErrorSolid,
+                Tok::OnErrorSolid,
+                Tok::Waiting,
+                Tok::Usage,
+                Tok::Ok,
+                Tok::Error,
+            ];
+            for (t, hex) in toks.into_iter().zip(want) {
+                assert!(t.kit().is_some());
+                assert_eq!(
+                    kit_status(t.kit().unwrap(), m == Mode::Dark),
+                    Some(hex),
+                    "{t:?}"
+                );
+                assert_eq!(literal(t, m).0, hex, "literal {t:?}");
+                assert_eq!(def(t, m).0, hex);
+            }
+        }
+    }
+
+    #[test]
     fn a_token_has_the_exact_hex_then_the_256_index_then_a_named_colour() {
         let dark = |d| Theme::new(d, Mode::Dark);
         assert_eq!(
-            dark(Depth::True).c(Tok::NeedsYou),
+            dark(Depth::True).c(Tok::Running),
             Color::Rgb(0xFF, 0xC6, 0x6B)
         );
-        assert_eq!(dark(Depth::Ansi256).c(Tok::NeedsYou), Color::Indexed(221));
+        assert_eq!(dark(Depth::Ansi256).c(Tok::Running), Color::Indexed(221));
         assert_eq!(dark(Depth::Ansi16).c(Tok::Ok), Color::Green);
         let light = Theme::new(Depth::True, Mode::Light);
         assert_eq!(light.c(Tok::Error), Color::Rgb(0xB3, 0x26, 0x1E));
