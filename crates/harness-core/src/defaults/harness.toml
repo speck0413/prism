@@ -28,6 +28,7 @@ auto_approve = false             # UNSAFE, for unattended benchmark runs only: h
 tail_lines = 40                  # how many last lines of a failed check's output the next attempt is shown
 default_max_attempts = 2         # a workflow state without its own max_attempts gets this many
 default_check_timeout_secs = 600 # a command state without its own timeout gets this many seconds
+escalation = "capability"       # capability: a stronger model only when a capability failure repeats after a same-model retry; any: every failure; never
 
 [auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
 floor = "haiku"                  # cheapest family; a task with no model: starts here

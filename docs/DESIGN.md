@@ -929,8 +929,8 @@ tier of every task the planner adds (`auto`, the default, keeps its choice).
 - `harness design tokens > src/theme/tokens.css` prints the guide's token file (the guide's tokens with the
   `--ui-` prefix, light and dark); `init` does not write it, and a project copies it only when it has none.
 - **UI review.** For a UI group at level `full`, the `milestone-red-team` agent runs
-  `harness design shots > e2e/ui-shots.spec.ts` (a small Playwright spec; `harness design shots` just prints it)
-  and then the project's e2e command on that file with `UI_SHOTS_PATHS=/,/route`. It saves 1440 px and 390 px
+  `harness design shots --paths /,/route > e2e/ui-shots.spec.ts` (a small Playwright spec; the command just prints it)
+  and then the project's e2e command on that file. It saves 1440 px and 390 px
   full-page screenshots under `.harness/runs/shots/`, looks at them, judges them against the card and
   replies `changes_needed` with the rule ids broken, each as a fix task. This needs Playwright; the
   review prompt otherwise falls back to the e2e tests.

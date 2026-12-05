@@ -1,10 +1,10 @@
-// Screenshots for a UI review. Written by `harness design shots`; run it with the project's own
-// Playwright setup (its baseURL and web server):
-//   UI_SHOTS_PATHS=/,/settings npx playwright test e2e/ui-shots.spec.ts
+// Screenshots for a UI review. Written by `harness design shots --paths /,/settings`; run it with
+// the project's own Playwright setup (its baseURL and web server):
+//   npx playwright test e2e/ui-shots.spec.ts
 // It saves .harness/runs/shots/<route>-<width>.png at desktop (1440) and phone (390) width.
 import { test } from '@playwright/test';
 
-const routes = (process.env.UI_SHOTS_PATHS || '/').split(',').map((r) => r.trim()).filter(Boolean);
+const routes = '__PATHS__'.split(',').map((r) => r.trim()).filter(Boolean);
 const sizes = [
   { width: 1440, height: 900, touch: false },
   { width: 390, height: 844, touch: true },

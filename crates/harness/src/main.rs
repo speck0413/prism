@@ -169,12 +169,15 @@ enum Command {
         #[arg(long, default_value_t = harness_core::uicheck::DEFAULT_FLOOR)]
         floor: f64,
     },
-    /// Print a file of the UI kit (`tokens`, `base`, `shell`, `shots`), or `kit DIR` to write the whole kit
+    /// Print a file of the UI kit (`tokens`, `base`, `shell`, `shots`), `kit DIR` to write the whole kit, or `set-ui web|web-react|egui|none`
     Design {
-        #[arg(value_parser = ["tokens", "base", "shell", "shots", "kit"])]
+        #[arg(value_parser = ["tokens", "base", "shell", "shots", "kit", "set-ui"])]
         what: String,
-        /// Folder for `kit` (guides, cards, web and egui files, README, NOTICE)
+        /// Folder for `kit` (guides, cards, web and egui files, README, NOTICE); the kind for `set-ui`
         dir: Option<std::path::PathBuf>,
+        /// Routes `shots` visits, comma separated (default `/`)
+        #[arg(long, default_value = "/")]
+        paths: String,
         /// Overwrite the files of an existing kit
         #[arg(long)]
         force: bool,
@@ -709,7 +712,12 @@ fn main() -> Result<()> {
             theme,
             floor,
         }) => flowcmds::ui_check(paths, theme, floor),
-        Some(Command::Design { what, dir, force }) => flowcmds::design(&what, dir, force),
+        Some(Command::Design {
+            what,
+            dir,
+            force,
+            paths,
+        }) => flowcmds::design(&what, dir, force, &paths),
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
     }

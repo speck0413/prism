@@ -42,6 +42,8 @@ pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<
         bail!("no workflow {flow}: run `harness init` to add the tiers");
     }
     let before = tasks::list(ws)?.last().map_or(0, |t| t.id);
+    // `init` may have run in a folder with nothing in it: look again while the UI kind is none.
+    let detected = crate::design::redetect(ws, request)?;
     let planner = agents::list(ws)?
         .into_iter()
         .find(|a| a.name == "planner")
@@ -60,7 +62,9 @@ pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<
             ..Meta::default()
         },
         agent: Some(planner),
-        extra_allow: vec!["Bash(harness task add:*)".into()],
+        extra_allow: ["harness task add", "harness design"]
+            .map(|c| format!("Bash({c}:*)"))
+            .to_vec(),
         ..Call::default()
     };
     let out = dispatch(ws, setup, call)?;
@@ -71,6 +75,9 @@ pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<
         .into_iter()
         .filter(|t| t.id > before)
         .collect();
+    if let (Some((from, to)), Some(first)) = (&detected, added.first()) {
+        crate::design::record_change(ws, first.id, from, to, "detected at plan time");
+    }
     if flow != "auto" {
         for t in &added {
             tasks::set_workflow(ws, t.id, flow)?;

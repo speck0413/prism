@@ -16,7 +16,14 @@ use anyhow::Result;
 use std::sync::Arc;
 
 /// Always allowed: how the agent loads a context item.
-const CTX_LOAD_ALLOW: &str = "Bash(harness ctx load:*)";
+/// The harness's own commands every call may run, whatever the user's `allow` list says: the
+/// prompts tell agents to use them, so a missing entry would only make the call fail.
+const OWN_ALLOW: [&str; 4] = [
+    "Bash(harness ctx load:*)",
+    "Bash(harness task add:*)",
+    "Bash(harness design:*)",
+    "Bash(harness ui-check:*)",
+];
 
 /// Workspace state needed to build a call.
 pub struct Setup {
@@ -132,8 +139,10 @@ impl Setup {
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
         let mut allow = self.config.allow.clone();
-        allow.push(CTX_LOAD_ALLOW.into());
+        allow.extend(OWN_ALLOW.map(String::from));
         allow.extend(o.extra_allow.iter().cloned());
+        let mut seen = std::collections::HashSet::new();
+        allow.retain(|a| seen.insert(a.clone()));
         let backend = self.backend_name(o.backend).to_string();
         // `auto` without a task to size it by (ask, the planner, an unrouted chat) is the
         // planner family.

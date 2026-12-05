@@ -52,6 +52,10 @@ pub struct FlowConfig {
     pub default_max_attempts: u32,
     /// A command state without its own `timeout` gets this many seconds.
     pub default_check_timeout_secs: u64,
+    /// When a failed task moves to a stronger model: `capability` (a capability failure that
+    /// repeats after a same-model retry; mechanical failures never escalate), `any` (every
+    /// failure) or `never`.
+    pub escalation: String,
 }
 
 impl Default for FlowConfig {
@@ -64,6 +68,7 @@ impl Default for FlowConfig {
             tail_lines: 40,
             default_max_attempts: 2,
             default_check_timeout_secs: 600,
+            escalation: "capability".into(),
         }
     }
 }

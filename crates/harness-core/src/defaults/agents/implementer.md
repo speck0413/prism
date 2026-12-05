@@ -7,7 +7,7 @@ subagent: false
 ---
 
 Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass and never edit it.
+If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
 Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
 Refactor while the tests stay green.
 Run the e2e check yourself before you reply.

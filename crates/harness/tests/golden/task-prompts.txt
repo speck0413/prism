@@ -1,6 +1,6 @@
 === call 1 ===
 Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass and never edit it.
+If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
 Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
 Refactor while the tests stay green.
 Run the e2e check yourself before you reply.
@@ -35,7 +35,7 @@ Owner feedback: use sqlite, not postgres
 The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 === call 2 ===
 Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass and never edit it.
+If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
 Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
 Refactor while the tests stay green.
 Run the e2e check yourself before you reply.
@@ -75,7 +75,7 @@ Describe the steps here.
 The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 === call 3 ===
 Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass and never edit it.
+If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
 Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
 Refactor while the tests stay green.
 Run the e2e check yourself before you reply.
@@ -125,7 +125,7 @@ The check `echo boom; exit 3` exited 3 (expected exit 0).
 Full output: .harness/runs/checks/0001-implement-1.log
 Last 40 lines:
 boom
-[handoff] flow: escalated haiku → sonnet after: check failed
+[handoff] flow: first capability failure on this model (check failed): retried with the feedback before any escalation
 [attempt_started] flow: implement attempt 2
 [signal] implementer: ok
 [check] flow: boom
@@ -134,7 +134,7 @@ The check `echo boom; exit 3` exited 3 (expected exit 0).
 Full output: .harness/runs/checks/0001-implement-2.log
 Last 40 lines:
 boom
-[handoff] flow: escalated sonnet → opus after: check failed
+[handoff] flow: escalated haiku → sonnet after: check failed
 [attempt_started] flow: implement attempt 3
 [signal] implementer: ok
 [check] flow: boom

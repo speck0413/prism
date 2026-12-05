@@ -33,8 +33,8 @@ pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Resu
 }
 
 /// `harness design tokens|base|shell|shots`: print a file of the UI guide's kit; `kit DIR`
-/// writes the whole kit into DIR.
-pub fn design(what: &str, dir: Option<PathBuf>, force: bool) -> Result<()> {
+/// writes the whole kit into DIR; `set-ui KIND` records `[design] ui`.
+pub fn design(what: &str, dir: Option<PathBuf>, force: bool, paths: &str) -> Result<()> {
     match what {
         "kit" => {
             let Some(dir) = dir else {
@@ -46,7 +46,25 @@ pub fn design(what: &str, dir: Option<PathBuf>, force: bool) -> Result<()> {
         "tokens" => print!("{}", context::UI_TOKENS),
         "base" => print!("{}", context::UI_BASE),
         "shell" => print!("{}", context::UI_SHELL),
-        _ => print!("{}", context::UI_SHOTS),
+        "set-ui" => {
+            let kind = dir
+                .as_ref()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ws = harness_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+            let from = harness_core::design::set_ui(&ws, &kind)?;
+            if let Some(last) = harness_core::tasks::list(&ws)?.last() {
+                harness_core::design::record_change(
+                    &ws,
+                    last.id,
+                    &from,
+                    &kind,
+                    "set by the planner",
+                );
+            }
+            println!("[design] ui = {kind}");
+        }
+        _ => print!("{}", context::ui_shots(paths)?),
     }
     Ok(())
 }
