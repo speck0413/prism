@@ -909,6 +909,10 @@ cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch ta
   context breakdown, advisor) go in over one channel, `draw` renders a frame; the terminal loop and the
   end-to-end tests (fake `claude`, `TestBackend`, SVG shots in `target/tui-shots/`) drive the same methods.
   Setup removals and workflow listing/creation come from `harness-core/src/edit.rs`. Edits to workspace
+  `[ui] show_models` (default off) hides every model id in the TUI; Setup > Options flips it through
+  `edit::set_show_models`. Chat routes the first message with `auto::route` off the UI thread, like `harness chat`.
+  Board cards carry `escalated_to` and `review_raised_to` (from the thread's handoff entries).
+  Edits to workspace
   files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
   Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
 - egui: `harness-gui`, separate crate so the TUI build never pulls in egui.

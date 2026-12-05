@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-const SECTIONS: [(Section, &str); 7] = [
+const SECTIONS: [(Section, &str); 8] = [
     (Section::Mcp, "MCP servers"),
     (Section::Agents, "Subagents"),
     (Section::Skills, "Skills"),
@@ -24,7 +24,16 @@ const SECTIONS: [(Section, &str); 7] = [
     (Section::Workflows, "Workflows"),
     (Section::Models, "Models"),
     (Section::Memory, "Memory"),
+    (Section::Options, "Options"),
 ];
+
+/// The lists shown: the Models list only while `[ui] show_models` is on.
+fn visible(show_models: bool) -> Vec<(Section, &'static str)> {
+    SECTIONS
+        .into_iter()
+        .filter(|(s, _)| show_models || *s != Section::Models)
+        .collect()
+}
 
 pub struct Row {
     pub label: String,
@@ -84,8 +93,8 @@ impl SetupState {
         self.rows.get(self.sel)
     }
 
-    fn index(&self) -> usize {
-        SECTIONS
+    fn index(&self, show_models: bool) -> usize {
+        visible(show_models)
             .iter()
             .position(|(s, _)| *s == self.section)
             .unwrap_or(0)
@@ -103,10 +112,26 @@ fn rows(ws: &Workspace, rl: &Reloadable, section: Section) -> Result<Vec<Row>> {
             .into_iter()
             .map(|(n, s)| row(&n, s, &n))
             .collect(),
+        Section::Options => vec![row(
+            &format!(
+                "Show model choices (advanced): {}",
+                if rl.setup.config.show_models() {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            String::new(),
+            "show_models",
+        )],
         Section::Agents => agents::list(ws)?
             .into_iter()
             .map(|a| {
-                let model = a.model.map(|m| format!(" [{m}]")).unwrap_or_default();
+                let model = a
+                    .model
+                    .filter(|_| rl.setup.config.show_models())
+                    .map(|m| format!(" [{m}]"))
+                    .unwrap_or_default();
                 let sub = if a.subagent { "" } else { " (workflow role)" };
                 row(&a.name, format!("{}{model}{sub}", a.description), &a.name)
             })
@@ -192,7 +217,7 @@ fn add_hint(s: Section) -> Option<&'static str> {
         Section::Extensions => "Add extension: NAME (it stays untrusted until you press t)",
         Section::Workflows => "Add workflow: NAME | description",
         Section::Memory => "Remember: a one-line fact",
-        Section::Models => return None,
+        Section::Models | Section::Options => return None,
     })
 }
 
@@ -235,7 +260,7 @@ impl App {
                 }
             }
             KeyCode::Char('d') => match s.selected() {
-                Some(r) if s.section != Section::Models => {
+                Some(r) if !matches!(s.section, Section::Models | Section::Options) => {
                     s.confirm = Some(r.key.clone());
                 }
                 _ => self.set_flash("nothing to remove here", true),
@@ -244,14 +269,36 @@ impl App {
             KeyCode::Char('p') if s.section == Section::Models => self.setup_pin(true),
             KeyCode::Char('u') if s.section == Section::Models => self.setup_pin(false),
             KeyCode::Char('R') => self.reload(&Item::ALL),
+            KeyCode::Enter | KeyCode::Char(' ') if s.section == Section::Options => {
+                self.setup_toggle_models()
+            }
             _ => {}
         }
     }
 
     fn setup_move_section(&mut self, d: i32) {
-        let n = SECTIONS.len() as i32;
-        let i = (self.setup.index() as i32 + d).clamp(0, n - 1) as usize;
-        self.select_section(SECTIONS[i].0);
+        let show = self.rl.setup.config.show_models();
+        let list = visible(show);
+        let n = list.len() as i32;
+        let i = (self.setup.index(show) as i32 + d).clamp(0, n - 1) as usize;
+        self.select_section(list[i].0);
+    }
+
+    /// Flip `[ui] show_models` in harness.toml (through core) and re-read the config.
+    fn setup_toggle_models(&mut self) {
+        let on = !self.rl.setup.config.show_models();
+        if let Err(e) = edit::set_show_models(&self.ws, on) {
+            return self.set_flash(format!("error: {e:#}"), true);
+        }
+        self.reload(&[Item::Config]);
+        self.setup.refresh(&self.ws, &self.rl);
+        self.set_flash(
+            format!(
+                "model choices are now {}",
+                if on { "shown" } else { "hidden" }
+            ),
+            false,
+        );
     }
 
     fn setup_done(&mut self, r: Result<String>) {
@@ -295,7 +342,7 @@ impl App {
                 edit::new_workflow(&ws, name, desc).map(|_| format!("added {name}"))
             }
             Section::Memory => memory::add(&ws, text).map(|_| "remembered".to_string()),
-            Section::Models => Err(anyhow::anyhow!("models are not added")),
+            Section::Models | Section::Options => Err(anyhow::anyhow!("nothing to add here")),
         };
         let added = r.is_ok();
         self.setup_done(r);
@@ -322,7 +369,7 @@ impl App {
                 .map_err(Into::into)
                 .and_then(|n| memory::forget(&ws, n))
                 .map(|_| ()),
-            Section::Models => Ok(()),
+            Section::Models | Section::Options => Ok(()),
         }
         .map(|_| format!("removed {key}"));
         self.setup_done(r);
@@ -364,10 +411,11 @@ impl App {
     }
 
     pub(super) fn draw_setup(&mut self, f: &mut Frame, area: Rect) {
+        let show_models = self.rl.setup.config.show_models();
         let s = &self.setup;
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
         let cols = Layout::horizontal([Constraint::Length(18), Constraint::Min(10)]).split(rows[0]);
-        let names: Vec<Line> = SECTIONS
+        let names: Vec<Line> = visible(show_models)
             .iter()
             .map(|(sec, name)| {
                 let style = if *sec == s.section {
@@ -382,7 +430,10 @@ impl App {
             Paragraph::new(names).block(Block::default().borders(Borders::ALL).title(" Setup ")),
             cols[0],
         );
-        let title = SECTIONS[s.index()].1;
+        let title = SECTIONS
+            .iter()
+            .find(|(x, _)| *x == s.section)
+            .map_or("", |x| x.1);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" {title} ({}) ", s.rows.len()));
@@ -410,17 +461,19 @@ impl App {
                 Style::default()
             };
             let w = inner.width as usize;
-            let label = trunc(&r.label, 24);
-            lines.push(Line::from(Span::styled(
-                trunc(&format!(" {label:<24} {}", r.detail), w),
-                style,
-            )));
+            let text = if r.detail.is_empty() {
+                format!(" {}", r.label)
+            } else {
+                format!(" {:<24} {}", trunc(&r.label, 24), r.detail)
+            };
+            lines.push(Line::from(Span::styled(trunc(&text, w), style)));
         }
         f.render_widget(Paragraph::new(lines), inner);
 
         let keys = match s.section {
             Section::Extensions => "←→ list  ↑↓ item  a add  d remove  t trust  R reload all",
             Section::Models => "←→ list  ↑↓ item  p pin  u unpin  R reload all",
+            Section::Options => "←→ list  Enter or Space toggle  R reload all",
             _ => "←→ list  ↑↓ item  a add  d remove  R reload all",
         };
         if let Some(key) = &s.confirm {

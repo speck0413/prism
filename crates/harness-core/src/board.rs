@@ -61,6 +61,10 @@ pub struct Card {
     /// The note of the task's latest `signal` thread entry.
     pub last_signal: Option<String>,
     pub waiting_for_human: bool,
+    /// The family auto mode last escalated the task to (a failed attempt moved it up).
+    pub escalated_to: Option<String>,
+    /// The review the floor audit raised the task to (`light` or `full`).
+    pub review_raised_to: Option<String>,
     pub updated: String,
 }
 
@@ -82,7 +86,7 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
     let mut workflows: Vec<(String, Option<workflow::Workflow>)> = Vec::new();
     let mut names: Vec<String> = tasks.iter().map(|t| t.workflow.clone()).collect();
     if names.is_empty() {
-        names.push("tdd".into());
+        names.push("standard".into());
     }
     for name in names {
         if workflows.iter().any(|(n, _)| *n == name) {
@@ -176,6 +180,16 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
                     .find(|e| e.kind == Tk::Signal)
                     .map(|e| e.text.clone()),
                 waiting_for_human: human,
+                escalated_to: entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == Tk::Handoff && e.refs.contains_key("escalated"))
+                    .and_then(|e| e.ref_str("to").map(String::from)),
+                review_raised_to: entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == Tk::Handoff && e.refs.contains_key("review_raised"))
+                    .and_then(|e| e.ref_str("to").map(String::from)),
                 updated: t.updated.clone(),
             }
         })
@@ -284,10 +298,7 @@ mod tests {
             .into_iter()
             .map(|c| c.id)
             .collect();
-        assert_eq!(
-            ids,
-            ["todo", "red", "green", "redteam", "approve", "blocked", "done"]
-        );
+        assert_eq!(ids, ["todo", "red", "green", "blocked", "done"]);
     }
 
     #[test]

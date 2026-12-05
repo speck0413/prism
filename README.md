@@ -57,7 +57,7 @@ session cost, advisor hints, signed-in state, reload/watch indicator):
 | 2 Board | kanban from `board::snapshot`, cards move live; done green, in progress yellow (waiting for you counts), failed/blocked red, queued grey, always with the status word |
 | 3 Runs | dispatch table (time, task, state, agent, model, tokens, cost, guard/compaction marks) and totals by model |
 | 4 Context | the `harness context` panel: % used, auto-compact, categories (`≈` = estimate), expandable lists |
-| 5 Setup | MCP servers, subagents, skills, extensions (trust), workflows, models (pin/unpin), memory; reload all |
+| 5 Setup | MCP servers, subagents, skills, extensions (trust), workflows, models (pin/unpin), memory, options; reload all |
 
 Keys. Everywhere: `F1`-`F5` or `Alt+1`-`Alt+5` switch view, click a tab, `Ctrl+Q` quits; outside the chat
 also `1`-`5`, `Tab`, `Shift+Tab`.
@@ -75,6 +75,13 @@ also `1`-`5`, `Tab`, `Shift+Tab`.
 - Sign-in: at start `claude auth status --json` is read (only `loggedIn`). When false the banner "Not
   signed in to Claude. Press S to sign in." shows; `S` leaves the alternate screen, runs
   `claude auth login` in the full terminal, comes back and checks again.
+
+Models are hidden by default (`[ui] show_models = false`): the status line says only `auto`, Runs has no
+model column, the Models list is not offered and cards show `↑ escalated` instead of `↑sonnet`. Setup, Options,
+"Show model choices (advanced): off/on" flips the key in harness.toml. With `model = "auto"` the first chat
+message (and the first after `/model auto`) goes to the router, as in `harness chat`. The board columns are the
+task-scoped states of the tasks' workflows (default `standard`: red, green); a card shows `↑model` after an
+escalation and `audit:light|full` when the floor audit raised its review.
 
 Tests drive the real app with keys and a fake `claude` and render to ratatui's `TestBackend`; each
 asserted frame is written as an SVG to `target/tui-shots/` (`HARNESS_TUI_SNAPSHOT_DIR` changes the folder).

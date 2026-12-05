@@ -4,6 +4,7 @@
 use super::app::{App, Msg};
 use super::widgets::{trunc, wrap, Input};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use harness_core::auto;
 use harness_core::reload::Item;
 use harness_core::session::{self, Delivery, SessionControl};
 use harness_core::setup::Overrides;
@@ -64,10 +65,15 @@ pub(super) struct Chat {
     hints_seen: HashSet<String>,
     pub hint_count: usize,
     restart_when_idle: bool,
+    /// Auto mode: the next message goes to the router, which picks the model (once).
+    pub routing: bool,
+    /// The router is running; messages typed meanwhile wait here and go out in order.
+    router_busy: bool,
+    waiting: Vec<String>,
 }
 
 impl Chat {
-    pub fn new() -> Chat {
+    pub fn new(routing: bool) -> Chat {
         Chat {
             items: Vec::new(),
             input: Input::default(),
@@ -92,6 +98,9 @@ impl Chat {
             hints_seen: HashSet::new(),
             hint_count: 0,
             restart_when_idle: false,
+            routing,
+            router_busy: false,
+            waiting: Vec::new(),
         }
     }
 
@@ -99,7 +108,14 @@ impl Chat {
         self.live.as_ref().is_some_and(|c| c.is_busy())
     }
 
-    pub fn model_label(&self) -> String {
+    /// The status-line model: only "auto" while models are hidden (`[ui] show_models`).
+    pub fn model_label(&self, show_models: bool) -> String {
+        if !show_models {
+            return auto::AUTO.into();
+        }
+        if self.routing {
+            return "auto (router picks)".into();
+        }
         let source = if self.model_override.is_some() {
             "set"
         } else if self.family.is_some() {
@@ -472,6 +488,72 @@ impl App {
     }
 
     fn chat_send(&mut self, text: &str) {
+        if self.chat.routing {
+            self.chat_route(text);
+            return;
+        }
+        self.chat_deliver(text);
+    }
+
+    /// Auto mode: one cheap call picks the model for the message; the session then starts (or
+    /// restarts, resuming) on it and keeps it until the user asks `/model auto` again. The call
+    /// runs off the UI thread; messages typed meanwhile wait and go out in order.
+    fn chat_route(&mut self, text: &str) {
+        self.chat.items.push(Entry::User {
+            text: text.to_string(),
+            queued: true,
+        });
+        self.chat.waiting.push(text.to_string());
+        if self.chat.router_busy {
+            return;
+        }
+        self.chat.router_busy = true;
+        let (tx, ws, message) = (self.tx.clone(), self.ws.clone(), text.to_string());
+        std::thread::spawn(move || {
+            let routed = harness_core::setup::Setup::load(&ws)
+                .and_then(|setup| auto::route(&ws, &setup, &message))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Routed(routed));
+        });
+    }
+
+    pub(super) fn chat_routed(&mut self, routed: Result<auto::Routed, String>) {
+        self.chat.router_busy = false;
+        let show = self.rl.setup.config.show_models();
+        let family = match routed {
+            Ok(r) => {
+                if let Some(note) = r.note {
+                    self.chat_note(note);
+                }
+                r.family
+            }
+            Err(e) => {
+                let f = self.rl.setup.config.auto.planner.clone();
+                self.chat_note(if show {
+                    format!("router failed ({e}); using {f}")
+                } else {
+                    format!("router failed ({e}); using the default model")
+                });
+                f
+            }
+        };
+        if show {
+            self.chat_note(format!("router: {family}"));
+        }
+        self.chat.model_override = Some(family);
+        self.chat.routing = false;
+        self.refresh_model();
+        self.chat_restart();
+        for text in std::mem::take(&mut self.chat.waiting) {
+            self.chat.clear_queued();
+            self.chat
+                .items
+                .retain(|i| !matches!(i, Entry::User { text: t, .. } if *t == text));
+            self.chat_deliver(&text);
+        }
+    }
+
+    fn chat_deliver(&mut self, text: &str) {
         let mut turn = harness_core::ext::Turn {
             prompt: text.to_string(),
             model: self.chat.model.clone(),
@@ -524,13 +606,19 @@ impl App {
                 )),
             },
             "model" if args.is_empty() => {
-                let label = self.chat.model_label();
+                let label = self.chat.model_label(self.rl.setup.config.show_models());
                 self.chat_note(format!("model: {label}"));
             }
+            "model" if auto::is_auto(args) => {
+                self.chat.routing = true;
+                self.chat.model_override = None;
+                self.chat_note("the router picks the model for your next message".into());
+            }
             "model" => {
+                self.chat.routing = false;
                 self.chat.model_override = Some(args.to_string());
                 self.refresh_model();
-                let label = self.chat.model_label();
+                let label = self.chat.model_label(self.rl.setup.config.show_models());
                 self.chat_note(format!("model: {label}"));
                 self.chat_restart_when_idle();
             }
@@ -544,7 +632,7 @@ impl App {
                     "/design:NAME",
                     "/memory",
                     "/mcp:NAME",
-                    "/model [NAME]",
+                    "/model [NAME|auto]",
                     "/interrupt",
                     "/quit",
                 ]

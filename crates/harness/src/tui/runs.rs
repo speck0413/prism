@@ -64,29 +64,36 @@ impl App {
     }
 
     pub(super) fn draw_runs(&mut self, f: &mut Frame, area: Rect) {
+        let show_models = self.rl.setup.config.show_models();
         let r = &self.runs;
         if let Some(e) = &r.error {
             f.render_widget(Paragraph::new(format!(" error: {e}")), area);
             return;
         }
         let (rows, total) = stats::aggregate(&r.records, GroupBy::Model);
-        let totals_h = rows.len() as u16 + 4;
+        let totals_h = if show_models { rows.len() as u16 } else { 0 } + 4;
         let parts = Layout::vertical([
             Constraint::Min(4),
             Constraint::Length(totals_h.min(area.height / 2)),
         ])
         .split(area);
 
-        let header = Row::new([
-            "time",
-            "task",
-            "state",
-            "agent",
-            "model",
-            "tokens in/out",
-            "cost",
-            "marks",
-        ])
+        let header = Row::new(
+            [
+                "time",
+                "task",
+                "state",
+                "agent",
+                "model",
+                "tokens in/out",
+                "cost",
+                "marks",
+            ]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| show_models || *i != 4)
+            .map(|(_, h)| h),
+        )
         .style(Style::default().add_modifier(Modifier::BOLD));
         let body: Vec<Row> = r
             .records
@@ -103,7 +110,7 @@ impl App {
                 } else {
                     Style::default()
                 };
-                Row::new(vec![
+                let mut cells = vec![
                     time.to_string(),
                     x.task.clone().unwrap_or_else(|| "-".into()),
                     x.state.clone().unwrap_or_else(|| "-".into()),
@@ -116,41 +123,55 @@ impl App {
                     ),
                     format!("${:.4}", x.cost_usd),
                     marks(x),
-                ])
-                .style(style)
+                ];
+                if !show_models {
+                    cells.remove(4);
+                }
+                Row::new(cells).style(style)
             })
             .collect();
-        let table = Table::new(
-            body,
-            [
-                Constraint::Length(9),
-                Constraint::Length(6),
-                Constraint::Length(10),
-                Constraint::Length(16),
-                Constraint::Length(25),
-                Constraint::Length(14),
-                Constraint::Length(9),
-                Constraint::Min(8),
-            ],
-        )
-        .header(header)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Dispatches ({}) · ↑↓ scroll · r reload ",
-            r.records.len()
-        )));
+        let mut widths = vec![
+            Constraint::Length(9),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(16),
+            Constraint::Length(25),
+            Constraint::Length(14),
+            Constraint::Length(9),
+            Constraint::Min(8),
+        ];
+        if !show_models {
+            widths.remove(4);
+        }
+        let table = Table::new(body, widths).header(header).block(
+            Block::default().borders(Borders::ALL).title(format!(
+                " Dispatches ({}) · ↑↓ scroll · r reload ",
+                r.records.len()
+            )),
+        );
         f.render_widget(table, parts[0]);
 
         let mut lines = vec![Line::styled(
             format!(
                 "{:<26} {:>6} {:>10} {:>10} {:>10} {:>11}",
-                "model", "calls", "input", "output", "cost", "compactions"
+                if show_models { "model" } else { "total" },
+                "calls",
+                "input",
+                "output",
+                "cost",
+                "compactions"
             ),
             Style::default().add_modifier(Modifier::BOLD),
         )];
-        for row in rows.iter().chain([&total]) {
+        let shown: Vec<_> = if show_models {
+            rows.iter().chain([&total]).collect()
+        } else {
+            vec![&total]
+        };
+        for row in shown {
             lines.push(Line::from(format!(
                 "{:<26} {:>6} {:>10} {:>10} {:>10} {:>11}",
-                trunc(&row.key, 26),
+                trunc(if show_models { &row.key } else { "all" }, 26),
                 row.calls,
                 row.input_tokens + row.cache_read_tokens + row.cache_creation_tokens,
                 row.output_tokens,
@@ -159,11 +180,13 @@ impl App {
             )));
         }
         f.render_widget(
-            Paragraph::new(lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Totals by model "),
-            ),
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(
+                if show_models {
+                    " Totals by model "
+                } else {
+                    " Totals "
+                },
+            )),
             parts[1],
         );
     }

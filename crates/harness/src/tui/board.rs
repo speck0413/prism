@@ -502,6 +502,7 @@ impl App {
         }
         let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
         let body = rows[0];
+        let show_models = self.rl.setup.config.show_models();
         let b = &mut self.board;
         let Some(board) = b.board.clone() else {
             let msg = b.error.clone().unwrap_or_else(|| "loading…".into());
@@ -551,7 +552,7 @@ impl App {
                     (CARD_ROWS - 1).min(inner.height.saturating_sub(i as u16 * CARD_ROWS)),
                 );
                 let selected = here && b.cur_id == Some(card.id);
-                draw_card(f, r, card, selected);
+                draw_card(f, r, card, selected, show_models);
                 b.hits.push((r, card.id));
             }
         }
@@ -593,6 +594,7 @@ impl App {
     }
 
     fn draw_overlay(&mut self, f: &mut Frame, area: Rect) {
+        let show_models = self.rl.setup.config.show_models();
         let Some(ov) = &mut self.board.overlay else {
             return;
         };
@@ -640,7 +642,7 @@ impl App {
                 let mut header_at = Vec::new();
                 for (i, t) in turns.iter().enumerate() {
                     header_at.push(lines.len());
-                    lines.extend(turn_lines(t, open[i], i == *sel, w));
+                    lines.extend(turn_lines(t, open[i], i == *sel, w, show_models));
                 }
                 if turns.is_empty() {
                     lines.push(Line::from("no dispatches yet for this task"));
@@ -710,7 +712,25 @@ impl App {
     }
 }
 
-fn draw_card(f: &mut Frame, r: Rect, c: &Card, selected: bool) {
+/// What happened to the card's model and review on the way, one short mark each: an escalation
+/// (`↑sonnet`, or `↑ escalated` while models are hidden) and the floor audit's raise
+/// (`audit:full`).
+fn marks(c: &Card, show_models: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(to) = &c.escalated_to {
+        out.push(if show_models {
+            format!("↑{to}")
+        } else {
+            "↑ escalated".to_string()
+        });
+    }
+    if let Some(r) = &c.review_raised_to {
+        out.push(format!("audit:{r}"));
+    }
+    out
+}
+
+fn draw_card(f: &mut Frame, r: Rect, c: &Card, selected: bool, show_models: bool) {
     let color = card_color(c.color);
     let w = r.width as usize;
     let mut title_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
@@ -725,12 +745,19 @@ fn draw_card(f: &mut Frame, r: Rect, c: &Card, selected: bool) {
         )),
         Line::from(Span::styled(status_word(c), Style::default().fg(color))),
     ];
+    let marks = marks(c, show_models);
+    for m in &marks {
+        lines.push(Line::from(Span::styled(
+            trunc(m, w),
+            Style::default().fg(Color::Magenta),
+        )));
+    }
     if c.waiting_for_human {
         lines.push(Line::from(Span::styled(
             "waiting for you",
             Style::default().fg(Color::Yellow),
         )));
-    } else if let Some(a) = &c.agent {
+    } else if let (Some(a), true) = (&c.agent, marks.is_empty()) {
         lines.push(Line::from(Span::styled(trunc(a, w), dim)));
     }
     let mut detail = Vec::new();
@@ -746,9 +773,15 @@ fn draw_card(f: &mut Frame, r: Rect, c: &Card, selected: bool) {
     f.render_widget(Paragraph::new(lines), r);
 }
 
-fn turn_lines(t: &Turn, open: bool, selected: bool, w: usize) -> Vec<Line<'static>> {
+fn turn_lines(
+    t: &Turn,
+    open: bool,
+    selected: bool,
+    w: usize,
+    show_models: bool,
+) -> Vec<Line<'static>> {
     let head = format!(
-        "{} {}{} · {} · {} · ${:.2} · {} in / {} out · {} tool call(s){}",
+        "{} {}{} · {}{} · ${:.2} · {} in / {} out · {} tool call(s){}",
         if open { "▾" } else { "▸" },
         t.state.clone().unwrap_or_else(|| "-".into()),
         if t.attempt > 0 {
@@ -757,7 +790,11 @@ fn turn_lines(t: &Turn, open: bool, selected: bool, w: usize) -> Vec<Line<'stati
             String::new()
         },
         t.agent.clone().unwrap_or_else(|| "-".into()),
-        t.model,
+        if show_models {
+            format!(" · {}", t.model)
+        } else {
+            String::new()
+        },
         t.cost_usd,
         t.input_tokens,
         t.output_tokens,

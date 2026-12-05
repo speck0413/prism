@@ -237,6 +237,15 @@ impl T {
         });
     }
 
+    /// Turn "Show model choices (advanced)" on through the Setup view, as a user would.
+    fn show_models(&mut self) {
+        self.key(KeyCode::F(5));
+        self.app.select_section(Section::Options);
+        self.assert_frame("Show model choices (advanced): off");
+        self.key(KeyCode::Enter);
+        self.assert_frame("Show model choices (advanced): on");
+    }
+
     fn shot(&self, name: &str) {
         svg::write(name, &self.last);
     }
@@ -275,12 +284,12 @@ fn text_of(buf: &Buffer) -> String {
 fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued() {
     let mut t = T::new();
     t.wait("sign-in check", |a| a.auth_known());
-    let frame = t.assert_frame("claude-sonnet-9-1");
-    assert!(
-        frame.contains("auto"),
-        "model source in the status line\n{frame}"
-    );
+    // Models are hidden by default: the status line says only "auto".
+    let frame = t.assert_frame("model auto");
+    assert!(!frame.contains("claude-"), "{frame}");
     assert!(frame.contains("signed in"), "{frame}");
+    // The first message goes to the router (the first one-shot call), which picks haiku.
+    std::fs::write(t.path("t/reply.1"), "MODEL: haiku").unwrap();
 
     t.type_text("slow");
     t.key(KeyCode::Enter);
@@ -310,10 +319,14 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     t.wait("the turn to end", |a| !a.chat_busy());
     let frame = t.assert_frame("$0.01");
     assert!(
-        frame.contains("ctx 0.2%"),
-        "context percent of 1000000\n{frame}"
+        frame.contains("ctx 1.0%"),
+        "context percent of haiku's 200000 (the router picked haiku)\n{frame}"
     );
     t.shot("chat-answered");
+    // With models shown, the status line names what the router picked.
+    t.show_models();
+    t.assert_frame("claude-haiku-9-1");
+    t.key(KeyCode::F(1));
 
     // Enter on an empty input expands the selected tool call.
     t.key(KeyCode::Enter);
@@ -357,7 +370,10 @@ fn slash_commands_remember_model_reload_and_unknown() {
         .contains("the build uses cargo"));
     t.type_text("/model");
     t.key(KeyCode::Enter);
-    t.assert_frame("model: claude-sonnet-9-1");
+    t.assert_frame("model: auto");
+    t.type_text("/model auto");
+    t.key(KeyCode::Enter);
+    t.assert_frame("the router picks the model for your next message");
     t.type_text("/reload");
     t.key(KeyCode::Enter);
     t.assert_frame("reloaded memory");
@@ -607,6 +623,7 @@ fn runs_view_lists_dispatches_and_totals_by_model() {
         a.card_state(id).as_deref() == Some("approve")
     });
     run.join().unwrap();
+    t.show_models();
     t.key(KeyCode::F(3));
     let frame = t.wait_frame("tdd-red");
     for needle in [
@@ -713,11 +730,11 @@ fn setup_agents_skills_workflows_extensions_and_trust() {
     t.assert_frame("added review");
 
     t.app.select_section(Section::Workflows);
-    t.assert_frame("tdd");
+    t.assert_frame("standard");
     t.key(KeyCode::Char('a'));
-    t.type_text("quick | one step");
+    t.type_text("mine | one step");
     t.key(KeyCode::Enter);
-    t.assert_frame("added quick");
+    t.assert_frame("added mine");
 
     t.app.select_section(Section::Extensions);
     t.key(KeyCode::Char('a'));
@@ -735,7 +752,7 @@ fn setup_agents_skills_workflows_extensions_and_trust() {
 #[test]
 fn setup_models_pin_unpin_memory_and_reload_all() {
     let mut t = T::new();
-    t.key(KeyCode::F(5));
+    t.show_models();
     t.app.select_section(Section::Models);
     let frame = t.assert_frame("claude-sonnet-9-1");
     assert!(frame.contains("latest"), "{frame}");
@@ -814,4 +831,122 @@ fn only_logged_in_is_read_from_the_auth_status() {
     );
     assert_eq!(super::parse_logged_in(r#"{"loggedIn":false}"#), Some(false));
     assert_eq!(super::parse_logged_in("not json"), None);
+}
+
+// ---------------------------------------------------------------- auto mode and tiers
+
+#[test]
+fn models_are_hidden_by_default_and_appear_after_the_setup_toggle() {
+    let mut t = T::new();
+    let id = add_task(&t, "Login");
+    let run = t.start_flow(id);
+    t.wait("approve", |a| {
+        a.card_state(id).as_deref() == Some("approve")
+    });
+    run.join().unwrap();
+    assert!(!t.ws.config_path().to_str().unwrap().is_empty());
+    assert!(!harness_core::config::Config::load(&t.ws)
+        .unwrap()
+        .show_models());
+
+    // Status line, Runs, Setup and the board show no model.
+    let frame = t.assert_frame("model auto");
+    assert!(!frame.contains("claude-"), "{frame}");
+    t.key(KeyCode::F(3));
+    let frame = t.wait_frame("tdd-red");
+    assert!(
+        !frame.contains("claude-") && !frame.contains("fake"),
+        "{frame}"
+    );
+    let header = frame.lines().find(|l| l.contains("tokens in/out")).unwrap();
+    assert!(!header.contains("model"), "no model column\n{frame}");
+    assert!(!frame.contains("by model"), "no totals by model\n{frame}");
+    assert!(frame.contains("Totals"), "{frame}");
+    t.shot("runs-models-hidden");
+    t.key(KeyCode::F(2));
+    let frame = t.wait_frame("0001");
+    assert!(!frame.contains("claude-"), "{frame}");
+    t.key(KeyCode::F(5));
+    let frame = t.assert_frame("Options");
+    assert!(!frame.contains("Models"), "no Models list\n{frame}");
+    t.app.select_section(Section::Options);
+    let frame = t.assert_frame("Show model choices (advanced): off");
+    t.shot("setup-options-models-hidden");
+    assert!(!frame.contains("claude-"), "{frame}");
+
+    // The toggle writes [ui] show_models through core and everything shows models at once.
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("Show model choices (advanced): on");
+    assert!(frame.contains("Models"), "the Models list is back\n{frame}");
+    assert!(
+        frame.contains("auto (router picks)"),
+        "status line says the router has not picked yet\n{frame}"
+    );
+    assert!(std::fs::read_to_string(t.ws.config_path())
+        .unwrap()
+        .contains("show_models = true"));
+    t.shot("setup-options-models-shown");
+    t.key(KeyCode::F(3));
+    let frame = t.assert_frame("model");
+    assert!(frame.contains("Totals by model"), "{frame}");
+    assert!(frame.contains("fake"), "the model column is back\n{frame}");
+    t.shot("runs-models-shown");
+
+    // And off again.
+    t.key(KeyCode::F(5));
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("Show model choices (advanced): off");
+    assert!(!frame.contains("claude-"), "{frame}");
+}
+
+#[test]
+fn the_default_board_is_the_standard_tier_with_no_redteam_or_approve_column() {
+    let mut t = T::new();
+    t.key(KeyCode::F(2));
+    let frame = t.wait_frame("todo");
+    for hidden in ["redteam", "approve"] {
+        assert!(!frame.contains(hidden), "{hidden} column\n{frame}");
+    }
+    assert!(frame.contains("red") && frame.contains("green"), "{frame}");
+    t.shot("board-standard-columns");
+
+    // A task added the way `harness task add` does (standard) sits in the todo column.
+    tasks::add(&t.ws, "Standard task", "", "standard").unwrap();
+    t.key(KeyCode::Char('r'));
+    let frame = t.assert_frame("0001");
+    assert!(card_is_under(&mut t, "todo", "0001"), "{frame}");
+}
+
+#[test]
+fn cards_show_escalations_and_the_floor_audit_raise() {
+    let mut t = T::new();
+    let id = tasks::add(&t.ws, "Hard one", "", "standard").unwrap().id;
+    tasks::set_state(&t.ws, id, "green", "x").unwrap();
+    thread::record(
+        &t.ws,
+        id,
+        thread::Kind::Handoff,
+        "flow",
+        "escalated haiku -> sonnet after: check failed",
+        serde_json::json!({ "escalated": true, "from": "haiku", "to": "sonnet", "state": "green" }),
+    );
+    thread::record(
+        &t.ws,
+        id,
+        thread::Kind::Handoff,
+        "flow",
+        "review raised none -> light",
+        serde_json::json!({ "review_raised": true, "from": "none", "to": "light" }),
+    );
+    t.key(KeyCode::F(2));
+    t.key(KeyCode::Char('r'));
+    // Models hidden: the mark says an escalation happened, not which model.
+    let frame = t.assert_frame("↑ escalated");
+    assert!(frame.contains("audit:light"), "{frame}");
+    assert!(!frame.contains("↑sonnet"), "{frame}");
+    t.show_models();
+    t.key(KeyCode::F(2));
+    let frame = t.assert_frame("↑sonnet");
+    assert!(frame.contains("audit:light"), "{frame}");
+    t.shot("board-escalated");
 }

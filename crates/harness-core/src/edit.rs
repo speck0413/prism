@@ -95,6 +95,50 @@ fn remove_file(path: std::path::PathBuf, what: &str, name: &str) -> Result<()> {
     std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
 }
 
+/// Set `[ui] show_models` in `.harness/harness.toml` (the toggle front ends offer in Setup).
+pub fn set_show_models(ws: &Workspace, on: bool) -> Result<()> {
+    let path = ws.config_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(&path, with_show_models(&text, on))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `text` with `[ui] show_models` set: the key's line is rewritten in place (its comment kept),
+/// or added under `[ui]`, or a `[ui]` table is appended.
+fn with_show_models(text: &str, on: bool) -> String {
+    let value = if on { "true" } else { "false" };
+    let mut out: Vec<String> = Vec::new();
+    let (mut in_ui, mut done, mut ui_seen) = (false, false, false);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if in_ui && !done {
+                out.push(format!("show_models = {value}"));
+                done = true;
+            }
+            in_ui = t.split('#').next().unwrap_or("").trim() == "[ui]";
+            ui_seen |= in_ui;
+        } else if in_ui && !done && t.split('=').next().map(str::trim) == Some("show_models") {
+            let comment = line.find('#').map(|i| format!(" {}", &line[i..]));
+            out.push(format!(
+                "show_models = {value}{}",
+                comment.unwrap_or_default()
+            ));
+            done = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !done {
+        if !ui_seen {
+            out.push(String::new());
+            out.push("[ui]".into());
+        }
+        out.push(format!("show_models = {value}"));
+    }
+    out.join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,13 +172,36 @@ mod tests {
     #[test]
     fn workflows_are_listed_created_and_removed() {
         let (_d, ws) = ws();
-        assert_eq!(list_workflows(&ws)[0].0, "tdd");
-        new_workflow(&ws, "quick", "one step \"only\"").unwrap();
-        assert!(new_workflow(&ws, "quick", "").is_err());
+        assert!(list_workflows(&ws).iter().any(|(n, _)| n == "standard"));
+        new_workflow(&ws, "mine", "one step \"only\"").unwrap();
+        assert!(new_workflow(&ws, "mine", "").is_err());
         let all = list_workflows(&ws);
-        assert!(all.contains(&("quick".to_string(), "one step \"only\"".to_string())));
-        assert!(crate::workflow::load(&ws, "quick", &[]).is_ok());
-        remove_workflow(&ws, "quick").unwrap();
-        assert!(list_workflows(&ws).iter().all(|(n, _)| n != "quick"));
+        assert!(all.contains(&("mine".to_string(), "one step \"only\"".to_string())));
+        assert!(crate::workflow::load(&ws, "mine", &[]).is_ok());
+        remove_workflow(&ws, "mine").unwrap();
+        assert!(list_workflows(&ws).iter().all(|(n, _)| n != "mine"));
+    }
+}
+
+#[cfg(test)]
+mod show_models_tests {
+    use super::with_show_models;
+
+    #[test]
+    fn rewrites_adds_and_appends() {
+        let a = "[ui]\nshow_models = false   # hide\n\n[council]\nx = 1\n";
+        assert_eq!(
+            with_show_models(a, true),
+            "[ui]\nshow_models = true # hide\n\n[council]\nx = 1\n"
+        );
+        let b = "[ui]\n\n[council]\nx = 1\n";
+        assert!(with_show_models(b, true).contains("show_models = true\n[council]"));
+        let c = "model = \"auto\"\n";
+        assert_eq!(
+            with_show_models(c, true),
+            "model = \"auto\"\n\n[ui]\nshow_models = true\n"
+        );
+        let d = "[ui]\n";
+        assert_eq!(with_show_models(d, false), "[ui]\nshow_models = false\n");
     }
 }

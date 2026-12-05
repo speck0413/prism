@@ -68,6 +68,8 @@ pub enum Section {
     Workflows,
     Models,
     Memory,
+    /// Display options: the "show model choices" toggle.
+    Options,
 }
 
 /// Something the terminal loop must do for the app because it needs the whole terminal.
@@ -90,6 +92,8 @@ pub enum Msg {
     Auth(Option<bool>),
     Context(u64, Result<Box<Breakdown>, String>),
     Hints(Vec<(String, String)>),
+    /// The router's answer for the message(s) that waited for it.
+    Routed(Result<harness_core::auto::Routed, String>),
 }
 
 pub(super) struct Flash {
@@ -124,7 +128,7 @@ impl App {
         let rl = Reloadable::load(&ws)?;
         let (tx, rx) = channel();
         let mut app = App {
-            chat: Chat::new(),
+            chat: Chat::new(harness_core::auto::is_auto(&rl.setup.config.model)),
             board: BoardState::default(),
             runs: RunsState::default(),
             context: ContextState::default(),
@@ -240,6 +244,7 @@ impl App {
             }
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
+            Msg::Routed(r) => self.chat_routed(r),
         }
     }
 
@@ -560,7 +565,7 @@ impl App {
         };
         let text = format!(
             " model {} | {} | ${:.2} | advice {} | {} | watch on, {}",
-            self.chat.model_label(),
+            self.chat.model_label(self.rl.setup.config.show_models()),
             self.chat.context_label(),
             self.chat.cost,
             self.chat.hint_count,
