@@ -1,0 +1,12 @@
+#!/bin/sh
+echo "$*" >> "$FAKE_REMOTE_ROOT/scp.log"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-P|-i|-F) shift 2;;
+    --) shift; break;;
+    -*) shift;;
+    *) break;;
+  esac
+done
+src="$1"; dst="${2#*:}"
+cp "$src" "$FAKE_REMOTE_HOME/$dst"

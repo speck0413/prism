@@ -7,13 +7,12 @@ use super::theme::{Look, Theme, Tok};
 use super::widgets::{centered, contains, pad, trunc, wrap, Input};
 use super::words::{clock_iso, count, kind_word, money, plain_state, task_ref};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use harness_core::board::{self, Board, Card, Status};
-use harness_core::conversation::{self, Turn};
-use harness_core::ext::Extensions;
-use harness_core::thread::{self, Delivery, Entry, Kind};
+use harness_core::api::{self, Action};
+use harness_core::board::{Board, Card, Status};
+use harness_core::conversation::Turn;
+use harness_core::tasks;
+use harness_core::thread::{Delivery, Entry, Kind};
 use harness_core::words as plain;
-use harness_core::workspace::Workspace;
-use harness_core::{actions, tasks};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -137,8 +136,8 @@ impl BoardState {
         })
     }
 
-    pub fn refresh(&mut self, ws: &Workspace) {
-        match board::snapshot(ws) {
+    pub fn refresh(&mut self, api: &dyn api::Workspace) {
+        match api.board() {
             Ok(b) => {
                 self.board = Some(b);
                 self.error = None;
@@ -259,10 +258,6 @@ fn status_word(c: &Card) -> &'static str {
 }
 
 impl App {
-    fn ext(&self) -> Extensions {
-        self.rl.setup.ext.clone()
-    }
-
     // ------------------------------------------------------------ keys
 
     pub(super) fn board_key(&mut self, k: KeyEvent) {
@@ -279,7 +274,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.board.go(0, 1),
             KeyCode::Enter => self.open_menu(),
             KeyCode::Char('d') => self.details = !self.details,
-            KeyCode::Char('r') => self.board.refresh(&self.ws),
+            KeyCode::Char('r') => self.board.refresh(&*self.api),
             _ => {}
         }
     }
@@ -449,7 +444,7 @@ impl App {
         let result: anyhow::Result<()> = (|| {
             match act {
                 Act::Conversation => {
-                    let turns = conversation::for_task(&self.ws, id)?;
+                    let turns = self.api.conversation(id)?;
                     self.board.overlay = Some(Overlay::Conversation {
                         task: id,
                         open: vec![false; turns.len()],
@@ -462,15 +457,18 @@ impl App {
                 Act::Move => self.prompt(PromptKind::Move, id),
                 Act::Reject => self.prompt(PromptKind::Reject, id),
                 Act::History => {
-                    tasks::get(&self.ws, id)?;
+                    let entries = self.api.thread(id)?;
                     self.board.overlay = Some(Overlay::Thread {
                         task: id,
-                        entries: thread::read(&self.ws, id),
+                        entries,
                         up: 0,
                     });
                 }
                 Act::Approve => {
-                    let t = actions::approve(&self.ws, &self.ext(), id, "")?;
+                    let t = self.api.act(&Action::Approve {
+                        id,
+                        note: String::new(),
+                    })?;
                     self.set_flash(
                         format!(
                             "{} approved. Next: {}.",
@@ -481,7 +479,10 @@ impl App {
                     );
                 }
                 Act::Retry => {
-                    let t = actions::retry(&self.ws, &self.ext(), id, "")?;
+                    let t = self.api.act(&Action::Retry {
+                        id,
+                        note: String::new(),
+                    })?;
                     self.set_flash(
                         format!(
                             "{} is trying again: {}.",
@@ -492,12 +493,12 @@ impl App {
                     );
                 }
                 Act::RunNow => {
-                    actions::run_now(&self.ws, &actions::harness_exe(), id)?;
+                    self.api.act(&Action::RunNow { id })?;
                     self.set_flash(format!("{} is running.", task_ref(id)), false);
                 }
-                Act::CheckLog => match check_log(&self.ws, id) {
-                    Some(path) => {
-                        let text = std::fs::read_to_string(&path)?;
+                Act::CheckLog => match self.api.check_log(id)? {
+                    Some(log) => {
+                        let text = log.text;
                         self.board.overlay = Some(Overlay::Text {
                             title: format!("Check log of {}", self.task_label(id)),
                             lines: text.lines().map(String::from).collect(),
@@ -512,7 +513,7 @@ impl App {
         if let Err(e) = result {
             self.set_flash(format!("{e:#}"), true);
         }
-        self.board.refresh(&self.ws);
+        self.board.refresh(&*self.api);
     }
 
     fn prompt(&mut self, kind: PromptKind, task: u32) {
@@ -525,30 +526,49 @@ impl App {
 
     fn submit_prompt(&mut self, kind: PromptKind, id: u32, text: &str) {
         let text = text.trim();
-        let ext = self.ext();
         let r: anyhow::Result<String> = match kind {
-            PromptKind::Feedback => actions::note(&self.ws, id, text).map(|d| match d {
-                Delivery::Session(_) => "Feedback sent. Claude has it now.".to_string(),
-                Delivery::Pending => "Feedback saved. Claude reads it next run.".to_string(),
-            }),
-            PromptKind::Add => tasks::add(&self.ws, text, "", "standard")
+            PromptKind::Feedback => self
+                .api
+                .act(&Action::Note {
+                    id,
+                    text: text.to_string(),
+                })
+                .map(|o| match o.delivery {
+                    Some(Delivery::Session(_)) => "Feedback sent. Claude has it now.".to_string(),
+                    _ => "Feedback saved. Claude reads it next run.".to_string(),
+                }),
+            PromptKind::Add => self
+                .api
+                .add_task(text, "standard")
                 .map(|t| format!("Added {} {}.", task_ref(t.id), t.title)),
-            PromptKind::Move => actions::move_to(&self.ws, &ext, id, &self.state_id(text), "")
+            PromptKind::Move => self
+                .api
+                .act(&Action::Move {
+                    id,
+                    to: self.state_id(text),
+                    note: String::new(),
+                })
                 .map(|t| format!("{} moved to {}.", task_ref(id), plain_state(&t.state))),
-            PromptKind::Reject => actions::reject(&self.ws, &ext, id, text).map(|t| {
-                format!(
-                    "{} sent back. Next: {}.",
-                    task_ref(id),
-                    plain_state(&t.state)
-                )
-            }),
+            PromptKind::Reject => self
+                .api
+                .act(&Action::Reject {
+                    id,
+                    note: text.to_string(),
+                })
+                .map(|t| {
+                    format!(
+                        "{} sent back. Next: {}.",
+                        task_ref(id),
+                        plain_state(&t.state)
+                    )
+                }),
         };
         match r {
             Ok(m) => self.set_flash(m, false),
             Err(e) => self.set_flash(format!("{e:#}"), true),
         }
         self.board.overlay = None;
-        self.board.refresh(&self.ws);
+        self.board.refresh(&*self.api);
     }
 
     fn overlay_scroll(&mut self, d: i32) {
@@ -1249,24 +1269,4 @@ pub(super) fn thread_lines(
         out.push(Line::styled(" Nothing has happened yet.", th.dim()));
     }
     out
-}
-
-/// The newest check log of a task: the one its last check entry names, else the newest file in
-/// `runs/checks` for it.
-fn check_log(ws: &Workspace, id: u32) -> Option<std::path::PathBuf> {
-    let named = thread::read(ws, id)
-        .into_iter()
-        .rev()
-        .find(|e| e.kind == Kind::Check)
-        .and_then(|e| e.ref_str("log").map(|p| ws.root.join(p)))
-        .filter(|p| p.is_file());
-    named.or_else(|| {
-        let prefix = format!("{id:04}-");
-        std::fs::read_dir(ws.checks_dir())
-            .ok()?
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-            .map(|e| e.path())
-    })
 }

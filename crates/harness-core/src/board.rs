@@ -6,9 +6,9 @@ use crate::thread::{self, Kind as Tk};
 use crate::workflow::{self, Kind as StateKind};
 use crate::workspace::Workspace;
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Done,
@@ -17,7 +17,7 @@ pub enum Status {
     Queued,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Color {
     Green,
@@ -38,14 +38,14 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Column {
     pub id: String,
     /// `todo`, `agent`, `command`, `human`, an extension's kind, `blocked` or `done`.
     pub kind: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: u32,
     pub title: String,
@@ -73,7 +73,7 @@ pub struct Card {
     pub updated: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     pub columns: Vec<Column>,
     pub cards: Vec<Card>,

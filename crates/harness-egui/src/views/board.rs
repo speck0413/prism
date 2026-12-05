@@ -3,19 +3,18 @@
 //! 44 px strip. A card menu (right-click, or "..." for touch) opens the conversation, feedback,
 //! history and the task actions. Selecting a card opens the 340 px detail panel.
 
-use crate::app::{App, Drawer, Main, PaintedCard, Problem, WsState};
+use crate::app::{App, Drawer, Main, PaintedCard, Problem};
 use crate::fmt;
 use crate::icons::{self, Icon};
 use crate::status;
 use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use harness_core::api::Action;
 use harness_core::board::{Board, Card, Status};
 use harness_core::conversation::Turn;
 use harness_core::events::WsEvent;
-use harness_core::ext::Extensions;
 use harness_core::thread::{self, Delivery, Kind};
-use harness_core::{actions, conversation, tasks};
 use std::collections::HashMap;
 
 const COLLAPSED_W: f32 = 44.0;
@@ -123,11 +122,13 @@ impl App {
     }
 
     fn refresh_board(&mut self) {
-        let Some(WsState { ws, .. }) = &self.ws else {
+        let Some(api) = self.api() else {
             return;
         };
-        match harness_core::board::snapshot(ws) {
+        match api.board() {
             Ok(b) => self.board.data = Some(b),
+            // The link is down: the status bar says so, and the board is read again on return.
+            Err(e) if harness_core::api::is_link_down(&e) => {}
             Err(e) => {
                 let p = Problem::new(
                     "The board couldn't be read. A task file may be damaged.",
@@ -153,14 +154,16 @@ impl App {
     }
 
     fn refresh_detail(&mut self) {
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         if let Some(id) = self.board.selected {
-            self.board.thread = thread::read(&ws, id);
+            if let Ok(t) = api.thread(id) {
+                self.board.thread = t;
+            }
         } else {
             self.board.thread.clear();
         }
         if let Main::Task(id) = self.main {
-            match conversation::for_task(&ws, id) {
+            match api.conversation(id) {
                 Ok(t) => {
                     self.board.turns = t;
                     self.board.turns_error = None;
@@ -351,16 +354,18 @@ impl App {
     }
 
     pub(crate) fn add_task_now(&mut self) {
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         let title = std::mem::take(&mut self.board.new_title);
         if title.trim().is_empty() {
             return;
         }
-        let wf = harness_core::edit::workflow_names(&ws)
+        let wf = api
+            .workflow_names()
+            .unwrap_or_default()
             .into_iter()
             .find(|n| n == "standard")
             .unwrap_or_else(|| "standard".into());
-        match tasks::add(&ws, title.trim(), "", &wf) {
+        match api.add_task(title.trim(), &wf) {
             Ok(t) => {
                 self.toast(format!("Added task {}", t.id));
                 self.board.dirty = true;
@@ -373,7 +378,7 @@ impl App {
     }
 
     pub(crate) fn apply(&mut self, a: Act) {
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         match a {
             Act::Details(id) => {
                 self.select_card(id);
@@ -417,51 +422,50 @@ impl App {
             Act::Approve(id) => self.task_action(
                 &format!("approve task {id}"),
                 format!("Approved task {id}"),
-                move |ws, ext| actions::approve(ws, ext, id, "approved in the app").map(|_| ()),
+                Action::Approve {
+                    id,
+                    note: "approved in the app".into(),
+                },
             ),
             Act::Retry(id) => self.task_action(
                 &format!("retry task {id}"),
                 format!("Task {id} will try again"),
-                move |ws, ext| actions::retry(ws, ext, id, "retried in the app").map(|_| ()),
+                Action::Retry {
+                    id,
+                    note: "retried in the app".into(),
+                },
             ),
             Act::RunNow(id) => {
-                let exe = actions::harness_exe();
                 self.background(&format!("run task {id} now"), move || {
-                    actions::run_now(&ws, &exe, id)
+                    api.act(&Action::RunNow { id })
                         .map(|_| format!("Started the work on task {id}"))
                         .map_err(|e| Problem::new("The work couldn't be started. Is the harness program installed next to this app?", format!("{e:#}")))
                 });
             }
-            Act::CheckLog(id) => {
-                let log = thread::read(&ws, id)
-                    .iter()
-                    .rev()
-                    .find(|e| e.kind == Kind::Check)
-                    .and_then(|e| e.ref_str("log").map(std::path::PathBuf::from));
-                match log {
-                    Some(p) => {
-                        let p = if p.is_absolute() { p } else { ws.root.join(p) };
-                        (self.cfg.open_path)(&p);
-                        self.log(format!("opened check log {}", p.display()));
+            Act::CheckLog(id) => match api.check_log(id) {
+                Ok(Some(log)) if api.is_remote() => {
+                    // The file is on the other computer: its text goes to the Logs panel.
+                    self.log(format!("check log of task {id} ({}):", log.path));
+                    for l in log.text.lines() {
+                        self.log(l.to_string());
                     }
-                    None => self.toast("No check has run for this task yet"),
+                    self.drawer = Some(Drawer::Logs);
                 }
-            }
+                Ok(Some(log)) => {
+                    let p = std::path::PathBuf::from(&log.path);
+                    (self.cfg.open_path)(&p);
+                    self.log(format!("opened check log {}", p.display()));
+                }
+                Ok(None) => self.toast("No check has run for this task yet"),
+                Err(e) => self.log(format!("check log: {e:#}")),
+            },
         }
     }
 
-    fn task_action(
-        &mut self,
-        what: &str,
-        done: String,
-        f: impl FnOnce(&harness_core::workspace::Workspace, &Extensions) -> anyhow::Result<()>
-            + Send
-            + 'static,
-    ) {
-        let Some(ws) = self.ws().cloned() else { return };
+    fn task_action(&mut self, what: &str, done: String, action: Action) {
+        let Some(api) = self.api() else { return };
         self.background(what, move || {
-            let (ext, _) = Extensions::load(&ws);
-            f(&ws, &ext).map(|()| done).map_err(|e| {
+            api.act(&action).map(|_| done).map_err(|e| {
                 Problem::new(
                     "That didn't work. The task may not be in a state where this is possible.",
                     format!("{e:#}"),
@@ -575,7 +579,7 @@ impl App {
                         self.task_action(
                             &format!("move task {id} to {to}"),
                             format!("Moved task {id} to {shown}"),
-                            move |ws, ext| actions::move_to(ws, ext, id, &to, &note).map(|_| ()),
+                            Action::Move { id, to, note },
                         );
                     }
                 }
@@ -614,7 +618,7 @@ impl App {
                         self.task_action(
                             &format!("reject task {id}"),
                             format!("Sent task {id} back"),
-                            move |ws, ext| actions::reject(ws, ext, id, &note).map(|_| ()),
+                            Action::Reject { id, note },
                         );
                     }
                 }
@@ -623,10 +627,14 @@ impl App {
     }
 
     fn send_feedback(&mut self, id: u32, text: &str) {
-        let Some(ws) = self.ws().cloned() else { return };
-        match actions::note(&ws, id, text.trim()) {
-            Ok(Delivery::Session(_)) => self.toast("Sent to the running agent"),
-            Ok(Delivery::Pending) => self.toast("Will be read on the next run"),
+        let Some(api) = self.api() else { return };
+        let note = Action::Note {
+            id,
+            text: text.trim().to_string(),
+        };
+        match api.act(&note).map(|o| o.delivery) {
+            Ok(Some(Delivery::Session(_))) => self.toast("Sent to the running agent"),
+            Ok(_) => self.toast("Will be read on the next run"),
             Err(e) => self.problem(Problem::new(
                 "Your feedback couldn't be saved.",
                 format!("{e:#}"),

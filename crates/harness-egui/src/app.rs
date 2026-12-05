@@ -37,6 +37,8 @@ pub struct AppConfig {
     pub toast_time: Duration,
     /// The workspaces this user has opened (the dashboard reads it).
     pub registry: harness_core::registry::Registry,
+    /// How other computers are reached and how a lost connection is retried.
+    pub remote: harness_core::remote::Remote,
 }
 
 impl AppConfig {
@@ -53,6 +55,7 @@ impl AppConfig {
             url_wait: Duration::from_secs(10),
             toast_time: Duration::from_secs(3),
             registry: harness_core::registry::Registry::user(),
+            remote: harness_core::remote::Remote::default(),
         }
     }
 }
@@ -76,6 +79,14 @@ pub(crate) enum Msg {
     /// A background action finished: `Ok` is the toast, `Err` the plain-English problem.
     Action(Result<String, Problem>),
     Dashboard(Vec<harness_core::dashboard::Summary>),
+    /// The Connect dialog's answer: the workspace is open, or why it cannot be.
+    Connected(
+        Result<
+            std::sync::Arc<harness_core::remote::RemoteWorkspace>,
+            harness_core::remote::Diagnosis,
+        >,
+    ),
+    ConnectProblem(harness_core::remote::Diagnosis),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -178,7 +189,10 @@ pub(crate) struct Toast {
 }
 
 pub(crate) struct WsState {
-    pub ws: Workspace,
+    /// The folder, when it is on this machine.
+    pub ws: Option<Workspace>,
+    /// The workspace as the views see it: a folder here, or one on another computer.
+    pub api: Arc<dyn harness_core::api::Workspace>,
     pub gen: u64,
     stop: Arc<AtomicBool>,
     pub initialised: bool,
@@ -242,6 +256,10 @@ pub struct App {
     pub(crate) setup: SetupState,
     pub(crate) hints: Vec<harness_core::advisor::Hint>,
     pub(crate) show_hints: bool,
+    /// The "Connect to a computer…" dialog.
+    pub(crate) connect: Option<crate::views::connect::ConnectState>,
+    /// The connection to the open remote workspace was lost and is being made again.
+    pub(crate) link_down: bool,
 }
 
 impl App {
@@ -305,6 +323,8 @@ impl App {
             setup: SetupState::default(),
             hints: Vec::new(),
             show_hints: false,
+            connect: None,
+            link_down: false,
             settings,
             cfg,
         };
@@ -320,6 +340,10 @@ impl App {
     pub fn stage(&self) -> Stage {
         if self.ws.is_none() {
             return Stage::Welcome;
+        }
+        // Another computer has its own claude: signing in here is not asked for it.
+        if self.is_remote() {
+            return Stage::Main;
         }
         if matches!(self.sign_in, SignIn::Done) {
             return Stage::SignIn;
@@ -367,8 +391,17 @@ impl App {
 
     /// The status bar as one line (model, context, session cost, tips).
     pub fn status_text(&self) -> String {
-        let mut parts: Vec<String> = self.chat.model_text(self.show_models).into_iter().collect();
-        parts.push(format!("Mode: {}", self.chat.mode_text()));
+        let mut parts: Vec<String> = Vec::new();
+        if self.link_down {
+            parts.push("Reconnecting…".to_string());
+        }
+        if let Some(n) = self.viewing() {
+            parts.push(format!("{n} viewing"));
+        }
+        parts.extend(self.chat.model_text(self.show_models));
+        if !self.is_remote() {
+            parts.push(format!("Mode: {}", self.chat.mode_text()));
+        }
         parts.push(match self.context_percent() {
             Some(p) => format!("Context {}", crate::fmt::percent(p)),
             None => "Context: –".to_string(),
@@ -428,8 +461,29 @@ impl App {
         self.banner = Some(p);
     }
 
+    /// The folder, when it is on this machine (settings, memory and the like work only here).
     pub(crate) fn ws(&self) -> Option<&Workspace> {
-        self.ws.as_ref().map(|w| &w.ws)
+        self.ws.as_ref().and_then(|w| w.ws.as_ref())
+    }
+
+    /// The open workspace, wherever it is.
+    pub(crate) fn api(&self) -> Option<Arc<dyn harness_core::api::Workspace>> {
+        self.ws.as_ref().map(|w| w.api.clone())
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.ws.as_ref().is_some_and(|w| w.api.is_remote())
+    }
+
+    /// "2 viewing" when more than one person looks at the remote chat.
+    pub fn viewing(&self) -> Option<u32> {
+        let n = self.api().filter(|a| a.is_remote())?.viewers();
+        (n > 1).then_some(n)
+    }
+
+    /// What names the open workspace: `ws`, or `ws · devai` on another computer.
+    pub fn workspace_title(&self) -> Option<String> {
+        self.ws.as_ref().map(|w| w.api.title())
     }
 
     pub(crate) fn set_look(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut Look)) {
@@ -534,16 +588,8 @@ impl App {
     pub(crate) fn open_workspace(&mut self, root: &Path) {
         self.ws_gen += 1;
         let ws = Workspace::at(root);
-        let stop = Arc::new(AtomicBool::new(false));
-        let rx = harness_core::events::watch(&ws);
-        let (bus, gen, flag) = (self.bus.clone(), self.ws_gen, stop.clone());
-        std::thread::spawn(move || loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(e) => bus.send(Msg::Ws(gen, e)),
-                Err(RecvTimeoutError::Timeout) if !flag.load(Ordering::SeqCst) => {}
-                Err(_) => return,
-            }
-        });
+        let api = harness_core::api::LocalWorkspace::shared(ws.clone());
+        let stop = self.watch_events(&api);
         let initialised = ws.dir().is_dir();
         self.log(format!("opened folder {}", root.display()));
         self.settings.remember(root);
@@ -575,12 +621,101 @@ impl App {
             Main::Chat
         };
         self.ws = Some(WsState {
-            ws,
+            ws: Some(ws),
+            api,
             gen: self.ws_gen,
             stop,
             initialised,
         });
         self.refresh_show_models();
+    }
+
+    /// Forward the workspace's live events to the window until the returned flag is raised.
+    fn watch_events(&self, api: &Arc<dyn harness_core::api::Workspace>) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let rx = api.watch();
+        let (bus, gen, flag) = (self.bus.clone(), self.ws_gen, stop.clone());
+        std::thread::spawn(move || loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(e) => bus.send(Msg::Ws(gen, e)),
+                Err(RecvTimeoutError::Timeout) if !flag.load(Ordering::SeqCst) => {}
+                Err(_) => return,
+            }
+        });
+        stop
+    }
+
+    /// Open a workspace on another computer: the same tabs, over the connection.
+    pub(crate) fn open_remote_workspace(
+        &mut self,
+        remote: Arc<harness_core::remote::RemoteWorkspace>,
+    ) {
+        self.ws_gen += 1;
+        let api: Arc<dyn harness_core::api::Workspace> = remote;
+        let stop = self.watch_events(&api);
+        self.log(format!(
+            "opened {}:{}",
+            api.host().unwrap_or_default(),
+            api.path()
+        ));
+        let _ = self
+            .cfg
+            .registry
+            .touch(&harness_core::registry::Entry::remote(
+                api.host().unwrap_or_default(),
+                api.path(),
+            ));
+        self.chat = ChatState::default();
+        self.board = BoardState::default();
+        self.runs = RunsState::default();
+        self.context = ContextState::default();
+        self.setup = SetupState::default();
+        self.hints.clear();
+        self.banner = None;
+        self.open_tabs.clear();
+        self.drawer = None;
+        self.dash.dirty = true;
+        self.link_down = false;
+        self.main = Main::Chat;
+        self.ws = Some(WsState {
+            ws: None,
+            api,
+            gen: self.ws_gen,
+            stop,
+            initialised: true,
+        });
+        self.show_models = false;
+        self.on_view_shown(Main::Chat);
+    }
+
+    /// Say when the connection to a remote workspace drops and when it is back, and refresh what
+    /// was shown after an outage. Called every frame.
+    fn poll_link(&mut self) {
+        let Some(api) = self.api().filter(|a| a.is_remote()) else {
+            return;
+        };
+        self.bus
+            .ctx
+            .request_repaint_after(Duration::from_millis(400));
+        let down = api.link() != harness_core::api::LinkState::Up;
+        if down != self.link_down {
+            self.link_down = down;
+            self.dash.dirty = true;
+            self.log(if down {
+                "the connection was lost; trying to get it back"
+            } else {
+                "the connection is back"
+            });
+        }
+        if !down && api.take_reconnected() {
+            self.toast("Reconnected");
+            self.board.dirty = true;
+            self.board.detail_dirty = true;
+            self.runs.dirty = true;
+            self.context.dirty = true;
+            self.dash.dirty = true;
+            self.chat_link_back();
+        }
     }
 
     pub(crate) fn set_up_folder(&mut self) {
@@ -628,9 +763,12 @@ impl App {
                 Msg::Action(Ok(text)) => self.toast(text),
                 Msg::Action(Err(p)) => self.problem(p),
                 Msg::Dashboard(list) => self.dash.on_list(list),
+                Msg::Connected(r) => self.on_connected(r),
+                Msg::ConnectProblem(d) => self.on_connect_problem(d),
             }
         }
         self.toasts.retain(|t| t.expires > Instant::now());
+        self.poll_link();
         self.poll_sign_in(ctx);
     }
 
@@ -847,6 +985,7 @@ impl App {
 impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         self.chat_dialogs(ctx);
+        self.connect_dialog(ctx);
         self.board_dialogs(ctx);
         self.shell_dialogs(ctx);
     }

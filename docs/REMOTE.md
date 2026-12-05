@@ -85,16 +85,27 @@ The workspace is the nearest directory at or above it that has `.harness/`.
 | `hello` | `protocol`?, `path`?, `signin`? (default true) | `{protocol, version, os, arch, harness_path, claude:{path,version,error}, loggedIn}` |
 | `init` | `path` | `{created:[...], already_initialised}` |
 | `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...) |
-| `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task}]}`, newest first |
+| `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers}]}`, newest first; `viewers` is how many attach streams look at the session now |
 | `session.start` | `path`, `model`?, `task`? | `{id}` (a detached holder; needs claude installed and signed in) |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
-| `session.send` | `path`, `id`, `text` | `{ok}` |
+| `session.send` | `path`, `id`, `text`, `cid`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
 | `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached harness command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
 | `board` | `path` | the board snapshot (columns and cards) |
-| `context` | `path`, `session`? | the context breakdown (what fills the window) |
+| `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |
+| `thread` | `path`, `id` | `{entries}`: the task's thread |
+| `conversation` | `path`, `id` | `{turns}`: the task's dispatches as conversation turns |
+| `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
+| `workflows` | `path` | `{names}` |
+| `tasks.add` | `path`, `title`, `workflow`? (default `standard`) | `{id,title,state}` |
+| `actions.approve`, `actions.reject`, `actions.retry` | `path`, `id`, `note`? | `{state}`: the task's state afterwards |
+| `actions.move` | `path`, `id`, `to`, `note`? | `{state}` |
+| `actions.note` | `path`, `id`, `text` | `{delivery}`: `{delivery:"session",session}` (sent to the running agent) or `{delivery:"pending"}` (read at the next run) |
+| `actions.run` | `path`, `id` | `{log}`: starts `flow run <id>` detached |
+| `check_log` | `path`, `id` | `{log}`: `{path,text}` of the task's newest check log, or `null` |
+| `ws.watch` | `path` | streams `ws.event` notifications (`{stream, event}`, the same events the local UIs get from `events::watch`: `task_changed`, `thread_appended`, `dispatch_recorded`, `reload_needed`, `context_changed`); ends when the connection closes |
 
 `hello` runs `claude --version` to resolve claude and, unless `signin` is false, `claude auth
 status` for `loggedIn`: `true`, `false`, or `null` when it could not be asked. Only that flag is read
@@ -106,9 +117,17 @@ response when the stream ends.
 
     <- {"jsonrpc":"2.0","method":"session.event","params":{"stream":2,"id":"s1767...","seq":7,"event":{...}}}
     <- {"jsonrpc":"2.0","method":"log","params":{"stream":3,"log_id":"remote-1767...","text":"..."}}
+    <- {"jsonrpc":"2.0","method":"session.viewers","params":{"stream":2,"id":"s1767...","viewers":2}}
+    <- {"jsonrpc":"2.0","method":"ws.event","params":{"stream":4,"event":{"type":"task_changed","id":1}}}
     <- {"jsonrpc":"2.0","id":2,"result":{"end":"stopped"}}
 
-`session.attach` sends every event with `seq` greater than `from_seq`, then follows. It ends with
+`session.attach` sends every event with `seq` greater than `from_seq`, then follows. It also sends
+`session.viewers` whenever the number of people attached changes (at least 1: the stream itself).
+Every attached stream is a viewer: it touches a file under `.harness/runs/live/<id>/viewers/` every
+2 s, the holder counts the files touched in the last 6 s once a second and writes `viewers` into
+`state.json`. When the holder takes a line from the inbox it logs a `user` event
+(`{"type":"user","text":...,"cid":...}`), so every viewer sees every sender's messages in order,
+and a viewer recognises its own by the `cid` it sent. It ends with
 `end`: `stopped` (the session is over and everything was sent), `detached` (`session.detach`), or
 `closed`. Closing the connection does not stop the session. To reconnect, attach again with the last
 `seq` seen. `logs` sends whole lines as they are written; with `follow` it ends when the run's exit
@@ -132,12 +151,33 @@ A failed request has `error: {code, message, data:{type}}`; `type` is one of:
 
 `code` is -32602 for `bad_params`, -32601 for `unknown_method` and -32000 for the rest.
 
+## Using it from a UI
+The terminal UI and the desktop app open `host:path` through one trait, `harness_core::api::Workspace`,
+that a folder on this machine (`LocalWorkspace`) and one over rpc (`remote::RemoteWorkspace`) both
+implement: board, thread, conversation, runs, context, workflows, add task, actions, check log,
+status, live `watch`, sessions, chat, stop session, logs. View code never asks where the folder is.
+
+How the bytes travel is one more seam, `harness_core::client::Transport` (`launch(host, command)`
+returns a `Link`: a writer, a reader, and a handle on the far end). `SshTransport` is the system
+`ssh`; another transport (TLS) only has to give back a `Link`. One connection is shared by all
+callers; a reader thread routes each answer to the request waiting for it and each notification to
+the stream named in `stream`.
+
+A supervisor thread keeps the connection up and streams `ws.watch`. When it drops, calls fail at
+once with `LinkDown` (the UI says "Reconnecting…" in the status bar and the workspace's dashboard
+card shows the red "! Reconnect" badge), and the supervisor retries with a pause that starts at 0.5 s
+and doubles up to 8 s. When the connection is back the UI says "Reconnected" once and reloads what
+it shows. An attached chat session is attached again from the last `seq` it saw; what the person
+typed meanwhile is held in the client, sent with a `cid` once the inbox is reachable, and never sent
+twice.
+
 ## Files (all under `.harness/runs/live/<id>/` on the machine that runs the session)
 | file | written by | content |
 |---|---|---|
-| `inbox.jsonl` | anyone | one user message per line: `{"text":"..."}` (a bare line is taken as text); the holder tails it by byte offset and sends each line, queued mid-turn |
+| `inbox.jsonl` | anyone | one user message per line: `{"text":"...","cid":"..."}` (`cid` is optional; a bare line is taken as text); the holder tails it by byte offset, logs a `user` event and sends each line, queued mid-turn |
+| `viewers/` | rpc attach streams | one file per attached viewer, touched every 2 s; stale ones are removed by the holder |
 | `events.jsonl` | holder | `{"seq":N,"event":{...}}` for every normalized event; `seq` rises from 1 |
-| `state.json` | holder | pid, session_id, status (starting, idle, working, stopped, error), model, started, updated, heartbeat (unix seconds) |
+| `state.json` | holder | pid, session_id, status (starting, idle, working, stopped, error), model, started, updated, heartbeat (unix seconds), viewers |
 | `control` | anyone | `interrupt` or `stop`, one per line, tailed by offset |
 | `holder.log` | holder | the holder's stderr |
 

@@ -12,15 +12,18 @@ use super::theme::Theme;
 use super::widgets::{contains, Input};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use harness_core::api::{self, Attached, LocalWorkspace};
 use harness_core::breakdown::Breakdown;
-use harness_core::events::{self, WsEvent};
+use harness_core::events::WsEvent;
 use harness_core::registry::Registry;
 use harness_core::reload::{Item, Reloadable};
+use harness_core::remote::Remote;
 use harness_core::stream::Event;
 use harness_core::workspace::Workspace;
 use ratatui::layout::Rect;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -123,6 +126,8 @@ pub enum Cmd {
     AnswerAnyway,
     /// Ask the planner again with the request it had.
     TryPlan,
+    /// Open a workspace on another computer.
+    OpenRemote,
     Quit,
 }
 
@@ -204,6 +209,20 @@ pub enum Effect {
     SignIn,
     /// Open another local workspace (a folder path) in this terminal.
     Open(String),
+    /// Open `host:path`, saying what is wrong when it cannot be.
+    OpenRemote {
+        host: String,
+        path: String,
+    },
+    /// Open it even though claude is missing or signed out there (only chat needs it).
+    OpenRemoteAnyway {
+        host: String,
+        path: String,
+    },
+    /// Copy this binary to the host, then try again.
+    InstallRemote {
+        host: String,
+    },
 }
 
 /// What background threads tell the app.
@@ -224,6 +243,8 @@ pub enum Msg {
     Routed(Result<harness_core::auto::Decision, String>),
     /// The planner finished: the titles of the tasks it added.
     Planned(Result<Vec<(u32, String)>, String>),
+    /// The chat on a remote host attached (an empty error: no session is running there).
+    Attached(u64, Result<Attached, String>),
 }
 
 pub(super) struct Flash {
@@ -233,6 +254,12 @@ pub(super) struct Flash {
 
 pub struct App {
     pub(super) ws: Workspace,
+    /// The workspace as the views see it: a folder here, or one on another computer.
+    pub(super) api: Arc<dyn api::Workspace>,
+    /// How remote workspaces are reached and retried.
+    pub remote: Remote,
+    pub(super) connect: Option<super::remote::Connect>,
+    pub(super) link: super::remote::LinkWatch,
     pub(super) rl: Reloadable,
     pub(super) tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -273,6 +300,36 @@ impl App {
 
     /// An app whose dashboard reads `registry` (tests use a temporary one).
     pub fn with_registry(ws: Workspace, registry: Registry) -> Result<App> {
+        let api = LocalWorkspace::shared(ws.clone());
+        Self::with_api(ws, api, Remote::default(), registry)
+    }
+
+    /// An app for a workspace on another computer. Its Setup views read a private stand-in
+    /// folder here (never the host's files); the board, chat, runs and context all come over
+    /// the connection.
+    pub fn remote(api: Arc<dyn api::Workspace>, remote: Remote, registry: Registry) -> Result<App> {
+        let key = format!("{}-{}", api.host().unwrap_or_default(), api.path());
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dir = harness_core::registry::state_dir()
+            .join("remote-scratch")
+            .join(safe);
+        std::fs::create_dir_all(&dir)?;
+        if !dir.join(".harness").is_dir() {
+            harness_core::init::init(&dir)?;
+        }
+        let ws = Workspace::at(&dir);
+        Self::with_api(ws, api, remote, registry)
+    }
+
+    fn with_api(
+        ws: Workspace,
+        api: Arc<dyn api::Workspace>,
+        remote: Remote,
+        registry: Registry,
+    ) -> Result<App> {
         harness_core::context::expose_binary_on_path()?;
         let rl = Reloadable::load(&ws)?;
         let (tx, rx) = channel();
@@ -283,6 +340,10 @@ impl App {
             context: ContextState::default(),
             setup: SetupState::default(),
             ws,
+            api,
+            remote,
+            connect: None,
+            link: Default::default(),
             rl,
             tx,
             rx,
@@ -309,16 +370,16 @@ impl App {
             quit: false,
         };
         app.refresh_model();
-        app.board.refresh(&app.ws);
-        app.runs.refresh(&app.ws);
+        app.board.refresh(&*app.api);
+        app.runs.refresh(&*app.api);
         app.setup.refresh(&app.ws, &app.rl);
-        app.dash.refresh(&app.registry, &app.ws, app.signed_in);
+        app.dash.refresh(&app.registry, &*app.api, app.signed_in);
         // Several workspaces are known: start on the dashboard.
         if app.dash.others() > 0 {
             app.view = View::Dashboard;
         }
         // Subscribe before anything can change, so no change is missed.
-        let changes = events::watch(&app.ws);
+        let changes = app.api.watch();
         let tx = app.tx.clone();
         std::thread::spawn(move || {
             for e in changes {
@@ -327,8 +388,13 @@ impl App {
                 }
             }
         });
-        app.check_auth();
-        app.refresh_hints();
+        if app.api.is_remote() {
+            app.view = View::Chat;
+            app.chat_attach_existing();
+        } else {
+            app.check_auth();
+            app.refresh_hints();
+        }
         Ok(app)
     }
 
@@ -391,6 +457,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             self.apply(m);
         }
+        self.poll_link();
     }
 
     #[cfg(test)]
@@ -416,28 +483,31 @@ impl App {
                 }
                 self.auth_checked = true;
                 self.signed_in = r;
-                self.dash.refresh(&self.registry, &self.ws, r);
+                self.dash.refresh(&self.registry, &*self.api, r);
             }
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
             Msg::Routed(r) => self.chat_routed(r),
             Msg::Planned(r) => self.chat_planned(r),
+            Msg::Attached(gen, r) => self.on_attached(gen, r),
         }
     }
 
     fn on_ws(&mut self, e: WsEvent) {
         match e {
             WsEvent::TaskChanged { .. } => {
-                self.board.refresh(&self.ws);
-                self.dash.refresh(&self.registry, &self.ws, self.signed_in);
+                self.board.refresh(&*self.api);
+                self.dash
+                    .refresh(&self.registry, &*self.api, self.signed_in);
             }
             WsEvent::ThreadAppended { id, entries } => {
-                self.board.refresh(&self.ws);
+                self.board.refresh(&*self.api);
                 self.board.thread_appended(id, entries);
             }
             WsEvent::DispatchRecorded { .. } => {
-                self.runs.refresh(&self.ws);
-                self.dash.refresh(&self.registry, &self.ws, self.signed_in);
+                self.runs.refresh(&*self.api);
+                self.dash
+                    .refresh(&self.registry, &*self.api, self.signed_in);
             }
             WsEvent::SessionEvent { .. } => {}
             WsEvent::ReloadNeeded { items } => {
@@ -562,6 +632,9 @@ impl App {
             self.quit = true;
             return;
         }
+        if self.connect.is_some() {
+            return self.connect_key(k);
+        }
         if self.palette.is_some() {
             return self.palette_key(k);
         }
@@ -569,6 +642,7 @@ impl App {
         if k.modifiers.contains(KeyModifiers::ALT)
             && matches!(k.code, KeyCode::Char('m' | 'M'))
             && self.view == View::Chat
+            && !self.api.is_remote()
         {
             return self.run_cmd(Cmd::CycleMode);
         }
@@ -614,6 +688,12 @@ impl App {
     /// Text pasted into the terminal (bracketed paste).
     pub fn on_paste(&mut self, text: &str) {
         self.flash = None;
+        if self.connect.is_some() {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                self.connect_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            return;
+        }
         if self.palette.is_some() {
             for c in text.chars().filter(|c| !c.is_control()) {
                 self.palette_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -658,9 +738,11 @@ impl App {
             _ => Ribbon::Home,
         };
         match v {
-            View::Dashboard => self.dash.refresh(&self.registry, &self.ws, self.signed_in),
-            View::Board => self.board.refresh(&self.ws),
-            View::Runs => self.runs.refresh(&self.ws),
+            View::Dashboard => self
+                .dash
+                .refresh(&self.registry, &*self.api, self.signed_in),
+            View::Board => self.board.refresh(&*self.api),
+            View::Runs => self.runs.refresh(&*self.api),
             View::Settings => self.setup.refresh(&self.ws, &self.rl),
             View::Chat => {}
         }
@@ -712,6 +794,7 @@ impl App {
             }
             Cmd::AnswerAnyway => self.chat_answer_anyway(),
             Cmd::TryPlan => self.chat_try_plan_again(),
+            Cmd::OpenRemote => self.open_connect(),
             Cmd::Quit => self.quit = true,
         }
     }
@@ -799,6 +882,18 @@ impl App {
     pub(super) fn cmd_available(&self, c: Cmd) -> bool {
         match c {
             Cmd::Section(Section::Models) => self.rl.setup.config.show_models(),
+            // The setup of a computer elsewhere is changed there.
+            Cmd::Section(_)
+            | Cmd::ReloadAll
+            | Cmd::ToggleModels
+            | Cmd::MakeTask
+            | Cmd::CycleMode
+            | Cmd::AnswerAnyway
+            | Cmd::TryPlan
+                if self.api.is_remote() =>
+            {
+                false
+            }
             _ => true,
         }
     }
@@ -840,7 +935,7 @@ impl App {
     // ------------------------------------------------------------ mouse
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.connect.is_some() {
             return;
         }
         if let MouseEventKind::Down(crossterm::event::MouseButton::Left) = m.kind {

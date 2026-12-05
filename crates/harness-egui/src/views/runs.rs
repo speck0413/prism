@@ -96,14 +96,15 @@ impl App {
     /// Read the runs. A read that fails while the file is being written keeps what was shown;
     /// only the Runs page complains.
     fn refresh_runs_quietly(&mut self, complain: bool) {
-        let Some(ws) = self.ws().cloned() else { return };
-        match stats::load(&ws, None) {
+        let Some(api) = self.api() else { return };
+        match api.runs(None) {
             Ok(records) => {
                 let (rows, total) = stats::aggregate(&records, GroupBy::Model);
                 self.runs.records = records;
                 self.runs.by_model = rows;
                 self.runs.total = total;
             }
+            Err(e) if harness_core::api::is_link_down(&e) => {}
             Err(e) if complain => self.problem(Problem::new(
                 "The list of runs couldn't be read.",
                 format!("{e:#}"),

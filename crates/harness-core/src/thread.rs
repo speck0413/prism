@@ -50,7 +50,7 @@ impl Entry {
 }
 
 /// What happened to an owner note when it was added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "delivery", content = "session", rename_all = "snake_case")]
 pub enum Delivery {
     /// Queued into the inbox of this live or detached session.

@@ -204,6 +204,23 @@ impl T {
         }
     }
 
+    /// Draw until the frame contains `needle` (state that changes without a message, such as the
+    /// number of viewers, is only seen by drawing again, as the terminal loop does every tick).
+    fn poll_frame(&mut self, needle: &str) -> String {
+        let end = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let frame = self.draw();
+            if frame.contains(needle) {
+                return frame;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {needle:?} on screen\n{frame}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn assert_frame(&mut self, needle: &str) -> String {
         let frame = self.draw();
         assert!(frame.contains(needle), "no {needle:?} in\n{frame}");
@@ -1915,11 +1932,13 @@ fn the_dashboard_lists_workspaces_sorted_with_search_and_filter_and_opens_one() 
     t.key(KeyCode::Up);
     t.key(KeyCode::Enter);
     assert_eq!(t.app.take_effect(), Some(Effect::Open(shop.clone())));
-    // A remote workspace says where it lives.
+    // A remote workspace is opened by the terminal loop too, over the connection to its host.
     t.key(KeyCode::Down);
     t.key(KeyCode::Enter);
-    let frame = t.assert_frame("buildbox");
-    assert!(frame.contains("is on buildbox"), "{frame}");
+    let Some(Effect::OpenRemote { host, .. }) = t.app.take_effect() else {
+        panic!("Enter on a remote row opens it")
+    };
+    assert_eq!(host, "buildbox");
     // The open workspace goes to its chat.
     t.key(KeyCode::Home);
     for _ in 0..4 {
@@ -2001,8 +2020,228 @@ fn the_sidebar_lists_waiting_for_you_before_to_do() {
     let a = tasks::add(&t.ws, "First", "", "tdd").unwrap();
     tasks::add(&t.ws, "Second", "", "tdd").unwrap();
     tasks::set_state(&t.ws, a.id, "approve", "").unwrap();
-    t.app.board.refresh(&t.app.ws);
+    t.app.board.refresh(&*t.app.api);
     let frame = t.draw();
     let at = |w: &str| frame.find(w).unwrap_or_else(|| panic!("no {w}\n{frame}"));
     assert!(at("Waiting for you") < at("To do"), "{frame}");
+}
+
+// ---------------------------------------------------------------- remote workspaces
+
+#[path = "../../../harness-core/tests/fixtures/remote/host.rs"]
+mod host;
+
+use harness_core::api::Workspace as _;
+use harness_core::client::SshTransport;
+use harness_core::remote::{Remote, Retry};
+use std::sync::Arc;
+
+/// The `harness` binary next to the test binary: what the pretend host runs for `harness rpc`.
+fn harness_bin() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let bin = exe.parent().unwrap().parent().unwrap().join("harness");
+    assert!(bin.is_file(), "build the harness binary first: {bin:?}");
+    bin
+}
+
+fn fast() -> Remote {
+    Remote {
+        transport: Arc::new(SshTransport),
+        retry: Retry {
+            first: Duration::from_millis(40),
+            max: Duration::from_millis(160),
+        },
+    }
+}
+
+/// A pretend host with a project, and the app opened on it through the real client code.
+fn remote_t() -> (T, host::FakeHost) {
+    let mut t = T::new();
+    let h = host::FakeHost::new(&harness_bin());
+    // The pretend host's own state directory is not the app's.
+    let app_state = t.path("state");
+    h.set_env();
+    std::env::set_var("HARNESS_STATE_DIR", &app_state);
+    t.app.remote = fast();
+    super::reopen_remote(
+        &mut t.app,
+        "fakehost",
+        &h.proj().display().to_string(),
+        false,
+    );
+    assert!(t.app.api.is_remote(), "the remote workspace opened");
+    (t, h)
+}
+
+#[test]
+fn a_remote_workspace_opens_from_ctrl_k_and_works_like_a_local_one() {
+    let mut t = T::new();
+    let h = host::FakeHost::new(&harness_bin());
+    let app_state = t.path("state");
+    h.set_env();
+    std::env::set_var("HARNESS_STATE_DIR", &app_state);
+    t.app.remote = fast();
+    h.run(&harness_bin(), &["task", "add", "Login page"]);
+
+    // Ctrl+K, "Open remote…": the prompt asks for host:folder.
+    t.ctrl('k');
+    t.type_text("remote");
+    t.assert_frame("Open remote…");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Open a workspace on another computer");
+    t.shot("remote-connect");
+    t.type_text(&h.target());
+    t.key(KeyCode::Enter);
+    let Some(Effect::OpenRemote {
+        host: hostname,
+        path,
+    }) = t.app.take_effect()
+    else {
+        panic!("Enter asks the terminal loop to open it")
+    };
+    assert_eq!(hostname, "fakehost");
+    super::reopen_remote(&mut t.app, &hostname, &path, false);
+
+    // It is the workspace named with its host, and its board is the host's.
+    assert_eq!(t.app.api.title(), "proj · fakehost");
+    t.assert_frame("proj · fakehost");
+    t.assert_frame("Connected to fakehost");
+    t.key(KeyCode::F(3));
+    t.wait_frame("Login page");
+    t.shot("remote-board");
+
+    // The board updates live: a task added on the host appears without a refresh.
+    h.run(&harness_bin(), &["task", "add", "Appears live"]);
+    t.wait_frame("Appears live");
+    t.key(KeyCode::F(4));
+    t.assert_frame("Runs");
+    t.key(KeyCode::F(2));
+    t.shot("remote-chat-empty");
+    t.ctrl('d');
+    t.wait("context", |_| true);
+    h.stop_all();
+}
+
+#[test]
+fn a_remote_chat_survives_a_dropped_connection_and_keeps_queued_messages() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    t.type_text("hello");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo hello");
+    t.shot("remote-chat");
+    let id = h.session_id().expect("the session runs on the host");
+
+    // The connection drops and the host stays unreachable for a while.
+    h.set_down(true);
+    h.cut();
+    t.poll_frame("Reconnecting…");
+    t.shot("remote-reconnecting");
+    // The dashboard card of this workspace says Reconnect, in red.
+    t.key(KeyCode::F(1));
+    t.assert_frame("! Reconnect");
+    t.key(KeyCode::F(2));
+    // A message typed now is kept, and goes out once the host is back.
+    t.type_text("typed while down");
+    t.key(KeyCode::Enter);
+    t.assert_frame("typed while down");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(h.texts(&id), ["echo hello"], "nothing got through yet");
+
+    h.set_down(false);
+    t.poll_frame("Reconnected");
+    t.wait_frame("echo typed while down");
+    t.assert_not_frame("Reconnecting…");
+    // Exactly once, in order, and the earlier answer was not replayed.
+    assert_eq!(h.texts(&id), ["echo hello", "echo typed while down"]);
+    let frame = t.draw();
+    assert_eq!(frame.matches("echo hello").count(), 1, "{frame}");
+    h.stop_all();
+}
+
+#[test]
+fn two_terminals_and_a_window_share_one_remote_session() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    t.type_text("one");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo one");
+
+    // Another viewer (here the core client, as a second UI would use it) joins and speaks.
+    let other = harness_core::remote::RemoteWorkspace::open(
+        Arc::new(SshTransport),
+        fast().retry,
+        "fakehost",
+        &h.proj().display().to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let b = other.attach_active().unwrap().expect("the running session");
+    b.control.send("from the other window").unwrap();
+    // This terminal shows what the other viewer said, and that two are looking.
+    t.wait_frame("from the other window");
+    t.poll_frame("2 viewing");
+    t.shot("remote-two-viewing");
+    // And the other viewer sees this terminal's message.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let mut saw = false;
+    while !saw && std::time::Instant::now() < end {
+        if let Ok(harness_core::stream::Event::User { text, .. }) =
+            b.events.recv_timeout(Duration::from_millis(100))
+        {
+            saw |= text == "one";
+        }
+    }
+    assert!(saw, "the other viewer sees this terminal's message");
+    assert_eq!(
+        h.texts(&h.session_id().unwrap()),
+        ["echo one", "echo from the other window"]
+    );
+    h.stop_all();
+}
+
+#[test]
+fn a_remote_dashboard_row_opens_on_enter_and_problems_are_said_in_words() {
+    let mut t = T::new();
+    let h = host::FakeHost::new(&harness_bin());
+    let app_state = t.path("state");
+    h.set_env();
+    std::env::set_var("HARNESS_STATE_DIR", &app_state);
+    t.app.remote = fast();
+    let path = h.proj().display().to_string();
+    t.registry
+        .touch_at(&Entry::remote("fakehost", &path), 900)
+        .unwrap();
+    t.key(KeyCode::F(1));
+    t.assert_frame("proj");
+    t.key(KeyCode::Home);
+    t.key(KeyCode::Enter);
+    assert_eq!(
+        t.app.take_effect(),
+        Some(Effect::OpenRemote {
+            host: "fakehost".into(),
+            path: path.clone()
+        })
+    );
+
+    // Claude is not signed in on the host: the box says so, with what to do.
+    std::fs::remove_file(t.path("t/loggedin")).unwrap();
+    super::reopen_remote(&mut t.app, "fakehost", &path, false);
+    t.assert_frame("Claude isn't signed in on fakehost");
+    t.assert_frame("open anyway");
+    t.shot("remote-connect-problem");
+    // Open anyway: Board, Runs and Context work; only chat needs Claude there.
+    t.key(KeyCode::Tab);
+    let Some(Effect::OpenRemoteAnyway { host, path }) = t.app.take_effect() else {
+        panic!("Tab opens it anyway")
+    };
+    super::reopen_remote(&mut t.app, &host, &path, true);
+    assert!(t.app.api.is_remote());
+
+    // A host with no harness: the way to install it is offered.
+    std::fs::remove_file(h.p("rbin/harness")).unwrap();
+    super::reopen_remote(&mut t.app, "fakehost", &path, false);
+    t.assert_frame("Harness isn't installed on fakehost");
+    t.assert_frame("harness remote install fakehost");
+    t.shot("remote-connect-no-harness");
+    h.stop_all();
 }

@@ -128,12 +128,31 @@ impl App {
                 self.signed_in(),
                 self.bus.clone(),
             );
+            // The open remote workspace answers over its own connection; while that is down its
+            // card says Reconnect, like any host nobody can ask.
+            let open_remote = self
+                .api()
+                .filter(|a| a.is_remote() && a.link() == harness_core::api::LinkState::Up);
             std::thread::spawn(move || {
                 let cx = dashboard::Context {
                     signed_in,
                     ..dashboard::Context::default()
                 };
-                bus.send(Msg::Dashboard(dashboard::list_with(&registry.list(), &cx)));
+                let mut list = dashboard::list_with(&registry.list(), &cx);
+                if let Some(api) = open_remote {
+                    if let Ok(mine) = api.status() {
+                        if let Some(slot) = list
+                            .iter_mut()
+                            .find(|s| s.host == mine.host && s.path == mine.path)
+                        {
+                            let opened = slot.last_opened;
+                            *slot = mine;
+                            slot.last_opened = opened;
+                        }
+                        list = dashboard::sort(list);
+                    }
+                }
+                bus.send(Msg::Dashboard(list));
             });
         }
         ctx.request_repaint_after(Duration::from_secs(5));
@@ -155,15 +174,8 @@ impl App {
                 if have_ws && !phone && primary_button(ui, "New chat").clicked() {
                     self.run_cmd(crate::commands::Cmd::NewChat);
                 }
-                if !phone {
-                    button_enabled(ui, "Connect to a computer…", false).on_disabled_hover_text(
-                        "Remote projects appear here once another computer registers them. Connecting from this window is not available yet.",
-                    );
-                    ui.label(
-                        RichText::new("Not available yet")
-                            .size(12.0)
-                            .color(t.text_secondary),
-                    );
+                if !phone && button(ui, "Connect to a computer…").clicked() {
+                    self.open_connect_dialog();
                 }
             });
         });
@@ -361,8 +373,20 @@ impl App {
     }
 
     fn open_summary(&mut self, s: &Summary) {
-        if s.host.is_some() {
-            self.toast("Remote projects can't be opened in this window yet.");
+        if let Some(host) = &s.host {
+            let is_open = self
+                .api()
+                .is_some_and(|a| a.host().as_deref() == Some(host) && a.path() == s.path);
+            if is_open {
+                self.show_main(Main::Chat);
+            } else {
+                self.connect = Some(crate::views::connect::ConnectState {
+                    host: host.clone(),
+                    path: s.path.clone(),
+                    ..Default::default()
+                });
+                self.connect_now();
+            }
             return;
         }
         let p = std::path::PathBuf::from(&s.path);

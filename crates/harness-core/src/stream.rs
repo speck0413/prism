@@ -125,6 +125,14 @@ pub enum Event {
     Error {
         message: String,
     },
+    /// A message a person sent to a detached session, logged by the holder when it takes the
+    /// message from the inbox, so every viewer sees every sender's messages. `cid` is the
+    /// sender's own id for it (a viewer skips its own).
+    User {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cid: Option<String>,
+    },
 }
 
 #[cfg(test)]

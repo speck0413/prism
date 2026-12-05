@@ -11,7 +11,6 @@ use super::chat::Entry;
 use super::commands::CMDS;
 use super::theme::{Look, Tok};
 use super::widgets::{bar_spans, centered, pad, trunc};
-use harness_core::thread;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -89,6 +88,9 @@ impl App {
         if self.palette.is_some() {
             self.draw_palette(f, area);
         }
+        if self.connect.is_some() {
+            self.draw_connect(f, area);
+        }
     }
 
     // ------------------------------------------------------------ top rows
@@ -96,10 +98,7 @@ impl App {
     fn draw_tabbar(&mut self, f: &mut Frame, area: Rect) {
         let th = self.theme;
         let bar = th.on(Tok::Secondary, Tok::Paper);
-        let name = self.ws.root.file_name().map_or_else(
-            || "workspace".to_string(),
-            |n| n.to_string_lossy().to_string(),
-        );
+        let name = self.api.title();
         let mut spans = vec![
             Span::styled(" H ", th.primary_chip()),
             Span::styled(
@@ -178,7 +177,7 @@ impl App {
             let off = match d.cmd {
                 Cmd::Task(act) => !self.act_enabled(act),
                 // "Make this a task" needs a chat answer to work from.
-                Cmd::MakeTask => !self.chat.has_reply(),
+                Cmd::MakeTask => !self.chat.has_reply() || self.api.is_remote(),
                 _ => false,
             };
             let bg = |s: Style| {
@@ -469,7 +468,7 @@ impl App {
             return;
         };
         let all = super::board::thread_lines(
-            &thread::read(&self.ws, id),
+            &self.api.thread(id).unwrap_or_default(),
             area.width as usize,
             &th,
             self.details,
@@ -488,11 +487,20 @@ impl App {
         let bar = th.on(Tok::Secondary, Tok::Paper);
         let on = |s: Style| s.bg(th.c(Tok::Paper));
         let sep = || Span::styled("  │  ", on(th.fg(Tok::Hairline)));
-        let mut left = vec![match self.signed_in {
-            Some(true) => Span::styled(" ✓ Signed in", on(th.fg(Tok::Ok))),
-            Some(false) => Span::styled(" ! Not signed in", on(th.bold(Tok::Error))),
-            None => Span::styled(" ○ Checking sign-in", bar),
-        }];
+        let mut left = vec![
+            match (self.link_status(), self.api.host(), self.signed_in) {
+                // Other computers: the link says it all (their sign-in is theirs to check).
+                (Some((text, tok)), _, _) => Span::styled(format!(" {text}"), on(th.bold(tok))),
+                (None, Some(host), _) => {
+                    Span::styled(format!(" ✓ Connected to {host}"), on(th.fg(Tok::Ok)))
+                }
+                (None, None, Some(true)) => Span::styled(" ✓ Signed in", on(th.fg(Tok::Ok))),
+                (None, None, Some(false)) => {
+                    Span::styled(" ! Not signed in", on(th.bold(Tok::Error)))
+                }
+                (None, None, None) => Span::styled(" ○ Checking sign-in", bar),
+            },
+        ];
         let needs = self.needs_you();
         left.push(sep());
         left.push(if needs > 0 {
@@ -514,11 +522,17 @@ impl App {
         }
         let logs_on = self.panel_open && self.panel == Panel::Logs;
         // The mode slot always; the model slot only while models are shown.
-        let mut right = format!(
-            "{}  ",
-            harness_core::words::mode_status(self.chat.mode, self.chat.last_route)
-        );
-        if self.rl.setup.config.show_models() {
+        let mut right = String::new();
+        if let Some(v) = self.viewing() {
+            right.push_str(&format!("● {v}  "));
+        }
+        if !self.api.is_remote() {
+            right.push_str(&format!(
+                "{}  ",
+                harness_core::words::mode_status(self.chat.mode, self.chat.last_route)
+            ));
+        }
+        if self.rl.setup.config.show_models() && !self.api.is_remote() {
             right.push_str(&format!("{}  ", self.chat.model_label(true)));
         }
         // The context slot never drops out: a dash until the first measurement.

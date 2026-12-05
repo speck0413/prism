@@ -8,8 +8,6 @@ use crate::theme;
 use crate::widgets::*;
 use egui::{Color32, RichText, Sense, Ui};
 use harness_core::breakdown::{Breakdown, Category};
-use harness_core::context::BreakdownOptions;
-use harness_core::setup::Setup;
 
 const PRESETS: [u64; 5] = [50_000, 100_000, 150_000, 200_000, 400_000];
 
@@ -47,7 +45,7 @@ fn percent_text(c: &Category) -> String {
 
 impl App {
     pub(crate) fn request_breakdown(&mut self, probe: bool) {
-        let Some(ws) = self.ws().cloned() else { return };
+        let Some(api) = self.api() else { return };
         self.context.loading = true;
         self.context.dirty = false;
         if probe {
@@ -55,21 +53,7 @@ impl App {
         }
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<Box<Breakdown>> {
-                let setup = Setup::load(&ws)?;
-                let backend = setup.backend(None)?;
-                let b = harness_core::context::breakdown(
-                    &ws,
-                    &setup,
-                    backend.as_ref(),
-                    &BreakdownOptions {
-                        session: None,
-                        probe,
-                        profile: None,
-                    },
-                )?;
-                Ok(Box::new(b))
-            })();
+            let r = api.context(None, probe).map(Box::new);
             bus.send(Msg::Breakdown(r.map_err(|e| format!("{e:#}"))));
         });
     }

@@ -8,37 +8,24 @@
 //! as shell text, so the host may be Linux, macOS or Windows, whatever its shell.
 
 use anyhow::{anyhow, bail, Context, Result};
-use harness_core::rpc::{self, ErrorKind, Hello, HostOs, Launch, RpcError};
+use harness_core::client::{
+    clean, explain, first_line, hosts, parse_host, spawn_error, ssh_command, CallError, Client,
+    HelloOptions, Msg, OpenError, SshTransport, QUICK,
+};
+use harness_core::rpc::{self, ErrorKind, Hello, HostOs, RpcError};
 use harness_core::stream::Event;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::process::{Command, Stdio};
 
 const LOST: &str = "connection lost; the remote session keeps running.";
-/// How long a host may take to answer `hello` once ssh is connected.
-const HELLO_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq)]
 struct Target {
     host: String,
     path: String,
-}
-
-/// A host as accepted by ssh, but never something that could be read as an option.
-fn parse_host(host: &str) -> Result<String> {
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.chars().any(|c| c.is_whitespace() || c == ':')
-    {
-        bail!("invalid host {host:?}; use a name from ~/.ssh/config or [user@]host");
-    }
-    Ok(host.to_string())
 }
 
 fn parse_target(s: &str) -> Result<Target> {
@@ -67,45 +54,7 @@ impl Target {
     }
 }
 
-// ---- the ssh transport ----
-
-fn ssh_command(host: &str, remote_command: &str) -> Command {
-    let bin = std::env::var_os("HARNESS_SSH_BIN").unwrap_or_else(|| "ssh".into());
-    let mut c = Command::new(bin);
-    c.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]);
-    c.arg(host).arg(remote_command);
-    c
-}
-
-fn spawn_error(e: &std::io::Error) -> anyhow::Error {
-    anyhow!("cannot run the system `ssh` client ({e}); install OpenSSH (built into Windows 10+, `openssh-client` on Linux, Remote Login on macOS needs nothing on the client)")
-}
-
-/// Turn a failed ssh run into a message that says what to do.
-fn explain(host: &str, code: Option<i32>, stderr: &str) -> anyhow::Error {
-    let err = stderr.trim();
-    if code == Some(255) {
-        if err.contains("Permission denied") || err.contains("passphrase") {
-            return anyhow!(
-                "{host} needs a password or does not accept your keys ({err}). harness uses BatchMode and never handles passwords: add a key to ~/.ssh/config or ssh-agent, then try `ssh {host}` yourself"
-            );
-        }
-        return anyhow!("ssh to {host} failed: {err}");
-    }
-    anyhow!(
-        "remote command on {host} failed ({}): {err}",
-        code.map_or("killed".to_string(), |c| format!("exit {c}"))
-    )
-}
+// ---- fixed commands ----
 
 /// Run a fixed command on the host and return its stdout. Only `install` uses this, for the
 /// few steps that happen before a harness exists there.
@@ -116,363 +65,11 @@ fn run_fixed(host: &str, command: &str) -> Result<std::process::Output> {
         .map_err(|e| spawn_error(&e))
 }
 
-fn first_line(e: &anyhow::Error) -> String {
-    clean(&format!("{e:#}"))
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
+type Conn = Client;
 
-// ---- what is known about each host, per user ----
-
-mod hosts {
-    use super::*;
-
-    fn file() -> PathBuf {
-        harness_core::registry::state_dir().join("remote-hosts.json")
-    }
-
-    fn read() -> BTreeMap<String, Value> {
-        std::fs::read_to_string(file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    /// The OS, architecture and launch an earlier `hello` recorded.
-    pub fn load(host: &str) -> Option<(HostOs, String, Launch)> {
-        let v = read().remove(host)?;
-        Some((
-            serde_json::from_value(v.get("os")?.clone()).ok()?,
-            v.get("arch")?.as_str()?.to_string(),
-            serde_json::from_value(v.get("launch")?.clone()).ok()?,
-        ))
-    }
-
-    pub fn record(host: &str, os: HostOs, arch: &str, launch: Launch) {
-        let mut map = read();
-        let new = json!({ "os": os, "arch": arch, "launch": launch });
-        if map.get(host) == Some(&new) {
-            return;
-        }
-        map.insert(host.to_string(), new);
-        let dir = harness_core::registry::state_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(text) = serde_json::to_string(&map) {
-            let tmp = dir.join(format!("remote-hosts.json.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, file());
-            }
-        }
-    }
-}
-
-// ---- a connection: `ssh HOST harness rpc` ----
-
-enum Incoming {
-    Msg(Value),
-    Closed,
-}
-
-/// Why a connection could not be opened.
-#[derive(Debug)]
-enum OpenError {
-    /// ssh itself failed: no route, refused, no key, no answer.
-    Unreachable(anyhow::Error),
-    /// No harness on the host (checked on PATH and at the per-OS install path).
-    NotInstalled(String),
-    /// A harness without `rpc`, or with another protocol version.
-    TooOld(String),
-}
-
-impl OpenError {
-    fn into_anyhow(self) -> anyhow::Error {
-        match self {
-            Self::Unreachable(e) => e,
-            Self::NotInstalled(m) | Self::TooOld(m) => anyhow!(m),
-        }
-    }
-}
-
-fn not_installed(host: &str) -> String {
-    format!("harness is not installed on {host}. Install this build with: harness remote install {host}")
-}
-
-fn too_old(host: &str) -> String {
-    format!(
-        "harness on {host} is too old for remote use (it has no `harness rpc`, or another protocol version). Upgrade it with: harness remote install {host}"
-    )
-}
-
-#[derive(Debug)]
-enum CallError {
-    Rpc(RpcError),
-    /// The connection ended before the answer came.
-    Lost,
-}
-
-impl From<CallError> for anyhow::Error {
-    fn from(e: CallError) -> Self {
-        match e {
-            CallError::Rpc(e) => anyhow!("{}", clean(&e.message)),
-            CallError::Lost => anyhow!("the connection to the host was lost"),
-        }
-    }
-}
-
-struct Conn {
-    host: String,
-    child: Child,
-    writer: Arc<Mutex<Option<ChildStdin>>>,
-    rx: Receiver<Incoming>,
-    next: Arc<AtomicU64>,
-    stderr: Option<std::thread::JoinHandle<String>>,
-    hello: Hello,
-}
-
-/// Writes requests; shareable with a thread that forwards what the person types.
-#[derive(Clone)]
-struct Sender {
-    writer: Arc<Mutex<Option<ChildStdin>>>,
-    next: Arc<AtomicU64>,
-}
-
-impl Sender {
-    /// Send a request; returns its id.
-    fn request(&self, method: &str, params: Value) -> Option<u64> {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let line = rpc::request(id, method, params).to_string();
-        let mut g = self.writer.lock().ok()?;
-        let w = g.as_mut()?;
-        writeln!(w, "{line}").and_then(|()| w.flush()).ok()?;
-        Some(id)
-    }
-}
-
-struct HelloOptions<'a> {
-    /// A workspace whose `[backends.claude] cli` the host should use to resolve claude.
-    path: Option<&'a str>,
-    /// Ask whether claude is signed in (runs `claude auth status` on the host).
-    signin: bool,
-}
-
-const QUICK: HelloOptions<'static> = HelloOptions {
-    path: None,
-    signin: false,
-};
-
-impl Conn {
-    fn open(host: &str, opts: &HelloOptions) -> Result<Conn, OpenError> {
-        let recorded = hosts::load(host);
-        let mut commands: Vec<(String, Option<Launch>)> = Vec::new();
-        if let Some(bin) = std::env::var_os("HARNESS_REMOTE_BIN").filter(|v| !v.is_empty()) {
-            commands.push((format!("{} rpc", bin.to_string_lossy()), None));
-        }
-        let order = rpc::launch_order(recorded.as_ref().map(|(os, _, l)| (*os, *l)));
-        commands.extend(
-            order
-                .into_iter()
-                .map(|l| (l.command().to_string(), Some(l))),
-        );
-        let mut old = false;
-        for (command, launch) in commands {
-            match Self::try_open(host, &command, opts) {
-                Ok(conn) => {
-                    if let Some(l) = launch {
-                        if let Some(os) = HostOs::parse(&conn.hello.os) {
-                            hosts::record(host, os, &conn.hello.arch, l);
-                        }
-                    }
-                    return Ok(conn);
-                }
-                Err(Fail::Ssh(e)) => return Err(OpenError::Unreachable(e)),
-                Err(Fail::Version(m)) => return Err(OpenError::TooOld(m)),
-                Err(Fail::Absent { old: o }) => old |= o,
-            }
-        }
-        Err(if old {
-            OpenError::TooOld(too_old(host))
-        } else {
-            OpenError::NotInstalled(not_installed(host))
-        })
-    }
-
-    fn try_open(host: &str, command: &str, opts: &HelloOptions) -> Result<Conn, Fail> {
-        let mut child = ssh_command(host, command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Fail::Ssh(spawn_error(&e)))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped");
-        let mut stderr_pipe = child.stderr.take().expect("piped");
-        let stderr = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut s);
-            s
-        });
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                // Anything that is not a JSON object (a login banner) is not ours.
-                if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(line.trim()) {
-                    if tx.send(Incoming::Msg(v)).is_err() {
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(Incoming::Closed);
-        });
-        let mut conn = Conn {
-            host: host.to_string(),
-            child,
-            writer: Arc::new(Mutex::new(stdin)),
-            rx,
-            next: Arc::new(AtomicU64::new(1)),
-            stderr: Some(stderr),
-            hello: Hello {
-                protocol: 0,
-                version: String::new(),
-                os: String::new(),
-                arch: String::new(),
-                harness_path: String::new(),
-                claude: rpc::ClaudeInfo {
-                    path: None,
-                    version: None,
-                    error: None,
-                },
-                logged_in: None,
-            },
-        };
-        let mut params = json!({ "protocol": rpc::PROTOCOL, "signin": opts.signin });
-        if let Some(p) = opts.path {
-            params["path"] = json!(p);
-        }
-        let id = conn.sender().request("hello", params);
-        let reply = loop {
-            match conn.rx.recv_timeout(HELLO_WAIT) {
-                Ok(Incoming::Msg(m)) if m.get("id") == id.map(|i| json!(i)).as_ref() => break m,
-                Ok(Incoming::Msg(_)) => {}
-                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err(conn.failed_before_hello());
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    let _ = conn.child.kill();
-                    let _ = conn.child.wait();
-                    return Err(Fail::Ssh(anyhow!(
-                        "{host} did not answer `{command}` in {} s",
-                        HELLO_WAIT.as_secs()
-                    )));
-                }
-            }
-        };
-        if let Some(e) = rpc::error_of(&reply) {
-            return Err(Fail::Version(e.message));
-        }
-        let hello: Hello = reply
-            .get("result")
-            .cloned()
-            .and_then(|r| serde_json::from_value(r).ok())
-            .ok_or_else(|| Fail::Version("the host's hello was not understood".into()))?;
-        if hello.protocol != rpc::PROTOCOL {
-            return Err(Fail::Version(format!(
-                "{host} speaks harness rpc protocol {}, this harness {}",
-                hello.protocol,
-                rpc::PROTOCOL
-            )));
-        }
-        conn.hello = hello;
-        Ok(conn)
-    }
-
-    /// The program ended before answering: ssh failed, or there is no harness (or no `rpc`).
-    fn failed_before_hello(&mut self) -> Fail {
-        let status = self.child.wait().ok();
-        let stderr = self
-            .stderr
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let code = status.and_then(|s| s.code());
-        if code == Some(255) {
-            return Fail::Ssh(explain(&self.host, code, &stderr));
-        }
-        Fail::Absent {
-            old: stderr.contains("unrecognized subcommand"),
-        }
-    }
-
-    fn sender(&self) -> Sender {
-        Sender {
-            writer: self.writer.clone(),
-            next: self.next.clone(),
-        }
-    }
-
-    /// One request, with the notifications that arrive before its answer given to `on_note`.
-    fn call_with(
-        &mut self,
-        method: &str,
-        params: Value,
-        mut on_note: impl FnMut(&str, &Value),
-    ) -> Result<Value, CallError> {
-        let id = self
-            .sender()
-            .request(method, params)
-            .ok_or(CallError::Lost)?;
-        loop {
-            match self.rx.recv() {
-                Ok(Incoming::Msg(m)) => {
-                    if m.get("id") == Some(&json!(id)) {
-                        return match rpc::error_of(&m) {
-                            Some(e) => Err(CallError::Rpc(e)),
-                            None => Ok(m.get("result").cloned().unwrap_or(Value::Null)),
-                        };
-                    }
-                    if let Some(method) = m.get("method").and_then(Value::as_str) {
-                        on_note(method, m.get("params").unwrap_or(&Value::Null));
-                    }
-                }
-                Ok(Incoming::Closed) | Err(_) => return Err(CallError::Lost),
-            }
-        }
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
-        self.call_with(method, params, |_, _| {})
-    }
-
-    /// Close the connection: the server sees end of input and exits.
-    fn close(mut self) {
-        drop(self.writer.lock().ok().and_then(|mut w| w.take()));
-        let end = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < end {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-enum Fail {
-    Ssh(anyhow::Error),
-    /// The host answered, but not in a way this client can use.
-    Version(String),
-    /// No harness here under this name (`old`: it is there but has no `rpc`).
-    Absent {
-        old: bool,
-    },
-}
-
-/// A connection for one workspace, with the typed errors turned into what to do next.
+/// A connection to a host over ssh, with the typed errors turned into what to do next.
 fn connect(host: &str, opts: &HelloOptions) -> Result<Conn> {
-    Conn::open(host, opts).map_err(OpenError::into_anyhow)
+    Client::open(&SshTransport, host, opts).map_err(OpenError::into_anyhow)
 }
 
 fn rpc_message(t: &Target, e: &RpcError) -> anyhow::Error {
@@ -510,7 +107,7 @@ impl harness_core::dashboard::RemoteProbe for SshProbe {
     ) -> Result<harness_core::dashboard::RemoteStatus, harness_core::dashboard::RemoteError> {
         use harness_core::dashboard::{RemoteError, RemoteStatus, Summary};
         let host = parse_host(host).map_err(|e| RemoteError::Unsupported(first_line(&e)))?;
-        let mut conn = match Conn::open(&host, &QUICK) {
+        let conn = match Client::open(&SshTransport, &host, &QUICK) {
             Ok(c) => c,
             Err(OpenError::Unreachable(e)) => {
                 return Err(RemoteError::ConnectionLost(first_line(&e)))
@@ -571,7 +168,7 @@ pub fn check(target: &str) -> Result<()> {
         path: path.as_deref(),
         signin: true,
     };
-    match Conn::open(&host, &opts) {
+    match Client::open(&SshTransport, &host, &opts) {
         Ok(conn) => {
             print_hello(&host, &conn.hello);
             conn.close();
@@ -819,15 +416,6 @@ fn stop_with(conn: &mut Conn, t: &Target, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Text that came from another machine, safe to print: terminal control characters (escape
-/// sequences that rewrite the screen, set the title or fake prompts) are dropped; newlines and
-/// tabs stay.
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
-}
-
 const LOGIN_ADVICE: &str = "\nclaude may be missing or not logged in there: log in on that host yourself (run `claude` there); harness never copies credentials or logs in for you.";
 
 /// The login advice, only when the error reads like a login problem.
@@ -896,22 +484,29 @@ pub fn attach(target: &str, id: Option<&str>) -> Result<()> {
 /// the session; `/interrupt` and `/stop` control it; `/detach` or end of input leaves it running.
 fn follow(conn: Conn, t: &Target, id: &str) -> Result<()> {
     let from = seq::load(t, id);
-    let sender = conn.sender();
-    let attach_id = sender
-        .request(
+    let stream = conn
+        .start(
             "session.attach",
             json!({ "path": t.path, "id": id, "from_seq": from }),
         )
         .ok_or_else(|| anyhow!("the connection to {} was lost", t.host))?;
     {
-        let (sender, path, id) = (sender.clone(), t.path.clone(), id.to_string());
+        let (conn, path, id) = (conn.clone(), t.path.clone(), id.to_string());
         std::thread::spawn(move || {
             let send = |method: &str, extra: Value| {
                 let mut params = json!({ "path": path, "id": id });
                 for (k, v) in extra.as_object().into_iter().flatten() {
                     params[k] = v.clone();
                 }
-                sender.request(method, params).is_some()
+                match conn.call(method, params) {
+                    // A refused line of ours (the session ended, say).
+                    Err(CallError::Rpc(e)) => {
+                        println!("{}", clean(&format!("error: {}", e.message)));
+                        true
+                    }
+                    Err(CallError::Lost) => false,
+                    Ok(_) => true,
+                }
             };
             for line in std::io::stdin().lines() {
                 let Ok(line) = line else { break };
@@ -932,37 +527,39 @@ fn follow(conn: Conn, t: &Target, id: &str) -> Result<()> {
     let saver = seq::Saver::new(t, id, from);
     let mut ended = false;
     let mut failure = None;
-    while let Ok(Incoming::Msg(m)) = conn.rx.recv() {
-        if m.get("method").and_then(Value::as_str) == Some("session.event") {
-            let p = &m["params"];
-            let (Some(n), Ok(event)) = (
-                p["seq"].as_u64(),
-                serde_json::from_value::<Event>(p["event"].clone()),
-            ) else {
-                continue;
-            };
-            if let (1, Event::Error { message }) = (n, &event) {
-                saver.finish();
-                let msg = format!(
-                    "the remote session on {} failed to start: {}{}",
-                    t.host,
-                    clean(message),
-                    login_hint(message)
-                );
-                failure = Some(anyhow!(msg));
+    while let Ok(m) = stream.rx.recv() {
+        match m {
+            Msg::Note { method, params } if method == "session.event" => {
+                let (Some(n), Ok(event)) = (
+                    params["seq"].as_u64(),
+                    serde_json::from_value::<Event>(params["event"].clone()),
+                ) else {
+                    continue;
+                };
+                if let (1, Event::Error { message }) = (n, &event) {
+                    saver.finish();
+                    let msg = format!(
+                        "the remote session on {} failed to start: {}{}",
+                        t.host,
+                        clean(message),
+                        login_hint(message)
+                    );
+                    failure = Some(anyhow!(msg));
+                    break;
+                }
+                show(&event);
+                saver.record(n);
+            }
+            Msg::Note { .. } => {}
+            Msg::Done(Err(e)) => {
+                failure = Some(rpc_message(t, &e));
                 break;
             }
-            show(&event);
-            saver.record(n);
-        } else if m.get("id") == Some(&json!(attach_id)) {
-            match rpc::error_of(&m) {
-                Some(e) => failure = Some(rpc_message(t, &e)),
-                None => ended = true,
+            Msg::Done(Ok(_)) => {
+                ended = true;
+                break;
             }
-            break;
-        } else if let Some(e) = rpc::error_of(&m) {
-            // A refused line of ours (the session ended, say).
-            println!("{}", clean(&format!("error: {}", e.message)));
+            Msg::Lost => break,
         }
     }
     saver.finish();
@@ -1007,7 +604,7 @@ pub fn run(target: &str, args: &[String]) -> Result<()> {
 
 pub fn logs(target: &str, follow: bool) -> Result<()> {
     let t = open_target(target)?;
-    let mut conn = connect(&t.host, &QUICK)?;
+    let conn = connect(&t.host, &QUICK)?;
     let mut out = std::io::stdout();
     let mut last_newline = true;
     let params = json!({ "path": t.path, "follow": follow });
@@ -1145,6 +742,7 @@ mod seq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_core::client::{not_installed, too_old};
 
     #[test]
     fn only_login_like_errors_get_the_login_advice() {

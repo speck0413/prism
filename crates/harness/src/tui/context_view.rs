@@ -6,8 +6,7 @@ use super::theme::Tok;
 use super::widgets::{bar_spans, trunc};
 use super::words::thousands;
 use crossterm::event::{KeyCode, KeyEvent};
-use harness_core::breakdown::{Breakdown, Options};
-use harness_core::setup::Setup;
+use harness_core::breakdown::Breakdown;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -50,24 +49,13 @@ impl App {
         c.req += 1;
         c.loading = true;
         c.stale = false;
-        let (id, tx, ws) = (c.req, self.tx.clone(), self.ws.clone());
+        let (id, tx, api) = (c.req, self.tx.clone(), self.api.clone());
         let session = self.chat_session_id();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<Box<Breakdown>> {
-                let setup = Setup::load(&ws)?;
-                let backend = setup.backend(None)?;
-                Ok(Box::new(harness_core::context::breakdown(
-                    &ws,
-                    &setup,
-                    backend.as_ref(),
-                    &Options {
-                        session,
-                        probe: true,
-                        profile: None,
-                    },
-                )?))
-            })()
-            .map_err(|e| format!("{e:#}"));
+            let r = api
+                .context(session.as_deref(), true)
+                .map(Box::new)
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Context(id, r));
         });
     }

@@ -7,9 +7,9 @@ use super::theme::{Look, Theme, Tok};
 use super::widgets::{contains, pad, trunc, Input};
 use super::words::{age, plain_state};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use harness_core::api::{self, LinkState};
 use harness_core::dashboard::{self, Reason, State, Summary};
 use harness_core::registry::{Entry, Registry};
-use harness_core::workspace::Workspace;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -75,6 +75,8 @@ pub struct DashState {
     rows: Vec<(Rect, usize)>,
     /// The folder of the open workspace, as the registry spells it.
     current: String,
+    /// The host of the open workspace when it is a remote one.
+    current_host: Option<String>,
     now: u64,
 }
 
@@ -84,15 +86,26 @@ fn canon(p: &str) -> String {
 
 impl DashState {
     /// Read every known workspace (the open one always among them).
-    pub fn refresh(&mut self, registry: &Registry, ws: &Workspace, signed_in: Option<bool>) {
+    pub fn refresh(
+        &mut self,
+        registry: &Registry,
+        ws: &dyn api::Workspace,
+        signed_in: Option<bool>,
+    ) {
         let keep = self.selected().map(|s| (s.host.clone(), s.path.clone()));
-        self.current = canon(&ws.root.display().to_string());
+        self.current_host = ws.host();
+        self.current = if self.current_host.is_some() {
+            ws.path()
+        } else {
+            canon(&ws.path())
+        };
         let mut entries = registry.list();
-        let known = entries
-            .iter()
-            .any(|e| !e.is_remote() && canon(&e.path) == self.current);
+        let known = entries.iter().any(|e| self.is_current_entry(e));
         if !known {
-            entries.push(Entry::local(self.current.clone()));
+            entries.push(match &self.current_host {
+                Some(h) => Entry::remote(h.clone(), self.current.clone()),
+                None => Entry::local(self.current.clone()),
+            });
         }
         let cx = dashboard::Context {
             now: harness_core::detached::now(),
@@ -101,6 +114,18 @@ impl DashState {
         };
         self.now = cx.now;
         self.items = dashboard::list_with(&entries, &cx);
+        // The open remote workspace is asked over its own connection; while that is down its
+        // card says Reconnect (the default for a host nobody can ask).
+        if self.current_host.is_some() && ws.link() == LinkState::Up {
+            if let Ok(mine) = ws.status() {
+                if let Some(i) = self.items.iter().position(|s| self.is_current_summary(s)) {
+                    let opened = self.items[i].last_opened;
+                    self.items[i] = mine;
+                    self.items[i].last_opened = opened;
+                }
+                self.items = dashboard::sort(std::mem::take(&mut self.items));
+            }
+        }
         if let Some(k) = keep {
             let at = self
                 .visible()
@@ -119,7 +144,23 @@ impl DashState {
     }
 
     fn is_current(&self, s: &Summary) -> bool {
-        s.host.is_none() && canon(&s.path) == self.current
+        self.is_current_summary(s)
+    }
+
+    fn is_current_summary(&self, s: &Summary) -> bool {
+        s.host == self.current_host
+            && match &s.host {
+                Some(_) => s.path == self.current,
+                None => canon(&s.path) == self.current,
+            }
+    }
+
+    fn is_current_entry(&self, e: &Entry) -> bool {
+        e.host == self.current_host
+            && match &e.host {
+                Some(_) => e.path == self.current,
+                None => canon(&e.path) == self.current,
+            }
     }
 
     /// The lines shown: the filter and the search applied, in core's order.
@@ -269,7 +310,9 @@ impl App {
                 d.filter = d.filter.step(-1);
                 d.sel = 0;
             }
-            KeyCode::Char('r') => self.dash.refresh(&self.registry, &self.ws, self.signed_in),
+            KeyCode::Char('r') => self
+                .dash
+                .refresh(&self.registry, &*self.api, self.signed_in),
             KeyCode::Esc => {
                 d.search = Input::default();
                 d.filter = Filter::All;
@@ -306,23 +349,22 @@ impl App {
         }
     }
 
-    /// Open the selected workspace: this one goes to its chat, another one is opened by the
-    /// terminal loop, a remote one cannot be opened from here.
+    /// Open the selected workspace: this one goes to its chat, another one (a folder here or a
+    /// `host:path`) is opened by the terminal loop.
     fn dash_open(&mut self) {
         let Some(s) = self.dash.selected() else {
             return;
         };
-        if let Some(host) = &s.host {
-            let msg = format!(
-                "{} is on {host}: run harness there, or open it from the desktop app",
-                s.name
-            );
-            return self.set_flash(msg, true);
-        }
         if self.dash.is_current(s) {
             return self.switch(View::Chat);
         }
-        self.effect = Some(Effect::Open(s.path.clone()));
+        self.effect = Some(match &s.host {
+            Some(host) => Effect::OpenRemote {
+                host: host.clone(),
+                path: s.path.clone(),
+            },
+            None => Effect::Open(s.path.clone()),
+        });
     }
 
     pub(super) fn draw_dashboard(&mut self, f: &mut Frame, area: Rect) {

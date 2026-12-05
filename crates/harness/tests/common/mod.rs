@@ -10,119 +10,13 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// Live-session fake claude: answers `echo <text>`; `slow` waits for one more queued line.
-pub const LIVE_FAKE: &str = r#"#!/bin/bash
-D="$HARNESS_TEST_DIR"
-if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-if [ "$1" = "auth" ]; then
-  if [ -f "$D/loggedout" ]; then echo '{"loggedIn":false}'; else echo '{"loggedIn":true}'; fi
-  exit 0
-fi
-if [ -n "$HARNESS_PROBE" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose"],"mcp_servers":[]}'
-  exit 0
-fi
-n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
-echo $n > "$D/starts"
-printf '%s\0' "$@" > "$D/argv.$n"
-sid="live-$n"
-inited=0
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
-while IFS= read -r line; do
-  text=$(content "$line")
-  if [ $inited = 0 ]; then
-    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
-    inited=1
-  fi
-  if [ "$text" = slow ]; then
-    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
-    if IFS= read -r -t 10 more; then
-      more=$(content "$more")
-      reply="handled slow and $more"
-    else
-      reply="handled slow"
-    fi
-  else
-    reply="echo $text"
-  fi
-  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
-  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
-done
-"#;
+pub const LIVE_FAKE: &str = include_str!("../../../harness-core/tests/fixtures/remote/claude");
 
-/// Fake ssh: drops its options, logs the call, and runs only what a client may send. The remote
-/// command is matched as a whole string and never handed to a shell: `harness rpc` (harness on the
-/// pretend host's PATH), `~/.local/bin/harness rpc`, `%LOCALAPPDATA%\harness\harness.exe rpc`
-/// (as `AppData/Local/harness/harness.exe` under the host's home), or `$FAKE_REMOTE_CUSTOM rpc`.
-/// The fixed install-time probes are the only other commands. Host `nopass` fails like a
-/// password-only host. With `$FAKE_SSH_DROP_AFTER=N` the connection dies after N session events.
-pub const SSH: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE_REMOTE_ROOT/ssh.log"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o|-p|-i|-l|-F) shift 2;;
-    -*) shift;;
-    *) break;;
-  esac
-done
-host="$1"; shift
-if [ "$host" = nopass ]; then
-  echo "$host: Permission denied (publickey,password)." >&2
-  exit 255
-fi
-cmd="$*"
-export HOME="$FAKE_REMOTE_HOME"
-PATH="$FAKE_REMOTE_BIN:/usr/bin:/bin"
-cd "$HOME" || exit 1
-serve() {
-  if [ ! -x "$1" ]; then echo "fake host: $1: not found" >&2; exit 127; fi
-  if [ -z "$FAKE_SSH_DROP_AFTER" ]; then exec "$@"; fi
-  fifo="$FAKE_REMOTE_ROOT/fifo.$$"
-  mkfifo "$fifo"
-  exec 3<&0
-  "$@" <&3 >"$fifo" &
-  pid=$!
-  n=0
-  while IFS= read -r line; do
-    printf '%s\n' "$line"
-    case "$line" in
-      *session.event*) n=$((n+1)); [ "$n" -ge "$FAKE_SSH_DROP_AFTER" ] && break;;
-    esac
-  done < "$fifo"
-  kill "$pid" 2>/dev/null
-  rm -f "$fifo"
-  exit 255
-}
-case "$cmd" in
-  'harness rpc')
-    h=$(command -v harness) || { echo "fake host: harness: command not found" >&2; exit 127; }
-    serve "$h" rpc;;
-  '~/.local/bin/harness rpc') serve "$HOME/.local/bin/harness" rpc;;
-  '%LOCALAPPDATA%\harness\harness.exe rpc') serve "$HOME/AppData/Local/harness/harness.exe" rpc;;
-  "$FAKE_REMOTE_CUSTOM rpc") serve "$FAKE_REMOTE_CUSTOM" rpc;;
-  'uname -sm') exec uname -sm;;
-  'mkdir -p .local/bin'|'chmod +x .local/bin/harness.new && mv -f .local/bin/harness.new .local/bin/harness') exec sh -c "$cmd";;
-  'cmd /c echo %PROCESSOR_ARCHITECTURE%')
-    [ -n "$FAKE_WINDOWS_ARCH" ] && { echo "$FAKE_WINDOWS_ARCH"; exit 0; }
-    echo "fake host: cmd: command not found" >&2; exit 127;;
-  'cmd /c'*) echo "fake host: cmd: command not found" >&2; exit 127;;
-  *) echo "fake host: unexpected command: $cmd" >&2; exit 99;;
-esac
-"#;
+/// Fake ssh (see the script): runs only what a client may send, never a shell.
+pub const SSH: &str = include_str!("../../../harness-core/tests/fixtures/remote/ssh");
 
 /// Fake scp: `scp [options] src host:dst`, dst relative to the pretend host's home.
-pub const SCP: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE_REMOTE_ROOT/scp.log"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o|-P|-i|-F) shift 2;;
-    --) shift; break;;
-    -*) shift;;
-    *) break;;
-  esac
-done
-src="$1"; dst="${2#*:}"
-cp "$src" "$FAKE_REMOTE_HOME/$dst"
-"#;
+pub const SCP: &str = include_str!("../../../harness-core/tests/fixtures/remote/scp");
 
 pub fn make_executable(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -274,6 +168,17 @@ impl T {
             c.env_remove(k);
         }
         c
+    }
+
+    /// Make this process look like a client of the pretend host: the environment a `cmd` gets.
+    /// The caller holds a lock for the whole test; environment variables are process-wide.
+    pub fn apply_env(&self) {
+        for (k, v) in self.cmd(&self.ws(), &[]).get_envs() {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 
     pub fn run(&self, cwd: &Path, args: &[&str]) -> Output {

@@ -32,7 +32,7 @@ pub struct Options {
     pub profile: Option<crate::modes::Kind>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Total {
     /// Current context size: the last assistant message's input plus cached tokens (exact).
     pub tokens: u64,
@@ -43,7 +43,7 @@ pub struct Total {
     pub exact: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoCompact {
     /// `"<tokens>"`, `"off"` or `"default"` (the CLI's own).
     pub setting: String,
@@ -56,7 +56,7 @@ pub struct AutoCompact {
     pub source: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Category {
     pub key: String,
     pub label: String,
@@ -66,7 +66,7 @@ pub struct Category {
     pub exact: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Overhead {
     /// System prompt plus tools plus MCP, as measured by the probe (user message removed).
     pub tokens: Option<u64>,
@@ -77,7 +77,7 @@ pub struct Overhead {
     pub probe_model: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LastCompaction {
     pub ts: String,
     pub pre_tokens: u64,
@@ -85,7 +85,7 @@ pub struct LastCompaction {
     pub trigger: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Loaded {
     pub item: String,
     pub bytes: u64,
@@ -93,7 +93,7 @@ pub struct Loaded {
     pub tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServer {
     pub name: String,
     /// `None`: the harness cannot list this server's tools.
@@ -104,7 +104,7 @@ pub struct McpServer {
 
 /// Everything the context panel shows. The serialized shape is what front ends consume; keys are
 /// stable.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Breakdown {
     pub session_id: String,
     pub model: String,
@@ -118,7 +118,7 @@ pub struct Breakdown {
     pub mcp_servers: Vec<McpServer>,
     pub memory_lines: u64,
     /// The call profile the overhead is measured for: `ask`, `research` or `build` (Code).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
 }
 

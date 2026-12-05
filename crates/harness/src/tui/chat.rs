@@ -64,11 +64,11 @@ pub(super) enum Entry {
 pub(super) struct Chat {
     pub items: Vec<Entry>,
     pub input: Editor,
-    live: Option<SessionControl>,
-    gen: u64,
+    pub(super) live: Option<SessionControl>,
+    pub(super) gen: u64,
     sid: String,
     succeeded: bool,
-    model: String,
+    pub(super) model: String,
     family: Option<String>,
     model_override: Option<String>,
     limit: Option<u64>,
@@ -105,6 +105,10 @@ pub(super) struct Chat {
     maybe_change: bool,
     /// What the planner was last asked, for "Try again".
     last_plan: Option<String>,
+    /// A remote chat is being attached (so it is not started twice).
+    pub attaching: bool,
+    /// Messages typed in a remote chat before its session was attached.
+    pub held: Vec<String>,
 }
 
 impl Chat {
@@ -143,6 +147,8 @@ impl Chat {
             offer: None,
             maybe_change: false,
             last_plan: None,
+            attaching: false,
+            held: Vec::new(),
         }
     }
 
@@ -427,10 +433,22 @@ impl App {
             }
             Event::RateLimit { .. } | Event::Status { .. } => {}
             Event::Done(d) => self.chat_done(d),
+            Event::User { text, cid } => self.remote_user_event(text, cid),
         }
     }
 
     fn chat_done(&mut self, d: harness_core::stream::Done) {
+        if self.api.is_remote() {
+            // The host owns the session: only what the person sees is kept here.
+            self.chat.cost += d.cost_usd;
+            self.chat.clear_queued();
+            self.chat_close_tools(d.is_error);
+            self.chat.items.push(Entry::Summary(format!(
+                "Cost {}",
+                super::words::money(d.cost_usd)
+            )));
+            return;
+        }
         self.chat.cost += d.cost_usd;
         if !d.session_id.is_empty() {
             self.chat.sid = d.session_id.clone();
@@ -616,7 +634,9 @@ impl App {
             let word = rest.split_whitespace().next().unwrap_or("");
             !word.is_empty() && !word.contains('/')
         });
-        if is_command {
+        if self.api.is_remote() {
+            self.remote_submit(line);
+        } else if is_command {
             self.chat_command(line);
         } else {
             self.chat_message(line, false);
@@ -756,7 +776,7 @@ impl App {
         match r {
             Ok(added) => {
                 // The new tasks show in the sidebar and on the Board at once.
-                self.board.refresh(&self.ws);
+                self.board.refresh(&*self.api);
                 self.chat.items.push(Entry::Planned {
                     text: words::planned(&added),
                     added: !added.is_empty(),
@@ -1018,7 +1038,7 @@ impl App {
             .items
             .iter()
             .rposition(|i| matches!(i, Entry::Assistant { .. }))
-            .filter(|_| !self.chat.busy());
+            .filter(|_| !self.chat.busy() && !self.api.is_remote());
         let dim = th.dim();
         // Who spoke last, so a run of answer paragraphs and tool rows gets one "Claude" label.
         let mut claude_spoke = false;
@@ -1217,10 +1237,12 @@ impl App {
                 "  Type a message and press Enter. Shift+Enter adds a line. /help lists the commands.",
                 th.dim(),
             ));
-            shown.push(Line::styled(
-                format!("  {} Alt+M changes it.", words::mode_hint(self.chat.mode)),
-                th.dim(),
-            ));
+            if !self.api.is_remote() {
+                shown.push(Line::styled(
+                    format!("  {} Alt+M changes it.", words::mode_hint(self.chat.mode)),
+                    th.dim(),
+                ));
+            }
             shown.push(Line::styled(
                 "  Esc never interrupts; Ctrl+C asks first.",
                 th.dim(),
@@ -1243,10 +1265,15 @@ impl App {
             ));
         }
         // The mode chip sits at the right end of the hairline: quiet, and a click steps it.
-        let chip = format!(
-            " {} · Alt+M ",
-            words::mode_status(self.chat.mode, self.chat.last_route)
-        );
+        // (A chat on another computer has no modes: the session there is Claude Code's own.)
+        let chip = if self.api.is_remote() {
+            String::new()
+        } else {
+            format!(
+                " {} · Alt+M ",
+                words::mode_status(self.chat.mode, self.chat.last_route)
+            )
+        };
         let chip_w = chip.chars().count();
         let fill = width.saturating_sub(title.chars().count() + chip_w + 3);
         f.render_widget(

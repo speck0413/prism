@@ -13,6 +13,7 @@ mod commands;
 mod context_view;
 mod dashboard;
 mod frame;
+mod remote;
 mod runs;
 mod setup_view;
 mod theme;
@@ -145,6 +146,43 @@ pub(crate) fn reopen(app: &mut App, path: &str) {
     }
 }
 
+/// Open `host:path` in place of this workspace. When something is wrong (no route, no harness
+/// there, an old one, claude missing or signed out) the Open remote box says so in words and
+/// offers what can be done; nothing changes until it opens.
+pub(crate) fn reopen_remote(app: &mut App, host: &str, path: &str, anyway: bool) {
+    let remote = app.remote.clone();
+    if !anyway {
+        let checked = remote.check(host, path);
+        if let Some(d) = harness_core::remote::diagnose(host, &checked) {
+            return app.show_connect_problem(host, path, d);
+        }
+    }
+    let opened = remote.open(host, path).map_err(|e| {
+        harness_core::remote::diagnose(host, &Err(e)).expect("an open error has a diagnosis")
+    });
+    match opened {
+        Err(d) => app.show_connect_problem(host, path, d),
+        Ok(ws) => match App::remote(ws, remote, app.registry.clone()) {
+            Ok(next) => *app = next,
+            Err(e) => app.flash_error(&format!("could not open {host}:{path}: {e:#}")),
+        },
+    }
+}
+
+/// Copy this binary to `host` (the one thing `harness remote install` does), with the terminal
+/// handed over for its messages.
+pub(crate) fn install_remote(app: &mut App, host: &str, screen: &dyn Screen) {
+    if screen.suspend().is_err() {
+        return;
+    }
+    let r = crate::remote::install(host, true);
+    let _ = screen.resume();
+    match r {
+        Ok(()) => app.set_flash(format!("Installed harness on {host}. Try again."), false),
+        Err(e) => app.flash_error(&format!("{e:#}")),
+    }
+}
+
 /// Open the TUI; without a terminal, print the help instead.
 pub fn run_or_help(help: impl FnOnce() -> Result<()>) -> Result<()> {
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -181,6 +219,22 @@ fn event_loop(app: &mut App, term: &mut Terminal<CrosstermBackend<Stdout>>) -> R
             }
             Some(Effect::Open(path)) => {
                 reopen(app, &path);
+                term.clear()?;
+                continue;
+            }
+            Some(Effect::OpenRemote { host, path }) => {
+                reopen_remote(app, &host, &path, false);
+                term.clear()?;
+                continue;
+            }
+            Some(Effect::OpenRemoteAnyway { host, path }) => {
+                reopen_remote(app, &host, &path, true);
+                term.clear()?;
+                continue;
+            }
+            Some(Effect::InstallRemote { host }) => {
+                install_remote(app, &host, &Tty);
+                app.connect_idle();
                 term.clear()?;
                 continue;
             }

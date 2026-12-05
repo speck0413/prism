@@ -12,7 +12,6 @@ use harness_core::dashboard::{self, Context as DashContext};
 use harness_core::detached::{self, Paths};
 use harness_core::registry::Entry;
 use harness_core::rpc::{self, ClaudeInfo, ErrorKind, Hello, RpcError, PROTOCOL};
-use harness_core::setup::Setup;
 use harness_core::workspace::{check_name, Workspace};
 use harness_core::{board, context};
 use serde_json::{json, Value};
@@ -118,6 +117,13 @@ impl Call {
                 )
             }),
         }
+    }
+
+    /// The task `id` parameter.
+    fn id_param(&self) -> Result<u32, RpcError> {
+        self.opt_u64("id")?
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| err(ErrorKind::BadParams, "`id` (a task number) is required"))
     }
 
     fn flag(&self, key: &str, default: bool) -> bool {
@@ -245,6 +251,19 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "logs" => logs(c),
         "board" => board_snapshot(c),
         "context" => context_breakdown(c),
+        "thread" => thread_entries(c),
+        "conversation" => conversation_turns(c),
+        "runs" => run_records(c),
+        "workflows" => workflow_names(c),
+        "tasks.add" => task_add(c),
+        "actions.approve" => action(c, "approve"),
+        "actions.reject" => action(c, "reject"),
+        "actions.retry" => action(c, "retry"),
+        "actions.move" => action(c, "move"),
+        "actions.note" => action(c, "note"),
+        "actions.run" => action(c, "run"),
+        "check_log" => check_log(c),
+        "ws.watch" => ws_watch(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this harness has no method {other:?}"),
@@ -410,17 +429,7 @@ fn status(c: &Call) -> Res {
 
 fn sessions_list(c: &Call) -> Res {
     let ws = c.ws()?;
-    let rows: Vec<Value> = sessions::rows(&ws)
-        .into_iter()
-        .map(|r| {
-            json!({
-                "id": r.id, "status": r.status, "stale": r.stale,
-                "heartbeat_age": r.heartbeat_age, "started": r.started,
-                "model": r.model, "task": r.task,
-            })
-        })
-        .collect();
-    Ok(json!({ "sessions": rows }))
+    Ok(json!({ "sessions": sessions::rows(&ws) }))
 }
 
 fn session_start(c: &Call) -> Res {
@@ -448,7 +457,21 @@ fn session_attach(c: &Call) -> Res {
         .or_default()
         .push(detach.clone());
     let mut tail = detached::Tail::new();
+    // Count as a viewer while attached, and tell this client how many there are.
+    let viewer = paths.watch();
+    let (mut beat, mut shown) = (Instant::now(), None);
     let end = loop {
+        if beat.elapsed() >= Duration::from_secs(2) {
+            beat = Instant::now();
+            viewer.beat();
+        }
+        let now = paths.read_state().map_or(1, |s| s.viewers.max(1));
+        if shown != Some(now) {
+            shown = Some(now);
+            if !c.notify("session.viewers", json!({ "id": sid, "viewers": now })) {
+                return Ok(json!({ "end": "closed" }));
+            }
+        }
         if c.shared.down() {
             break "closed";
         }
@@ -512,7 +535,7 @@ fn session_send(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
-    paths.send(text).map_err(internal)?;
+    paths.send_as(text, c.opt_str("cid")?).map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -647,19 +670,102 @@ fn board_snapshot(c: &Call) -> Res {
 fn context_breakdown(c: &Call) -> Res {
     let ws = c.ws()?;
     context::expose_binary_on_path().map_err(internal)?;
-    let setup = Setup::load(&ws).map_err(internal)?;
-    let backend = setup.backend(None).map_err(internal)?;
-    let b = context::breakdown(
+    let b = harness_core::api::breakdown(
         &ws,
-        &setup,
-        backend.as_ref(),
-        &context::BreakdownOptions {
-            session: c.opt_str("session")?.map(String::from),
-            probe: true,
-            profile: None,
-        },
+        c.opt_str("session")?.map(String::from),
+        c.flag("probe", true),
     )
     .context("measuring the context")
     .map_err(internal)?;
     serde_json::to_value(b).map_err(internal)
+}
+
+fn thread_entries(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = c.id_param()?;
+    Ok(json!({ "entries": harness_core::thread::read(&ws, id) }))
+}
+
+fn conversation_turns(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = c.id_param()?;
+    let turns = harness_core::conversation::for_task(&ws, id).map_err(internal)?;
+    Ok(json!({ "turns": turns }))
+}
+
+fn run_records(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let records = harness_core::stats::load(&ws, c.opt_str("since")?).map_err(internal)?;
+    Ok(json!({ "records": records }))
+}
+
+fn workflow_names(c: &Call) -> Res {
+    let ws = c.ws()?;
+    Ok(json!({ "names": harness_core::edit::workflow_names(&ws) }))
+}
+
+fn task_add(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let title = c.str("title")?;
+    if title.trim().is_empty() {
+        return Err(err(ErrorKind::BadParams, "`title` is empty"));
+    }
+    let t = harness_core::tasks::add(
+        &ws,
+        title.trim(),
+        "",
+        c.opt_str("workflow")?.unwrap_or("standard"),
+    )
+    .map_err(internal)?;
+    Ok(json!({ "id": t.id, "title": t.title, "state": t.state }))
+}
+
+fn action(c: &Call, what: &str) -> Res {
+    use harness_core::api::Action;
+    let ws = c.ws()?;
+    let id = c.id_param()?;
+    let note = c.opt_str("note")?.unwrap_or("").to_string();
+    let a = match what {
+        "approve" => Action::Approve { id, note },
+        "reject" => Action::Reject { id, note },
+        "retry" => Action::Retry { id, note },
+        "move" => Action::Move {
+            id,
+            to: c.str("to")?.to_string(),
+            note,
+        },
+        "note" => Action::Note {
+            id,
+            text: c.str("text")?.to_string(),
+        },
+        _ => Action::RunNow { id },
+    };
+    let out = harness_core::api::run_action(&ws, &a).map_err(internal)?;
+    serde_json::to_value(out).map_err(internal)
+}
+
+fn check_log(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = c.id_param()?;
+    Ok(json!({ "log": harness_core::api::check_log(&ws, id) }))
+}
+
+/// Stream the workspace's live events (`ws.event`) until the client goes away.
+fn ws_watch(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let rx = harness_core::events::watch(&ws);
+    loop {
+        if c.shared.down() {
+            return Ok(json!({ "end": "closed" }));
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => {
+                if !c.notify("ws.event", json!({ "event": event })) {
+                    return Ok(json!({ "end": "closed" }));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => return Ok(json!({ "end": "closed" })),
+        }
+    }
 }

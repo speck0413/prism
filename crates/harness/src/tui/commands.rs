@@ -160,5 +160,6 @@ pub const CMDS: &[CmdDef] = &[
         "Reload everything",
         "R",
     ),
+    d(Cmd::OpenRemote, Ribbon::Home, 1, "Open remote…", ""),
     d(Cmd::Quit, Ribbon::Home, 2, "Quit", "Ctrl+Q"),
 ];

@@ -28,6 +28,19 @@ pub const METHODS: &[&str] = &[
     "logs",
     "board",
     "context",
+    "thread",
+    "conversation",
+    "runs",
+    "workflows",
+    "tasks.add",
+    "actions.approve",
+    "actions.reject",
+    "actions.retry",
+    "actions.move",
+    "actions.note",
+    "actions.run",
+    "check_log",
+    "ws.watch",
 ];
 
 /// The typed reasons a request fails. The wire name is in `error.data.type`.

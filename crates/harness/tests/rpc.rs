@@ -726,3 +726,156 @@ fn the_dashboard_shows_real_remote_state_and_a_lost_connection_needs_you() {
     assert_eq!(gone["state"], "unknown");
     assert_eq!(gone["detail"], "this folder was not found");
 }
+
+#[test]
+fn the_data_methods_answer_what_the_local_functions_answer() {
+    let t = T::new();
+    t.ok_in(&t.proj(), &["task", "add", "Login page"]);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+
+    let wf = r.call("workflows", json!({"path": p}));
+    assert!(wf["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n == "standard"));
+    let added = r.call(
+        "tasks.add",
+        json!({"path": p, "title": "Second", "workflow": "standard"}),
+    );
+    assert_eq!(
+        (added["id"].as_u64(), added["title"].as_str()),
+        (Some(2), Some("Second"))
+    );
+    let (kind, _) = r.fail("tasks.add", json!({"path": p, "title": "  "}));
+    assert_eq!(kind, "bad_params");
+
+    let note = r.call(
+        "actions.note",
+        json!({"path": p, "id": 1, "text": "use bcrypt"}),
+    );
+    assert_eq!(note["delivery"]["delivery"], "pending", "{note}");
+    let moved = r.call(
+        "actions.move",
+        json!({"path": p, "id": 2, "to": "blocked", "note": "waiting"}),
+    );
+    assert_eq!(moved["state"], "blocked");
+    let retried = r.call("actions.retry", json!({"path": p, "id": 2}));
+    assert_ne!(retried["state"], "blocked");
+    let (kind, _) = r.fail("actions.approve", json!({"path": p, "id": 99}));
+    assert_eq!(kind, "internal");
+    let (kind, _) = r.fail("actions.move", json!({"path": p, "id": 1}));
+    assert_eq!(kind, "bad_params");
+    let (kind, _) = r.fail("actions.reject", json!({"path": p}));
+    assert_eq!(kind, "bad_params");
+
+    let th = r.call("thread", json!({"path": p, "id": 1}));
+    assert!(
+        th["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["text"] == "use bcrypt"),
+        "{th}"
+    );
+    assert_eq!(
+        r.call("conversation", json!({"path": p, "id": 1}))["turns"],
+        json!([])
+    );
+    assert_eq!(r.call("runs", json!({"path": p}))["records"], json!([]));
+    assert_eq!(
+        r.call("check_log", json!({"path": p, "id": 1}))["log"],
+        Value::Null
+    );
+    r.close();
+}
+
+#[test]
+fn ws_watch_streams_the_workspace_events_until_the_connection_closes() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let id = r.send("ws.watch", json!({"path": path(&t)}));
+    std::thread::sleep(Duration::from_millis(600));
+    t.ok_in(&t.proj(), &["task", "add", "Seen live"]);
+    let n = loop {
+        let n = r.note("ws.event");
+        if n["params"]["event"]["type"] == "task_changed" {
+            break n;
+        }
+    };
+    assert_eq!(n["params"]["stream"], id);
+    assert_eq!(n["params"]["event"]["id"], 1);
+    r.close();
+}
+
+#[test]
+fn attach_reports_viewers_and_the_inbox_dedupes_a_resent_message() {
+    let t = T::new();
+    let mut a = Rpc::open(&t);
+    let mut b = Rpc::open(&t);
+    let p = path(&t);
+    let sid = a.call("session.start", json!({"path": p}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attach = |r: &mut Rpc| {
+        r.send(
+            "session.attach",
+            json!({"path": p, "id": sid, "from_seq": 0}),
+        )
+    };
+    attach(&mut a);
+    let first = a.note("session.viewers");
+    assert_eq!(first["params"]["viewers"], 1);
+    attach(&mut b);
+    // The holder counts both streams and tells each.
+    loop {
+        let n = a.note("session.viewers");
+        if n["params"]["viewers"] == 2 {
+            break;
+        }
+    }
+    assert_eq!(t.state(&t.proj(), &sid)["viewers"], 2);
+    let rows = b.call("sessions", json!({"path": p}));
+    assert_eq!(rows["sessions"][0]["viewers"], 2);
+
+    // The same cid twice is one message; each viewer sees one `user` event with that cid.
+    for _ in 0..2 {
+        b.call(
+            "session.send",
+            json!({"path": p, "id": sid, "text": "once", "cid": "c-1"}),
+        );
+    }
+    a.call(
+        "session.send",
+        json!({"path": p, "id": sid, "text": "other", "cid": "c-2"}),
+    );
+    for r in [&mut a, &mut b] {
+        let mut users = Vec::new();
+        while users.len() < 2 {
+            let n = r.note("session.event");
+            let e = &n["params"]["event"];
+            if e["type"] == "user" {
+                users.push((
+                    e["text"].as_str().unwrap().to_string(),
+                    e["cid"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+        assert_eq!(
+            users,
+            [
+                ("once".to_string(), "c-1".to_string()),
+                ("other".to_string(), "c-2".to_string())
+            ]
+        );
+    }
+    // The model was asked once per message, not once per send.
+    poll("both answers", || {
+        (t.texts(&t.proj(), &sid).len() >= 2).then_some(())
+    });
+    assert_eq!(t.texts(&t.proj(), &sid), ["echo once", "echo other"]);
+    a.close();
+    b.close();
+}

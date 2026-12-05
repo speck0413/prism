@@ -17,3 +17,8 @@ crates/harness-core/src/words.rs :: Auto picks Chat
 crates/harness-core/src/words.rs :: Chat answers questions
 crates/harness-core/src/words.rs :: Code turns each message
 crates/harness-core/src/words.rs :: Claude couldn't turn this
+
+# What a person reads when opening a workspace on another computer fails (the connect dialogs).
+crates/harness-core/src/remote.rs :: Harness on
+crates/harness-core/src/remote.rs :: Claude isn't installed on
+crates/harness-core/src/remote.rs :: Claude isn't signed in on

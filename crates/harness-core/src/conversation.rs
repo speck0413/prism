@@ -7,13 +7,13 @@ use crate::engine::DispatchRecord;
 use crate::stream::Event;
 use crate::workspace::Workspace;
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
 const INPUT_CHARS: usize = 120;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -25,7 +25,7 @@ pub struct ToolCall {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub ts: String,
     pub state: Option<String>,

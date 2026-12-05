@@ -313,6 +313,7 @@ fn hold(
     let (mut inbox, mut ctl) = (Tail::new(), Tail::new());
     let mut stopping = false;
     let mut beat = Instant::now();
+    let mut counted = Instant::now();
     while !ended.load(Ordering::SeqCst) {
         if !stopping {
             for line in inbox.read(&paths.inbox()) {
@@ -322,6 +323,11 @@ fn hold(
                 }
                 touch(state, |s| s.status = Status::Working);
                 persist(paths, state);
+                // Everyone attached sees what was sent, by whom ever it came.
+                let _ = log.lock().unwrap().append(&Event::User {
+                    text: text.clone(),
+                    cid: detached::inbox_cid(&line),
+                });
                 let _ = control.send(&text);
             }
         }
@@ -335,6 +341,14 @@ fn hold(
                 _ => {}
             }
         }
+        if counted.elapsed() >= Duration::from_secs(1) {
+            counted = Instant::now();
+            let viewers = paths.count_viewers();
+            if state.lock().is_ok_and(|s| s.viewers != viewers) {
+                touch(state, |s| s.viewers = viewers);
+                persist(paths, state);
+            }
+        }
         if beat.elapsed() >= Duration::from_secs(heartbeat_secs) {
             beat = Instant::now();
             touch(state, |s| s.heartbeat = detached::now());
@@ -346,33 +360,10 @@ fn hold(
 }
 
 /// One session as `list` and the rpc `sessions` method show it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub id: String,
-    pub status: String,
-    pub stale: bool,
-    /// Seconds since the holder's last heartbeat.
-    pub heartbeat_age: u64,
-    /// Unix seconds.
-    pub started: u64,
-    pub model: String,
-    pub task: Option<u32>,
-}
+pub type Row = harness_core::api::SessionRow;
 
 pub fn rows(ws: &Workspace) -> Vec<Row> {
-    let cfg = detached::settings(ws);
-    detached::list(ws)
-        .into_iter()
-        .map(|s| Row {
-            stale: s.is_stale(&cfg),
-            heartbeat_age: detached::now().saturating_sub(s.heartbeat),
-            status: s.status.name().to_string(),
-            id: s.id,
-            started: s.started,
-            model: s.model,
-            task: s.task,
-        })
-        .collect()
+    harness_core::api::session_rows(ws)
 }
 
 /// One line per session: id, status, live|stale, heartbeat age in seconds, start time.

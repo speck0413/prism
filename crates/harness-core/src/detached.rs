@@ -62,6 +62,9 @@ pub struct State {
     /// The task this session works on (`session start --task`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u32>,
+    /// How many attached viewers (rpc `session.attach` streams) look at the session now.
+    #[serde(default)]
+    pub viewers: u32,
 }
 
 impl State {
@@ -77,6 +80,7 @@ impl State {
             updated: t,
             heartbeat: t,
             task: None,
+            viewers: 0,
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.
@@ -125,6 +129,10 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.dir.join("holder.log")
     }
+    /// One file per attached viewer, touched while it looks (see [`Paths::watch`]).
+    pub fn viewers(&self) -> PathBuf {
+        self.dir.join("viewers")
+    }
     pub fn exists(&self) -> bool {
         self.dir.is_dir()
     }
@@ -152,15 +160,87 @@ impl Paths {
 
     /// Append one user message to the inbox.
     pub fn send(&self, text: &str) -> Result<()> {
+        self.send_as(text, None)
+    }
+
+    /// Append a user message with the sender's own id (`cid`). A message whose `cid` is already
+    /// in the inbox is not added again, so a client may safely resend after a dropped connection.
+    pub fn send_as(&self, text: &str, cid: Option<&str>) -> Result<()> {
+        let Some(cid) = cid else {
+            return append_line(
+                &self.inbox(),
+                &serde_json::json!({ "text": text }).to_string(),
+            );
+        };
+        let seen = fs::read_to_string(self.inbox())
+            .is_ok_and(|t| t.lines().any(|l| inbox_cid(l).is_some_and(|c| c == cid)));
+        if seen {
+            return Ok(());
+        }
         append_line(
             &self.inbox(),
-            &serde_json::json!({ "text": text }).to_string(),
+            &serde_json::json!({ "text": text, "cid": cid }).to_string(),
         )
+    }
+
+    /// Register as a viewer of this session until the guard drops. The file is touched by
+    /// [`ViewerGuard::beat`]; the holder counts files touched within [`VIEWER_FRESH`].
+    pub fn watch(&self) -> ViewerGuard {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = self.viewers();
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!(
+            "{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = fs::write(&file, b"");
+        ViewerGuard { file }
+    }
+
+    /// Viewers whose file was touched recently; older files are removed (a client that was
+    /// killed never cleans up after itself).
+    pub fn count_viewers(&self) -> u32 {
+        let mut n = 0;
+        for e in fs::read_dir(self.viewers()).into_iter().flatten().flatten() {
+            let age = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a <= VIEWER_FRESH) {
+                n += 1;
+            } else {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        n
     }
 
     /// Append a control command (`interrupt`, `stop`).
     pub fn command(&self, cmd: &str) -> Result<()> {
         append_line(&self.control(), cmd)
+    }
+}
+
+/// How long a viewer file counts after its last touch.
+pub const VIEWER_FRESH: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// A registered viewer of a session; the file is removed when it drops.
+pub struct ViewerGuard {
+    file: PathBuf,
+}
+
+impl ViewerGuard {
+    /// Say the viewer is still there.
+    pub fn beat(&self) {
+        let _ = fs::write(&self.file, b"");
+    }
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
     }
 }
 
@@ -244,6 +324,15 @@ pub fn inbox_text(line: &str) -> String {
         .unwrap_or_else(|| line.to_string())
 }
 
+/// The sender's id of an inbox line, when it has one.
+pub fn inbox_cid(line: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()?
+        .get("cid")?
+        .as_str()
+        .map(String::from)
+}
+
 /// Appends events with rising sequence numbers (continuing after any already in the file).
 pub struct EventLog {
     path: PathBuf,
@@ -314,6 +403,37 @@ mod tests {
     fn inbox_lines_are_json_or_bare() {
         assert_eq!(inbox_text("{\"text\":\"hi\\nthere\"}"), "hi\nthere");
         assert_eq!(inbox_text("plain words"), "plain words");
+    }
+
+    #[test]
+    fn a_message_with_the_same_cid_is_added_once() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        let (_, p) = create(&ws).unwrap();
+        p.send_as("one", Some("c1")).unwrap();
+        p.send_as("one", Some("c1")).unwrap();
+        p.send_as("two", Some("c2")).unwrap();
+        p.send_as("plain", None).unwrap();
+        let lines = Tail::new().read(&p.inbox());
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(inbox_cid(&lines[0]).as_deref(), Some("c1"));
+        assert_eq!(inbox_text(&lines[1]), "two");
+    }
+
+    #[test]
+    fn viewers_are_the_fresh_files_and_a_guard_removes_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        let (_, p) = create(&ws).unwrap();
+        assert_eq!(p.count_viewers(), 0);
+        let a = p.watch();
+        let b = p.watch();
+        assert_eq!(p.count_viewers(), 2);
+        a.beat();
+        drop(b);
+        assert_eq!(p.count_viewers(), 1);
+        drop(a);
+        assert_eq!(p.count_viewers(), 0);
     }
 
     #[test]

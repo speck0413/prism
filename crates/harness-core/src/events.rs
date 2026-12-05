@@ -11,7 +11,7 @@ use crate::reload::Item;
 use crate::stream::Event;
 use crate::thread::{self, Entry};
 use crate::workspace::Workspace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -21,7 +21,7 @@ pub const DEBOUNCE: Duration = Duration::from_millis(150);
 pub const MAX_HOLD: Duration = Duration::from_millis(600);
 const POLL: Duration = Duration::from_millis(40);
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsEvent {
     /// A task file was created, changed or removed.

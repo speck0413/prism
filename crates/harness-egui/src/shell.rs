@@ -173,7 +173,7 @@ impl App {
                 if ribbon_tab(ui, label, self.ribbon == *tab, false, t).clicked() {
                     self.ribbon = *tab;
                     self.ribbon_collapsed = false;
-                    if *tab == Ribbon::Settings && self.ws.is_some() {
+                    if *tab == Ribbon::Settings && self.ws.is_some() && !self.is_remote() {
                         self.show_main(Main::Settings);
                     }
                     if *tab != Ribbon::Settings && self.main == Main::Settings {
@@ -299,8 +299,7 @@ impl App {
     /// The workspace switcher: the folder name, the recent list, Open folder.
     fn folder_switcher(&mut self, ui: &mut Ui, t: &Tokens) {
         let name = self
-            .ws()
-            .map(|w| crate::fmt::folder_name(&w.root))
+            .workspace_title()
             .unwrap_or_else(|| "No project".to_string());
         let font = FontId::new(13.0, crate::fonts::semibold());
         let galley = ui
@@ -346,6 +345,7 @@ impl App {
     fn folder_menu(&mut self, r: &Response) {
         let mut open: Option<std::path::PathBuf> = None;
         let mut pick = false;
+        let mut connect = false;
         let recent: Vec<std::path::PathBuf> = self
             .settings
             .recent
@@ -357,6 +357,10 @@ impl App {
             ui.set_min_width(260.0);
             if menu_item(ui, Some(Icon::FolderOpen), "Open folder…", true).clicked() {
                 pick = true;
+                ui.close();
+            }
+            if menu_item(ui, Some(Icon::Cloud), "Connect to a computer…", true).clicked() {
+                connect = true;
                 ui.close();
             }
             if !recent.is_empty() {
@@ -386,6 +390,9 @@ impl App {
         });
         if pick {
             self.pick_folder();
+        }
+        if connect {
+            self.open_connect_dialog();
         }
         if let Some(p) = open {
             self.open_workspace(&p);
@@ -1278,7 +1285,23 @@ impl App {
             // Not a button: the whole bar's facts as one accessible line.
             let (r0, _) = ui.allocate_exact_size(Vec2::splat(0.0), Sense::hover());
             let _ = r0;
-            if let Some(ok) = self.signed_in() {
+            if self.link_down {
+                let host = self.api().and_then(|a| a.host()).unwrap_or_default();
+                bar_item(ui, Icon::Refresh, "Reconnecting…", t.running.fg, t, false)
+                    .on_hover_text(format!("The connection to {host} was lost. Trying again."));
+            }
+            if let Some(n) = self.viewing() {
+                bar_item(
+                    ui,
+                    Icon::Person,
+                    &format!("{n} viewing"),
+                    t.text_secondary,
+                    t,
+                    false,
+                )
+                .on_hover_text("People looking at this chat now");
+            }
+            if let Some(ok) = self.signed_in().filter(|_| !self.is_remote()) {
                 let (ic, col, txt) = if ok {
                     (Icon::CheckCircle, t.ok.fg, "Signed in")
                 } else {
@@ -1345,6 +1368,9 @@ impl App {
                 }
                 // The mode: an icon, the word, and what Auto picked for the last message.
                 // (This row runs right to left, so the parts go in last first.)
+                if self.is_remote() {
+                    return;
+                }
                 let text = self.chat.mode_text();
                 let tip = harness_core::words::mode_tip(self.chat.mode, self.chat.last_route);
                 let picked = self

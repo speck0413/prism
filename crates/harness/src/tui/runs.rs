@@ -5,9 +5,9 @@ use super::theme::Tok;
 use super::widgets::trunc;
 use super::words::{plain_state, task_ref_text, thousands};
 use crossterm::event::{KeyCode, KeyEvent};
+use harness_core::api;
 use harness_core::engine::DispatchRecord;
 use harness_core::stats::{self, GroupBy};
-use harness_core::workspace::Workspace;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Row, Table};
@@ -27,8 +27,8 @@ impl RunsState {
         self.records.iter().map(|r| r.cost_usd).sum()
     }
 
-    pub fn refresh(&mut self, ws: &Workspace) {
-        match stats::load(ws, None) {
+    pub fn refresh(&mut self, api: &dyn api::Workspace) {
+        match api.runs(None) {
             Ok(r) => {
                 self.records = r;
                 self.error = None;
@@ -65,7 +65,7 @@ impl App {
             KeyCode::PageDown => r.scroll = (r.scroll + 10).min(r.records.len().saturating_sub(1)),
             KeyCode::Home => r.scroll = 0,
             KeyCode::Char('d') => self.details = !self.details,
-            KeyCode::Char('r') => r.refresh(&self.ws),
+            KeyCode::Char('r') => r.refresh(&*self.api),
             _ => {}
         }
     }

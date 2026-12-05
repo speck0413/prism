@@ -181,6 +181,15 @@ impl ChatState {
 impl App {
     /// Start the live session once, when the chat is first needed.
     pub(crate) fn ensure_chat(&mut self) {
+        if self.is_remote() {
+            // Join the session already running on the other computer, if there is one: its
+            // history and what others say show up without anyone typing first.
+            if matches!(self.chat.conn, Conn::None) && !self.chat.started_once {
+                self.chat.started_once = true;
+                self.start_remote_chat(true);
+            }
+            return;
+        }
         if matches!(self.chat.conn, Conn::None)
             && !self.chat.started_once
             && !self.chat.routing
@@ -189,6 +198,53 @@ impl App {
             self.chat.started_once = true;
             self.preload_reloadable();
             self.start_chat(None, Kind::Ask);
+        }
+    }
+
+    /// Attach to the chat session on the other computer (`existing_only`: only one that is
+    /// already running; otherwise one is started there).
+    fn start_remote_chat(&mut self, existing_only: bool) {
+        let Some(api) = self.api() else { return };
+        self.chat.gen += 1;
+        self.chat.conn = Conn::Starting;
+        let (gen, bus) = (self.chat.gen, self.bus.clone());
+        self.log("joining the chat on the other computer");
+        std::thread::spawn(move || {
+            let attached = if existing_only {
+                api.attach_active().map(|a| a.ok_or_else(String::new))
+            } else {
+                api.chat(None).map(Ok)
+            };
+            match attached {
+                Ok(Ok(a)) => {
+                    bus.send(Msg::ChatStarted(
+                        gen,
+                        Ok(Started {
+                            control: a.control,
+                            model: a.model,
+                            limits: Default::default(),
+                        }),
+                    ));
+                    for e in a.events {
+                        bus.send(Msg::Chat(gen, e));
+                    }
+                    bus.send(Msg::ChatEnded(gen));
+                }
+                // No session is running there: nothing to join until someone types.
+                Ok(Err(none)) => bus.send(Msg::ChatStarted(gen, Err(none))),
+                Err(e) if harness_core::api::is_link_down(&e) => {
+                    bus.send(Msg::ChatStarted(gen, Err(String::new())))
+                }
+                Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
+            }
+        });
+    }
+
+    /// The connection came back: join the session again if the chat is not attached.
+    pub(crate) fn chat_link_back(&mut self) {
+        if self.is_remote() && matches!(self.chat.conn, Conn::None | Conn::Failed) {
+            self.chat.started_once = true;
+            self.start_remote_chat(true);
         }
     }
 
@@ -225,6 +281,9 @@ impl App {
     }
 
     fn start_chat(&mut self, resume: Option<String>, kind: Kind) {
+        if self.is_remote() {
+            return self.start_remote_chat(false);
+        }
         let Some(ws) = self.ws().cloned() else { return };
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
@@ -263,6 +322,24 @@ impl App {
                 for text in std::mem::take(&mut self.chat.pending) {
                     self.send_now(&text);
                 }
+            }
+            // Nothing to join on the other computer: the chat starts there with the first message.
+            Err(e) if e.is_empty() => {
+                self.chat.conn = Conn::None;
+                if !self.chat.pending.is_empty() {
+                    self.start_remote_chat(false);
+                }
+            }
+            Err(e) if self.is_remote() => {
+                self.chat.conn = Conn::Failed;
+                self.log(format!("could not start the assistant: {e}"));
+                let host = self.api().and_then(|a| a.host()).unwrap_or_default();
+                self.chat.notice(
+                    format!(
+                        "The chat on {host} couldn't start. {e} Send your message again to retry."
+                    ),
+                    true,
+                );
             }
             Err(e) => {
                 self.chat.conn = Conn::Failed;
@@ -304,6 +381,17 @@ impl App {
                     Some(saved) if resumed => self.chat.mode = saved.mode,
                     _ => self.save_mode(),
                 }
+            }
+            Event::User { text, cid } => {
+                // What this window sent is on screen already; what others send is added.
+                if cid.as_deref() != Some(harness_core::remote::OWN) {
+                    c.items.push(Item::User {
+                        text,
+                        queued: false,
+                        when: clock(),
+                    });
+                }
+                c.busy = true;
             }
             Event::Text { text } => c.items.push(Item::Assistant {
                 text,
@@ -450,6 +538,15 @@ impl App {
         }
         self.chat.input.clear();
         self.chat.focus_input = true;
+        if self.is_remote() {
+            if text.starts_with('/') && !text.contains(' ') {
+                self.chat
+                    .notice("That command works in a chat on this computer only.", false);
+            } else {
+                self.send_text(&text);
+            }
+            return;
+        }
         if let Some(q) = modes::web_question(&text) {
             if q.is_empty() {
                 self.chat.notice("Type your question after /web.", false);
@@ -946,7 +1043,7 @@ impl App {
                             .items
                             .iter()
                             .rposition(|i| matches!(i, Item::Assistant { .. }))
-                            .filter(|_| !self.chat.busy)
+                            .filter(|_| !self.chat.busy && !self.is_remote())
                             // Once it is used, the result line stands in for it.
                             .filter(|n| {
                                 !self.chat.items[*n..]
@@ -1093,8 +1190,13 @@ impl App {
         if send {
             self.submit_chat();
         }
-        // The mode control and the one-line hint share a row under the field.
+        // The mode control and the one-line hint share a row under the field. (A chat on another
+        // computer has no modes: the session there is the one Claude Code runs.)
+        let remote = self.is_remote();
         ui.horizontal(|ui| {
+            if remote {
+                return;
+            }
             let opts: Vec<(String, String)> = Mode::ALL
                 .iter()
                 .map(|m| {
