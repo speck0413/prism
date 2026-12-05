@@ -60,6 +60,7 @@ pub fn advise(
     let mut out = Vec::new();
     expensive_for_tiny_turns(config, models, &records, &mut out);
     repeated_retries(ws, config, models, &records, &mut out);
+    escalations(config, &records, &mut out);
     skills_never_loaded(ws, a, &records, &mut out);
     skills_without_follow_up(a, &transcripts, &mut out);
     size_limits(ws, config, &mut out);
@@ -175,6 +176,43 @@ fn repeated_retries(
                     ),
                 ));
             }
+        }
+    }
+}
+
+/// Per role: the tasks it ran in, the tasks it was escalated in, and the model it escalated to.
+type RoleTasks<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>, Option<String>);
+
+/// A role that auto mode escalated in many of its tasks should start on a higher model.
+fn escalations(config: &Config, records: &[DispatchRecord], out: &mut Vec<Hint>) {
+    let a = &config.advisor;
+    let mut roles: BTreeMap<String, RoleTasks> = BTreeMap::new();
+    for r in records {
+        let (Some(agent), Some(task)) = (&r.agent, r.task.as_deref()) else {
+            continue;
+        };
+        let e = roles.entry(agent.clone()).or_default();
+        e.0.insert(task);
+        if r.escalated_from.is_some() {
+            e.1.insert(task);
+            e.2.get_or_insert_with(|| {
+                catalogue::family_of(&r.model).unwrap_or_else(|| r.model.clone())
+            });
+        }
+    }
+    for (agent, (all, esc, higher)) in roles {
+        let (n, m) = (esc.len(), all.len());
+        let (Some(higher), true) = (higher, n >= a.escalation_min_tasks.max(1)) else {
+            continue;
+        };
+        if n as f64 / m as f64 >= a.escalation_ratio {
+            out.push(hint(
+                "escalation",
+                agent_target(&Some(agent.clone())),
+                format!(
+                    "role {agent} escalated in {n} of {m} tasks: consider starting it on {higher}"
+                ),
+            ));
         }
     }
 }

@@ -1,7 +1,7 @@
 ---
 name: tdd-red
 description: Writes the failing end-to-end test
-model: sonnet
+model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
 ---

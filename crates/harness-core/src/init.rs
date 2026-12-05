@@ -67,6 +67,11 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
         crate::context::FLOW_RUBRIC,
         &mut created,
     )?;
+    write_new(
+        &ws.dir().join("prompts/router.md"),
+        crate::auto::ROUTER,
+        &mut created,
+    )?;
     for (name, text) in AGENTS {
         write_new(
             &ws.agents_dir().join(format!("{name}.md")),

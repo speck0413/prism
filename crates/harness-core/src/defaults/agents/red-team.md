@@ -1,7 +1,7 @@
 ---
 name: red-team
 description: Tries to break the feature as a user
-model: sonnet
+model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
 ---

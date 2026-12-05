@@ -1,6 +1,6 @@
 # Flow rubric
 
-How to pick a task's workflow tier, its review, and whether it is a UI task. Edit this file: the planner loads it with `harness ctx load rubric:flow`. Every threshold below is a placeholder, **to be tuned by the flow-ladder benchmark**.
+How to pick a task's workflow tier, its review, its model, and whether it is a UI task. Edit this file: the planner loads it with `harness ctx load rubric:flow`. Every threshold below is a placeholder, **to be tuned by the flow-ladder benchmark**.
 
 ## Tier (`--workflow`)
 
@@ -9,6 +9,15 @@ How to pick a task's workflow tier, its review, and whether it is a UI task. Edi
 - **full**: security, payments, data loss risk, concurrency, or a core shared module. Red, green, a red team after each task, and a human approval. (to be tuned by the flow-ladder benchmark)
 
 Prefer fewer, larger tasks: split only where the behaviours can be shown to a user separately.
+
+## Model (`--model`)
+
+Set each task's model family: the implementer roles start on it, and a failed attempt moves the task one rung up, so start low. Review roles run on the higher of it and a sonnet-class model. This section is **to be tuned by the flow-ladder benchmark**.
+
+- **haiku**: small, well-specified changes with clear tests. (to be tuned by the flow-ladder benchmark)
+- **sonnet**: multi-file work, UI, or unclear requirements. (to be tuned by the flow-ladder benchmark)
+- **opus**: only for review of high-risk groups, or after an escalation; do not start an implementation on it. (to be tuned by the flow-ladder benchmark)
+- **Floor audit**: a task whose implementer runs on the cheapest family is reviewed at least `light` (`[auto] floor_min_review`), even if you said `--review none`; the harness raises it and notes it in the task's thread. (to be tuned by the benchmark)
 
 ## UI (`--ui`)
 

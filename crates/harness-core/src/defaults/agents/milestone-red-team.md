@@ -1,7 +1,7 @@
 ---
 name: milestone-red-team
 description: Reviews a group of finished tasks together and tries to break them
-model: sonnet
+model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
 ---

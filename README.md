@@ -21,6 +21,13 @@ probe reports when an update changes the per-call input, `/reload` and `chat --w
 workspace without a restart, and `harness advise` recommends changes from the recorded runs. See
 `docs/DESIGN.md` (Models, Claude CLI pinning, Reload, Advisor).
 
+Auto mode (`model = "auto"`, set in `harness.toml` or an agent's frontmatter) sizes the model per task:
+the planner sets `--model haiku|sonnet|...` on each task, implementer roles run on it, review roles on
+the higher of it and sonnet, and a failed attempt escalates the task one model up by catalogue price
+(never past `[auto] ceiling`, in a fresh session). In chat, `model = "auto"` lets a cheap router pick the
+model once, and `/model auto` picks again. `harness stats --by escalation` and `harness advise` show how
+often it escalated. See `docs/DESIGN.md` (Auto mode).
+
 Compaction defaults to 200000 tokens for models without a price tier (Haiku keeps its tier rule),
 lowered by a measured canary failure, and overridable per task, agent or model. `harness context`
 shows what fills a session's window, as a panel the TUI and egui can render from `--json`. See
@@ -79,7 +86,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness agent list
     harness skill new NAME --description D
     harness skill list
-    harness task add TITLE [--body T] [--workflow standard] [--milestone M] [--review-group G] [--review none|light|full] [--ui]   task list [--state S] | show ID | rm ID
+    harness task add TITLE [--body T] [--workflow standard] [--milestone M] [--review-group G] [--review none|light|full] [--ui] [--model FAMILY]   task list [--state S] | show ID | rm ID
     harness task move ID STATE [--note N]         task approve ID [--note N] | reject ID --note N
     harness task thread ID [--follow] [--json]    the task's message board: attempts, signals, checks, transitions, notes
     harness task note ID TEXT                     owner feedback: into a session working on the task, else its next dispatch
@@ -94,13 +101,13 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)
     harness models unpin [FAMILY] [--role AGENT]  back to the family
     harness canary <model> [--budget USD] [--max TOKENS] [--tries 3] [--step 25000] [--hard]
-                                                  find the context size where instructions slip (costs money)
+                                                  find the context size where instructions slip (costs money; works in any folder, with a built-in filler corpus)
     harness canary --accept <model>               write the saved recommendation to [compaction.<model>]
     harness fingerprint                           probe input tokens per call; report drift versus the last CLI version
     harness context [--session ID] [--json]       what fills the context window: exact total, measured overhead (one cheap
                                                   cached probe), estimated split (≈), auto-compact setting, last compaction
     harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
-    harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
+    harness stats [--by model|agent|state|tool|escalation] [--since YYYY-MM-DD]
 
 ### For front ends
 

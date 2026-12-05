@@ -1,6 +1,7 @@
 //! Subcommand implementations.
 
 use anyhow::{bail, Context, Result};
+use harness_core::auto;
 use harness_core::backend::{self, TurnRequest};
 use harness_core::config::Config;
 use harness_core::dispatch::{self, dispatch, Call};
@@ -114,16 +115,20 @@ pub fn doctor() -> Result<()> {
         spec: setup.spec(&ws, Overrides::default()),
         prompt: ELIDED.into(),
     };
-    println!(
-        "model: {} -> {}{}",
-        setup.config.model,
-        req.spec.model,
-        if req.spec.family.is_some() {
-            " (family, floats to the newest)"
-        } else {
-            " (pinned)"
-        }
-    );
+    if auto::is_auto(&setup.config.model) && !setup.config.show_models() {
+        println!("model: auto (resolved: {})", req.spec.model);
+    } else {
+        println!(
+            "model: {} -> {}{}",
+            setup.config.model,
+            req.spec.model,
+            if req.spec.family.is_some() {
+                " (family, floats to the newest)"
+            } else {
+                " (pinned)"
+            }
+        );
+    }
     println!(
         "{} [{}]",
         setup
@@ -313,11 +318,17 @@ struct Chat {
     /// A fallback model was already tried for the last message.
     retried: bool,
     hints_seen: Arc<Mutex<HashSet<String>>>,
+    /// Auto mode: the next message goes to the router, which picks the model (once).
+    routing: bool,
 }
 
 impl Chat {
     /// Start (or restart) the session with the current settings.
     fn start(&mut self) -> Result<()> {
+        if self.routing {
+            // No model yet: the first message is routed, then the session starts.
+            return Ok(());
+        }
         let setup = &self.rl.setup;
         let backend = setup.backend(None)?;
         let id = self.sid.lock().unwrap().clone();
@@ -352,6 +363,28 @@ impl Chat {
         let printer = std::thread::spawn(move || printer.run(events));
         self.live = Some(Live { control, printer });
         Ok(())
+    }
+
+    /// Auto mode: one cheap call picks the model for `message`; the session then starts (or
+    /// restarts, resuming) on it and keeps it until the user asks `/model auto` again.
+    fn route(&mut self, message: &str) -> Result<()> {
+        let family = match auto::route(&self.ws, &self.rl.setup, message) {
+            Ok(r) => {
+                if let Some(note) = r.note {
+                    println!("{note}");
+                }
+                r.family
+            }
+            Err(e) => {
+                let f = self.rl.setup.config.auto.planner.clone();
+                println!("router failed ({e:#}); using {f}");
+                f
+            }
+        };
+        println!("router: {family}");
+        self.model_override = Some(family);
+        self.routing = false;
+        self.restart()
     }
 
     /// End the running session and start a new one that resumes it.
@@ -512,7 +545,13 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         last_prompt: String::new(),
         retried: false,
         hints_seen: Arc::new(Mutex::new(HashSet::new())),
+        routing: false,
     };
+    chat.routing = auto::is_auto(
+        chat.model_override
+            .as_deref()
+            .unwrap_or(&chat.rl.setup.config.model),
+    );
     chat.start()?;
     let lines = tx.clone();
     std::thread::spawn(move || {
@@ -563,8 +602,17 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         if line == "/quit" {
             break;
         } else if line == "/interrupt" {
-            chat.control()?.interrupt();
-            println!("[interrupted]");
+            if let Ok(c) = chat.control() {
+                c.interrupt();
+                println!("[interrupted]");
+            }
+        } else if line == "/model" || line.starts_with("/model ") {
+            if line.strip_prefix("/model").map(str::trim) == Some(auto::AUTO) {
+                chat.routing = true;
+                println!("the router picks the model for your next message");
+            } else {
+                println!("usage: /model auto (the router picks the model for your next message)");
+            }
         } else if let Some(fact) = line.strip_prefix("/remember ") {
             match memory::add(&ws, fact) {
                 Ok(()) => println!("remembered"),
@@ -605,6 +653,9 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 Err(e) => println!("error: {e:#}"),
             }
         } else if !line.is_empty() {
+            if chat.routing {
+                chat.route(line)?;
+            }
             // Model and tools of a running session cannot change; only the prompt is edited.
             let mut turn = Turn {
                 prompt: line.to_string(),
@@ -1229,8 +1280,16 @@ pub fn canary(
         request.spec.tools = cn::HARD_TOOLS.iter().map(|t| t.to_string()).collect();
         request.spec.allow = cn::HARD_ALLOW.iter().map(|t| t.to_string()).collect();
     }
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let corpus = cn::corpus(&[ws.as_ref().map_or(cwd.clone(), |w| w.root.clone()), repo])?;
+    let root = ws.as_ref().map_or(cwd.clone(), |w| w.root.clone());
+    let corpus = cn::corpus(&[root]);
+    println!(
+        "filler corpus: {}",
+        if corpus == cn::builtin_corpus() {
+            "built in"
+        } else {
+            "the workspace's own files"
+        }
+    );
     let codename = cn::random_codename();
     let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget);
     if hard {

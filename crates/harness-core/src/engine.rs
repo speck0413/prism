@@ -66,6 +66,8 @@ pub struct Meta {
     pub task: Option<String>,
     pub state: Option<String>,
     pub agent: Option<String>,
+    /// Set when auto mode escalated the task: the family it was escalated from.
+    pub escalated_from: Option<String>,
 }
 
 /// A process to run for a backend.
@@ -152,6 +154,9 @@ pub struct DispatchRecord {
     /// The prompt sent, kept only for task calls (the conversation view shows it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Auto mode: the family this task was escalated from before this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -778,6 +783,7 @@ impl Recorder {
             task: self.spec.meta.task.clone(),
             state: self.spec.meta.state.clone(),
             agent: self.spec.meta.agent.clone(),
+            escalated_from: self.spec.meta.escalated_from.clone(),
             model: self
                 .model
                 .clone()
@@ -928,6 +934,7 @@ mod tests {
             task: Some("001".into()),
             state: Some("green".into()),
             agent: None,
+            escalated_from: None,
         };
         let req = request(tmp.path(), &cat_fixture(tmp.path()), meta);
         let ws = req.ws.clone();

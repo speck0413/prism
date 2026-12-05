@@ -1,6 +1,7 @@
 //! The flow runner: walks a task through its workflow, one dispatch or check at a time.
 
 use crate::agents::{self, Agent};
+use crate::auto::{self, Ladder};
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
@@ -142,7 +143,8 @@ pub enum Outcome {
 enum Step {
     RateLimited(Option<u64>),
     Pass(String),
-    Fail(String),
+    /// The feedback for the next attempt, and a short reason for the thread.
+    Fail(String, String),
     Blocked(String),
 }
 
@@ -156,6 +158,19 @@ struct Run<'a> {
     frozen: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
     /// Set when the run is a group review rather than one task's walk.
     group: Option<GroupCtx>,
+    /// Auto mode's model for the task, once a role needed it.
+    auto: std::cell::RefCell<Option<AutoRun>>,
+    /// The model each state's session ran on: a session resumes only on the same model.
+    session_models: std::cell::RefCell<HashMap<String, Option<String>>>,
+}
+
+/// The auto-mode model of a task and what escalation did to it.
+struct AutoRun {
+    ladder: Ladder,
+    /// The task's current family; escalation moves it up.
+    cur: String,
+    /// The family it was escalated from, once it was.
+    from: Option<String>,
 }
 
 /// What a group review's prompt is built from.
@@ -205,6 +220,8 @@ pub fn run_task(
         task,
         frozen: Default::default(),
         group: None,
+        auto: Default::default(),
+        session_models: Default::default(),
     };
     milestone::start(ws, &run.task)?;
     run.walk(start, log)
@@ -233,11 +250,10 @@ impl Run<'_> {
                 "task {}: {} attempt {attempt}",
                 self.task.id, st.id
             ));
-            let model = st
-                .agent
-                .as_ref()
-                .and_then(|n| self.agents.iter().find(|a| &a.name == n))
-                .and_then(|a| a.model.clone());
+            self.enforce_floor_review(&st);
+            let model = self
+                .agent_of(&st)
+                .and_then(|a| self.model_for(&st, a).0.or_else(|| a.model.clone()));
             thread::record(
                 self.ws,
                 self.task.id,
@@ -285,7 +301,7 @@ impl Run<'_> {
                         resets_at,
                     });
                 }
-                Step::Fail(text) => {
+                Step::Fail(text, reason) => {
                     log(&format!("task {}: {} failed", self.task.id, st.id));
                     thread::record(
                         self.ws,
@@ -303,6 +319,7 @@ impl Run<'_> {
                         let why = format!("{} failed {attempt} times", st.id);
                         return self.block(&st.id, why, log);
                     }
+                    self.escalate(&st, &reason, log);
                     if let Some(target) = &st.on_fail {
                         idx = self.wf.index(target).context("on_fail")?;
                     }
@@ -347,7 +364,12 @@ impl Run<'_> {
             }
             match self.setup.ext.run_step(kind, &self.task) {
                 Ok(StepResult::Pass) => note = format!("{kind} passed"),
-                Ok(StepResult::Fail) => return Ok(Step::Fail(format!("Step {kind} failed."))),
+                Ok(StepResult::Fail) => {
+                    return Ok(Step::Fail(
+                        format!("Step {kind} failed."),
+                        format!("step {kind} failed"),
+                    ))
+                }
                 Ok(StepResult::Blocked) => return Ok(Step::Blocked(format!("{kind} blocked"))),
                 Err(e) => return Ok(Step::Blocked(format!("step {kind}: {e:#}"))),
             }
@@ -362,12 +384,20 @@ impl Run<'_> {
                 .iter()
                 .find(|a| a.name == name)
                 .with_context(|| format!("unknown agent {name}"))?;
+            let (model, escalated_from) = self.model_for(st, agent);
             // A retry resumes the state's own session; `session = "continue"` starts from the
-            // previous state's.
-            let resume = sessions.get(&st.id).cloned().or_else(|| {
+            // previous state's. A session resumes only on the model it ran on, so an escalated
+            // attempt starts a fresh one.
+            let usable = |state: &str| {
+                sessions
+                    .get(state)
+                    .filter(|_| self.session_models.borrow().get(state) == Some(&model))
+                    .cloned()
+            };
+            let resume = usable(&st.id).or_else(|| {
                 let prev = self.wf.index(&st.id)?.checked_sub(1)?;
                 (st.session == Session::Continue)
-                    .then(|| sessions.get(&self.wf.states[prev].id).cloned())
+                    .then(|| usable(&self.wf.states[prev].id))
                     .flatten()
             });
             let ui_cmd = st.ui_check.as_ref().filter(|_| self.task.ui);
@@ -388,12 +418,13 @@ impl Run<'_> {
                 prompt: self.prompt(st, feedback),
                 extra_allow,
                 agent: Some(agent.clone()),
-                model: self.model_override(&agent.name),
+                model: model.clone(),
                 resume,
                 meta: Meta {
                     task: Some(format!("{:04}", self.task.id)),
                     state: Some(st.id.clone()),
                     agent: Some(agent.name.clone()),
+                    escalated_from,
                 },
                 compaction: self
                     .task
@@ -411,6 +442,9 @@ impl Run<'_> {
             let out = dispatch(self.ws, self.setup, call)?;
             if !out.session_id.is_empty() {
                 sessions.insert(st.id.clone(), out.session_id.clone());
+                self.session_models
+                    .borrow_mut()
+                    .insert(st.id.clone(), model.clone());
             }
             if let Some(rule) = out.guard_tripped {
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
@@ -458,7 +492,10 @@ impl Run<'_> {
             match signal {
                 Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
                 Signal::ChangesNeeded if st.check.is_none() => {
-                    return Ok(Step::Fail(format!("The agent reported: {n}")))
+                    return Ok(Step::Fail(
+                        format!("The agent reported: {n}"),
+                        format!("changes_needed: {n}"),
+                    ))
                 }
                 // With a check, the exit code decides; the signal only carries the note.
                 Signal::ChangesNeeded => {
@@ -470,11 +507,14 @@ impl Run<'_> {
             if st.frozen {
                 let changed = self.changed_frozen();
                 if !changed.is_empty() {
-                    return Ok(Step::Fail(format!(
-                        "You changed tests that the red step wrote: {}. Restore them and \
-                         change the code instead; add new tests if you need more.",
-                        changed.join(", ")
-                    )));
+                    return Ok(Step::Fail(
+                        format!(
+                            "You changed tests that the red step wrote: {}. Restore them and \
+                             change the code instead; add new tests if you need more.",
+                            changed.join(", ")
+                        ),
+                        "changed the frozen tests".into(),
+                    ));
                 }
             }
         }
@@ -500,15 +540,10 @@ impl Run<'_> {
             let result = run_check(self.ws, pre, &plog, timeout)?;
             self.record_check(st, attempt, "precheck", pre, Expect::Pass, result, &plog);
             if !check_ok(Expect::Pass, result) {
-                return Ok(Step::Fail(check_feedback(
-                    self.ws,
-                    "precheck",
-                    pre,
-                    Expect::Pass,
-                    result,
-                    &plog,
-                    &note,
-                )));
+                return Ok(Step::Fail(
+                    check_feedback(self.ws, "precheck", pre, Expect::Pass, result, &plog, &note),
+                    "precheck failed".into(),
+                ));
             }
         }
         let result = run_check(self.ws, cmd, &log, timeout)?;
@@ -518,13 +553,155 @@ impl Run<'_> {
                 return Ok(fail);
             }
             return match flagged {
-                Some(n) if st.signal_fails => Ok(Step::Fail(format!("The agent reported: {n}"))),
+                Some(n) if st.signal_fails => Ok(Step::Fail(
+                    format!("The agent reported: {n}"),
+                    format!("changes_needed: {n}"),
+                )),
                 _ => Ok(Step::Pass(note)),
             };
         }
-        Ok(Step::Fail(check_feedback(
-            self.ws, "check", cmd, st.expect, result, &log, &note,
-        )))
+        Ok(Step::Fail(
+            check_feedback(self.ws, "check", cmd, st.expect, result, &log, &note),
+            "check failed".into(),
+        ))
+    }
+
+    fn agent_of(&self, st: &State) -> Option<&Agent> {
+        let name = st.agent.as_deref()?;
+        self.agents.iter().find(|a| a.name == name)
+    }
+
+    /// Whether the role's model setting is `auto` (an explicit `[flow]` override beats it).
+    fn role_is_auto(&self, st: &State) -> bool {
+        self.agent_of(st).is_some_and(|a| {
+            self.model_override(&a.name).is_none()
+                && auto::is_auto(a.model.as_deref().unwrap_or(&self.setup.config.model))
+        })
+    }
+
+    /// The model setting for a call, and the family it was escalated from. `None` leaves the
+    /// choice to the agent file and `harness.toml`; a role with `auto` gets the task's model, or
+    /// for a review role the higher of that and `[auto] review_floor`.
+    fn model_for(&self, st: &State, agent: &Agent) -> (Option<String>, Option<String>) {
+        if let Some(m) = self.model_override(&agent.name) {
+            return (Some(m), None);
+        }
+        if !self.role_is_auto(st) {
+            return (None, None);
+        }
+        let cfg = &self.setup.config.auto;
+        let mut slot = self.auto.borrow_mut();
+        let a = slot.get_or_insert_with(|| {
+            let ladder = Ladder::build(
+                self.setup,
+                self.setup.backend_name(agent.backend.as_deref()),
+            );
+            let models: Vec<&str> = match &self.group {
+                Some(g) => g
+                    .group
+                    .tasks
+                    .iter()
+                    .filter_map(|t| t.model.as_deref())
+                    .collect(),
+                None => self.task.model.as_deref().into_iter().collect(),
+            };
+            let cur = models
+                .into_iter()
+                .fold(None, |best: Option<&str>, m| {
+                    Some(best.map_or(m, |b| ladder.higher(b, m)))
+                })
+                .unwrap_or(&cfg.floor)
+                .to_string();
+            AutoRun {
+                ladder,
+                cur,
+                from: None,
+            }
+        });
+        let review = self.group.is_some() || st.signal_fails;
+        let model = if review {
+            a.ladder.higher(&a.cur, &cfg.review_floor).to_string()
+        } else {
+            a.cur.clone()
+        };
+        (Some(model), a.from.clone())
+    }
+
+    /// A task whose implementer runs on the floor model gets at least `[auto] floor_min_review`:
+    /// the cheapest model misses things, so its work is always audited. The raise is written to
+    /// the task and noted in its thread.
+    fn enforce_floor_review(&mut self, st: &State) {
+        let cfg = &self.setup.config.auto;
+        let min = match cfg.floor_min_review.as_str() {
+            "light" => Review::Light,
+            "full" => Review::Full,
+            _ => return,
+        };
+        let Some(agent) = self.agent_of(st) else {
+            return;
+        };
+        if self.group.is_some() || st.signal_fails || !self.role_is_auto(st) {
+            return;
+        }
+        let (Some(model), _) = self.model_for(st, agent) else {
+            return;
+        };
+        let on_floor = self.auto.borrow().as_ref().is_some_and(|a| {
+            a.ladder
+                .rung(&model)
+                .is_some_and(|r| Some(r) == a.ladder.rung(&cfg.floor))
+                || model == cfg.floor
+        });
+        let had = Review::of(&self.task);
+        if !on_floor || had >= min {
+            return;
+        }
+        let (from, to) = (had.word(), min.word());
+        if let Ok(t) = tasks::set_review(self.ws, self.task.id, to) {
+            self.task = t;
+        }
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::Handoff,
+            "flow",
+            &format!("review raised {from} \u{2192} {to}: the implementer runs on the floor model ({model})"),
+            serde_json::json!({ "review_raised": true, "from": from, "to": to }),
+        );
+    }
+
+    /// After a failed attempt that a next attempt follows: move the task's model one rung up
+    /// (never past the ceiling), once, and note it in the thread. Only when the failed state, or
+    /// the state it sends the task back to, runs on the task's auto model.
+    fn escalate(&self, st: &State, reason: &str, log: &mut dyn FnMut(&str)) {
+        let back = st
+            .on_fail
+            .as_deref()
+            .and_then(|t| self.wf.index(t))
+            .map(|i| &self.wf.states[i]);
+        if self.group.is_some()
+            || !(self.role_is_auto(st) || back.is_some_and(|b| self.role_is_auto(b)))
+        {
+            return;
+        }
+        let mut slot = self.auto.borrow_mut();
+        let Some(a) = slot.as_mut() else { return };
+        let Some(next) = a.ladder.next(&a.cur).map(String::from) else {
+            return;
+        };
+        let text = format!("escalated {} \u{2192} {next} after: {reason}", a.cur);
+        log(&format!("task {}: {text}", self.task.id));
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::Handoff,
+            "flow",
+            &text,
+            serde_json::json!({
+                "escalated": true, "from": a.cur, "to": next, "state": st.id,
+            }),
+        );
+        a.from = Some(std::mem::replace(&mut a.cur, next));
     }
 
     /// `[flow] red_model` / `redteam_model` for the roles they name.
@@ -553,15 +730,10 @@ impl Run<'_> {
         if check_ok(Expect::Pass, result) {
             return Ok(None);
         }
-        Ok(Some(Step::Fail(check_feedback(
-            self.ws,
-            "ui check",
-            cmd,
-            Expect::Pass,
-            result,
-            &log,
-            note,
-        ))))
+        Ok(Some(Step::Fail(
+            check_feedback(self.ws, "ui check", cmd, Expect::Pass, result, &log, note),
+            "ui check failed".into(),
+        )))
     }
 
     /// A `check` thread entry: the exit code, the log's path and its last lines.
@@ -801,6 +973,8 @@ pub fn run_review(
             group: group.clone(),
             base: record.base.clone(),
         }),
+        auto: Default::default(),
+        session_models: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
     match run.attempt(&st, attempt, "", &mut HashMap::new())? {
@@ -810,7 +984,7 @@ pub fn run_review(
             log(&format!("review of {} passed", group.key));
             Ok(ReviewOutcome::Reviewed)
         }
-        Step::Fail(text) => {
+        Step::Fail(text, _) => {
             record.rounds += 1;
             let open = milestone::groups(&tasks::list(ws)?)
                 .into_iter()

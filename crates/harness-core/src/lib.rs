@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod advisor;
 pub mod agents;
+pub mod auto;
 pub mod backend;
 pub mod board;
 pub mod breakdown;

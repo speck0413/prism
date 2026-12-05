@@ -1,4 +1,4 @@
-model = "sonnet"                 # a family (haiku|sonnet|opus|...) floats to the newest model of it; a full id is pinned (`harness models pin`)
+model = "auto"                   # auto sizes the model per task (see [auto]); or a family (haiku|sonnet|opus|...) that floats to the newest model, or a full id (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
          "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)",
@@ -18,6 +18,16 @@ ui = "harness ui-check"          # extra check on tasks marked ui: true (web pro
 [flow]                           # model overrides for two workflow roles; empty = the agent file's model
 red_model = ""                   # the tdd-red role (writes the failing test)
 redteam_model = ""               # the red-team and milestone-red-team roles
+
+[auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
+floor = "haiku"                  # cheapest family; a task with no model: starts here
+ceiling = "opus"                 # escalation never goes past this
+planner = "sonnet"               # used where there is no task to size a model by
+review_floor = "sonnet"          # review roles run on max(task model, this)
+floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)
+
+[ui]
+show_models = false              # front ends hide model lists and pickers; `harness models` always works
 
 [council]
 members = [
@@ -46,3 +56,5 @@ tool_output_max_chars = 20000
 delegate_min_tool_calls = 8      # hint "consider delegating": more tool calls than this, no subagent used,
 delegate_read_max_chars = 20000  # and a Read result larger than this
 fingerprint_drift_tokens = 100
+escalation_min_tasks = 2         # hint "role escalated in N of M tasks": at least this many tasks...
+escalation_ratio = 0.5           # ...and at least this share of the tasks the role ran in

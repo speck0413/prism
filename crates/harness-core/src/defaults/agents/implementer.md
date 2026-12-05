@@ -1,7 +1,7 @@
 ---
 name: implementer
 description: Implements the task and makes its end-to-end test pass
-model: sonnet
+model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
 ---

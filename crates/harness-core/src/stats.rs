@@ -12,6 +12,8 @@ pub enum GroupBy {
     Agent,
     State,
     Tool,
+    /// By the family a task was escalated from (`none` when it was not).
+    Escalation,
 }
 
 /// Totals for one group. For `Tool` grouping only `calls` (tool uses) is filled.
@@ -98,6 +100,12 @@ fn rows_for(r: &DispatchRecord, by: GroupBy) -> Vec<(String, Row)> {
         GroupBy::Model => vec![(r.model.clone(), record_row(r))],
         GroupBy::Agent => vec![(label(&r.agent), record_row(r))],
         GroupBy::State => vec![(label(&r.state), record_row(r))],
+        GroupBy::Escalation => vec![(
+            r.escalated_from
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |f| format!("from {f}")),
+            record_row(r),
+        )],
         GroupBy::Tool => r
             .tool_counts
             .iter()
@@ -150,6 +158,7 @@ mod tests {
             peak_context_tokens: 0,
             guard_tripped: None,
             prompt: None,
+            escalated_from: None,
         }
     }
 
@@ -191,6 +200,16 @@ mod tests {
         );
         let (rows, _) = aggregate(&sample(), GroupBy::State);
         assert_eq!(rows[0].calls, 3);
+    }
+
+    #[test]
+    fn groups_by_escalation() {
+        let mut v = sample();
+        v[1].escalated_from = Some("haiku".into());
+        let (rows, total) = aggregate(&v, GroupBy::Escalation);
+        let keys: Vec<_> = rows.iter().map(|r| (r.key.as_str(), r.calls)).collect();
+        assert_eq!(keys, [("from haiku", 1), ("none", 2)]);
+        assert_eq!(total.calls, 3);
     }
 
     #[test]

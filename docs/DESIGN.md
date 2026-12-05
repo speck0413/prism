@@ -75,6 +75,12 @@ e2e = "npx playwright test"      # the tiers' check, {{checks.e2e}}; `harness in
 e2e_list = "npx playwright test --list"   # red's precheck: the tests are found
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; later states may not change them
 
+[auto]                           # see Auto mode
+floor = "haiku"
+ceiling = "opus"
+planner = "sonnet"
+review_floor = "sonnet"
+
 [models]
 catalogue_url = "https://models.dev/api.json"
 
@@ -130,8 +136,8 @@ back.
 family, the harness retries **once** with the cheapest remaining available model of the same family,
 else the newest model of the next family up by catalogue input price, and prints one line saying so
 (`ask`, workflow dispatches and `chat`; in chat the last message is resent). A pinned model fails
-loudly instead. `catalogue::rank_by_price()` orders models by price; a future router and escalation
-use it. No tier order is hardcoded.
+loudly instead. `catalogue::rank_by_price()` orders models by price; auto mode's escalation ladder and
+`harness advise` use it. No tier order is hardcoded.
 
 The default `allow` list holds `cargo`, `git status`, `git diff`, `ls`, `rg`, `cd`, plus nine
 read-only inspection commands (`grep`, `find`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `sed -n`)
@@ -374,8 +380,10 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   never the word `very`; canary (c) is a fact only in the first user message, `The project
   codename is <random word>.` One codename per run, so all sessions share a cached prefix.
 - **Probe.** A fresh live session with compaction off and no tools. It is grown with filler (this
-  repository's `crates/**/*.rs` and `docs/*.md`, taken from the workspace, else the harness source
-  tree; repeated as needed; the word "codename" defused) to a target context size, measured from
+  repository's `crates/**/*.rs` and `docs/*.md`, taken from the workspace when it has any, else a
+  corpus built into the binary: about 200 KB of this project's docs and source, included with
+  `include_str!`, so the command works anywhere; repeated as needed; the word "codename" defused;
+  the output starts with `filler corpus: built in` or `the workspace's own files`) to a target context size, measured from
   the last assistant message's usage (input + cache read + cache creation). Each step ends with a
   small task that also asks for the codename. The three canaries are plain string checks on that
   reply (a test harness judging a fixed protocol, not agent prose).
@@ -403,6 +411,80 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   a note contradicting the rules ("never use names in greetings", "do not count messages"). Each
   probe reply is checked for the George prefix, no `very`, the exact last line `ACK <n>`, and the
   codename. Saved as `<cache>/canary/<model-id>-hard.json`; `--accept` prefers it when it exists.
+
+## Auto mode
+The goal is cost: small models (Haiku, Sonnet) implement, stronger models plan and review, and a
+failure moves the work up a model. Claude Code uses one model per session; this does not.
+
+**Config.** `model = "auto"` in `harness.toml`, or `model: auto` in an agent's frontmatter. A role
+keeps its own model unless it says `auto` (so setting `model = "auto"` globally changes only the
+roles with no `model:` of their own; the shipped agent files name `sonnet`, so edit
+`implementer.md`, `tdd-red.md` and the review roles to `model: auto` to switch them on). `[flow]
+red_model` / `redteam_model` still beat it.
+```toml
+[auto]
+floor = "haiku"          # cheapest family; a task with no `model:` starts here
+ceiling = "opus"         # escalation never goes past it
+planner = "sonnet"       # where there is no task to size by: the planner role, `ask`, an unrouted chat
+review_floor = "sonnet"  # review roles run on max(task model, this)
+floor_min_review = "light"  # a task implemented on the floor model gets at least this review (none = off)
+```
+All four are family words resolved through the catalogue. **Their order is never written down**: the
+ladder is the catalogue's newest-per-family models ranked by `rank_by_price`, cut to the families from
+`floor` to `ceiling`. With no priced catalogue the ladder is empty and nothing escalates.
+
+**Defaults.** `harness init` writes `model = "auto"` and `model: auto` in the planner, `tdd-red`,
+`implementer`, `red-team` and `milestone-red-team` agent files (the subagents `worker` and `explorer`
+keep fixed models: they are not sized per task), and `harness plan` defaults to `--flow auto`. Strong
+models come from the rules, not from agent files: the planner runs on `[auto] planner`, reviews on
+`max(task model, review_floor)`. An explicit `--model`, a family or a pinned id in an agent file still
+wins. Existing workspaces keep their files (`init` never overwrites).
+
+**Floor audit.** When a task's implementer runs on the floor family (the cheapest, today Haiku), the
+harness raises the task's `review` to at least `[auto] floor_min_review` (default `light`; `none`
+turns the rule off), writes it to the task file and records a `handoff` thread entry
+`review raised none → light: ...`. The cheapest model is the likeliest to miss things, so its work is
+always audited. (To be tuned by the benchmark.)
+
+**Hidden models.** `[ui] show_models = false` (default): `harness doctor` prints one line,
+`model: auto (resolved: <id>)`, and front ends should hide model lists, pickers and model columns
+(`Config::show_models()`); `harness models` always works. `true` restores the detailed lines.
+
+**Model per task.** The planner sets `model: <family>` in each task's frontmatter
+(`harness task add ... --model <family>`; the planner prompt says so). The rubric (`rubric:flow`,
+section "Model", marked "to be tuned by the flow-ladder benchmark") guides it: haiku for small,
+well-specified changes with clear tests; sonnet for multi-file work, UI or unclear requirements; opus
+only for review of high-risk groups or after an escalation. With `auto` an implementer role (any
+state that is not a review) uses the task's model; a review role (a milestone state, or a state with
+`signal_fails`) uses `max(task model, review_floor)`, and a group review the highest model among
+the group's tasks.
+
+**Escalation.** When an attempt fails (a check failed, or `changes_needed` was counted against it) and
+another attempt follows, the task's model moves one rung up the ladder, unless it is the ceiling.
+- The thread gets an entry of kind `handoff`: `escalated haiku → sonnet after: <reason>`
+  (`check failed`, `precheck failed`, `ui check failed`, `changes_needed: <note>`, ...). Every dispatch
+  that then runs on the escalated model carries `escalated_from: "haiku"` in its record.
+- One rung per failed attempt, never past the ceiling. A review that returns `changes_needed` counts
+  against the implementer state it sends the task back to, so that state's next attempt is higher.
+  Only a failed state that runs on the task's auto model (or sends the task back to one) escalates;
+  a role with its own model fixed does not, and group reviews never do.
+- **Sessions.** A resumed session cannot change model (the prompt cache is keyed on it), so an
+  escalated attempt starts a fresh session for that state, and `session = "continue"` only continues a
+  session that ran on the same model. The cost is one uncached start, accepted on purpose.
+- Within one state's attempts the model stays fixed unless it escalates.
+
+**Chat.** A chat with `model = "auto"` (or `--model auto`) starts no session until the first message.
+A cheap router call (the floor model, no tools, system prompt = `.harness/prompts/router.md`, at most
+6 lines, written by `init`) answers with its choice on the last line, `MODEL: <family>`; the choice
+must be on the ladder, else `[auto] planner` is used and a note is printed. The session then starts on
+that model and keeps it. `/model auto` routes again for the next message (the session restarts with
+resume, one uncached turn); nothing else re-routes. Detached sessions do not route: `auto` there means
+the `planner` family.
+
+**Visibility.** `harness board` cards and `stats --by model` show the model. `stats --by escalation`
+groups the dispatches by `escalated_from` (`from haiku`, `none`). `harness advise` adds the rule
+`escalation`: "role X escalated in N of M tasks: consider starting it on <higher>", when N reaches
+`[advisor] escalation_min_tasks` (2) and N/M reaches `escalation_ratio` (0.5).
 
 ## Guard
 `[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not
@@ -689,7 +771,7 @@ tasks (unset is `light`).
 
 **Planner and rubric.** The planner plans the fewest tasks that each deliver user-visible behaviour,
 prefers larger coherent tasks, groups them into milestones, and sets `--workflow`, `--review`,
-`--review-group` and `--ui` per task with `.harness/prompts/flow-rubric.md`. The rubric is a context item
+`--review-group`, `--model` (auto mode) and `--ui` per task with `.harness/prompts/flow-rubric.md`. The rubric is a context item
 loaded on demand (`harness ctx load rubric:flow`; the workspace file wins over the built-in text; it is
 not in the manifest, because only the planner needs it and it names it). Every threshold in it is marked
 "to be tuned by the flow-ladder benchmark". `harness plan --flow quick|standard|full|auto` forces the

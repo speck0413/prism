@@ -382,6 +382,9 @@ enum TaskCommand {
         /// The task changes something a user sees: it gets the UI card and the ui check
         #[arg(long)]
         ui: bool,
+        /// Model family for auto mode (haiku, sonnet, ...); used by roles whose model is `auto`
+        #[arg(long)]
+        model: Option<String>,
     },
     /// List tasks
     List {
@@ -453,6 +456,7 @@ enum By {
     Agent,
     State,
     Tool,
+    Escalation,
 }
 
 fn main() -> Result<()> {
@@ -569,6 +573,7 @@ fn main() -> Result<()> {
                 review_group,
                 review,
                 ui,
+                model,
             } => commands::task_add(
                 &title,
                 &body,
@@ -578,6 +583,7 @@ fn main() -> Result<()> {
                     review_group,
                     review,
                     ui,
+                    model,
                 },
             ),
             TaskCommand::List { state } => commands::task_list(state.as_deref()),
@@ -613,6 +619,7 @@ impl From<By> for harness_core::stats::GroupBy {
             By::Agent => Self::Agent,
             By::State => Self::State,
             By::Tool => Self::Tool,
+            By::Escalation => Self::Escalation,
         }
     }
 }

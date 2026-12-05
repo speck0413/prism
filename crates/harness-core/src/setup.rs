@@ -135,7 +135,15 @@ impl Setup {
         allow.push(CTX_LOAD_ALLOW.into());
         allow.extend(o.extra_allow.iter().cloned());
         let backend = self.backend_name(o.backend).to_string();
-        let model = self.resolve_model(&backend, &self.model(o.model));
+        // `auto` without a task to size it by (ask, the planner, an unrouted chat) is the
+        // planner family.
+        let setting = self.model(o.model);
+        let setting = if crate::auto::is_auto(&setting) {
+            self.config.auto.planner.clone()
+        } else {
+            setting
+        };
+        let model = self.resolve_model(&backend, &setting);
         let mut spec = CallSpec {
             ws: ws.clone(),
             backend,

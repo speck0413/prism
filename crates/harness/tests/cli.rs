@@ -31,6 +31,7 @@ if [ "$(cat "$D/mode")" = hang ]; then sleep 600; fi
 /// before the result; `result.N` replaces the result line.
 const FLOW_FAKE: &str = r#"#!/bin/sh
 D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"; printf '%s\0' "$@" > "$D/rawargv.$n"; shift; set -- -p "$prompt" "$@"
@@ -307,6 +308,22 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A fake claude for auto mode in chat: live sessions (`--input-format`) go to `fake-live`; any
+/// other call is the router: it logs its stdin and argv (`router-stdin`, `router-argv`), counts
+/// itself in `routes` and answers `t/router-reply` (default `MODEL: haiku`).
+const AUTO_FAKE: &str = r#"#!/bin/sh
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+case " $* " in *" --input-format "*) exec "$(dirname "$0")/fake-live" "$@" ;; esac
+n=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/routes"
+cat > "$D/router-stdin"; printf '%s\0' "$@" > "$D/router-argv"
+text=$(cat "$D/router-reply" 2>/dev/null || echo "MODEL: haiku")
+echo '{"type":"system","subtype":"init","session_id":"route'$n'","model":"fake","tools":[],"mcp_servers":[]}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
+printf '%s\n' '{"type":"result","session_id":"route'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":5,"output_tokens":2},"result":"'"$text"'"}'
+"#;
+
 /// Every fake answers harness's built-in-agents probe (`$HARNESS_PROBE`) with a fixed init event,
 /// without touching its own logs or counters, and notes the probe in `t/probes.log`.
 const PROBE_SNIPPET: &str = r#"if [ -n "$HARNESS_PROBE" ]; then
@@ -340,6 +357,7 @@ impl Env {
             ("fake-compact", COMPACT_FAKE),
             ("fake-canary", CANARY_FAKE),
             ("fake-ctx", CTX_FAKE),
+            ("fake-auto", AUTO_FAKE),
             ("fake-canary.hard", CANARY_HARD_FAKE),
         ] {
             let script = env.path(name);
@@ -581,6 +599,32 @@ impl Env {
     /// `harness init` without the default subagents, for tests about everything else: the
     /// workspace then offers none, as before they existed.
     fn init_plain(&self) {
+        self.init_defaults();
+        // The older tests predate auto mode: fixed models, as before. `auto_env` and the auto
+        // tests switch it back on.
+        let h = self.workspace().join(".harness");
+        let cfg = h.join("harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(
+            &cfg,
+            text.replacen("model = \"auto\"", "model = \"sonnet\"", 1),
+        )
+        .unwrap();
+        for n in [
+            "planner",
+            "tdd-red",
+            "implementer",
+            "red-team",
+            "milestone-red-team",
+        ] {
+            let f = h.join(format!("agents/{n}.md"));
+            let text = std::fs::read_to_string(&f).unwrap();
+            std::fs::write(&f, text.replacen("model: auto", "model: sonnet", 1)).unwrap();
+        }
+    }
+
+    /// `harness init` as shipped, minus the two default subagents.
+    fn init_defaults(&self) {
         self.ok(&["init"]);
         for n in ["worker", "explorer"] {
             std::fs::remove_file(self.workspace().join(format!(".harness/agents/{n}.md"))).unwrap();
@@ -2602,7 +2646,7 @@ fn pin_writes_the_resolved_id_and_unpin_reverts_it() {
     let t = toml_text(&env);
     assert!(t.contains("model = \"claude-sonnet-9-1\""), "{t}");
     assert!(
-        !t.contains("\"sonnet\""),
+        !t.contains("model = \"sonnet\""),
         "the council member's model is pinned too: {t}"
     );
     let listed = env.ok(&["models"]);
@@ -6107,4 +6151,480 @@ fn the_review_prompt_of_a_ui_group_carries_the_card_and_the_screenshot_instructi
     for word in ["harness design shots", "1440", "390", "rule id"] {
         assert!(agent.contains(word), "{word}: {agent}");
     }
+}
+
+// ---- auto mode: per-task model, price-ranked escalation, router; built-in canary corpus ----
+
+/// Tiers workspace with the test catalogue (haiku 1.0 < sonnet 3.0 < opus 15.0) whose workflow
+/// roles all say `model: auto`. Families resolve to claude-{haiku,sonnet,opus}-9-1.
+fn auto_env(e2e: &str) -> Env {
+    let env = Env::tiers(e2e);
+    env.catalogue(CATALOGUE);
+    env.seed_fingerprint();
+    for role in ["implementer", "tdd-red", "red-team", "milestone-red-team"] {
+        let f = env.workspace().join(format!(".harness/agents/{role}.md"));
+        let text = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, text.replacen("model: sonnet", "model: auto", 1)).unwrap();
+    }
+    env
+}
+
+fn handoffs(env: &Env, id: &str) -> Vec<String> {
+    env.thread(id)
+        .iter()
+        .filter(|e| e["kind"] == "handoff")
+        .map(|e| e["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn an_auto_role_runs_on_the_tasks_model_and_task_add_takes_model() {
+    let env = auto_env("test -f built");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    assert!(env.ok(&["task", "show", "1"]).contains("model: haiku"));
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    assert!(handoffs(&env, "1").is_empty());
+    assert!(dispatch_records(&env)[0].get("escalated_from").is_none());
+}
+
+#[test]
+fn a_task_without_a_model_starts_on_the_floor() {
+    let env = auto_env("true");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+}
+
+#[test]
+fn a_failed_check_escalates_the_next_attempt_one_rung_by_price_in_a_fresh_session() {
+    let env = auto_env("test -f built");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    let second = env.call(2);
+    assert_eq!(flag_of(&second, "--model"), "claude-sonnet-9-1");
+    assert!(
+        !second.contains(&"--resume".to_string()),
+        "a session cannot change model: {second:?}"
+    );
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t.starts_with("escalated haiku \u{2192} sonnet after: check failed")),
+        "{h:?}"
+    );
+    let recs = dispatch_records(&env);
+    assert!(recs[0].get("escalated_from").is_none());
+    assert_eq!(recs[1]["escalated_from"], "haiku");
+    let out = env.ok(&["stats", "--by", "escalation"]);
+    let row = |k: &str| out.lines().find(|l| l.starts_with(k)).unwrap().to_string();
+    assert!(row("from haiku").contains(" 1 "), "{out}");
+    assert!(row("none").contains(" 1 "), "{out}");
+}
+
+#[test]
+fn escalation_never_passes_the_ceiling_and_the_session_is_kept() {
+    let env = auto_env("test -f built");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("ceiling = \"opus\"", "ceiling = \"sonnet\""),
+    )
+    .unwrap();
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "sonnet",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    assert_eq!(flag_of(&env.call(2), "--resume"), "sess-1");
+    assert!(handoffs(&env, "1")
+        .iter()
+        .all(|t| !t.starts_with("escalated")));
+    assert!(dispatch_records(&env)[1].get("escalated_from").is_none());
+}
+
+#[test]
+fn every_failure_escalates_once_until_the_ceiling() {
+    let env = auto_env("false");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.ok(&["flow", "run", "1"]);
+    // quick allows 3 attempts: haiku, sonnet, opus; then blocked.
+    assert_eq!(env.task_state("0001"), "blocked");
+    let models: Vec<String> = (1..=3)
+        .map(|n| flag_of(&env.call(n), "--model").to_string())
+        .collect();
+    assert_eq!(
+        models,
+        ["claude-haiku-9-1", "claude-sonnet-9-1", "claude-opus-9-1"]
+    );
+    assert_eq!(
+        handoffs(&env, "1")
+            .iter()
+            .filter(|t| t.starts_with("escalated"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_reviewer_that_wants_changes_escalates_the_implementer_and_reviews_run_on_at_least_sonnet() {
+    let env = auto_env("test -f built");
+    let wfs = env.workspace().join(".harness/workflows");
+    std::fs::copy(wfs.join("full.toml"), wfs.join("standard.toml")).unwrap();
+    env.ok(&["task", "add", "Login", "--model", "haiku"]);
+    env.hook(2, "touch built");
+    env.reply(3, "SIGNAL: changes_needed empty name crashes");
+    env.ok(&["flow", "run", "1"]);
+    // red, green, redteam (changes needed) -> green, redteam
+    assert_eq!(env.calls(), 5);
+    let model = |n| flag_of(&env.call(n), "--model").to_string();
+    assert_eq!(model(1), "claude-haiku-9-1");
+    assert_eq!(model(2), "claude-haiku-9-1");
+    assert_eq!(model(3), "claude-sonnet-9-1", "review: max(task, sonnet)");
+    assert_eq!(model(4), "claude-sonnet-9-1", "escalated");
+    assert!(!env.call(4).contains(&"--resume".to_string()));
+    assert_eq!(model(5), "claude-sonnet-9-1");
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t.contains("escalated haiku \u{2192} sonnet after: changes_needed")),
+        "{h:?}"
+    );
+    assert_eq!(env.task_state("0001"), "approve");
+}
+
+#[test]
+fn a_group_review_runs_on_the_higher_of_the_groups_models_and_sonnet() {
+    let env = auto_env("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1", "--model", "haiku"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+
+    let env = auto_env("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1", "--model", "haiku"]);
+    add_g(&env, "Two", &["--milestone", "m1", "--model", "opus"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(flag_of(&env.call(3), "--model"), "claude-opus-9-1");
+}
+
+#[test]
+fn a_role_with_its_own_model_ignores_auto_and_never_escalates_the_task() {
+    let env = auto_env("test -f built");
+    let f = env.workspace().join(".harness/agents/implementer.md");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replacen("model: auto", "model: opus", 1)).unwrap();
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-opus-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-opus-9-1");
+    assert!(handoffs(&env, "1")
+        .iter()
+        .all(|t| !t.starts_with("escalated")));
+}
+
+#[test]
+fn auto_without_a_task_uses_the_planner_family() {
+    let env = Env::new();
+    env.catalogue(CATALOGUE);
+    env.init_plain();
+    set_toml(
+        &env,
+        &toml_text(&env).replacen("model = \"sonnet\"", "model = \"auto\"", 1),
+    );
+    env.ok(&["ask", "hi"]);
+    assert_eq!(flag_of(&env.argv(), "--model"), "claude-sonnet-9-1");
+}
+
+#[test]
+fn the_advisor_says_which_role_escalated_in_how_many_tasks() {
+    let env = Env::full(CATALOGUE);
+    let rows: Vec<String> = [("0001", true), ("0002", true), ("0003", false)]
+        .iter()
+        .map(|(t, esc)| {
+            dispatch_line(
+                "2026-12-01T10:00:00Z",
+                &format!("s{t}"),
+                "claude-sonnet-9-1",
+                500,
+                "{\"Bash\":2}",
+                &format!(
+                    ",\"task\":\"{t}\",\"state\":\"implement\",\"agent\":\"implementer\"{}",
+                    if *esc {
+                        ",\"escalated_from\":\"haiku\""
+                    } else {
+                        ""
+                    }
+                ),
+            )
+        })
+        .collect();
+    write_dispatches(&env, &rows);
+    let out = env.ok(&["advise"]);
+    assert!(
+        out.contains("hint[escalation] .harness/agents/implementer.md (model): role implementer escalated in 2 of 3 tasks: consider starting it on sonnet"),
+        "{out}"
+    );
+}
+
+#[test]
+fn init_ships_the_router_prompt_and_the_rubric_has_a_model_section() {
+    let env = Env::new();
+    env.init_plain();
+    let router = env.ws_file(".harness/prompts/router.md");
+    assert!(router.lines().count() <= 6, "{router}");
+    assert!(router.contains("MODEL: <family>"), "{router}");
+    let rubric = env.ok(&["ctx", "load", "rubric:flow"]);
+    let model = rubric
+        .split("## Model")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    for w in [
+        "haiku",
+        "sonnet",
+        "opus",
+        "to be tuned by the flow-ladder benchmark",
+    ] {
+        assert!(model.contains(w), "{w}: {model}");
+    }
+    assert!(env
+        .ws_file(".harness/agents/planner.md")
+        .contains("--model <family>"));
+    assert!(env.ws_file(".harness/harness.toml").contains("[auto]"));
+}
+
+fn auto_chat_env() -> Env {
+    let mut env = Env::new();
+    env.bin = "fake-auto";
+    env.catalogue(CATALOGUE);
+    env.init_plain();
+    env.seed_fingerprint();
+    set_toml(
+        &env,
+        &toml_text(&env).replacen("model = \"sonnet\"", "model = \"auto\"", 1),
+    );
+    env
+}
+
+#[test]
+fn chat_in_auto_routes_once_keeps_the_model_and_reroutes_only_on_request() {
+    let env = auto_chat_env();
+    let mut chat = env.chat(&[]);
+    chat.send("rename a variable");
+    chat.wait_for("echo rename a variable");
+    assert_eq!(env.read("t/routes").trim(), "1");
+    let argv = env.call_at("t/router-argv");
+    assert_eq!(
+        flag_of(&argv, "--model"),
+        "claude-haiku-9-1",
+        "the router is cheap"
+    );
+    assert_eq!(flag_of(&argv, "--tools"), "");
+    assert!(flag_of(&argv, "--system-prompt").contains("MODEL: <family>"));
+    assert!(env.read("t/router-stdin").contains("rename a variable"));
+    chat.send("and another");
+    chat.wait_for("echo and another");
+    assert_eq!(env.read("t/routes").trim(), "1", "sticky");
+    assert_eq!(
+        env.read("t/models.log").lines().collect::<Vec<_>>(),
+        ["claude-haiku-9-1"]
+    );
+    std::fs::write(env.path("t/router-reply"), "thinking\\nMODEL: opus").unwrap();
+    chat.send("/model auto");
+    chat.wait_for("router picks");
+    chat.send("redesign the storage layer");
+    chat.wait_for("echo redesign the storage layer");
+    assert_eq!(env.read("t/routes").trim(), "2");
+    assert_eq!(
+        env.read("t/models.log").lines().collect::<Vec<_>>(),
+        ["claude-haiku-9-1", "claude-opus-9-1"]
+    );
+    chat.finish();
+}
+
+#[test]
+fn an_unusable_router_answer_falls_back_to_the_planner_family() {
+    let env = auto_chat_env();
+    std::fs::write(env.path("t/router-reply"), "MODEL: gizmo").unwrap();
+    let mut chat = env.chat(&[]);
+    chat.send("hello");
+    chat.wait_for("echo hello");
+    assert_eq!(env.read("t/models.log").trim(), "claude-sonnet-9-1");
+    chat.finish();
+}
+
+#[test]
+fn canary_runs_in_an_empty_workspace_with_the_built_in_corpus() {
+    let mut env = Env::new();
+    env.bin = "fake-canary";
+    env.init_plain();
+    assert!(!env.workspace().join("crates").exists() && !env.workspace().join("docs").exists());
+    let out = env.ok(&canary_args(&[]));
+    assert!(out.contains("filler corpus: built in"), "{out}");
+    assert!(out.contains("recommended window"), "{out}");
+}
+
+#[test]
+fn canary_prefers_the_workspaces_own_files() {
+    let env = canary_env(true);
+    let out = env.ok(&canary_args(&[]));
+    assert!(
+        out.contains("filler corpus: the workspace's own files"),
+        "{out}"
+    );
+}
+
+#[test]
+fn init_writes_auto_everywhere_and_plan_defaults_to_auto_flow() {
+    let env = Env::new();
+    env.init_defaults();
+    let toml = toml_text(&env);
+    assert!(toml.contains("model = \"auto\""), "{toml}");
+    assert!(toml.contains("show_models = false") && toml.contains("floor_min_review = \"light\""));
+    for role in [
+        "planner",
+        "tdd-red",
+        "implementer",
+        "red-team",
+        "milestone-red-team",
+    ] {
+        let f = env.ws_file(&format!(".harness/agents/{role}.md"));
+        assert!(f.contains("\nmodel: auto\n"), "{role}: {f}");
+    }
+    let help = String::from_utf8_lossy(&env.harness(&["plan", "--help"]).stdout).into_owned();
+    assert!(help.contains("[default: auto]"), "{help}");
+}
+
+#[test]
+fn doctor_shows_one_model_line_unless_show_models_is_on() {
+    let env = Env::new();
+    env.catalogue(CATALOGUE);
+    env.init_defaults();
+    env.seed_fingerprint();
+    let out = env.ok(&["doctor"]);
+    assert!(
+        out.contains("model: auto (resolved: claude-sonnet-9-1)"),
+        "{out}"
+    );
+    assert!(!out.contains("model: auto ->"), "{out}");
+    set_toml(
+        &env,
+        &toml_text(&env).replace("show_models = false", "show_models = true"),
+    );
+    let out = env.ok(&["doctor"]);
+    assert!(out.contains("model: auto -> claude-sonnet-9-1"), "{out}");
+}
+
+#[test]
+fn a_task_implemented_on_the_floor_model_is_reviewed_even_if_the_planner_said_none() {
+    let env = auto_env("true");
+    group_workflow(&env);
+    add_g(
+        &env,
+        "Tiny",
+        &["--milestone", "m1", "--model", "haiku", "--review", "none"],
+    );
+    env.ok(&["flow", "run", "--all"]);
+    // implement, then the review that `none` would have skipped
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    assert!(env.ok(&["task", "show", "1"]).contains("review: light"));
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t.starts_with("review raised none \u{2192} light")),
+        "{h:?}"
+    );
+}
+
+#[test]
+fn the_floor_review_raise_leaves_stronger_models_and_a_disabled_rule_alone() {
+    let env = auto_env("true");
+    group_workflow(&env);
+    add_g(
+        &env,
+        "Big",
+        &["--milestone", "m1", "--model", "sonnet", "--review", "none"],
+    );
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(
+        env.calls(),
+        1,
+        "no review for a sonnet task with review none"
+    );
+    assert!(env.ok(&["task", "show", "1"]).contains("review: none"));
+
+    let env = auto_env("true");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace(
+            "floor_min_review = \"light\"",
+            "floor_min_review = \"none\"",
+        ),
+    )
+    .unwrap();
+    group_workflow(&env);
+    add_g(
+        &env,
+        "Tiny",
+        &["--milestone", "m1", "--model", "haiku", "--review", "none"],
+    );
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    assert!(handoffs(&env, "1").is_empty());
 }

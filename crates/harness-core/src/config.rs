@@ -25,6 +25,8 @@ pub struct Config {
     pub compaction: crate::compaction::CompactionConfig,
     pub guard: crate::guard::GuardConfig,
     pub flow: FlowConfig,
+    pub auto: AutoConfig,
+    pub ui: UiConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -35,6 +37,46 @@ pub struct FlowConfig {
     pub red_model: String,
     /// Model for the `red-team` and `milestone-red-team` roles.
     pub redteam_model: String,
+}
+
+/// `[auto]`: the family words `model = "auto"` works between. Their order comes from catalogue
+/// prices, never from this list.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AutoConfig {
+    /// The cheapest family auto mode starts on; a task without a `model:` starts here.
+    pub floor: String,
+    /// The family escalation never goes past.
+    pub ceiling: String,
+    /// Used where there is no task to size a model by (the planner role, `ask`, a chat that has
+    /// not routed yet).
+    pub planner: String,
+    /// Review roles run on the higher of the task's model and this family.
+    pub review_floor: String,
+    /// A task whose implementer runs on the floor model gets at least this review (`none`, `light`
+    /// or `full`; `none` turns the rule off).
+    pub floor_min_review: String,
+}
+
+impl Default for AutoConfig {
+    fn default() -> Self {
+        Self {
+            floor: "haiku".into(),
+            ceiling: "opus".into(),
+            planner: "sonnet".into(),
+            review_floor: "sonnet".into(),
+            floor_min_review: "light".into(),
+        }
+    }
+}
+
+/// `[ui]`: what front ends show.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Show model lists, pickers and model columns (default off: auto mode picks the model).
+    /// The TUI and egui read it through [`Config::show_models`].
+    pub show_models: bool,
 }
 
 /// `[models]`: where the model catalogue comes from.
@@ -80,6 +122,10 @@ pub struct AdvisorConfig {
     pub delegate_read_max_chars: usize,
     /// A Claude CLI update that adds or removes more input tokens per call than this.
     pub fingerprint_drift_tokens: u64,
+    /// A role escalated in at least this many tasks...
+    pub escalation_min_tasks: usize,
+    /// ...and in at least this share of the tasks it ran in.
+    pub escalation_ratio: f64,
 }
 
 impl Default for AdvisorConfig {
@@ -98,6 +144,8 @@ impl Default for AdvisorConfig {
             delegate_min_tool_calls: 8,
             delegate_read_max_chars: 20_000,
             fingerprint_drift_tokens: 100,
+            escalation_min_tasks: 2,
+            escalation_ratio: 0.5,
         }
     }
 }
@@ -140,7 +188,7 @@ impl Default for Config {
         Self {
             backend: "claude".into(),
             backends: BTreeMap::new(),
-            model: "sonnet".into(),
+            model: "auto".into(),
             permission_mode: "acceptEdits".into(),
             allow: strings(&[
                 "Bash(cargo:*)",
@@ -174,6 +222,8 @@ impl Default for Config {
             compaction: Default::default(),
             guard: Default::default(),
             flow: FlowConfig::default(),
+            auto: AutoConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -193,6 +243,11 @@ impl Config {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         Self::parse(&text).with_context(|| path.display().to_string())
+    }
+
+    /// Whether front ends show models (`[ui] show_models`, default false).
+    pub fn show_models(&self) -> bool {
+        self.ui.show_models
     }
 
     /// Enabled tools, plus `Agent` when the workspace has subagents.
@@ -227,11 +282,24 @@ mod tests {
     #[test]
     fn shipped_default_file_parses_with_council() {
         let c = Config::parse(include_str!("defaults/harness.toml")).unwrap();
-        let council = c.council.unwrap();
+        let council = c.council.clone().unwrap();
         assert_eq!(council.members.len(), 2);
         assert_eq!(council.members[1].name, "skeptic");
         assert_eq!(council.chair.agent, "council-chair");
-        assert_eq!(c.model, "sonnet");
+        assert_eq!(c.model, "auto");
+        assert!(!c.show_models());
+        assert_eq!(c.auto, AutoConfig::default());
+        assert_eq!(c.auto.floor_min_review, "light");
+    }
+
+    #[test]
+    fn ui_show_models_and_floor_min_review_parse() {
+        assert!(!Config::default().show_models());
+        let c = Config::parse("[ui]\nshow_models = true\n[auto]\nfloor_min_review = \"none\"\n")
+            .unwrap();
+        assert!(c.show_models());
+        assert_eq!(c.auto.floor_min_review, "none");
+        assert_eq!(c.auto.floor, "haiku", "other keys keep their defaults");
     }
 
     #[test]

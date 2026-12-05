@@ -222,29 +222,72 @@ pub fn random_codename() -> String {
 
 // ---- filler corpus ----
 
+/// Docs and source built into the binary, so `harness canary` needs no source tree.
+const BUILTIN: [(&str, &str); 9] = [
+    ("docs/DESIGN.md", include_str!("../../../docs/DESIGN.md")),
+    (
+        "docs/BACKENDS.md",
+        include_str!("../../../docs/BACKENDS.md"),
+    ),
+    (
+        "docs/EXTENSIONS.md",
+        include_str!("../../../docs/EXTENSIONS.md"),
+    ),
+    ("docs/REMOTE.md", include_str!("../../../docs/REMOTE.md")),
+    ("crates/harness-core/src/flow.rs", include_str!("flow.rs")),
+    (
+        "crates/harness-core/src/engine.rs",
+        include_str!("engine.rs"),
+    ),
+    (
+        "crates/harness-core/src/models.rs",
+        include_str!("models.rs"),
+    ),
+    ("crates/harness-core/src/setup.rs", include_str!("setup.rs")),
+    (
+        "crates/harness-core/src/config.rs",
+        include_str!("config.rs"),
+    ),
+];
+
+fn join(files: impl IntoIterator<Item = (String, String)>) -> Vec<char> {
+    let mut text = String::new();
+    for (name, body) in files {
+        text.push_str(&format!("\n--- {name} ---\n{body}\n"));
+    }
+    // The word "codename" is defused so the corpus cannot contradict canary (c).
+    text.replace("codename", "code name").chars().collect()
+}
+
+/// The filler text built into the binary (about 200 KB of this project's docs and source).
+pub fn builtin_corpus() -> Vec<char> {
+    join(BUILTIN.iter().map(|(n, b)| (n.to_string(), b.to_string())))
+}
+
 /// The filler text: `crates/**/*.rs` and `docs/*.md` under the first of `roots` that has any,
-/// concatenated in path order. The word "codename" is defused so the corpus cannot contradict
-/// canary (c).
-pub fn corpus(roots: &[PathBuf]) -> Result<Vec<char>> {
+/// concatenated in path order; with none, the built-in corpus. The word "codename" is defused so
+/// the corpus cannot contradict canary (c).
+pub fn corpus(roots: &[PathBuf]) -> Vec<char> {
     for root in roots {
         let mut files = Vec::new();
         walk(&root.join("crates"), "rs", true, &mut files);
         walk(&root.join("docs"), "md", false, &mut files);
         files.sort();
-        let mut text = String::new();
-        for f in &files {
-            if let Ok(body) = std::fs::read_to_string(f) {
-                text.push_str(&format!(
-                    "\n--- {} ---\n{body}\n",
-                    f.strip_prefix(root).unwrap_or(f).display()
-                ));
-            }
-        }
-        if !text.trim().is_empty() {
-            return Ok(text.replace("codename", "code name").chars().collect());
+        let found: Vec<(String, String)> = files
+            .iter()
+            .filter_map(|f| {
+                let body = std::fs::read_to_string(f).ok()?;
+                Some((
+                    f.strip_prefix(root).unwrap_or(f).display().to_string(),
+                    body,
+                ))
+            })
+            .collect();
+        if found.iter().any(|(_, b)| !b.trim().is_empty()) {
+            return join(found);
         }
     }
-    bail!("no filler corpus: expected crates/**/*.rs or docs/*.md under the workspace or the harness source tree")
+    builtin_corpus()
 }
 
 fn walk(dir: &Path, ext: &str, recurse: bool, out: &mut Vec<PathBuf>) {
@@ -1079,14 +1122,19 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
         std::fs::write(tmp.path().join("crates/a/x.rs"), "fn a() {} // codename").unwrap();
         std::fs::write(tmp.path().join("docs/d.md"), "# D").unwrap();
-        let c = corpus(&[tmp.path().join("none"), tmp.path().to_path_buf()]).unwrap();
+        let c = corpus(&[tmp.path().join("none"), tmp.path().to_path_buf()]);
         let text: String = c.iter().collect();
         assert!(text.contains("x.rs") && text.contains("d.md") && !text.contains("codename"));
         let mut cursor = 0;
         let a = take(&c, &mut cursor, c.len() + 5);
         assert_eq!(a.chars().count(), c.len() + 5);
         assert_eq!(cursor, 5);
-        assert!(corpus(&[tmp.path().join("none")]).is_err());
+        // No files anywhere: the built-in corpus, sized as documented.
+        let b = corpus(&[tmp.path().join("none")]);
+        assert_eq!(b, builtin_corpus());
+        assert!((100_000..400_000).contains(&b.len()), "{} chars", b.len());
+        let text: String = b.iter().collect();
+        assert!(text.contains("DESIGN.md") && !text.contains("codename"));
     }
 
     #[test]

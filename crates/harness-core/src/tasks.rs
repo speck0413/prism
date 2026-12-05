@@ -30,6 +30,8 @@ pub struct Task {
     pub review: Option<String>,
     /// `ui: true`: the task changes something a user sees (it gets the UI card and the ui check).
     pub ui: bool,
+    /// `model:` frontmatter: the family auto mode starts this task on (set by the planner).
+    pub model: Option<String>,
     /// Text above `## History`.
     pub body: String,
     /// Lines under `## History`.
@@ -49,6 +51,7 @@ impl Task {
             ("review_group", self.review_group.as_deref()),
             ("review", self.review.as_deref()),
             ("ui", self.ui.then_some("true")),
+            ("model", self.model.as_deref()),
         ] {
             if let Some(v) = value {
                 extra.push_str(&format!("\n{key}: {v}"));
@@ -85,6 +88,7 @@ impl Task {
             review_group: f.get("review_group").filter(|c| !c.is_empty()).cloned(),
             review: f.get("review").filter(|c| !c.is_empty()).cloned(),
             ui: f.get("ui").is_some_and(|v| v == "true"),
+            model: f.get("model").filter(|c| !c.is_empty()).cloned(),
             body: body.trim().to_string(),
             history: history
                 .lines()
@@ -155,6 +159,7 @@ pub struct Extras {
     pub review_group: Option<String>,
     pub review: Option<String>,
     pub ui: bool,
+    pub model: Option<String>,
 }
 
 pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Task> {
@@ -168,7 +173,7 @@ pub fn add_with(
     workflow: &str,
     extras: &Extras,
 ) -> Result<Task> {
-    for name in [&extras.milestone, &extras.review_group]
+    for name in [&extras.milestone, &extras.review_group, &extras.model]
         .into_iter()
         .flatten()
     {
@@ -197,6 +202,7 @@ pub fn add_with(
         review_group: extras.review_group.clone(),
         review: extras.review.clone(),
         ui: extras.ui,
+        model: extras.model.clone(),
         body: body.trim().to_string(),
         history: Vec::new(),
     };
@@ -209,6 +215,14 @@ pub fn set_workflow(ws: &Workspace, id: u32, workflow: &str) -> Result<Task> {
     check_name(workflow)?;
     let mut t = get(ws, id)?;
     t.workflow = workflow.into();
+    save(ws, &t)?;
+    Ok(t)
+}
+
+/// Set a task's `review:` level.
+pub fn set_review(ws: &Workspace, id: u32, review: &str) -> Result<Task> {
+    let mut t = get(ws, id)?;
+    t.review = Some(review.into());
     save(ws, &t)?;
     Ok(t)
 }
@@ -272,6 +286,7 @@ mod tests {
             review_group: Some("g".into()),
             review: Some("full".into()),
             ui: true,
+            model: Some("haiku".into()),
             body: "line one\n\nline two".into(),
             history: vec!["- t todo -> red: x".into()],
         };

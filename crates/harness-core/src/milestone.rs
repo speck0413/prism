@@ -166,6 +166,7 @@ mod tests {
             review_group: group.map(Into::into),
             review: review.map(Into::into),
             ui: false,
+            model: None,
             body: String::new(),
             history: vec![],
         }
