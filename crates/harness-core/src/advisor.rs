@@ -67,6 +67,7 @@ pub fn advise(
     mcp_unused(ws, a, &transcripts, &mut out);
     oversized_output(ws, a, &transcripts, &mut out);
     should_delegate(ws, a, &transcripts, &mut out);
+    unlisted_loads(ws, a, &mut out);
     cli_drift(a, &mut out);
     Ok(out)
 }
@@ -263,6 +264,38 @@ fn skills_never_loaded(
                     "skill {} was never loaded in the last {} sessions; its manifest line is paid \
                      on every call; remove it or sharpen its description",
                     s.name, a.skill_sessions
+                ),
+            ));
+        }
+    }
+}
+
+/// A task whose agent loaded skills or servers outside the task's `skills:`/`mcp:` lists.
+fn unlisted_loads(ws: &Workspace, a: &AdvisorConfig, out: &mut Vec<Hint>) {
+    let mut by_task: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for v in std::fs::read_to_string(ws.context_log_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["unlisted"] == true)
+    {
+        if let (Some(task), Some(item)) = (v["task"].as_str(), v["item"].as_str()) {
+            by_task
+                .entry(task.to_string())
+                .or_default()
+                .insert(item.to_string());
+        }
+    }
+    for (task, items) in by_task {
+        if items.len() >= a.unlisted_load_min.max(1) {
+            let names: Vec<&str> = items.iter().map(String::as_str).collect();
+            out.push(hint(
+                "task-under-scoped",
+                format!(".harness/tasks/{task}-*.md (skills, mcp)"),
+                format!(
+                    "task {task} loaded {} unlisted items ({}): the planner under-scoped it",
+                    items.len(),
+                    names.join(", ")
                 ),
             ));
         }

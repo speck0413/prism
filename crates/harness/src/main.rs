@@ -393,6 +393,15 @@ enum TaskCommand {
         /// Model family for auto mode (haiku, sonnet, ...); used by roles whose model is `auto`
         #[arg(long)]
         model: Option<String>,
+        /// Tools the task needs, comma-separated (within the role's; fewest wins)
+        #[arg(long, value_delimiter = ',')]
+        tools: Vec<String>,
+        /// Skills inlined into the task's prompt, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        skills: Vec<String>,
+        /// MCP servers attached from the start of the call, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        mcp: Vec<String>,
     },
     /// List tasks
     List {
@@ -582,6 +591,9 @@ fn main() -> Result<()> {
                 review,
                 ui,
                 model,
+                tools,
+                skills,
+                mcp,
             } => commands::task_add(
                 &title,
                 &body,
@@ -592,6 +604,9 @@ fn main() -> Result<()> {
                     review,
                     ui,
                     model,
+                    tools,
+                    skills,
+                    mcp,
                 },
             ),
             TaskCommand::List { state } => commands::task_list(state.as_deref()),

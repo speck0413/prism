@@ -46,7 +46,7 @@ skills/<name>/SKILL.md     skills (frontmatter: name, description)
 agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools, backend, compaction)
 workflows/<name>.toml      state machines
 tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated, compaction?, milestone?,
-                           review_group?, review?, ui?) + body
+                           review_group?, review?, ui?, tools?, skills?, mcp?) + body
 runs/milestones/<group>.json  review group memory: base commit, rounds, reviewed, blocked (gitignored)
 runs/dispatches.jsonl      one record per Claude call (gitignored)
 runs/context.jsonl         one record per context load: ts, session_id, item, bytes (gitignored)
@@ -662,6 +662,38 @@ rule syntax and the `agents` field of the init event.
 ## Tasks
 Markdown files with TOML-free YAML-ish frontmatter (`key: value` lines between `---`). IDs are
 zero-padded integers. CLI: `harness task add|list|show|move|rm`.
+
+## Per-task scoping
+A task can name what it needs, so every dispatch gets a minimal, focused set (least privilege, fewest
+items). Frontmatter `tools:`, `skills:` and `mcp:` (comma lists; `harness task add --tools --skills
+--mcp`). The planner prompt and `rubric:flow` tell the planner to set them only when it knows, and
+mark the guidance "to be tuned by the benchmark". All three are optional; a task that lists none runs
+exactly as before.
+
+- **Tools.** The call's `--tools` is the role's tools (the agent file's, else `[tools]`) narrowed to
+  those the task lists, in the role's order. It is never wider than the role's. An empty intersection
+  is an error before the call. A task that does not keep `Agent` also drops the `--agents` definitions.
+  A task that lists tools but not `Bash` cannot run `harness ctx load`.
+- **Skills.** Each listed skill is read and added to the state prompt as `<context name="skill:x">`,
+  not left lazy. An unknown skill is an error before the call.
+- **MCP.** Listed servers are attached at the start of the call (`--mcp-config`), so no restart turn.
+  An unknown server is an error before the call. Extension tools are attached as before.
+- **Record.** The dispatch record has `tools` (what `--tools` was), `skills` and `mcp` (omitted when
+  empty). `board::Card` carries the task's own lists as `tools`, `skills` and `mcp` for the UIs'
+  Details view. Review-group calls cover several tasks and run with the role's own set.
+- **Unlisted loads.** `harness ctx load` of a skill or server the task does not list still works and
+  follows the normal request/resume path for servers, but the call's `context.jsonl` line gets
+  `"task":"0007"` and `"unlisted":true`. The backend tells the child which task it serves
+  (`HARNESS_TASK`) and what the task lists (`HARNESS_LISTED`, set only for a task that lists
+  something; a task listing nothing is unscoped and never flagged). Design guides, rules, memory and
+  the task thread are not scoped.
+- **Advisor.** Rule `task-under-scoped`: "task 0007 loaded M unlisted items (x, y): the planner
+  under-scoped it", once a task has at least `[advisor] unlisted_load_min` (default 2) distinct
+  unlisted items.
+- **Measuring.** The saving is the tool definitions and the skills' manifest weight per call. The
+  overhead probe behind `harness context` runs `claude` with the session's real flags, so with
+  `[tools] tools = [...]` set to the task's list it reports the system-prompt-plus-tool-definition
+  size (its cache key includes the tool set); compare it with the default list.
 
 ## Workflows (state machines)
 ```toml

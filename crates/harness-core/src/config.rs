@@ -128,6 +128,8 @@ pub struct AdvisorConfig {
     pub escalation_min_tasks: usize,
     /// ...and in at least this share of the tasks it ran in.
     pub escalation_ratio: f64,
+    /// A task that loaded at least this many skills or servers it did not list was under-scoped.
+    pub unlisted_load_min: usize,
 }
 
 impl Default for AdvisorConfig {
@@ -148,6 +150,7 @@ impl Default for AdvisorConfig {
             fingerprint_drift_tokens: 100,
             escalation_min_tasks: 2,
             escalation_ratio: 0.5,
+            unlisted_load_min: 2,
         }
     }
 }

@@ -59,3 +59,4 @@ delegate_read_max_chars = 20000  # and a Read result larger than this
 fingerprint_drift_tokens = 100
 escalation_min_tasks = 2         # hint "role escalated in N of M tasks": at least this many tasks...
 escalation_ratio = 0.5           # ...and at least this share of the tasks the role ran in
+unlisted_load_min = 2            # hint "task N loaded M unlisted items": at least this many items outside the task's skills:/mcp:

@@ -68,6 +68,12 @@ pub struct Meta {
     pub agent: Option<String>,
     /// Set when auto mode escalated the task: the family it was escalated from.
     pub escalated_from: Option<String>,
+    /// The effective tool, skill and MCP set of a task's call (written to the dispatch record).
+    pub tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
+    /// The task lists tools, skills or servers: loads outside its lists are logged `unlisted`.
+    pub scoped: bool,
 }
 
 /// A process to run for a backend.
@@ -157,6 +163,13 @@ pub struct DispatchRecord {
     /// Auto mode: the family this task was escalated from before this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalated_from: Option<String>,
+    /// The tools, skills and MCP servers the call ran with (a task call's effective set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -784,6 +797,9 @@ impl Recorder {
             state: self.spec.meta.state.clone(),
             agent: self.spec.meta.agent.clone(),
             escalated_from: self.spec.meta.escalated_from.clone(),
+            tools: self.spec.meta.tools.clone(),
+            skills: self.spec.meta.skills.clone(),
+            mcp: self.spec.meta.mcp.clone(),
             model: self
                 .model
                 .clone()
@@ -935,6 +951,7 @@ mod tests {
             state: Some("green".into()),
             agent: None,
             escalated_from: None,
+            ..Meta::default()
         };
         let req = request(tmp.path(), &cat_fixture(tmp.path()), meta);
         let ws = req.ws.clone();

@@ -167,6 +167,9 @@ mod tests {
             review: review.map(Into::into),
             ui: false,
             model: None,
+            tools: vec![],
+            skills: vec![],
+            mcp: vec![],
             body: String::new(),
             history: vec![],
         }

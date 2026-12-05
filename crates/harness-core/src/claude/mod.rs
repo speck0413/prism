@@ -45,6 +45,21 @@ fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
     if let Some(id) = spec.resume.as_ref().or(spec.session_id.as_ref()) {
         env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
     }
+    // A task's call tells `harness ctx load` which task it serves and what the task lists, so a
+    // load outside the lists is logged as unlisted.
+    if let Some(task) = &spec.meta.task {
+        env.push((crate::context::TASK_ENV.to_string(), task.clone()));
+        if spec.meta.scoped {
+            let listed: Vec<String> = spec
+                .meta
+                .skills
+                .iter()
+                .map(|s| format!("skill:{s}"))
+                .chain(spec.meta.mcp.iter().map(|m| format!("mcp:{m}")))
+                .collect();
+            env.push((crate::context::LISTED_ENV.to_string(), listed.join(",")));
+        }
+    }
     match spec.compaction {
         Compaction::Default => {}
         Compaction::Window(n) => env.push((COMPACT_WINDOW_ENV.to_string(), n.to_string())),

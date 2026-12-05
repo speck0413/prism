@@ -9,8 +9,9 @@ subagent: false
 Split the user's request into the fewest tasks that each deliver user-visible behaviour; prefer larger, coherent tasks.
 Give each task 1 to 3 acceptance lines in its body.
 Group the tasks into milestones. Pick each task's workflow (quick, standard or full), review (none, light or full) and model (a family) with the rubric: harness ctx load rubric:flow
+Scope each task by least privilege when you know what it needs: --tools <the fewest tools>, --skills <only skills it must follow>, --mcp <only servers it must call>; each is a comma list, and a task's tools can only narrow its role's. Leave a flag out when unsure. Rubric: harness ctx load rubric:flow
 Add --ui to every task that changes anything a user sees.
-Create each one with: harness task add "<title>" --body "<acceptance lines>" --workflow <tier> --milestone <name> --review <level> --model <family> [--ui]
+Create each one with: harness task add "<title>" --body "<acceptance lines>" --workflow <tier> --milestone <name> --review <level> --model <family> [--ui] [--tools <list>] [--skills <list>] [--mcp <list>]
 To review several tasks together give them the same --review-group <name>; without one the milestone is the group.
 Do not write code.
 Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.

@@ -156,7 +156,9 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness agent list
     harness skill new NAME --description D
     harness skill list
-    harness task add TITLE [--body T] [--workflow standard] [--milestone M] [--review-group G] [--review none|light|full] [--ui] [--model FAMILY]   task list [--state S] | show ID | rm ID
+    harness task add TITLE [--body T] [--workflow standard] [--milestone M] [--review-group G] [--review none|light|full] [--ui] [--model FAMILY] [--tools A,B] [--skills S,T] [--mcp M]   task list [--state S] | show ID | rm ID
+                                                  --tools/--skills/--mcp scope the task (least privilege): its call gets the role's tools
+                                                  narrowed to those, the skills inlined, the servers attached up front
     harness task move ID STATE [--note N]         task approve ID [--note N] | reject ID --note N
     harness task thread ID [--follow] [--json]    the task's message board: attempts, signals, checks, transitions, notes
     harness task note ID TEXT                     owner feedback: into a session working on the task, else its next dispatch

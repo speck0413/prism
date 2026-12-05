@@ -32,6 +32,12 @@ pub struct Task {
     pub ui: bool,
     /// `model:` frontmatter: the family auto mode starts this task on (set by the planner).
     pub model: Option<String>,
+    /// `tools:` frontmatter: the tools this task needs (the call gets these within the role's).
+    pub tools: Vec<String>,
+    /// `skills:` frontmatter: skills inlined into the task's prompt.
+    pub skills: Vec<String>,
+    /// `mcp:` frontmatter: servers attached from the start of the call.
+    pub mcp: Vec<String>,
     /// Text above `## History`.
     pub body: String,
     /// Lines under `## History`.
@@ -52,6 +58,24 @@ impl Task {
             ("review", self.review.as_deref()),
             ("ui", self.ui.then_some("true")),
             ("model", self.model.as_deref()),
+            (
+                "tools",
+                Some(self.tools.join(","))
+                    .filter(|l| !l.is_empty())
+                    .as_deref(),
+            ),
+            (
+                "skills",
+                Some(self.skills.join(","))
+                    .filter(|l| !l.is_empty())
+                    .as_deref(),
+            ),
+            (
+                "mcp",
+                Some(self.mcp.join(","))
+                    .filter(|l| !l.is_empty())
+                    .as_deref(),
+            ),
         ] {
             if let Some(v) = value {
                 extra.push_str(&format!("\n{key}: {v}"));
@@ -89,6 +113,9 @@ impl Task {
             review: f.get("review").filter(|c| !c.is_empty()).cloned(),
             ui: f.get("ui").is_some_and(|v| v == "true"),
             model: f.get("model").filter(|c| !c.is_empty()).cloned(),
+            tools: list_of(f.get("tools")),
+            skills: list_of(f.get("skills")),
+            mcp: list_of(f.get("mcp")),
             body: body.trim().to_string(),
             history: history
                 .lines()
@@ -101,6 +128,16 @@ impl Task {
     pub fn file_name(&self) -> String {
         format!("{:04}-{}.md", self.id, slug(&self.title))
     }
+}
+
+/// A comma list from frontmatter.
+fn list_of(value: Option<&String>) -> Vec<String> {
+    value
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn slug(title: &str) -> String {
@@ -160,6 +197,9 @@ pub struct Extras {
     pub review: Option<String>,
     pub ui: bool,
     pub model: Option<String>,
+    pub tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
 }
 
 pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Task> {
@@ -177,6 +217,9 @@ pub fn add_with(
         .into_iter()
         .flatten()
     {
+        check_name(name)?;
+    }
+    for name in extras.tools.iter().chain(&extras.skills).chain(&extras.mcp) {
         check_name(name)?;
     }
     if let Some(r) = &extras.review {
@@ -203,6 +246,9 @@ pub fn add_with(
         review: extras.review.clone(),
         ui: extras.ui,
         model: extras.model.clone(),
+        tools: extras.tools.clone(),
+        skills: extras.skills.clone(),
+        mcp: extras.mcp.clone(),
         body: body.trim().to_string(),
         history: Vec::new(),
     };
@@ -287,6 +333,9 @@ mod tests {
             review: Some("full".into()),
             ui: true,
             model: Some("haiku".into()),
+            tools: vec!["Read".into(), "Edit".into()],
+            skills: vec!["s1".into()],
+            mcp: vec!["fs".into()],
             body: "line one\n\nline two".into(),
             history: vec!["- t todo -> red: x".into()],
         };

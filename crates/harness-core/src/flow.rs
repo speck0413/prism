@@ -435,6 +435,14 @@ impl Run<'_> {
                         .map(|c| format!("Bash({c}:*)")),
                 );
             }
+            // A review group covers several tasks: it runs with the role's own set.
+            let own = self.group.is_none();
+            let pick = |l: &[String]| if own { l.to_vec() } else { Vec::new() };
+            let scope = TaskScope {
+                tools: pick(&self.task.tools),
+                skills: pick(&self.task.skills),
+                mcp: pick(&self.task.mcp),
+            };
             #[allow(clippy::needless_update)] // keeps compiling when `Call` grows a field
             let call = Call {
                 prompt: self.prompt(st, feedback),
@@ -447,7 +455,11 @@ impl Run<'_> {
                     state: Some(st.id.clone()),
                     agent: Some(agent.name.clone()),
                     escalated_from,
+                    ..Meta::default()
                 },
+                task_tools: scope.tools,
+                task_skills: scope.skills,
+                task_mcp: scope.mcp,
                 compaction: self
                     .task
                     .compaction
@@ -908,6 +920,12 @@ impl Run<'_> {
 }
 
 /// What an agent sees after a failed check: exit code, log path and the last lines. Nothing else.
+struct TaskScope {
+    tools: Vec<String>,
+    skills: Vec<String>,
+    mcp: Vec<String>,
+}
+
 fn check_feedback(
     ws: &Workspace,
     what: &str,

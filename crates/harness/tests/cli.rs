@@ -6746,3 +6746,228 @@ fn design_prints_the_prism_kit_and_the_shell_passes_ui_check() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+// ---- per-task scoping: tools, skills, MCP ----
+
+/// A flow workspace with a skill `s1` and a server `fs`, and task 1 scoped to `Read,Edit`.
+fn scoped_env(extra: &[&str]) -> Env {
+    let env = Env::flow("test -f built");
+    env.ok(&["skill", "new", "s1", "--description", "first"]);
+    env.ok(&["skill", "new", "s2", "--description", "second"]);
+    add_server(&env);
+    let mut args = vec!["task", "add", "Scoped", "--body", "Do it."];
+    args.extend_from_slice(extra);
+    env.ok(&args);
+    env
+}
+
+fn dispatch_rows(env: &Env) -> Vec<serde_json::Value> {
+    env.ws_file(".harness/runs/dispatches.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn task_add_takes_tools_skills_and_mcp_and_the_file_keeps_them() {
+    let env = scoped_env(&["--tools", "Read,Edit", "--skills", "s1,s2", "--mcp", "fs"]);
+    let shown = env.ok(&["task", "show", "1"]);
+    assert!(shown.contains("\ntools: Read,Edit\n"), "{shown}");
+    assert!(shown.contains("\nskills: s1,s2\n"), "{shown}");
+    assert!(shown.contains("\nmcp: fs\n"), "{shown}");
+    let plain = {
+        env.ok(&["task", "add", "Plain"]);
+        env.ok(&["task", "show", "2"])
+    };
+    assert!(
+        !plain.contains("tools:") && !plain.contains("skills:") && !plain.contains("mcp:"),
+        "{plain}"
+    );
+    let bad = env.harness(&["task", "add", "Bad", "--skills", "no way"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn a_scoped_task_gets_the_intersection_inlined_skills_and_attached_servers_in_one_call() {
+    let env = scoped_env(&["--tools", "Read,Edit,Glob", "--skills", "s1", "--mcp", "fs"]);
+    env.ok(&["flow", "run", "1"]);
+    let first = env.call(1);
+    // The role (tdd-red) has Read,Edit,Write,Bash; the task names Read,Edit,Glob: never wider.
+    assert_eq!(flag_of(&first, "--tools"), "Read,Edit");
+    assert!(
+        !first.contains(&"--agents".to_string()),
+        "no Agent tool, no subagent definitions"
+    );
+    let p = prompt_of(&first);
+    assert!(p.contains("<context name=\"skill:s1\">"), "{p}");
+    assert!(!p.contains("skill:s2"), "{p}");
+    // The server is attached at the start of the call: no restart turn for it.
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(flag_of(&first, "--mcp-config")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cfg["mcpServers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["fs"]
+    );
+    assert!(!env.workspace().join(".harness/runs/mcp-requests").exists());
+    if env.calls() > 1 {
+        assert!(!prompt_of(&env.call(2)).contains("is now enabled"));
+    }
+    let rec = &dispatch_rows(&env)[0];
+    assert_eq!(rec["tools"], serde_json::json!(["Read", "Edit"]));
+    assert_eq!(rec["skills"], serde_json::json!(["s1"]));
+    assert_eq!(rec["mcp"], serde_json::json!(["fs"]));
+}
+
+#[test]
+fn an_unscoped_task_keeps_the_role_tools_and_records_them() {
+    let env = scoped_env(&[]);
+    env.ok(&["flow", "run", "1"]);
+    let first = env.call(1);
+    assert_eq!(flag_of(&first, "--tools"), "Read,Edit,Write,Bash");
+    assert!(!first.contains(&"--mcp-config".to_string()));
+    let rec = &dispatch_rows(&env)[0];
+    assert_eq!(
+        rec["tools"],
+        serde_json::json!(["Read", "Edit", "Write", "Bash"])
+    );
+    assert!(
+        rec.get("skills").is_none() && rec.get("mcp").is_none(),
+        "{rec}"
+    );
+}
+
+#[test]
+fn an_empty_tool_intersection_fails_before_any_call() {
+    let env = scoped_env(&["--tools", "Glob,Grep"]);
+    let out = env.harness(&["flow", "run", "1"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Glob,Grep") && err.contains("tools"), "{err}");
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
+fn an_unknown_listed_skill_or_server_fails_before_any_call() {
+    let env = scoped_env(&["--skills", "ghost"]);
+    assert!(!env.harness(&["flow", "run", "1"]).status.success());
+    assert_eq!(env.calls(), 0);
+    let env = scoped_env(&["--mcp", "ghost"]);
+    assert!(!env.harness(&["flow", "run", "1"]).status.success());
+    assert_eq!(env.calls(), 0);
+}
+
+#[test]
+fn loads_outside_the_task_list_are_logged_unlisted_and_listed_ones_are_not() {
+    let env = scoped_env(&["--skills", "s1", "--mcp", "fs"]);
+    env.hook(
+        1,
+        "harness ctx load skill:s1 > /dev/null; harness ctx load skill:s2 > /dev/null; \
+         harness ctx load design:ui > /dev/null",
+    );
+    env.ok(&["flow", "run", "1"]);
+    let rows: Vec<serde_json::Value> = env
+        .ws_file(".harness/runs/context.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let find = |item: &str| rows.iter().find(|r| r["item"] == item).unwrap().clone();
+    assert_eq!(find("skill:s1")["unlisted"], serde_json::Value::Null);
+    assert_eq!(find("skill:s2")["unlisted"], true);
+    assert_eq!(find("skill:s2")["task"], "0001");
+    // Only skills and servers are scoped; a design guide is neither.
+    assert_eq!(find("design:ui")["unlisted"], serde_json::Value::Null);
+}
+
+#[test]
+fn tasks_without_scope_fields_never_log_unlisted_loads() {
+    let env = scoped_env(&[]);
+    env.hook(1, "harness ctx load skill:s2 > /dev/null");
+    env.ok(&["flow", "run", "1"]);
+    assert!(!env
+        .ws_file(".harness/runs/context.jsonl")
+        .contains("unlisted"));
+}
+
+#[test]
+fn an_unlisted_server_request_still_resumes_with_it_and_is_logged_unlisted() {
+    let env = scoped_env(&["--tools", "Read,Edit,Bash", "--skills", "s1"]);
+    env.file("honor-sid", "on");
+    env.hook(1, "harness ctx load mcp:fs > /dev/null");
+    env.ok(&["flow", "run", "1"]);
+    let second = env.call(2);
+    assert_eq!(prompt_of(&second), "mcp:fs is now enabled; continue.");
+    let log = env.ws_file(".harness/runs/context.jsonl");
+    let rec: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (rec["item"].as_str(), rec["unlisted"].clone()),
+        (Some("mcp:fs"), true.into())
+    );
+}
+
+#[test]
+fn the_advisor_says_a_task_was_under_scoped_once_it_loaded_enough_unlisted_items() {
+    let env = scoped_env(&["--skills", "s1"]);
+    env.hook(
+        1,
+        "harness ctx load skill:s2 > /dev/null; harness ctx load design:ui > /dev/null",
+    );
+    env.ok(&["flow", "run", "1"]);
+    let one = env.ok(&["advise"]);
+    assert!(!one.contains("under-scoped"), "{one}");
+    // A second unlisted load (a server request) reaches the default threshold of 2.
+    let log = env.workspace().join(".harness/runs/context.jsonl");
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    text.push_str(
+        "{\"ts\":\"2026-12-01T10:00:00Z\",\"session_id\":\"\",\"item\":\"mcp:fs\",\"bytes\":1,\"task\":\"0001\",\"unlisted\":true}\n",
+    );
+    std::fs::write(&log, text).unwrap();
+    let two = env.ok(&["advise"]);
+    assert!(
+        two.contains(
+            "task 0001 loaded 2 unlisted items (mcp:fs, skill:s2): the planner under-scoped it"
+        ),
+        "{two}"
+    );
+    // The threshold is a setting.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("unlisted_load_min = 2"));
+    std::fs::write(
+        &cfg,
+        text.replace("unlisted_load_min = 2", "unlisted_load_min = 3"),
+    )
+    .unwrap();
+    assert!(!env.ok(&["advise"]).contains("under-scoped"));
+}
+
+#[test]
+fn the_board_card_carries_the_task_scope() {
+    let env = scoped_env(&["--tools", "Read,Edit", "--skills", "s1", "--mcp", "fs"]);
+    let board: serde_json::Value =
+        serde_json::from_str(env.ok(&["board", "--json"]).trim()).unwrap();
+    let c = card(&board, 1);
+    assert_eq!(c["tools"], serde_json::json!(["Read", "Edit"]));
+    assert_eq!(c["skills"], serde_json::json!(["s1"]));
+    assert_eq!(c["mcp"], serde_json::json!(["fs"]));
+}
+
+#[test]
+fn the_planner_prompt_and_rubric_tell_it_to_scope_tasks() {
+    let env = Env::new();
+    env.init_plain();
+    let planner = env.ws_file(".harness/agents/planner.md");
+    assert!(
+        planner.contains("--tools") && planner.contains("--skills") && planner.contains("--mcp")
+    );
+    let rubric = env.ok(&["ctx", "load", "rubric:flow"]);
+    assert!(
+        rubric.contains("least privilege") && rubric.contains("--tools"),
+        "{rubric}"
+    );
+    assert!(rubric.contains("to be tuned by the benchmark"));
+}

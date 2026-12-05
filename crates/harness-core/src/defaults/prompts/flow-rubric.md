@@ -19,6 +19,15 @@ Set each task's model family: the implementer roles start on it, and a failed at
 - **opus**: only for review of high-risk groups, or after an escalation; do not start an implementation on it. (to be tuned by the flow-ladder benchmark)
 - **Floor audit**: a task whose implementer runs on the cheapest family is reviewed at least `light` (`[auto] floor_min_review`), even if you said `--review none`; the harness raises it and notes it in the task's thread. (to be tuned by the benchmark)
 
+## Scope (`--tools`, `--skills`, `--mcp`; `tools:`, `skills:`, `mcp:` in the task file)
+
+Give each task the least it needs (least privilege): every tool, skill and server costs tokens on every call, and an unneeded one is a way to go wrong. Set them only when you know; leave a flag out when unsure, and the task gets its role's own set. This section is **to be tuned by the benchmark**.
+
+- **`--tools`**: the fewest tools the task needs, e.g. `Read,Edit` for a small edit. The call gets the role's tools that the task also lists, never more than the role's. A list that shares nothing with the role's tools is an error. A task that has to run commands needs `Bash`. (to be tuned by the benchmark)
+- **`--skills`**: only skills whose rules the task must follow. They are put in the prompt, so each one costs its full text on every call; list none you would not hand a new colleague for this task. (to be tuned by the benchmark)
+- **`--mcp`**: only servers the task must call. They are attached from the first turn, so no restart turn is paid. (to be tuned by the benchmark)
+- A task whose agent loads skills or servers you did not list is logged, and `harness advise` says you under-scoped it. List what it will need next time. (to be tuned by the benchmark)
+
 ## UI (`--ui`)
 
 Add `--ui` when the task changes anything a user sees or touches: a screen, a control, wording, layout, a theme. Those tasks get the UI card in their prompt and the ui style check as a gate. A UI task is at least standard.

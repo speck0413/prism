@@ -65,6 +65,11 @@ pub struct Card {
     pub escalated_to: Option<String>,
     /// The review the floor audit raised the task to (`light` or `full`).
     pub review_raised_to: Option<String>,
+    /// What the task lists (`tools:`, `skills:`, `mcp:`); empty when it lists none. For the
+    /// Details view; the dispatch record has what a call actually ran with.
+    pub tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub mcp: Vec<String>,
     pub updated: String,
 }
 
@@ -190,6 +195,9 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
                     .rev()
                     .find(|e| e.kind == Tk::Handoff && e.refs.contains_key("review_raised"))
                     .and_then(|e| e.ref_str("to").map(String::from)),
+                tools: t.tools.clone(),
+                skills: t.skills.clone(),
+                mcp: t.mcp.clone(),
                 updated: t.updated.clone(),
             }
         })

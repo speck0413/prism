@@ -21,6 +21,29 @@ pub struct Call {
     /// A task's compaction setting (`compaction:` frontmatter, with the task named in the
     /// source); beats the agent's.
     pub compaction: Option<crate::compaction::Override>,
+    /// What a task lists (`tools:`, `skills:`, `mcp:`); empty lists leave the call as the role
+    /// has it. Tools narrow the role's tools, skills are inlined and servers attached up front.
+    pub task_tools: Vec<String>,
+    pub task_skills: Vec<String>,
+    pub task_mcp: Vec<String>,
+}
+
+/// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
+/// empty result is an error.
+pub fn narrow_tools(role: &[String], task: &[String]) -> Result<Vec<String>> {
+    if task.is_empty() {
+        return Ok(role.to_vec());
+    }
+    let tools: Vec<String> = role.iter().filter(|t| task.contains(t)).cloned().collect();
+    if tools.is_empty() {
+        bail!(
+            "the task's tools ({}) share nothing with the role's ({}); a task can only narrow \
+             the role's tools",
+            task.join(","),
+            role.join(",")
+        );
+    }
+    Ok(tools)
 }
 
 /// Run the call to completion; the dispatch is recorded by the engine. A backend that lacks a
@@ -29,7 +52,18 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let agent = call.agent.as_ref();
     let call_agent = agent.map(|a| a.name.clone());
     let model = call.model.or_else(|| agent.and_then(|a| a.model.clone()));
-    let tools = agent.and_then(|a| a.tools.clone());
+    let mut tools = agent.and_then(|a| a.tools.clone());
+    if !call.task_tools.is_empty() {
+        let role = tools
+            .clone()
+            .unwrap_or_else(|| setup.config.effective_tools(!setup.agents.is_empty()));
+        tools = Some(narrow_tools(&role, &call.task_tools)?);
+    }
+    let scoped =
+        !(call.task_tools.is_empty() && call.task_skills.is_empty() && call.task_mcp.is_empty());
+    for server in &call.task_mcp {
+        crate::context::server_exists(ws, server)?;
+    }
     let backend_name = agent.and_then(|a| a.backend.clone());
     let backend = setup.backend(backend_name.as_deref())?;
     let compaction = match (call.compaction, agent) {
@@ -46,6 +80,12 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         Some(a) if !a.prompt.is_empty() => format!("{}\n\n{}", a.prompt, call.prompt),
         _ => call.prompt.clone(),
     };
+    // The skills a task lists ride in the prompt, not left lazy.
+    for skill in &call.task_skills {
+        let name = format!("skill:{skill}");
+        let text = crate::context::load(ws, &name)?;
+        prompt.push_str(&format!("\n\n{}", crate::context::wrap(&name, &text)));
+    }
     // A task's call: owner notes not yet delivered ride in the prompt, and its thread is offered
     // as a lazy context item while the call lasts.
     let task_id = call
@@ -62,20 +102,29 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         ));
         thread::dispatching(ws, id)
     });
-    let req = setup.turn(
+    let mut req = setup.turn(
         ws,
         &prompt,
         Overrides {
             model: model.as_deref(),
             tools: tools.as_deref(),
             extra_allow: &call.extra_allow,
-            enabled_mcp: &[],
+            enabled_mcp: &call.task_mcp,
             resume: call.resume.as_deref(),
             meta: call.meta,
             backend: backend_name.as_deref(),
             compaction,
         },
     );
+    // The dispatch record gets what the call really runs with.
+    // Subagent definitions are dead weight for a task that did not keep the Agent tool.
+    if !call.task_tools.is_empty() && !req.spec.tools.iter().any(|t| t == "Agent") {
+        req.spec.agents.clear();
+    }
+    req.spec.meta.tools = req.spec.tools.clone();
+    req.spec.meta.skills = call.task_skills.clone();
+    req.spec.meta.mcp = call.task_mcp.clone();
+    req.spec.meta.scoped = scoped;
     preflight(backend.as_ref(), &req.spec)?;
     let result = run_with_mcp(ws, setup, backend.as_ref(), &req, |e| {
         if let Some(id) = task_id {
@@ -187,5 +236,29 @@ fn run_learning(
 fn note_available(model: &str, out: &TurnOutcome) {
     if out.done.is_some() && crate::catalogue::availability(model) != Some(true) {
         crate::catalogue::mark(model, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::narrow_tools;
+
+    fn v(s: &str) -> Vec<String> {
+        s.split(',')
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn narrowing_keeps_the_role_order_and_never_widens() {
+        let role = v("Read,Edit,Write,Bash");
+        assert_eq!(narrow_tools(&role, &v("")).unwrap(), role);
+        assert_eq!(
+            narrow_tools(&role, &v("Edit,Read,Glob")).unwrap(),
+            v("Read,Edit")
+        );
+        assert!(narrow_tools(&role, &v("Glob")).is_err());
+        assert!(narrow_tools(&[], &v("Read")).is_err());
     }
 }

@@ -73,6 +73,10 @@ const PREFACE: &str = "Load an item with `harness ctx load <name>` when the task
 
 /// Environment variable naming the session a `harness` command runs under (set by the backend).
 pub const SESSION_ENV: &str = "HARNESS_SESSION";
+/// The task a call serves, and (only when the task lists tools, skills or servers) the
+/// comma-separated `skill:x`/`mcp:y` items it lists. Set by the backend for task calls.
+pub const TASK_ENV: &str = "HARNESS_TASK";
+pub const LISTED_ENV: &str = "HARNESS_LISTED";
 
 /// A fresh random (version 4) UUID for a new session.
 pub fn new_session_id() -> String {
@@ -348,12 +352,22 @@ pub fn wrap(name: &str, content: &str) -> String {
 /// Append a record of a load to `runs/context.jsonl`.
 pub fn record_load(ws: &Workspace, item: &str, bytes: usize) -> Result<()> {
     std::fs::create_dir_all(ws.runs_dir())?;
-    let record = json!({
+    let mut record = json!({
         "ts": now_iso(),
         "session_id": std::env::var(SESSION_ENV).unwrap_or_default(),
         "item": item,
         "bytes": bytes,
     });
+    if let Ok(task) = std::env::var(TASK_ENV) {
+        record["task"] = json!(task);
+        // Only skills and servers are scoped; other items (design guides, rules) are not.
+        let scoped_kind = item.starts_with("skill:") || item.starts_with("mcp:");
+        if let (true, Ok(listed)) = (scoped_kind, std::env::var(LISTED_ENV)) {
+            if !listed.split(',').any(|l| l == item) {
+                record["unlisted"] = json!(true);
+            }
+        }
+    }
     let path = ws.context_log_path();
     let mut file = std::fs::OpenOptions::new()
         .create(true)

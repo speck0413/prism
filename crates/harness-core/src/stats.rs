@@ -159,6 +159,9 @@ mod tests {
             guard_tripped: None,
             prompt: None,
             escalated_from: None,
+            tools: vec![],
+            skills: vec![],
+            mcp: vec![],
         }
     }
 
