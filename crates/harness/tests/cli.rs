@@ -35,6 +35,7 @@ n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"; printf '%s\0' "$@" > "$D/rawargv.$n"; shift; set -- -p "$prompt" "$@"
 printf '%s\0' "$@" > "$D/argv.$n"
+echo "window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW off=$DISABLE_AUTO_COMPACT" > "$D/cenv.$n"
 sid="sess-$n"
 if [ -f "$D/honor-sid" ]; then prev=""; for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done; fi
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
@@ -176,6 +177,45 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}],"
 echo '{"type":"result","session_id":"c1","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":9000,"output_tokens":3},"result":"done"}'
 "#;
 
+/// A fake claude for `harness context`. The overhead probe (prompt "ok", not the fingerprint's
+/// system prompt) logs `model=<m>` to `t/probes.log` and reports `t/overhead` input tokens (or an
+/// error when `t/probe-fail` exists). Any other call replays the stream in `t/stream`.
+const CTX_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then cat "$D/version" 2>/dev/null || echo "9.9.9 (fake)"; exit 0; fi
+prompt=$(cat); shift
+model=""; sys=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--model" ] && model="$a"
+  [ "$prev" = "--system-prompt" ] && sys="$a"
+  prev="$a"
+done
+if [ "$prompt" = ok ] && [ "$sys" != "Reply with ok." ]; then
+  echo "model=$model" >> "$D/probes.log"
+  printf '%s\0' "$@" > "$D/probe-argv"
+  if [ -f "$D/probe-fail" ]; then
+    echo '{"type":"result","session_id":"probe","is_error":true,"total_cost_usd":0,"num_turns":0,"duration_ms":1,"usage":{},"result":"boom"}'
+    exit 0
+  fi
+  total=$(cat "$D/overhead" 2>/dev/null || echo 9000)
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"'$model'","tools":["Read"],"mcp_servers":[]}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4}}}'
+  echo '{"type":"result","session_id":"probe","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4},"result":"ok"}'
+  exit 0
+fi
+cat "$D/stream"
+"#;
+
+/// An MCP server that answers `initialize` and `tools/list` (two tools) over stdio.
+const MCP_FAKE: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fs","version":"1"}}}';;
+    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read","description":"Read a file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"write","description":"Write a file","inputSchema":{"type":"object"}}]}}';;
+  esac
+done
+"#;
+
 /// A fake claude for the canary: a live session that counts the characters it was sent (4 per
 /// token) and reports that as its context. Above `t/fail-above` tokens it breaks the canary named
 /// in `t/fail-canary` (a: no "George,", b: says "very", c: forgets the codename) on the question
@@ -246,6 +286,7 @@ impl Env {
             ("fake-guard", GUARD_FAKE),
             ("fake-compact", COMPACT_FAKE),
             ("fake-canary", CANARY_FAKE),
+            ("fake-ctx", CTX_FAKE),
         ] {
             let script = env.path(name);
             let text = text.replacen('\n', &format!("\n{PROBE_SNIPPET}\n"), 1);
@@ -581,6 +622,23 @@ fn dispatch_records_sum_model_usage_over_all_iterations_and_models() {
 }
 
 #[test]
+fn a_one_shot_call_with_two_results_writes_one_record_with_the_full_totals() {
+    let env = Env::new();
+    env.init_plain();
+    std::fs::write(env.path("t/fixture"), "two_results.jsonl").unwrap();
+    env.ok(&["ask", "go"]);
+    let log = env.ws_file(".harness/runs/dispatches.jsonl");
+    assert_eq!(log.lines().count(), 1, "{log}");
+    let rec: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(rec["session_id"], "2res-session");
+    assert!((rec["cost_usd"].as_f64().unwrap() - 0.0027).abs() < 1e-9);
+    assert_eq!(rec["input_tokens"], 18);
+    assert_eq!(rec["tool_counts"]["Agent"], 1);
+    assert_eq!(rec["tool_counts"]["Bash"], 3);
+    assert_eq!(rec["permission_denials"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn cd_is_allowed_by_default_and_doctor_prints_the_allow_list() {
     let env = Env::new();
     env.init_plain();
@@ -591,6 +649,44 @@ fn cd_is_allowed_by_default_and_doctor_prints_the_allow_list() {
     assert!(allow.contains("Bash(harness ctx load:*)"), "{doctor}");
     env.ok(&["ask", "hi"]);
     assert!(env.argv().contains(&"Bash(cd:*)".to_string()));
+}
+
+#[test]
+fn read_only_search_commands_are_allowed_by_default_and_nothing_that_writes() {
+    let env = Env::new();
+    env.init_plain();
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let start = argv.iter().position(|a| a == "--allowedTools").unwrap() + 1;
+    let allowed: Vec<&String> = argv[start..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .collect();
+    for rule in [
+        "Bash(grep:*)",
+        "Bash(find:*)",
+        "Bash(cat:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(pwd:*)",
+        "Bash(echo:*)",
+        "Bash(sed -n:*)",
+    ] {
+        assert!(
+            allowed.iter().any(|a| *a == rule),
+            "{rule} missing: {allowed:?}"
+        );
+    }
+    for bad in [
+        "Bash(sed:*)",
+        "Bash(rm:*)",
+        "Bash(mv:*)",
+        "Bash(cp:*)",
+        "Bash(tee:*)",
+    ] {
+        assert!(!allowed.iter().any(|a| *a == bad), "{bad} allowed");
+    }
 }
 
 /// True while the process exists and is not a zombie. Spins (no sleeping) for a moment, because
@@ -3456,9 +3552,9 @@ fn compaction_auto_follows_the_price_tier_scaled_by_the_probe_ratio() {
     // Tier 100000 minus the 15 % margin is 85000; uncalibrated, scaled by 40000/65000.
     env.ok(&["ask", "--model", "haiku", "hi"]);
     assert_eq!(compaction_env_of(&env), "window=52307 off=");
-    // A model with no price tier keeps Claude's default.
+    // A model with no price tier compacts at default_window (200000), scaled the same way.
     env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window= off=");
+    assert_eq!(compaction_env_of(&env), "window=123076 off=");
 }
 
 #[test]
@@ -3523,7 +3619,10 @@ fn models_and_doctor_show_the_effective_compaction_and_its_source() {
         "{models}"
     );
     let sonnet = models.lines().find(|l| l.starts_with("sonnet")).unwrap();
-    assert!(sonnet.contains("compaction: default"), "{models}");
+    assert!(
+        sonnet.contains("compaction: 123076") && sonnet.contains("default_window 200000"),
+        "{models}"
+    );
     append_config(&env, "[compaction.haiku]\nwindow = 90000");
     let models = env.ok(&["models"]);
     let haiku = models.lines().find(|l| l.starts_with("haiku")).unwrap();
@@ -3531,8 +3630,476 @@ fn models_and_doctor_show_the_effective_compaction_and_its_source() {
         haiku.contains("compaction: 90000") && haiku.contains("config [compaction.haiku]"),
         "{models}"
     );
+    put_frontmatter(
+        &env.workspace().join(".harness/agents/tdd-red.md"),
+        "compaction: 30000",
+    );
     let doctor = env.ok(&["doctor"]);
     assert!(doctor.contains("compaction: "), "{doctor}");
+    assert!(
+        doctor.contains("compaction override: agent tdd-red = 30000"),
+        "{doctor}"
+    );
+}
+
+fn canary_report(env: &Env, model: &str, rows: &[(u64, usize, usize)]) {
+    // (size, tries_run, passed); the saved shape of `harness canary`.
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(size, run, passed)| {
+            serde_json::json!({"size": size, "actual": size, "tries_run": run, "george": passed,
+                "very": passed, "codename": passed, "passed": passed})
+        })
+        .collect();
+    let dir = env.path("cache/harness/canary");
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = serde_json::json!({"model": model, "ts": "t", "step": 25000, "tries": 1,
+        "max": 400000, "rows": rows});
+    std::fs::write(dir.join(format!("{model}.json")), report.to_string()).unwrap();
+}
+
+#[test]
+fn a_measured_canary_failure_lowers_auto_below_the_default_window() {
+    let env = compact_env();
+    // Passes at 50000 and 77000, fails at 100000: the largest pass below it, rounded down to
+    // the 25000 step, is 75000, which is under the 200000 default.
+    canary_report(
+        &env,
+        "claude-sonnet-9-1",
+        &[(50_000, 1, 1), (77_000, 1, 1), (100_000, 1, 0)],
+    );
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=46153 off=");
+    let models = env.ok(&["models"]);
+    let sonnet = models.lines().find(|l| l.starts_with("sonnet")).unwrap();
+    assert!(
+        sonnet.contains("canary") && sonnet.contains("75000"),
+        "{models}"
+    );
+}
+
+#[test]
+fn a_canary_failure_above_the_default_window_changes_nothing() {
+    let env = compact_env();
+    canary_report(
+        &env,
+        "claude-sonnet-9-1",
+        &[(300_000, 1, 1), (400_000, 1, 0)],
+    );
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=123076 off=");
+}
+
+#[test]
+fn default_window_is_configurable_and_a_family_entry_beats_it() {
+    let env = compact_env();
+    append_config(&env, "[compaction]\ndefault_window = 100000");
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=61538 off=");
+    append_config(&env, "[compaction.sonnet]\nwindow = 33000");
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=33000 off=");
+}
+
+fn put_frontmatter(path: &Path, line: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let text = text.replacen("---\n", &format!("---\n{line}\n"), 1);
+    std::fs::write(path, text).unwrap();
+}
+
+fn cenv(env: &Env, n: u32) -> String {
+    env.read(&format!("t/cenv.{n}")).trim().to_string()
+}
+
+#[test]
+fn compaction_precedence_is_task_then_agent_then_config_then_default() {
+    let env = Env::flow("test -f built");
+    let agents = env.workspace().join(".harness/agents");
+    put_frontmatter(&agents.join("tdd-red.md"), "compaction: 30000");
+    append_config(&env, "[compaction.sonnet]\nwindow = 44000");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    // red: agent frontmatter; green and red-team: the config entry for the family.
+    assert_eq!(cenv(&env, 1), "window=30000 off=");
+    assert_eq!(cenv(&env, 2), "window=44000 off=");
+    assert_eq!(cenv(&env, 3), "window=44000 off=");
+
+    // A task's own setting beats the agent's and the config's.
+    let env = Env::flow("test -f built");
+    put_frontmatter(
+        &env.workspace().join(".harness/agents/tdd-red.md"),
+        "compaction: 30000",
+    );
+    env.ok(&["task", "add", "Login"]);
+    let task = std::fs::read_dir(env.workspace().join(".harness/tasks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    put_frontmatter(&task, "compaction: off");
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    for n in 1..=3 {
+        assert_eq!(cenv(&env, n), "window= off=1", "call {n}");
+    }
+    // The setting survives the task file being rewritten with its history.
+    assert!(std::fs::read_to_string(&task)
+        .unwrap()
+        .contains("compaction: off"));
+
+    // No override anywhere: the default window.
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(cenv(&env, 1), "window=123076 off=");
+}
+
+#[test]
+fn an_invalid_task_or_agent_compaction_setting_is_an_error_not_a_guess() {
+    let env = Env::flow("true");
+    put_frontmatter(
+        &env.workspace().join(".harness/agents/tdd-red.md"),
+        "compaction: sometimes",
+    );
+    env.ok(&["task", "add", "Login"]);
+    let out = env.harness(&["flow", "run", "1"]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        all.contains("compaction") && all.contains("sometimes"),
+        "{all}"
+    );
+    assert_eq!(env.calls(), 0);
+}
+
+// ---- context breakdown ----
+
+const CTX_INIT: &str = r#"{"type":"system","subtype":"init","session_id":"SID","model":"claude-haiku-9-1","tools":["Read","Edit","Write","Bash"],"mcp_servers":[{"name":"fs","status":"connected"}]}"#;
+
+fn ctx_assistant(input: u64, read: u64, created: u64) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":{input},"output_tokens":5,"cache_read_input_tokens":{read},"cache_creation_input_tokens":{created}}}}}}}"#
+    )
+}
+
+const CTX_RESULT: &str = r#"{"type":"result","session_id":"SID","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1},"result":"hi"}"#;
+
+/// A workspace on the context fake with the tier catalogue (haiku has a 200000 window).
+fn ctx_env() -> Env {
+    let mut env = Env::new();
+    env.bin = "fake-ctx";
+    env.catalogue(TIER_CATALOGUE);
+    env.init_plain();
+    env.seed_fingerprint();
+    env
+}
+
+/// Run `ask` on a session `sid` whose stream ends at `total` context tokens, with `extra` lines
+/// (a compact_boundary, say) before the last assistant message.
+fn ctx_session(env: &Env, sid: &str, total: u64, extra: &[&str]) {
+    let mut lines = vec![CTX_INIT.to_string()];
+    lines.extend(extra.iter().map(|l| l.to_string()));
+    lines.push(ctx_assistant(100, total - 1000, 900));
+    lines.push(CTX_RESULT.to_string());
+    let text = lines.join("\n").replace("SID", sid);
+    std::fs::write(env.path("t/stream"), text + "\n").unwrap();
+    env.ok(&["ask", "hi"]);
+}
+
+fn ctx_json(env: &Env, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec!["context", "--json"];
+    args.extend_from_slice(extra);
+    serde_json::from_str(&env.ok(&args)).unwrap()
+}
+
+fn category(v: &serde_json::Value, key: &str) -> serde_json::Value {
+    v["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == key)
+        .unwrap_or_else(|| panic!("no category {key}: {v}"))
+        .clone()
+}
+
+fn probes(env: &Env) -> usize {
+    env.read("t/probes.log").lines().count()
+}
+
+#[test]
+fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
+    let env = ctx_env();
+    std::fs::write(env.path("t/overhead"), "4000").unwrap();
+    ctx_session(&env, "ctx1", 6000, &[]);
+    let v = ctx_json(&env, &[]);
+    assert_eq!(v["session_id"], "ctx1");
+    assert_eq!(v["model"], "claude-haiku-9-1");
+    assert_eq!(v["total"]["tokens"], 6000);
+    assert_eq!(v["total"]["limit"], 200000);
+    assert_eq!(v["total"]["percent"], 3.0);
+    assert_eq!(v["total"]["exact"], true);
+    // The probe saw 4000 tokens; the user message "ok" is one of them.
+    assert_eq!(v["overhead"]["tokens"], 3999);
+    assert_eq!(v["overhead"]["measured"], true);
+    assert_eq!(v["overhead"]["probe_model"], "claude-haiku-9-1");
+    assert_eq!(category(&v, "messages")["tokens"], 6000 - 3999);
+    assert_eq!(category(&v, "messages")["exact"], false);
+    assert_eq!(category(&v, "free_space")["tokens"], 194000);
+    assert_eq!(category(&v, "free_space")["exact"], true);
+    // System prompt, manifest, memory, tools and MCP together are exactly the overhead.
+    let part = |k: &str| category(&v, k)["tokens"].as_u64().unwrap_or(0);
+    let overhead = part("system_prompt")
+        + part("skills")
+        + part("memory")
+        + part("system_tools")
+        + part("mcp_tools");
+    assert_eq!(overhead, 3999, "{v}");
+    assert!(part("system_prompt") > 0);
+    // The server in the stream is not in mcp.json, so its tools cannot be listed.
+    assert!(category(&v, "mcp_tools")["tokens"].is_null());
+    // Haiku has a price tier: 100000 minus 15 % is 85000, 115000 below the window.
+    assert_eq!(v["auto_compact"]["setting"], "52307");
+    assert_eq!(v["auto_compact"]["trigger"], 85000);
+    assert_eq!(v["auto_compact"]["buffer"], 115000);
+    assert!(v["auto_compact"]["source"]
+        .as_str()
+        .unwrap()
+        .contains("tier 100000"));
+    assert!(v["last_compaction"].is_null());
+
+    let text = env.ok(&["context"]);
+    assert!(
+        text.contains("6000 / 200000") && text.contains("3.0%"),
+        "{text}"
+    );
+    assert!(text.contains("Messages") && text.contains("≈"), "{text}");
+    assert!(
+        text.contains("Free space") && text.contains("Auto-compact"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_overhead_probe_is_cached_by_cli_version_tools_mcp_and_system_prompt() {
+    let env = ctx_env();
+    ctx_session(&env, "ctx1", 6000, &[]);
+    ctx_json(&env, &[]);
+    assert_eq!(probes(&env), 1);
+    let log = env.read("t/probes.log");
+    assert!(log.contains("model=claude-haiku-9-1"), "{log}");
+    ctx_json(&env, &[]);
+    assert_eq!(probes(&env), 1, "same configuration: no new probe");
+    let v = ctx_json(&env, &[]);
+    assert_eq!(v["overhead"]["cached"], true);
+
+    // A different system prompt measures again.
+    let prompt = env.workspace().join(".harness/prompts/system.md");
+    let text = std::fs::read_to_string(&prompt).unwrap();
+    std::fs::write(&prompt, format!("{text}\nAn extra rule.\n")).unwrap();
+    ctx_json(&env, &[]);
+    assert_eq!(probes(&env), 2);
+    // So does a new CLI version.
+    std::fs::write(env.path("t/version"), "9.9.10 (fake)").unwrap();
+    ctx_json(&env, &[]);
+    assert_eq!(probes(&env), 3);
+    // And a different tool set.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace(
+            "tools = [\"Read\", \"Edit\", \"Write\", \"Bash\"]",
+            "tools = [\"Read\"]",
+        ),
+    )
+    .unwrap();
+    ctx_json(&env, &[]);
+    assert_eq!(probes(&env), 4);
+    // The probe ran with the session's real flags: strict MCP, the allow list, the tool set.
+    let argv = env.call_at("t/probe-argv");
+    assert_eq!(flag_of(&argv, "--tools"), "Read");
+    assert!(argv.contains(&"--strict-mcp-config".to_string()));
+    assert!(argv.contains(&"Bash(grep:*)".to_string()));
+}
+
+#[test]
+fn a_session_with_a_compaction_reports_it_and_the_latest_session_is_the_default() {
+    let env = ctx_env();
+    ctx_session(&env, "old1", 9000, &[]);
+    let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":150000,"post_tokens":9000,"duration_ms":11600}}"#;
+    ctx_session(&env, "new1", 12000, &[boundary]);
+    let v = ctx_json(&env, &[]);
+    assert_eq!(v["session_id"], "new1");
+    assert_eq!(v["total"]["tokens"], 12000);
+    assert_eq!(v["last_compaction"]["pre_tokens"], 150000);
+    assert_eq!(v["last_compaction"]["post_tokens"], 9000);
+    assert_eq!(v["last_compaction"]["trigger"], "auto");
+    assert!(!v["last_compaction"]["ts"].as_str().unwrap().is_empty());
+    let text = env.ok(&["context"]);
+    assert!(text.contains("150000") && text.contains("9000"), "{text}");
+    // The older session is still there, without a compaction.
+    let old = ctx_json(&env, &["--session", "old1"]);
+    assert_eq!(old["session_id"], "old1");
+    assert_eq!(old["total"]["tokens"], 9000);
+    assert!(old["last_compaction"].is_null());
+    let bad = env.harness(&["context", "--session", "nope"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn subagent_messages_do_not_count_as_the_sessions_context() {
+    let env = ctx_env();
+    let sub = ctx_assistant(1, 1, 1).replace(
+        r#"{"type":"assistant","#,
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_1","#,
+    );
+    // The subagent's message comes last, but the main thread's is the one that counts.
+    let lines = [
+        CTX_INIT.replace("SID", "sub1"),
+        ctx_assistant(100, 5000, 900),
+        sub,
+        CTX_RESULT.replace("SID", "sub1"),
+    ];
+    std::fs::write(env.path("t/stream"), lines.join("\n") + "\n").unwrap();
+    env.ok(&["ask", "hi"]);
+    assert_eq!(ctx_json(&env, &[])["total"]["tokens"], 6000);
+}
+
+#[test]
+fn loaded_items_memory_and_mcp_tools_are_itemised() {
+    let env = ctx_env();
+    std::fs::write(env.path("t/overhead"), "5000").unwrap();
+    env.ok(&["remember", "use tabs"]);
+    env.ok(&["remember", "ship on fridays"]);
+    let server = env.path("fs-server.sh");
+    std::fs::write(&server, MCP_FAKE).unwrap();
+    make_executable(&server);
+    std::fs::write(
+        env.workspace().join(".harness/mcp.json"),
+        serde_json::json!({"mcpServers": {"fs": {"command": server.display().to_string(), "args": []}}})
+            .to_string(),
+    )
+    .unwrap();
+    ctx_session(&env, "ctx1", 20000, &[]);
+    std::fs::write(
+        env.workspace().join(".harness/runs/context.jsonl"),
+        concat!(
+            "{\"ts\":\"t\",\"session_id\":\"ctx1\",\"item\":\"skill:review\",\"bytes\":4000}\n",
+            "{\"ts\":\"t\",\"session_id\":\"other\",\"item\":\"design:ui\",\"bytes\":99999}\n"
+        ),
+    )
+    .unwrap();
+    let v = ctx_json(&env, &[]);
+    assert_eq!(v["memory_lines"], 2);
+    assert!(category(&v, "memory")["tokens"].as_u64().unwrap() > 0);
+    assert_eq!(category(&v, "memory")["exact"], false);
+    let loaded = v["loaded_context"].as_array().unwrap();
+    assert_eq!(loaded.len(), 1, "only this session's loads");
+    assert_eq!(loaded[0]["item"], "skill:review");
+    assert_eq!(loaded[0]["bytes"], 4000);
+    assert_eq!(loaded[0]["tokens"], 1000);
+    assert_eq!(category(&v, "loaded_context")["tokens"], 1000);
+    // Messages = total - overhead - the loaded items that sit inside them.
+    assert_eq!(category(&v, "messages")["tokens"], 20000 - 4999 - 1000);
+    // The server's tools were listed over stdio and sized by chars/4.
+    let servers = v["mcp_servers"].as_array().unwrap();
+    assert_eq!(servers[0]["name"], "fs");
+    assert_eq!(servers[0]["tools"], 2);
+    let tokens = servers[0]["tokens"].as_u64().unwrap();
+    assert!(tokens > 10, "{v}");
+    assert_eq!(category(&v, "mcp_tools")["tokens"], tokens);
+    assert_eq!(category(&v, "mcp_tools")["exact"], false);
+    // The probe attached the same server, so its schemas are inside the measured overhead.
+    assert!(env
+        .call_at("t/probe-argv")
+        .contains(&"--mcp-config".to_string()));
+    let part = |k: &str| category(&v, k)["tokens"].as_u64().unwrap_or(0);
+    assert_eq!(
+        part("system_prompt")
+            + part("skills")
+            + part("memory")
+            + part("system_tools")
+            + part("mcp_tools"),
+        4999
+    );
+}
+
+#[test]
+fn a_failed_probe_still_gives_a_breakdown_with_estimates() {
+    let env = ctx_env();
+    std::fs::write(env.path("t/probe-fail"), "").unwrap();
+    ctx_session(&env, "ctx1", 6000, &[]);
+    let v = ctx_json(&env, &[]);
+    assert_eq!(v["overhead"]["measured"], false);
+    assert!(category(&v, "system_tools")["tokens"].is_null());
+    assert!(category(&v, "system_prompt")["tokens"].as_u64().unwrap() > 0);
+    assert_eq!(category(&v, "system_prompt")["exact"], false);
+    assert_eq!(v["total"]["tokens"], 6000);
+}
+
+#[test]
+fn context_json_has_a_stable_shape() {
+    let env = ctx_env();
+    ctx_session(&env, "ctx1", 6000, &[]);
+    ctx_json(&env, &[]); // measures and caches the overhead
+    let v = ctx_json(&env, &[]);
+    let keys =
+        |x: &serde_json::Value| -> Vec<String> { x.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(
+        keys(&v),
+        [
+            "auto_compact",
+            "categories",
+            "last_compaction",
+            "limit",
+            "loaded_context",
+            "mcp_servers",
+            "memory_lines",
+            "model",
+            "overhead",
+            "session_id",
+            "total"
+        ]
+    );
+    assert_eq!(keys(&v["total"]), ["exact", "limit", "percent", "tokens"]);
+    assert_eq!(
+        keys(&v["auto_compact"]),
+        ["buffer", "setting", "source", "trigger", "window"]
+    );
+    assert_eq!(
+        keys(&v["overhead"]),
+        ["cached", "cli_version", "measured", "probe_model", "tokens"]
+    );
+    let order: Vec<&str> = v["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "messages",
+            "system_tools",
+            "mcp_tools",
+            "system_prompt",
+            "skills",
+            "memory",
+            "loaded_context",
+            "free_space"
+        ]
+    );
+    for c in v["categories"].as_array().unwrap() {
+        assert_eq!(keys(c), ["exact", "key", "label", "percent", "tokens"]);
+    }
+    // The same input gives the same output.
+    assert_eq!(ctx_json(&env, &[]), v);
 }
 
 // ---- canary ----

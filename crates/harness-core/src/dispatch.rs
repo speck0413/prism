@@ -17,6 +17,9 @@ pub struct Call {
     pub resume: Option<String>,
     pub extra_allow: Vec<String>,
     pub meta: Meta,
+    /// A task's compaction setting (`compaction:` frontmatter, with the task named in the
+    /// source); beats the agent's.
+    pub compaction: Option<crate::compaction::Override>,
 }
 
 /// Run the call to completion; the dispatch is recorded by the engine. A backend that lacks a
@@ -27,6 +30,15 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let tools = agent.and_then(|a| a.tools.clone());
     let backend_name = agent.and_then(|a| a.backend.clone());
     let backend = setup.backend(backend_name.as_deref())?;
+    let compaction = match (call.compaction, agent) {
+        (Some(o), _) => Some(o),
+        (None, Some(a)) => a
+            .compaction
+            .as_deref()
+            .map(|c| crate::compaction::Override::parse(c, format!("agent {} frontmatter", a.name)))
+            .transpose()?,
+        (None, None) => None,
+    };
     // The role's text is added here and nowhere else.
     let prompt = match agent {
         Some(a) if !a.prompt.is_empty() => format!("{}\n\n{}", a.prompt, call.prompt),
@@ -43,6 +55,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
             resume: call.resume.as_deref(),
             meta: call.meta,
             backend: backend_name.as_deref(),
+            compaction,
         },
     );
     preflight(backend.as_ref(), &req.spec)?;

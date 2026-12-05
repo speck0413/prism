@@ -93,6 +93,8 @@ pub struct CallSpec {
     pub hook_exe: Option<PathBuf>,
     /// Auto-compaction asked of the backend (only set when it has `compaction_window`).
     pub compaction: crate::compaction::Compaction,
+    /// The task's or agent's own compaction setting, kept so a model fallback resolves it again.
+    pub compaction_over: Option<crate::compaction::Override>,
     /// Runaway-guard limits; the engine enforces them and the backend passes on what it can.
     pub guard: crate::guard::GuardConfig,
 }
@@ -146,6 +148,13 @@ pub trait Backend: Send + Sync {
     /// `fingerprint`), so a change in any of their definitions shows up.
     fn probe(&self, model: &str, tools: &[String]) -> Probe {
         let _ = (model, tools);
+        Probe::Unsupported
+    }
+    /// One call with `spec`'s real flags and the prompt "ok", to measure what the backend sends
+    /// before the user's words (system prompt, tool definitions, MCP schemas). The result's
+    /// `input_total` is the whole input of that call.
+    fn overhead_probe(&self, spec: &CallSpec) -> Probe {
+        let _ = spec;
         Probe::Unsupported
     }
     /// Parser for the lines of this backend's raw transcripts (the advisor reads them).

@@ -288,6 +288,7 @@ mod tests {
                 ext: crate::ext::Extensions::none(),
                 hook_exe: None,
                 compaction: Default::default(),
+                compaction_over: None,
                 guard: Default::default(),
             },
         }

@@ -11,24 +11,44 @@ pub const SYSTEM: &str = "Reply with ok.";
 
 /// Run the probe with `binary` on `model` from `cwd`.
 pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::Path) -> Probe {
+    let argv: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        model,
+        "--system-prompt",
+        SYSTEM,
+        "--tools",
+        &tools.join(","),
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ]
+    .map(String::from)
+    .to_vec();
+    let env = [(
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string(),
+        "1".to_string(),
+    )];
+    run_argv(binary, &argv, &env, "ok", cwd)
+}
+
+/// Run one call with exactly `argv` and `env`, `prompt` on stdin, from `cwd`, and report the
+/// input tokens of its result.
+pub(super) fn run_argv(
+    binary: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    prompt: &str,
+    cwd: &std::path::Path,
+) -> Probe {
     let _ = std::fs::create_dir_all(cwd);
     let child = Command::new(binary)
-        .args(["-p", "--output-format", "stream-json", "--verbose"])
-        .args([
-            "--model",
-            model,
-            "--system-prompt",
-            SYSTEM,
-            "--tools",
-            &tools.join(","),
-        ])
-        .args([
-            "--setting-sources",
-            "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-        ])
-        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .args(argv)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -36,7 +56,7 @@ pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::
         .spawn();
     let out = child.and_then(|mut c| {
         if let Some(mut stdin) = c.stdin.take() {
-            let _ = std::io::Write::write_all(&mut stdin, b"ok");
+            let _ = std::io::Write::write_all(&mut stdin, prompt.as_bytes());
         }
         c.wait_with_output()
     });

@@ -41,6 +41,8 @@ pub struct Overrides<'a> {
     pub meta: Meta,
     /// Beats `backend` in `harness.toml`.
     pub backend: Option<&'a str>,
+    /// A task's or agent's compaction setting; beats the config.
+    pub compaction: Option<compaction::Override>,
 }
 
 impl Setup {
@@ -107,7 +109,11 @@ impl Setup {
         retry.spec.model = next.id;
         retry.spec.family = next.family;
         retry.spec.compaction = self
-            .compaction_for(&retry.spec.backend, &retry.spec.model)
+            .compaction_with(
+                &retry.spec.backend,
+                &retry.spec.model,
+                retry.spec.compaction_over.as_ref(),
+            )
             .compaction;
         Some(retry)
     }
@@ -151,9 +157,10 @@ impl Setup {
             ext: self.ext.clone(),
             hook_exe: None,
             compaction: Default::default(),
+            compaction_over: o.compaction,
             guard: self.config.guard.clone(),
         };
-        spec.compaction = self.compaction_for(&spec.backend, &spec.model).compaction;
+        spec.compaction = self.compaction_of(&spec).compaction;
         self.attach_mcp(ws, &mut spec, o.enabled_mcp);
         spec
     }
@@ -161,6 +168,21 @@ impl Setup {
     /// The compaction setting for `model` on `backend` and where it came from. `Default` when the
     /// backend cannot set a window.
     pub fn compaction_for(&self, backend: &str, model: &str) -> compaction::Effective {
+        self.compaction_with(backend, model, None)
+    }
+
+    /// [`Self::compaction_for`] for a call, with its own override.
+    pub fn compaction_of(&self, spec: &CallSpec) -> compaction::Effective {
+        self.compaction_with(&spec.backend, &spec.model, spec.compaction_over.as_ref())
+    }
+
+    /// The compaction setting with an optional task or agent override.
+    pub fn compaction_with(
+        &self,
+        backend: &str,
+        model: &str,
+        over: Option<&compaction::Override>,
+    ) -> compaction::Effective {
         let can = self
             .backend(Some(backend))
             .is_ok_and(|b| b.capabilities().compaction_window);
@@ -168,15 +190,23 @@ impl Setup {
             return compaction::Effective {
                 compaction: compaction::Compaction::Default,
                 source: format!("backend {backend} has no compaction window"),
+                trigger: None,
             };
         }
         let entry = backend::provider_of(&self.config, backend)
             .and_then(|p| self.models.catalogue().find(p, model));
+        let canary = crate::canary::load(model)
+            .ok()
+            .and_then(|r| compaction::canary_limit(&r));
         compaction::effective(
             &self.config.compaction,
             model,
-            entry,
-            &compaction::points(model),
+            &compaction::Inputs {
+                entry,
+                points: &compaction::points(model),
+                over,
+                canary,
+            },
         )
     }
 
@@ -251,7 +281,7 @@ impl Setup {
         if turn.model != spec.model {
             let r = self.resolve_model(&spec.backend, &turn.model);
             (spec.model, spec.family) = (r.id, r.family);
-            spec.compaction = self.compaction_for(&spec.backend, &spec.model).compaction;
+            spec.compaction = self.compaction_of(&spec).compaction;
         }
         spec.tools = turn.tools;
         TurnRequest {

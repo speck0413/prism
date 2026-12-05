@@ -131,6 +131,14 @@ pub fn doctor() -> Result<()> {
             .describe(),
         req.spec.model
     );
+    for agent in agents::list(&ws)? {
+        if let Some(c) = &agent.compaction {
+            println!(
+                "compaction override: agent {} = {c} (agent frontmatter)",
+                agent.name
+            );
+        }
+    }
     let g = &setup.config.guard;
     println!(
         "guard: budget ${} turns {} wall {} min repeat {} (0 = off)",
@@ -1061,6 +1069,28 @@ pub fn fingerprint_run() -> Result<()> {
     match drift {
         Some(d) => println!("{}", d.message()),
         None => println!("no earlier version to compare with"),
+    }
+    Ok(())
+}
+
+/// `context`: the breakdown of a session's context window.
+pub fn context(session: Option<String>, json: bool) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    let b = harness_core::context::breakdown(
+        &ws,
+        &setup,
+        backend.as_ref(),
+        &harness_core::context::BreakdownOptions {
+            session,
+            probe: true,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&b)?);
+    } else {
+        print!("{}", harness_core::breakdown::render(&b));
     }
     Ok(())
 }

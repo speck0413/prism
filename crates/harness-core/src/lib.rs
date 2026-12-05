@@ -4,6 +4,7 @@
 pub mod advisor;
 pub mod agents;
 pub mod backend;
+pub mod breakdown;
 pub mod canary;
 pub mod catalogue;
 pub mod claude;

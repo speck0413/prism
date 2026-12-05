@@ -19,6 +19,8 @@ pub struct Task {
     pub workflow: String,
     pub created: String,
     pub updated: String,
+    /// `compaction:` frontmatter, as written (`<tokens>`, `auto` or `off`).
+    pub compaction: Option<String>,
     /// Text above `## History`.
     pub body: String,
     /// Lines under `## History`.
@@ -31,6 +33,9 @@ impl Task {
             "---\nid: {:04}\ntitle: {}\nstate: {}\nworkflow: {}\ncreated: {}\nupdated: {}\n---\n\n",
             self.id, self.title, self.state, self.workflow, self.created, self.updated
         );
+        if let Some(c) = &self.compaction {
+            text = text.replacen("\n---\n", &format!("\ncompaction: {c}\n---\n"), 1);
+        }
         if !self.body.is_empty() {
             text.push_str(&format!("{}\n\n", self.body));
         }
@@ -54,6 +59,7 @@ impl Task {
             workflow: get("workflow")?,
             created: get("created")?,
             updated: get("updated")?,
+            compaction: f.get("compaction").filter(|c| !c.is_empty()).cloned(),
             body: body.trim().to_string(),
             history: history
                 .lines()
@@ -131,6 +137,7 @@ pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Ta
         workflow: workflow.into(),
         created: now.clone(),
         updated: now,
+        compaction: None,
         body: body.trim().to_string(),
         history: Vec::new(),
     };
@@ -182,6 +189,7 @@ mod tests {
             workflow: "tdd".into(),
             created: "c".into(),
             updated: "u".into(),
+            compaction: Some("off".into()),
             body: "line one\n\nline two".into(),
             history: vec!["- t todo -> red: x".into()],
         };

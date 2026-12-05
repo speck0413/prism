@@ -21,6 +21,11 @@ probe reports when an update changes the per-call input, `/reload` and `chat --w
 workspace without a restart, and `harness advise` recommends changes from the recorded runs. See
 `docs/DESIGN.md` (Models, Claude CLI pinning, Reload, Advisor).
 
+Compaction defaults to 200000 tokens for models without a price tier (Haiku keeps its tier rule),
+lowered by a measured canary failure, and overridable per task, agent or model. `harness context`
+shows what fills a session's window, as a panel the TUI and egui can render from `--json`. See
+`docs/DESIGN.md` (Compaction, Context panel).
+
 Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
 tasks, workflows, the flow runner, the planner and the council retrospective.
 
@@ -77,6 +82,8 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   find the context size where instructions slip (costs money)
     harness canary --accept <model>               write the saved recommendation to [compaction.<model>]
     harness fingerprint                           probe input tokens per call; report drift versus the last CLI version
+    harness context [--session ID] [--json]       what fills the context window: exact total, measured overhead (one cheap
+                                                  cached probe), estimated split (≈), auto-compact setting, last compaction
     harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
     harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
 

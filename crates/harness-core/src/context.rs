@@ -9,6 +9,18 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::io::Write;
 
+pub use crate::breakdown::{Breakdown, Options as BreakdownOptions};
+
+/// The context panel's numbers for a session (see [`crate::breakdown`]).
+pub fn breakdown(
+    ws: &Workspace,
+    setup: &crate::setup::Setup,
+    backend: &dyn crate::backend::Backend,
+    opts: &BreakdownOptions,
+) -> Result<Breakdown> {
+    crate::breakdown::breakdown(ws, setup, backend, opts)
+}
+
 /// Files read from the workspace root as `rules:<file>`.
 pub const RULES_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 

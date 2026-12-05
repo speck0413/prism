@@ -14,6 +14,9 @@ use std::path::PathBuf;
 pub const PROBE_SETTING: u64 = 40_000;
 pub const PROBE_TRIGGER: u64 = 65_000;
 
+/// The default for `[compaction] default_window`.
+pub const DEFAULT_WINDOW: u64 = 200_000;
+
 /// What the backend is asked to do for one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Compaction {
@@ -56,6 +59,38 @@ impl<'de> Deserialize<'de> for Window {
     }
 }
 
+impl Window {
+    /// A frontmatter value: tokens, `auto` or `off`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let t = text.trim();
+        if let Ok(n) = t.parse::<u64>() {
+            return Ok(Self::Tokens(n));
+        }
+        match t.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "compaction {t:?}: expected a token count, \"auto\" or \"off\""
+            )),
+        }
+    }
+}
+
+/// A per-task or per-agent setting that beats the config, and where it was written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Override {
+    pub window: Window,
+    /// `task 0001 frontmatter` or `agent tdd-red frontmatter`.
+    pub source: String,
+}
+
+impl Override {
+    pub fn parse(text: &str, source: String) -> anyhow::Result<Self> {
+        let window = Window::parse(text).map_err(|e| anyhow::anyhow!("{source}: {e}"))?;
+        Ok(Self { window, source })
+    }
+}
+
 /// `[compaction.<family-or-id>]`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
 #[serde(default)]
@@ -70,6 +105,9 @@ pub struct CompactionConfig {
     pub default: Window,
     /// "auto" targets the context price tier minus this fraction.
     pub tier_margin: f64,
+    /// "auto" without a price tier (and without a lower canary result) compacts at this many
+    /// tokens: it keeps the context clean and the per-turn cost bounded.
+    pub default_window: u64,
     #[serde(flatten)]
     pub models: BTreeMap<String, Entry>,
 }
@@ -79,6 +117,7 @@ impl Default for CompactionConfig {
         Self {
             default: Window::Auto,
             tier_margin: 0.15,
+            default_window: DEFAULT_WINDOW,
             models: BTreeMap::new(),
         }
     }
@@ -174,6 +213,10 @@ pub fn choose(target: u64, points: &[Point]) -> (u64, Basis) {
 pub struct Effective {
     pub compaction: Compaction,
     pub source: String,
+    /// The context size compaction is meant to fire at (the target "auto" aimed for, else the
+    /// observed or estimated trigger of an explicit window); `None` when it never fires or is
+    /// the CLI's own.
+    pub trigger: Option<u64>,
 }
 
 impl Effective {
@@ -200,46 +243,100 @@ fn entry<'a>(cfg: &'a CompactionConfig, model: &str) -> Option<(&'a str, Entry)>
         .map(|(k, e)| (k.as_str(), *e))
 }
 
-/// Resolve the setting for `model` (a resolved id). `entry` is its catalogue record, `points` its
-/// calibration.
-pub fn effective(
-    cfg: &CompactionConfig,
-    model: &str,
-    entry_of: Option<&Model>,
-    points: &[Point],
-) -> Effective {
-    let (window, place) = match entry(cfg, model) {
-        Some((key, e)) => (e.window, format!("config [compaction.{key}]")),
-        None => (cfg.default, "config [compaction] default".to_string()),
+/// The context size below which the canary measured every session passing: the largest
+/// all-pass size under the first measured failure, rounded down to the report's step. `None`
+/// without a measured failure or without such a size.
+pub fn canary_limit(report: &crate::canary::Report) -> Option<u64> {
+    let first_fail = report
+        .rows
+        .iter()
+        .filter(|r| r.passed < r.tries_run)
+        .map(|r| r.size)
+        .min()?;
+    let best = report
+        .rows
+        .iter()
+        .filter(|r| r.size < first_fail && r.all_pass(report.tries))
+        .map(|r| r.size)
+        .max()?;
+    let step = report.step.max(1);
+    let rounded = best / step * step;
+    (rounded > 0).then_some(rounded)
+}
+
+/// Everything `effective` weighs besides the config.
+#[derive(Debug, Clone, Default)]
+pub struct Inputs<'a> {
+    /// The model's catalogue record.
+    pub entry: Option<&'a Model>,
+    pub points: &'a [Point],
+    /// A task's or agent's own setting.
+    pub over: Option<&'a Override>,
+    /// See [`canary_limit`].
+    pub canary: Option<u64>,
+}
+
+/// What an explicit window of `n` tokens is expected to fire at: the observed trigger of that
+/// setting, else scaled by the best observed ratio (or the probe's 65000/40000).
+fn expected_trigger(n: u64, points: &[Point]) -> u64 {
+    if let Some(p) = points.iter().rev().find(|p| p.setting == n) {
+        return p.observed_pre_tokens;
+    }
+    let (set, trig) = points
+        .iter()
+        .min_by_key(|p| p.observed_pre_tokens)
+        .map_or((PROBE_SETTING, PROBE_TRIGGER), |p| {
+            (p.setting, p.observed_pre_tokens)
+        });
+    (u128::from(n) * u128::from(trig) / u128::from(set.max(1))) as u64
+}
+
+/// Resolve the setting for `model` (a resolved id). Precedence: the task's or agent's own
+/// setting (`inputs.over`), then `[compaction.<family-or-id>]`, then `[compaction] default`.
+pub fn effective(cfg: &CompactionConfig, model: &str, inputs: &Inputs) -> Effective {
+    let (window, place) = match (inputs.over, entry(cfg, model)) {
+        (Some(o), _) => (o.window, o.source.clone()),
+        (None, Some((key, e))) => (e.window, format!("config [compaction.{key}]")),
+        (None, None) => (cfg.default, "config [compaction] default".to_string()),
     };
-    let is_config = place.contains('.') || cfg.default != Window::Auto;
+    let explicit = place != "config [compaction] default" || cfg.default != Window::Auto;
     match window {
         Window::Off => Effective {
             compaction: Compaction::Off,
             source: place,
+            trigger: None,
         },
         Window::Tokens(n) => Effective {
             compaction: Compaction::Window(n),
             source: place,
+            trigger: Some(expected_trigger(n, inputs.points)),
         },
         Window::Auto => {
-            let Some(size) = entry_of.and_then(|m| m.context_tier) else {
-                return Effective {
-                    compaction: Compaction::Default,
-                    source: if is_config {
-                        format!("{place}: auto, but the catalogue has no context price tier")
-                    } else {
-                        "auto: the catalogue has no context price tier".into()
-                    },
-                };
+            let (mut target, mut basis) = match inputs.entry.and_then(|m| m.context_tier) {
+                Some(size) => {
+                    let target = (size as f64 * (1.0 - cfg.tier_margin)).round() as u64;
+                    (
+                        target,
+                        format!(
+                            "tier {size} - {}% = {target}",
+                            (cfg.tier_margin * 100.0).round()
+                        ),
+                    )
+                }
+                None => (
+                    cfg.default_window,
+                    format!(
+                        "default_window {} (no context price tier)",
+                        cfg.default_window
+                    ),
+                ),
             };
-            let target = (size as f64 * (1.0 - cfg.tier_margin)).round() as u64;
-            let (setting, basis) = choose(target, points);
-            let tier = format!(
-                "tier {size} - {}% = {target}",
-                (cfg.tier_margin * 100.0).round()
-            );
-            let how = match basis {
+            if let Some(limit) = inputs.canary.filter(|l| *l < target) {
+                target = limit;
+                basis = format!("canary: every session passed up to {limit}, then one failed");
+            }
+            let (setting, how) = choose(target, inputs.points);
+            let how = match how {
                 Basis::Point { setting, observed } => {
                     format!("calibrated: setting {setting} fired at {observed}")
                 }
@@ -250,9 +347,15 @@ pub fn effective(
                     format!("uncalibrated, scaled by {PROBE_SETTING}/{PROBE_TRIGGER}")
                 }
             };
+            let lead = if explicit {
+                format!("{place}: auto, ")
+            } else {
+                "auto: ".to_string()
+            };
             Effective {
                 compaction: Compaction::Window(setting),
-                source: format!("{tier}, {how}"),
+                source: format!("{lead}{basis}, {how}"),
+                trigger: Some(target),
             }
         }
     }
@@ -366,26 +469,103 @@ mod tests {
     fn explicit_config_beats_auto_and_a_model_id_beats_its_family() {
         let cfg: CompactionConfig =
             toml::from_str("[haiku]\nwindow = 1000\n[v-haiku-9]\nwindow = 2000").unwrap();
-        let e = effective(&cfg, "v-haiku-9", Some(&model(Some(100_000))), &[]);
+        let m = model(Some(100_000));
+        let with = |entry| Inputs {
+            entry,
+            ..Inputs::default()
+        };
+        let e = effective(&cfg, "v-haiku-9", &with(Some(&m)));
         assert_eq!(e.compaction, Compaction::Window(2000));
         assert!(e.source.contains("[compaction.v-haiku-9]"));
-        let e = effective(&cfg, "v-haiku-8", None, &[]);
+        let e = effective(&cfg, "v-haiku-8", &with(None));
         assert_eq!(e.compaction, Compaction::Window(1000));
     }
 
     #[test]
     fn auto_uses_the_tier_or_leaves_the_default() {
         let cfg = CompactionConfig::default();
-        let e = effective(&cfg, "v-haiku-9", Some(&model(Some(100_000))), &[]);
+        let tiered = model(Some(100_000));
+        let plain = model(None);
+        let with = |entry| Inputs {
+            entry,
+            ..Inputs::default()
+        };
+        let e = effective(&cfg, "v-haiku-9", &with(Some(&tiered)));
         assert_eq!(e.compaction, Compaction::Window(52_307));
+        assert_eq!(e.trigger, Some(85_000));
         assert!(
             e.source.contains("tier 100000 - 15% = 85000") && e.source.contains("uncalibrated")
         );
-        let e = effective(&cfg, "v-haiku-9", Some(&model(None)), &[]);
-        assert_eq!(e.compaction, Compaction::Default);
-        assert!(e.describe().starts_with("compaction: default"));
+        let e = effective(&cfg, "v-haiku-9", &with(Some(&plain)));
+        assert_eq!(e.compaction, Compaction::Window(123_076));
+        assert_eq!(e.trigger, Some(200_000));
+        assert!(e.describe().contains("default_window 200000"), "{e:?}");
         let off: CompactionConfig = toml::from_str("default = \"off\"").unwrap();
-        assert_eq!(effective(&off, "m", None, &[]).compaction, Compaction::Off);
+        assert_eq!(
+            effective(&off, "m", &with(None)).compaction,
+            Compaction::Off
+        );
+    }
+
+    #[test]
+    fn overrides_beat_config_and_a_canary_limit_only_lowers() {
+        let cfg: CompactionConfig = toml::from_str("[haiku]\nwindow = 1000").unwrap();
+        let o = Override::parse("off", "task 0001 frontmatter".into()).unwrap();
+        let e = effective(
+            &cfg,
+            "v-haiku-9",
+            &Inputs {
+                over: Some(&o),
+                ..Inputs::default()
+            },
+        );
+        assert_eq!(e.compaction, Compaction::Off);
+        assert_eq!(e.source, "task 0001 frontmatter");
+        let auto = Override::parse("auto", "agent x frontmatter".into()).unwrap();
+        let plain = model(None);
+        let low = Inputs {
+            entry: Some(&plain),
+            over: Some(&auto),
+            canary: Some(75_000),
+            ..Inputs::default()
+        };
+        let e = effective(&cfg, "v-haiku-9", &low);
+        assert_eq!(e.compaction, Compaction::Window(46_153));
+        assert_eq!(e.trigger, Some(75_000));
+        assert!(e.source.starts_with("agent x frontmatter: auto, canary"));
+        let high = Inputs {
+            canary: Some(300_000),
+            ..low
+        };
+        assert_eq!(effective(&cfg, "v-haiku-9", &high).trigger, Some(200_000));
+        assert!(Override::parse("sometimes", "t".into()).is_err());
+        assert_eq!(Window::parse(" 5000 "), Ok(Window::Tokens(5000)));
+    }
+
+    #[test]
+    fn canary_limit_is_the_largest_pass_below_the_first_failure_rounded_to_the_step() {
+        let row = |size, run, passed| crate::canary::Row {
+            size,
+            tries_run: run,
+            passed,
+            ..Default::default()
+        };
+        let mut r = crate::canary::Report {
+            step: 25_000,
+            tries: 2,
+            rows: vec![
+                row(50_000, 2, 2),
+                row(77_000, 2, 2),
+                row(90_000, 2, 1),
+                row(120_000, 2, 2),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(canary_limit(&r), Some(75_000));
+        r.rows.retain(|x| x.size != 90_000);
+        assert_eq!(canary_limit(&r), None, "no failure measured");
+        r.rows = vec![row(25_000, 2, 0)];
+        assert_eq!(canary_limit(&r), None, "nothing passed below the failure");
     }
 
     #[test]

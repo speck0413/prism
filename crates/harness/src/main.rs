@@ -146,6 +146,15 @@ enum Command {
     },
     /// Probe how many input tokens the CLI sends per call and report drift versus the last version
     Fingerprint,
+    /// What fills a session's context window: exact total, measured overhead, estimated split
+    Context {
+        /// The session to show (default: the latest)
+        #[arg(long)]
+        session: Option<String>,
+        /// Print JSON (stable keys) instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Recommendations from the recorded runs (recommend only; nothing is changed)
     Advise {
         /// Only runs on or after this date (YYYY-MM-DD)
@@ -447,6 +456,7 @@ fn main() -> Result<()> {
             accept,
         }) => commands::canary(&model, accept, budget, max, tries, step),
         Some(Command::Fingerprint) => commands::fingerprint_run(),
+        Some(Command::Context { session, json }) => commands::context(session, json),
         Some(Command::Advise { since }) => commands::advise(since.as_deref()),
         Some(Command::Remember { fact }) => commands::remember(&fact),
         Some(Command::Memory { numbered }) => commands::memory_show(numbered),

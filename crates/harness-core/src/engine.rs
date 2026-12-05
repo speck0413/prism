@@ -415,7 +415,7 @@ fn pump(
     let ext = spec.ext.clone();
     let watch = end.watch;
     let mut tracker = Tracker::new(spec.guard.clone());
-    let mut rec = Recorder::new(spec);
+    let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
         if live.is_some() {
@@ -467,6 +467,11 @@ fn pump(
                 message: message.clone(),
             });
         }
+    }
+    if let Err(e) = rec.flush() {
+        let _ = tx.send(Event::Error {
+            message: format!("{e:#}"),
+        });
     }
     let status = wait(child);
     let stderr = stderr_reader.join().unwrap_or_default();
@@ -548,11 +553,18 @@ struct Recorder {
     /// The per-model totals the last result reported. A live session reports running totals, so
     /// each record keeps only what came since.
     reported: BTreeMap<String, ModelUsage>,
+    /// One-shot calls: results are held and one record is written when the process ends, because
+    /// a call can emit several (a subagent or background task) and each reports the call's
+    /// running totals.
+    one_shot: bool,
+    held: Option<Done>,
 }
 
 impl Recorder {
-    fn new(spec: ProcessSpec) -> Self {
+    fn new(spec: ProcessSpec, one_shot: bool) -> Self {
         Self {
+            one_shot,
+            held: None,
             spec,
             pending: Vec::new(),
             transcript: None,
@@ -613,7 +625,41 @@ impl Recorder {
         }
         self.write_line(line)?;
         match done {
+            Some(d) if self.one_shot => {
+                self.hold(d);
+                Ok(())
+            }
             Some(d) => self.finish(d),
+            None => Ok(()),
+        }
+    }
+
+    /// Keep the result that carries the call's full totals: a later one replaces an earlier one
+    /// unless it costs less (a result without totals); denials are the union.
+    fn hold(&mut self, d: &Done) {
+        let mut next = d.clone();
+        if let Some(prev) = self.held.take() {
+            let mut denials = prev.permission_denials.clone();
+            for x in &next.permission_denials {
+                if !denials.contains(x) {
+                    denials.push(x.clone());
+                }
+            }
+            if next.cost_usd < prev.cost_usd {
+                next = Done {
+                    duration_ms: prev.duration_ms.max(next.duration_ms),
+                    ..prev
+                };
+            }
+            next.permission_denials = denials;
+        }
+        self.held = Some(next);
+    }
+
+    /// Write the held result of a one-shot call, if any.
+    fn flush(&mut self) -> Result<()> {
+        match self.held.take() {
+            Some(d) => self.finish(&d),
             None => Ok(()),
         }
     }
@@ -771,7 +817,7 @@ fn append_record(ws: &Workspace, record: &DispatchRecord) -> Result<()> {
 
 /// A session id as a file name: ids are UUIDs, but they come from the backend's output, so
 /// anything that is not letters, digits, `-` or `_` is replaced by a hash of it.
-fn safe_file_name(id: &str) -> String {
+pub(crate) fn safe_file_name(id: &str) -> String {
     let plain = !id.is_empty()
         && id
             .chars()
@@ -900,6 +946,50 @@ mod tests {
         assert_eq!(rec.cache_creation_tokens, 1905);
         assert_eq!(rec.num_turns, 2);
         assert!(rec.transcript.ends_with(".jsonl"));
+    }
+
+    #[test]
+    fn two_result_events_make_one_record_holding_the_larger_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("two.jsonl");
+        std::fs::write(&f, include_str!("../tests/fixtures/two_results.jsonl")).unwrap();
+        let req = request(
+            tmp.path(),
+            &format!("cat {}\n", f.display()),
+            Meta::default(),
+        );
+        let ws = req.ws.clone();
+        collect(req);
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let rec: DispatchRecord = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(rec.cost_usd, 0.0027);
+        assert_eq!(rec.input_tokens, 18);
+        assert_eq!(rec.tool_counts["Bash"], 3);
+        assert_eq!(rec.permission_denials.len(), 1);
+        // The second result repeated the first's totals and came 50 ms later.
+        assert_eq!(rec.duration_ms, 1250);
+    }
+
+    #[test]
+    fn a_later_result_without_totals_does_not_replace_the_full_ones() {
+        let mut rec = Recorder::new(
+            request(tempfile::tempdir().unwrap().path(), "", Meta::default()),
+            true,
+        );
+        let full = Done {
+            cost_usd: 0.5,
+            duration_ms: 10,
+            ..Done::default()
+        };
+        let empty = Done {
+            duration_ms: 20,
+            ..Done::default()
+        };
+        rec.hold(&full);
+        rec.hold(&empty);
+        let held = rec.held.unwrap();
+        assert_eq!((held.cost_usd, held.duration_ms), (0.5, 20));
     }
 
     #[test]

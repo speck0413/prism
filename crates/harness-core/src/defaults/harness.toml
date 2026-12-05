@@ -1,6 +1,7 @@
 model = "sonnet"                 # a family (haiku|sonnet|opus|...) floats to the newest model of it; a full id is pinned (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
-allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)"]
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
+         "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)"]   # the last nine are read-only
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]

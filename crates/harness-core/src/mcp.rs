@@ -106,6 +106,92 @@ pub fn remove(ws: &Workspace, name: &str) -> Result<()> {
     write(ws, &value)
 }
 
+/// The tool definitions of the stdio server `name` in `mcp.json`, asked with `initialize` and
+/// `tools/list` (newline-delimited JSON-RPC) and then stopped. An error for an HTTP server, one
+/// that does not answer within `timeout`, or one that fails.
+pub fn list_tools(ws: &Workspace, name: &str, timeout: std::time::Duration) -> Result<Vec<Value>> {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    let value = read(ws)?;
+    let entry = value
+        .get(KEY)
+        .and_then(|s| s.get(name))
+        .with_context(|| format!("no MCP server named {name}"))?;
+    let command = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .with_context(|| format!("MCP server {name} is not a stdio server"))?;
+    let args: Vec<&str> = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .current_dir(&ws.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(env) = entry.get("env").and_then(Value::as_object) {
+        cmd.envs(env.iter().filter_map(|(k, v)| Some((k, v.as_str()?))));
+    }
+    let mut child = cmd.spawn().with_context(|| format!("starting {command}"))?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(|l| l.ok())
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + timeout;
+    let mut ask = |req: Value, id: Option<u64>| -> Result<Value> {
+        writeln!(stdin, "{req}")?;
+        stdin.flush()?;
+        let Some(id) = id else { return Ok(Value::Null) };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = lines
+                .recv_timeout(left)
+                .map_err(|_| anyhow::anyhow!("MCP server {name} did not answer in time"))?;
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v["id"] == json!(id) {
+                    return Ok(v);
+                }
+            }
+        }
+    };
+    let result = (|| {
+        ask(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "harness", "version": env!("CARGO_PKG_VERSION")}}}),
+            Some(1),
+        )?;
+        ask(
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            None,
+        )?;
+        let reply = ask(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            Some(2),
+        )?;
+        reply["result"]["tools"]
+            .as_array()
+            .cloned()
+            .with_context(|| format!("MCP server {name} returned no tool list"))
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
 /// `(name, one-line summary)` per server, sorted by name.
 pub fn list(ws: &Workspace) -> Result<Vec<(String, String)>> {
     let mut value = read(ws)?;

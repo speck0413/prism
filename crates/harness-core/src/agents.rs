@@ -17,6 +17,8 @@ pub struct Agent {
     pub subagent: bool,
     /// Run this role on a named backend instead of the configured default.
     pub backend: Option<String>,
+    /// `compaction:` frontmatter, as written (`<tokens>`, `auto` or `off`).
+    pub compaction: Option<String>,
     pub prompt: String,
 }
 
@@ -55,6 +57,7 @@ fn load(path: &Path) -> Result<Agent> {
             .map(|t| t.split(',').map(|s| s.trim().to_string()).collect()),
         subagent: fields.get("subagent").is_none_or(|v| v != "false"),
         backend: fields.get("backend").filter(|b| !b.is_empty()).cloned(),
+        compaction: fields.get("compaction").filter(|c| !c.is_empty()).cloned(),
         prompt: body.trim().to_string(),
     })
 }
@@ -156,6 +159,7 @@ mod tests {
             tools: Some(vec!["Read".into()]),
             subagent: true,
             backend: None,
+            compaction: None,
             prompt: "p".into(),
         }];
         let v = agents_json(&agents);

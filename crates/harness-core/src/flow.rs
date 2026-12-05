@@ -330,6 +330,17 @@ impl Run<'_> {
                     state: Some(st.id.clone()),
                     agent: Some(agent.name.clone()),
                 },
+                compaction: self
+                    .task
+                    .compaction
+                    .as_deref()
+                    .map(|c| {
+                        crate::compaction::Override::parse(
+                            c,
+                            format!("task {:04} frontmatter", self.task.id),
+                        )
+                    })
+                    .transpose()?,
                 ..Call::default()
             };
             let out = dispatch(self.ws, self.setup, call)?;

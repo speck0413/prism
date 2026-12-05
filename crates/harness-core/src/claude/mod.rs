@@ -204,6 +204,21 @@ impl Backend for ClaudeCli {
         )
     }
 
+    fn overhead_probe(&self, spec: &CallSpec) -> Probe {
+        let mut spec = with_session_id(spec);
+        spec.resume = None;
+        spec.compaction = Compaction::Default;
+        // One call, so the budget flag stays; the prompt is "ok" and nothing else.
+        let argv = self.argv(&spec, false);
+        probe::run_argv(
+            &self.binary,
+            &argv,
+            &process_env(&spec),
+            "ok",
+            &spec.ws.root,
+        )
+    }
+
     fn transcript_parser(&self) -> Option<TranscriptParser> {
         Some(parse::parse_line)
     }
@@ -370,6 +385,7 @@ mod tests {
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
             compaction: Default::default(),
+            compaction_over: None,
             guard: Default::default(),
         }
     }
@@ -450,6 +466,7 @@ mod tests {
             tools: None,
             subagent: true,
             backend: None,
+            compaction: None,
             prompt: "p".into(),
         }];
         let argv = argv(&s, false);

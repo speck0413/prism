@@ -42,9 +42,9 @@ prompts/system.md          system prompt (pi-derived, templated)
 mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
 design/<name>.md           design guide overrides or additions (see Design guides)
 skills/<name>/SKILL.md     skills (frontmatter: name, description)
-agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools)
+agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools, backend, compaction)
 workflows/<name>.toml      state machines
-tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated) + body
+tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated, compaction?) + body
 runs/dispatches.jsonl      one record per Claude call (gitignored)
 runs/context.jsonl         one record per context load: ts, session_id, item, bytes (gitignored)
 runs/mcp-requests/<name>.json  pending "attach this MCP server" requests (gitignored)
@@ -57,7 +57,8 @@ Workspace root = the nearest ancestor of cwd containing `.harness/`.
 ```toml
 model = "sonnet"                 # a family floats to the newest model of it; a full id is pinned (see Models)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
-allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)"]
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
+         "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)"]   # the last nine are read-only
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
@@ -81,6 +82,7 @@ price_ratio = 4.0
 
 [compaction]                     # see Compaction
 default = "auto"
+default_window = 200000          # what "auto" compacts at without a price tier or a lower canary result
 
 [guard]                          # see Guard
 repeat_tool_limit = 8
@@ -126,6 +128,13 @@ else the newest model of the next family up by catalogue input price, and prints
 (`ask`, workflow dispatches and `chat`; in chat the last message is resent). A pinned model fails
 loudly instead. `catalogue::rank_by_price()` orders models by price; a future router and escalation
 use it. No tier order is hardcoded.
+
+The default `allow` list holds `cargo`, `git status`, `git diff`, `ls`, `rg`, `cd`, plus nine
+read-only inspection commands (`grep`, `find`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `sed -n`)
+so a subagent such as `explorer` can search without a permission prompt it cannot answer. Nothing
+that writes is on it (no bare `sed`, `rm`, `mv`, `cp`, `tee`). Claude Code matches these as command
+prefixes: a `find ... -delete` or an `echo > file` redirect is its own judgement call, so tighten the
+list in `harness.toml` where that matters.
 
 ## Claude CLI pinning and the drift fingerprint
 `[backends.claude] cli = "latest" | "<version>" | "<path>"`. `latest` runs `$HARNESS_CLAUDE_BIN` or
@@ -227,7 +236,14 @@ shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. 
 - anything else → ignored (kept in the raw transcript)
 
 The engine runs the process on a thread, sends `Event`s over an mpsc channel, writes every raw line
-to the transcript, and appends one dispatch record at the end. Both UIs consume the same channel.
+to the transcript, and appends the dispatch record. A **one-shot call writes exactly one record**:
+Claude may emit several `result` events in one process (a subagent or background task finishing, each
+with a `result_index`), and every one reports the call's running totals, so the recorder holds the
+result with the larger cost (a later one wins ties, so `duration_ms` and `result` are the last
+seen), unions the permission denials and writes the record when the process ends. Writing one record
+per result and subtracting the previous totals (as a live session needs) turned the second result into
+an empty duplicate record with the same session id. A **live session** still writes one record per
+turn, each holding what came since the previous result. Both UIs consume the same channel.
 
 ## Backends
 Everything above the engine talks to a `Backend` trait (`harness-core/src/backend.rs`) and the
@@ -246,13 +262,28 @@ below it.
 [compaction]
 default = "auto"        # "auto" | "off" | <tokens>
 tier_margin = 0.15      # "auto" targets the context price tier minus this fraction
+default_window = 200000 # "auto" without a price tier (or a lower canary result) compacts here
 
 [compaction.haiku]      # a family word or a pinned model id
 window = 90000          # <tokens> | "auto" | "off"
 ```
-- **auto**: if the resolved model's catalogue `cost` has a context tier (`tiers: [{..., tier: {type:
-  "context", size}}]`), the target is `size * (1 - tier_margin)`; the catalogue parser keeps the
-  smallest context tier as `Model.context_tier`. Without a tier, Claude's default is left alone.
+- **auto**: the target is, in order:
+  1. the resolved model's catalogue context price tier (`tiers: [{..., tier: {type: "context",
+     size}}]`, kept by the catalogue parser as `Model.context_tier`) times `1 - tier_margin`: Haiku's
+     rule, unchanged;
+  2. with no tier, `default_window` (200000 tokens): it keeps the context clean and the per-turn cost
+     bounded, and the number is never the CLI's own default;
+  3. then, if a canary result is in the user cache (`<cache>/canary/<model-id>.json`) with a measured
+     first failure, the largest all-pass size below that failure, rounded down to the result's step,
+     when that is lower than (1) or (2). A failure with no all-pass size below it, or one above the
+     target, changes nothing. (Applying it to a tier target too is a choice: the canary is a measured
+     fact about this model, the tier only a price.)
+  The target then goes through Calibration below to become the setting.
+- **Overrides**, highest precedence first: a task's frontmatter `compaction: <tokens|auto|off>`,
+  then the agent's frontmatter `compaction:` (workflow roles and the council; the task's beats the
+  agent's), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. A task
+  or agent value of `auto` runs the auto rule above. An invalid value is an error before the call
+  (never a guess). Interactive `ask` and `chat` have no task or agent, so only the config applies.
 - **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
   environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
   `autoCompactWindow` settings key is clamped to at least 100000 and is never used. `off` sets
@@ -268,8 +299,67 @@ window = 90000          # <tokens> | "auto" | "off"
   trigger }`. Dispatch records carry `compactions` (omitted when 0); `harness stats` has a
   `compactions` column.
 - **Visibility.** `harness models` appends `compaction: <setting> (<source>)` to each family row and
-  `harness doctor` prints it for the configured model. The source says `config [compaction.haiku]`,
-  or the tier arithmetic and whether it was calibrated.
+  `harness doctor` prints it for the configured model, followed by one `compaction override: agent
+  <name> = <value>` line per agent file that sets one. The source says `config [compaction.haiku]`,
+  `task 0003 frontmatter`, `agent tdd-red frontmatter`, `config [compaction] default`, or for
+  "auto" the arithmetic: `tier 100000 - 15% = 85000` or `default_window 200000 (no context price
+  tier)` or `canary: every session passed up to N, then one failed`, and whether it was calibrated.
+
+## Context panel
+`harness context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
+&BreakdownOptions { session, probe }) -> Breakdown` (`breakdown.rs`) give the TUI and egui the
+numbers of a Claude-desktop-style context panel for one session (default: the latest session with a
+transcript). `--json` prints `Breakdown` serialized; the keys below are stable and sorted:
+```json
+{
+ "session_id": "...", "model": "claude-haiku-9-1", "limit": 200000,
+ "total":   {"tokens": 6000, "limit": 200000, "percent": 3.0, "exact": true},
+ "auto_compact": {"setting": "52307" | "off" | "default", "window": 52307, "trigger": 85000,
+                  "buffer": 115000, "source": "auto: tier 100000 - 15% = 85000, ..."},
+ "categories": [{"key": "messages", "label": "Messages", "tokens": 2001, "percent": 1.0, "exact": false}, ...],
+ "overhead": {"tokens": 3999, "measured": true, "cached": true, "cli_version": "2.1.333", "probe_model": "..."},
+ "last_compaction": {"ts": "...", "pre_tokens": 150000, "post_tokens": 9000, "trigger": "auto"} | null,
+ "loaded_context": [{"item": "skill:review", "bytes": 4000, "tokens": 1000}],
+ "mcp_servers": [{"name": "fs", "tools": 2, "tokens": 120}],
+ "memory_lines": 2
+}
+```
+`tokens` and `percent` are `null` when unknown (no catalogue limit, no measurement, an MCP server
+whose tools cannot be listed). `exact: false` means an estimate: the text view and the UIs show it
+as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `system_prompt`,
+`skills` (the context manifest), `memory`, `loaded_context`, `free_space`.
+- **Exact:** the total is the last main-thread assistant message's `input + cache_read +
+  cache_creation` from the session's transcript (a subagent's messages, marked by
+  `parent_tool_use_id`, are skipped); the limit is the catalogue's `limit.context` for the model in
+  the session's init event; `free_space = limit - total`; `percent` is of the limit, one decimal.
+- **Auto-compact:** `setting`/`source` are the effective compaction (config level: a task's or an
+  agent's own override is not known to a panel). `trigger` is the context size it is meant to fire at
+  (auto: the target; an explicit window: the observed trigger of that setting from calibration, else
+  scaled by the best ratio or 65000/40000), `buffer = limit - trigger`. With `off` or the CLI's own
+  default there is no trigger and no buffer (the CLI's built-in buffer is not known to the harness).
+- **Measured overhead:** system prompt + tool definitions + MCP schemas are fixed per configuration.
+  A probe measures them once: a call to the cheapest family (`haiku`) with the prompt `ok` and the
+  session's real flags (the argv `ask` would build: tools, allow list, `--strict-mcp-config` with the
+  session's MCP servers attached, subagents, hooks). `overhead = probe input total - 1` (the user
+  message "ok" counted as one token). The measurement is cached in `<cache>/context-overhead.jsonl`
+  keyed by a SHA-256 of (CLI version, tools, enabled MCP servers, system prompt, subagent
+  definitions; subagents are in the key because the `Agent` tool's definition lists them). Any change
+  to those measures again; otherwise no call is made. If the probe fails or the backend cannot probe,
+  `overhead.measured` is `false`, `system_tools` is unknown and the rest is estimated.
+- **Split (estimates, chars/4 rounded up):** the rendered system prompt is split into the memory
+  block, the context manifest (skills, designs, MCP lines, not-inlined items) and the base prompt;
+  these are capped by the measured overhead. MCP tools: the harness lists a server's tools itself for
+  its own extension server (`mcp-serve`) and by a quick `initialize` + `tools/list` against a stdio
+  server in `mcp.json` (5 s limit), and estimates chars/4 of the schemas; for anything else
+  `tools` and `tokens` are `null` ("unknown"). `system_tools` (the CLI's tool definitions) is the
+  rest: `overhead - system prompt - MCP`.
+- **Messages** = `total - overhead - loaded context items`. **Loaded context items** are the
+  `context.jsonl` records of this session, `bytes / 4` each; they sit inside the messages, so they
+  are carved out of that figure.
+- **Last compaction:** pre and post tokens from the last `compact_boundary` in the transcript, and the
+  `ts` of the dispatch record that counted it (the harness has no clock on stream lines).
+- **Expandable lists:** `loaded_context` (item, bytes, tokens), `mcp_servers` (name, tool count,
+  tokens) and `memory_lines`.
 
 ## Canary
 `harness canary <model> [--budget <usd>] [--max <tokens>] [--tries 3] [--step 25000]` measures where
@@ -297,7 +387,8 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   `stats`.
 - **Accepting.** `harness canary --accept <model>` writes the saved recommendation to
   `[compaction.<model>] window = N` in harness.toml (the model as given: a family or a pinned id),
-  replacing an existing `window`. Nothing else ever writes it.
+  replacing an existing `window`. Nothing else ever writes it. Without accepting, a saved result
+  that measured a first failure still lowers "auto" (see Compaction).
 
 ## Guard
 `[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not
