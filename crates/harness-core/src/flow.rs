@@ -796,7 +796,7 @@ impl Run<'_> {
         result: CheckResult,
         log: &Path,
     ) {
-        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let text = crate::text::read(log).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
         let tail = lines[lines
             .len()
@@ -988,14 +988,14 @@ fn check_feedback(
         CheckResult::Exit(c) => ("", c.to_string()),
         CheckResult::TimedOut => ("yes", String::new()),
     };
-    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let text = crate::text::read(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
     let tail = lines[lines.len().saturating_sub(tail_lines)..].join("\n");
     let shown = log
         .strip_prefix(&ws.root)
         .unwrap_or(log)
-        .display()
-        .to_string();
+        .to_string_lossy()
+        .replace('\\', "/");
     crate::templates::text(
         Some(ws),
         "check-failed",

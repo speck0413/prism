@@ -7379,7 +7379,8 @@ fn golden(name: &str, actual: &str) {
         return;
     }
     let want = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("no golden {name}; run once with GOLDEN_UPDATE=1"));
+        .unwrap_or_else(|_| panic!("no golden {name}; run once with GOLDEN_UPDATE=1"))
+        .replace("\r\n", "\n");
     assert_eq!(actual, want, "golden {name} changed");
 }
 

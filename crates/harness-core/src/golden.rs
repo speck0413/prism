@@ -9,7 +9,7 @@ pub fn check(name: &str, actual: &str) {
         std::fs::write(&path, actual).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path)
+    let want = crate::text::read(&path)
         .unwrap_or_else(|_| panic!("no golden {name}; run once with GOLDEN_UPDATE=1"));
     assert_eq!(actual, want, "golden {name} changed");
 }

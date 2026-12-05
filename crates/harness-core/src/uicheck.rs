@@ -930,8 +930,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Report> {
     for f in &files {
         let rel = f.strip_prefix(root).unwrap_or(f);
         let name = rel.to_string_lossy().replace('\\', "/");
-        let text =
-            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        let text = crate::text::read(f).with_context(|| format!("reading {}", f.display()))?;
         for h in scan(&text, &name, is_theme(rel, &opts.theme), opts.floor) {
             lines.push(format!("{name}:{}: [{}] {}", h.line, h.rule, h.what));
         }

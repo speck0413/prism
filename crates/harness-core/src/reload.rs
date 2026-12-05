@@ -177,8 +177,8 @@ impl Reloadable {
                 let rel = f
                     .strip_prefix(&self.ws.root)
                     .unwrap_or(&f)
-                    .display()
-                    .to_string();
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 (rel, hash_file(&f))
             })
             .collect()

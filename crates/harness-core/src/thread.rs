@@ -109,7 +109,7 @@ pub fn record(ws: &Workspace, id: u32, kind: Kind, from: &str, text: &str, refs:
 
 /// Every entry of the thread (lines that do not parse are skipped).
 pub fn read(ws: &Workspace, id: u32) -> Vec<Entry> {
-    std::fs::read_to_string(path(ws, id))
+    crate::text::read(path(ws, id))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -259,6 +259,16 @@ impl Drop for Dispatching {
 }
 
 fn pid_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
+        return std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
+            });
+    }
     if std::path::Path::new("/proc/self").exists() {
         return std::path::Path::new(&format!("/proc/{pid}")).exists();
     }
@@ -276,11 +286,7 @@ pub fn dispatching_now(ws: &Workspace) -> Vec<u32> {
         .flatten()
         .filter_map(|e| {
             let id: u32 = e.file_name().to_string_lossy().parse().ok()?;
-            let pid: u32 = std::fs::read_to_string(e.path())
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
+            let pid: u32 = crate::text::read(e.path()).ok()?.trim().parse().ok()?;
             pid_alive(pid).then_some(id)
         })
         .collect();
@@ -311,7 +317,7 @@ mod tests {
             serde_json::json!({"exit_code": 3}),
         )
         .unwrap();
-        let line = std::fs::read_to_string(path(&ws, 7)).unwrap();
+        let line = crate::text::read(path(&ws, 7)).unwrap();
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["kind"], "check");
         assert_eq!(v["from"], "flow");

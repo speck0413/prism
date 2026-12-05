@@ -41,5 +41,10 @@ fn ui_check_findings_are_unchanged() {
         std::fs::write(&path, &out).unwrap();
         return;
     }
-    assert_eq!(out, std::fs::read_to_string(&path).unwrap());
+    assert_eq!(
+        out,
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n")
+    );
 }

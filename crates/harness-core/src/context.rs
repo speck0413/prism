@@ -65,7 +65,7 @@ pub fn ui_card(ws: &Workspace) -> String {
     let egui = match crate::config::Config::load(ws).map(|c| c.design.ui) {
         Ok(ui) if matches!(ui.as_str(), "egui") => true,
         Ok(ui) if matches!(ui.as_str(), "web" | "web-react") => false,
-        _ => std::fs::read_to_string(ws.root.join("Cargo.toml"))
+        _ => crate::text::read(ws.root.join("Cargo.toml"))
             .is_ok_and(|t| t.contains("eframe") || t.contains("egui")),
     };
     let (name, built_in) = if egui {
@@ -73,7 +73,7 @@ pub fn ui_card(ws: &Workspace) -> String {
     } else {
         ("ui-card", UI_CARD)
     };
-    std::fs::read_to_string(ws.design_dir().join(format!("{name}.md")))
+    crate::text::read(ws.design_dir().join(format!("{name}.md")))
         .unwrap_or_else(|_| built_in.to_string())
 }
 
@@ -144,8 +144,8 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            crate::text::read(&path).with_context(|| format!("reading {}", path.display()))?;
         if text.trim().is_empty() {
             continue;
         }
@@ -311,8 +311,7 @@ fn design(ws: &Workspace, name: &str) -> Result<String> {
     check_name(name)?;
     let path = ws.design_dir().join(format!("{name}.md"));
     if path.is_file() {
-        return std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()));
+        return crate::text::read(&path).with_context(|| format!("reading {}", path.display()));
     }
     match DESIGN.iter().find(|(n, _)| *n == name) {
         Some((_, text)) => Ok((*text).to_string()),
@@ -333,14 +332,14 @@ pub fn load(ws: &Workspace, name: &str) -> Result<String> {
         "rules" if RULES_FILES.contains(&rest) => {
             let path = ws.root.join(rest);
             path.is_file()
-                .then(|| std::fs::read_to_string(&path))
+                .then(|| crate::text::read(&path))
                 .transpose()
                 .with_context(|| format!("reading {}", path.display()))?
         }
         "skill" => crate::skills::list(ws)?
             .into_iter()
             .find(|s| s.name == rest)
-            .map(|s| std::fs::read_to_string(&s.path))
+            .map(|s| crate::text::read(&s.path))
             .transpose()?,
         "design" => design(ws, rest).ok(),
         "rubric" if rest == "flow" => Some(crate::templates::raw(Some(ws), "flow-rubric")),
@@ -437,7 +436,7 @@ pub fn take_mcp_requests(ws: &Workspace, session_id: &str) -> Vec<String> {
     let mut names = Vec::new();
     for entry in dir.filter_map(|e| e.ok()) {
         let path = entry.path();
-        let Some(rec) = std::fs::read_to_string(&path)
+        let Some(rec) = crate::text::read(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         else {

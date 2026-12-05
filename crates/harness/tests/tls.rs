@@ -461,6 +461,16 @@ mod raw {
         use std::os::fd::FromRawFd;
         let dst: std::net::SocketAddrV4 = addr.parse().ok()?;
         let sa = |ip: std::net::Ipv4Addr, port: u16| libc::sockaddr_in {
+            // The BSDs and macOS carry a length byte in the struct; Linux has no such field.
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: port.to_be(),
             sin_addr: libc::in_addr {

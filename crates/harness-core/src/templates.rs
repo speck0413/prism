@@ -154,7 +154,8 @@ pub struct Template {
 
 impl Template {
     fn parse(text: &str) -> Self {
-        let (meta, body) = frontmatter::parse(text);
+        let text = crate::text::lf(text);
+        let (meta, body) = frontmatter::parse(&text);
         Self {
             meta,
             body: body.strip_suffix('\n').unwrap_or(body).to_string(),
@@ -177,9 +178,7 @@ impl Template {
 pub fn load(ws: Option<&Workspace>, name: &str) -> Template {
     let built_in = default_text(name).map(Template::parse);
     let own = ws
-        .and_then(|w| {
-            std::fs::read_to_string(w.dir().join("prompts").join(format!("{name}.md"))).ok()
-        })
+        .and_then(|w| crate::text::read(w.dir().join("prompts").join(format!("{name}.md"))).ok())
         .map(|t| Template::parse(&t));
     match (own, built_in) {
         (Some(mut own), Some(built_in)) => {
@@ -197,11 +196,9 @@ pub fn load(ws: Option<&Workspace>, name: &str) -> Template {
 /// The file's text exactly as written, for prompts that are plain text and need no filling
 /// (the router's system prompt, the flow rubric): the workspace's file, else the built-in.
 pub fn raw(ws: Option<&Workspace>, name: &str) -> String {
-    ws.and_then(|w| {
-        std::fs::read_to_string(w.dir().join("prompts").join(format!("{name}.md"))).ok()
-    })
-    .or_else(|| default_text(name).map(String::from))
-    .unwrap_or_default()
+    ws.and_then(|w| crate::text::read(w.dir().join("prompts").join(format!("{name}.md"))).ok())
+        .or_else(|| default_text(name).map(String::from))
+        .unwrap_or_default()
 }
 
 /// Template `name` rendered with `vars`.
@@ -414,7 +411,7 @@ mod tests {
                 } else if p.extension().is_some_and(|x| x == "rs")
                     && !p.ends_with("harness-core/src/templates.rs")
                 {
-                    out.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                    out.push_str(&crate::text::read(&p).unwrap_or_default());
                 }
             }
         }
@@ -519,6 +516,6 @@ mod tests {
         let path = ws.dir().join("prompts/state.md");
         std::fs::write(&path, "mine").unwrap();
         assert!(write_defaults(&ws).unwrap().is_empty());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert_eq!(crate::text::read(&path).unwrap(), "mine");
     }
 }

@@ -1,0 +1,15 @@
+# Text is LF in the repo and in every checkout, so include_str! templates and golden files
+# compare equal on Windows too.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.zip binary

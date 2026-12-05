@@ -12,6 +12,16 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Hex sha-256 of a file's content with CRLF read as LF (binary data is hashed as is).
+///
+/// Gate files, frozen tests and extensions are hashed this way: a checkout, an editor or git's
+/// autocrlf that only changes line endings must not look like tampering (a false "gate files
+/// changed") nor invalidate a trust. The cost is that a change from LF to CRLF alone goes
+/// unseen, which changes no meaning for the text files hashed here.
+pub fn sha256_text(data: &[u8]) -> String {
+    sha256(&crate::text::lf_bytes(data))
+}
+
 /// Hex sha-256 of `data`.
 pub fn sha256(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -147,7 +157,10 @@ fn collect(base: &Path, path: &Path, out: &mut BTreeMap<String, String>) {
         }
     } else if let Ok(bytes) = std::fs::read(path) {
         let name = path.strip_prefix(base).unwrap_or(path);
-        out.insert(name.display().to_string(), sha256(&bytes));
+        out.insert(
+            name.to_string_lossy().replace('\\', "/"),
+            sha256_text(&bytes),
+        );
     }
 }
 
@@ -190,7 +203,7 @@ pub fn hash_matching(root: &Path, patterns: &str) -> BTreeMap<String, String> {
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 if pats.iter().any(|p| glob_match(p, &rel)) {
                     if let Ok(bytes) = std::fs::read(&path) {
-                        out.insert(rel, sha256(&bytes));
+                        out.insert(rel, sha256_text(&bytes));
                     }
                 }
             }
@@ -241,7 +254,7 @@ fn read_store(ws: &Workspace) -> BTreeMap<String, String> {
 pub fn is_trusted(ws: &Workspace, name: &str, source: &str) -> bool {
     read_store(ws)
         .get(name)
-        .is_some_and(|h| *h == sha256(source.as_bytes()))
+        .is_some_and(|h| *h == sha256_text(source.as_bytes()))
 }
 
 /// Trust every extension file as it is now (replacing earlier entries of this workspace);
@@ -256,7 +269,10 @@ pub fn trust_extensions(ws: &Workspace) -> Result<Vec<String>> {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "js") {
             let src = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
-            entries.insert(e.file_name().to_string_lossy().into_owned(), sha256(&src));
+            entries.insert(
+                e.file_name().to_string_lossy().into_owned(),
+                sha256_text(&src),
+            );
         }
     }
     let names = entries.keys().cloned().collect();

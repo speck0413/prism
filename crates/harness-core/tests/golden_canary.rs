@@ -12,7 +12,9 @@ fn golden(name: &str, actual: &str) {
         std::fs::write(&path, actual).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path).expect("golden missing; run with GOLDEN_UPDATE=1");
+    let want = std::fs::read_to_string(&path)
+        .expect("golden missing; run with GOLDEN_UPDATE=1")
+        .replace("\r\n", "\n");
     assert_eq!(actual, want, "golden {name} changed");
 }
 

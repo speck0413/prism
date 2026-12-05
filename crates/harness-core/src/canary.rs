@@ -314,7 +314,7 @@ pub fn corpus(roots: &[PathBuf]) -> Vec<char> {
         let found: Vec<(String, String)> = files
             .iter()
             .filter_map(|f| {
-                let body = std::fs::read_to_string(f).ok()?;
+                let body = crate::text::read(f).ok()?;
                 Some((
                     f.strip_prefix(root).unwrap_or(f).display().to_string(),
                     body,
@@ -1038,7 +1038,7 @@ pub fn load(model_id: &str) -> Result<Report> {
     } else {
         result_path(model_id, false)
     };
-    let text = std::fs::read_to_string(&path).with_context(|| {
+    let text = crate::text::read(&path).with_context(|| {
         format!(
             "no canary result for {model_id} ({}); run `harness canary {model_id}` first",
             path.display()

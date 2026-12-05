@@ -138,7 +138,7 @@ impl Workflow {
 pub fn load(ws: &Workspace, name: &str, ext_kinds: &[String]) -> Result<Workflow> {
     check_name(name)?;
     let path = ws.workflows_dir().join(format!("{name}.toml"));
-    let text = std::fs::read_to_string(&path)
+    let text = crate::text::read(&path)
         .with_context(|| format!("reading workflow {name} ({})", path.display()))?;
     let config = Config::load(ws)?;
     let known: Vec<String> = agents::list(ws)?.into_iter().map(|a| a.name).collect();
@@ -151,7 +151,7 @@ pub fn load(ws: &Workspace, name: &str, ext_kinds: &[String]) -> Result<Workflow
 pub fn load_lenient(ws: &Workspace, name: &str) -> Result<Workflow> {
     check_name(name)?;
     let path = ws.workflows_dir().join(format!("{name}.toml"));
-    let text = std::fs::read_to_string(&path)
+    let text = crate::text::read(&path)
         .with_context(|| format!("reading workflow {name} ({})", path.display()))?;
     let kinds: Vec<String> = toml::from_str::<Workflow>(&text)
         .map(|w| {

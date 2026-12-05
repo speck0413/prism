@@ -40,8 +40,7 @@ pub fn list(ws: &Workspace) -> Result<Vec<Agent>> {
 }
 
 fn load(path: &Path) -> Result<Agent> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = crate::text::read(path).with_context(|| format!("reading {}", path.display()))?;
     let (fields, body) = frontmatter::parse(&text);
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     Ok(Agent {

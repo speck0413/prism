@@ -53,6 +53,7 @@ pub mod stats;
 pub mod stream;
 pub mod tasks;
 pub mod templates;
+pub mod text;
 pub mod thread;
 #[cfg(feature = "tls")]
 pub mod tls;

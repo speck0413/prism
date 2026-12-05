@@ -22,6 +22,7 @@ pub struct PromptParts<'a> {
 
 /// Fill the placeholders in `template` and drop the blank lines empty sections leave behind.
 pub fn render(template: &str, ctx: &PromptParts) -> String {
+    let template = &crate::text::lf(template);
     let has = |names: &[&str]| ctx.tools.iter().any(|t| names.contains(&t.as_str()));
     let mut filled = conditional(template, "subagents", ctx.subagents);
     filled = conditional(&filled, "tools", !ctx.tools.is_empty());
@@ -70,7 +71,7 @@ fn render_with(
 ) -> Result<String> {
     let path = ws.system_prompt_path();
     let template =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        crate::text::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let notes = tool_notes(Some(ws), tools);
     let ctx = PromptParts {
         tools,
