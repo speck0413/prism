@@ -57,7 +57,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   /remember FACT, /interrupt, /quit, /reload [item|all],
                                                   /skill:NAME /rules:FILE /design:NAME /memory (add to next message),
                                                   /mcp:NAME (attach an MCP server; restarts the session with resume)
-    harness session start [--model M] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
+    harness session start [--model M] [--task ID] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
     harness remote check|install|init|chat|attach|run|logs|stop|sessions HOST[:PATH]      see docs/REMOTE.md
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
     harness memory [--numbered]                   print memory.md      harness forget N   remove line N
@@ -72,6 +72,10 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness skill list
     harness task add TITLE [--body T] [--workflow tdd]   task list [--state S] | show ID | rm ID
     harness task move ID STATE [--note N]         task approve ID [--note N] | reject ID --note N
+    harness task thread ID [--follow] [--json]    the task's message board: attempts, signals, checks, transitions, notes
+    harness task note ID TEXT                     owner feedback: into a session working on the task, else its next dispatch
+    harness board [--json] [--watch]              kanban: a column per workflow state, a card per task (green done, yellow
+                                                  in progress, red failed/blocked, grey queued); --watch prints on every change
     harness flow run ID | --all                   run tasks through their workflow (red/green/redteam/approve)
     harness plan REQUEST                          planner agent splits a request into tasks
     harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
@@ -86,5 +90,12 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   cached probe), estimated split (≈), auto-compact setting, last compaction
     harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
     harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
+
+### For front ends
+
+The TUI and the egui app render data that `harness-core` provides: `board::snapshot`, `events::watch`
+(`WsEvent`: task_changed, thread_appended, dispatch_recorded, session_event, reload_needed,
+context_changed), `actions::{move_to, approve, reject, retry, run_now, note}`,
+`conversation::for_task` and `thread::read`. See "Board, thread and events" in docs/DESIGN.md.
 
 Run `harness` with no subcommand for help.

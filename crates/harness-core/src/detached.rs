@@ -64,6 +64,9 @@ pub struct State {
     pub started: u64,
     pub updated: u64,
     pub heartbeat: u64,
+    /// The task this session works on (`session start --task`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<u32>,
 }
 
 impl State {
@@ -78,6 +81,7 @@ impl State {
             started: t,
             updated: t,
             heartbeat: t,
+            task: None,
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -190,6 +194,16 @@ pub struct Tail {
 impl Tail {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A tail that starts at the end of `path` as it is now (only later lines are returned).
+    pub fn from_end(path: &Path) -> Self {
+        let offset = fs::read(path).map_or(0, |b| {
+            b.iter()
+                .rposition(|c| *c == b'\n')
+                .map_or(0, |i| i as u64 + 1)
+        });
+        Self { offset }
     }
 
     /// New complete lines since the last call (none when the file does not exist yet).

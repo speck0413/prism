@@ -156,13 +156,17 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
-pub fn start(model: Option<&str>) -> Result<String> {
+pub fn start(model: Option<&str>, task: Option<u32>) -> Result<String> {
     let ws = workspace()?;
     let (id, paths) = detached::create(&ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = model {
         args.push("--model".into());
         args.push(m.into());
+    }
+    if let Some(t) = task {
+        args.push("--task".into());
+        args.push(t.to_string().into());
     }
     spawn_detached(
         &std::env::current_exe()?,
@@ -198,11 +202,13 @@ fn touch(state: &Mutex<State>, f: impl FnOnce(&mut State)) {
 }
 
 /// The holder: owns one live backend session and serves it through the session files.
-pub fn serve(id: &str, model: Option<String>) -> Result<()> {
+pub fn serve(id: &str, model: Option<String>, task: Option<u32>) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
     let log = Arc::new(Mutex::new(EventLog::open(&paths)));
-    let state = Arc::new(Mutex::new(State::new(id, model.as_deref().unwrap_or(""))));
+    let mut initial = State::new(id, model.as_deref().unwrap_or(""));
+    initial.task = task;
+    let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     match open_session(&ws, model.as_deref()) {
         Ok((control, events, model_name)) => {

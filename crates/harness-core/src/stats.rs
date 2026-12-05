@@ -149,6 +149,7 @@ mod tests {
             requests: 0,
             peak_context_tokens: 0,
             guard_tripped: None,
+            prompt: None,
         }
     }
 

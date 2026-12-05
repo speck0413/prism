@@ -5048,3 +5048,364 @@ fn a_prompt_that_looks_like_a_flag_is_sent_on_stdin_not_in_the_argument_list() {
         .split('\0')
         .all(|a| a != "--help me with this"));
 }
+
+// ---- task thread, board, live events, task actions, conversation data ----
+
+impl Env {
+    /// Start `harness args` with its stdout as a channel of lines (for `--watch` and `--follow`).
+    fn spawn_lines(&self, args: &[&str]) -> (Child, Receiver<String>) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        cmd.args(args)
+            .current_dir(self.workspace())
+            .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
+            .env("HARNESS_TEST_DIR", self.path("t"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        self.isolate(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(|l| l.ok())
+            {
+                let _ = tx.send(l);
+            }
+        });
+        (child, rx)
+    }
+
+    /// The thread of task `id` as parsed JSON lines.
+    fn thread(&self, id: &str) -> Vec<serde_json::Value> {
+        self.ok(&["task", "thread", id, "--json"])
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn board(&self) -> serde_json::Value {
+        serde_json::from_str(self.ok(&["board", "--json"]).trim()).unwrap()
+    }
+}
+
+fn card(board: &serde_json::Value, id: u64) -> serde_json::Value {
+    board["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn next_line_where(
+    rx: &Receiver<String>,
+    f: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    loop {
+        let l = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("no matching line in time");
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) {
+            if f(&v) {
+                return v;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_thread_records_every_event_of_a_flow() {
+    let env = Env::flow("test -f built || { seq 1 60; echo boom; exit 3; }");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(3, "touch built");
+    env.reply(2, "SIGNAL: done wrote it");
+    env.ok(&["flow", "run", "1"]);
+    let t = env.thread("1");
+    let of = |k: &str| -> Vec<&serde_json::Value> { t.iter().filter(|e| e["kind"] == k).collect() };
+    for e in &t {
+        assert!(
+            e["ts"].is_string() && e["from"].is_string() && e["refs"].is_object(),
+            "{e}"
+        );
+    }
+    // red, green, green again, redteam
+    assert_eq!(of("attempt_started").len(), 4);
+    assert_eq!(of("attempt_started")[2]["refs"]["attempt"], 2);
+    let signals = of("signal");
+    assert_eq!(signals[1]["text"], "wrote it");
+    assert_eq!(signals[1]["refs"]["signal"], "done");
+    assert_eq!(signals[1]["from"], "implementer");
+    let failed = of("check")
+        .into_iter()
+        .find(|c| c["refs"]["state"] == "green" && c["refs"]["exit_code"] == 3)
+        .expect("the failed green check");
+    assert_eq!(
+        failed["refs"]["log"],
+        ".harness/runs/checks/0001-green-1.log"
+    );
+    assert_eq!(failed["refs"]["passed"], false);
+    let tail = failed["text"].as_str().unwrap();
+    assert!(
+        tail.contains("boom") && tail.starts_with("22\n") && !tail.contains("\n21\n"),
+        "{tail}"
+    );
+    let handoff = of("handoff");
+    assert!(
+        handoff[0]["text"].as_str().unwrap().contains("exited 3"),
+        "{handoff:?}"
+    );
+    let moves: Vec<String> = of("transition")
+        .iter()
+        .map(|e| format!("{}>{}", e["refs"]["from"], e["refs"]["to"]))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            "\"todo\">\"red\"",
+            "\"red\">\"green\"",
+            "\"green\">\"redteam\"",
+            "\"redteam\">\"approve\""
+        ]
+    );
+    // The text form prints the same entries.
+    let text = env.ok(&["task", "thread", "1"]);
+    assert!(
+        text.contains("[check] flow:") && text.contains("[transition] harness:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_owner_note_goes_into_the_next_dispatch_prompt_once() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    let said = env.ok(&["task", "note", "1", "use sqlite, not postgres"]);
+    assert!(said.contains("next dispatch"), "{said}");
+    env.ok(&["flow", "run", "1"]);
+    let first = std::fs::read_to_string(env.path("t/stdin.1")).unwrap();
+    assert!(
+        first.contains("Owner feedback: use sqlite, not postgres"),
+        "{first}"
+    );
+    assert!(first.contains("harness ctx load thread:0001"), "{first}");
+    let second = std::fs::read_to_string(env.path("t/stdin.2")).unwrap();
+    assert!(!second.contains("Owner feedback"), "{second}");
+    let t = env.thread("1");
+    let note = t.iter().find(|e| e["kind"] == "human_note").unwrap();
+    assert_eq!(note["from"], "owner");
+    assert!(t
+        .iter()
+        .any(|e| e["kind"] == "handoff" && e["refs"]["delivered"] == note["refs"]["id"]));
+    // Notes on a task that does not exist are refused.
+    assert!(!env.harness(&["task", "note", "9", "x"]).status.success());
+}
+
+#[test]
+fn an_owner_note_reaches_the_inbox_of_a_session_working_on_the_task() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    let ws = harness_core::workspace::Workspace::at(env.workspace());
+    let (id, paths) = harness_core::detached::create(&ws).unwrap();
+    let mut state = harness_core::detached::State::new(&id, "m");
+    state.status = harness_core::detached::Status::Working;
+    state.task = Some(1);
+    paths.write_state(&state).unwrap();
+    let said = env.ok(&["task", "note", "1", "mind the edge case"]);
+    assert!(said.contains(&format!("session {id}")), "{said}");
+    let inbox = std::fs::read_to_string(paths.inbox()).unwrap();
+    assert!(
+        inbox.contains("Owner feedback: mind the edge case"),
+        "{inbox}"
+    );
+    // Delivered already: the dispatch prompt does not repeat it.
+    env.ok(&["flow", "run", "1"]);
+    let first = std::fs::read_to_string(env.path("t/stdin.1")).unwrap();
+    assert!(!first.contains("mind the edge case"), "{first}");
+}
+
+#[test]
+fn the_thread_is_a_context_item_only_while_its_task_is_dispatched() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    let exe = env!("CARGO_BIN_EXE_harness");
+    env.hook(
+        2,
+        &format!(
+            "touch built; {exe} ctx list > \"$HARNESS_TEST_DIR/ctx.during\"; \
+             {exe} ctx load thread:0001 > \"$HARNESS_TEST_DIR/thread.during\""
+        ),
+    );
+    env.ok(&["flow", "run", "1"]);
+    let during = env.read("t/ctx.during");
+    assert!(during.contains("thread:0001"), "{during}");
+    let loaded = env.read("t/thread.during");
+    assert!(loaded.contains("[attempt_started] flow:"), "{loaded}");
+    assert!(!env.ok(&["ctx", "list"]).contains("thread:"));
+    // Still loadable on demand afterwards.
+    assert!(env
+        .ok(&["ctx", "load", "thread:1"])
+        .contains("[transition]"));
+}
+
+#[test]
+fn the_board_has_columns_cards_status_and_colours() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "One"]);
+    env.ok(&["task", "add", "Two"]);
+    env.ok(&["task", "add", "Three"]);
+    env.ok(&["task", "add", "Four"]);
+    env.hook(2, "touch built");
+    env.reply(1, "SIGNAL: done tests are red");
+    env.ok(&["flow", "run", "1"]);
+    env.ok(&["task", "move", "3", "blocked", "--note", "stuck"]);
+    env.ok(&["task", "move", "4", "done"]);
+    let b = env.board();
+    let cols: Vec<&str> = b["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cols,
+        ["todo", "red", "green", "redteam", "approve", "blocked", "done"]
+    );
+    let one = card(&b, 1);
+    assert_eq!(one["state"], "approve");
+    assert_eq!(one["status"], "in_progress");
+    assert_eq!(one["color"], "yellow");
+    assert_eq!(one["waiting_for_human"], true);
+    assert_eq!(one["last_signal"], "ok");
+    assert!(
+        (one["cost_usd"].as_f64().unwrap() - 0.03).abs() < 1e-9,
+        "{one}"
+    );
+    let two = card(&b, 2);
+    assert_eq!(
+        (two["status"].clone(), two["color"].clone()),
+        ("queued".into(), "grey".into())
+    );
+    assert_eq!(card(&b, 3)["color"], "red");
+    assert_eq!(card(&b, 4)["color"], "green");
+    assert_eq!(card(&b, 4)["status"], "done");
+    let text = env.ok(&["board"]);
+    assert!(text.contains("== approve ==\n0001 [yellow] One"), "{text}");
+    assert!(text.contains("waiting for you"), "{text}");
+}
+
+#[test]
+fn board_watch_prints_a_new_snapshot_on_every_change() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "One"]);
+    let (mut child, rx) = env.spawn_lines(&["board", "--json", "--watch"]);
+    let first = next_line_where(&rx, |_| true);
+    assert_eq!(card(&first, 1)["state"], "todo");
+    env.ok(&["task", "move", "1", "green"]);
+    let moved = next_line_where(&rx, |b| card(b, 1)["state"] == "green");
+    assert_eq!(card(&moved, 1)["status"], "queued");
+    env.ok(&["task", "move", "1", "blocked"]);
+    let blocked = next_line_where(&rx, |b| card(b, 1)["state"] == "blocked");
+    assert_eq!(card(&blocked, 1)["color"], "red");
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn thread_follow_prints_entries_as_they_are_added() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "One"]);
+    let (mut child, rx) = env.spawn_lines(&["task", "thread", "1", "--follow", "--json"]);
+    env.ok(&["task", "note", "1", "hello there"]);
+    let v = next_line_where(&rx, |e| e["kind"] == "human_note");
+    assert_eq!(v["text"], "hello there");
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn the_conversation_of_a_task_is_built_from_its_transcripts() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login", "--body", "User can sign in."]);
+    env.hook(2, "touch built");
+    // Call 2 reads a file before it answers.
+    std::fs::write(
+        env.path("t/pre.2"),
+        concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"src/a.rs"}}],"usage":{}}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"line one of the file"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    env.ok(&["task", "note", "1", "keep it small"]);
+    env.ok(&["flow", "run", "1"]);
+    let ws = harness_core::workspace::Workspace::at(env.workspace());
+    let turns = harness_core::conversation::for_task(&ws, 1).unwrap();
+    let states: Vec<(&str, u32)> = turns
+        .iter()
+        .map(|t| (t.state.as_deref().unwrap(), t.attempt))
+        .collect();
+    assert_eq!(states, [("red", 1), ("green", 1), ("redteam", 1)]);
+    assert!(
+        turns[0].user.contains("Task 0001: Login"),
+        "{}",
+        turns[0].user
+    );
+    assert!(turns[0].user.contains("Owner feedback: keep it small"));
+    assert_eq!(turns[0].assistant, "SIGNAL: done ok");
+    assert_eq!(turns[0].agent.as_deref(), Some("tdd-red"));
+    assert!((turns[0].cost_usd - 0.01).abs() < 1e-9);
+    assert_eq!((turns[0].input_tokens, turns[0].output_tokens), (10, 5));
+    let t = &turns[1];
+    assert_eq!(t.tools.len(), 1);
+    assert_eq!(t.tools[0].name, "Read");
+    assert_eq!(t.tools[0].input, "src/a.rs");
+    assert_eq!(
+        t.tools[0].result_preview.as_deref(),
+        Some("line one of the file")
+    );
+    assert_eq!(t.tools[0].result_chars, Some(20));
+    assert!(turns[0].tools.is_empty());
+    // Previews are cut when asked.
+    let cut = harness_core::conversation::for_task_with(&ws, 1, 4).unwrap();
+    assert_eq!(cut[1].tools[0].result_preview.as_deref(), Some("line..."));
+}
+
+#[test]
+fn run_now_starts_a_flow_run_and_returns_before_it_ends() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    // A wrapper that gives the child the test's fake claude, as the CLI tests do.
+    let wrapper = env.path("run-harness.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport HARNESS_CLAUDE_BIN='{}' HARNESS_TEST_DIR='{}' HARNESS_CATALOGUE_URL='file://{}' XDG_CACHE_HOME='{}' HARNESS_CLAUDE_VERSIONS='{}'\nexec '{}' \"$@\"\n",
+            env.path(env.bin).display(),
+            env.path("t").display(),
+            env.path("catalogue.json").display(),
+            env.path("cache").display(),
+            env.path("versions").display(),
+            env!("CARGO_BIN_EXE_harness"),
+        ),
+    )
+    .unwrap();
+    make_executable(&wrapper);
+    let ws = harness_core::workspace::Workspace::at(env.workspace());
+    let events = harness_core::events::watch(&ws);
+    let log = harness_core::actions::run_now(&ws, &wrapper, 1).unwrap();
+    assert!(log.ends_with(".harness/runs/flow-0001.log"));
+    // Wait for the run through the live events, not by sleeping.
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while harness_core::tasks::get(&ws, 1).unwrap().state != "approve" {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        events
+            .recv_timeout(left)
+            .expect("the run did not reach approval");
+    }
+    assert_eq!(env.calls(), 3);
+    let out = std::fs::read_to_string(log).unwrap();
+    assert!(out.contains("waiting for approval"), "{out}");
+}

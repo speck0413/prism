@@ -57,7 +57,7 @@ impl Watch {
 }
 
 /// Per item: every file's modification time and size.
-fn signatures(ws: &Workspace) -> BTreeMap<Item, Vec<(String, u128, u64)>> {
+pub(crate) fn signatures(ws: &Workspace) -> BTreeMap<Item, Vec<(String, u128, u64)>> {
     Item::ALL
         .iter()
         .map(|&item| {

@@ -111,6 +111,15 @@ enum Command {
     /// Entry points Claude Code calls (not for hand use)
     #[command(subcommand)]
     Hook(HookCommand),
+    /// The kanban board: a column per workflow state, a card per task
+    Board {
+        /// One JSON document per snapshot
+        #[arg(long)]
+        json: bool,
+        /// Print a new snapshot on every change
+        #[arg(long)]
+        watch: bool,
+    },
     /// Have the planner agent split a request into tasks
     Plan { request: String },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
@@ -180,6 +189,9 @@ enum SessionCommand {
     Start {
         #[arg(long)]
         model: Option<String>,
+        /// The task this session works on: its owner notes go to this session
+        #[arg(long)]
+        task: Option<String>,
     },
     /// The holder itself (started by `session start`, not by hand)
     #[command(hide = true)]
@@ -187,6 +199,8 @@ enum SessionCommand {
         id: String,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        task: Option<u32>,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -351,6 +365,18 @@ enum TaskCommand {
     },
     /// Delete a task
     Rm { id: String },
+    /// Print a task's thread (checks, signals, transitions, owner notes)
+    Thread {
+        id: String,
+        /// Keep printing new entries
+        #[arg(long)]
+        follow: bool,
+        /// Raw JSON lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an owner note to a task: sent to a session working on it, else put in its next dispatch
+    Note { id: String, text: String },
     /// Approve a task waiting in a human state
     Approve {
         id: String,
@@ -418,11 +444,15 @@ fn main() -> Result<()> {
             }
         }
         Some(Command::Session(c)) => match c {
-            SessionCommand::Start { model } => {
-                println!("{}", sessions::start(model.as_deref())?);
+            SessionCommand::Start { model, task } => {
+                let task = task
+                    .as_deref()
+                    .map(harness_core::tasks::parse_id)
+                    .transpose()?;
+                println!("{}", sessions::start(model.as_deref(), task)?);
                 Ok(())
             }
-            SessionCommand::Serve { id, model } => sessions::serve(&id, model),
+            SessionCommand::Serve { id, model, task } => sessions::serve(&id, model, task),
             SessionCommand::List => sessions::list(),
             SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
             SessionCommand::Stop { id } => sessions::stop(&id),
@@ -506,10 +536,13 @@ fn main() -> Result<()> {
             TaskCommand::Show { id } => commands::task_show(&id),
             TaskCommand::Move { id, state, note } => commands::task_move(&id, &state, &note),
             TaskCommand::Rm { id } => commands::task_rm(&id),
+            TaskCommand::Thread { id, follow, json } => commands::task_thread(&id, follow, json),
+            TaskCommand::Note { id, text } => commands::task_note(&id, &text),
             TaskCommand::Approve { id, note } => commands::task_approve(&id, &note),
             TaskCommand::Reject { id, note } => commands::task_reject(&id, &note),
         },
         Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
+        Some(Command::Board { json, watch }) => commands::board_show(json, watch),
         Some(Command::Plan { request }) => commands::plan(&request),
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),

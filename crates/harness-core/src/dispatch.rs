@@ -5,6 +5,7 @@ use crate::backend::{preflight, Backend, TurnRequest};
 use crate::engine::{self, Meta, TurnOutcome};
 use crate::setup::{Overrides, Setup};
 use crate::stream::Event;
+use crate::thread::{self, Kind};
 use crate::workspace::Workspace;
 use anyhow::{bail, Result};
 
@@ -26,6 +27,7 @@ pub struct Call {
 /// feature the workspace uses gets a warning on stderr; resuming on one that cannot is an error.
 pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome> {
     let agent = call.agent.as_ref();
+    let call_agent = agent.map(|a| a.name.clone());
     let model = call.model.or_else(|| agent.and_then(|a| a.model.clone()));
     let tools = agent.and_then(|a| a.tools.clone());
     let backend_name = agent.and_then(|a| a.backend.clone());
@@ -40,10 +42,26 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         (None, None) => None,
     };
     // The role's text is added here and nowhere else.
-    let prompt = match agent {
+    let mut prompt = match agent {
         Some(a) if !a.prompt.is_empty() => format!("{}\n\n{}", a.prompt, call.prompt),
         _ => call.prompt.clone(),
     };
+    // A task's call: owner notes not yet delivered ride in the prompt, and its thread is offered
+    // as a lazy context item while the call lasts.
+    let task_id = call
+        .meta
+        .task
+        .as_deref()
+        .and_then(|t| t.parse::<u32>().ok());
+    let _dispatching = task_id.map(|id| {
+        for n in thread::take_pending(ws, id) {
+            prompt.push_str(&format!("\n\nOwner feedback: {}", n.text));
+        }
+        prompt.push_str(&format!(
+            "\n\nThe task's thread (checks, signals, owner notes): `harness ctx load thread:{id:04}`\n"
+        ));
+        thread::dispatching(ws, id)
+    });
     let req = setup.turn(
         ws,
         &prompt,
@@ -59,7 +77,54 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         },
     );
     preflight(backend.as_ref(), &req.spec)?;
-    run_with_mcp(ws, setup, backend.as_ref(), &req, |_| {})
+    let result = run_with_mcp(ws, setup, backend.as_ref(), &req, |e| {
+        if let Some(id) = task_id {
+            thread_event(ws, id, call_agent.as_deref(), e);
+        }
+    });
+    if let (Err(e), Some(id)) = (&result, task_id) {
+        thread::record(
+            ws,
+            id,
+            Kind::Error,
+            call_agent.as_deref().unwrap_or("harness"),
+            &format!("{e:#}"),
+            serde_json::json!({}),
+        );
+    }
+    result
+}
+
+/// The events of a task's call that belong in its thread.
+fn thread_event(ws: &Workspace, id: u32, agent: Option<&str>, e: &Event) {
+    let from = agent.unwrap_or("harness");
+    match e {
+        Event::Compacted {
+            pre_tokens,
+            post_tokens,
+            trigger,
+            ..
+        } => thread::record(
+            ws,
+            id,
+            Kind::Compaction,
+            from,
+            &format!("context compacted: {pre_tokens} -> {post_tokens} tokens ({trigger})"),
+            serde_json::json!({ "pre_tokens": pre_tokens, "post_tokens": post_tokens }),
+        ),
+        Event::GuardTripped { rule, message } => thread::record(
+            ws,
+            id,
+            Kind::Guard,
+            from,
+            message,
+            serde_json::json!({ "rule": rule }),
+        ),
+        Event::Error { message } => {
+            thread::record(ws, id, Kind::Error, from, message, serde_json::json!({}))
+        }
+        _ => {}
+    }
 }
 
 /// Run a turn; when the agent asked for MCP servers (`harness ctx load mcp:<name>`) and ended its

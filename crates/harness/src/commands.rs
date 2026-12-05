@@ -12,8 +12,8 @@ use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
 use harness_core::workspace::Workspace;
 use harness_core::{
-    advisor, agents, catalogue, context, council, fingerprint, flow, init as core_init, mcp,
-    memory, models, session, skills, tasks, workflow,
+    actions, advisor, agents, board, catalogue, context, council, detached, events, fingerprint,
+    flow, init as core_init, mcp, memory, models, session, skills, tasks, thread,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -485,7 +485,7 @@ impl Printer {
 /// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
 /// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
 pub fn chat_detached(model: Option<String>) -> Result<()> {
-    let id = crate::sessions::start(model.as_deref())?;
+    let id = crate::sessions::start(model.as_deref(), None)?;
     eprintln!("session {id} (the holder keeps running when you detach; `harness session stop {id}` ends it)");
     crate::sessions::attach(&id, 0, false)
 }
@@ -868,21 +868,75 @@ pub fn task_show(id: &str) -> Result<()> {
 pub fn task_move(id: &str, state: &str, note: &str) -> Result<()> {
     let ws = workspace()?;
     let id = tasks::parse_id(id)?;
-    let task = tasks::get(&ws, id)?;
-    let mut valid = vec![
-        tasks::TODO.to_string(),
-        tasks::BLOCKED.into(),
-        tasks::DONE.into(),
-    ];
-    let ext = load_extensions(&ws);
-    if let Ok(wf) = workflow::load(&ws, &task.workflow, &ext.step_kinds()) {
-        valid.extend(wf.states.into_iter().map(|s| s.id));
+    let before = tasks::get(&ws, id)?.state;
+    actions::move_to(&ws, &load_extensions(&ws), id, state, note)?;
+    println!("task {id:04}: {before} -> {state}");
+    Ok(())
+}
+
+pub fn task_thread(id: &str, follow: bool, json: bool) -> Result<()> {
+    let ws = workspace()?;
+    let id = tasks::parse_id(id)?;
+    tasks::get(&ws, id)?;
+    let show = |lines: Vec<String>| {
+        for l in lines {
+            match (json, serde_json::from_str::<thread::Entry>(&l)) {
+                (true, _) => println!("{l}"),
+                (false, Ok(e)) => println!("{}", thread::render_entry(&e)),
+                _ => {}
+            }
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    };
+    let mut tail = detached::Tail::new();
+    let path = thread::path(&ws, id);
+    show(tail.read(&path));
+    if !follow {
+        return Ok(());
     }
-    if !valid.iter().any(|v| v == state) {
-        bail!("unknown state {state:?}; use one of: {}", valid.join(", "));
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        show(tail.read(&path));
     }
-    flow::move_task(&ws, &ext, id, state, note)?;
-    println!("task {id:04}: {} -> {state}", task.state);
+}
+
+pub fn task_note(id: &str, text: &str) -> Result<()> {
+    let ws = workspace()?;
+    let id = tasks::parse_id(id)?;
+    match actions::note(&ws, id, text)? {
+        thread::Delivery::Session(s) => println!("task {id:04}: note sent to session {s}"),
+        thread::Delivery::Pending => {
+            println!("task {id:04}: note saved; it goes into the next dispatch")
+        }
+    }
+    Ok(())
+}
+
+pub fn board_show(json: bool, watch: bool) -> Result<()> {
+    let ws = workspace()?;
+    let print = |b: &board::Board| -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(b)?);
+        } else {
+            println!("{}", board::render_text(b));
+        }
+        std::io::Write::flush(&mut std::io::stdout())?;
+        Ok(())
+    };
+    // Subscribe first, so a change between the first snapshot and the wait is not lost.
+    let events = watch.then(|| events::watch(&ws));
+    let mut last = board::snapshot(&ws)?;
+    print(&last)?;
+    let Some(events) = events else {
+        return Ok(());
+    };
+    while events.recv().is_ok() {
+        let now = board::snapshot(&ws)?;
+        if now != last {
+            print(&now)?;
+            last = now;
+        }
+    }
     Ok(())
 }
 

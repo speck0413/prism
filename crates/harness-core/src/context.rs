@@ -237,7 +237,15 @@ pub fn section(ws: &Workspace, config: &Config) -> Result<String> {
 
 /// What `harness ctx list` prints: the manifest (items kept out of the prompt's inline part).
 pub fn manifest(ws: &Workspace, config: &Config) -> Result<String> {
-    let lines = manifest_lines(&entries(ws)?, config.context.inline_max_chars);
+    let mut all = entries(ws)?;
+    // A task's thread is offered only while the task is being dispatched.
+    for id in crate::thread::dispatching_now(ws) {
+        all.push(Entry::plain(
+            format!("thread:{id:04}"),
+            format!("task {id:04}: checks, signals and owner notes so far"),
+        ));
+    }
+    let lines = manifest_lines(&all, config.context.inline_max_chars);
     Ok(if lines.is_empty() {
         lines
     } else {
@@ -282,6 +290,16 @@ pub fn load(ws: &Workspace, name: &str) -> Result<String> {
             .map(|s| std::fs::read_to_string(&s.path))
             .transpose()?,
         "design" => design(ws, rest).ok(),
+        "thread" => {
+            let id = crate::tasks::parse_id(rest)?;
+            crate::tasks::get(ws, id)?;
+            let entries = crate::thread::read(ws, id);
+            Some(if entries.is_empty() {
+                "no entries yet".to_string()
+            } else {
+                crate::thread::render(&entries)
+            })
+        }
         _ => None,
     };
     match text {

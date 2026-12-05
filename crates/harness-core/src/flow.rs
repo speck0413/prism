@@ -6,6 +6,7 @@ use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
+use crate::thread::{self, Kind as Tk};
 use crate::trust;
 use crate::workflow::{self, Expect, Kind, State, Workflow};
 use crate::workspace::Workspace;
@@ -221,6 +222,21 @@ impl Run<'_> {
                 "task {}: {} attempt {attempt}",
                 self.task.id, st.id
             ));
+            let model = st
+                .agent
+                .as_ref()
+                .and_then(|n| self.agents.iter().find(|a| &a.name == n))
+                .and_then(|a| a.model.clone());
+            thread::record(
+                self.ws,
+                self.task.id,
+                Tk::AttemptStarted,
+                "flow",
+                &format!("{} attempt {attempt}", st.id),
+                serde_json::json!({
+                    "state": st.id, "attempt": attempt, "agent": st.agent, "model": model,
+                }),
+            );
             let step = self.attempt(&st, attempt, &feedback, &mut sessions)?;
             match step {
                 Step::Pass(n) => {
@@ -245,6 +261,14 @@ impl Run<'_> {
                         "task {}: rate limited in {}; try again after the limit resets {when}",
                         self.task.id, st.id
                     ));
+                    thread::record(
+                        self.ws,
+                        self.task.id,
+                        Tk::Error,
+                        "flow",
+                        &format!("rate limited; try again after the limit resets {when}"),
+                        serde_json::json!({ "rate_limited": true, "resets_at": resets_at }),
+                    );
                     return Ok(Outcome::RateLimited {
                         state: st.id,
                         resets_at,
@@ -252,6 +276,18 @@ impl Run<'_> {
                 }
                 Step::Fail(text) => {
                     log(&format!("task {}: {} failed", self.task.id, st.id));
+                    thread::record(
+                        self.ws,
+                        self.task.id,
+                        Tk::Handoff,
+                        "flow",
+                        &text,
+                        serde_json::json!({
+                            "from": st.id,
+                            "to": st.on_fail.as_deref().unwrap_or(&st.id),
+                            "attempt": attempt,
+                        }),
+                    );
                     if attempt >= st.max_attempts {
                         let why = format!("{} failed {attempt} times", st.id);
                         return self.block(&st.id, why, log);
@@ -357,6 +393,14 @@ impl Run<'_> {
                 if let Some((_, resets_at)) = out.rate_limit {
                     return Ok(Step::RateLimited(resets_at));
                 }
+                thread::record(
+                    self.ws,
+                    self.task.id,
+                    Tk::Error,
+                    &agent.name,
+                    &format!("backend error: {}", d.result),
+                    serde_json::json!({ "state": st.id }),
+                );
                 return Ok(Step::Blocked(format!("backend error: {}", d.result)));
             }
             let final_text = if out.last_text.is_empty() {
@@ -365,6 +409,23 @@ impl Run<'_> {
                 &out.last_text
             };
             let (signal, n) = parse_signal(final_text);
+            thread::record(
+                self.ws,
+                self.task.id,
+                Tk::Signal,
+                &agent.name,
+                &n,
+                serde_json::json!({
+                    "state": st.id,
+                    "attempt": attempt,
+                    "signal": match signal {
+                        Signal::Done => "done",
+                        Signal::ChangesNeeded => "changes_needed",
+                        Signal::Blocked => "blocked",
+                        Signal::Malformed => "malformed",
+                    },
+                }),
+            );
             match signal {
                 Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
                 Signal::ChangesNeeded if st.check.is_none() => {
@@ -406,6 +467,7 @@ impl Run<'_> {
                 self.task.id, st.id
             ));
             let result = run_check(self.ws, pre, &plog, timeout)?;
+            self.record_check(st, attempt, "precheck", pre, Expect::Pass, result, &plog);
             if !check_ok(Expect::Pass, result) {
                 return Ok(Step::Fail(check_feedback(
                     self.ws,
@@ -419,6 +481,7 @@ impl Run<'_> {
             }
         }
         let result = run_check(self.ws, cmd, &log, timeout)?;
+        self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
         if check_ok(st.expect, result) {
             return match flagged {
                 Some(n) if st.signal_fails => Ok(Step::Fail(format!("The agent reported: {n}"))),
@@ -428,6 +491,41 @@ impl Run<'_> {
         Ok(Step::Fail(check_feedback(
             self.ws, "check", cmd, st.expect, result, &log, &note,
         )))
+    }
+
+    /// A `check` thread entry: the exit code, the log's path and its last lines.
+    #[allow(clippy::too_many_arguments)]
+    fn record_check(
+        &self,
+        st: &State,
+        attempt: u32,
+        what: &str,
+        cmd: &str,
+        expect: Expect,
+        result: CheckResult,
+        log: &Path,
+    ) {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+        let shown = log.strip_prefix(&self.ws.root).unwrap_or(log).display();
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::Check,
+            "flow",
+            &tail,
+            serde_json::json!({
+                "state": st.id,
+                "attempt": attempt,
+                "check": what,
+                "cmd": cmd,
+                "exit_code": match result { CheckResult::Exit(c) => Some(c), CheckResult::TimedOut => None },
+                "timed_out": result == CheckResult::TimedOut,
+                "log": shown.to_string(),
+                "passed": check_ok(expect, result),
+            }),
+        );
     }
 
     /// Files the red step froze that changed or vanished since.

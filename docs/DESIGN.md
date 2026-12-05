@@ -664,6 +664,63 @@ prompt and that file, then the chair merges their answers into `retros/<date>.md
 to cut tokens (prompt lines, tools, workflow steps), each with the measured evidence. Nothing is
 applied automatically.
 
+## Board, thread and events
+Everything a board front end needs is core data; the TUI and the egui app only render it.
+
+**Task thread** (`thread.rs`): `.harness/tasks/<0007>.thread.jsonl`, one entry per line:
+`{"ts","kind","from","text","refs":{}}`. `ts` is UTC with milliseconds. Kinds: `attempt_started`
+(flow; refs state, attempt, agent, model), `signal` (the agent's SIGNAL; text = note; refs state,
+attempt, signal = done|changes_needed|blocked|malformed), `check` (refs state, attempt, check =
+check|precheck, cmd, exit_code (null on timeout), timed_out, log, passed; text = last 40 lines),
+`transition` (every state change, from `tasks::set_state`; refs from, to; text = note), `human_note`
+(refs id), `handoff` (a failed step's feedback to the next attempt, refs from/to/attempt; also the
+record that an owner note was delivered, refs delivered = note id, via = prompt|session:ID), `guard`
+(refs rule), `error` (refs rate_limited, resets_at for a usage limit), `compaction`. Dispatch and
+the flow runner append; a write failure only warns. `harness task thread ID [--follow] [--json]`
+prints it; `harness task note ID TEXT` adds a `human_note`. Thread files sit under `tasks/`, which is
+not one of the trust gate paths, so appending never trips `Gates::verify`; agents cannot edit them
+(`.harness/**` is denied to Edit/Write).
+
+**Feedback delivery.** A note is always delivered once. If a detached session bound to the task
+(`session start --task ID`, recorded as `task` in its `state.json`) is not over or stale, the note is
+appended to its inbox as `Owner feedback: ...` and marked delivered. Otherwise it stays pending and
+`dispatch` appends `Owner feedback: ...` to the next prompt of that task, then marks it delivered.
+Agents read the rest of the thread lazily: `harness ctx load thread:ID`. The item is listed by
+`ctx list` only while the task is being dispatched (a `runs/dispatching/<id>` marker holding the pid;
+dispatch also names the item in the prompt); loading works any time.
+
+**Board** (`board::snapshot(ws) -> Board`, `harness board [--json] [--watch]`): columns = `todo`, the
+states of the workflows in use (first-seen order, shared ids merge), `blocked`, `done`; each column has a
+`kind` (agent, command, human, an extension kind, ...). Card: id, title, workflow, state, status, color,
+agent, model, attempt, cost_usd, last_signal, waiting_for_human, updated. Status and colour: done =
+green; in_progress = yellow; failed or blocked = red; queued = grey. In a workflow state the status
+comes from the last attempt_started/signal/check/transition/error/guard entry: started, signal done or
+check passed = in_progress; changes_needed, malformed, blocked, check failed, error, guard = failed;
+just moved in, or rate limited = queued. A human state is in_progress with waiting_for_human. Model is
+the last dispatch of that state, else the agent file's; cost is the sum of the task's dispatch records.
+`--watch` prints a snapshot whenever one differs from the last.
+
+**Events** (`events::watch(ws) -> Receiver<WsEvent>`): one thread polls (40 ms) file mtimes/sizes and
+byte offsets; the baseline is taken before the call returns, so only later changes are sent. Events
+(JSON `type`): `task_changed{id}`, `thread_appended{id, entries}`, `dispatch_recorded{record}`,
+`session_event{session, seq, event}` (live/detached `events.jsonl`), `reload_needed{items}` (a
+reloadable item changed, see `reload::Item`), `context_changed` (a `ctx load` was logged, a dispatch
+was recorded, or memory/skills/design/prompts/mcp changed). Changes are held until 150 ms of quiet
+(at most 600 ms when they never stop) and then sent together: task ids and reload items are
+deduplicated and a task's thread entries are merged.
+
+**Actions** (`actions.rs`): `move_to` (validates the state), `approve`, `reject`, `retry` (blocked ->
+the state it was blocked in, else todo), `note`, and `run_now(ws, exe, id)`, which starts
+`exe flow run ID` detached (own process group, output to `runs/flow-<id>.log`) and returns the log
+path at once; `harness_exe()` finds the binary. The CLI uses the same functions.
+
+**Conversation** (`conversation::for_task(ws, id) -> Vec<Turn>`): one turn per dispatch of the task, in
+order; `state` and `attempt` (1, 2, ... per state) group them. A turn has user (the prompt, stored in
+the dispatch record for task calls only), assistant text, tool calls (id, name, short input, result
+preview (200 chars by default, `for_task_with` changes it), result size, is_error), cost, tokens,
+compactions and the transcript path for the full output. Transcripts are split at each `init` so a
+resumed session id shared by several dispatches is divided correctly.
+
 ## Front ends
 Both show four views: **Chat** (streaming transcript, input, status: model, context tokens, session
 cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch table, totals by model),

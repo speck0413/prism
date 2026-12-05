@@ -149,6 +149,9 @@ pub struct DispatchRecord {
     /// The `[guard]` rule that stopped the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_tripped: Option<String>,
+    /// The prompt sent, kept only for task calls (the conversation view shows it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -795,6 +798,12 @@ impl Recorder {
             is_error: done.is_error,
             permission_denials: done.permission_denials.clone(),
             transcript: format!(".harness/runs/transcripts/{}.jsonl", safe_file_name(id)),
+            prompt: self
+                .spec
+                .meta
+                .task
+                .as_ref()
+                .and_then(|_| self.spec.stdin.clone()),
         };
         self.usage = Usage::default();
         append_record(&self.spec.ws, &record)?;

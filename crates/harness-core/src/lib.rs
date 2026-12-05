@@ -1,9 +1,11 @@
 //! Core of harness: workspace files, prompt rendering, the backend seam (Claude is the one
 //! implemented backend), live sessions, the engine threads and run statistics. Front ends only render.
 
+pub mod actions;
 pub mod advisor;
 pub mod agents;
 pub mod backend;
+pub mod board;
 pub mod breakdown;
 pub mod canary;
 pub mod catalogue;
@@ -11,10 +13,12 @@ pub mod claude;
 pub mod compaction;
 pub mod config;
 pub mod context;
+pub mod conversation;
 pub mod council;
 pub mod detached;
 pub mod dispatch;
 pub mod engine;
+pub mod events;
 pub mod ext;
 pub mod fingerprint;
 pub mod flow;
@@ -32,6 +36,7 @@ pub mod skills;
 pub mod stats;
 pub mod stream;
 pub mod tasks;
+pub mod thread;
 pub mod trust;
 pub mod watch;
 pub mod workflow;

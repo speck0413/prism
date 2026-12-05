@@ -148,18 +148,28 @@ pub fn add(ws: &Workspace, title: &str, body: &str, workflow: &str) -> Result<Ta
 /// Set the state, stamp `updated` and append a history line.
 pub fn set_state(ws: &Workspace, id: u32, to: &str, note: &str) -> Result<Task> {
     let mut t = get(ws, id)?;
+    let from = t.state.clone();
     let now = now_iso();
     t.history
         .push(format!("- {now} {} -> {to}: {note}", t.state));
     t.state = to.into();
     t.updated = now;
     save(ws, &t)?;
+    crate::thread::record(
+        ws,
+        id,
+        crate::thread::Kind::Transition,
+        "harness",
+        note,
+        serde_json::json!({ "from": from, "to": to }),
+    );
     Ok(t)
 }
 
 pub fn remove(ws: &Workspace, id: u32) -> Result<()> {
     let t = get(ws, id)?;
     std::fs::remove_file(path_of(ws, &t))?;
+    let _ = std::fs::remove_file(crate::thread::path(ws, id));
     Ok(())
 }
 
