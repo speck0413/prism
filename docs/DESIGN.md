@@ -14,11 +14,11 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 2. **Workspace only.** MCP servers, skills, subagents, prompts, tasks and workflows come only from
    `<workspace>/.harness/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
    user settings, plugins or global MCP.
-3. **Everything editable.** The words an agent reads are markdown files under `.harness/`: roles
-   (`agents/`), the system prompt, skills, rules, design guides. `harness init` writes defaults. Two
-   small frames stay in the code, because the flow runner must be able to rely on them: the state
-   prompt (`Task NNNN: title`, body, `State:`, `Check:`, and the feedback block after a failed check)
-   and the council's evidence pointer and reply headings.
+3. **Everything editable.** Every word a model reads is a markdown file under `.harness/`: roles
+   (`agents/`), the system prompt, every frame the harness puts around a task, a retry, a review or
+   a canary question (`prompts/`), skills, rules, design guides. `harness init` writes the defaults
+   and never overwrites them; the Rust code holds structure and variables, not wording. See
+   "Everything is external".
 4. **Orchestrate, don't think.** The core is a state machine plus known prompts. Agents decide and
    signal back. A check's verdict is its exit code. The core never parses agent prose beyond the
    signal line.
@@ -40,6 +40,7 @@ crates/harness-egui        bin `harness-gui`: egui front end over the same core
 harness.toml               model, permission mode, allowlist, check commands, council
 prompts/system.md          system prompt (pi-derived, templated)
 prompts/flow-rubric.md     the planner's rubric for tier, review and ui (context item `rubric:flow`)
+prompts/*.md, prompts/canary/*.md   every other text a model reads (see Everything is external)
 mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
 design/<name>.md           design guide overrides or additions (see Design guides)
 skills/<name>/SKILL.md     skills (frontmatter: name, description)
@@ -92,10 +93,17 @@ price_ratio = 4.0
 
 [compaction]                     # see Compaction
 default = "auto"
+tier_margin = 0.15
 default_window = 200000          # what "auto" compacts at without a price tier or a lower canary result
 
-[guard]                          # see Guard
+[guard]                          # see Guard; 0 turns a rule off
+max_budget_usd_per_call = 5.0
+max_turns_per_call = 200
+max_wall_minutes_per_call = 60.0
 repeat_tool_limit = 8
+
+[flow]
+tail_lines = 40                  # last lines of a failed check's output the next attempt is shown
 
 [council]
 members = [
@@ -375,8 +383,9 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
 `harness canary <model> [--budget <usd>] [--max <tokens>] [--tries 3] [--step 25000]` measures where
 instructions start to slip as context grows (defaults: budget 3.00 USD, max 200000, tries 3, step
 25000). It costs real money and is never run by tests against the real `claude`.
-- **Protocol** (fixed, in `canary.rs`; the one place prompt text is code, because the checks
-  depend on it). The system prompt holds canaries (a) every reply starts with `George,` and (b)
+- **Protocol** (the templates in `prompts/canary/`; the checks read their expected words from the
+  frontmatter of `prompts/canary/system.md`: `greeting`, `banned`, `ack`, so editing the prompt cannot
+  leave the checks looking for something else). The system prompt holds canaries (a) every reply starts with `George,` and (b)
   never the word `very`; canary (c) is a fact only in the first user message, `The project
   codename is <random word>.` One codename per run, so all sessions share a cached prefix.
 - **Probe.** A fresh live session with compaction off and no tools. It is grown with filler (this
@@ -991,6 +1000,62 @@ cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch ta
   continuously. Sign-in uses `claude auth status --json` (only `loggedIn`) and `claude auth login`
   (the URL and any pasted code stay in memory and are never logged). Tokens, type and status colours
   follow `design/egui.md` in `theme.rs`; tests find widgets by accessible name.
+
+## Everything is external
+The owner's rule: every word a model sees comes from an editable file under `.harness/`, as in
+PRISM. The built-in defaults are embedded in the binary (`defaults/prompts/`), written once by
+`harness init` to `.harness/prompts/`, never overwritten, and read again at each use, so an edit is
+live on the next call and `/reload` lists it as a change of `prompts`. The Rust code holds the
+structure (which template, which variables) and nothing a model reads.
+
+**Syntax** (`templates.rs`). `{{name}}` is replaced by the variable's value; a line holding only
+`{{#name}}` ... `{{/name}}` is kept when the variable is not empty, `{{^name}}` ... `{{/name}}` when it
+is empty; the same pairs work inside a line. A name the code does not supply is left as written.
+Values are never scanned again. One trailing newline of a file is not part of the template. A `---`
+frontmatter holds settings the code reads; a file that lacks one keeps the default's. `messages.md` and
+`ui-check.md` are catalogues: one short line per key in the frontmatter.
+
+**Byte-identical.** The defaults render exactly what the harness always sent. Golden files under
+`crates/harness/tests/golden/` and `crates/harness-core/tests/golden/` (captured before the move;
+`GOLDEN_UPDATE=1 cargo test` rewrites them) hold the prompts of a flow run (state, retry, group review,
+frozen tests, owner notes, skills, thread hint, escalation notes), the planner, the retro, the router,
+the context manifest, the canary protocol, the probes and the UI check's findings.
+
+**The files** (`.harness/prompts/`):
+
+| File | What it controls |
+|---|---|
+| `system.md` | the system prompt (tools, rules, context, cwd) |
+| `router.md`, `router-request.md` | the auto-mode router's system prompt and the message around the task |
+| `flow-rubric.md` | the planner's rubric (`rubric:flow`) |
+| `state.md` | the frame of a workflow state's prompt: the task or group block, the `Check:` line, the feedback block |
+| `task.md` | the task block: id, title, body, state, and the UI card of a `ui` task |
+| `review-group.md`, `review-task.md` | a group review's block and one task line in it (base commit, level, fix-task flags) |
+| `dispatch.md` | what surrounds a call: the role's text, the prompt, listed skills, owner notes, the thread hint |
+| `thread-hint.md` | the line that offers the task's thread as a context item |
+| `owner-feedback.md` | one owner note, in a prompt or a session's inbox |
+| `check-failed.md` | what the next attempt is told after a failed check, precheck or ui check |
+| `frozen-tests.md` | the message when a state changed the tests red wrote |
+| `mcp-continue.md` | the message that resumes a session after servers were attached |
+| `council-member.md`, `council-chair.md`, `council-reply.md` | the retro prompts: evidence pointer and earlier replies |
+| `council-evidence.md`, `council-table.md` | the evidence file's frame and one stats table |
+| `plan-request.md` | the planner's request (with the forced tier) |
+| `probe.md` | the fingerprint and built-in-agents probe: the system prompt (body) and the one message (`prompt:`) |
+| `scaffold-agent.md`, `scaffold-skill.md` | the body of `agent new` and `skill new` stubs |
+| `messages.md` | one line each: manifest lines and descriptions, `ctx load` results, the tool lines of the system prompt, thread notes (attempts, escalations, review raises, owner delivery, compaction, rate limit), feedback lines (agent reported, step failed), retry reasons, hook denials |
+| `ui-check.md` | the sentence of each `harness ui-check` finding |
+| `canary/system.md` | the canary's system prompt; frontmatter `greeting`, `banned`, `ack` are what the checks look for |
+| `canary/intro.md`, `question.md`, `filler.md`, `hard-intro.md`, `rules.md`, `read-task.md`, `distractors.md` | the other canary messages (one distractor note per line) |
+
+Design guides and cards are written to `.harness/design/` by `harness init` too.
+
+**What stays in Rust** (structure, not wording): the XML wrappers `<context name=...>`, `<memory>`,
+`<project_context>`, `<file path=...>`; error messages for the person who ran a command (`bail!`); the
+event-record data (`thread.jsonl` kinds and refs); progress lines printed to the terminal; UI labels
+in the two front ends. The guard test `crates/harness-core/tests/hardcoded_prompts.rs` scans
+`crates/*/src/**/*.rs` outside test code for string literals that look like prose (more than six
+words, capital, sentence punctuation) or start `You `, `Reply`, `Owner feedback`, and fails with
+`file:line`. `tests/prose-allowlist.txt` lists the exceptions, with the reason; a stale line fails too.
 
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets, planning

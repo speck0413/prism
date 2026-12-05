@@ -1,0 +1,27 @@
+a.css:1: [UI-10] colour literal #abc: use a --ui-* token
+a.css:1: [UI-10] colour literal rgb(...): use a --ui-* token
+a.css:1: [UI-10] colour name "red": use a --ui-* token
+a.css:1: [UI-11] font size 11px is under 12px
+a.css:1: [UI-11] font size 9px is under 12px
+a.css:2: [UI-11] font size "small": use a --ui-type-* token
+a.css:2: [UI-72] focus outline switched off: keep the focus ring
+a.css:2: [UI-81] upper-case text: labels are sentence case
+a.css:3: [UI-17] a font, stylesheet, script or image from another site: bundle it with the app
+a.js:1: [UI-15] colour set through element.style: use a class, a data-status attribute or a custom property
+a.js:2: [UI-10] colour name "blue": use a --ui-* token
+a.js:3: [UI-10] colour name "red": use a --ui-* token
+a.js:3: [UI-15] colour in an inline style: use a class or a data-status attribute
+a.js:4: [UI-15] colour set through element.style: use a class, a data-status attribute or a custom property
+a.js:5: [UI-15] colour set through element.style: use a class, a data-status attribute or a custom property
+a.js:6: [UI-10] colour literal #fff: use a --ui-* token
+a.js:6: [UI-15] colour in an inline style object: use a class, sx with theme tokens, or a data-status attribute
+a.js:7: [HS-20] internal id "tdd-red" in text a person reads: use plain words (Writing tests, Reviewing, Waiting for you)
+a.html:1: [UI-10] colour name "red": use a --ui-* token
+a.html:1: [UI-15] colour in an inline style: use a class or a data-status attribute
+a.html:1: [UI-36] viewport without width=device-width
+a.html:1: [UI-36] viewport without viewport-fit=cover (safe areas need it)
+a.html:1: [UI-36] viewport switches zooming off: remove user-scalable and maximum-scale
+b.html:1: [UI-36] no <meta name="viewport">: add width=device-width, initial-scale=1, viewport-fit=cover
+gone.css: does not exist
+x.css:1: [UI-10] colour name "red": use a --ui-* token
+[UI-94] no prefers-color-scheme or data-theme in any checked file: support light, dark and system (start from `harness design tokens`)

@@ -223,13 +223,16 @@ impl Backend for ClaudeCli {
         let mut spec = with_session_id(spec);
         spec.resume = None;
         spec.compaction = Compaction::Default;
-        // One call, so the budget flag stays; the prompt is "ok" and nothing else.
+        // One call, so the budget flag stays; the prompt is the probe's one word and nothing else.
         let argv = self.argv(&spec, false);
+        let prompt = crate::templates::load(Some(&spec.ws), "probe")
+            .setting("prompt")
+            .to_string();
         probe::run_argv(
             &self.binary,
             &argv,
             &process_env(&spec),
-            "ok",
+            &prompt,
             &spec.ws.root,
         )
     }

@@ -1,0 +1,14 @@
+# Literals that look like prose but are not sent to a model. Format: `path :: start of the literal`
+# (or `*` for the whole file or folder). Keep this list small; when in doubt, make a template.
+
+# What a person reads in a window or a terminal view: labels, hints, errors, help. The front ends
+# send the model only what the core builds from the templates.
+crates/harness-egui/src/ :: *
+crates/harness/src/tui/ :: *
+
+# The canary's report file, written for the owner; it names the words the run checked for.
+crates/harness-core/src/canary.rs :: Hard mode: the rules
+crates/harness-core/src/canary.rs :: Every reply starts with
+
+# Shell scripts run on the remote machine, not text a model reads.
+crates/harness/src/remote.rs :: H=$(command -v harness

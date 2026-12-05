@@ -76,15 +76,13 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         (None, None) => None,
     };
     // The role's text is added here and nowhere else.
-    let mut prompt = match agent {
-        Some(a) if !a.prompt.is_empty() => format!("{}\n\n{}", a.prompt, call.prompt),
-        _ => call.prompt.clone(),
-    };
+    let role = agent.map(|a| a.prompt.as_str()).unwrap_or_default();
     // The skills a task lists ride in the prompt, not left lazy.
+    let mut skills = Vec::new();
     for skill in &call.task_skills {
         let name = format!("skill:{skill}");
         let text = crate::context::load(ws, &name)?;
-        prompt.push_str(&format!("\n\n{}", crate::context::wrap(&name, &text)));
+        skills.push(crate::context::wrap(&name, &text));
     }
     // A task's call: owner notes not yet delivered ride in the prompt, and its thread is offered
     // as a lazy context item while the call lasts.
@@ -93,15 +91,27 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         .task
         .as_deref()
         .and_then(|t| t.parse::<u32>().ok());
-    let _dispatching = task_id.map(|id| {
-        for n in thread::take_pending(ws, id) {
-            prompt.push_str(&format!("\n\nOwner feedback: {}", n.text));
-        }
-        prompt.push_str(&format!(
-            "\n\nThe task's thread (checks, signals, owner notes): `harness ctx load thread:{id:04}`\n"
-        ));
-        thread::dispatching(ws, id)
+    let notes: Vec<String> = task_id
+        .map(|id| thread::take_pending(ws, id))
+        .unwrap_or_default()
+        .iter()
+        .map(|n| thread::owner_feedback(ws, &n.text))
+        .collect();
+    let hint = task_id.map_or(String::new(), |id| {
+        crate::templates::text(Some(ws), "thread-hint", &[("id", &format!("{id:04}"))])
     });
+    let _dispatching = task_id.map(|id| thread::dispatching(ws, id));
+    let prompt = crate::templates::text(
+        Some(ws),
+        "dispatch",
+        &[
+            ("role", role),
+            ("prompt", &call.prompt),
+            ("skills", &skills.join("\n\n")),
+            ("owner_notes", &notes.join("\n\n")),
+            ("thread_hint", &hint),
+        ],
+    );
     let mut req = setup.turn(
         ws,
         &prompt,
@@ -158,7 +168,15 @@ fn thread_event(ws: &Workspace, id: u32, agent: Option<&str>, e: &Event) {
             id,
             Kind::Compaction,
             from,
-            &format!("context compacted: {pre_tokens} -> {post_tokens} tokens ({trigger})"),
+            &crate::templates::message(
+                Some(ws),
+                "compacted",
+                &[
+                    ("pre", &pre_tokens.to_string()),
+                    ("post", &post_tokens.to_string()),
+                    ("trigger", &trigger.to_string()),
+                ],
+            ),
             serde_json::json!({ "pre_tokens": pre_tokens, "post_tokens": post_tokens }),
         ),
         Event::GuardTripped { rule, message } => thread::record(

@@ -10,6 +10,11 @@ servers, and the agent loads an item with `harness ctx load <name>` when it need
 attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
 `design:egui`, `design:usability`) can be overridden per workspace in `.harness/design/`. `harness init` records the project's UI type (`[design] ui`), and for a UI project the planner starts with an "Apply the house style" task built on `harness design kit`. See `docs/DESIGN.md`.
 
+Everything a model reads is an editable markdown file under `.harness/` (the system prompt, every frame
+around a task, retry, review or canary question, the planner and council prompts); `harness init`
+writes the defaults and never overwrites them, `/reload` picks up edits, and a test fails if prose is
+hardcoded in Rust. See `docs/DESIGN.md` ("Everything is external").
+
 Subagents are on by default: `harness init` writes `worker` (sonnet) and `explorer` (haiku), and the
 system prompt tells the main agent to split larger work into self-contained briefs and orchestrate,
 keeping its own context small. Claude Code's built-in subagent types are denied, so only the

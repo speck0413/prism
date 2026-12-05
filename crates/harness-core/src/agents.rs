@@ -100,7 +100,8 @@ pub fn new_agent(
     if !tools.is_empty() {
         text.push_str(&format!("tools: {}\n", tools.join(", ")));
     }
-    text.push_str(&format!("---\n\nYou are the {name} agent.\n"));
+    let body = crate::templates::text(Some(ws), "scaffold-agent", &[("name", name)]);
+    text.push_str(&format!("---\n\n{body}\n"));
     std::fs::create_dir_all(ws.agents_dir())?;
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)

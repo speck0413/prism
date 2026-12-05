@@ -19,8 +19,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const TAIL_LINES: usize = 40;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signal {
     /// "I finished my step."
@@ -245,11 +243,11 @@ impl Run<'_> {
                     self.task.id,
                     Tk::Handoff,
                     "flow",
-                    "auto-approved (config)",
+                    &self.say("auto_approved", &[]),
                     serde_json::json!({ "from": st.id, "to": st.id, "auto_approve": true }),
                 );
                 log(&format!("task {}: {} auto-approved", self.task.id, st.id));
-                note = "auto-approved (config)".into();
+                note = self.say("auto_approved", &[]);
                 if idx + 1 == self.wf.task_len() {
                     move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
                     return Ok(Outcome::Done);
@@ -280,7 +278,10 @@ impl Run<'_> {
                 self.task.id,
                 Tk::AttemptStarted,
                 "flow",
-                &format!("{} attempt {attempt}", st.id),
+                &self.say(
+                    "attempt_started",
+                    &[("state", &st.id), ("attempt", &attempt.to_string())],
+                ),
                 serde_json::json!({
                     "state": st.id, "attempt": attempt, "agent": st.agent, "model": model,
                 }),
@@ -303,8 +304,11 @@ impl Run<'_> {
                 }
                 Step::Blocked(n) => return self.block(&st.id, n, log),
                 Step::RateLimited(resets_at) => {
-                    let when = resets_at.map_or("at an unknown time".to_string(), |t| {
-                        format!("at {}", crate::engine::iso_from_unix(t))
+                    let when = resets_at.map_or(self.say("rate_limit_unknown", &[]), |t| {
+                        self.say(
+                            "rate_limit_at",
+                            &[("time", &crate::engine::iso_from_unix(t))],
+                        )
                     });
                     log(&format!(
                         "task {}: rate limited in {}; try again after the limit resets {when}",
@@ -315,7 +319,7 @@ impl Run<'_> {
                         self.task.id,
                         Tk::Error,
                         "flow",
-                        &format!("rate limited; try again after the limit resets {when}"),
+                        &self.say("rate_limited", &[("when", &when)]),
                         serde_json::json!({ "rate_limited": true, "resets_at": resets_at }),
                     );
                     return Ok(Outcome::RateLimited {
@@ -378,18 +382,18 @@ impl Run<'_> {
         feedback: &str,
         sessions: &mut HashMap<String, String>,
     ) -> Result<Step> {
-        let mut note = String::from("check passed");
+        let mut note = self.say("note_check_passed", &[]);
         let mut flagged = None;
         if let Kind::Ext(kind) = &st.kind {
             if let Err(why) = self.setup.gates.verify(self.ws) {
                 return Ok(Step::Blocked(why));
             }
             match self.setup.ext.run_step(kind, &self.task) {
-                Ok(StepResult::Pass) => note = format!("{kind} passed"),
+                Ok(StepResult::Pass) => note = self.say("note_step_passed", &[("kind", kind)]),
                 Ok(StepResult::Fail) => {
                     return Ok(Step::Fail(
-                        format!("Step {kind} failed."),
-                        format!("step {kind} failed"),
+                        self.say("step_failed", &[("kind", kind)]),
+                        self.say("reason_step_failed", &[("kind", kind)]),
                     ))
                 }
                 Ok(StepResult::Blocked) => return Ok(Step::Blocked(format!("{kind} blocked"))),
@@ -527,8 +531,8 @@ impl Run<'_> {
                 Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
                 Signal::ChangesNeeded if st.check.is_none() => {
                     return Ok(Step::Fail(
-                        format!("The agent reported: {n}"),
-                        format!("changes_needed: {n}"),
+                        self.say("agent_reported", &[("note", &n)]),
+                        self.say("reason_changes_needed", &[("note", &n)]),
                     ))
                 }
                 // With a check, the exit code decides; the signal only carries the note.
@@ -546,12 +550,12 @@ impl Run<'_> {
                     self.refreeze(&st.id);
                 } else if !changed.is_empty() {
                     return Ok(Step::Fail(
-                        format!(
-                            "You changed tests that the red step wrote: {}. Restore them and \
-                             change the code instead; add new tests if you need more.",
-                            changed.join(", ")
+                        crate::templates::text(
+                            Some(self.ws),
+                            "frozen-tests",
+                            &[("files", &changed.join(", "))],
                         ),
-                        "changed the frozen tests".into(),
+                        self.say("reason_frozen", &[]),
                     ));
                 }
             }
@@ -579,8 +583,8 @@ impl Run<'_> {
             self.record_check(st, attempt, "precheck", pre, Expect::Pass, result, &plog);
             if !check_ok(Expect::Pass, result) {
                 return Ok(Step::Fail(
-                    check_feedback(self.ws, "precheck", pre, Expect::Pass, result, &plog, &note),
-                    "precheck failed".into(),
+                    self.feedback("precheck", pre, Expect::Pass, result, &plog, &note),
+                    self.say("reason_precheck_failed", &[]),
                 ));
             }
         }
@@ -592,15 +596,15 @@ impl Run<'_> {
             }
             return match flagged {
                 Some(n) if st.signal_fails => Ok(Step::Fail(
-                    format!("The agent reported: {n}"),
-                    format!("changes_needed: {n}"),
+                    self.say("agent_reported", &[("note", &n)]),
+                    self.say("reason_changes_needed", &[("note", &n)]),
                 )),
                 _ => Ok(Step::Pass(note)),
             };
         }
         Ok(Step::Fail(
-            check_feedback(self.ws, "check", cmd, st.expect, result, &log, &note),
-            "check failed".into(),
+            self.feedback("check", cmd, st.expect, result, &log, &note),
+            self.say("reason_check_failed", &[]),
         ))
     }
 
@@ -703,7 +707,10 @@ impl Run<'_> {
             self.task.id,
             Tk::Handoff,
             "flow",
-            &format!("review raised {from} \u{2192} {to}: the implementer runs on the floor model ({model})"),
+            &self.say(
+                "review_raised",
+                &[("from", from), ("to", to), ("model", &model)],
+            ),
             serde_json::json!({ "review_raised": true, "from": from, "to": to }),
         );
     }
@@ -727,7 +734,10 @@ impl Run<'_> {
         let Some(next) = a.ladder.next(&a.cur).map(String::from) else {
             return;
         };
-        let text = format!("escalated {} \u{2192} {next} after: {reason}", a.cur);
+        let text = self.say(
+            "escalated",
+            &[("from", &a.cur), ("to", &next), ("reason", reason)],
+        );
         log(&format!("task {}: {text}", self.task.id));
         thread::record(
             self.ws,
@@ -769,8 +779,8 @@ impl Run<'_> {
             return Ok(None);
         }
         Ok(Some(Step::Fail(
-            check_feedback(self.ws, "ui check", cmd, Expect::Pass, result, &log, note),
-            "ui check failed".into(),
+            self.feedback("ui check", cmd, Expect::Pass, result, &log, note),
+            self.say("reason_ui_check_failed", &[]),
         )))
     }
 
@@ -788,7 +798,10 @@ impl Run<'_> {
     ) {
         let text = std::fs::read_to_string(log).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
-        let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+        let tail = lines[lines
+            .len()
+            .saturating_sub(self.setup.config.flow.tail_lines)..]
+            .join("\n");
         let shown = log.strip_prefix(&self.ws.root).unwrap_or(log).display();
         thread::record(
             self.ws,
@@ -824,7 +837,7 @@ impl Run<'_> {
                 self.task.id,
                 Tk::Handoff,
                 "flow",
-                &format!("tests updated by review: re-frozen ({n} files)"),
+                &self.say("refrozen", &[("n", &n.to_string())]),
                 serde_json::json!({ "from": state, "to": state, "refrozen": n }),
             );
         }
@@ -848,51 +861,67 @@ impl Run<'_> {
             .collect()
     }
 
-    fn prompt(&self, st: &State, feedback: &str) -> String {
-        let t = &self.task;
-        let mut p = match &self.group {
-            Some(g) => self.group_prompt(g, st),
-            None => String::new(),
-        };
-        if p.is_empty() {
-            p = format!(
-                "Task {:04}: {}\n{}\n\nState: {}\n",
-                t.id, t.title, t.body, st.id
-            );
-            if t.ui {
-                p.push_str(&format!(
-                    "\nUI task. Rules to follow (full guides: `harness ctx load design:ui`, `design:usability`):\n{}\n",
-                    crate::context::ui_card(self.ws).trim_end()
-                ));
-            }
-        }
-        if let Some(check) = &st.check {
-            p.push_str(&format!("Check: {check}\n"));
-        }
-        if !feedback.is_empty() {
-            p.push_str(&format!("\nFeedback from the last attempt:\n{feedback}\n"));
-        }
-        p
+    /// One line of `prompts/messages.md`.
+    fn say(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        crate::templates::message(Some(self.ws), key, vars)
     }
 
-    /// The review prompt of a group: its tasks, the base commit, the level and the flags for fix
-    /// tasks. The state's own `Check:` line is added by the caller.
+    /// What the next attempt is told about a failed check (`prompts/check-failed.md`).
+    fn feedback(
+        &self,
+        what: &str,
+        cmd: &str,
+        expect: Expect,
+        result: CheckResult,
+        log: &Path,
+        note: &str,
+    ) -> String {
+        check_feedback(
+            self.ws,
+            self.setup.config.flow.tail_lines,
+            what,
+            cmd,
+            expect,
+            result,
+            log,
+            note,
+        )
+    }
+
+    /// The call's prompt (`prompts/state.md`): the task or group block, the check, and what the
+    /// last attempt got wrong.
+    fn prompt(&self, st: &State, feedback: &str) -> String {
+        let t = &self.task;
+        let ui_card = self.task.ui.then(|| crate::context::ui_card(self.ws));
+        let block = match &self.group {
+            Some(g) => self.group_prompt(g, st),
+            None => crate::templates::text(
+                Some(self.ws),
+                "task",
+                &[
+                    ("id", &format!("{:04}", t.id)),
+                    ("title", &t.title),
+                    ("body", &t.body),
+                    ("state", &st.id),
+                    ("ui_card", ui_card.as_deref().unwrap_or_default().trim_end()),
+                ],
+            ),
+        };
+        crate::templates::text(
+            Some(self.ws),
+            "state",
+            &[
+                ("task_block", &block),
+                ("check", st.check.as_deref().unwrap_or_default()),
+                ("feedback", feedback),
+            ],
+        )
+    }
+
+    /// The review block of a group (`prompts/review-group.md`): its tasks, the base commit, the
+    /// level and the flags for fix tasks. The state's own check line is added by the caller.
     fn group_prompt(&self, g: &GroupCtx, st: &State) -> String {
         let group = &g.group;
-        let mut p = format!(
-            "Review group {}: {} task(s). Review: {}. UI: {}.\nState: {}\n",
-            group.key,
-            group.tasks.len(),
-            group.level().word(),
-            if group.ui() { "yes" } else { "no" },
-            st.id
-        );
-        match &g.base {
-            Some(b) => p.push_str(&format!(
-                "Base commit: {b}. Changes since the group began: `git diff {b}` (and `git status` for new files).\n"
-            )),
-            None => p.push_str("No git base was recorded: read the tasks' files directly.\n"),
-        }
         let first = &group.tasks[0];
         let flags = if group.tasks.iter().any(|t| t.review_group.is_some()) {
             match &first.milestone {
@@ -902,20 +931,38 @@ impl Run<'_> {
         } else {
             format!("--milestone {}", group.key)
         };
-        p.push_str(&format!("Fix task flags: {flags}\n\nTasks:\n"));
-        for t in &group.tasks {
-            p.push_str(&format!("- {:04} {} ({})\n", t.id, t.title, t.workflow));
-            if !t.body.is_empty() {
-                p.push_str(&format!("{}\n", t.body));
-            }
-        }
-        if group.ui() {
-            p.push_str(&format!(
-                "\nUI rules (full guides: `harness ctx load design:ui`, `design:usability`):\n{}\n",
-                crate::context::ui_card(self.ws).trim_end()
-            ));
-        }
-        p
+        let tasks: Vec<String> = group
+            .tasks
+            .iter()
+            .map(|t| {
+                crate::templates::text(
+                    Some(self.ws),
+                    "review-task",
+                    &[
+                        ("id", &format!("{:04}", t.id)),
+                        ("title", &t.title),
+                        ("workflow", &t.workflow),
+                        ("body", &t.body),
+                    ],
+                )
+            })
+            .collect();
+        let ui_card = group.ui().then(|| crate::context::ui_card(self.ws));
+        crate::templates::text(
+            Some(self.ws),
+            "review-group",
+            &[
+                ("key", &group.key),
+                ("count", &group.tasks.len().to_string()),
+                ("level", group.level().word()),
+                ("ui", if group.ui() { "yes" } else { "" }),
+                ("state", &st.id),
+                ("base", g.base.as_deref().unwrap_or_default()),
+                ("flags", &flags),
+                ("tasks", &tasks.join("\n")),
+                ("ui_card", ui_card.as_deref().unwrap_or_default().trim_end()),
+            ],
+        )
     }
 }
 
@@ -926,8 +973,10 @@ struct TaskScope {
     mcp: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_feedback(
     ws: &Workspace,
+    tail_lines: usize,
     what: &str,
     cmd: &str,
     expect: Expect,
@@ -935,21 +984,35 @@ fn check_feedback(
     log: &Path,
     note: &str,
 ) -> String {
-    let wanted = if expect == Expect::Pass {
-        "0"
-    } else {
-        "non-zero"
-    };
-    let got = match result {
-        CheckResult::Exit(c) => format!("exited {c}"),
-        CheckResult::TimedOut => "timed out".to_string(),
+    let (timed_out, code) = match result {
+        CheckResult::Exit(c) => ("", c.to_string()),
+        CheckResult::TimedOut => ("yes", String::new()),
     };
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    let tail = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
-    let shown = log.strip_prefix(&ws.root).unwrap_or(log).display();
-    format!(
-        "Your note was: {note}\nThe {what} `{cmd}` {got} (expected exit {wanted}).\nFull output: {shown}\nLast {TAIL_LINES} lines:\n{tail}"
+    let tail = lines[lines.len().saturating_sub(tail_lines)..].join("\n");
+    let shown = log
+        .strip_prefix(&ws.root)
+        .unwrap_or(log)
+        .display()
+        .to_string();
+    crate::templates::text(
+        Some(ws),
+        "check-failed",
+        &[
+            ("note", note),
+            ("what", what),
+            ("cmd", cmd),
+            ("timed_out", timed_out),
+            ("code", &code),
+            (
+                "expect_pass",
+                if expect == Expect::Pass { "yes" } else { "" },
+            ),
+            ("log", &shown),
+            ("lines", &tail_lines.to_string()),
+            ("tail", &tail),
+        ],
     )
 }
 
@@ -1155,6 +1218,36 @@ pub fn move_task(ws: &Workspace, ext: &Extensions, id: u32, to: &str, note: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn golden_check_feedback_in_every_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let log = ws.checks_dir().join("0001-red-1.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let body: Vec<String> = (1..=45).map(|n| format!("line {n}")).collect();
+        std::fs::write(&log, body.join("\n")).unwrap();
+        let mut out = String::new();
+        for (what, expect, result) in [
+            ("check", Expect::Pass, CheckResult::Exit(3)),
+            ("precheck", Expect::Pass, CheckResult::Exit(1)),
+            ("check", Expect::Fail, CheckResult::Exit(0)),
+            ("ui check", Expect::Pass, CheckResult::TimedOut),
+        ] {
+            out.push_str(&check_feedback(
+                &ws,
+                40,
+                what,
+                "make e2e",
+                expect,
+                result,
+                &log,
+                "all green",
+            ));
+            out.push_str("\n=====\n");
+        }
+        crate::golden::check("check-feedback", &out);
+    }
 
     #[test]
     fn signal_is_the_last_signal_line_of_the_text() {

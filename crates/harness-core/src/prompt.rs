@@ -11,6 +11,8 @@ const LEGACY: [&str; 3] = ["{{project_context}}", "{{skills}}", "{{memory}}"];
 /// Everything the template placeholders are filled from.
 pub struct PromptParts<'a> {
     pub tools: &'a [String],
+    /// A line of wording per tool, from `prompts/messages.md` (see [`tool_notes`]).
+    pub tool_notes: &'a std::collections::BTreeMap<String, String>,
     /// The rendered context section (inline rules and memory, then the manifest).
     pub context: &'a str,
     pub cwd: &'a Path,
@@ -21,7 +23,7 @@ pub struct PromptParts<'a> {
 /// Fill the placeholders in `template` and drop the blank lines empty sections leave behind.
 pub fn render(template: &str, ctx: &PromptParts) -> String {
     let mut filled = conditional(template, "subagents", ctx.subagents)
-        .replace("{{tools}}", &tools_block(ctx.tools))
+        .replace("{{tools}}", &tools_block(ctx.tools, ctx.tool_notes))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
     // A template from before `{{context}}` still gets its context, at its first old placeholder.
     if !filled.contains("{{context}}") {
@@ -47,8 +49,10 @@ pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Re
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let tools = config.effective_tools(has_agents);
     let context = crate::context::section(ws, config)?;
+    let notes = tool_notes(Some(ws), &tools);
     let ctx = PromptParts {
         tools: &tools,
+        tool_notes: &notes,
         context: &context,
         cwd: &ws.root,
         subagents: has_agents,
@@ -77,19 +81,26 @@ fn conditional(template: &str, name: &str, on: bool) -> String {
     text
 }
 
-fn snippet(tool: &str) -> Option<&'static str> {
-    Some(match tool {
-        "Read" => "Read file contents",
-        "Bash" => "Execute bash commands (ls, grep, find, etc.)",
-        "Edit" => "Make surgical edits to files (find exact text and replace)",
-        "Write" => "Create or overwrite files",
-        "Agent" => "Delegate a task to a subagent",
-        _ => return None,
-    })
+/// What each tool is for, in the prompt's words: the `tool_<name>` lines of
+/// `prompts/messages.md`. A tool with no line is listed by name alone.
+pub fn tool_notes(
+    ws: Option<&Workspace>,
+    tools: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    tools
+        .iter()
+        .map(|t| {
+            (
+                t.clone(),
+                crate::templates::message(ws, &format!("tool_{t}"), &[]),
+            )
+        })
+        .filter(|(_, note)| !note.is_empty())
+        .collect()
 }
 
-fn tools_block(tools: &[String]) -> String {
-    let line = |t: &String| match snippet(t) {
+fn tools_block(tools: &[String], notes: &std::collections::BTreeMap<String, String>) -> String {
+    let line = |t: &String| match notes.get(t) {
         Some(s) => format!("- {t}: {s}"),
         None => format!("- {t}"),
     };
@@ -121,8 +132,10 @@ mod tests {
     }
 
     fn parts<'a>(tools: &'a [String], context: &'a str) -> PromptParts<'a> {
+        let notes: &'static _ = Box::leak(Box::new(tool_notes(None, tools)));
         PromptParts {
             tools,
+            tool_notes: notes,
             context,
             cwd: Path::new("/w"),
             subagents: false,

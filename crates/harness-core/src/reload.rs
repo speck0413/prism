@@ -355,6 +355,31 @@ mod tests {
     }
 
     #[test]
+    fn reload_sees_an_edited_template_and_the_next_use_reads_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::init::init(tmp.path()).unwrap();
+        let ws = Workspace::at(tmp.path());
+        let mut r = Reloadable::load(&ws).unwrap();
+        let path = ws.dir().join("prompts/canary/intro.md");
+        std::fs::write(&path, "Hello {{codename}}.\n").unwrap();
+        let report = r.reload(&[Item::Prompts]).unwrap();
+        let change = report
+            .changes
+            .iter()
+            .find(|c| c.item == Item::Prompts)
+            .unwrap();
+        assert!(
+            change.summary.contains("prompts/canary/intro.md"),
+            "{}",
+            change.summary
+        );
+        assert_eq!(
+            crate::canary::Protocol::load(Some(&ws)).intro("zorv"),
+            "Hello zorv."
+        );
+    }
+
+    #[test]
     fn items_parse_by_name_or_all() {
         assert_eq!(Item::parse_list("memory"), Some(vec![Item::Memory]));
         assert_eq!(Item::parse_list("").unwrap().len(), Item::ALL.len());

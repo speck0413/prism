@@ -26,6 +26,8 @@ pub mod ext;
 pub mod fingerprint;
 pub mod flow;
 pub mod frontmatter;
+#[cfg(test)]
+mod golden;
 pub mod guard;
 pub mod init;
 pub mod kit;
@@ -43,6 +45,7 @@ pub mod skills;
 pub mod stats;
 pub mod stream;
 pub mod tasks;
+pub mod templates;
 pub mod thread;
 pub mod trust;
 pub mod uicheck;

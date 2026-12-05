@@ -594,7 +594,8 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 add_all(&mut chat.enabled, &names);
                 attach_notice(&chat.enabled);
                 chat.restart()?;
-                chat.control()?.send(&context::mcp_continuation(&names))?;
+                chat.control()?
+                    .send(&context::mcp_continuation(&chat.ws, &names))?;
                 continue;
             }
             Msg::Rejected(model) => {
@@ -1047,11 +1048,14 @@ pub fn plan(request: &str, flow: &str) -> Result<()> {
         .find(|a| a.name == "planner")
         .context("no .harness/agents/planner.md; run `harness init`")?;
     let call = Call {
-        prompt: if flow == "auto" {
-            format!("Request: {request}\n")
-        } else {
-            format!("Request: {request}\nUse --workflow {flow} for every task.\n")
-        },
+        prompt: harness_core::templates::text(
+            Some(&ws),
+            "plan-request",
+            &[
+                ("request", request),
+                ("flow", if flow == "auto" { "" } else { flow }),
+            ],
+        ),
         meta: Meta {
             agent: Some(planner.name.clone()),
             ..Meta::default()
@@ -1240,9 +1244,10 @@ pub fn canary(
         Some(w) => Config::load(w)?,
         None => Config::default(),
     };
+    let protocol = cn::Protocol::load(ws.as_ref());
     let models = models::Models::new(&config);
     let setup = Setup {
-        system_prompt: cn::system_prompt(),
+        system_prompt: protocol.system_prompt(),
         agents: vec![],
         ext: Extensions::none(),
         models,
@@ -1300,7 +1305,8 @@ pub fn canary(
         }
     );
     let codename = cn::random_codename();
-    let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget);
+    let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget)
+        .protocol(protocol.clone());
     if hard {
         // A file adds at most about a quarter of a step.
         let chars = (step as f64 * 3.2 / 4.0).clamp(500.0, 12_000.0);
@@ -1323,7 +1329,7 @@ pub fn canary(
         let name = format!("canary-{id}{mode}-{}.md", report.ts.replace(':', "-"));
         let path = w.runs_dir().join(name);
         std::fs::create_dir_all(w.runs_dir())?;
-        std::fs::write(&path, cn::markdown(&report))?;
+        std::fs::write(&path, cn::markdown(&report, &protocol))?;
         println!("saved {}", path.display());
     }
     if report.recommended.is_some() {

@@ -114,6 +114,17 @@ pub struct Hit {
     pub what: String,
 }
 
+thread_local! {
+    /// The workspace whose `prompts/ui-check.md` words the findings of the current run.
+    static WORDS: std::cell::RefCell<Option<crate::workspace::Workspace>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One finding's words, from `prompts/ui-check.md`.
+fn say(key: &str, vars: &[(&str, &str)]) -> String {
+    WORDS.with(|w| crate::templates::entry(w.borrow().as_ref(), "ui-check", key, vars))
+}
+
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -475,10 +486,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
             {
                 add(
                     "UI-10",
-                    format!(
-                        "colour literal {}: use a --ui-* token",
-                        &line[at..at + 1 + run]
-                    ),
+                    say("colour_literal", &[("literal", &line[at..at + 1 + run])]),
                 );
             }
         }
@@ -495,7 +503,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                 {
                     add(
                         "UI-10",
-                        format!("colour literal {}(...): use a --ui-* token", &line[at..end]),
+                        say("colour_function", &[("literal", &line[at..end])]),
                     );
                 }
             }
@@ -520,7 +528,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                     && prev.is_none_or(|c| !is_word(c) && c != '-')
                     && next != Some('(')
                 {
-                    add("UI-10", format!("colour name \"{w}\": use a --ui-* token"));
+                    add("UI-10", say("colour_name", &[("word", w)]));
                     break;
                 }
             }
@@ -538,10 +546,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                 let body = &r[1..];
                 let body = &body[..body.find(q).unwrap_or(body.len())];
                 if has_color_key(body) {
-                    add(
-                        "UI-15",
-                        "colour in an inline style: use a class or a data-status attribute".into(),
-                    );
+                    add("UI-15", say("colour_inline_style", &[]));
                 }
             }
         }
@@ -550,11 +555,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
             let id: String = rest.chars().take_while(|c| is_word(*c)).collect();
             let after = rest[id.len()..].trim_start();
             if (is_color_prop(&id) || id == "cssText") && after.starts_with('=') {
-                add(
-                    "UI-15",
-                    "colour set through element.style: use a class, a data-status attribute or a custom property"
-                        .into(),
-                );
+                add("UI-15", say("colour_element_style", &[]));
             } else if id == "setProperty" {
                 let arg = skip_quote(after.trim_start_matches('(').trim_start());
                 let name: String = arg
@@ -562,21 +563,13 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                     .take_while(|c| is_word(*c) || *c == '-')
                     .collect();
                 if is_color_prop(&name) {
-                    add(
-                        "UI-15",
-                        "colour set through element.style: use a class, a data-status attribute or a custom property"
-                            .into(),
-                    );
+                    add("UI-15", say("colour_element_style", &[]));
                 }
             }
         }
         for (at, _) in line.match_indices("setAttribute(") {
             if skip_quote(&line[at + 13..]).starts_with("style") {
-                add(
-                    "UI-15",
-                    "colour set through element.style: use a class, a data-status attribute or a custom property"
-                        .into(),
-                );
+                add("UI-15", say("colour_element_style", &[]));
             }
         }
     }
@@ -593,7 +586,16 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                 if r.chars().next().is_none_or(|c| !is_word(c) && c != '.') {
                     let px = to_px(num, u);
                     if px < floor {
-                        add("UI-11", format!("font size {num}{u} is under {floor}px"));
+                        add(
+                            "UI-11",
+                            say(
+                                "font_under_floor",
+                                &[
+                                    ("size", &format!("{num}{u}")),
+                                    ("floor", &floor.to_string()),
+                                ],
+                            ),
+                        );
                     }
                 }
             } else {
@@ -604,10 +606,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                 if rest.starts_with(':')
                     && ["xx-small", "x-small", "small", "smaller"].contains(&word.as_str())
                 {
-                    add(
-                        "UI-11",
-                        format!("font size \"{word}\": use a --ui-type-* token"),
-                    );
+                    add("UI-11", say("font_word", &[("word", &word)]));
                 }
             }
         }
@@ -644,7 +643,16 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                         .is_none_or(|c| c.is_whitespace() || c == '/')
                 {
                     if to_px(num, u) < floor {
-                        add("UI-11", format!("font size {num}{u} is under {floor}px"));
+                        add(
+                            "UI-11",
+                            say(
+                                "font_under_floor",
+                                &[
+                                    ("size", &format!("{num}{u}")),
+                                    ("floor", &floor.to_string()),
+                                ],
+                            ),
+                        );
                     }
                     break;
                 }
@@ -669,10 +677,7 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
         external |= remote(skip_quote(&l[at + 4..]));
     }
     if external {
-        add(
-            "UI-17",
-            "a font, stylesheet, script or image from another site: bundle it with the app".into(),
-        );
+        add("UI-17", say("external_asset", &[]));
     }
     // focus outline and upper case
     for (at, id) in idents(line) {
@@ -682,17 +687,14 @@ fn scan_line(line: &str, n: usize, file: &str, in_theme: bool, floor: f64, hits:
                 let w: String = v.chars().take_while(|c| is_word(*c)).collect();
                 let next = v[w.len()..].chars().next();
                 if (w == "none" || w == "0") && next != Some('.') {
-                    add(
-                        "UI-72",
-                        "focus outline switched off: keep the focus ring".into(),
-                    );
+                    add("UI-72", say("focus_outline", &[]));
                 }
             }
         }
         if id == "text-transform" || id == "textTransform" {
             if let Some(v) = after_colon(&line[at + id.len()..]) {
                 if skip_quote(v).starts_with("uppercase") {
-                    add("UI-81", "upper-case text: labels are sentence case".into());
+                    add("UI-81", say("upper_case", &[]));
                 }
             }
         }
@@ -762,7 +764,7 @@ fn internal_ids(code: &str, file: &str, hits: &mut Vec<Hit>) {
             hits.push(Hit {
                 line: i + 1,
                 rule: "HS-20",
-                what: format!("internal id \"{id}\" in text a person reads: use plain words (Writing tests, Reviewing, Waiting for you)"),
+                what: say("internal_id", &[("id", id)]),
             });
         }
     }
@@ -783,7 +785,7 @@ pub fn scan(text: &str, file: &str, in_theme: bool, floor: f64) -> Vec<Hit> {
                     hits.push(Hit {
                         line: start + i,
                         rule: "UI-15",
-                        what: "colour in an inline style object: use a class, sx with theme tokens, or a data-status attribute".into(),
+                        what: say("colour_style_object", &[]),
                     });
                 }
             }
@@ -802,22 +804,28 @@ pub fn scan(text: &str, file: &str, in_theme: bool, floor: f64) -> Vec<Hit> {
             None => hits.push(Hit {
                 line: 1,
                 rule: "UI-36",
-                what: "no <meta name=\"viewport\">: add width=device-width, initial-scale=1, viewport-fit=cover".into(),
+                what: say("viewport_missing", &[]),
             }),
             Some((at, tag)) => {
                 let line = code[..at].matches('\n').count() + 1;
-                let mut add = |what: &str| hits.push(Hit { line, rule: "UI-36", what: what.into() });
+                let mut add = |what: String| {
+                    hits.push(Hit {
+                        line,
+                        rule: "UI-36",
+                        what,
+                    })
+                };
                 if !tag.contains("width=device-width") {
-                    add("viewport without width=device-width");
+                    add(say("viewport_width", &[]));
                 }
                 if !tag.contains("viewport-fit=cover") {
-                    add("viewport without viewport-fit=cover (safe areas need it)");
+                    add(say("viewport_fit", &[]));
                 }
-                let max_low = tag.find("maximum-scale=").is_some_and(|i| {
-                    number(&tag[i + 14..]).is_some_and(|(n, _)| n < 5.0)
-                });
+                let max_low = tag
+                    .find("maximum-scale=")
+                    .is_some_and(|i| number(&tag[i + 14..]).is_some_and(|(n, _)| n < 5.0));
                 if tag.contains("user-scalable=no") || tag.contains("user-scalable=0") || max_low {
-                    add("viewport switches zooming off: remove user-scalable and maximum-scale");
+                    add(say("viewport_zoom", &[]));
                 }
             }
         }
@@ -881,6 +889,8 @@ fn is_theme(rel: &Path, theme: &Option<PathBuf>) -> bool {
 /// Check the given paths (files or folders) under `root`; with none, the first of `ui/src`, `src`,
 /// `app`, `public`, `static`, `web` and the `.html` files in the root. Nothing to look at passes.
 pub fn run(root: &Path, opts: &Options) -> Result<Report> {
+    let ws = crate::workspace::Workspace::find(root).ok();
+    WORDS.with(|w| *w.borrow_mut() = ws);
     let mut targets: Vec<PathBuf> = opts.paths.clone();
     if targets.is_empty() {
         // The first source folder that exists, plus the .html files in the root.
@@ -914,7 +924,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Report> {
         } else if full.is_file() {
             files.push(full);
         } else {
-            lines.push(format!("{}: does not exist", t.display()));
+            lines.push(say("missing_path", &[("path", &t.display().to_string())]));
         }
     }
     for f in &files {
@@ -931,7 +941,7 @@ pub fn run(root: &Path, opts: &Options) -> Result<Report> {
         themed |= text.contains("prefers-color-scheme") || text.contains("data-theme");
     }
     if styled && !themed {
-        lines.push("[UI-94] no prefers-color-scheme or data-theme in any checked file: support light, dark and system (start from `harness design tokens`)".into());
+        lines.push(say("no_colour_scheme", &[]));
     }
     Ok(Report {
         lines,

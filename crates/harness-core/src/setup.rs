@@ -273,7 +273,7 @@ impl Setup {
         self.attach_mcp(ws, &mut spec, &names);
         Some(TurnRequest {
             spec,
-            prompt: context::mcp_continuation(&names),
+            prompt: context::mcp_continuation(ws, &names),
         })
     }
 

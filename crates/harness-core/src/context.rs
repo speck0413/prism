@@ -24,29 +24,26 @@ pub fn breakdown(
 /// Files read from the workspace root as `rules:<file>`.
 pub const RULES_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
-/// Built-in design guides: `(name, description, text)`.
-const DESIGN: [(&str, &str, &str); 4] = [
-    (
-        "ui",
-        "GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark",
-        include_str!("defaults/design/ui.md"),
-    ),
-    (
-        "markdown",
-        "markdown editing and display rules (MD-nn)",
-        include_str!("defaults/design/markdown.md"),
-    ),
-    (
-        "egui",
-        "UI guide for egui: tokens as Visuals/Style, which rules apply",
-        include_str!("defaults/design/egui.md"),
-    ),
-    (
-        "usability",
-        "usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources",
-        include_str!("defaults/design/usability.md"),
-    ),
+/// Built-in design guides: `(name, text)`; their manifest lines are `design_<name>` in
+/// `prompts/messages.md`.
+const DESIGN: [(&str, &str); 4] = [
+    ("ui", include_str!("defaults/design/ui.md")),
+    ("markdown", include_str!("defaults/design/markdown.md")),
+    ("egui", include_str!("defaults/design/egui.md")),
+    ("usability", include_str!("defaults/design/usability.md")),
 ];
+
+/// The design guides and cards `harness init` writes to `.harness/design/`, where they can be
+/// edited: `(name, text)`.
+pub fn design_defaults() -> Vec<(&'static str, &'static str)> {
+    let mut all: Vec<(&str, &str)> = DESIGN.to_vec();
+    all.push(("ui-card", UI_CARD));
+    all.push(("egui-card", EGUI_CARD));
+    all
+}
+
+/// The cards sit beside the guides but are not items of their own.
+const CARDS: [&str; 2] = ["ui-card", "egui-card"];
 
 /// The condensed UI rules put in front of agents working on a `ui: true` task, and the files
 /// `harness design` prints.
@@ -58,11 +55,8 @@ pub const UI_SHELL: &str = include_str!("defaults/design/shell.html");
 pub const UI_SHOTS: &str = include_str!("defaults/design/ui-shots.spec.ts");
 /// The built-in text of the design guide `name` (`ui`, `markdown`, `egui`, `usability`).
 pub fn builtin_design(name: &str) -> Option<&'static str> {
-    DESIGN.iter().find(|(n, _, _)| *n == name).map(|d| d.2)
+    DESIGN.iter().find(|(n, _)| *n == name).map(|d| d.1)
 }
-
-/// The flow rubric the planner loads (`rubric:flow`); `.harness/prompts/flow-rubric.md` wins.
-pub const FLOW_RUBRIC: &str = include_str!("defaults/prompts/flow-rubric.md");
 
 /// The UI card for the project: the egui one when `[design] ui = "egui"`, or, with nothing
 /// recorded, when `Cargo.toml` names egui or eframe; else the web one. A
@@ -82,9 +76,6 @@ pub fn ui_card(ws: &Workspace) -> String {
     std::fs::read_to_string(ws.design_dir().join(format!("{name}.md")))
         .unwrap_or_else(|_| built_in.to_string())
 }
-
-/// The preface line of the manifest.
-const PREFACE: &str = "Load an item with `harness ctx load <name>` when the task needs it.";
 
 /// Environment variable naming the session a `harness` command runs under (set by the backend).
 pub const SESSION_ENV: &str = "HARNESS_SESSION";
@@ -160,7 +151,11 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
         }
         out.push(Entry {
             name: format!("rules:{file}"),
-            description: format!("project rules, {} chars", text.chars().count()),
+            description: msg(
+                ws,
+                "ctx_rules_desc",
+                &[("chars", &text.chars().count().to_string())],
+            ),
             inline_text: Some(text),
         });
     }
@@ -168,31 +163,35 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
     if !memory.trim().is_empty() {
         out.push(Entry {
             name: "memory".into(),
-            description: format!("remembered facts, {} lines", memory.lines().count()),
+            description: msg(
+                ws,
+                "ctx_memory_desc",
+                &[("lines", &memory.lines().count().to_string())],
+            ),
             inline_text: Some(memory),
         });
     }
     for s in crate::skills::list(ws)? {
         out.push(Entry::plain(format!("skill:{}", s.name), s.description));
     }
-    for (name, description, _) in DESIGN {
+    for (name, _) in DESIGN {
         out.push(Entry::plain(
             format!("design:{name}"),
-            description.to_string(),
+            msg(ws, &format!("design_{name}"), &[]),
         ));
     }
     for name in workspace_designs(ws) {
-        if !DESIGN.iter().any(|(n, _, _)| *n == name) {
+        if !DESIGN.iter().any(|(n, _)| *n == name) && !CARDS.contains(&name.as_str()) {
             out.push(Entry::plain(
                 format!("design:{name}"),
-                "workspace design guide".into(),
+                msg(ws, "ctx_design_workspace", &[]),
             ));
         }
     }
     for (name, summary) in crate::mcp::list(ws)? {
         out.push(Entry::plain(
             format!("mcp:{name}"),
-            format!("MCP server ({summary}); loading it enables the server for the session"),
+            msg(ws, "ctx_mcp_desc", &[("summary", &summary)]),
         ));
     }
     Ok(out)
@@ -219,7 +218,7 @@ fn workspace_designs(ws: &Workspace) -> Vec<String> {
 
 /// The prompt's `{{context}}` section: short rules and memory inline, everything else as manifest
 /// lines. Empty when there is nothing to show.
-pub fn render(entries: &[Entry], inline_max_chars: usize) -> String {
+pub fn render(entries: &[Entry], inline_max_chars: usize, preface: &str) -> String {
     let inline = |e: &&Entry| {
         e.inline_text
             .as_ref()
@@ -255,7 +254,7 @@ pub fn render(entries: &[Entry], inline_max_chars: usize) -> String {
     }
     let listed = manifest_lines(entries, inline_max_chars);
     if !listed.is_empty() {
-        blocks.push(format!("{PREFACE}\n{listed}"));
+        blocks.push(format!("{preface}\n{listed}"));
     }
     blocks.join("\n")
 }
@@ -276,7 +275,11 @@ fn manifest_lines(entries: &[Entry], inline_max_chars: usize) -> String {
 
 /// The system prompt section for a workspace.
 pub fn section(ws: &Workspace, config: &Config) -> Result<String> {
-    Ok(render(&entries(ws)?, config.context.inline_max_chars))
+    Ok(render(
+        &entries(ws)?,
+        config.context.inline_max_chars,
+        &msg(ws, "ctx_preface", &[]),
+    ))
 }
 
 /// What `harness ctx list` prints: the manifest (items kept out of the prompt's inline part).
@@ -286,14 +289,14 @@ pub fn manifest(ws: &Workspace, config: &Config) -> Result<String> {
     for id in crate::thread::dispatching_now(ws) {
         all.push(Entry::plain(
             format!("thread:{id:04}"),
-            format!("task {id:04}: checks, signals and owner notes so far"),
+            msg(ws, "ctx_thread_desc", &[("id", &format!("{id:04}"))]),
         ));
     }
     let lines = manifest_lines(&all, config.context.inline_max_chars);
     Ok(if lines.is_empty() {
         lines
     } else {
-        format!("{PREFACE}\n{lines}")
+        format!("{}\n{lines}", msg(ws, "ctx_preface", &[]))
     })
 }
 
@@ -305,8 +308,8 @@ fn design(ws: &Workspace, name: &str) -> Result<String> {
         return std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()));
     }
-    match DESIGN.iter().find(|(n, _, _)| *n == name) {
-        Some((_, _, text)) => Ok((*text).to_string()),
+    match DESIGN.iter().find(|(n, _)| *n == name) {
+        Some((_, text)) => Ok((*text).to_string()),
         None => bail!("no design guide {name:?}"),
     }
 }
@@ -334,16 +337,13 @@ pub fn load(ws: &Workspace, name: &str) -> Result<String> {
             .map(|s| std::fs::read_to_string(&s.path))
             .transpose()?,
         "design" => design(ws, rest).ok(),
-        "rubric" if rest == "flow" => Some(
-            std::fs::read_to_string(ws.dir().join("prompts/flow-rubric.md"))
-                .unwrap_or_else(|_| FLOW_RUBRIC.to_string()),
-        ),
+        "rubric" if rest == "flow" => Some(crate::templates::raw(Some(ws), "flow-rubric")),
         "thread" => {
             let id = crate::tasks::parse_id(rest)?;
             crate::tasks::get(ws, id)?;
             let entries = crate::thread::read(ws, id);
             Some(if entries.is_empty() {
-                "no entries yet".to_string()
+                msg(ws, "ctx_thread_empty", &[])
             } else {
                 crate::thread::render(&entries)
             })
@@ -420,9 +420,7 @@ pub fn request_mcp(ws: &Workspace, name: &str) -> Result<String> {
     let path = dir.join(format!("{name}.json"));
     std::fs::write(&path, record.to_string())
         .with_context(|| format!("writing {}", path.display()))?;
-    Ok(format!(
-        "mcp:{name} will be enabled; end your turn and you will be resumed with it."
-    ))
+    Ok(msg(ws, "ctx_mcp_requested", &[("name", name)]))
 }
 
 /// Take the pending MCP requests that belong to `session_id`. Returns the server names, sorted.
@@ -451,13 +449,23 @@ pub fn take_mcp_requests(ws: &Workspace, session_id: &str) -> Vec<String> {
     names
 }
 
-/// The message that continues a session after the servers in `names` were attached.
-pub fn mcp_continuation(names: &[String]) -> String {
+/// The message that continues a session after the servers in `names` were attached
+/// (`prompts/mcp-continue.md`).
+pub fn mcp_continuation(ws: &Workspace, names: &[String]) -> String {
     let enabled: Vec<String> = names
         .iter()
-        .map(|n| format!("mcp:{n} is now enabled"))
+        .map(|n| msg(ws, "mcp_enabled", &[("name", n)]))
         .collect();
-    format!("{}; continue.", enabled.join("; "))
+    crate::templates::text(
+        Some(ws),
+        "mcp-continue",
+        &[("enabled", &enabled.join("; "))],
+    )
+}
+
+/// One line of `prompts/messages.md`.
+fn msg(ws: &Workspace, key: &str, vars: &[(&str, &str)]) -> String {
+    crate::templates::message(Some(ws), key, vars)
 }
 
 /// Make `harness` resolve to this binary for the processes started from here on.
@@ -487,28 +495,32 @@ mod tests {
     #[test]
     fn short_rules_inline_and_long_ones_go_to_the_manifest() {
         let e = vec![rules("be nice")];
-        let out = render(&e, 10);
+        let out = render(&e, 10, PREFACE);
         assert_eq!(
             out,
             "<project_context>\n<file path=\"AGENTS.md\">\nbe nice\n</file>\n</project_context>"
         );
-        let out = render(&e, 3);
+        let out = render(&e, 3, PREFACE);
         assert_eq!(out, format!("{PREFACE}\n- rules:AGENTS.md: project rules"));
     }
 
     #[test]
     fn no_entries_render_nothing() {
-        assert_eq!(render(&[], 2000), "");
+        assert_eq!(render(&[], 2000, PREFACE), "");
     }
+
+    const PREFACE: &str = "Load an item with `harness ctx load <name>` when the task needs it.";
 
     #[test]
     fn continuation_names_every_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
         assert_eq!(
-            mcp_continuation(&["fs".into()]),
+            mcp_continuation(&ws, &["fs".into()]),
             "mcp:fs is now enabled; continue."
         );
         assert_eq!(
-            mcp_continuation(&["a".into(), "b".into()]),
+            mcp_continuation(&ws, &["a".into(), "b".into()]),
             "mcp:a is now enabled; mcp:b is now enabled; continue."
         );
     }

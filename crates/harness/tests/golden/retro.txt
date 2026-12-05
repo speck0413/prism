@@ -1,0 +1,86 @@
+=== retro call 2 ===
+Read the evidence file and the transcripts and check logs it lists.
+Find where the tokens and cost went, and what could be cut.
+Name prompt lines, tools or workflow steps, each with the numbers that show it.
+Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
+
+Evidence file: .harness/retros/<DATE>-evidence.md
+=== retro call 3 ===
+Read the evidence file and the economist's proposals.
+Challenge each proposal against the evidence.
+Protect quality: say which cuts would cost more in retries than they save.
+Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
+
+Evidence file: .harness/retros/<DATE>-evidence.md
+
+Reply from economist:
+cut the intro
+SIGNAL: pass e
+=== retro call 4 ===
+Merge the members' replies into one ranked list of proposals.
+Give each proposal its evidence and its expected saving.
+Apply nothing; only propose.
+Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
+
+Evidence file: .harness/retros/<DATE>-evidence.md
+
+Reply from economist:
+cut the intro
+SIGNAL: pass e
+
+Reply from skeptic:
+keep the intro
+SIGNAL: pass s
+=== <DATE>-evidence.md ===
+# Evidence since the beginning
+
+## By model
+
+| key | calls | input | output | cache read | cache write | cost usd |
+|---|---|---|---|---|---|---|
+| fake | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+| total | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+
+## By agent
+
+| key | calls | input | output | cache read | cache write | cost usd |
+|---|---|---|---|---|---|---|
+| - | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+| total | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+
+## By state
+
+| key | calls | input | output | cache read | cache write | cost usd |
+|---|---|---|---|---|---|---|
+| - | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+| total | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+
+## By tool
+
+| key | calls | input | output | cache read | cache write | cost usd |
+|---|---|---|---|---|---|---|
+| total | 1 | 10 | 5 | 0 | 0 | 0.0100 |
+
+## Transcripts
+
+- .harness/runs/transcripts/sess-1.jsonl
+
+## Check logs
+
+
+=== <DATE>.md ===
+1. cut it
+SIGNAL: pass done
+
+## Members
+
+### economist (sonnet)
+
+cut the intro
+SIGNAL: pass e
+
+### skeptic (opus)
+
+keep the intro
+SIGNAL: pass s
+

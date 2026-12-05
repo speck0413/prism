@@ -58,7 +58,8 @@ pub fn new_skill(ws: &Workspace, name: &str, description: &str) -> Result<PathBu
         bail!("skill {name} already exists at {}", path.display());
     }
     std::fs::create_dir_all(&dir)?;
-    let text = format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\nDescribe the steps here.\n");
+    let body = crate::templates::text(Some(ws), "scaffold-skill", &[("name", name)]);
+    let text = format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n");
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }

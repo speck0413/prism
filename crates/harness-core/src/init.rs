@@ -62,16 +62,15 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
             &mut created,
         )?;
     }
-    write_new(
-        &ws.dir().join("prompts/flow-rubric.md"),
-        crate::context::FLOW_RUBRIC,
-        &mut created,
-    )?;
-    write_new(
-        &ws.dir().join("prompts/router.md"),
-        crate::auto::ROUTER,
-        &mut created,
-    )?;
+    created.extend(crate::templates::write_defaults(&ws)?);
+    make_dir(&ws.design_dir(), &mut created)?;
+    for (name, text) in crate::context::design_defaults() {
+        write_new(
+            &ws.design_dir().join(format!("{name}.md")),
+            text,
+            &mut created,
+        )?;
+    }
     for (name, text) in AGENTS {
         write_new(
             &ws.agents_dir().join(format!("{name}.md")),

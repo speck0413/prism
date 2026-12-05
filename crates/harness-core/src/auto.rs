@@ -15,9 +15,6 @@ use anyhow::Result;
 /// The model setting that turns auto mode on.
 pub const AUTO: &str = "auto";
 
-/// The router's prompt; `.harness/prompts/router.md` wins.
-pub const ROUTER: &str = include_str!("defaults/prompts/router.md");
-
 pub fn is_auto(setting: &str) -> bool {
     setting.trim() == AUTO
 }
@@ -95,8 +92,7 @@ pub struct Routed {
 
 /// The router's prompt text: the workspace file, else the built-in.
 pub fn router_prompt(ws: &Workspace) -> String {
-    std::fs::read_to_string(ws.dir().join("prompts/router.md"))
-        .unwrap_or_else(|_| ROUTER.to_string())
+    crate::templates::raw(Some(ws), "router")
 }
 
 /// The family in the last `MODEL: <family>` line of `text` that is on the ladder.
@@ -129,7 +125,7 @@ pub fn route(ws: &Workspace, setup: &Setup, message: &str) -> Result<Routed> {
     spec.allow.clear();
     let req = TurnRequest {
         spec,
-        prompt: format!("Task:\n{message}"),
+        prompt: crate::templates::text(Some(ws), "router-request", &[("message", message)]),
     };
     let out = run_with_mcp(ws, setup, backend.as_ref(), &req, |_| {})?;
     let reply = if out.last_text.is_empty() {
@@ -231,7 +227,8 @@ mod tests {
 
     #[test]
     fn the_router_prompt_is_short() {
-        assert!(ROUTER.lines().count() <= 6, "{ROUTER}");
-        assert!(ROUTER.contains("MODEL:"));
+        let router = crate::templates::default_text("router").unwrap();
+        assert!(router.lines().count() <= 6, "{router}");
+        assert!(router.contains("MODEL:"));
     }
 }

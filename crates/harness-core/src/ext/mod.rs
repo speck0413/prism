@@ -117,6 +117,8 @@ struct Loaded {
     worker: Option<Worker>,
     registry: Registry,
     files: Vec<ExtInfo>,
+    /// The workspace whose `prompts/messages.md` words the hook denials the model reads.
+    ws: Option<Workspace>,
 }
 
 /// The loaded extensions of a workspace. Cheap to clone; clones share one runtime and see
@@ -139,6 +141,7 @@ impl Extensions {
             worker: None,
             registry: Registry::default(),
             files: Vec::new(),
+            ws: None,
         })
     }
 
@@ -276,15 +279,22 @@ impl Extensions {
         if !self.has_handlers("pre_tool") {
             return PreTool::Allow;
         }
+        let ws = self.current().ws.clone();
+        let say =
+            |key: &str, vars: &[(&str, &str)]| crate::templates::message(ws.as_ref(), key, vars);
         match self.call("pre_tool", &json!({"tool": tool, "input": input})) {
-            Ok(v) if v["allow"] == json!(false) => PreTool::Deny(
-                v["reason"]
-                    .as_str()
-                    .unwrap_or("denied by an extension")
-                    .to_string(),
-            ),
+            Ok(v) if v["allow"] == json!(false) => {
+                let ext = v["ext"].as_str().unwrap_or("an extension");
+                PreTool::Deny(match (v["error"].as_str(), v["reason"].as_str()) {
+                    (Some(error), _) => {
+                        say("hook_handler_failed", &[("ext", ext), ("error", error)])
+                    }
+                    (None, Some(reason)) if !reason.is_empty() => reason.to_string(),
+                    _ => say("hook_denied", &[("ext", ext)]),
+                })
+            }
             Ok(_) => PreTool::Allow,
-            Err(e) => PreTool::Deny(format!("pre_tool hook failed: {e}")),
+            Err(e) => PreTool::Deny(say("hook_failed", &[("error", &e.to_string())])),
         }
     }
 
@@ -363,6 +373,7 @@ fn load_files(ws: &Workspace) -> (Loaded, Vec<LoadError>) {
                 worker: None,
                 registry: Registry::default(),
                 files: Vec::new(),
+                ws: Some(ws.clone()),
             },
             Vec::new(),
         );
@@ -397,6 +408,7 @@ fn load_files(ws: &Workspace) -> (Loaded, Vec<LoadError>) {
                 worker: None,
                 registry: Registry::default(),
                 files: infos,
+                ws: Some(ws.clone()),
             },
             errors,
         )
@@ -425,6 +437,7 @@ fn load_files(ws: &Workspace) -> (Loaded, Vec<LoadError>) {
             worker: Some(loaded.worker),
             registry,
             files: infos,
+            ws: Some(ws.clone()),
         },
         loaded.errors,
     )

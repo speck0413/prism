@@ -174,7 +174,7 @@ fn mark_delivered(ws: &Workspace, id: u32, note: &Entry, via: &str) {
         id,
         Kind::Handoff,
         "harness",
-        &format!("owner note delivered via {via}"),
+        &crate::templates::message(Some(ws), "owner_delivered", &[("via", via)]),
         serde_json::json!({
             "delivered": note.ref_str("id").unwrap_or_default(),
             "via": via,
@@ -215,6 +215,11 @@ pub fn active_session(ws: &Workspace, id: u32) -> Option<detached::State> {
         .find(|s| s.task == Some(id) && !s.status.is_over() && !s.is_stale())
 }
 
+/// An owner note as the model reads it (`prompts/owner-feedback.md`).
+pub fn owner_feedback(ws: &Workspace, text: &str) -> String {
+    crate::templates::text(Some(ws), "owner-feedback", &[("text", text)])
+}
+
 /// Add an owner note and deliver it: into the inbox of a session working on the task, else it
 /// stays pending for the next dispatch prompt.
 pub fn note(ws: &Workspace, id: u32, text: &str) -> Result<Delivery> {
@@ -223,7 +228,7 @@ pub fn note(ws: &Workspace, id: u32, text: &str) -> Result<Delivery> {
     let Some(session) = active_session(ws, id) else {
         return Ok(Delivery::Pending);
     };
-    detached::Paths::new(ws, &session.id)?.send(&format!("Owner feedback: {text}"))?;
+    detached::Paths::new(ws, &session.id)?.send(&owner_feedback(ws, text))?;
     mark_delivered(ws, id, &entry, &format!("session:{}", session.id));
     Ok(Delivery::Session(session.id))
 }

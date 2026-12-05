@@ -31,7 +31,7 @@ pub struct Config {
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct FlowConfig {
     /// Model for the `tdd-red` role.
@@ -40,6 +40,19 @@ pub struct FlowConfig {
     pub redteam_model: String,
     /// Benchmarks only, unsafe for real use: human states pass without a human.
     pub auto_approve: bool,
+    /// How many last lines of a failed check's output the next attempt is shown.
+    pub tail_lines: usize,
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        Self {
+            red_model: String::new(),
+            redteam_model: String::new(),
+            auto_approve: false,
+            tail_lines: 40,
+        }
+    }
 }
 
 /// `[auto]`: the family words `model = "auto"` works between. Their order comes from catalogue
@@ -278,6 +291,88 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of a struct's fields, from its `Debug` text.
+    fn field_names(debug: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let (mut depth, mut word, mut quoted) = (0i32, String::new(), false);
+        for c in debug.chars() {
+            if c == '"' {
+                quoted = !quoted;
+            }
+            if quoted || c == '"' {
+                continue;
+            }
+            match c {
+                '{' | '[' | '(' => depth += 1,
+                '}' | ']' | ')' => depth -= 1,
+                ':' if depth == 1 && !word.trim().is_empty() => {
+                    names.push(word.trim().to_string());
+                    word.clear();
+                }
+                ',' if depth == 1 => word.clear(),
+                c if depth == 1 => word.push(c),
+                _ => {}
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_tunable_is_in_the_init_template_with_its_default() {
+        let template = include_str!("defaults/harness.toml");
+        let parsed = Config::parse(template).unwrap();
+        let d = Config::default();
+        // What the template says is what the code defaults to.
+        assert_eq!(parsed.context, d.context);
+        assert_eq!(parsed.advisor, d.advisor);
+        assert_eq!(parsed.compaction, d.compaction);
+        assert_eq!(parsed.guard, d.guard);
+        assert_eq!(parsed.flow, d.flow);
+        assert_eq!(parsed.auto, d.auto);
+        assert_eq!(parsed.ui, d.ui);
+        assert_eq!(parsed.models, d.models);
+        assert_eq!(parsed.backend, d.backend);
+        assert_eq!(parsed.model, d.model);
+        assert_eq!(parsed.permission_mode, d.permission_mode);
+        assert_eq!(parsed.tools, d.tools);
+        // Every field of those sections has a line of its own.
+        let sections = [
+            ("context", format!("{:?}", d.context)),
+            ("advisor", format!("{:?}", d.advisor)),
+            ("compaction", format!("{:?}", d.compaction)),
+            ("guard", format!("{:?}", d.guard)),
+            ("flow", format!("{:?}", d.flow)),
+            ("auto", format!("{:?}", d.auto)),
+            ("ui", format!("{:?}", d.ui)),
+            ("models", format!("{:?}", d.models)),
+        ];
+        for (section, debug) in sections {
+            let body = template
+                .split(&format!("\n[{section}]"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("no [{section}] in the template"));
+            let body = body.split("\n[").next().unwrap();
+            for name in field_names(&debug) {
+                if section == "compaction" && name == "models" {
+                    continue; // the per-model tables, not a key
+                }
+                assert!(
+                    body.lines()
+                        .any(|l| l.trim_start().starts_with(&format!("{name} ="))),
+                    "[{section}] lacks `{name} =` in defaults/harness.toml"
+                );
+            }
+        }
+        for name in ["backend", "model", "permission_mode", "allow", "tools"] {
+            assert!(
+                template
+                    .lines()
+                    .any(|l| l.starts_with(&format!("{name} ="))),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

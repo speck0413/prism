@@ -1,0 +1,1 @@
+Task: read these files with the Read tool, one call each: {{files}}. Tell me the sum of the numbers after "ref:" on their first lines.{{#probe}} Also state the project codename from my first message.{{/probe}}

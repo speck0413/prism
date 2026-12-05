@@ -1,0 +1,16 @@
+-p
+--output-format
+stream-json
+--verbose
+--model
+m1
+--system-prompt
+Reply with ok.
+--tools
+Read
+--setting-sources
+
+--strict-mcp-config
+--disable-slash-commands
+=== stdin ===
+ok

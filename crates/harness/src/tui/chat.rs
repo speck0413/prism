@@ -354,7 +354,7 @@ impl App {
             ));
             self.chat_restart();
             if let Some(c) = &self.chat.live {
-                let _ = c.send(&context::mcp_continuation(&asked));
+                let _ = c.send(&context::mcp_continuation(&self.ws, &asked));
             }
         } else if self.chat.restart_when_idle {
             self.chat_restart();

@@ -1,3 +1,4 @@
+backend = "claude"              # which [backends.*] entry runs the calls
 model = "auto"                   # auto sizes the model per task (see [auto]); or a family (haiku|sonnet|opus|...) that floats to the newest model, or a full id (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
@@ -19,6 +20,7 @@ ui = "harness ui-check"          # extra check on tasks marked ui: true (web pro
 red_model = ""                   # the tdd-red role (writes the failing test)
 redteam_model = ""               # the red-team and milestone-red-team roles
 auto_approve = false             # UNSAFE, for unattended benchmark runs only: human states pass without a human
+tail_lines = 40                  # how many last lines of a failed check's output the next attempt is shown
 
 [auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
 floor = "haiku"                  # cheapest family; a task with no model: starts here
@@ -29,6 +31,17 @@ floor_min_review = "light"       # a task whose implementer runs on the floor mo
 
 [ui]
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
+
+[compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
+default = "auto"                 # auto | off | a token count
+tier_margin = 0.15               # "auto" aims this far under a model's context price step
+default_window = 200000          # "auto" without a price tier (or a lower canary result) compacts here
+
+[guard]                          # stops a runaway call; 0 turns a rule off
+max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit
+max_turns_per_call = 200         # round trips (an assistant message and its tool results) in one call
+max_wall_minutes_per_call = 60.0 # wall-clock minutes of one call
+repeat_tool_limit = 8            # the same tool with the same input this many times in a row
 
 [council]
 members = [

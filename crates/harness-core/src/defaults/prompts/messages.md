@@ -1,0 +1,48 @@
+---
+ctx_preface: Load an item with `harness ctx load <name>` when the task needs it.
+ctx_rules_desc: project rules, {{chars}} chars
+ctx_memory_desc: remembered facts, {{lines}} lines
+ctx_design_workspace: workspace design guide
+ctx_mcp_desc: MCP server ({{summary}}); loading it enables the server for the session
+ctx_thread_desc: task {{id}}: checks, signals and owner notes so far
+ctx_thread_empty: no entries yet
+ctx_mcp_requested: mcp:{{name}} will be enabled; end your turn and you will be resumed with it.
+design_ui: GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark
+design_markdown: markdown editing and display rules (MD-nn)
+design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
+design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
+mcp_enabled: mcp:{{name}} is now enabled
+note_check_passed: check passed
+note_step_passed: {{kind}} passed
+step_failed: Step {{kind}} failed.
+agent_reported: The agent reported: {{note}}
+auto_approved: auto-approved (config)
+evidence_beginning: the beginning
+attempt_started: {{state}} attempt {{attempt}}
+review_raised: review raised {{from}} → {{to}}: the implementer runs on the floor model ({{model}})
+refrozen: tests updated by review: re-frozen ({{n}} files)
+escalated: escalated {{from}} → {{to}} after: {{reason}}
+compacted: context compacted: {{pre}} -> {{post}} tokens ({{trigger}})
+owner_delivered: owner note delivered via {{via}}
+reason_check_failed: check failed
+reason_precheck_failed: precheck failed
+reason_ui_check_failed: ui check failed
+reason_frozen: changed the frozen tests
+reason_changes_needed: changes_needed: {{note}}
+reason_step_failed: step {{kind}} failed
+rate_limited: rate limited; try again after the limit resets {{when}}
+rate_limit_at: at {{time}}
+rate_limit_unknown: at an unknown time
+tool_Read: Read file contents
+tool_Bash: Execute bash commands (ls, grep, find, etc.)
+tool_Edit: Make surgical edits to files (find exact text and replace)
+tool_Write: Create or overwrite files
+tool_Agent: Delegate a task to a subagent
+hook_unreadable: harness: unreadable PreToolUse hook input
+hook_denied: denied by {{ext}}
+hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}
+hook_failed: pre_tool hook failed: {{error}}
+---
+One short line per message the harness puts in front of a model or into a task's thread. The
+words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave
+empty falls back to the built-in line. The longer texts are the other files in this folder.

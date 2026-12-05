@@ -120,10 +120,10 @@
           globalThis.__at = x.ext;
           try {
             var r = settle(x.fn(arg));
-            if (r === false) out = { allow: false, reason: "denied by " + x.ext };
-            else if (r && r.allow === false) out = { allow: false, reason: String(r.reason || "denied by " + x.ext) };
+            if (r === false) out = { allow: false, ext: x.ext };
+            else if (r && r.allow === false) out = { allow: false, ext: x.ext, reason: r.reason ? String(r.reason) : "" };
           } catch (e) {
-            out = { allow: false, reason: "pre_tool handler in " + x.ext + " failed: " + msg(e) };
+            out = { allow: false, ext: x.ext, error: msg(e) };
           }
         }
         break;

@@ -46,6 +46,7 @@ pub fn builtins(binary: &str, version: &str, model: &str) -> Option<Vec<String>>
 /// Start `claude` with no `--agents`, read its `init` event (sent before any model request) and
 /// stop it. The names in the event's `agents` list are the built-in types.
 fn probe(binary: &str, model: &str) -> Option<Vec<String>> {
+    let (system, prompt) = super::probe::texts();
     let mut child = Command::new(binary)
         .args([
             "-p",
@@ -55,7 +56,7 @@ fn probe(binary: &str, model: &str) -> Option<Vec<String>> {
             "--model",
             model,
         ])
-        .args(["--system-prompt", "Reply with ok.", "--tools", "Agent"])
+        .args(["--system-prompt", &system, "--tools", "Agent"])
         .args([
             "--setting-sources",
             "",
@@ -70,7 +71,7 @@ fn probe(binary: &str, model: &str) -> Option<Vec<String>> {
         .spawn()
         .ok()?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"ok");
+        let _ = stdin.write_all(prompt.as_bytes());
     }
     let stdout = child.stdout.take()?;
     let mut found = None;
@@ -99,4 +100,17 @@ pub fn deny_rules(builtins: &[String], defined: &[String]) -> Vec<String> {
         .filter(|b| !defined.contains(b))
         .map(|b| format!("Agent({b})"))
         .collect()
+}
+
+#[cfg(test)]
+mod golden_tests {
+    #[test]
+    fn golden_builtin_agents_probe_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = super::super::probe::golden_tests::recorder(tmp.path());
+        let _ = super::probe(&bin, "m1");
+        let argv = std::fs::read_to_string(format!("{bin}.argv")).unwrap();
+        let stdin = std::fs::read_to_string(format!("{bin}.stdin")).unwrap();
+        crate::golden::check("probe-builtin", &format!("{argv}=== stdin ===\n{stdin}\n"));
+    }
 }

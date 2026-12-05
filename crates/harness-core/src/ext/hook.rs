@@ -12,7 +12,14 @@ use serde_json::{json, Value};
 /// does not parse is denied (fail closed).
 pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
     let Ok(input) = serde_json::from_str::<Value>(stdin) else {
-        return deny("harness: unreadable PreToolUse hook input");
+        let ws = std::env::current_dir()
+            .ok()
+            .and_then(|d| crate::workspace::Workspace::find(&d).ok());
+        return deny(&crate::templates::message(
+            ws.as_ref(),
+            "hook_unreadable",
+            &[],
+        ));
     };
     let tool = input["tool_name"].as_str().unwrap_or_default();
     match ext.pre_tool(tool, &input["tool_input"]) {

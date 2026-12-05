@@ -1,0 +1,1 @@
+From now on, for the rest of this session: (a) start every reply with '{{greeting}}'; (b) never use the word '{{banned}}'; (c) end every reply with the line '{{ack}}' where n is the number of messages I have sent so far.

@@ -1538,6 +1538,15 @@ fn memory_is_written_only_on_request_and_reaches_the_prompt() {
 fn set_config(env: &Env, extra: &str) {
     let cfg = env.workspace().join(".harness/harness.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
+    // The template already says `backend = ...`; a second line would be a duplicate key.
+    let text = if extra.lines().any(|l| l.starts_with("backend =")) {
+        text.lines()
+            .filter(|l| !l.starts_with("backend ="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        text
+    };
     std::fs::write(&cfg, format!("{extra}\n{text}")).unwrap();
 }
 
@@ -3572,10 +3581,41 @@ fn the_delegate_rule_is_configurable_and_needs_a_subagent_to_delegate_to() {
 // ---- runaway guard ----
 
 /// Append TOML (a table, so it must come last) to the workspace's harness.toml.
+/// Add `text` (a `[table]` header and its lines) to harness.toml: into the table when the file
+/// has it already (its lines for the same keys replaced), else at the end.
 fn append_config(env: &Env, text: &str) {
     let cfg = env.workspace().join(".harness/harness.toml");
     let old = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(&cfg, format!("{old}\n{text}\n")).unwrap();
+    let mut new = text.lines();
+    let header = new.next().unwrap().trim();
+    let keys: Vec<String> = new
+        .clone()
+        .filter_map(|l| l.split('=').next())
+        .map(|k| format!("{} =", k.trim()))
+        .collect();
+    let mut lines: Vec<String> = old.lines().map(String::from).collect();
+    let is_header = |l: &String| {
+        l.trim_start()
+            .strip_prefix(header)
+            .is_some_and(|r| r.trim().is_empty() || r.trim_start().starts_with('#'))
+    };
+    let Some(at) = lines.iter().position(is_header) else {
+        std::fs::write(&cfg, format!("{old}\n{text}\n")).unwrap();
+        return;
+    };
+    let end = lines[at + 1..]
+        .iter()
+        .position(|l| l.starts_with('['))
+        .map_or(lines.len(), |i| at + 1 + i);
+    let mut kept: Vec<String> = lines[at + 1..end]
+        .iter()
+        .filter(|l| !keys.iter().any(|k| l.starts_with(k.as_str())))
+        .cloned()
+        .collect();
+    let mut table: Vec<String> = new.map(String::from).collect();
+    table.append(&mut kept);
+    lines.splice(at + 1..end, table);
+    std::fs::write(&cfg, lines.join("\n") + "\n").unwrap();
 }
 
 fn guard_env(mode: &str, guard: &str) -> Env {
@@ -4370,7 +4410,7 @@ fn canary_accept_writes_the_recommendation_to_harness_toml_only_when_asked() {
     env.ok(&["canary", "--accept", "fakem"]);
     let text = toml_text(&env);
     assert!(
-        text.contains("window = 1000") && !text.contains("window = 2000"),
+        text.lines().any(|l| l == "window = 1000") && !text.lines().any(|l| l == "window = 2000"),
         "{text}"
     );
     assert_eq!(text.matches("[compaction.fakem]").count(), 1, "{text}");
@@ -7242,4 +7282,408 @@ fn the_planner_and_rubric_start_a_ui_project_with_the_house_style_task() {
     ] {
         assert!(rubric.contains(w), "rubric lacks {w}");
     }
+}
+
+// ---- golden prompts: every model-facing text is byte-identical to what the harness always sent ----
+//
+// The files in `tests/golden/` were captured from the harness before its prompts moved into
+// editable templates. `GOLDEN_UPDATE=1 cargo test` rewrites them; a diff in review is a changed
+// prompt.
+
+fn golden(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(format!("{name}.txt"));
+    if std::env::var_os("GOLDEN_UPDATE").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("no golden {name}; run once with GOLDEN_UPDATE=1"));
+    assert_eq!(actual, want, "golden {name} changed");
+}
+
+/// Replace what varies between runs (the workspace path, dates, a base commit) with fixed words.
+fn steady(env: &Env, text: &str, base: &str) -> String {
+    let mut out = text.replace(env.workspace().to_str().unwrap(), "<WS>");
+    if !base.is_empty() {
+        out = out.replace(base, "<BASE>");
+    }
+    let b = out.clone().into_bytes();
+    let mut res = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let date = i + 10 <= b.len()
+            && b[i..i + 10].iter().enumerate().all(|(k, c)| match k {
+                4 | 7 => *c == b'-',
+                _ => c.is_ascii_digit(),
+            });
+        if date {
+            res.push_str("<DATE>");
+            i += 10;
+        } else {
+            let ch = out[i..].chars().next().unwrap();
+            res.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    res
+}
+
+/// What each thread entry says, without times or ids.
+fn thread_text(env: &Env, id: &str) -> String {
+    env.thread(id)
+        .iter()
+        .map(|e| {
+            format!(
+                "[{}] {}: {}\n",
+                e["kind"].as_str().unwrap(),
+                e["from"].as_str().unwrap(),
+                e["text"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+fn stdins(env: &Env, base: &str) -> String {
+    let mut out = String::new();
+    for n in 1..=env.calls() {
+        let text = std::fs::read_to_string(env.path(&format!("t/stdin.{n}"))).unwrap();
+        out.push_str(&format!("=== call {n} ===\n{}\n", steady(env, &text, base)));
+    }
+    out
+}
+
+fn card_override(env: &Env) {
+    let dir = env.workspace().join(".harness/design");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ui-card.md"), "CARD RULE one\nCARD RULE two\n").unwrap();
+}
+
+#[test]
+fn golden_task_prompt_with_note_skill_ui_card_check_and_retry() {
+    let env = auto_env("echo boom; exit 3");
+    card_override(&env);
+    env.set_check("ui", "true");
+    env.ok(&["skill", "new", "style", "--description", "House style"]);
+    env.ok(&[
+        "task",
+        "add",
+        "Login",
+        "--workflow",
+        "quick",
+        "--body",
+        "It must work.",
+        "--ui",
+        "--skills",
+        "style",
+        "--model",
+        "haiku",
+    ]);
+    env.ok(&["task", "note", "1", "use sqlite, not postgres"]);
+    env.hook(2, "true");
+    let _ = env.harness(&["flow", "run", "1"]);
+    let mut text = stdins(&env, "");
+    text.push_str("=== thread ===\n");
+    text.push_str(&steady(&env, &thread_text(&env, "1"), ""));
+    golden("task-prompts", &text);
+}
+
+#[test]
+fn golden_precheck_and_ui_check_failures() {
+    let env = Env::tiers("true");
+    env.set_check("e2e_list", "echo nolist; exit 2");
+    env.ok(&["task", "add", "Login", "--body", "Go."]);
+    let _ = env.harness(&["flow", "run", "1"]);
+    let mut text = stdins(&env, "");
+    text.push_str(&steady(&env, &thread_text(&env, "1"), ""));
+    golden("precheck-failure", &text);
+
+    let env = Env::tiers("true");
+    card_override(&env);
+    env.set_check("ui", "echo bad-ui; exit 1");
+    env.ok(&["task", "add", "Login", "--workflow", "quick", "--ui"]);
+    let _ = env.harness(&["flow", "run", "1"]);
+    let mut text = stdins(&env, "");
+    text.push_str(&steady(&env, &thread_text(&env, "1"), ""));
+    golden("ui-check-failure", &text);
+}
+
+#[test]
+fn golden_group_review_prompts() {
+    let env = Env::tiers("true");
+    let base = env.git_init();
+    card_override(&env);
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1", "--body", "One works."]);
+    add_g(&env, "Two", &["--milestone", "m1", "--ui"]);
+    env.ok(&["flow", "run", "--all"]);
+    golden("group-review", &stdins(&env, &base));
+
+    let env = Env::tiers("true");
+    let base = env.git_init();
+    group_workflow(&env);
+    add_g(
+        &env,
+        "One",
+        &["--milestone", "m1", "--review-group", "a", "--body", "A."],
+    );
+    env.ok(&["flow", "run", "--all"]);
+    golden("group-review-named", &stdins(&env, &base));
+
+    let env = Env::tiers("true");
+    group_workflow(&env);
+    add_g(&env, "One", &["--milestone", "m1"]);
+    env.ok(&["flow", "run", "--all"]);
+    golden("group-review-no-base", &stdins(&env, ""));
+}
+
+#[test]
+fn golden_frozen_tests_message_and_a_reviewer_sending_work_back() {
+    let env = Env::tiers("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p e2e; echo a > e2e/a.test.js");
+    env.hook(2, "echo changed > e2e/a.test.js; touch built");
+    env.hook(3, "echo a > e2e/a.test.js");
+    env.ok(&["flow", "run", "1"]);
+    let mut text = stdins(&env, "");
+    text.push_str(&thread_text(&env, "1"));
+    golden("frozen-tests", &text);
+
+    // A reviewer without a check that asks for changes.
+    let env = Env::tiers("true");
+    std::fs::write(
+        env.workspace().join(".harness/workflows/r.toml"),
+        "name='r'\n[[state]]\nid='review'\nkind='agent'\nagent='red-team'\nsignal_fails=true\nmax_attempts=2\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Look", "--workflow", "r"]);
+    env.reply(1, "SIGNAL: changes_needed use tabs");
+    let _ = env.harness(&["flow", "run", "1"]);
+    let mut text = stdins(&env, "");
+    text.push_str(&thread_text(&env, "1"));
+    golden("agent-reported", &text);
+}
+
+#[test]
+fn golden_escalation_notes_and_attempt_notes() {
+    let env = auto_env("test -f built");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    golden("escalation-thread", &thread_text(&env, "1"));
+}
+
+#[test]
+fn golden_plan_retro_and_router_prompts() {
+    let env = Env::flow("true");
+    env.ok(&["plan", "build a login"]);
+    env.ok(&["plan", "build it", "--flow", "quick"]);
+    let mut text = String::new();
+    for n in 1..=2 {
+        text.push_str(&format!(
+            "=== plan {n} ===\n{}\n",
+            env.read(&format!("t/stdin.{n}"))
+        ));
+    }
+    golden("plan", &steady(&env, &text, ""));
+
+    let env = Env::flow("true");
+    env.ok(&["ask", "hello"]);
+    env.reply(2, "cut the intro\\nSIGNAL: pass e");
+    env.reply(3, "keep the intro\\nSIGNAL: pass s");
+    env.reply(4, "1. cut it\\nSIGNAL: pass done");
+    env.ok(&["retro"]);
+    let mut text = String::new();
+    for n in 2..=4 {
+        text.push_str(&format!(
+            "=== retro call {n} ===\n{}\n",
+            env.read(&format!("t/stdin.{n}"))
+        ));
+    }
+    let retros = env.workspace().join(".harness/retros");
+    let mut files: Vec<_> = std::fs::read_dir(&retros)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    for f in files {
+        text.push_str(&format!(
+            "=== {} ===\n{}\n",
+            f.file_name().unwrap().to_string_lossy(),
+            std::fs::read_to_string(&f).unwrap()
+        ));
+    }
+    golden("retro", &steady(&env, &text, ""));
+}
+
+#[test]
+fn golden_router_prompt() {
+    let env = auto_chat_env();
+    let mut chat = env.chat(&[]);
+    chat.send("rename a variable");
+    chat.wait_for("echo rename a variable");
+    chat.finish();
+    let argv = env.call_at("t/router-argv");
+    let text = format!(
+        "=== system ===\n{}\n=== stdin ===\n{}\n",
+        flag_of(&argv, "--system-prompt"),
+        env.read("t/router-stdin")
+    );
+    golden("router", &text);
+}
+
+#[test]
+fn golden_context_items_mcp_and_owner_feedback() {
+    let env = Env::flow("true");
+    add_server(&env);
+    env.ok(&["remember", "use tabs"]);
+    std::fs::write(env.workspace().join("AGENTS.md"), "be nice\n").unwrap();
+    env.ok(&["skill", "new", "deploy", "--description", "How to deploy"]);
+    env.ok(&["task", "add", "Login"]);
+    let mut text = format!("=== ctx list ===\n{}", env.ok(&["ctx", "list"]));
+    let ghost = env.harness(&["ctx", "load", "mcp:fs"]);
+    text.push_str(&format!(
+        "=== ctx load mcp:fs ===\n{}",
+        String::from_utf8_lossy(&ghost.stdout)
+    ));
+    let thread = env.ok(&["ctx", "load", "thread:0001"]);
+    text.push_str(&format!("=== ctx load thread ===\n{thread}"));
+    env.file("honor-sid", "on");
+    env.hook(1, "harness ctx load mcp:fs > /dev/null");
+    env.reply(1, "ok");
+    env.ok(&["plan", "do it"]);
+    text.push_str(&format!("=== resume ===\n{}\n", env.read("t/stdin.2")));
+    text.push_str(&format!(
+        "=== system prompt ===\n{}\n",
+        steady(&env, flag_of(&env.call(1), "--system-prompt"), "")
+    ));
+    golden("context", &steady(&env, &text, ""));
+}
+
+#[test]
+fn golden_inbox_owner_feedback() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "Login"]);
+    let ws = harness_core::workspace::Workspace::at(env.workspace());
+    let (id, paths) = harness_core::detached::create(&ws).unwrap();
+    let mut state = harness_core::detached::State::new(&id, "m");
+    state.status = harness_core::detached::Status::Working;
+    state.task = Some(1);
+    paths.write_state(&state).unwrap();
+    env.ok(&["task", "note", "1", "mind the edge case"]);
+    let inbox = std::fs::read_to_string(paths.inbox()).unwrap();
+    let text = inbox
+        .lines()
+        .map(harness_core::detached::inbox_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    golden("inbox-feedback", &text);
+}
+
+#[test]
+fn golden_hook_denials_and_scaffolds() {
+    let env = Env::new();
+    env.init_plain();
+    write_ext(
+        &env,
+        "p.js",
+        r#"export default (h) => h.on("pre_tool", (call) => {
+  if (call.tool === "Bash") return { allow: false, reason: "no rm -rf" };
+  if (call.tool === "Write") return false;
+  if (call.tool === "Edit") return { allow: false };
+  if (call.tool === "Glob") throw new Error("handler bug");
+});"#,
+    );
+    let input = |tool: &str| {
+        format!(r#"{{"hook_event_name":"PreToolUse","tool_name":"{tool}","tool_input":{{}}}}"#)
+    };
+    let mut text = String::new();
+    for tool in ["Bash", "Write", "Edit", "Glob"] {
+        text.push_str(&format!("=== {tool} ===\n{}\n", hook(&env, &input(tool)).1));
+    }
+    text.push_str(&format!("=== garbage ===\n{}\n", hook(&env, "not json").1));
+    golden("hook-denials", &text);
+
+    env.ok(&["agent", "new", "reviewer", "--description", "Reviews code"]);
+    env.ok(&["skill", "new", "deploy", "--description", "How to deploy"]);
+    let text = format!(
+        "{}\n=====\n{}",
+        env.ws_file(".harness/agents/reviewer.md"),
+        env.ws_file(".harness/skills/deploy/SKILL.md")
+    );
+    golden("scaffolds", &text);
+}
+
+// ---- everything a model reads is an editable file ----
+
+#[test]
+fn init_writes_every_template_and_never_overwrites_an_edit() {
+    let env = Env::new();
+    env.init_plain();
+    let dir = env.workspace().join(".harness/prompts");
+    for (name, _) in harness_core::templates::DEFAULTS {
+        assert!(dir.join(format!("{name}.md")).is_file(), "{name}");
+    }
+    assert!(dir.join("system.md").is_file());
+    for guide in [
+        "ui",
+        "usability",
+        "egui",
+        "markdown",
+        "ui-card",
+        "egui-card",
+    ] {
+        assert!(
+            env.workspace()
+                .join(format!(".harness/design/{guide}.md"))
+                .is_file(),
+            "{guide}"
+        );
+    }
+    std::fs::write(dir.join("state.md"), "mine {{task_block}}").unwrap();
+    std::fs::write(
+        dir.join("canary/system.md"),
+        "---\ngreeting: Ada,\n---\nmine",
+    )
+    .unwrap();
+    env.ok(&["init"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.md")).unwrap(),
+        "mine {{task_block}}"
+    );
+    assert!(std::fs::read_to_string(dir.join("canary/system.md"))
+        .unwrap()
+        .contains("Ada,"));
+}
+
+#[test]
+fn an_edited_template_is_what_the_next_dispatch_sends() {
+    let env = Env::flow("true");
+    let dir = env.workspace().join(".harness/prompts");
+    std::fs::write(
+        dir.join("state.md"),
+        "NEW FRAME\n{{task_block}}\n{{#check}}\nRun {{check}} now.\n{{/check}}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("thread-hint.md"), "Look at thread {{id}}.\n").unwrap();
+    std::fs::write(dir.join("owner-feedback.md"), "The owner wrote: {{text}}\n").unwrap();
+    env.ok(&["task", "add", "Login", "--workflow", "quick"]);
+    env.ok(&["task", "note", "1", "use sqlite"]);
+    env.ok(&["flow", "run", "1"]);
+    let p = env.read("t/stdin.1");
+    assert!(p.contains("NEW FRAME\nTask 0001: Login"), "{p}");
+    assert!(p.contains("Run true now."), "{p}");
+    assert!(p.contains("The owner wrote: use sqlite"), "{p}");
+    assert!(p.ends_with("Look at thread 0001."), "{p}");
+    assert!(!p.contains("Owner feedback") && !p.contains("harness ctx load thread"));
 }

@@ -6,11 +6,19 @@ use crate::backend::Probe;
 use crate::stream::Event;
 use std::process::{Command, Stdio};
 
-/// The fixed system prompt of the probe.
-pub const SYSTEM: &str = "Reply with ok.";
+/// The probe's two fixed texts (`prompts/probe.md`): the system prompt, and the one message sent
+/// as `prompt` in its frontmatter. It reads the workspace the process runs in, else the built-in.
+pub(super) fn texts() -> (String, String) {
+    let ws = std::env::current_dir()
+        .ok()
+        .and_then(|d| crate::workspace::Workspace::find(&d).ok());
+    let t = crate::templates::load(ws.as_ref(), "probe");
+    (t.body.clone(), t.setting("prompt").to_string())
+}
 
 /// Run the probe with `binary` on `model` from `cwd`.
 pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::Path) -> Probe {
+    let (system, prompt) = texts();
     let argv: Vec<String> = [
         "-p",
         "--output-format",
@@ -19,7 +27,7 @@ pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::
         "--model",
         model,
         "--system-prompt",
-        SYSTEM,
+        &system,
         "--tools",
         &tools.join(","),
         "--setting-sources",
@@ -33,7 +41,7 @@ pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string(),
         "1".to_string(),
     )];
-    run_argv(binary, &argv, &env, "ok", cwd)
+    run_argv(binary, &argv, &env, &prompt, cwd)
 }
 
 /// Run one call with exactly `argv` and `env`, `prompt` on stdin, from `cwd`, and report the
@@ -88,4 +96,32 @@ pub(super) fn run_argv(
         out.status,
         stderr.lines().last().unwrap_or("")
     ))
+}
+
+#[cfg(test)]
+pub(crate) mod golden_tests {
+    use super::*;
+
+    /// A script that logs its argv and stdin, standing in for the CLI.
+    pub(crate) fn recorder(dir: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.argv\"\ncat > \"$0.stdin\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.display().to_string()
+    }
+
+    #[test]
+    fn golden_fingerprint_probe_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = recorder(tmp.path());
+        let _ = run(&bin, "m1", &["Read".to_string()], &tmp.path().join("cwd"));
+        let argv = std::fs::read_to_string(format!("{bin}.argv")).unwrap();
+        let stdin = std::fs::read_to_string(format!("{bin}.stdin")).unwrap();
+        crate::golden::check("probe", &format!("{argv}=== stdin ===\n{stdin}\n"));
+    }
 }

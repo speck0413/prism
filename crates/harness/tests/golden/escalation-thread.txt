@@ -1,0 +1,14 @@
+[transition] harness: 
+[attempt_started] flow: implement attempt 1
+[signal] implementer: ok
+[check] flow: 
+[handoff] flow: Your note was: ok
+The check `test -f built` exited 1 (expected exit 0).
+Full output: .harness/runs/checks/0001-implement-1.log
+Last 40 lines:
+
+[handoff] flow: escalated haiku → sonnet after: check failed
+[attempt_started] flow: implement attempt 2
+[signal] implementer: ok
+[check] flow: 
+[transition] harness: ok
