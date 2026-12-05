@@ -65,6 +65,7 @@ impl App {
                     &BreakdownOptions {
                         session: None,
                         probe,
+                        profile: None,
                     },
                 )?;
                 Ok(Box::new(b))

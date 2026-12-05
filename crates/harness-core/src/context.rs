@@ -275,9 +275,15 @@ fn manifest_lines(entries: &[Entry], inline_max_chars: usize) -> String {
 
 /// The system prompt section for a workspace.
 pub fn section(ws: &Workspace, config: &Config) -> Result<String> {
+    section_inlining(ws, config.context.inline_max_chars)
+}
+
+/// The section with at most `inline_max_chars` characters of rules and memory inlined; `0` keeps
+/// everything in the manifest (a chat turn that has no use for the project's rules).
+pub fn section_inlining(ws: &Workspace, inline_max_chars: usize) -> Result<String> {
     Ok(render(
         &entries(ws)?,
-        config.context.inline_max_chars,
+        inline_max_chars,
         &msg(ws, "ctx_preface", &[]),
     ))
 }

@@ -1,16 +1,18 @@
 //! The Chat view: a live session (`session.rs`) with streaming text, collapsed tool calls and
 //! slash commands. The logic mirrors `harness chat`; only the rendering differs.
 
-use super::app::{App, Msg};
+use super::app::{App, Cmd, Hit, Msg};
 use super::theme::Tok;
 use super::widgets::wrap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use harness_core::auto;
 use harness_core::lineedit::{Action, Editor, Key};
+use harness_core::modes::{self, Kind, Mode, Profile, Route};
 use harness_core::reload::Item;
 use harness_core::session::{self, Delivery, SessionControl};
 use harness_core::setup::Overrides;
 use harness_core::stream::Event;
+use harness_core::words;
 use harness_core::{catalogue, context, memory};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
@@ -18,6 +20,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashSet;
+
+/// A clickable word in the chat: (line, column, width, command).
+type ClickWord = (usize, u16, u16, Cmd);
 
 pub(super) struct ToolResult {
     pub preview: String,
@@ -47,6 +52,8 @@ pub(super) enum Entry {
     Log(String),
     Error(String),
     Summary(String),
+    /// Auto found a request to build something: offers "Make this a task" or an answer.
+    Offer,
 }
 
 pub(super) struct Chat {
@@ -78,6 +85,16 @@ pub(super) struct Chat {
     /// The router is running; messages typed meanwhile wait here and go out in order.
     router_busy: bool,
     waiting: Vec<String>,
+    /// Auto | Chat | Code, for this chat.
+    pub mode: Mode,
+    /// The profile the live session was started with.
+    profile: Option<Profile>,
+    /// What the last message was routed to (the status words).
+    pub last_route: Option<Route>,
+    /// The router picks the model (the config says `auto` and the person has not pinned one).
+    auto_model: bool,
+    /// The message an offer is about, until it is answered.
+    offer: Option<String>,
 }
 
 impl Chat {
@@ -109,6 +126,11 @@ impl Chat {
             routing,
             router_busy: false,
             waiting: Vec::new(),
+            mode: Mode::default(),
+            profile: None,
+            last_route: None,
+            auto_model: routing,
+            offer: None,
         }
     }
 
@@ -205,8 +227,8 @@ impl App {
 
     // ------------------------------------------------------------ the session
 
-    /// Start (or restart) the session with the current settings.
-    fn chat_start(&mut self) -> anyhow::Result<()> {
+    /// Start (or restart) the session on the call profile of `kind`.
+    fn chat_start(&mut self, kind: Kind) -> anyhow::Result<()> {
         let setup = &self.rl.setup;
         let backend = setup.backend(None)?;
         let resume = if self.chat.succeeded && !self.chat.sid.is_empty() {
@@ -214,17 +236,16 @@ impl App {
         } else {
             None
         };
-        let req = setup.session(
+        let (profile, req) = setup.chat_session(
             &self.ws,
-            Overrides {
-                model: self.chat.model_override.as_deref(),
-                resume: resume.as_deref(),
-                enabled_mcp: &self.chat.enabled,
-                ..Overrides::default()
-            },
-        );
+            kind,
+            self.chat.model_override.as_deref(),
+            resume.as_deref(),
+            &self.chat.enabled,
+        )?;
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
+        self.chat.profile = Some(profile);
         let (control, events) = session::start(&backend, &req)?.into_parts();
         self.chat.gen += 1;
         let gen = self.chat.gen;
@@ -241,13 +262,46 @@ impl App {
         Ok(())
     }
 
-    /// End the running session and start one that resumes it.
+    /// The kind of call the live session runs now (ask when there is none).
+    fn chat_kind(&self) -> Kind {
+        self.chat.profile.as_ref().map_or(Kind::Ask, |p| p.kind)
+    }
+
+    /// Make sure the live session runs the profile of `kind`: start one, or restart it with
+    /// `--resume` when (and only when) the profile differs. The restart is in the Logs, not here.
+    fn chat_ensure(&mut self, kind: Kind) -> anyhow::Result<()> {
+        if self.chat.live.is_none() {
+            return self.chat_start(kind);
+        }
+        let (wanted, _) = self.rl.setup.chat_session(
+            &self.ws,
+            kind,
+            self.chat.model_override.as_deref(),
+            None,
+            &self.chat.enabled,
+        )?;
+        if self.chat.profile.as_ref() != Some(&wanted) {
+            self.chat_log(format!(
+                "the chat now needs the {} profile: the session restarts with --resume, which costs one uncached turn",
+                kind.word()
+            ));
+            self.chat_restart_as(kind);
+        }
+        Ok(())
+    }
+
+    /// End the running session and start one that resumes it, on the same profile.
     fn chat_restart(&mut self) {
+        let kind = self.chat_kind();
+        self.chat_restart_as(kind);
+    }
+
+    fn chat_restart_as(&mut self, kind: Kind) {
         if let Some(c) = self.chat.live.take() {
             c.close();
         }
         self.chat.restart_when_idle = false;
-        if let Err(e) = self.chat_start() {
+        if let Err(e) = self.chat_start(kind) {
             self.chat_error(format!("{e:#}"));
         }
     }
@@ -285,7 +339,10 @@ impl App {
             return;
         }
         match event {
-            Event::Init { session_id, .. } => self.chat.sid = session_id,
+            Event::Init { session_id, .. } => {
+                self.chat.sid = session_id;
+                self.chat_save_mode();
+            }
             Event::Text { text } => {
                 self.chat.clear_queued();
                 self.chat.items.push(Entry::Assistant {
@@ -534,21 +591,30 @@ impl App {
         if is_command {
             self.chat_command(line);
         } else {
-            self.chat_send(line);
+            self.chat_message(line, false);
         }
     }
 
-    fn chat_send(&mut self, text: &str) {
-        if self.chat.routing {
-            self.chat_route(text);
+    /// One message, by the chat's mode: Code goes to the planner, `/web` is research, and the
+    /// others ask the router what the message is (not while a turn runs: a message sent
+    /// mid-turn joins it, on the profile it has).
+    fn chat_message(&mut self, text: &str, web: bool) {
+        let mode = self.chat.mode;
+        if !modes::needs_router(mode, web) {
+            let route = modes::decide(mode, None, web);
+            self.chat_apply(route, text, false);
             return;
         }
-        self.chat_deliver(text);
+        if self.chat.busy() {
+            let kind = self.chat_kind();
+            self.chat_deliver(text, kind);
+            return;
+        }
+        self.chat_route(text);
     }
 
-    /// Auto mode: one cheap call picks the model for the message; the session then starts (or
-    /// restarts, resuming) on it and keeps it until the user asks `/model auto` again. The call
-    /// runs off the UI thread; messages typed meanwhile wait and go out in order.
+    /// One cheap call says what the message is and which model it needs. It runs off the UI
+    /// thread; messages typed meanwhile wait and go out in order.
     fn chat_route(&mut self, text: &str) {
         self.chat.items.push(Entry::User {
             text: text.to_string(),
@@ -563,40 +629,168 @@ impl App {
         let (tx, ws, message) = (self.tx.clone(), self.ws.clone(), text.to_string());
         std::thread::spawn(move || {
             let routed = harness_core::setup::Setup::load(&ws)
-                .map(|setup| {
-                    auto::route_or_planner(&ws, &setup, &message, setup.config.show_models())
-                })
+                .map(|setup| auto::route_message(&ws, &setup, &message, setup.config.show_models()))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Routed(routed));
         });
     }
 
-    pub(super) fn chat_routed(&mut self, routed: Result<(String, Vec<String>), String>) {
+    pub(super) fn chat_routed(&mut self, routed: Result<auto::Decision, String>) {
         self.chat.router_busy = false;
-        let (family, notes) = routed.unwrap_or_else(|e| {
-            let f = self.rl.setup.config.auto.planner.clone();
-            (
-                f,
-                vec![format!("router failed ({e}); using the default model")],
-            )
+        let decision = routed.unwrap_or_else(|e| auto::Decision {
+            family: self.rl.setup.config.auto.planner.clone(),
+            kind: Kind::Ask,
+            notes: vec![format!("router failed ({e}); using the default model")],
         });
-        for note in notes {
+        for note in decision.notes {
             self.chat_log(note);
         }
-        self.chat.model_override = Some(family);
+        if self.chat.auto_model {
+            let family = auto::keep_higher(
+                &self.rl.setup,
+                self.chat.model_override.as_deref(),
+                &decision.family,
+            );
+            self.chat.model_override = Some(family);
+            self.refresh_model();
+        }
         self.chat.routing = false;
-        self.refresh_model();
-        self.chat_restart();
+        let route = modes::decide(self.chat.mode, Some(decision.kind), false);
         for text in std::mem::take(&mut self.chat.waiting) {
             self.chat.clear_queued();
-            self.chat
-                .items
-                .retain(|i| !matches!(i, Entry::User { text: t, .. } if *t == text));
-            self.chat_deliver(&text);
+            self.chat_apply(route, &text, true);
         }
     }
 
-    fn chat_deliver(&mut self, text: &str) {
+    /// Do what `route` says with `text`. `pending`: the message waited for the router and is in
+    /// the conversation already, marked queued.
+    fn chat_apply(&mut self, route: Route, text: &str, pending: bool) {
+        self.chat.last_route = Some(route);
+        match route {
+            Route::Chat(kind) => {
+                if pending {
+                    self.chat
+                        .items
+                        .retain(|i| !matches!(i, Entry::User { text: t, .. } if t == text));
+                }
+                self.chat_deliver(text, kind);
+            }
+            Route::Plan => {
+                if !pending {
+                    self.chat.items.push(Entry::User {
+                        text: text.to_string(),
+                        queued: false,
+                        at: super::words::clock_now(),
+                    });
+                }
+                self.chat_plan(text.to_string());
+            }
+            Route::Suggest => {
+                self.chat.offer = Some(text.to_string());
+                self.chat.items.push(Entry::Offer);
+            }
+        }
+        self.chat_save_mode();
+    }
+
+    /// Send the planner a request (in Code mode the message itself, from "Make this a task" the
+    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
+    fn chat_plan(&mut self, request: String) {
+        self.chat_note("Planning: the planner is turning this into tasks…".into());
+        let (tx, ws) = (self.tx.clone(), self.ws.clone());
+        std::thread::spawn(move || {
+            let r = harness_core::setup::Setup::load(&ws)
+                .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
+                .map(|p| p.added.into_iter().map(|t| t.title).collect::<Vec<_>>())
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Planned(r));
+        });
+    }
+
+    pub(super) fn chat_planned(&mut self, r: Result<Vec<String>, String>) {
+        // The outcome replaces "Planning…".
+        if let Some(i) = self
+            .chat
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Entry::Note(t) if t.starts_with("Planning")))
+        {
+            self.chat.items.remove(i);
+        }
+        match r {
+            Ok(titles) => self.chat_note(words::planned(&titles)),
+            Err(e) => self.chat_error(format!("The planner could not finish: {e}")),
+        }
+    }
+
+    /// "Make this a task": the conversation so far becomes the planner's request.
+    pub(super) fn chat_make_task(&mut self) {
+        let turns: Vec<(bool, String)> = self
+            .chat
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Entry::User { text, .. } => Some((true, text.clone())),
+                Entry::Assistant { text, .. } => Some((false, text.clone())),
+                _ => None,
+            })
+            .collect();
+        if turns.is_empty() {
+            self.set_flash("There is nothing to make a task from yet.", true);
+            return;
+        }
+        self.chat_resolve_offer();
+        let request = modes::handoff_request(&self.ws, &turns);
+        self.chat_plan(request);
+    }
+
+    /// "Just answer": the offered message goes to the chat as a question.
+    pub(super) fn chat_answer_anyway(&mut self) {
+        if let Some(text) = self.chat.offer.take() {
+            self.chat.items.retain(|i| !matches!(i, Entry::Offer));
+            self.chat_deliver_shown(&text, Kind::Ask);
+        }
+    }
+
+    fn chat_resolve_offer(&mut self) {
+        self.chat.offer = None;
+        self.chat.items.retain(|i| !matches!(i, Entry::Offer));
+    }
+
+    /// Step to the next mode (Ctrl+M).
+    pub(super) fn chat_cycle_mode(&mut self) {
+        let next = self.chat.mode.next();
+        self.chat_set_mode(next);
+    }
+
+    pub(super) fn chat_set_mode(&mut self, mode: Mode) {
+        self.chat.mode = mode;
+        self.chat.last_route = None;
+        self.chat_save_mode();
+    }
+
+    /// Keep the mode (and the profile in use) with the chat's session id.
+    fn chat_save_mode(&self) {
+        modes::save(
+            &self.ws,
+            &self.chat.sid,
+            &modes::Saved {
+                mode: self.chat.mode,
+                profile: self.chat.profile.as_ref().map(|p| p.kind),
+            },
+        );
+    }
+
+    /// Deliver a message that is already in the conversation (an answered offer).
+    fn chat_deliver_shown(&mut self, text: &str, kind: Kind) {
+        self.chat.last_route = Some(Route::Chat(kind));
+        self.chat
+            .items
+            .retain(|i| !matches!(i, Entry::User { text: t, .. } if t == text));
+        self.chat_deliver(text, kind);
+    }
+
+    fn chat_deliver(&mut self, text: &str, kind: Kind) {
         let mut turn = harness_core::ext::Turn {
             prompt: text.to_string(),
             model: self.chat.model.clone(),
@@ -608,11 +802,9 @@ impl App {
             parts.push(std::mem::take(&mut turn.prompt));
             turn.prompt = parts.join("\n\n");
         }
-        if self.chat.live.is_none() {
-            if let Err(e) = self.chat_start() {
-                self.chat_error(format!("{e:#}"));
-                return;
-            }
+        if let Err(e) = self.chat_ensure(kind) {
+            self.chat_error(format!("{e:#}"));
+            return;
         }
         self.chat.retried = false;
         self.chat.last_prompt = turn.prompt.clone();
@@ -629,6 +821,7 @@ impl App {
             Some(Err(e)) => self.chat_error(format!("{e:#}")),
             None => {}
         }
+        self.chat_save_mode();
     }
 
     fn chat_command(&mut self, line: &str) {
@@ -653,13 +846,28 @@ impl App {
                 let label = self.chat.model_label(self.rl.setup.config.show_models());
                 self.chat_note(format!("model: {label}"));
             }
+            "web" if args.is_empty() => {
+                self.chat_note("Type your question after /web.".into());
+            }
+            "web" => self.chat_message(args, true),
+            "task" => self.chat_make_task(),
+            "mode" if args.is_empty() => {
+                let hint = words::mode_hint(self.chat.mode);
+                self.chat_note(format!("mode: {}. {hint}", self.chat.mode.label()));
+            }
+            "mode" => match Mode::parse(args) {
+                Some(m) => self.chat_set_mode(m),
+                None => self.chat_error("use /mode auto, /mode chat or /mode code".into()),
+            },
             "model" if auto::is_auto(args) => {
                 self.chat.routing = true;
+                self.chat.auto_model = true;
                 self.chat.model_override = None;
                 self.chat_note("Auto: the next message picks its own model.".into());
             }
             "model" => {
                 self.chat.routing = false;
+                self.chat.auto_model = false;
                 self.chat.model_override = Some(args.to_string());
                 self.refresh_model();
                 let label = self.chat.model_label(self.rl.setup.config.show_models());
@@ -677,6 +885,9 @@ impl App {
                     "/memory",
                     "/mcp:NAME",
                     "/model [NAME|auto]",
+                    "/web QUESTION",
+                    "/mode [auto|chat|code]",
+                    "/task",
                     "/interrupt",
                     "/quit",
                 ]
@@ -739,9 +950,18 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
-    fn chat_lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// The chat as lines, and the clickable words among them: (line, column, width, command).
+    fn chat_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<ClickWord>) {
         let th = &self.theme;
         let mut out: Vec<Line<'static>> = Vec::new();
+        let mut acts: Vec<ClickWord> = Vec::new();
+        // The newest reply gets the "Make this a task" button once the turn is over.
+        let last_reply = self
+            .chat
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Entry::Assistant { .. }))
+            .filter(|_| !self.chat.busy());
         let dim = th.dim();
         // Who spoke last, so a run of answer paragraphs and tool rows gets one "Claude" label.
         let mut claude_spoke = false;
@@ -773,6 +993,11 @@ impl App {
                     }
                     for l in wrap(text, width.saturating_sub(2)) {
                         out.push(Line::styled(format!("  {l}"), th.text()));
+                    }
+                    if last_reply == Some(n) {
+                        let label = format!("[{}]", words::MAKE_TASK);
+                        acts.push((out.len(), 2, label.chars().count() as u16, Cmd::MakeTask));
+                        out.push(Line::styled(format!("  {label}"), th.fg(Tok::Accent)));
                     }
                 }
                 Entry::Tool {
@@ -846,9 +1071,26 @@ impl App {
                     }
                 }
                 Entry::Summary(t) => out.push(Line::styled(format!("  — {t}"), dim)),
+                Entry::Offer => {
+                    claude_spoke = false;
+                    out.push(Line::styled(format!("· {}", words::OFFER), dim));
+                    let (make, answer) = (
+                        format!("[{}]", words::MAKE_TASK),
+                        format!("[{}]", words::JUST_ANSWER),
+                    );
+                    let (mw, aw) = (make.chars().count() as u16, answer.chars().count() as u16);
+                    acts.push((out.len(), 2, mw, Cmd::MakeTask));
+                    acts.push((out.len(), 4 + mw, aw, Cmd::AnswerAnyway));
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(make, th.fg(Tok::Accent)),
+                        Span::raw("  "),
+                        Span::styled(answer, th.fg(Tok::Accent)),
+                    ]));
+                }
             }
         }
-        out
+        (out, acts)
     }
 
     pub(super) fn draw_chat(&mut self, f: &mut Frame, area: Rect) {
@@ -865,15 +1107,30 @@ impl App {
         .split(area);
         let height = rows[0].height as usize;
         self.chat.page = height.saturating_sub(2).max(1);
-        let lines = self.chat_lines(rows[0].width as usize);
+        let (lines, acts) = self.chat_lines(rows[0].width as usize);
         let max_scroll = lines.len().saturating_sub(height);
         self.chat.scroll = self.chat.scroll.min(max_scroll);
         let end = lines.len() - self.chat.scroll;
         let start = end.saturating_sub(height);
         let mut shown: Vec<Line> = lines[start..end].to_vec();
+        for (line, x, w, cmd) in acts {
+            if (start..end).contains(&line) {
+                let r = Rect::new(
+                    rows[0].x + x,
+                    rows[0].y + (line - start) as u16,
+                    w.min(rows[0].width.saturating_sub(x)),
+                    1,
+                );
+                self.hits.push((r, Hit::Cmd(cmd)));
+            }
+        }
         if self.chat.items.is_empty() {
             shown.push(Line::styled(
                 "  Type a message and press Enter. Shift+Enter adds a line. /help lists the commands.",
+                th.dim(),
+            ));
+            shown.push(Line::styled(
+                format!("  {} Ctrl+M changes it.", words::mode_hint(self.chat.mode)),
                 th.dim(),
             ));
             shown.push(Line::styled(
@@ -897,20 +1154,32 @@ impl App {
                 if first_row == 1 { "" } else { "s" }
             ));
         }
+        // The mode chip sits at the right end of the hairline: quiet, and a click steps it.
+        let chip = format!(
+            " {} · Ctrl+M ",
+            words::mode_status(self.chat.mode, self.chat.last_route)
+        );
+        let chip_w = chip.chars().count();
+        let fill = width.saturating_sub(title.chars().count() + chip_w + 3);
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("─", th.fg(Tok::Hairline)),
                 Span::styled(title.clone(), th.dim()),
-                Span::styled(
-                    format!(
-                        " {}",
-                        "─".repeat(width.saturating_sub(title.chars().count() + 2))
-                    ),
-                    th.fg(Tok::Hairline),
-                ),
+                Span::styled(format!(" {}", "─".repeat(fill)), th.fg(Tok::Hairline)),
+                Span::styled(chip, th.fg(Tok::Accent)),
+                Span::styled("─", th.fg(Tok::Hairline)),
             ])),
             rows[1],
         );
+        self.hits.push((
+            Rect::new(
+                rows[1].x + width.saturating_sub(chip_w + 1) as u16,
+                rows[1].y,
+                chip_w as u16,
+                1,
+            ),
+            Hit::Cmd(Cmd::CycleMode),
+        ));
         let h = input_h as usize;
         let first = first_row;
         let mut lines: Vec<Line> = Vec::new();

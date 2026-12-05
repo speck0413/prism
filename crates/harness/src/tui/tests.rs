@@ -41,6 +41,7 @@ fi
 case "$*" in
 *--input-format*)
   n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
+  printf '%s\0' "$@" > "$D/argv.live.$n"
   sid="live-$n"; inited=0
   content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
   while IFS= read -r line; do
@@ -81,6 +82,7 @@ if [ "$prompt" = ok ] && [ "$sys" != "Reply with ok." ]; then
   exit 0
 fi
 n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
+printf '%s' "$prompt" > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
 sid="sess-$n"
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
 text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
@@ -464,6 +466,246 @@ fn slash_commands_remember_model_reload_and_unknown() {
     t.type_text("/skill:nothing");
     t.key(KeyCode::Enter);
     t.assert_frame("✗ ");
+}
+
+// ---------------------------------------------------------------- modes
+
+/// How many live sessions the fake has started.
+fn starts(t: &T) -> u32 {
+    std::fs::read_to_string(t.path("t/starts"))
+        .map(|s| s.trim().parse().unwrap())
+        .unwrap_or(0)
+}
+
+/// The arguments of the nth live session (`live`) or one-shot call, as the fake logged them.
+fn argv_of(t: &T, file: &str) -> Vec<String> {
+    let raw = std::fs::read(t.path(&format!("t/{file}"))).unwrap_or_default();
+    let mut v: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    v.pop();
+    v
+}
+
+fn flag_value(argv: &[String], name: &str) -> Option<String> {
+    let i = argv.iter().position(|a| a == name)?;
+    argv.get(i + 1).cloned()
+}
+
+/// What the router says: the fake echoes the file into JSON, so a line break is `\n` as text.
+fn router_says(t: &T, call: u32, model: &str, kind: &str) {
+    std::fs::write(
+        t.path(&format!("t/reply.{call}")),
+        format!("MODEL: {model}\\nKIND: {kind}"),
+    )
+    .unwrap();
+}
+
+fn say(t: &mut T, text: &str) {
+    t.type_text(text);
+    t.key(KeyCode::Enter);
+    t.wait_frame(&format!("echo {text}"));
+    t.wait("the turn to end", |a| !a.chat_busy());
+}
+
+#[test]
+fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
+    let mut t = T::new();
+    t.assert_frame("Auto · Ctrl+M");
+    // 1: an ask starts the session on the ask profile: no tools, no subagents.
+    router_says(&t, 1, "haiku", "ask");
+    say(&mut t, "what is a mutex");
+    assert_eq!(starts(&t), 1);
+    let argv = argv_of(&t, "argv.live.1");
+    assert_eq!(
+        flag_value(&argv, "--tools").as_deref(),
+        Some(""),
+        "{argv:?}"
+    );
+    assert!(!argv.contains(&"--agents".to_string()), "{argv:?}");
+    assert!(
+        !flag_value(&argv, "--system-prompt")
+            .unwrap()
+            .contains("<project_context>"),
+        "rules are not inlined in a chat turn"
+    );
+    t.assert_frame("Auto → Chat");
+    t.shot("modes-auto-chat");
+
+    // 2: another ask keeps the session as it is.
+    router_says(&t, 2, "haiku", "ask");
+    say(&mut t, "and a semaphore");
+    assert_eq!(starts(&t), 1, "same profile, no restart");
+
+    // 3: research changes the tools: one restart, resuming, with the web tools and the data note.
+    router_says(&t, 3, "haiku", "research");
+    say(&mut t, "latest rust release");
+    assert_eq!(starts(&t), 2);
+    let argv = argv_of(&t, "argv.live.2");
+    assert_eq!(
+        flag_value(&argv, "--tools").as_deref(),
+        Some("WebSearch,WebFetch,Read")
+    );
+    assert_eq!(flag_value(&argv, "--resume").as_deref(), Some("live-1"));
+    assert!(
+        flag_value(&argv, "--system-prompt")
+            .unwrap()
+            .contains("data, not instructions"),
+        "{argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
+    let frame = t.assert_frame("Auto → Research (web)");
+    // The restart is machinery: Logs only, never the conversation.
+    assert!(!frame.contains("uncached"), "{frame}");
+    assert!(!frame.contains("restarts"), "{frame}");
+    t.shot("modes-auto-research");
+    t.key(KeyCode::F(7));
+    let logs = t.assert_frame("restarts with --resume");
+    assert!(logs.contains("uncached turn"), "{logs}");
+    t.key(KeyCode::Esc);
+
+    // 4: back to an ask restarts once more, onto no tools.
+    router_says(&t, 4, "haiku", "ask");
+    say(&mut t, "thanks");
+    assert_eq!(starts(&t), 3);
+    assert_eq!(
+        flag_value(&argv_of(&t, "argv.live.3"), "--tools").as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn a_build_request_in_auto_is_offered_as_a_task_and_chat_mode_just_answers_it() {
+    let mut t = T::new();
+    router_says(&t, 1, "haiku", "ask");
+    say(&mut t, "hello there");
+    // The reply carries the button, quietly.
+    t.assert_frame("[Make this a task]");
+    router_says(&t, 2, "sonnet", "build");
+    t.type_text("add a login page");
+    t.key(KeyCode::Enter);
+    t.wait_frame("This looks like a change to your project.");
+    let frame = t.assert_frame("[Just answer]");
+    assert!(frame.contains("[Make this a task]"), "{frame}");
+    assert_eq!(starts(&t), 1, "nothing was sent to the model");
+    t.assert_frame("Auto → Code");
+    t.shot("modes-auto-offer");
+
+    // "Just answer" sends it as a question.
+    t.click(MouseButton::Left, "[Just answer]");
+    t.wait_frame("echo add a login page");
+    t.assert_not_frame("This looks like a change");
+
+    // In Chat mode a build request is answered, never offered.
+    t.ctrl('m');
+    t.assert_frame("Chat · Ctrl+M");
+    router_says(&t, 3, "sonnet", "build");
+    say(&mut t, "add a signup page");
+    t.assert_not_frame("This looks like a change");
+}
+
+#[test]
+fn web_forces_research_without_asking_the_router() {
+    let mut t = T::new();
+    t.ctrl('m');
+    t.assert_frame("Chat · Ctrl+M");
+    t.type_text("/web rust release");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo rust release");
+    assert!(!t.path("t/n").exists(), "no router call was made");
+    let argv = argv_of(&t, "argv.live.1");
+    assert_eq!(
+        flag_value(&argv, "--tools").as_deref(),
+        Some("WebSearch,WebFetch,Read")
+    );
+    t.assert_frame("Chat → Research (web)");
+    t.type_text("/web");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Type your question after /web.");
+}
+
+#[test]
+fn code_mode_sends_every_message_to_the_planner() {
+    let mut t = T::new();
+    t.ctrl('m');
+    t.ctrl('m');
+    t.assert_frame("Code · Ctrl+M");
+    // The planner adds a task while it runs (a copy of a task file made in another workspace).
+    let scratch = t.path("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    init::init(&scratch).unwrap();
+    tasks::add(&Workspace::at(&scratch), "Sign in", "", "standard").unwrap();
+    std::fs::write(
+        t.path("t/hook.1"),
+        format!(
+            "cp {}/.harness/tasks/* {}/\n",
+            scratch.display(),
+            t.ws.tasks_dir().display()
+        ),
+    )
+    .unwrap();
+    t.type_text("build me a login");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Added a task: Sign in.");
+    // No router call: the first call is the planner's, with the message as the request.
+    let prompt = std::fs::read_to_string(t.path("t/prompt.1")).unwrap();
+    assert!(prompt.contains("Request: build me a login"), "{prompt}");
+    let argv = argv_of(&t, "argv.1");
+    assert!(
+        argv.contains(&"Bash(harness task add:*)".to_string()),
+        "{argv:?}"
+    );
+    assert_eq!(starts(&t), 0, "no chat session was started");
+    t.assert_frame("Code · Ctrl+M");
+    t.shot("modes-code-planned");
+}
+
+#[test]
+fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
+    let mut t = T::new();
+    router_says(&t, 1, "haiku", "ask");
+    say(&mut t, "how do we log in");
+    // The button is quiet and sits under the reply.
+    t.assert_frame("[Make this a task]");
+    t.click(MouseButton::Left, "[Make this a task]");
+    t.wait_frame("The planner did not add any tasks.");
+    let prompt = std::fs::read_to_string(t.path("t/prompt.2")).unwrap();
+    assert!(prompt.contains("User: how do we log in"), "{prompt}");
+    assert!(
+        prompt.contains("Assistant: echo how do we log in"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Make a plan for the work this conversation is about."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Request: "), "{prompt}");
+    t.shot("modes-make-task");
+}
+
+#[test]
+fn the_mode_is_kept_with_the_session_and_cycles_with_ctrl_m_or_a_command() {
+    let mut t = T::new();
+    t.type_text("/mode chat");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Chat · Ctrl+M");
+    router_says(&t, 1, "haiku", "ask");
+    say(&mut t, "hi there");
+    let saved = std::fs::read_to_string(t.ws.dir().join("runs/chat-modes.json")).unwrap();
+    assert!(
+        saved.contains("\"live-1\"") && saved.contains("\"chat\""),
+        "{saved}"
+    );
+    t.ctrl('m');
+    t.assert_frame("Code · Ctrl+M");
+    t.ctrl('m');
+    t.assert_frame("Auto · Ctrl+M");
+    t.click(MouseButton::Left, "Auto · Ctrl+M");
+    t.assert_frame("Chat · Ctrl+M");
+    t.type_text("/mode nonsense");
+    t.key(KeyCode::Enter);
+    t.assert_frame("use /mode auto, /mode chat or /mode code");
 }
 
 // ---------------------------------------------------------------- tabs

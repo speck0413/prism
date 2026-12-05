@@ -38,6 +38,10 @@ tool_Bash: Execute bash commands (ls, grep, find, etc.)
 tool_Edit: Make surgical edits to files (find exact text and replace)
 tool_Write: Create or overwrite files
 tool_Agent: Delegate a task to a subagent
+tool_WebSearch: Search the web
+tool_WebFetch: Fetch and read a web page
+handoff_user: User
+handoff_assistant: Assistant
 hook_unreadable: harness: unreadable PreToolUse hook input
 hook_denied: denied by {{ext}}
 hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}

@@ -4,8 +4,7 @@ use anyhow::{bail, Context, Result};
 use harness_core::auto;
 use harness_core::backend::{self, TurnRequest};
 use harness_core::config::Config;
-use harness_core::dispatch::{self, dispatch, Call};
-use harness_core::engine::Meta;
+use harness_core::dispatch;
 use harness_core::ext::{self, Extensions, Turn};
 use harness_core::reload::{Item, Reloadable};
 use harness_core::setup::{Overrides, Setup};
@@ -1038,42 +1037,9 @@ pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
 
 pub fn plan(request: &str, flow: &str) -> Result<()> {
     let ws = workspace()?;
-    if flow != "auto" && !ws.workflows_dir().join(format!("{flow}.toml")).is_file() {
-        bail!("no workflow {flow}: run `harness init` to add the tiers");
-    }
-    let before = tasks::list(&ws)?.last().map_or(0, |t| t.id);
     let setup = load_setup(&ws)?;
-    let planner = agents::list(&ws)?
-        .into_iter()
-        .find(|a| a.name == "planner")
-        .context("no .harness/agents/planner.md; run `harness init`")?;
-    let call = Call {
-        prompt: harness_core::templates::text(
-            Some(&ws),
-            "plan-request",
-            &[
-                ("request", request),
-                ("flow", if flow == "auto" { "" } else { flow }),
-            ],
-        ),
-        meta: Meta {
-            agent: Some(planner.name.clone()),
-            ..Meta::default()
-        },
-        agent: Some(planner),
-        extra_allow: vec!["Bash(harness task add:*)".into()],
-        ..Call::default()
-    };
-    let out = dispatch(&ws, &setup, call)?;
-    if let Some(e) = out.error {
-        bail!(e);
-    }
-    if flow != "auto" {
-        for t in tasks::list(&ws)?.into_iter().filter(|t| t.id > before) {
-            tasks::set_workflow(&ws, t.id, flow)?;
-        }
-    }
-    println!("{}", out.text.trim());
+    let planned = harness_core::planner::plan(&ws, &setup, request, flow)?;
+    println!("{}", planned.text.trim());
     task_list(Some(tasks::TODO))
 }
 
@@ -1205,7 +1171,11 @@ pub fn fingerprint_run() -> Result<()> {
 }
 
 /// `context`: the breakdown of a session's context window.
-pub fn context(session: Option<String>, json: bool) -> Result<()> {
+pub fn context(
+    session: Option<String>,
+    profile: Option<harness_core::modes::Kind>,
+    json: bool,
+) -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;
@@ -1216,6 +1186,7 @@ pub fn context(session: Option<String>, json: bool) -> Result<()> {
         &harness_core::context::BreakdownOptions {
             session,
             probe: true,
+            profile,
         },
     )?;
     if json {

@@ -26,6 +26,7 @@ pub struct Config {
     pub guard: crate::guard::GuardConfig,
     pub flow: FlowConfig,
     pub auto: AutoConfig,
+    pub modes: ModesConfig,
     pub ui: UiConfig,
     pub design: DesignConfig,
     pub detached: DetachedConfig,
@@ -58,6 +59,29 @@ impl Default for FlowConfig {
             tail_lines: 40,
             default_max_attempts: 2,
             default_check_timeout_secs: 600,
+        }
+    }
+}
+
+/// `[modes]`: what a chat message may use, by what it is (see `modes.rs`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ModesConfig {
+    /// Tools of an ask turn: none, or just `Read`.
+    pub ask_tools: Vec<String>,
+    /// Tools of a research turn: Claude Code's web tools, plus `Read`.
+    pub research_tools: Vec<String>,
+    /// `mcp.json` servers attached for a research turn only.
+    pub research_mcp: Vec<String>,
+}
+
+impl Default for ModesConfig {
+    fn default() -> Self {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        Self {
+            ask_tools: Vec::new(),
+            research_tools: strings(&["WebSearch", "WebFetch", "Read"]),
+            research_mcp: Vec::new(),
         }
     }
 }
@@ -296,6 +320,7 @@ impl Default for Config {
             guard: Default::default(),
             flow: FlowConfig::default(),
             auto: AutoConfig::default(),
+            modes: ModesConfig::default(),
             ui: UiConfig::default(),
             design: DesignConfig::default(),
             detached: DetachedConfig::default(),
@@ -377,6 +402,7 @@ mod tests {
         assert_eq!(parsed.guard, d.guard);
         assert_eq!(parsed.flow, d.flow);
         assert_eq!(parsed.auto, d.auto);
+        assert_eq!(parsed.modes, d.modes);
         assert_eq!(parsed.ui, d.ui);
         assert_eq!(parsed.models, d.models);
         assert_eq!(parsed.detached, d.detached);
@@ -398,6 +424,7 @@ mod tests {
             ("guard", format!("{:?}", d.guard)),
             ("flow", format!("{:?}", d.flow)),
             ("auto", format!("{:?}", d.auto)),
+            ("modes", format!("{:?}", d.modes)),
             ("ui", format!("{:?}", d.ui)),
             ("models", format!("{:?}", d.models)),
             ("detached", format!("{:?}", d.detached)),

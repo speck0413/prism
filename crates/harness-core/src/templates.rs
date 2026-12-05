@@ -25,6 +25,14 @@ use std::collections::BTreeMap;
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("router", include_str!("defaults/prompts/router.md")),
     (
+        "mode-research",
+        include_str!("defaults/prompts/mode-research.md"),
+    ),
+    (
+        "chat-handoff",
+        include_str!("defaults/prompts/chat-handoff.md"),
+    ),
+    (
         "flow-rubric",
         include_str!("defaults/prompts/flow-rubric.md"),
     ),

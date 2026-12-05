@@ -4020,6 +4020,33 @@ fn probes(env: &Env) -> usize {
 }
 
 #[test]
+fn context_measures_the_call_profile_the_session_last_used_or_the_one_asked_for() {
+    let env = ctx_env();
+    std::fs::write(env.path("t/overhead"), "4000").unwrap();
+    ctx_session(&env, "ctx1", 6000, &[]);
+    // A session that never used a chat profile is measured as the default (Code) call.
+    assert!(ctx_json(&env, &[]).get("profile").is_none());
+    // After an ask turn the chat recorded its profile: that is what the probe measures.
+    std::fs::create_dir_all(env.path("ws/.harness/runs")).unwrap();
+    std::fs::write(
+        env.path("ws/.harness/runs/chat-modes.json"),
+        r#"{"ctx1": {"mode": "auto", "profile": "ask"}}"#,
+    )
+    .unwrap();
+    assert_eq!(ctx_json(&env, &[])["profile"], "ask");
+    assert!(env.ok(&["context"]).contains("profile: ask"));
+    assert_eq!(
+        ctx_json(&env, &["--profile", "research"])["profile"],
+        "research"
+    );
+    assert_eq!(ctx_json(&env, &["--profile", "build"])["profile"], "build");
+    let bad = env.harness(&["context", "--profile", "poem"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("use ask, research or build"), "{err}");
+}
+
+#[test]
 fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     let env = ctx_env();
     std::fs::write(env.path("t/overhead"), "4000").unwrap();
@@ -6540,8 +6567,12 @@ fn init_ships_the_router_prompt_and_the_rubric_has_a_model_section() {
     let env = Env::new();
     env.init_plain();
     let router = env.ws_file(".harness/prompts/router.md");
-    assert!(router.lines().count() <= 6, "{router}");
+    assert!(router.lines().count() <= 8, "{router}");
     assert!(router.contains("MODEL: <family>"), "{router}");
+    assert!(
+        router.trim_end().ends_with("KIND: <ask|research|build>"),
+        "{router}"
+    );
     let rubric = env.ok(&["ctx", "load", "rubric:flow"]);
     let model = rubric
         .split("## Model")

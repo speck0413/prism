@@ -66,7 +66,9 @@ pub(crate) enum Msg {
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, harness_core::stream::Event),
     ChatEnded(u64),
-    Routed(Result<(String, Vec<String>), String>),
+    Routed(Result<harness_core::auto::Decision, String>),
+    /// The planner finished: the titles of the tasks it added.
+    Planned(Result<Vec<String>, String>),
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<harness_core::advisor::Hint>),
     Models(Result<Vec<crate::views::setup::FamilyRow>, String>),
@@ -365,7 +367,10 @@ impl App {
 
     /// The status bar as one line (model, context, session cost, tips).
     pub fn status_text(&self) -> String {
-        let mut parts = vec![self.chat.model_text(self.show_models)];
+        let mut parts = vec![
+            self.chat.model_text(self.show_models),
+            format!("Mode: {}", self.chat.mode_text()),
+        ];
         parts.push(match self.context_percent() {
             Some(p) => format!("Context {}", crate::fmt::percent(p)),
             None => "Context: –".to_string(),
@@ -555,6 +560,7 @@ impl App {
         self.chat = ChatState::default();
         self.chat.routing = harness_core::config::Config::load(&ws)
             .is_ok_and(|c| harness_core::auto::is_auto(&c.model));
+        self.chat.set_auto_model(self.chat.routing);
         self.board = BoardState::default();
         self.runs = RunsState::default();
         self.context = ContextState::default();
@@ -616,6 +622,7 @@ impl App {
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
                 Msg::Routed(r) => self.on_routed(r),
+                Msg::Planned(r) => self.on_planned(r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Models(r) => self.on_models(r),

@@ -32,6 +32,11 @@ planner = "sonnet"               # used where there is no task to size a model b
 review_floor = "sonnet"          # review roles run on max(task model, this)
 floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)
 
+[modes]                          # what a chat message may use, by what the router says it is (Auto | Chat | Code)
+ask_tools = []                   # an ask turn (a question): no tools, or ["Read"]; no subagents, rules not inlined
+research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
+research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
+
 [ui]
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
 preview_chars = 200              # characters of a tool result shown in a conversation view

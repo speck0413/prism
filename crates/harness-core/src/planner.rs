@@ -1,0 +1,66 @@
+//! `harness plan`: the planner agent splits a request into tasks. The command line and both
+//! front ends (Code mode, "Make this a task") call this one function.
+
+use crate::agents;
+use crate::dispatch::{dispatch, Call};
+use crate::engine::Meta;
+use crate::setup::Setup;
+use crate::tasks::{self, Task};
+use crate::workspace::Workspace;
+use anyhow::{bail, Context, Result};
+
+/// What a planning call left behind.
+#[derive(Debug, Clone)]
+pub struct Planned {
+    /// The planner's closing message.
+    pub text: String,
+    /// The tasks it added.
+    pub added: Vec<Task>,
+}
+
+/// Run the planner on `request`. `flow` is `auto` (the planner picks each task's tier) or a
+/// workflow name that is forced on every task it adds.
+pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<Planned> {
+    if flow != "auto" && !ws.workflows_dir().join(format!("{flow}.toml")).is_file() {
+        bail!("no workflow {flow}: run `harness init` to add the tiers");
+    }
+    let before = tasks::list(ws)?.last().map_or(0, |t| t.id);
+    let planner = agents::list(ws)?
+        .into_iter()
+        .find(|a| a.name == "planner")
+        .context("no .harness/agents/planner.md; run `harness init`")?;
+    let call = Call {
+        prompt: crate::templates::text(
+            Some(ws),
+            "plan-request",
+            &[
+                ("request", request),
+                ("flow", if flow == "auto" { "" } else { flow }),
+            ],
+        ),
+        meta: Meta {
+            agent: Some(planner.name.clone()),
+            ..Meta::default()
+        },
+        agent: Some(planner),
+        extra_allow: vec!["Bash(harness task add:*)".into()],
+        ..Call::default()
+    };
+    let out = dispatch(ws, setup, call)?;
+    if let Some(e) = out.error {
+        bail!(e);
+    }
+    let added: Vec<Task> = tasks::list(ws)?
+        .into_iter()
+        .filter(|t| t.id > before)
+        .collect();
+    if flow != "auto" {
+        for t in &added {
+            tasks::set_workflow(ws, t.id, flow)?;
+        }
+    }
+    Ok(Planned {
+        text: out.text,
+        added,
+    })
+}

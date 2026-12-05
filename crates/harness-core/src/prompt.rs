@@ -44,16 +44,32 @@ pub fn render(template: &str, ctx: &PromptParts) -> String {
 
 /// Load the template and workspace state, then render.
 pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Result<String> {
+    let tools = config.effective_tools(has_agents);
+    let context = crate::context::section(ws, config)?;
+    render_with(ws, &tools, &context, has_agents)
+}
+
+/// The prompt of a chat turn with its own tools: no subagents, and rules and memory left in the
+/// manifest instead of inlined.
+pub fn render_lean(ws: &Workspace, tools: &[String]) -> Result<String> {
+    let context = crate::context::section_inlining(ws, 0)?;
+    render_with(ws, tools, &context, false)
+}
+
+fn render_with(
+    ws: &Workspace,
+    tools: &[String],
+    context: &str,
+    has_agents: bool,
+) -> Result<String> {
     let path = ws.system_prompt_path();
     let template =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let tools = config.effective_tools(has_agents);
-    let context = crate::context::section(ws, config)?;
-    let notes = tool_notes(Some(ws), &tools);
+    let notes = tool_notes(Some(ws), tools);
     let ctx = PromptParts {
-        tools: &tools,
+        tools,
         tool_notes: &notes,
-        context: &context,
+        context,
         cwd: &ws.root,
         subagents: has_agents,
     };

@@ -115,6 +115,12 @@ pub enum Cmd {
     AddTask,
     Task(Act),
     Section(Section),
+    /// Step the chat's mode: Auto, Chat, Code.
+    CycleMode,
+    /// Turn the chat so far into the planner's request.
+    MakeTask,
+    /// Answer an offered message as a question instead of planning it.
+    AnswerAnyway,
     Quit,
 }
 
@@ -213,7 +219,9 @@ pub enum Msg {
     Context(u64, Result<Box<Breakdown>, String>),
     Hints(Vec<(String, String)>),
     /// The router's answer for the message(s) that waited for it.
-    Routed(Result<(String, Vec<String>), String>),
+    Routed(Result<harness_core::auto::Decision, String>),
+    /// The planner finished: the titles of the tasks it added.
+    Planned(Result<Vec<String>, String>),
 }
 
 pub(super) struct Flash {
@@ -411,6 +419,7 @@ impl App {
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
             Msg::Routed(r) => self.chat_routed(r),
+            Msg::Planned(r) => self.chat_planned(r),
         }
     }
 
@@ -561,6 +570,9 @@ impl App {
                 KeyCode::Char('b') => return self.run_cmd(Cmd::ToggleSidebar),
                 KeyCode::Char('t') => return self.run_cmd(Cmd::ToggleTheme),
                 KeyCode::Char('d') => return self.run_cmd(Cmd::ToggleDetails),
+                KeyCode::Char('m') if self.view == View::Chat => {
+                    return self.run_cmd(Cmd::CycleMode)
+                }
                 _ => {}
             }
         }
@@ -687,6 +699,12 @@ impl App {
                 self.switch(View::Settings);
                 self.select_section(s);
             }
+            Cmd::CycleMode => self.chat_cycle_mode(),
+            Cmd::MakeTask => {
+                self.switch(View::Chat);
+                self.chat_make_task();
+            }
+            Cmd::AnswerAnyway => self.chat_answer_anyway(),
             Cmd::Quit => self.quit = true,
         }
     }

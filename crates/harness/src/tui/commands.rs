@@ -40,6 +40,7 @@ pub const CMDS: &[CmdDef] = &[
         "Review what is waiting",
         "F9",
     ),
+    d(Cmd::MakeTask, Ribbon::Tasks, 3, "Make this a task", ""),
     d(Cmd::Task(Act::Approve), Ribbon::Tasks, 1, "Approve", ""),
     d(Cmd::Task(Act::Reject), Ribbon::Tasks, 1, "Reject…", ""),
     d(
@@ -94,6 +95,7 @@ pub const CMDS: &[CmdDef] = &[
         "Ctrl+T",
     ),
     d(Cmd::ToggleDetails, Ribbon::View, 2, "Details", "Ctrl+D"),
+    d(Cmd::CycleMode, Ribbon::View, 3, "Next chat mode", "Ctrl+M"),
     d(Cmd::ToggleModels, Ribbon::View, 2, "Show model choices", ""),
     d(
         Cmd::Section(Section::Memory),

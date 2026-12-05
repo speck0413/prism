@@ -7,9 +7,11 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
 use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use harness_core::modes::{self, Kind, Mode, Route};
 use harness_core::session::{Delivery, SessionControl};
-use harness_core::setup::{Overrides, Setup};
+use harness_core::setup::Setup;
 use harness_core::stream::Event;
+use harness_core::words;
 use harness_core::workspace::Workspace;
 use std::collections::HashSet;
 
@@ -38,6 +40,8 @@ pub(crate) enum Item {
         text: String,
         error: bool,
     },
+    /// Auto found a request to build something: offers "Make this a task" or an answer.
+    Offer,
 }
 
 pub(crate) struct Started {
@@ -92,6 +96,17 @@ pub struct ChatState {
     model_override: Option<String>,
     /// Messages typed while the router works; they go out in order once it answers.
     waiting: Vec<String>,
+    /// Auto | Chat | Code, for this chat.
+    pub(crate) mode: Mode,
+    /// What the last message was routed to (the status words).
+    pub(crate) last_route: Option<Route>,
+    /// The kind of call the live session was started for, and the model it was given: a message
+    /// that needs another restarts the session (and nothing else does).
+    profile: Option<(Kind, Option<String>)>,
+    /// The router picks the model (the config says `auto`).
+    auto_model: bool,
+    /// The message an offer is about, until it is answered.
+    offer: Option<String>,
 }
 
 impl ChatState {
@@ -114,6 +129,20 @@ impl ChatState {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub(crate) fn set_auto_model(&mut self, on: bool) {
+        self.auto_model = on;
+    }
+
+    /// "Auto → Chat", "Auto → Research (web)", "Code": the mode, and what it last did.
+    pub fn mode_text(&self) -> String {
+        words::mode_status(self.mode, self.last_route)
+    }
+
+    /// The kind of call the live session runs now (ask when there is none).
+    fn kind(&self) -> Kind {
+        self.profile.as_ref().map_or(Kind::Ask, |p| p.0)
     }
 
     /// How full the context is, in percent, when both numbers are known.
@@ -158,29 +187,52 @@ impl App {
         {
             self.chat.started_once = true;
             self.preload_reloadable();
-            self.start_chat(None);
+            self.start_chat(None, Kind::Ask);
         }
     }
 
     pub(crate) fn restart_chat(&mut self) {
+        let kind = self.chat.kind();
+        self.restart_chat_as(kind);
+    }
+
+    fn restart_chat_as(&mut self, kind: Kind) {
         if let Conn::Ready(c) = &self.chat.conn {
             c.close();
         }
         let resume = (!self.chat.session_id.is_empty()).then(|| self.chat.session_id.clone());
         self.chat.conn = Conn::None;
         self.chat.busy = false;
-        self.start_chat(resume);
+        self.start_chat(resume, kind);
     }
 
-    fn start_chat(&mut self, resume: Option<String>) {
+    /// Make sure the live session runs the profile of `kind`: start one, or restart it with
+    /// `--resume` when (and only when) the profile differs. The restart is in the Logs only.
+    fn ensure_profile(&mut self, kind: Kind) {
+        let wanted = (kind, self.chat.model_override.clone());
+        match self.chat.conn {
+            Conn::None | Conn::Failed => self.restart_chat_as(kind),
+            _ if self.chat.profile.as_ref() != Some(&wanted) => {
+                self.log(format!(
+                    "the chat now needs the {} profile: the session restarts with --resume, which costs one uncached turn",
+                    kind.word()
+                ));
+                self.restart_chat_as(kind);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_chat(&mut self, resume: Option<String>, kind: Kind) {
         let Some(ws) = self.ws().cloned() else { return };
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
+        self.chat.profile = Some((kind, self.chat.model_override.clone()));
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("starting the assistant (live session)");
         let model = self.chat.model_override.clone();
         std::thread::spawn(
-            move || match open(&ws, resume.as_deref(), model.as_deref()) {
+            move || match open(&ws, resume.as_deref(), model.as_deref(), kind) {
                 Ok((started, events)) => {
                     bus.send(Msg::ChatStarted(gen, Ok(started)));
                     for e in events {
@@ -241,6 +293,7 @@ impl App {
                     c.limit = c.limits.get(&model).copied();
                     c.model = model;
                 }
+                self.save_mode();
             }
             Event::Text { text } => c.items.push(Item::Assistant {
                 text,
@@ -387,10 +440,26 @@ impl App {
         }
         self.chat.input.clear();
         self.chat.focus_input = true;
+        if let Some(q) = modes::web_question(&text) {
+            if q.is_empty() {
+                self.chat.notice("Type your question after /web.", false);
+            } else {
+                let q = q.to_string();
+                self.message(q, true);
+            }
+            return;
+        }
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
             return;
         }
+        self.message(text, false);
+    }
+
+    /// One message, by the chat's mode: Code goes to the planner, `/web` is research, and the
+    /// others ask the router what the message is (not while a turn runs: a message sent
+    /// mid-turn joins it, on the profile it has).
+    fn message(&mut self, text: String, web: bool) {
         let mut prompt = text.clone();
         if !self.chat.forced.is_empty() {
             let mut parts: Vec<String> = std::mem::take(&mut self.chat.forced)
@@ -400,16 +469,20 @@ impl App {
             parts.push(text);
             prompt = parts.join("\n\n");
         }
-        if self.chat.routing {
+        let mode = self.chat.mode;
+        if !modes::needs_router(mode, web) {
+            let route = modes::decide(mode, None, web);
+            self.apply_route(route, prompt, false);
+        } else if self.chat.busy {
+            let kind = self.chat.kind();
+            self.send_as(kind, &prompt);
+        } else {
             self.route_chat(&text_for_router(&prompt), prompt);
-            return;
         }
-        self.send_text(&prompt);
     }
 
-    /// Auto mode: one cheap call picks the model for the message; the session then starts (or
-    /// restarts, resuming) on it and keeps it until the user types `/model auto` again. The call
-    /// runs off the UI thread; messages typed meanwhile wait and go out in order.
+    /// One cheap call says what the message is and which model it needs. It runs off the UI
+    /// thread; messages typed meanwhile wait and go out in order.
     fn route_chat(&mut self, shown: &str, prompt: String) {
         self.chat.items.push(Item::User {
             text: shown.to_string(),
@@ -423,45 +496,199 @@ impl App {
         let Some(ws) = self.ws().cloned() else { return };
         self.chat.router_busy = true;
         let (bus, message) = (self.bus.clone(), shown.to_string());
+        let current = self.chat.model_override.clone();
+        let auto_model = self.chat.auto_model;
         std::thread::spawn(move || {
             let routed = Setup::load(&ws)
                 .map(|setup| {
-                    harness_core::auto::route_or_planner(
+                    let mut d = harness_core::auto::route_message(
                         &ws,
                         &setup,
                         &message,
                         setup.config.show_models(),
-                    )
+                    );
+                    // A running chat only moves up a model.
+                    if auto_model {
+                        d.family =
+                            harness_core::auto::keep_higher(&setup, current.as_deref(), &d.family);
+                    }
+                    d
                 })
                 .map_err(|e| format!("{e:#}"));
             bus.send(Msg::Routed(routed));
         });
     }
 
-    pub(crate) fn on_routed(&mut self, routed: Result<(String, Vec<String>), String>) {
+    pub(crate) fn on_routed(&mut self, routed: Result<harness_core::auto::Decision, String>) {
         self.chat.router_busy = false;
-        let (family, notes) = routed.unwrap_or_else(|e| {
+        let decision = routed.unwrap_or_else(|e| {
             self.log(format!("the router couldn't start: {e}"));
             let planner = harness_core::config::Config::load(self.ws().expect("workspace"))
                 .map(|c| c.auto.planner)
                 .unwrap_or_else(|_| "sonnet".into());
-            (planner, Vec::new())
+            harness_core::auto::Decision {
+                family: planner,
+                kind: Kind::Ask,
+                notes: Vec::new(),
+            }
         });
         // The router's notes are machinery: they go to the Logs panel, never into the chat.
-        for n in notes {
+        for n in decision.notes {
             self.log(format!("router: {n}"));
         }
-        self.chat.model_override = Some(family);
+        if self.chat.auto_model {
+            self.chat.model_override = Some(decision.family);
+        }
         self.chat.routing = false;
         for it in &mut self.chat.items {
             if let Item::User { queued, .. } = it {
                 *queued = false;
             }
         }
+        let route = modes::decide(self.chat.mode, Some(decision.kind), false);
+        for prompt in std::mem::take(&mut self.chat.waiting) {
+            self.apply_route(route, prompt, true);
+        }
+    }
+
+    /// Do what `route` says with `prompt`. `pending`: the message waited for the router and is in
+    /// the conversation already.
+    fn apply_route(&mut self, route: Route, prompt: String, pending: bool) {
+        self.chat.last_route = Some(route);
+        match route {
+            Route::Chat(kind) => {
+                if pending {
+                    self.ensure_profile(kind);
+                    self.chat.pending.push(prompt);
+                    if let Conn::Ready(_) = self.chat.conn {
+                        for text in std::mem::take(&mut self.chat.pending) {
+                            self.send_now(&text);
+                        }
+                    }
+                } else {
+                    self.send_as(kind, &prompt);
+                }
+            }
+            Route::Plan => {
+                if !pending {
+                    self.chat.items.push(Item::User {
+                        text: text_for_router(&prompt),
+                        queued: false,
+                        when: clock(),
+                    });
+                }
+                self.plan(prompt);
+            }
+            Route::Suggest => {
+                self.chat.offer = Some(prompt);
+                self.chat.items.push(Item::Offer);
+            }
+        }
+        self.save_mode();
+    }
+
+    /// Send the planner a request (in Code mode the message itself, from "Make this a task" the
+    /// conversation as the handoff frames it). The answer arrives as `Msg::Planned`.
+    fn plan(&mut self, request: String) {
+        let Some(ws) = self.ws().cloned() else { return };
         self.chat
-            .pending
-            .extend(std::mem::take(&mut self.chat.waiting));
-        self.restart_chat();
+            .notice("Planning: the planner is turning this into tasks…", false);
+        self.log("asking the planner to split the request into tasks");
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let r = Setup::load(&ws)
+                .and_then(|setup| harness_core::planner::plan(&ws, &setup, &request, "auto"))
+                .map(|p| p.added.into_iter().map(|t| t.title).collect::<Vec<_>>())
+                .map_err(|e| format!("{e:#}"));
+            bus.send(Msg::Planned(r));
+        });
+    }
+
+    pub(crate) fn on_planned(&mut self, r: Result<Vec<String>, String>) {
+        // The outcome replaces "Planning…".
+        if let Some(i) =
+            self.chat.items.iter().rposition(
+                |i| matches!(i, Item::Notice { text, .. } if text.starts_with("Planning")),
+            )
+        {
+            self.chat.items.remove(i);
+        }
+        match r {
+            Ok(titles) => self.chat.notice(words::planned(&titles), false),
+            Err(e) => {
+                self.log(format!("planning failed: {e}"));
+                self.chat.notice(
+                    "The planner could not finish. It may help to try again.",
+                    true,
+                );
+            }
+        }
+    }
+
+    /// "Make this a task": the conversation so far becomes the planner's request.
+    pub(crate) fn make_task(&mut self) {
+        let turns: Vec<(bool, String)> = self
+            .chat
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } => Some((true, text.clone())),
+                Item::Assistant { text, .. } => Some((false, text.clone())),
+                _ => None,
+            })
+            .collect();
+        let (Some(ws), false) = (self.ws().cloned(), turns.is_empty()) else {
+            self.toast("There is nothing to make a task from yet");
+            return;
+        };
+        self.chat.offer = None;
+        self.chat.items.retain(|i| !matches!(i, Item::Offer));
+        self.plan(modes::handoff_request(&ws, &turns));
+    }
+
+    /// "Just answer": the offered message goes to the chat as a question.
+    fn answer_anyway(&mut self) {
+        if let Some(prompt) = self.chat.offer.take() {
+            self.chat.items.retain(|i| !matches!(i, Item::Offer));
+            self.chat.last_route = Some(Route::Chat(Kind::Ask));
+            let shown = text_for_router(&prompt);
+            // The message is in the conversation already; it is not shown twice.
+            if let Some(i) = self
+                .chat
+                .items
+                .iter()
+                .rposition(|i| matches!(i, Item::User { text, .. } if *text == shown))
+            {
+                self.chat.items.remove(i);
+            }
+            self.send_as(Kind::Ask, &prompt);
+        }
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: Mode) {
+        self.chat.mode = mode;
+        self.chat.last_route = None;
+        self.save_mode();
+    }
+
+    /// Keep the mode (and the profile in use) with the chat's session id.
+    fn save_mode(&self) {
+        if let Some(ws) = self.ws() {
+            modes::save(
+                ws,
+                &self.chat.session_id,
+                &modes::Saved {
+                    mode: self.chat.mode,
+                    profile: self.chat.profile.as_ref().map(|p| p.0),
+                },
+            );
+        }
+    }
+
+    /// Send `prompt` on the profile of `kind`, restarting the session first only when it differs.
+    fn send_as(&mut self, kind: Kind, prompt: &str) {
+        self.ensure_profile(kind);
+        self.send_text(prompt);
     }
 
     fn send_text(&mut self, prompt: &str) {
@@ -532,8 +759,24 @@ impl App {
         match name {
             "remember" => self.remember(arg),
             "reload" => self.reload_everything(),
+            "task" => self.make_task(),
+            "mode" if arg.trim().is_empty() => {
+                let text = format!(
+                    "Mode: {}. {}",
+                    self.chat.mode.label(),
+                    words::mode_hint(self.chat.mode)
+                );
+                self.chat.notice(text, false);
+            }
+            "mode" => match Mode::parse(arg) {
+                Some(m) => self.set_mode(m),
+                None => self
+                    .chat
+                    .notice("Use /mode auto, /mode chat or /mode code.", true),
+            },
             "model" if arg.trim() == harness_core::auto::AUTO => {
                 self.chat.routing = true;
+                self.chat.auto_model = true;
                 self.chat
                     .notice("The next message picks the model for you.", false);
             }
@@ -601,6 +844,7 @@ impl App {
         self.chat = ChatState {
             gen: self.chat.gen,
             routing,
+            auto_model: routing,
             ..ChatState::default()
         };
         self.ensure_chat();
@@ -670,12 +914,31 @@ impl App {
                         }
                         let mut toggle: Option<String> = None;
                         let mut link: Option<String> = None;
+                        let mut ask: Option<Ask> = None;
+                        // The newest reply gets the "Make this a task" button once the turn is over.
+                        let newest = self
+                            .chat
+                            .items
+                            .iter()
+                            .rposition(|i| matches!(i, Item::Assistant { .. }))
+                            .filter(|_| !self.chat.busy);
                         for (i, item) in self.chat.items.iter().enumerate() {
-                            if let Some(id) =
-                                chat_item(ui, i, item, &t, &self.chat.open_tools, &mut link)
-                            {
+                            if let Some(id) = chat_item(
+                                ui,
+                                item,
+                                &t,
+                                &self.chat.open_tools,
+                                &mut link,
+                                newest == Some(i),
+                                &mut ask,
+                            ) {
                                 toggle = Some(id);
                             }
+                        }
+                        match ask {
+                            Some(Ask::MakeTask) => self.make_task(),
+                            Some(Ask::AnswerAnyway) => self.answer_anyway(),
+                            None => {}
                         }
                         if let Some(url) = link {
                             (self.cfg.open_url)(&url);
@@ -787,6 +1050,23 @@ impl App {
         if send {
             self.submit_chat();
         }
+        // The mode control and the one-line hint share a row under the field.
+        ui.horizontal(|ui| {
+            let opts: Vec<(String, String)> = Mode::ALL
+                .iter()
+                .map(|m| (m.label().to_string(), format!("{} mode", m.label())))
+                .collect();
+            let cur = Mode::ALL
+                .iter()
+                .position(|m| *m == self.chat.mode)
+                .unwrap_or(0);
+            let tip = words::mode_hint(self.chat.mode);
+            let picked = ui.scope(|ui| segmented(ui, &opts, cur)).inner;
+            if let Some(i) = picked {
+                self.set_mode(Mode::ALL[i]);
+            }
+            ui.label(RichText::new(tip).size(12.0).color(t.text_secondary));
+        });
         if self.chat.busy {
             help(
                 ui,
@@ -965,16 +1245,24 @@ fn text_for_router(prompt: &str) -> String {
         .to_string()
 }
 
+/// What a click on a transcript row asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    MakeTask,
+    AnswerAnyway,
+}
+
 /// One row of the transcript. Returns a tool id when its row was clicked (open/close).
+/// `task_button`: this reply is the newest, so it carries "Make this a task".
 fn chat_item(
     ui: &mut Ui,
-    i: usize,
     item: &Item,
     t: &Tokens,
     open: &HashSet<String>,
     link: &mut Option<String>,
+    task_button: bool,
+    ask: &mut Option<Ask>,
 ) -> Option<String> {
-    let _ = i;
     match item {
         Item::User { text, queued, when } => {
             let rule_x = ui.cursor().min.x;
@@ -1043,7 +1331,39 @@ fn chat_item(
                     }
                 });
             });
+            if task_button {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if quiet_button(ui, words::MAKE_TASK)
+                        .on_hover_text("Turn this conversation into tasks on the Board")
+                        .clicked()
+                    {
+                        *ask = Some(Ask::MakeTask);
+                    }
+                });
+            }
             ui.add_space(6.0);
+            None
+        }
+        Item::Offer => {
+            ui.add_space(4.0);
+            crate::app::theme_frame(&t.waiting).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(words::OFFER)
+                        .text_style(theme::dense())
+                        .color(t.waiting.fg),
+                );
+                ui.horizontal(|ui| {
+                    if button_compact(ui, words::MAKE_TASK, true).clicked() {
+                        *ask = Some(Ask::MakeTask);
+                    }
+                    if button_compact(ui, words::JUST_ANSWER, true).clicked() {
+                        *ask = Some(Ask::AnswerAnyway);
+                    }
+                });
+            });
+            ui.add_space(4.0);
             None
         }
         Item::Cost { cost, detail } => {
@@ -1255,17 +1575,11 @@ fn open(
     ws: &Workspace,
     resume: Option<&str>,
     model: Option<&str>,
+    kind: Kind,
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
     let backend = setup.backend(None)?;
-    let req = setup.session(
-        ws,
-        Overrides {
-            model,
-            resume,
-            ..Overrides::default()
-        },
-    );
+    let (_, req) = setup.chat_session(ws, kind, model, resume, &[])?;
     harness_core::backend::preflight(backend.as_ref(), &req.spec)?;
     let model = req.spec.model.clone();
     let limits = backend

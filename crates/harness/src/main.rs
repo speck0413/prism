@@ -198,6 +198,9 @@ enum Command {
         /// The session to show (default: the latest)
         #[arg(long)]
         session: Option<String>,
+        /// Measure the overhead of this call profile: ask, research or build (default: the one the session last used)
+        #[arg(long, value_parser = parse_profile)]
+        profile: Option<harness_core::modes::Kind>,
         /// Print JSON (stable keys) instead of text
         #[arg(long)]
         json: bool,
@@ -550,7 +553,11 @@ fn main() -> Result<()> {
             hard,
         }) => commands::canary(&model, accept, hard, budget, max, tries, step),
         Some(Command::Fingerprint) => commands::fingerprint_run(),
-        Some(Command::Context { session, json }) => commands::context(session, json),
+        Some(Command::Context {
+            session,
+            profile,
+            json,
+        }) => commands::context(session, profile, json),
         Some(Command::Advise { since }) => commands::advise(since.as_deref()),
         Some(Command::Remember { fact }) => commands::remember(&fact),
         Some(Command::Memory { numbered }) => commands::memory_show(numbered),
@@ -648,4 +655,9 @@ impl From<By> for harness_core::stats::GroupBy {
             By::Escalation => Self::Escalation,
         }
     }
+}
+
+/// `ask`, `research` or `build` for `harness context --profile`.
+fn parse_profile(word: &str) -> Result<harness_core::modes::Kind, String> {
+    harness_core::modes::Kind::parse(word).ok_or_else(|| "use ask, research or build".to_string())
 }

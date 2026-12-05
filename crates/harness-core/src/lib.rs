@@ -36,6 +36,8 @@ pub mod mcp;
 pub mod memory;
 pub mod milestone;
 pub mod models;
+pub mod modes;
+pub mod planner;
 pub mod prompt;
 pub mod registry;
 pub mod reload;

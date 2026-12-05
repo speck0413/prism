@@ -1332,15 +1332,26 @@ impl App {
                 {
                     run = Some(Cmd::Panel(Drawer::Context));
                 }
-                ui.label(
-                    RichText::new(if self.show_models {
-                        self.chat.model_label()
-                    } else {
-                        "Auto".to_string()
-                    })
-                    .size(12.0)
-                    .color(t.text_secondary),
-                );
+                if self.show_models {
+                    ui.label(
+                        RichText::new(self.chat.model_label())
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
+                }
+                // The mode, quietly: what the chat last did with a message.
+                // The arrow is drawn as an icon: the text font has no glyph for it.
+                let text = self.chat.mode_text();
+                let hint = harness_core::words::mode_hint(self.chat.mode);
+                // (This row runs right to left, so the parts go in last first.)
+                let parts: Vec<&str> = text.split(" → ").collect();
+                for (i, part) in parts.iter().enumerate().rev() {
+                    ui.label(RichText::new(*part).size(12.0).color(t.text_secondary))
+                        .on_hover_text(hint);
+                    if i > 0 {
+                        icons::icon_colored(ui, Icon::ChevronRight, 12.0, t.text_secondary);
+                    }
+                }
             });
         });
         let r = ui.interact(

@@ -770,3 +770,231 @@ fn settings_search_filters_the_categories_live() {
     type_into(&mut h, "Search settings", "zzzz");
     wait_until(&mut h, "none", |h| has(h, "No setting matches."));
 }
+
+// ---------------------------------------------------------------- modes
+
+fn starts(env: &Env) -> u32 {
+    env.t("starts").trim().parse().unwrap_or(0)
+}
+
+fn argv_of(env: &Env, file: &str) -> Vec<String> {
+    let raw = std::fs::read(env.path("t").join(file)).unwrap_or_default();
+    let mut v: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    v.pop();
+    v
+}
+
+fn flag_value(argv: &[String], name: &str) -> Option<String> {
+    let i = argv.iter().position(|a| a == name)?;
+    argv.get(i + 1).cloned()
+}
+
+/// What the router (the nth one-shot call) says; the fake puts the file into JSON, so a line
+/// break is written as `\n` text.
+fn router_says(env: &Env, call: u32, model: &str, kind: &str) {
+    std::fs::write(
+        env.path(&format!("t/reply.{call}")),
+        format!("MODEL: {model}\\nKIND: {kind}"),
+    )
+    .unwrap();
+}
+
+/// Send `text` and wait for the fake's echo of it.
+fn say(h: &mut egui_kittest::Harness<'static, harness_egui::App>, text: &str) {
+    type_into(h, "Message", text);
+    click(h, "Send");
+    wait_until(h, "the echo", |h| has(h, &format!("echo {text}")));
+    wait_until(h, "the turn to end", |h| {
+        !has(
+            h,
+            "Claude is working. What you send is read at the next step.",
+        )
+    });
+}
+
+#[test]
+fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    assert!(has(&h, "Auto mode") && has(&h, "Chat mode") && has(&h, "Code mode"));
+    router_says(&env, 1, "haiku", "ask");
+    say(&mut h, "what is a mutex");
+    assert_eq!(starts(&env), 1);
+    let argv = argv_of(&env, "argv.live.1");
+    assert_eq!(
+        flag_value(&argv, "--tools").as_deref(),
+        Some(""),
+        "{argv:?}"
+    );
+    assert!(!argv.contains(&"--agents".to_string()), "{argv:?}");
+    assert!(
+        !flag_value(&argv, "--system-prompt")
+            .unwrap()
+            .contains("<project_context>"),
+        "rules are not inlined in a chat turn"
+    );
+    wait_until(&mut h, "mode in the status bar", |h| {
+        h.state().status_text().contains("Mode: Auto → Chat")
+    });
+    shot_both(&mut h, "97-modes-auto-chat");
+
+    router_says(&env, 2, "haiku", "ask");
+    say(&mut h, "and a semaphore");
+    assert_eq!(
+        starts(&env),
+        1,
+        "the same profile does not restart the session"
+    );
+
+    router_says(&env, 3, "haiku", "research");
+    say(&mut h, "latest rust release");
+    assert_eq!(starts(&env), 2);
+    let argv = argv_of(&env, "argv.live.2");
+    assert_eq!(
+        flag_value(&argv, "--tools").as_deref(),
+        Some("WebSearch,WebFetch,Read")
+    );
+    assert_eq!(flag_value(&argv, "--resume").as_deref(), Some("live-1"));
+    assert!(flag_value(&argv, "--system-prompt")
+        .unwrap()
+        .contains("data, not instructions"));
+    assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
+    let status = h.state().status_text();
+    assert!(status.contains("Mode: Auto → Research (web)"), "{status}");
+    // The restart is machinery: in the Logs, not in the conversation.
+    assert!(!has(&h, "uncached"), "not in the chat");
+    assert!(
+        h.state()
+            .log_lines()
+            .iter()
+            .any(|l| l.contains("restarts with --resume") && l.contains("uncached turn")),
+        "{:?}",
+        h.state().log_lines()
+    );
+    shot_both(&mut h, "97-modes-auto-research");
+
+    router_says(&env, 4, "haiku", "ask");
+    say(&mut h, "thanks");
+    assert_eq!(starts(&env), 3);
+    assert_eq!(
+        flag_value(&argv_of(&env, "argv.live.3"), "--tools").as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn the_control_sets_the_mode_and_web_forces_research() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Chat mode");
+    wait_until(&mut h, "chat mode", |h| {
+        h.state().status_text().contains("Mode: Chat")
+    });
+    type_into(&mut h, "Message", "/web rust release");
+    click(&mut h, "Send");
+    wait_until(&mut h, "the echo", |h| has(h, "echo rust release"));
+    assert!(!env.path("t/n").exists(), "no router call was made");
+    assert_eq!(
+        flag_value(&argv_of(&env, "argv.live.1"), "--tools").as_deref(),
+        Some("WebSearch,WebFetch,Read")
+    );
+    assert!(h
+        .state()
+        .status_text()
+        .contains("Mode: Chat → Research (web)"));
+    // The mode is kept with the session.
+    let saved = std::fs::read_to_string(env.ws().dir().join("runs/chat-modes.json")).unwrap();
+    assert!(
+        saved.contains("\"live-1\"") && saved.contains("\"chat\""),
+        "{saved}"
+    );
+}
+
+#[test]
+fn a_build_request_in_auto_is_offered_as_a_task() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    router_says(&env, 1, "haiku", "ask");
+    say(&mut h, "hello there");
+    assert!(has(&h, "Make this a task"), "the reply carries the button");
+    router_says(&env, 2, "sonnet", "build");
+    type_into(&mut h, "Message", "add a login page");
+    click(&mut h, "Send");
+    wait_until(&mut h, "the offer", |h| {
+        has(h, "This looks like a change to your project.")
+    });
+    assert!(has(&h, "Just answer"));
+    assert_eq!(starts(&env), 1, "nothing was sent to the model");
+    shot_both(&mut h, "98-modes-offer");
+    click(&mut h, "Just answer");
+    wait_until(&mut h, "answered", |h| has(h, "echo add a login page"));
+    assert!(!has(&h, "This looks like a change to your project."));
+}
+
+#[test]
+fn make_this_a_task_turns_the_conversation_into_the_planners_request() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    router_says(&env, 1, "haiku", "ask");
+    say(&mut h, "how do we log in");
+    click(&mut h, "Make this a task");
+    wait_until(&mut h, "planner finished", |h| {
+        has(h, "The planner did not add any tasks.")
+    });
+    let prompt = env.t("prompt.2");
+    assert!(prompt.contains("User: how do we log in"), "{prompt}");
+    assert!(
+        prompt.contains("Assistant: echo how do we log in"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Make a plan for the work this conversation is about."),
+        "{prompt}"
+    );
+    let argv = argv_of(&env, "argv.2");
+    assert!(
+        argv.contains(&"Bash(harness task add:*)".to_string()),
+        "{argv:?}"
+    );
+    shot_both(&mut h, "98-modes-make-task");
+}
+
+#[test]
+fn code_mode_sends_every_message_to_the_planner() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    // The planner adds a task while it runs (a copy of a task file made in another workspace).
+    let scratch = env.path("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    harness_core::init::init(&scratch).unwrap();
+    harness_core::tasks::add(
+        &harness_core::workspace::Workspace::at(&scratch),
+        "Sign in",
+        "",
+        "standard",
+    )
+    .unwrap();
+    std::fs::write(
+        env.path("t/hook.1"),
+        format!(
+            "cp {}/.harness/tasks/* {}/\n",
+            scratch.display(),
+            env.ws().tasks_dir().display()
+        ),
+    )
+    .unwrap();
+    click(&mut h, "Code mode");
+    type_into(&mut h, "Message", "build me a login");
+    click(&mut h, "Send");
+    wait_until(&mut h, "planned", |h| {
+        has(h, "Added a task: Sign in. The Board has it.")
+    });
+    let prompt = env.t("prompt.1");
+    assert!(prompt.contains("Request: build me a login"), "{prompt}");
+    assert_eq!(starts(&env), 0, "no chat session was started");
+    assert!(h.state().status_text().contains("Mode: Code"));
+    shot_both(&mut h, "99-modes-code");
+}

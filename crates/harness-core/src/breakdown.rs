@@ -6,6 +6,7 @@
 use crate::backend::{Backend, Probe};
 use crate::catalogue;
 use crate::engine::{safe_file_name, DispatchRecord};
+use crate::modes::Kind;
 use crate::setup::{Overrides, Setup};
 use crate::stream::Event;
 use crate::workspace::Workspace;
@@ -26,6 +27,9 @@ pub struct Options {
     pub session: Option<String>,
     /// Allow the overhead probe (one cheap call) when none is cached for this configuration.
     pub probe: bool,
+    /// The call profile to measure; `None` is the one the session last used (see `modes`), and a
+    /// session with none is measured as Code.
+    pub profile: Option<crate::modes::Kind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -113,6 +117,9 @@ pub struct Breakdown {
     pub loaded_context: Vec<Loaded>,
     pub mcp_servers: Vec<McpServer>,
     pub memory_lines: u64,
+    /// The call profile the overhead is measured for: `ask`, `research` or `build` (Code).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// A measured overhead, remembered per configuration.
@@ -396,29 +403,48 @@ pub fn breakdown(
     // The probe runs with the call's real flags, the session's MCP servers attached, on the
     // cheapest family.
     let servers: Vec<String> = seen.mcp_servers.clone();
-    let spec = setup.spec(
-        ws,
-        Overrides {
-            model: Some("haiku"),
-            enabled_mcp: &servers,
-            ..Overrides::default()
-        },
-    );
+    let profile = opts
+        .profile
+        .or_else(|| crate::modes::recall(ws, &session).and_then(|s| s.profile));
+    let spec = match profile {
+        Some(kind @ (Kind::Ask | Kind::Research)) => {
+            // The saved servers include research's own; the profile adds them again itself.
+            let (_, req) = setup.chat_session(ws, kind, Some("haiku"), None, &servers)?;
+            req.spec
+        }
+        _ => setup.spec(
+            ws,
+            Overrides {
+                model: Some("haiku"),
+                enabled_mcp: &servers,
+                ..Overrides::default()
+            },
+        ),
+    };
     let (probed, cached_hit, cli_version, probe_model) = overhead(backend, &spec, opts.probe);
     let measured = probed.map(|p| p.saturating_sub(PROBE_USER_TOKENS));
 
     // Estimated pieces of the rendered prompt.
     let entries = crate::context::entries(ws).unwrap_or_default();
     let memory_text = crate::memory::read(ws).unwrap_or_default();
-    let inline_max = setup.config.context.inline_max_chars;
+    let lean = matches!(profile, Some(Kind::Ask | Kind::Research));
+    let inline_max = if lean {
+        0
+    } else {
+        setup.config.context.inline_max_chars
+    };
     let memory_inline = entries
         .iter()
         .find(|e| e.name == "memory")
         .and_then(|e| e.inline_text.as_ref())
         .filter(|t| t.chars().count() <= inline_max);
     let memory_est = memory_inline.map_or(0, |t| estimate(&format!("<memory>\n{t}\n</memory>")));
-    let manifest_est = estimate(&crate::context::manifest(ws, &setup.config).unwrap_or_default());
-    let prompt_est = estimate(&setup.system_prompt);
+    let manifest_est = if lean {
+        estimate(&crate::context::section_inlining(ws, 0).unwrap_or_default())
+    } else {
+        estimate(&crate::context::manifest(ws, &setup.config).unwrap_or_default())
+    };
+    let prompt_est = estimate(&spec.system_prompt);
 
     let mcp = mcp_servers(ws, setup, &servers);
     let mcp_known = mcp.iter().all(|s| s.tokens.is_some());
@@ -503,6 +529,7 @@ pub fn breakdown(
         loaded_context: loaded,
         mcp_servers: mcp,
         memory_lines: memory_text.lines().filter(|l| !l.trim().is_empty()).count() as u64,
+        profile: profile.map(|k| k.word().to_string()),
     })
 }
 
@@ -544,6 +571,9 @@ pub fn render(b: &Breakdown) -> String {
         ),
         None => "overhead: not measured; the split below is estimated\n".to_string(),
     });
+    if let Some(p) = &b.profile {
+        out.push_str(&format!("profile: {p}\n"));
+    }
     out.push('\n');
     for c in &b.categories {
         let tokens = match (c.tokens, c.exact) {

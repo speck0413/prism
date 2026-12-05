@@ -35,12 +35,21 @@ case " $* " in
   *)
     prompt=$(cat)
     total=$(cat "$D/overhead" 2>/dev/null || echo 9000)
+    text=ok
+    if [ "$prompt" != ok ]; then
+      # A router or planner call: logged, answered from reply.N, and side effects from hook.N.
+      n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
+      printf '%s' "$prompt" > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
+      [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
+      text=$(cat "$D/reply.$n" 2>/dev/null || echo ok)
+    fi
     echo '{"type":"system","subtype":"init","session_id":"probe","model":"claude-haiku-9-1","tools":["Read"],"mcp_servers":[]}'
-    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4}}}'
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4}}}'
     echo '{"type":"result","session_id":"probe","is_error":false,"total_cost_usd":0.001,"num_turns":1,"duration_ms":1,"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4},"result":"ok"}'
     exit 0;;
 esac
 n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
+printf '%s\0' "$@" > "$D/argv.live.$n"
 sid="live-$n"; inited=0; turns=0
 content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do

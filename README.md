@@ -30,8 +30,19 @@ Auto mode (`model = "auto"`, set in `harness.toml` or an agent's frontmatter) si
 the planner sets `--model haiku|sonnet|...` on each task, implementer roles run on it, review roles on
 the higher of it and sonnet, and a failed attempt escalates the task one model up by catalogue price
 (never past `[auto] ceiling`, in a fresh session). In chat, `model = "auto"` lets a cheap router pick the
-model once, and `/model auto` picks again. `harness stats --by escalation` and `harness advise` show how
+model, and `/model auto` hands the choice back to it. `harness stats --by escalation` and `harness advise` show how
 often it escalated. See `docs/DESIGN.md` (Auto mode).
+
+Chat modes (`Auto | Chat | Code`, per chat session, Auto by default): the same router call that picks the
+model also says what a message is (`KIND: ask|research|build`). An ask runs with no tools, no subagents and
+the project rules left in the manifest; research gets Claude Code's `WebSearch` and `WebFetch` plus `Read`
+(and the servers in `[modes] research_mcp`, for that turn only), with web content treated as data; build
+offers "Make this a task", which turns the conversation into `harness plan` input. In Code mode every message
+goes straight to the planner; `/web QUESTION` forces research. Both UIs have the control (a segmented control
+in the egui composer, a chip and `Ctrl+M` in the TUI, `/mode auto|chat|code` anywhere). A change of profile
+between messages restarts the live session with `--resume` (one uncached turn, noted in Logs only).
+`harness context --profile ask|research|build` measures each profile's fixed overhead. See
+`docs/DESIGN.md` (Modes).
 
 Compaction defaults to 200000 tokens for models without a price tier (Haiku keeps its tier rule),
 lowered by a measured canary failure, and overridable per task, agent or model. `harness context`
@@ -83,8 +94,11 @@ also `1`-`5`, `Tab`, `Shift+Tab`.
 
 Models are hidden by default (`[ui] show_models = false`): the status line says only `auto`, Runs has no
 model column, the Models list is not offered and cards show `↑ escalated` instead of `↑sonnet`. Setup, Options,
-"Show model choices (advanced): off/on" flips the key in harness.toml. With `model = "auto"` the first chat
-message (and the first after `/model auto`) goes to the router, as in `harness chat`. The board columns are the
+"Show model choices (advanced): off/on" flips the key in harness.toml. With `model = "auto"` each chat
+message goes to the router (not while a turn runs), which picks the model (a running chat only moves up) and the
+kind of call; the chip at the right end of the input's top line names the mode (`Auto → Chat`,
+`Auto → Research (web)`, `Code`), `Ctrl+M` or a click steps it, and "[Make this a task]" under the newest reply
+sends the conversation to the planner. The board columns are the
 task-scoped states of the tasks' workflows (default `standard`: red, green); a card shows `↑model` after an
 escalation and `audit:light|full` when the floor audit raised its review.
 
@@ -121,6 +135,9 @@ underneath.
   (Claude desktop style numbers from `context::breakdown`, with a per-model auto-compact override written
   to `harness.toml`) and **Setup** (memory, MCP servers, subagents, skills, extensions with a trust
   button, workflows, models, appearance, "Reload everything").
+- Chat has an `Auto | Chat | Code` segmented control in the composer row (per chat, Auto by default); the status
+  bar says what the last message became ("Auto › Chat", "Auto › Research (web)", "Code"), and a "Make this a task"
+  button under the newest reply turns the conversation into planner input. `/web QUESTION` forces a web lookup.
 - Models are routed automatically: the status bar says "Auto" and there are no model pickers or model columns until Setup > "Show model choices (advanced)" (`[ui] show_models` in `harness.toml`, missing means off) is turned on.
 - Light and dark themes, keyboard and screen-reader names throughout, a bottom nav below 600 px width.
 
@@ -182,8 +199,10 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   find the context size where instructions slip (costs money; works in any folder, with a built-in filler corpus)
     harness canary --accept <model>               write the saved recommendation to [compaction.<model>]
     harness fingerprint                           probe input tokens per call; report drift versus the last CLI version
-    harness context [--session ID] [--json]       what fills the context window: exact total, measured overhead (one cheap
-                                                  cached probe), estimated split (≈), auto-compact setting, last compaction
+    harness context [--session ID] [--profile ask|research|build] [--json]
+                                                  what fills the context window: exact total, measured overhead (one cheap
+                                                  cached probe, of the profile the session last used unless --profile says),
+                                                  estimated split (≈), auto-compact setting, last compaction
     harness advise [--since YYYY-MM-DD]           recommendations from runs, transcripts, prices and file sizes
     harness stats [--by model|agent|state|tool|escalation] [--since YYYY-MM-DD]
 

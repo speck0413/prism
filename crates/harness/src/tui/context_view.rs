@@ -63,6 +63,7 @@ impl App {
                     &Options {
                         session,
                         probe: true,
+                        profile: None,
                     },
                 )?))
             })()
