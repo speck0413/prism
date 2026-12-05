@@ -45,6 +45,40 @@ red-team review per group of tasks; the default) and `full` (red, green, a red t
 and marks tasks that change what a user sees with `--ui`: those get the UI card in their prompts and the
 `harness ui-check` gate. See docs/DESIGN.md, "Tiers, session continue, review groups".
 
+## Terminal UI
+
+`harness` with no subcommand opens the TUI (without a terminal it prints the help). It only renders
+what `harness-core` provides. Five views, each with a status line (model and its source, context %,
+session cost, advisor hints, signed-in state, reload/watch indicator):
+
+| View | What it shows |
+| --- | --- |
+| 1 Chat | live session; type while the agent works (a message sent mid-turn shows `[queued]`); streaming text; tool calls collapsed |
+| 2 Board | kanban from `board::snapshot`, cards move live; done green, in progress yellow (waiting for you counts), failed/blocked red, queued grey, always with the status word |
+| 3 Runs | dispatch table (time, task, state, agent, model, tokens, cost, guard/compaction marks) and totals by model |
+| 4 Context | the `harness context` panel: % used, auto-compact, categories (`≈` = estimate), expandable lists |
+| 5 Setup | MCP servers, subagents, skills, extensions (trust), workflows, models (pin/unpin), memory; reload all |
+
+Keys. Everywhere: `F1`-`F5` or `Alt+1`-`Alt+5` switch view, click a tab, `Ctrl+Q` quits; outside the chat
+also `1`-`5`, `Tab`, `Shift+Tab`.
+- Chat: `Enter` sends (or, with an empty input, expands/collapses the selected tool call; `Up`/`Down`
+  select one); `PgUp`/`PgDn`/wheel scroll; `Esc` never interrupts; `Ctrl+C` asks "Interrupt the running
+  turn? (y/n)". Slash commands: `/remember FACT`, `/reload [item|all]`, `/skill:x`, `/rules:x`,
+  `/design:x`, `/memory`, `/mcp:x`, `/model [name]`, `/interrupt`, `/help`, `/quit` and extension commands.
+- Board: arrows or `hjkl` move, `Enter` or right-click opens the menu (View conversation, Give feedback,
+  Status & history, Move..., Approve, Reject..., Retry, Run now, Open check log), `r` refreshes.
+  Menu: `Up`/`Down`, `Enter`, `Esc`. Conversation: `Up`/`Down` select a turn, `Enter` collapses/expands.
+  Thread: follows new entries; `End` resumes following.
+- Runs: `Up`/`Down`/`PgUp`/`PgDn`, `r` reloads. Context: `Up`/`Down`, `Enter` expand, `r` recompute.
+- Setup: `Left`/`Right` list, `Up`/`Down` item, `a` add (`NAME | description`; MCP: `NAME CMD [ARGS]` or
+  `NAME URL`), `d` remove (asks y/n), `t` trust extensions, `p`/`u` pin/unpin a model family, `R` reload all.
+- Sign-in: at start `claude auth status --json` is read (only `loggedIn`). When false the banner "Not
+  signed in to Claude. Press S to sign in." shows; `S` leaves the alternate screen, runs
+  `claude auth login` in the full terminal, comes back and checks again.
+
+Tests drive the real app with keys and a fake `claude` and render to ratatui's `TestBackend`; each
+asserted frame is written as an SVG to `target/tui-shots/` (`HARNESS_TUI_SNAPSHOT_DIR` changes the folder).
+
 ## Remote development
 Sessions can run detached (`harness session start`, `harness chat --detached`) and on another machine
 over SSH (`harness remote chat HOST:PATH`): the session keeps running when you disconnect and

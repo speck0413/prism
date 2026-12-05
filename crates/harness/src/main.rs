@@ -4,6 +4,7 @@ mod commands;
 mod flowcmds;
 mod remote;
 mod sessions;
+mod tui;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -461,7 +462,7 @@ enum By {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        None => Ok(Cli::command().print_help()?),
+        None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
         Some(Command::Init) => commands::init(),
         Some(Command::Doctor) => commands::doctor(),
         Some(Command::Ask {

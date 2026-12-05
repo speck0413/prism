@@ -18,6 +18,7 @@ pub mod conversation;
 pub mod council;
 pub mod detached;
 pub mod dispatch;
+pub mod edit;
 pub mod engine;
 pub mod events;
 pub mod ext;
