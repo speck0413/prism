@@ -8,28 +8,22 @@ const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-/// One status in one theme (UI-60 to UI-63).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatusColors {
-    pub fg: Color32,
-    pub bg: Color32,
-    pub border: Color32,
-    pub solid: Color32,
-    pub on_solid: Color32,
-}
+/// The house-style kit's own theme file, the one `harness design kit` writes out. The status
+/// colours are read from it, with its names, so this app's copy cannot drift from the kit's
+/// (HS-10: needs you and error are red, running is yellow, waiting is grey).
+#[path = "../../harness-core/src/defaults/design/egui-theme.rs"]
+#[allow(dead_code)]
+mod kit;
 
-const fn status(fg: u32, bg: u32, border: u32, solid: u32, on_solid: u32) -> StatusColors {
-    StatusColors {
-        fg: rgb(fg),
-        bg: rgb(bg),
-        border: rgb(border),
-        solid: rgb(solid),
-        on_solid: rgb(on_solid),
-    }
+/// One status in one theme (UI-60 to UI-63).
+pub use kit::StatusColors;
+
+const fn kit_status(t: &kit::Tokens, s: kit::Status) -> StatusColors {
+    t.statuses[s as usize]
 }
 
 /// Every colour of one theme.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub surface_app: Color32,
     pub surface_paper: Color32,
@@ -79,12 +73,12 @@ const LIGHT: Tokens = Tokens {
     accent_fg: rgb(0x1D49B3),
     accent_soft: rgb(0xE4ECFC),
     scrim: Color32::from_rgba_premultiplied(0x0D, 0x0F, 0x15, 107),
-    needs_you: status(0x8A4B00, 0xFFF1D6, 0xE9B44C, 0xB45309, 0xFFFFFF),
-    waiting: status(0x4A5362, 0xECEEF2, 0xC5CAD3, 0x586172, 0xFFFFFF),
-    usage: status(0x6B35C2, 0xF1E9FD, 0xC9B1F2, 0x6B35C2, 0xFFFFFF),
-    ok: status(0x17693F, 0xE1F4E9, 0x9AD3B3, 0x1A7F4B, 0xFFFFFF),
-    error: status(0xB3261E, 0xFDE7E4, 0xF0A8A0, 0xB3261E, 0xFFFFFF),
-    running: status(0x1D49B3, 0xE4ECFC, 0xA9C0F3, 0x2458D3, 0xFFFFFF),
+    needs_you: kit_status(&kit::LIGHT, kit::Status::NeedsYou),
+    waiting: kit_status(&kit::LIGHT, kit::Status::Waiting),
+    usage: kit_status(&kit::LIGHT, kit::Status::Usage),
+    ok: kit_status(&kit::LIGHT, kit::Status::Ok),
+    error: kit_status(&kit::LIGHT, kit::Status::Error),
+    running: kit_status(&kit::LIGHT, kit::Status::Running),
     categories: [
         rgb(0x2458D3),
         rgb(0x6B35C2),
@@ -133,12 +127,12 @@ const DARK: Tokens = Tokens {
     accent_fg: rgb(0x8FB0FF),
     accent_soft: rgb(0x1B2747),
     scrim: Color32::from_rgba_premultiplied(0, 0, 0, 153),
-    needs_you: status(0xFFC66B, 0x3A2A0C, 0x7A5718, 0xF2A93B, 0x1B1300),
-    waiting: status(0xB4BCC9, 0x262A32, 0x434A57, 0x8791A1, 0x14161A),
-    usage: status(0xC9AEFF, 0x2B2142, 0x5B4691, 0xA583F5, 0x160B33),
-    ok: status(0x6FD9A4, 0x12301F, 0x256B45, 0x3BB67A, 0x05210F),
-    error: status(0xFF9A8D, 0x3B1714, 0x8A3129, 0xE5594B, 0x1F0503),
-    running: status(0x8FB0FF, 0x1B2747, 0x34509A, 0x3564DB, 0xFFFFFF),
+    needs_you: kit_status(&kit::DARK, kit::Status::NeedsYou),
+    waiting: kit_status(&kit::DARK, kit::Status::Waiting),
+    usage: kit_status(&kit::DARK, kit::Status::Usage),
+    ok: kit_status(&kit::DARK, kit::Status::Ok),
+    error: kit_status(&kit::DARK, kit::Status::Error),
+    running: kit_status(&kit::DARK, kit::Status::Running),
     categories: [
         rgb(0x6C93F5),
         rgb(0xA583F5),
@@ -218,8 +212,8 @@ pub const SIDE_PANEL_NARROW: f32 = 200.0;
 pub const DETAIL_PANEL: f32 = 340.0;
 pub const STATUS_BAR: f32 = 22.0;
 pub const TAB_ROW: f32 = 40.0;
-pub const COMMAND_ROW: f32 = 60.0;
-pub const COMMAND_ROW_SHORT: f32 = 42.0;
+/// App bar 40 + command row 44 = 84 (UI-02).
+pub const COMMAND_ROW: f32 = 44.0;
 pub const FILE_TABS: f32 = 30.0;
 pub const STATUS_HEADER: f32 = 64.0;
 pub const DRAWER_TABS: f32 = 34.0;
@@ -296,7 +290,7 @@ fn visuals(theme: Theme) -> egui::Visuals {
     v.override_text_color = None;
     v.weak_text_color = Some(t.text_secondary);
     v.hyperlink_color = t.accent_fg;
-    v.warn_fg_color = t.needs_you.fg;
+    v.warn_fg_color = t.running.fg;
     v.error_fg_color = t.error.fg;
     v.window_stroke = Stroke::new(1.0, t.border_hairline);
     v.window_corner_radius = CornerRadius::same(RADIUS_DIALOG);
@@ -383,4 +377,39 @@ pub fn chip_frame(c: &StatusColors) -> egui::Frame {
         .stroke(Stroke::new(1.0, c.border))
         .corner_radius(CornerRadius::same(255))
         .inner_margin(Margin::symmetric(S2 as i8, S1 as i8 / 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_colours_are_the_kits_with_the_kits_names() {
+        for (dark, t) in [(false, tokens(Theme::Light)), (true, tokens(Theme::Dark))] {
+            let k = kit::tokens(dark);
+            assert_eq!(t.needs_you, k.status(kit::Status::NeedsYou));
+            assert_eq!(t.waiting, k.status(kit::Status::Waiting));
+            assert_eq!(t.usage, k.status(kit::Status::Usage));
+            assert_eq!(t.ok, k.status(kit::Status::Ok));
+            assert_eq!(t.error, k.status(kit::Status::Error));
+            assert_eq!(t.running, k.status(kit::Status::Running));
+            // HS-10: needs you is red like error; running is the yellow (amber in dark).
+            assert_eq!(t.needs_you.solid, t.error.solid);
+            assert_ne!(t.running.solid, t.error.solid);
+            assert_eq!(t.surface_app, k.surface_app);
+            assert_eq!(t.primary, k.primary);
+        }
+    }
+
+    #[test]
+    fn displayed_status_colours_did_not_change() {
+        // The values the app showed before the kit became the source (hex of the solid colours).
+        let l = tokens(Theme::Light);
+        assert_eq!(l.running.solid, rgb(0xB45309));
+        assert_eq!(l.error.solid, rgb(0xB3261E));
+        assert_eq!(l.ok.solid, rgb(0x1A7F4B));
+        let d = tokens(Theme::Dark);
+        assert_eq!(d.running.fg, rgb(0xFFC66B));
+        assert_eq!(d.error.solid, rgb(0xE5594B));
+    }
 }

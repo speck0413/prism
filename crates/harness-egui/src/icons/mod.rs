@@ -64,6 +64,12 @@ pub enum Icon {
     Home,
     List,
     Sidebar,
+    /// The one looping mark for "running": three bars (UI-61). Drawn live, not rasterised.
+    Running,
+    Minus,
+    Speed,
+    ArrowUp,
+    ArrowDown,
 }
 
 type Cache = Arc<Mutex<HashMap<(Icon, u32), TextureHandle>>>;
@@ -113,6 +119,9 @@ fn raster(icon: Icon, px: u32) -> egui::ColorImage {
 
 /// Paint `icon` into `rect` in `tint`.
 pub fn paint(ui: &Ui, icon: Icon, rect: Rect, tint: Color32) {
+    if icon == Icon::Running {
+        return paint_running(ui, rect, tint);
+    }
     let ppp = ui.ctx().pixels_per_point();
     let px = (rect.width().min(rect.height()) * ppp).round().max(4.0) as u32;
     let tex = texture(ui.ctx(), icon, px);
@@ -120,6 +129,37 @@ pub fn paint(ui: &Ui, icon: Icon, rect: Rect, tint: Color32) {
     let side = rect.width().min(rect.height());
     let square = Rect::from_center_size(rect.center(), Vec2::splat(side));
     ui.painter().image(tex.id(), square, uv, tint);
+}
+
+/// Three bars that rise and fall in turn (still when motion is reduced).
+fn paint_running(ui: &Ui, rect: Rect, tint: Color32) {
+    let side = rect.width().min(rect.height());
+    let sq = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    let moving = ui.style().animation_time > 0.0;
+    let time = if moving {
+        ui.ctx().input(|i| i.time)
+    } else {
+        0.0
+    };
+    if moving {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(60));
+    }
+    let w = side * 0.2;
+    for k in 0..3 {
+        let phase = time * 4.0 + f64::from(k) * 1.4;
+        let h = if moving {
+            0.35 + 0.55 * ((phase.sin() * 0.5 + 0.5) as f32)
+        } else {
+            [0.8, 0.55, 0.7][k as usize]
+        };
+        let x = sq.min.x + side * (0.12 + 0.32 * k as f32);
+        let bar = Rect::from_min_max(
+            egui::pos2(x, sq.max.y - side * 0.1 - side * 0.8 * h),
+            egui::pos2(x + w, sq.max.y - side * 0.1),
+        );
+        ui.painter().rect_filled(bar, w / 2.0, tint);
+    }
 }
 
 /// An icon of `size` points in the text colour.
@@ -232,6 +272,11 @@ mod tests {
             Icon::Home,
             Icon::List,
             Icon::Sidebar,
+            Icon::Running,
+            Icon::Minus,
+            Icon::Speed,
+            Icon::ArrowUp,
+            Icon::ArrowDown,
         ];
         for i in all {
             let img = raster(i, 32);

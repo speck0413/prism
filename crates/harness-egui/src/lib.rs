@@ -7,6 +7,7 @@ mod commands;
 pub mod fmt;
 pub mod fonts;
 pub mod icons;
+mod markdown;
 pub mod os;
 pub mod persist;
 mod shell;

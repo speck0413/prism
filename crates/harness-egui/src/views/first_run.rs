@@ -44,18 +44,18 @@ impl App {
         let mut cont = false;
         let mut open_page = false;
         let mut send_code = false;
-        let mut terminal = false;
+        let mut copy_link = false;
         let mut cancel = false;
         let mut again = false;
         let url_wait = self.cfg.url_wait;
         let idle = matches!(self.sign_in, SignIn::Idle);
         let done = matches!(self.sign_in, SignIn::Done);
         let mut code = String::new();
-        let mut waiting: Option<(bool, bool, Option<String>, std::time::Duration)> = None;
+        let mut waiting: Option<(bool, Option<String>, std::time::Duration)> = None;
         if let SignIn::Waiting(w) = &mut self.sign_in {
             code = std::mem::take(&mut w.code);
             let has_url = w.login.as_ref().is_some_and(auth::Login::has_url);
-            waiting = Some((has_url, w.terminal, w.notice.clone(), w.started.elapsed()));
+            waiting = Some((has_url, w.notice.clone(), w.started.elapsed()));
         }
         let out = dialog(
             ctx,
@@ -70,27 +70,42 @@ impl App {
                         "Install it from claude.com/claude-code, then come back and check again.",
                     );
                 } else if done {
-                    ui.label(
-                        RichText::new("You're signed in")
-                            .text_style(theme::h3())
-                            .color(t.ok.fg),
-                    );
-                } else if let Some((has_url, term, notice, elapsed)) = &waiting {
+                    ui.horizontal(|ui| {
+                        crate::icons::icon_colored(
+                            ui,
+                            crate::icons::Icon::CheckCircle,
+                            22.0,
+                            t.ok.fg,
+                        );
+                        ui.label(
+                            RichText::new("You're signed in")
+                                .text_style(theme::h3())
+                                .color(t.ok.fg),
+                        );
+                    });
+                } else if let Some((has_url, notice, elapsed)) = &waiting {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new(if *term {
-                                "Finish signing in in the terminal window, then come back here."
-                            } else {
-                                "Finish signing in in your browser, then come back here."
-                            })
+                            RichText::new(
+                                "Finish signing in in your browser, then come back here.",
+                            )
                             .text_style(theme::dense()),
                         );
                     });
-                    if !*term {
+                    {
                         ui.add_space(6.0);
-                        if button_enabled(ui, "Open the sign-in page again", *has_url).clicked() {
-                            open_page = true;
+                        ui.horizontal(|ui| {
+                            if button_enabled(ui, "Open the sign-in page again", *has_url).clicked()
+                            {
+                                open_page = true;
+                            }
+                            if button_enabled(ui, "Copy the sign-in link", *has_url).clicked() {
+                                copy_link = true;
+                            }
+                        });
+                        if !*has_url {
+                            help(ui, "The sign-in page isn't ready yet.");
                         }
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(
@@ -102,7 +117,25 @@ impl App {
                                 ui,
                                 "Only needed if the browser shows you a code to copy back.",
                             );
-                            let r = field(ui, "Sign-in code", &mut code, "");
+                            // The code is a secret: masked, with a show toggle.
+                            let show_id = ui.id().with("show_code");
+                            let mut show =
+                                ui.data(|d| d.get_temp::<bool>(show_id)).unwrap_or(false);
+                            let l = label_text(ui, "Sign-in code");
+                            let r = ui
+                                .horizontal(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut code)
+                                            .password(!show)
+                                            .font(theme::input())
+                                            .margin(egui::Margin::symmetric(8, 6)),
+                                    );
+                                    ui.checkbox(&mut show, "Show");
+                                    r
+                                })
+                                .inner
+                                .labelled_by(l.id);
+                            ui.data_mut(|d| d.insert_temp(show_id, show));
                             let enter =
                                 r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if (button_compact(ui, "Send code", !code.trim().is_empty()).clicked()
@@ -114,9 +147,9 @@ impl App {
                         });
                         if !*has_url && *elapsed >= url_wait {
                             ui.add_space(6.0);
-                            help(ui, "The sign-in page didn't appear. You can sign in using a terminal window instead.");
-                            if button(ui, "Sign in using the terminal").clicked() {
-                                terminal = true;
+                            help(ui, "The sign-in page didn't appear. Try again in a moment.");
+                            if button(ui, "Try again").clicked() {
+                                again = true;
                             }
                         } else if !*has_url {
                             ui.ctx()
@@ -214,8 +247,14 @@ impl App {
                 self.log("sent the pasted code to the sign-in program (not logged)");
             }
         }
-        if terminal {
-            self.sign_in_in_terminal();
+        if copy_link {
+            // The link goes to the clipboard only; it is never logged.
+            if let SignIn::Waiting(w) = &self.sign_in {
+                if let Some(url) = w.login.as_ref().and_then(auth::Login::url) {
+                    ctx.copy_text(url);
+                    self.log("copied the sign-in link");
+                }
+            }
         }
         if cancel {
             self.sign_in = SignIn::Idle;

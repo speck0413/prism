@@ -28,8 +28,11 @@ impl App {
         let ctx = ui.ctx().clone();
         let t = *theme::current(&ctx);
         self.ensure_board();
+        self.ensure_runs();
+        self.ensure_context();
         self.shortcuts(&ctx);
         let stage = self.stage();
+        self.toast_lift = 0.0;
         let phone = class == Width::Phone;
         if phone {
             self.phone_bars(ui, &t);
@@ -41,15 +44,12 @@ impl App {
             if !self.ribbon_collapsed {
                 let short = ctx.content_rect().width() < 820.0;
                 Panel::top("command_row")
-                    .exact_size(if short {
-                        theme::COMMAND_ROW_SHORT
-                    } else {
-                        theme::COMMAND_ROW
-                    })
+                    .exact_size(theme::COMMAND_ROW)
                     .frame(bar(t.surface_app, Margin::symmetric(8, 0)))
                     .show(ui, |ui| self.command_row(ui, &t, short));
             }
-            if self.ws.is_some() {
+            // A tab strip only for opened documents (a task's conversation), never for views.
+            if self.ws.is_some() && !self.open_tabs.is_empty() {
                 Panel::top("main_tabs")
                     .exact_size(theme::FILE_TABS)
                     .frame(bar(t.surface_paper, Margin::symmetric(8, 0)))
@@ -82,6 +82,31 @@ impl App {
                 .frame(bar(t.surface_paper, Margin::ZERO))
                 .show(ui, |ui| self.drawer_ui(ui, &t));
         }
+        if self.ws.is_none() && !phone {
+            // The frame is always whole (HS-02): with nothing open the sidebar says so.
+            Panel::left("sidebar")
+                .exact_size(if class == Width::Wide {
+                    theme::SIDE_PANEL
+                } else {
+                    theme::SIDE_PANEL_NARROW
+                })
+                .frame(bar(t.surface_paper, Margin::symmetric(8, 8)))
+                .show(ui, |ui| {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        icons::icon_colored(ui, Icon::FolderOpen, 24.0, t.text_secondary);
+                        ui.label(
+                            RichText::new("No project open")
+                                .text_style(theme::dense())
+                                .color(t.text_secondary),
+                        );
+                        if button(ui, "Open folder…").clicked() {
+                            self.pick_folder();
+                        }
+                    });
+                });
+        }
         if self.ws.is_some() && !phone {
             Panel::left("sidebar")
                 .exact_size(if class == Width::Wide {
@@ -99,6 +124,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(main_fill))
             .show(ui, |ui| {
+                self.main_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
                 self.main_area(ui, class, stage);
             });
@@ -149,6 +175,11 @@ impl App {
                     self.ribbon_collapsed = false;
                     if *tab == Ribbon::Settings && self.ws.is_some() {
                         self.show_main(Main::Settings);
+                    }
+                    if *tab != Ribbon::Settings && self.main == Main::Settings {
+                        // Leaving the Settings tab leaves the Settings page.
+                        let back = self.last_view;
+                        self.show_main(back);
                     }
                 }
             }
@@ -270,7 +301,7 @@ impl App {
         let name = self
             .ws()
             .map(|w| crate::fmt::folder_name(&w.root))
-            .unwrap_or_else(|| "No folder".to_string());
+            .unwrap_or_else(|| "No project".to_string());
         let font = FontId::new(13.0, crate::fonts::semibold());
         let galley = ui
             .painter()
@@ -367,7 +398,7 @@ impl App {
         let tab = self.ribbon;
         let groups = self.ribbon_groups(tab);
         let mut run: Option<Cmd> = None;
-        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
             ui.add_space(2.0);
             let avail = ui.available_width() - 40.0;
@@ -388,47 +419,21 @@ impl App {
                 if shown.is_empty() {
                     continue;
                 }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for c in &shown {
-                            let labelled = !short && !c.icon_only;
-                            if let Some(cmd) = self.ribbon_command(ui, c, labelled, t) {
-                                run = Some(cmd);
-                            }
-                        }
-                    });
-                    if !short {
-                        ui.add_space(2.0);
-                        let gw: f32 = shown
-                            .iter()
-                            .map(|c| command_width(ui, c, !c.icon_only) + 2.0)
-                            .sum::<f32>();
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(gw.max(40.0), 16.0), Sense::hover());
-                        ui.painter().text(
-                            rect.center_top() + egui::vec2(0.0, 1.0),
-                            Align2::CENTER_TOP,
-                            g.name,
-                            FontId::new(12.0, egui::FontFamily::Proportional),
-                            t.text_secondary,
-                        );
+                for c in &shown {
+                    let labelled = !short && !c.icon_only;
+                    if let Some(cmd) = self.ribbon_command(ui, c, labelled, t) {
+                        run = Some(cmd);
                     }
-                });
+                }
                 if gi + 1 < n_groups {
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 44.0), Sense::hover());
                     ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            rect.min + egui::vec2(0.0, if short { 0.0 } else { 6.0 }),
-                            egui::vec2(1.0, 40.0),
-                        ),
+                        Rect::from_center_size(rect.center(), egui::vec2(1.0, 24.0)),
                         0,
                         t.border_hairline,
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                 }
             }
             if !overflow.is_empty() {
@@ -508,7 +513,7 @@ impl App {
                 );
             }
             if c.badge > 0 {
-                let center = Pos2::new(rect.max.x - 4.0, rect.min.y + 6.0);
+                let center = Pos2::new(x + 6.0 + 9.0, rect.center().y);
                 ui.painter().circle_filled(center, 9.0, t.error.solid);
                 ui.painter().text(
                     center,
@@ -624,17 +629,11 @@ impl App {
     // ---- main-area tabs ----
 
     fn main_tabs(&mut self, ui: &mut Ui, t: &Tokens) {
-        let mut tabs: Vec<(Main, String, bool)> = vec![
-            (Main::Dashboard, "Dashboard".into(), false),
-            (Main::Chat, "Chat".into(), false),
-            (Main::Board, "Board".into(), false),
-            (Main::Runs, "Runs".into(), false),
-        ];
+        // Only opened documents: the views are switched by the ribbon and Ctrl+1 to 4.
+        let mut tabs: Vec<(Main, String, bool)> = Vec::new();
         for m in &self.open_tabs {
-            match m {
-                Main::Task(id) => tabs.push((*m, format!("Task #{id} conversation"), true)),
-                Main::Settings => tabs.push((*m, "Settings".into(), true)),
-                _ => {}
+            if let Main::Task(id) = m {
+                tabs.push((*m, format!("Task #{id} conversation"), true));
             }
         }
         let mut go: Option<Main> = None;
@@ -753,16 +752,22 @@ impl App {
             return;
         };
         if board.cards.is_empty() {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("No tasks yet. Add one from the Tasks tab.")
-                    .size(12.0)
-                    .color(t.text_secondary),
-            );
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                icons::icon_colored(ui, Icon::Board, 24.0, t.text_secondary);
+                ui.label(
+                    RichText::new("No tasks yet")
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
+                if button(ui, "Add task…").clicked() {
+                    self.add_task = Some(String::new());
+                }
+            });
             return;
         }
-        let ids: Vec<String> = board.columns.iter().map(|c| c.id.clone()).collect();
-        let titles = status::column_titles(&ids);
+        let titles = status::board_titles(&board);
         let mut pick: Option<u32> = None;
         for (col, title) in board.columns.iter().zip(titles) {
             let cards: Vec<_> = board.cards.iter().filter(|c| c.state == col.id).collect();
@@ -912,10 +917,18 @@ impl App {
             && self.stage() == Stage::Main
             && (self.chat.is_busy()
                 || self.needs_you_count() > 0
+                || self.all_done()
                 || self
                     .board
                     .data()
                     .is_some_and(|b| b.cards.iter().any(|c| c.status == Status::InProgress)))
+    }
+
+    /// Every task is done (there is at least one).
+    fn all_done(&self) -> bool {
+        self.board
+            .data()
+            .is_some_and(|b| !b.cards.is_empty() && b.cards.iter().all(|c| c.state == "done"))
     }
 
     fn status_header(&mut self, ui: &mut Ui, t: &Tokens) {
@@ -932,8 +945,11 @@ impl App {
             ),
             None => (0, 0, 0.0, None),
         };
-        let spent = spent + self.chat.cost();
+        // One source for money: the Runs list, the same data the Runs panel totals.
+        let _ = spent;
+        let spent = self.spent();
         let busy = self.chat.is_busy();
+        let finished = self.all_done() && needs == 0 && !busy && active.is_none();
         let (sc, icon, word, sub) = if needs > 0 {
             (
                 t.error,
@@ -946,15 +962,22 @@ impl App {
             )
         } else if busy {
             (
-                t.needs_you,
-                Icon::Schedule,
+                t.running,
+                Icon::Running,
                 "Working",
                 "Claude is answering your message".to_string(),
             )
+        } else if finished {
+            (
+                t.ok,
+                Icon::CheckCircle,
+                "Finished",
+                format!("All {total} tasks are done"),
+            )
         } else if let Some(c) = &active {
             (
-                t.needs_you,
-                Icon::Schedule,
+                t.running,
+                Icon::Running,
                 "Working",
                 format!("#{} {} · {}", c.id, c.title, status::card_word(c)),
             )
@@ -1068,6 +1091,9 @@ impl App {
                 if busy && button(ui, "Stop").clicked() {
                     stop = true;
                 }
+                if finished && primary_button(ui, "Add task…").clicked() {
+                    run = Some(Cmd::AddTask);
+                }
             });
         });
         if stop {
@@ -1096,7 +1122,7 @@ impl App {
         {
             let ui = &mut tabs_ui;
             for (d, label, icon) in [
-                (Drawer::Context, "Context use", Icon::Memory),
+                (Drawer::Context, "Context use", Icon::Speed),
                 (Drawer::Logs, "Logs", Icon::Terminal),
                 (Drawer::History, "History", Icon::History),
             ] {
@@ -1209,7 +1235,7 @@ impl App {
                     let (word, colour) = if line.starts_with("problem") || line.contains("failed") {
                         ("error", t.error.fg)
                     } else if line.starts_with("warning") || line.starts_with("could not") {
-                        ("warn", t.needs_you.fg)
+                        ("warn", t.running.fg)
                     } else {
                         ("info", t.text_secondary)
                     };
@@ -1292,15 +1318,15 @@ impl App {
                 {
                     run = Some(Cmd::Panel(Drawer::Logs));
                 }
-                let cost = crate::fmt::usd(self.chat.cost());
+                // The same numbers as the Runs and Context panels, from the same data.
+                let cost = crate::fmt::usd(self.spent());
                 bar_item(ui, Icon::Cost, &cost, t.text_secondary, t, false)
-                    .on_hover_text("Cost of this chat");
+                    .on_hover_text("Spent in this project");
                 let ctx_text = self
-                    .chat
                     .context_percent()
                     .map_or("–".to_string(), |p| format!("{p:.0}%"));
                 let pressed = self.drawer == Some(Drawer::Context);
-                if bar_item(ui, Icon::Memory, &ctx_text, t.text_secondary, t, pressed)
+                if bar_item(ui, Icon::Speed, &ctx_text, t.text_secondary, t, pressed)
                     .on_hover_text("How full Claude's memory is")
                     .clicked()
                 {
@@ -1421,7 +1447,7 @@ impl App {
 
     fn main_area(&mut self, ui: &mut Ui, class: Width, stage: Stage) {
         let t = *theme::current(ui.ctx());
-        let pad = if class == Width::Phone { 12 } else { 16 };
+        let pad = 16;
         if self.ws.is_none() {
             Frame::new()
                 .inner_margin(Margin::symmetric(pad, 12))
@@ -1464,10 +1490,12 @@ impl App {
                 self.chat_view(ui, class);
             }
             Main::Board => {
-                Frame::new().inner_margin(Margin::same(12)).show(ui, |ui| {
-                    self.banner_ui(ui);
-                    self.board_view(ui, class);
-                });
+                Frame::new()
+                    .inner_margin(Margin::same(if class == Width::Phone { 16 } else { 12 }))
+                    .show(ui, |ui| {
+                        self.banner_ui(ui);
+                        self.board_view(ui, class);
+                    });
             }
             Main::Runs => {
                 Frame::new()
@@ -1564,7 +1592,7 @@ impl App {
                 ctx,
                 "forget_dialog",
                 420.0,
-                "Forget this workspace?",
+                "Forget this project?",
                 |ui| {
                     help(
                         ui,
@@ -1731,6 +1759,9 @@ fn command_width(ui: &Ui, c: &Spec, labelled: bool) -> f32 {
     }
     if c.menu {
         w += 18.0;
+    }
+    if c.badge > 0 {
+        w += 24.0;
     }
     w
 }

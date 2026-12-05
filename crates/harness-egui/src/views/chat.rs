@@ -23,8 +23,11 @@ pub(crate) enum Item {
         text: String,
         when: String,
     },
-    /// "10 in · 5 out tokens · $0.01", after an answer.
-    Cost(String),
+    /// After an answer: the cost, and the token counts for its tooltip.
+    Cost {
+        cost: String,
+        detail: String,
+    },
     Tool {
         id: String,
         name: String,
@@ -96,8 +99,9 @@ impl ChatState {
         matches!(self.conn, Conn::Ready(_))
     }
 
-    pub fn status_text(&self, tips: usize, show_models: bool) -> String {
-        let mut parts = vec![if !show_models {
+    /// The model part of the status line.
+    pub fn model_text(&self, show_models: bool) -> String {
+        if !show_models {
             "Model: Auto".to_string()
         } else if self.routing {
             "Model: Auto (the router picks)".to_string()
@@ -105,30 +109,11 @@ impl ChatState {
             "Model: not started yet".to_string()
         } else {
             format!("Model: {}", self.model)
-        }];
-        parts.push(match (self.context_tokens, self.limit) {
-            (Some(t), Some(l)) if l > 0 => format!(
-                "Context {} ({} / {})",
-                fmt::percent(t as f64 / l as f64 * 100.0),
-                fmt::thousands(t),
-                fmt::thousands(l)
-            ),
-            (Some(t), _) => format!("Context {} tokens", fmt::thousands(t)),
-            _ => "Context: –".to_string(),
-        });
-        parts.push(format!("Session cost {}", fmt::usd(self.cost)));
-        if tips > 0 {
-            parts.push(format!("{tips} tip{}", if tips == 1 { "" } else { "s" }));
         }
-        parts.join(" · ")
     }
 
     pub fn is_busy(&self) -> bool {
         self.busy
-    }
-
-    pub fn cost(&self) -> f64 {
-        self.cost
     }
 
     /// How full the context is, in percent, when both numbers are known.
@@ -286,6 +271,8 @@ impl App {
                     {
                         if *tid == id {
                             *result = Some((is_error, preview, chars));
+                            // A finished tool row closes.
+                            c.open_tools.remove(&id);
                             break;
                         }
                     }
@@ -297,13 +284,22 @@ impl App {
             }
             Event::Done(d) => {
                 c.busy = false;
+                // A tool call still open when the turn ends is finished.
+                for it in &mut c.items {
+                    if let Item::Tool { result, .. } = it {
+                        result.get_or_insert((false, String::new(), 0));
+                    }
+                }
+                c.open_tools.clear();
                 if d.usage.input_tokens + d.usage.output_tokens > 0 {
-                    c.items.push(Item::Cost(format!(
-                        "{} in · {} out tokens · {}",
-                        fmt::thousands(d.usage.input_tokens),
-                        fmt::thousands(d.usage.output_tokens),
-                        fmt::usd(d.cost_usd)
-                    )));
+                    c.items.push(Item::Cost {
+                        cost: fmt::usd(d.cost_usd),
+                        detail: format!(
+                            "{} in · {} out tokens",
+                            fmt::thousands(d.usage.input_tokens),
+                            fmt::thousands(d.usage.output_tokens)
+                        ),
+                    });
                 }
                 for it in &mut c.items {
                     if let Item::User { queued, .. } = it {
@@ -451,8 +447,9 @@ impl App {
                 .unwrap_or_else(|_| "sonnet".into());
             (planner, Vec::new())
         });
+        // The router's notes are machinery: they go to the Logs panel, never into the chat.
         for n in notes {
-            self.chat.notice(n, false);
+            self.log(format!("router: {n}"));
         }
         self.chat.model_override = Some(family);
         self.chat.routing = false;
@@ -626,7 +623,7 @@ impl App {
     pub(crate) fn chat_view(&mut self, ui: &mut Ui, class: Width) {
         self.ensure_chat();
         let t = *theme::current(ui.ctx());
-        egui::Panel::bottom("chat_input")
+        let composer = egui::Panel::bottom("chat_input")
             .frame(
                 egui::Frame::new()
                     .fill(t.surface_paper)
@@ -634,15 +631,16 @@ impl App {
             )
             .show_separator_line(true)
             .show(ui, |ui| self.chat_input(ui, class));
+        self.toast_lift = composer.response.rect.height();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
             .show(ui, |ui| {
                 self.banner_ui(ui);
-                if let Some(items) = self.chat.reload_hint.clone() {
+                if self.chat.reload_hint.is_some() {
                     theme_banner(
                         ui,
                         &t,
-                        &format!("Your settings changed on disk ({}).", items.join(", ")),
+                        "Your settings were changed outside Harness.",
                         |ui| {
                             if button_compact(ui, "Reload everything", true).clicked() {
                                 self.chat.reload_hint = None;
@@ -661,16 +659,26 @@ impl App {
                         ui.set_max_width(theme::READING_WIDTH);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if self.chat.items.is_empty() {
-                            help(
+                            ui.add_space(ui.available_height() * 0.25);
+                            empty_state(
                                 ui,
-                                "Ask Claude about this project. Type below and press Enter.",
+                                Icon::Chat,
+                                "Ask Claude about this project",
+                                "Type below and press Enter.",
+                                None,
                             );
                         }
                         let mut toggle: Option<String> = None;
+                        let mut link: Option<String> = None;
                         for (i, item) in self.chat.items.iter().enumerate() {
-                            if let Some(id) = chat_item(ui, i, item, &t, &self.chat.open_tools) {
+                            if let Some(id) =
+                                chat_item(ui, i, item, &t, &self.chat.open_tools, &mut link)
+                            {
                                 toggle = Some(id);
                             }
+                        }
+                        if let Some(url) = link {
+                            (self.cfg.open_url)(&url);
                         }
                         if let Some(id) = toggle {
                             if !self.chat.open_tools.remove(&id) {
@@ -765,7 +773,11 @@ impl App {
             ui,
             Icon::Send,
             Rect::from_center_size(btn.center(), Vec2::splat(18.0)),
-            t.primary_contrast,
+            if can {
+                t.primary_contrast
+            } else {
+                t.text_secondary
+            },
         );
         br.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, can, "Send"));
         let br = br.on_hover_text("Send (Enter)");
@@ -776,7 +788,10 @@ impl App {
             self.submit_chat();
         }
         if self.chat.busy {
-            help(ui, "Sent now, read at the next step.");
+            help(
+                ui,
+                "Claude is working. What you send is read at the next step.",
+            );
         } else if !phone {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
@@ -933,9 +948,9 @@ fn insert_newline(ctx: &egui::Context, id: egui::Id, text: &mut String) {
 }
 
 fn theme_banner(ui: &mut Ui, t: &theme::Tokens, text: &str, buttons: impl FnOnce(&mut Ui)) {
-    crate::app::theme_frame(&t.needs_you).show(ui, |ui| {
+    crate::app::theme_frame(&t.running).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(text).color(t.needs_you.fg));
+            ui.label(RichText::new(text).color(t.running.fg));
             buttons(ui);
         });
     });
@@ -957,6 +972,7 @@ fn chat_item(
     item: &Item,
     t: &Tokens,
     open: &HashSet<String>,
+    link: &mut Option<String>,
 ) -> Option<String> {
     let _ = i;
     match item {
@@ -987,7 +1003,7 @@ fn chat_item(
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Queued – will be read at the next step")
+                        RichText::new("Queued – read at the next step")
                             .size(12.0)
                             .color(t.text_secondary),
                     );
@@ -1019,22 +1035,24 @@ fn chat_item(
                 );
                 ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(RichText::new(text.as_str()).text_style(theme::dense()))
-                        .wrap(),
-                );
+                ui.vertical(|ui| {
+                    if let Some(url) = crate::markdown::show(ui, text, t) {
+                        *link = Some(url);
+                    }
+                });
             });
             ui.add_space(6.0);
             None
         }
-        Item::Cost(text) => {
+        Item::Cost { cost, detail } => {
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), 18.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    ui.label(RichText::new(text).size(12.0).color(t.text_secondary));
+                    ui.label(RichText::new(cost).size(12.0).color(t.text_secondary))
+                        .on_hover_text(detail.as_str());
                 },
             );
             ui.add_space(4.0);
@@ -1073,7 +1091,7 @@ fn chat_item(
             );
             x += 22.0;
             let g = ui.painter().layout_no_wrap(
-                name.clone(),
+                tool_label(name).to_string(),
                 egui::FontId::new(12.0, crate::fonts::semibold()),
                 t.text_primary,
             );
@@ -1086,7 +1104,7 @@ fn chat_item(
             x += gw + 8.0;
             // Status at the right.
             let (word, col, icon) = match result {
-                None => ("Running", t.needs_you.fg, Icon::Schedule),
+                None => ("Running", t.running.fg, Icon::Running),
                 Some((true, ..)) => ("Failed", t.error.fg, Icon::Error),
                 Some(_) => ("Done", t.ok.fg, Icon::CheckCircle),
             };
@@ -1110,21 +1128,8 @@ fn chat_item(
                 ),
                 col,
             );
-            let room = (rect.max.x - 8.0 - sw - 26.0 - x).max(20.0);
-            let sg = text_rows(
-                ui,
-                &summary,
-                egui::FontId::new(12.0, egui::FontFamily::Monospace),
-                t.text_secondary,
-                room,
-                1,
-            );
-            ui.painter().galley(
-                Pos2::new(x, rect.center().y - sg.size().y / 2.0),
-                sg,
-                t.text_secondary,
-            );
-            let label = format!("{name}: {summary}");
+            let _ = x;
+            let label = format!("{}: {summary}", tool_label(name));
             r.widget_info(move || {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
             });
@@ -1138,9 +1143,15 @@ fn chat_item(
                         egui::ScrollArea::vertical()
                             .max_height(240.0)
                             .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Command")
+                                        .size(12.0)
+                                        .family(crate::fonts::semibold())
+                                        .color(t.text_secondary),
+                                );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(fmt::clip(input, 600))
+                                        RichText::new(&summary)
                                             .text_style(egui::TextStyle::Monospace),
                                     )
                                     .wrap(),
@@ -1199,6 +1210,19 @@ fn chat_item(
             ui.add_space(4.0);
             None
         }
+    }
+}
+
+/// What a tool call is called for people ("Bash" is a machine word).
+fn tool_label(name: &str) -> &str {
+    match name {
+        "Bash" => "Ran a command",
+        "Read" => "Read a file",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "Changed a file",
+        "Grep" | "Glob" => "Searched the project",
+        "WebSearch" | "WebFetch" => "Looked something up",
+        "Task" | "Agent" => "Asked a helper",
+        other => other,
     }
 }
 

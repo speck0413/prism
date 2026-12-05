@@ -60,13 +60,13 @@ impl Section {
     }
     pub fn icon(self) -> Icon {
         match self {
-            Section::Memory => Icon::Memory,
+            Section::Memory => Icon::File,
             Section::Mcp => Icon::Dns,
             Section::Subagents => Icon::Robot,
             Section::Skills => Icon::Lightbulb,
             Section::Extensions => Icon::Extension,
             Section::Workflows => Icon::Workflow,
-            Section::Models => Icon::Cloud,
+            Section::Models => Icon::Memory,
             Section::Options => Icon::Settings,
         }
     }
@@ -142,6 +142,8 @@ struct SetupData {
 pub struct SetupState {
     pub(crate) dirty: bool,
     pub(crate) section: Section,
+    /// The Settings search box (UX-08).
+    pub(crate) query: String,
     pub(crate) saved_at: Option<std::time::Instant>,
     data: Option<SetupData>,
     families: Vec<FamilyRow>,
@@ -295,11 +297,14 @@ impl App {
                     ));
                 }
                 let n = rep.changes.len();
-                self.toast(match n {
-                    0 => "Everything is up to date".to_string(),
-                    1 => "Reloaded: 1 thing changed".to_string(),
-                    n => format!("Reloaded: {n} things changed"),
-                });
+                // Never a success toast beside an error for the same action (UX-30).
+                if rep.warnings.is_empty() {
+                    self.toast(match n {
+                        0 => "Everything is up to date".to_string(),
+                        1 => "Reloaded: 1 thing changed".to_string(),
+                        n => format!("Reloaded: {n} things changed"),
+                    });
+                }
                 if rep.restart {
                     self.log(format!(
                         "restarting the assistant: {} changed",
@@ -346,7 +351,7 @@ impl App {
         let t = *theme::current(ui.ctx());
         let phone = class == Width::Phone;
         let sections = Section::all(self.show_models);
-        if !sections.contains(&self.setup.section) {
+        if !Section::all(self.show_models).contains(&self.setup.section) {
             self.setup.section = Section::Options;
         }
         let mut close = false;
@@ -358,7 +363,11 @@ impl App {
                     egui::vec2(ui.available_width(), 40.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        heading(ui, "Settings");
+                        // One caption-sized title row: no big heading over the page (HS-01).
+                        ui.label(
+                            RichText::new(format!("Settings · {}", self.setup.section.name()))
+                                .text_style(theme::title()),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if button_compact(ui, "Close", true).clicked() {
                                 close = true;
@@ -404,8 +413,78 @@ impl App {
         let workflows = d.workflows.clone();
         let exts = d.exts.clone();
         let default_model = d.default_model.clone();
+        // The search box filters categories and rows live (UX-08).
+        let q = self.setup.query.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        let (memory, mcp_list, agent_list, skill_list, workflows, exts) = if q.is_empty() {
+            (memory, mcp_list, agent_list, skill_list, workflows, exts)
+        } else {
+            let all = |s: Section| has(s.name()) || has(s.about());
+            let keep2 = |v: Vec<(String, String)>, s: Section| -> Vec<(String, String)> {
+                if all(s) {
+                    v
+                } else {
+                    v.into_iter().filter(|(a, b)| has(a) || has(b)).collect()
+                }
+            };
+            (
+                if all(Section::Memory) {
+                    memory
+                } else {
+                    memory.into_iter().filter(|m| has(m)).collect()
+                },
+                keep2(mcp_list, Section::Mcp),
+                keep2(agent_list, Section::Subagents),
+                keep2(skill_list, Section::Skills),
+                if all(Section::Workflows) {
+                    workflows
+                } else {
+                    workflows.into_iter().filter(|w| has(w)).collect()
+                },
+                if all(Section::Extensions) {
+                    exts
+                } else {
+                    exts.into_iter().filter(|(n, _)| has(n)).collect()
+                },
+            )
+        };
+        let sections: Vec<Section> = sections
+            .into_iter()
+            .filter(|s| {
+                q.is_empty()
+                    || has(s.name())
+                    || has(s.about())
+                    || match s {
+                        Section::Memory => !memory.is_empty(),
+                        Section::Mcp => !mcp_list.is_empty(),
+                        Section::Subagents => !agent_list.is_empty(),
+                        Section::Skills => !skill_list.is_empty(),
+                        Section::Extensions => !exts.is_empty(),
+                        Section::Workflows => !workflows.is_empty(),
+                        Section::Models => {
+                            has("model") || has("haiku") || has("sonnet") || has("opus")
+                        }
+                        Section::Options => [
+                            "theme",
+                            "dark",
+                            "light",
+                            "text size",
+                            "zoom",
+                            "motion",
+                            "advanced",
+                        ]
+                        .iter()
+                        .any(|k| k.contains(q.as_str())),
+                    }
+            })
+            .collect();
+        if !sections.is_empty() && !sections.contains(&self.setup.section) {
+            self.setup.section = sections[0];
+        }
         if phone {
             ui.add_space(6.0);
+            let r = text_field(ui, &mut self.setup.query, "Search settings");
+            accessible_name(ui.ctx(), &r, "Search settings");
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for s in &sections {
@@ -425,7 +504,13 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(8, 8)),
                 )
                 .show(ui, |ui| {
+                    let r = text_field(ui, &mut self.setup.query, "Search settings");
+                    accessible_name(ui.ctx(), &r, "Search settings");
+                    ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    if sections.is_empty() {
+                        help(ui, "No setting matches.");
+                    }
                     for s in &sections {
                         let on = self.setup.section == *s;
                         if nav_row(ui, *s, on, &t).clicked() {
@@ -444,7 +529,6 @@ impl App {
                         ui.set_max_width(720.0);
                         ui.spacing_mut().item_spacing.y = 8.0;
                         self.banner_ui(ui);
-                        ui.label(RichText::new(cur.name()).text_style(theme::h2()));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(cur.about())
@@ -697,8 +781,8 @@ impl App {
     fn extensions_section(&mut self, ui: &mut Ui, exts: &[(String, bool)], t: &Tokens) {
         section(ui, "Your extensions", |ui| {
             if !exts.is_empty() {
-                crate::app::theme_frame(&t.needs_you).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new("Extensions are code that runs with your rights on this computer. Only trust ones you wrote or have read.").text_style(theme::dense()).color(t.needs_you.fg)).wrap());
+                crate::app::theme_frame(&t.running).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new("Extensions are code that runs with your rights on this computer. Only trust ones you wrote or have read.").text_style(theme::dense()).color(t.running.fg)).wrap());
                 });
             } else {
                 help(ui, "No extensions yet.");
@@ -713,7 +797,7 @@ impl App {
                         if *trusted {
                             chip(ui, "Trusted", &t.ok);
                         } else {
-                            chip(ui, "Not trusted yet", &t.needs_you);
+                            chip(ui, "Not trusted yet", &t.running);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             remove = named(

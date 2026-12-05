@@ -147,18 +147,23 @@ impl App {
         let have_ws = self.ws.is_some();
         // Header row.
         ui.horizontal(|ui| {
-            heading(ui, "Your workspaces");
+            // One heading per screen: on a phone the app bar already says "Dashboard".
+            if !phone {
+                heading(ui, "Projects");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if have_ws && !phone && primary_button(ui, "New chat").clicked() {
                     self.run_cmd(crate::commands::Cmd::NewChat);
                 }
                 if !phone {
                     button_enabled(ui, "Connect to a computer…", false).on_disabled_hover_text(
-                        "Remote workspaces appear here once another computer registers them. Connecting from this window is not available yet.",
+                        "Remote projects appear here once another computer registers them. Connecting from this window is not available yet.",
                     );
-                    if button(ui, "Open a folder…").clicked() {
-                        self.pick_folder();
-                    }
+                    ui.label(
+                        RichText::new("Not available yet")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
                 }
             });
         });
@@ -191,13 +196,22 @@ impl App {
             ui.spacing_mut().item_spacing.x = 8.0;
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.dash.query)
-                    .hint_text("Search workspaces")
+                    .hint_text("Search projects")
                     .font(theme::input())
                     .margin(egui::Margin::symmetric(8, 6))
                     .min_size(egui::vec2(0.0, 32.0))
                     .desired_width(if phone { ui.available_width() } else { 260.0 }),
             );
-            accessible_name(ui.ctx(), &r, "Search workspaces");
+            accessible_name(ui.ctx(), &r, "Search projects");
+            if !self.dash.query.trim().is_empty() {
+                let shown = self.dash.visible().len();
+                let all = self.dash.list.as_ref().map_or(0, Vec::len);
+                ui.label(
+                    RichText::new(format!("{shown} of {all}"))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            }
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -217,7 +231,7 @@ impl App {
             let w = if phone {
                 ui.available_width()
             } else {
-                ui.available_width() - 160.0
+                ui.available_width() - 240.0
             };
             egui::ScrollArea::horizontal()
                 .id_salt("chips")
@@ -233,23 +247,21 @@ impl App {
                 Source::Local => "Local only",
                 Source::Remote => "Remote only",
             };
-            let r = if phone {
-                ui.allocate_response(egui::Vec2::ZERO, Sense::hover())
-            } else {
-                named(button_compact(ui, label, true), "Source filter")
-            };
-            egui::Popup::menu(&r).show(|ui| {
-                for (s, l) in [
-                    (Source::Both, "Local and remote"),
-                    (Source::Local, "Local only"),
-                    (Source::Remote, "Remote only"),
-                ] {
-                    if menu_item(ui, None, l, true).clicked() {
-                        self.dash.source = s;
-                        ui.close();
-                    }
-                }
-            });
+            if !phone {
+                // A dropdown with a chevron, not a button: it is a filter.
+                let cb = egui::ComboBox::from_id_salt("source_filter")
+                    .selected_text(format!("Where: {label}"))
+                    .show_ui(ui, |ui| {
+                        for (s, l) in [
+                            (Source::Both, "Local and remote"),
+                            (Source::Local, "Local only"),
+                            (Source::Remote, "Remote only"),
+                        ] {
+                            ui.selectable_value(&mut self.dash.source, s, l);
+                        }
+                    });
+                named(cb.response, "Source filter");
+            }
         });
         ui.add_space(4.0);
         let visible: Vec<Summary> = self.dash.visible().into_iter().cloned().collect();
@@ -261,7 +273,7 @@ impl App {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("No workspaces match. Change the search or the filter.")
+                    RichText::new("No projects match. Change the search or the filter.")
                         .size(13.0)
                         .color(t.text_secondary),
                 );
@@ -350,7 +362,7 @@ impl App {
 
     fn open_summary(&mut self, s: &Summary) {
         if s.host.is_some() {
-            self.toast("Remote workspaces can't be opened in this window yet. Open it with harness on that computer.");
+            self.toast("Remote projects can't be opened in this window yet.");
             return;
         }
         let p = std::path::PathBuf::from(&s.path);
@@ -392,7 +404,12 @@ fn workspace_card(
 ) -> Option<Pick> {
     let needs = s.state == State::NeedsYou;
     let sc = state_colors(t, s);
-    let height = 200.0;
+    // The context row appears once it has been measured (an empty bar says nothing).
+    let height = if s.context_pct.is_some() {
+        200.0
+    } else {
+        178.0
+    };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let hover = resp.hovered();
     let p = ui.painter();
@@ -497,7 +514,7 @@ fn workspace_card(
             }
         }
     };
-    let hg = middle_ellipsis(ui, &host, right - left);
+    let hg = middle_ellipsis(ui, &host, right - left - 8.0);
     ui.painter()
         .galley(Pos2::new(left, y), hg, t.text_secondary);
     y += 20.0;
@@ -544,7 +561,12 @@ fn workspace_card(
     y += 22.0;
     // Now line.
     let now_text = match (&s.task, s.state) {
-        (Some(task), _) => format!("#{} {} · {}", task.id, task.title, task.step.to_lowercase()),
+        (Some(task), _) => format!(
+            "#{} {} · {}",
+            task.id,
+            task.title,
+            harness_core::words::step(&task.step).to_lowercase()
+        ),
         (None, State::Unknown | State::NeedsYou) if s.detail.is_some() => {
             crate::fmt::clip(s.detail.as_deref().unwrap_or(""), 80)
         }
@@ -584,30 +606,24 @@ fn workspace_card(
         t,
     );
     y += 14.0;
-    // Context.
-    let (ctx_text, ctx_frac, ctx_col) = match s.context_pct {
-        Some(p) => (
+    // Context, only once it has been measured.
+    if let Some(p) = s.context_pct {
+        ui.painter().text(
+            Pos2::new(left, y),
+            Align2::LEFT_TOP,
             format!("Context {p}%"),
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            t.text_secondary,
+        );
+        y += 17.0;
+        bar_at(
+            ui,
+            Rect::from_min_size(Pos2::new(left, y), egui::vec2(right - left, 4.0)),
             f32::from(p) / 100.0,
             context_colour(t, f64::from(p)),
-        ),
-        None => ("Context –".to_string(), 0.0, t.ok.solid),
-    };
-    ui.painter().text(
-        Pos2::new(left, y),
-        Align2::LEFT_TOP,
-        ctx_text,
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        t.text_secondary,
-    );
-    y += 17.0;
-    bar_at(
-        ui,
-        Rect::from_min_size(Pos2::new(left, y), egui::vec2(right - left, 4.0)),
-        ctx_frac,
-        ctx_col,
-        t,
-    );
+            t,
+        );
+    }
     // Footer.
     let fy = rect.max.y - 12.0;
     ui.painter().text(
@@ -623,17 +639,42 @@ fn workspace_card(
         .and_then(crate::fmt::unix_from_iso)
         .map_or_else(
             || {
-                if s.last_opened > 0 {
+                if crate::fmt::is_real_time(s.last_opened) {
                     format!("opened {}", crate::fmt::ago(now, s.last_opened))
                 } else {
-                    String::new()
+                    "—".to_string()
                 }
             },
             |u| crate::fmt::ago(now, u),
         );
+    // A quiet "Open" at the bottom right; the whole card opens too.
+    let og = ui.painter().layout_no_wrap(
+        "Open".to_string(),
+        FontId::new(12.0, crate::fonts::semibold()),
+        t.accent_fg,
+    );
+    let open_rect = Rect::from_min_size(
+        Pos2::new(right - og.size().x - 16.0, fy - 22.0),
+        egui::vec2(og.size().x + 16.0, 22.0),
+    );
+    ui.painter().rect(
+        open_rect,
+        4,
+        Color32::TRANSPARENT,
+        Stroke::new(1.0, t.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            open_rect.min.x + 8.0,
+            open_rect.center().y - og.size().y / 2.0,
+        ),
+        og,
+        t.accent_fg,
+    );
     ui.painter().text(
-        Pos2::new(right, fy),
-        Align2::RIGHT_BOTTOM,
+        Pos2::new(left + 78.0, fy),
+        Align2::LEFT_BOTTOM,
         when,
         FontId::new(12.0, egui::FontFamily::Proportional),
         t.text_secondary,
@@ -672,13 +713,19 @@ fn workspace_card(
             ui.close();
         }
     });
-    let cname = format!("Open workspace {}, {}", s.name, word);
+    let cname = format!("Open project {}, {}", s.name, word);
     resp.widget_info(move || {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cname.clone())
     });
     if pick.is_none() && resp.clicked() && !mr.hovered() {
         pick = Some(Pick::Open(s.clone()));
     }
+    // The full path on hover; the card shows it cut in the middle.
+    let _ = resp.on_hover_text(if s.path.is_empty() {
+        s.name.as_str()
+    } else {
+        s.path.as_str()
+    });
     pick
 }
 
@@ -697,7 +744,7 @@ fn bar_at(ui: &Ui, rect: Rect, frac: f32, fill: Color32, t: &Tokens) {
 
 /// `host:/very/long/…/path` cut in the middle so both ends show.
 fn middle_ellipsis(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
-    let font = FontId::new(12.0, egui::FontFamily::Monospace);
+    let font = FontId::new(12.0, egui::FontFamily::Proportional);
     let col = theme::current(ui.ctx()).text_secondary;
     let fits = |s: &str| {
         ui.painter()

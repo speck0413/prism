@@ -97,7 +97,7 @@ fn edge_colour(t: &Tokens, c: &Card) -> Color32 {
     match c.status {
         Status::Done => t.ok.solid,
         Status::InProgress if c.waiting_for_human => t.error.solid,
-        Status::InProgress => t.needs_you.solid,
+        Status::InProgress => t.running.solid,
         Status::Failed => t.error.solid,
         Status::Queued => t.border_strong,
     }
@@ -215,8 +215,7 @@ impl App {
         let mut select: Option<u32> = None;
         let phone = class == Width::Phone;
         let show_models = self.show_models;
-        let ids: Vec<String> = board.columns.iter().map(|c| c.id.clone()).collect();
-        let titles = status::column_titles(&ids);
+        let titles = status::board_titles(&board);
         let counts: Vec<usize> = board
             .columns
             .iter()
@@ -227,15 +226,17 @@ impl App {
         let gap = 6.0;
         let avail = ui.available_width() - 14.0;
         let col_w = if phone {
-            (avail - 8.0).max(240.0)
+            // 16 px gutters on both sides of a phone column.
+            (avail + 14.0 - 6.0).max(240.0)
         } else {
             ((avail
                 - collapsed as f32 * (COLLAPSED_W + gap)
                 - (expanded as f32 - 1.0).max(0.0) * gap)
                 / expanded as f32)
-                .clamp(MIN_COL_W, 380.0)
+                .max(MIN_COL_W)
         };
         let selected = self.board.selected;
+        let full_h = (ui.available_height() - 4.0).max(200.0);
         let reduced = self.reduced_motion();
         let motion = if reduced { 0.0 } else { 0.2 };
         egui::ScrollArea::both()
@@ -247,13 +248,7 @@ impl App {
                     for ((col, title), n) in board.columns.iter().zip(&titles).zip(&counts) {
                         let human = col.kind == "human";
                         if *n == 0 && !phone {
-                            collapsed_column(
-                                ui,
-                                title,
-                                human,
-                                &t,
-                                ui.available_height().max(200.0),
-                            );
+                            collapsed_column(ui, title, human, &t, full_h);
                             continue;
                         }
                         if *n == 0 {
@@ -268,7 +263,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
                                     ui.set_width(col_w - 8.0);
-                                    ui.set_min_height(120.0);
+                                    ui.set_min_height(full_h - 8.0);
                                     ui.spacing_mut().item_spacing.y = 4.0;
                                     let (hr, _) = ui.allocate_exact_size(
                                         egui::vec2(col_w - 8.0, 22.0),
@@ -482,7 +477,12 @@ impl App {
             .as_ref()
             .map(|b| b.columns.iter().map(|c| c.id.clone()).collect())
             .unwrap_or_default();
-        let titles = status::column_titles(&states);
+        let titles = self
+            .board
+            .data
+            .as_ref()
+            .map(status::board_titles)
+            .unwrap_or_default();
         let title_of = |id: &str| {
             states
                 .iter()
@@ -683,7 +683,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if !waiting.is_empty() {
-                            label_text(ui, &format!("Needs you ({})", waiting.len()));
+                            label_text(ui, &format!("Waiting for you ({})", waiting.len()));
                             for c in &waiting {
                                 egui::Frame::new()
                                     .fill(t.error.bg)
@@ -700,20 +700,20 @@ impl App {
                                             .wrap(),
                                         );
                                         help(ui, "Waiting for your approval.");
-                                        ui.horizontal(|ui| {
-                                            if button_compact(
-                                                ui,
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.style_mut().wrap_mode =
+                                                Some(egui::TextWrapMode::Extend);
+                                            if named(
+                                                quiet_button(ui, "Approve"),
                                                 &format!("Approve task {}", c.id),
-                                                true,
                                             )
                                             .clicked()
                                             {
                                                 acts.push(Act::Approve(c.id));
                                             }
-                                            if button_compact(
-                                                ui,
+                                            if named(
+                                                quiet_button(ui, "Reject…"),
                                                 &format!("Reject task {}…", c.id),
-                                                true,
                                             )
                                             .clicked()
                                             {
@@ -726,7 +726,7 @@ impl App {
                         }
                         let Some(c) = &selected else {
                             if waiting.is_empty() {
-                                help(ui, "Nothing needs you right now.");
+                                help(ui, "Nothing is waiting for you right now.");
                             }
                             return;
                         };
@@ -742,35 +742,56 @@ impl App {
                             &sc,
                         );
                         ui.add_space(4.0);
-                        kv(ui, "Step", &harness_core::board::stage_word(&c.state), &t);
-                        kv(ui, "Workflow", &c.workflow, &t);
-                        if c.attempt > 0 {
-                            kv(ui, "Attempt", &c.attempt.to_string(), &t);
-                        }
-                        if show_models {
-                            if let Some(m) = &c.model {
-                                kv(ui, "Model", m, &t);
+                        label_text(ui, "What is happening now");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(happening_now(c)).text_style(theme::dense()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if quiet_button(ui, "Open conversation").clicked() {
+                                acts.push(Act::Conversation(c.id));
                             }
-                        }
-                        if c.cost_usd > 0.0 {
-                            kv(ui, "Spent", &fmt::usd(c.cost_usd), &t);
-                        }
-                        if let Some(s) = &c.last_signal {
-                            kv(ui, "Last note", &fmt::clip(s, 120), &t);
-                        }
-                        ui.add_space(8.0);
-                        if c.waiting_for_human && primary_button(ui, "Approve").clicked() {
-                            acts.push(Act::Approve(c.id));
-                        }
-                        if button(ui, "Open conversation").clicked() {
-                            acts.push(Act::Conversation(c.id));
-                        }
-                        if button(ui, "Give feedback…").clicked() {
-                            acts.push(Act::Feedback(c.id));
-                        }
-                        if button(ui, "Status and history").clicked() {
-                            acts.push(Act::History(c.id));
-                        }
+                            if quiet_button(ui, "Give feedback…").clicked() {
+                                acts.push(Act::Feedback(c.id));
+                            }
+                            if quiet_button(ui, "Status and history").clicked() {
+                                acts.push(Act::History(c.id));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        // Raw detail lives behind a closed "Details" (UI-83).
+                        egui::CollapsingHeader::new(
+                            RichText::new("Details").text_style(theme::label()),
+                        )
+                        .id_salt(("task_details", c.id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            kv(ui, "Step", harness_core::words::step(&c.state), &t);
+                            kv(
+                                ui,
+                                "Workflow",
+                                harness_core::words::workflow(&c.workflow),
+                                &t,
+                            );
+                            if c.attempt > 0 {
+                                kv(ui, "Attempt", &c.attempt.to_string(), &t);
+                            }
+                            if show_models {
+                                if let Some(m) = &c.model {
+                                    kv(ui, "Model", m, &t);
+                                }
+                            }
+                            if c.cost_usd > 0.0 {
+                                kv(ui, "Spent", &fmt::usd(c.cost_usd), &t);
+                            }
+                            if let Some(s) = &c.last_signal {
+                                kv(ui, "Last note", &fmt::clip(s, 120), &t);
+                            }
+                        });
                     });
             });
         if close {
@@ -822,6 +843,19 @@ impl App {
     }
 }
 
+/// One plain sentence on what the task is doing now.
+fn happening_now(c: &Card) -> String {
+    match c.status {
+        Status::Done => "It is finished.".to_string(),
+        Status::Failed => "It is stuck and needs a fix before it can go on.".to_string(),
+        Status::Queued => "It has not started yet.".to_string(),
+        Status::InProgress if c.waiting_for_human => {
+            "Claude is done with its part. It is waiting for you to approve.".to_string()
+        }
+        Status::InProgress => format!("{}.", harness_core::words::step(&c.state)),
+    }
+}
+
 fn kv(ui: &mut Ui, k: &str, v: &str, t: &Tokens) {
     ui.horizontal_top(|ui| {
         ui.allocate_ui(egui::vec2(72.0, 18.0), |ui| {
@@ -836,11 +870,9 @@ fn collapsed_column(ui: &mut Ui, title: &str, human: bool, t: &Tokens, height: f
     let (rect, r) = ui.allocate_exact_size(egui::vec2(COLLAPSED_W, height), Sense::hover());
     ui.painter()
         .rect_filled(rect, theme::RADIUS_PANEL, t.surface_sunken);
-    let col = if human {
-        t.needs_you.fg
-    } else {
-        t.text_secondary
-    };
+    // An empty column is grey, like the others; "Waiting for you" turns red only with cards.
+    let _ = human;
+    let col = t.text_secondary;
     let g = ui.painter().layout_no_wrap(
         format!("{title}  0"),
         FontId::new(12.0, crate::fonts::semibold()),
@@ -920,10 +952,10 @@ fn card_ui(
     } else {
         t.surface_raised
     };
-    let border = if needs {
-        t.error.border
-    } else if selected {
+    let border = if selected {
         t.accent_fg
+    } else if needs {
+        t.error.border
     } else {
         t.border_hairline
     };
@@ -936,7 +968,7 @@ fn card_ui(
         rect,
         theme::RADIUS_CARD,
         fill,
-        Stroke::new(1.0, border),
+        Stroke::new(if selected { 2.0 } else { 1.0 }, border),
         egui::StrokeKind::Inside,
     );
     p.rect_filled(
@@ -953,7 +985,7 @@ fn card_ui(
     let left = rect.min.x + 3.0 + 6.0;
     let right = rect.max.x - 6.0;
     let mut y = rect.min.y + 6.0;
-    // Line 1: id and workflow, "..." at the top right.
+    // Line 1: the number, the solid "Approval" badge when it waits for you, "..." at the right.
     ui.painter().text(
         Pos2::new(left, y + 8.0),
         egui::Align2::LEFT_CENTER,
@@ -961,13 +993,34 @@ fn card_ui(
         FontId::new(12.0, egui::FontFamily::Monospace),
         t.text_secondary,
     );
-    ui.painter().text(
-        Pos2::new(left + 30.0, y + 8.0),
-        egui::Align2::LEFT_CENTER,
-        &c.workflow,
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        t.text_secondary,
-    );
+    if needs {
+        // Copied from the dashboard's badge: a solid red pill, an icon and a sentence-case word.
+        let g = ui.painter().layout_no_wrap(
+            "Approval".to_string(),
+            FontId::new(12.0, crate::fonts::semibold()),
+            t.error.on_solid,
+        );
+        let bw = 8.0 + 14.0 + 4.0 + g.size().x + 8.0;
+        let brect = Rect::from_min_size(
+            Pos2::new(right - 22.0 - 4.0 - bw, rect.min.y + 4.0),
+            egui::vec2(bw, 20.0),
+        );
+        ui.painter().rect_filled(brect, 255, t.error.solid);
+        icons::paint(
+            ui,
+            Icon::Person,
+            Rect::from_center_size(
+                Pos2::new(brect.min.x + 15.0, brect.center().y),
+                Vec2::splat(14.0),
+            ),
+            t.error.on_solid,
+        );
+        ui.painter().galley(
+            Pos2::new(brect.min.x + 26.0, brect.center().y - g.size().y / 2.0),
+            g,
+            t.error.on_solid,
+        );
+    }
     let more_rect =
         Rect::from_min_size(Pos2::new(right - 22.0, rect.min.y + 3.0), Vec2::splat(22.0));
     let more = ui.interact(more_rect, id.with("more"), Sense::click());
@@ -1008,36 +1061,6 @@ fn card_ui(
         wfont,
         ink,
     );
-    let word_w = ui
-        .painter()
-        .layout_no_wrap(
-            word.clone(),
-            FontId::new(13.0, crate::fonts::semibold()),
-            ink,
-        )
-        .size()
-        .x;
-    if needs && left + 22.0 + word_w + 8.0 + 62.0 < right {
-        let g = ui.painter().layout_no_wrap(
-            "Approve".to_string(),
-            FontId::new(12.0, crate::fonts::semibold()),
-            t.error.fg,
-        );
-        let pw = g.size().x + 16.0;
-        let pr = Rect::from_min_size(Pos2::new(right - pw, y), egui::vec2(pw, 22.0));
-        ui.painter().rect(
-            pr,
-            255,
-            Color32::TRANSPARENT,
-            Stroke::new(1.0, t.error.border),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().galley(
-            Pos2::new(pr.min.x + 8.0, pr.center().y - g.size().y / 2.0),
-            g,
-            t.error.fg,
-        );
-    }
     y += 22.0;
     // Chips.
     if !ct.chips.is_empty() {
@@ -1076,37 +1099,72 @@ fn card_ui(
     egui::Popup::menu(&more).show(|ui| card_menu(ui, c, acts));
 }
 
-/// The card menu: only what can apply.
+/// The card menu: every action is listed; one that cannot apply is dimmed with its reason.
 fn card_menu(ui: &mut Ui, c: &Card, acts: &mut Vec<Act>) {
-    let mut item = |ui: &mut Ui, icon: Icon, label: &str, act: Act| {
-        if menu_item(ui, Some(icon), label, true).clicked() {
+    ui.set_max_width(280.0);
+    let mut item = |ui: &mut Ui, icon: Icon, label: &str, act: Act, why: Option<&str>| {
+        let r = menu_item(ui, Some(icon), label, why.is_none());
+        if let Some(why) = why {
+            r.on_hover_text(why);
+        } else if r.clicked() {
             acts.push(act);
             ui.close();
         }
     };
     let id = c.id;
-    item(ui, Icon::Info, "Open details", Act::Details(id));
-    item(ui, Icon::Chat, "Open conversation", Act::Conversation(id));
-    item(ui, Icon::NoteAdd, "Give feedback…", Act::Feedback(id));
-    item(ui, Icon::History, "Status and history", Act::History(id));
+    item(ui, Icon::Info, "Open details", Act::Details(id), None);
+    item(
+        ui,
+        Icon::Chat,
+        "Open conversation",
+        Act::Conversation(id),
+        None,
+    );
+    item(ui, Icon::NoteAdd, "Give feedback…", Act::Feedback(id), None);
+    item(
+        ui,
+        Icon::History,
+        "Status and history",
+        Act::History(id),
+        None,
+    );
     ui.add_space(4.0);
     hairline(ui);
     ui.add_space(4.0);
-    item(ui, Icon::ChevronRight, "Move to…", Act::Move(id));
-    if c.waiting_for_human {
-        item(ui, Icon::CheckCircle, "Approve", Act::Approve(id));
-        item(ui, Icon::Block, "Reject…", Act::Reject(id));
-    }
-    if c.state == "blocked" {
-        item(ui, Icon::Retry, "Retry", Act::Retry(id));
-    }
-    if c.state != "done" {
-        item(ui, Icon::PlayArrow, "Run now", Act::RunNow(id));
-    }
+    item(ui, Icon::ChevronRight, "Move to…", Act::Move(id), None);
+    let not_waiting = (!c.waiting_for_human).then_some("This task is not waiting for you");
+    item(
+        ui,
+        Icon::CheckCircle,
+        "Approve",
+        Act::Approve(id),
+        not_waiting,
+    );
+    item(ui, Icon::Block, "Reject…", Act::Reject(id), not_waiting);
+    item(
+        ui,
+        Icon::Retry,
+        "Retry",
+        Act::Retry(id),
+        (c.state != "blocked").then_some("Only a blocked task can try again"),
+    );
+    item(
+        ui,
+        Icon::PlayArrow,
+        "Run now",
+        Act::RunNow(id),
+        (c.state == "done").then_some("This task is done"),
+    );
     ui.add_space(4.0);
     hairline(ui);
     ui.add_space(4.0);
-    item(ui, Icon::Terminal, "Open check log", Act::CheckLog(id));
+    item(
+        ui,
+        Icon::Terminal,
+        "Open check log",
+        Act::CheckLog(id),
+        None,
+    );
 }
 
 fn message_row(
@@ -1135,7 +1193,10 @@ fn message_row(
                     .color(if error { t.error.fg } else { t.text_secondary }),
             );
             if !when.is_empty() {
-                ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
+                });
             }
         });
         add(ui);
@@ -1157,22 +1218,12 @@ fn thread_board(ui: &mut Ui, entries: &[thread::Entry], t: &Tokens) {
         return;
     }
     for e in entries {
-        let kind = match e.kind {
-            Kind::AttemptStarted => "started a try",
-            Kind::Signal => "reported",
-            Kind::Check => "ran a check",
-            Kind::Transition => "moved the task",
-            Kind::HumanNote => "left a note",
-            Kind::Handoff => "handed over",
-            Kind::Guard => "was stopped",
-            Kind::Error => "hit a problem",
-            Kind::Compaction => "shortened the conversation",
-        };
-        let who = if e.from == "owner" {
-            "You".to_string()
-        } else {
-            harness_core::board::stage_word(&e.from)
-        };
+        let kind_id = serde_json::to_value(e.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let kind = harness_core::words::event(&kind_id);
+        let who = harness_core::words::actor(&e.from);
         let body = if e.kind == Kind::Check {
             let passed = e.refs.get("passed").and_then(|v| v.as_bool());
             format!(
@@ -1185,10 +1236,10 @@ fn thread_board(ui: &mut Ui, entries: &[thread::Entry], t: &Tokens) {
                 fmt::clip(&e.text, 200)
             )
         } else if e.kind == Kind::Transition {
+            let to = e.ref_str("to").unwrap_or("?");
             format!(
-                "{} to {}{}",
-                e.ref_str("from").unwrap_or("?"),
-                e.ref_str("to").unwrap_or("?"),
+                "Moved to {}{}",
+                harness_core::words::step(to),
                 if e.text.is_empty() {
                     String::new()
                 } else {
@@ -1235,7 +1286,7 @@ fn conversation_ui(ui: &mut Ui, turns: &[Turn], err: Option<&str>, t: &Tokens) {
                     "{} · attempt {}",
                     turn.state
                         .as_deref()
-                        .map_or("No step".to_string(), harness_core::board::stage_word),
+                        .map_or("No step", harness_core::words::step),
                     turn.attempt
                 ))
                 .text_style(theme::title()),
@@ -1259,7 +1310,9 @@ fn conversation_ui(ui: &mut Ui, turns: &[Turn], err: Option<&str>, t: &Tokens) {
         message_row(
             ui,
             t,
-            turn.agent.as_deref().unwrap_or("Claude"),
+            turn.agent
+                .as_deref()
+                .map_or("Claude", harness_core::words::actor),
             "",
             false,
             false,

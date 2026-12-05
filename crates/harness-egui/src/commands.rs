@@ -86,7 +86,6 @@ impl Spec {
 }
 
 pub(crate) struct Group {
-    pub name: &'static str,
     pub cmds: Vec<Spec>,
 }
 
@@ -117,14 +116,12 @@ impl App {
         match tab {
             Ribbon::Home => vec![
                 Group {
-                    name: "Folder",
                     cmds: vec![
                         spec(Cmd::OpenFolder, "Open folder…", Icon::FolderOpen).menu(),
                         spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first),
                     ],
                 },
                 Group {
-                    name: "Chat",
                     cmds: vec![
                         spec(Cmd::NewChat, "New chat", Icon::Add).when(open, first),
                         spec(Cmd::Commands, "Commands…", Icon::List)
@@ -134,7 +131,6 @@ impl App {
                     ],
                 },
                 Group {
-                    name: "Views",
                     cmds: vec![
                         spec(Cmd::ShowDashboard, "Dashboard", Icon::Dashboard)
                             .pressed(self.main == Main::Dashboard),
@@ -150,7 +146,6 @@ impl App {
                     ],
                 },
                 Group {
-                    name: "Needs you",
                     cmds: vec![{
                         let mut s = spec(Cmd::Requests, "Requests", Icon::Person).when(open, first);
                         s.badge = self.needs_you_count() as u32;
@@ -160,7 +155,6 @@ impl App {
             ],
             Ribbon::Tasks => vec![
                 Group {
-                    name: "Task",
                     cmds: vec![
                         spec(Cmd::AddTask, "Add task…", Icon::Add).when(open, first),
                         spec(Cmd::RunNow, "Run now", Icon::PlayArrow).when(
@@ -178,7 +172,6 @@ impl App {
                     ],
                 },
                 Group {
-                    name: "Decide",
                     cmds: vec![
                         spec(Cmd::Approve, "Approve", Icon::CheckCircle).when(
                             card.as_ref().is_some_and(|c| c.waiting_for_human),
@@ -199,7 +192,6 @@ impl App {
                     ],
                 },
                 Group {
-                    name: "Notes",
                     cmds: vec![
                         spec(Cmd::Feedback, "Give feedback…", Icon::NoteAdd).when(picked, pick),
                         spec(Cmd::History, "Status and history", Icon::History).when(picked, pick),
@@ -208,9 +200,8 @@ impl App {
             ],
             Ribbon::View => vec![
                 Group {
-                    name: "Panels",
                     cmds: vec![
-                        spec(Cmd::Panel(Drawer::Context), "Context use", Icon::Memory)
+                        spec(Cmd::Panel(Drawer::Context), "Context use", Icon::Speed)
                             .pressed(self.drawer == Some(Drawer::Context))
                             .when(open, first),
                         spec(Cmd::Panel(Drawer::Logs), "Logs", Icon::Terminal)
@@ -220,47 +211,22 @@ impl App {
                     ],
                 },
                 Group {
-                    name: "Look",
                     cmds: vec![
                         spec(Cmd::ThemeMenu, "Theme", Icon::LightMode).menu(),
-                        spec(Cmd::Smaller, "Smaller text", Icon::Close),
+                        spec(Cmd::Smaller, "Smaller text", Icon::Minus),
                         spec(Cmd::Larger, "Larger text", Icon::Add),
                     ],
                 },
                 Group {
-                    name: "Advanced",
                     cmds: vec![spec(Cmd::ShowModels, "Show model choices", Icon::Robot)
                         .pressed(self.show_models)
                         .when(open, first)],
                 },
             ],
-            Ribbon::Settings => {
-                let mut goto: Vec<Spec> = Section::all(self.show_models)
-                    .into_iter()
-                    .map(|s| {
-                        let mut c = spec(Cmd::Go(s), s.name(), s.icon())
-                            .pressed(self.setup.section == s && self.main == Main::Settings)
-                            .when(open, first);
-                        c.icon_only = true;
-                        c
-                    })
-                    .collect();
-                if let Some(f) = goto.first_mut() {
-                    f.icon_only = false;
-                }
-                vec![
-                    Group {
-                        name: "Go to",
-                        cmds: goto,
-                    },
-                    Group {
-                        name: "Check",
-                        cmds: vec![
-                            spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first)
-                        ],
-                    },
-                ]
-            }
+            // One entry point to Settings (the app-bar tab); its own nav lives on the page.
+            Ribbon::Settings => vec![Group {
+                cmds: vec![spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first)],
+            }],
             Ribbon::Task => {
                 let Some(c) = card else { return Vec::new() };
                 let mut v = vec![
@@ -280,10 +246,7 @@ impl App {
                 if c.state != "done" {
                     v.push(spec(Cmd::RunNow, "Run now", Icon::PlayArrow));
                 }
-                vec![Group {
-                    name: "Task",
-                    cmds: v,
-                }]
+                vec![Group { cmds: v }]
             }
         }
     }
@@ -302,6 +265,13 @@ impl App {
             }
         }
         if self.folder_ready() {
+            for s in Section::all(self.show_models) {
+                out.push(spec(
+                    Cmd::Go(s),
+                    &format!("Open settings: {}", s.name()),
+                    s.icon(),
+                ));
+            }
             out.push(spec(Cmd::Remember, "Remember something…", Icon::Lightbulb));
         }
         for (label, p) in [
@@ -382,6 +352,7 @@ impl App {
             }
             Cmd::Go(s) => {
                 self.setup.section = s;
+                self.setup.query.clear();
                 self.show_main(Main::Settings);
             }
         }

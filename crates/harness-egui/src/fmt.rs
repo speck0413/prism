@@ -88,8 +88,16 @@ pub fn unix_from_iso(iso: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s).ok()
 }
 
-/// "just now", "5 min ago", "3 h ago", "2 days ago".
+/// A time before 2001 is a missing time (an unset field reads as 0), never a real one.
+pub fn is_real_time(unix: u64) -> bool {
+    unix >= 1_000_000_000
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago"; "—" for a missing time.
 pub fn ago(now: u64, then: u64) -> String {
+    if !is_real_time(then) {
+        return "—".into();
+    }
     let s = now.saturating_sub(then);
     match s {
         0..=44 => "just now".into(),
@@ -111,9 +119,12 @@ mod time_tests {
         assert_eq!(unix_from_iso("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix_from_iso("2026-12-05T10:00:00Z"), Some(1_796_464_800));
         assert_eq!(unix_from_iso("nonsense"), None);
-        assert_eq!(ago(1000, 990), "just now");
-        assert_eq!(ago(1000, 700), "5 min ago");
-        assert_eq!(ago(10_000, 0), "2 h ago");
-        assert_eq!(ago(200_000, 0), "2 days ago");
+        assert_eq!(ago(1_800_000_010, 1_800_000_000), "just now");
+        assert_eq!(ago(1_800_000_000, 1_799_999_700), "5 min ago");
+        assert_eq!(ago(1_800_010_000, 1_800_002_800), "2 h ago");
+        assert_eq!(ago(1_800_200_000, 1_800_027_200), "2 days ago");
+        // A zero or tiny time is missing, never "20792 days ago".
+        assert_eq!(ago(1_800_000_000, 0), "—");
+        assert_eq!(ago(1_800_000_000, 1), "—");
     }
 }

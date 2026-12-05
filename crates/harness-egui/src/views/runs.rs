@@ -52,15 +52,50 @@ impl RunsState {
 /// `4:33 PM`-style time of a record: the time today, the date and time otherwise (UTC).
 fn when(ts: &str, today: &str) -> String {
     let (date, time) = (ts.get(..10).unwrap_or(ts), ts.get(11..16).unwrap_or(""));
+    if date.len() < 10 || time.is_empty() {
+        return "—".to_string();
+    }
     if date == today {
-        time.to_string()
-    } else {
-        format!("{} {}", ts.get(5..10).unwrap_or(date), time)
+        return format!("Today {time}");
+    }
+    let month = date
+        .get(5..7)
+        .and_then(|m| m.parse::<usize>().ok())
+        .and_then(|m| {
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            .get(m.wrapping_sub(1))
+            .copied()
+        });
+    let day = date.get(8..10).and_then(|d| d.parse::<u32>().ok());
+    match (day, month) {
+        (Some(d), Some(m)) => format!("{d} {m} {time}"),
+        _ => "—".to_string(),
     }
 }
 
 impl App {
+    /// Everything spent in this project, as the Runs list totals it.
+    pub(crate) fn spent(&self) -> f64 {
+        self.runs.total.cost_usd
+    }
+
+    /// Keep the runs fresh for the status bar and header even when Runs is not shown.
+    pub(crate) fn ensure_runs(&mut self) {
+        if (self.runs.dirty || !self.runs.loaded) && self.ws.as_ref().is_some_and(|w| w.initialised)
+        {
+            self.refresh_runs_quietly(false);
+        }
+    }
+
     fn refresh_runs(&mut self) {
+        self.refresh_runs_quietly(true);
+    }
+
+    /// Read the runs. A read that fails while the file is being written keeps what was shown;
+    /// only the Runs page complains.
+    fn refresh_runs_quietly(&mut self, complain: bool) {
         let Some(ws) = self.ws().cloned() else { return };
         match stats::load(&ws, None) {
             Ok(records) => {
@@ -69,10 +104,11 @@ impl App {
                 self.runs.by_model = rows;
                 self.runs.total = total;
             }
-            Err(e) => self.problem(Problem::new(
+            Err(e) if complain => self.problem(Problem::new(
                 "The list of runs couldn't be read.",
                 format!("{e:#}"),
             )),
+            Err(e) => self.log(format!("runs could not be read just now: {e:#}")),
         }
         self.runs.loaded = true;
         self.runs.dirty = false;
@@ -147,7 +183,10 @@ impl App {
             cols.push(("Model", 150.0, Some(SortBy::Model), false));
         }
         cols.push(("Took", 80.0, Some(SortBy::Duration), true));
-        cols.push(("Tokens in / out", 130.0, None, true));
+        if show_models {
+            // Token counts are machinery: only with model choices shown (HS-21).
+            cols.push(("Tokens in / out", 130.0, None, true));
+        }
         cols.push(("Cost", 80.0, Some(SortBy::Cost), true));
         let full = ui.available_width();
         let fixed: f32 = cols.iter().map(|c| c.1).sum();
@@ -163,14 +202,8 @@ impl App {
         for ((name, _, by, right), w) in cols.iter().zip(&widths) {
             let cell = Rect::from_min_size(Pos2::new(x, hrect.min.y), egui::vec2(*w, 30.0))
                 .shrink2(egui::vec2(10.0, 0.0));
-            let arrow = by.filter(|b| *b == self.runs.sort).map_or("", |_| {
-                if self.runs.ascending {
-                    "  ↑"
-                } else {
-                    "  ↓"
-                }
-            });
-            let text = RichText::new(format!("{name}{arrow}"))
+            let sorted = by.is_some_and(|b| b == self.runs.sort);
+            let text = RichText::new(*name)
                 .size(12.0)
                 .family(crate::fonts::semibold())
                 .color(t.text_secondary);
@@ -182,6 +215,18 @@ impl App {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
             if by.is_some() {
                 let r = child.add(egui::Label::new(text).sense(Sense::click()));
+                if sorted {
+                    crate::icons::icon_colored(
+                        &mut child,
+                        if self.runs.ascending {
+                            crate::icons::Icon::ArrowUp
+                        } else {
+                            crate::icons::Icon::ArrowDown
+                        },
+                        12.0,
+                        t.text_secondary,
+                    );
+                }
                 let r = r.on_hover_text("Sort by this column");
                 let nm = format!("Sort by {name}");
                 r.widget_info(move || {
@@ -231,11 +276,13 @@ impl App {
                         cells.push(r.model.clone());
                     }
                     cells.push(fmt::duration_ms(r.duration_ms));
-                    cells.push(format!(
-                        "{} / {}",
-                        fmt::thousands(r.input_tokens),
-                        fmt::thousands(r.output_tokens)
-                    ));
+                    if show_models {
+                        cells.push(format!(
+                            "{} / {}",
+                            fmt::thousands(r.input_tokens),
+                            fmt::thousands(r.output_tokens)
+                        ));
+                    }
                     cells.push(fmt::usd(r.cost_usd));
                     let mut x = rect.min.x;
                     for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
@@ -277,8 +324,12 @@ impl App {
 fn step_of(r: &DispatchRecord) -> String {
     r.state
         .as_deref()
-        .map(harness_core::board::stage_word)
-        .or_else(|| r.agent.clone())
+        .map(|s| harness_core::words::step(s).to_string())
+        .or_else(|| {
+            r.agent
+                .as_deref()
+                .map(|a| harness_core::words::actor(a).to_string())
+        })
         .unwrap_or_else(|| "Chat".into())
 }
 
