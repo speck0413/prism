@@ -1,9 +1,9 @@
 //! The flow runner: walks a task through its workflow, one dispatch or check at a time.
 
 use crate::agents::{self, Agent};
-use crate::claude::Setup;
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
+use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
 use crate::workflow::{self, Expect, Kind, State, Workflow};
 use crate::workspace::Workspace;

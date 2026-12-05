@@ -1,18 +1,23 @@
-//! Running one Claude call on a thread: stream events, keep the transcript, record the dispatch.
+//! Running a backend process on threads: stream normalized events, keep the transcript, record
+//! the dispatch. Backend-agnostic: a backend supplies the command and a line parser.
 
-use crate::stream::{parse_line, Done, Event};
+use crate::backend::{Backend, TurnHandle, TurnRequest};
+use crate::stream::{Done, Event};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STDERR_TAIL_LINES: usize = 20;
+const WAIT_POLL: Duration = Duration::from_millis(5);
 
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
@@ -22,14 +27,20 @@ pub struct Meta {
     pub agent: Option<String>,
 }
 
-/// Everything needed to run one call.
-pub struct TurnRequest {
+/// A process to run for a backend.
+#[derive(Clone)]
+pub struct ProcessSpec {
     pub ws: Workspace,
+    /// Configured backend name, recorded in dispatch records.
+    pub backend: String,
     pub binary: String,
     pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
     /// Model name to record if the stream never reports one.
     pub model: String,
     pub meta: Meta,
+    /// Turns one stdout line into normalized events.
+    pub parse: fn(&str) -> Vec<Event>,
 }
 
 /// The collected result of a blocking turn.
@@ -46,6 +57,9 @@ pub struct TurnOutcome {
 pub struct DispatchRecord {
     pub ts: String,
     pub session_id: String,
+    /// Name of the backend that ran the call (absent in records from before phase 3).
+    #[serde(default)]
+    pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,42 +80,100 @@ pub struct DispatchRecord {
     pub transcript: String,
 }
 
-/// Start the process and return the channel its events arrive on.
-/// The channel closes after the dispatch record has been written.
-pub fn spawn(req: TurnRequest) -> Result<Receiver<Event>> {
-    let mut child = Command::new(&req.binary)
-        .args(&req.argv)
-        .current_dir(&req.ws.root)
-        .stdin(Stdio::null())
+/// State shared between a live session's controller thread and its stdout reader.
+#[derive(Clone)]
+pub struct Live {
+    /// Cleared when a result (or the end of the process) arrives.
+    pub busy: Arc<AtomicBool>,
+    /// Set before the process is killed on purpose, so its exit is not an error.
+    pub killed: Arc<AtomicBool>,
+    /// Last session id seen on the stream.
+    pub session_id: Arc<Mutex<Option<String>>>,
+}
+
+/// A running process.
+pub struct Proc {
+    pub child: Arc<Mutex<Child>>,
+    pub stdin: Option<ChildStdin>,
+    pub reader: thread::JoinHandle<()>,
+}
+
+impl Proc {
+    /// Kill the process and wait for its reader to drain.
+    pub fn kill(self) {
+        let _ = self.child.lock().map(|mut c| c.kill());
+        let _ = self.reader.join();
+    }
+}
+
+/// Start the process; events arrive on the handle and the channel closes after the dispatch
+/// record has been written.
+pub fn spawn_turn(spec: ProcessSpec) -> Result<TurnHandle> {
+    let (tx, rx) = mpsc::channel();
+    let proc = spawn(spec, tx, None, false)?;
+    drop(proc.stdin);
+    Ok(TurnHandle { events: rx })
+}
+
+/// Start a long-lived process with stdin open; it may produce many results, one record each.
+pub fn spawn_live(spec: ProcessSpec, tx: Sender<Event>, live: Live) -> Result<Proc> {
+    spawn(spec, tx, Some(live), true)
+}
+
+fn spawn(
+    spec: ProcessSpec,
+    tx: Sender<Event>,
+    live: Option<Live>,
+    piped_stdin: bool,
+) -> Result<Proc> {
+    let mut child = Command::new(&spec.binary)
+        .args(&spec.argv)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&spec.ws.root)
+        .stdin(if piped_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {}", req.binary))?;
+        .with_context(|| format!("starting {}", spec.binary))?;
     let stdout = child.stdout.take().context("no stdout")?;
     let mut stderr = child.stderr.take().context("no stderr")?;
+    let stdin = child.stdin.take();
     let stderr_reader = thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
     });
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || pump(child, stdout, stderr_reader, req, tx));
-    Ok(rx)
+    let child = Arc::new(Mutex::new(child));
+    let waiter = child.clone();
+    let reader = thread::spawn(move || pump(&waiter, stdout, stderr_reader, spec, tx, live));
+    Ok(Proc {
+        child,
+        stdin,
+        reader,
+    })
 }
 
-/// Run a call to completion, passing each event to `on_event`.
-pub fn run_turn(req: TurnRequest, mut on_event: impl FnMut(&Event)) -> Result<TurnOutcome> {
+/// Run a turn to completion, passing each event to `on_event`.
+pub fn run_turn(
+    backend: &dyn Backend,
+    req: &TurnRequest,
+    mut on_event: impl FnMut(&Event),
+) -> Result<TurnOutcome> {
     let mut outcome = TurnOutcome::default();
-    for event in spawn(req)? {
+    for event in backend.start_turn(req)?.events {
         on_event(&event);
         match event {
             Event::Init { session_id, .. } => outcome.session_id = session_id,
-            Event::Text(t) => outcome.text.push_str(&t),
+            Event::Text { text } => outcome.text.push_str(&text),
             Event::Done(d) => {
                 outcome.session_id = d.session_id.clone();
                 outcome.done = Some(d);
             }
-            Event::Error(e) => outcome.error = Some(e),
+            Event::Error { message } => outcome.error = Some(message),
             _ => {}
         }
     }
@@ -109,37 +181,79 @@ pub fn run_turn(req: TurnRequest, mut on_event: impl FnMut(&Event)) -> Result<Tu
 }
 
 fn pump(
-    mut child: Child,
+    child: &Mutex<Child>,
     stdout: impl Read,
     stderr_reader: thread::JoinHandle<String>,
-    req: TurnRequest,
+    spec: ProcessSpec,
     tx: Sender<Event>,
+    live: Option<Live>,
 ) {
-    let mut rec = Recorder::new(req);
+    let name = spec.backend.clone();
+    let parse = spec.parse;
+    let mut rec = Recorder::new(spec);
+    let mut got_result = false;
     for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-        let events = parse_line(&line);
+        let events = parse(&line);
         if let Err(e) = rec.observe(&line, &events) {
-            let _ = tx.send(Event::Error(format!("{e:#}")));
+            let _ = tx.send(Event::Error {
+                message: format!("{e:#}"),
+            });
         }
         for event in events {
+            if let Some(live) = &live {
+                track(live, &event);
+            }
+            got_result |= matches!(event, Event::Done(_));
             let _ = tx.send(event);
         }
     }
-    let status = child.wait();
+    let status = wait(child);
     let stderr = stderr_reader.join().unwrap_or_default();
+    let killed = live
+        .as_ref()
+        .is_some_and(|l| l.killed.load(Ordering::SeqCst));
+    let mid_turn = live
+        .as_ref()
+        .map_or(!got_result, |l| l.busy.load(Ordering::SeqCst));
     let failure = match status {
-        Ok(s) if s.success() => rec
-            .done
-            .is_none()
-            .then(|| "claude ended without a result".to_string()),
-        Ok(s) => Some(format!("claude exited with {s}: {}", tail(&stderr))),
-        Err(e) => Some(format!("waiting for claude: {e}")),
+        _ if killed => None,
+        Ok(s) if s.success() => mid_turn.then(|| format!("{name} ended without a result")),
+        Ok(s) => Some(format!("{name} exited with {s}: {}", tail(&stderr))),
+        Err(e) => Some(format!("waiting for {name}: {e}")),
     };
-    if let Some(msg) = failure {
-        let _ = tx.send(Event::Error(msg));
+    if let Some(live) = &live {
+        live.busy.store(false, Ordering::SeqCst);
     }
-    if let Err(e) = rec.finish() {
-        let _ = tx.send(Event::Error(format!("{e:#}")));
+    if let Some(message) = failure {
+        let _ = tx.send(Event::Error { message });
+    }
+}
+
+fn track(live: &Live, event: &Event) {
+    let id = match event {
+        Event::Init { session_id, .. } => session_id,
+        Event::Done(d) => {
+            live.busy.store(false, Ordering::SeqCst);
+            &d.session_id
+        }
+        _ => return,
+    };
+    if let Ok(mut s) = live.session_id.lock() {
+        *s = Some(id.clone());
+    }
+}
+
+/// Wait for exit without holding the lock, so a kill can happen meanwhile.
+fn wait(child: &Mutex<Child>) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        match child
+            .lock()
+            .map_err(|_| std::io::Error::other("lock"))?
+            .try_wait()?
+        {
+            Some(status) => return Ok(status),
+            None => thread::sleep(WAIT_POLL),
+        }
     }
 }
 
@@ -148,31 +262,32 @@ fn tail(stderr: &str) -> String {
     lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..].join("\n")
 }
 
-/// Accumulates transcript lines, tool counts and the final result for one call.
+/// Accumulates transcript lines, tool counts and the result of the call in progress; writes one
+/// dispatch record per result.
 struct Recorder {
-    req: TurnRequest,
+    spec: ProcessSpec,
     pending: Vec<String>,
-    transcript: Option<File>,
+    transcript: Option<std::fs::File>,
     session_id: Option<String>,
     model: Option<String>,
     tool_counts: BTreeMap<String, u64>,
-    done: Option<Done>,
 }
 
 impl Recorder {
-    fn new(req: TurnRequest) -> Self {
+    fn new(spec: ProcessSpec) -> Self {
         Self {
-            req,
+            spec,
             pending: Vec::new(),
             transcript: None,
             session_id: None,
             model: None,
             tool_counts: BTreeMap::new(),
-            done: None,
         }
     }
 
+    /// Update state from the events of one line, write the line, and record any result.
     fn observe(&mut self, line: &str, events: &[Event]) -> Result<()> {
+        let mut done = None;
         for event in events {
             match event {
                 Event::Init {
@@ -186,12 +301,16 @@ impl Recorder {
                 }
                 Event::Done(d) => {
                     self.session_id.get_or_insert_with(|| d.session_id.clone());
-                    self.done = Some(d.clone());
+                    done = Some(d);
                 }
                 _ => {}
             }
         }
-        self.write_line(line)
+        self.write_line(line)?;
+        match done {
+            Some(d) => self.finish(d),
+            None => Ok(()),
+        }
     }
 
     /// Buffer the line until the session id is known, then write straight through.
@@ -201,11 +320,16 @@ impl Recorder {
             return Ok(());
         };
         if self.transcript.is_none() {
-            let dir = self.req.ws.transcripts_dir();
+            let dir = self.spec.ws.transcripts_dir();
             std::fs::create_dir_all(&dir)?;
             let path = dir.join(format!("{id}.jsonl"));
-            self.transcript =
-                Some(File::create(&path).with_context(|| format!("creating {}", path.display()))?);
+            self.transcript = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .with_context(|| format!("opening {}", path.display()))?,
+            );
         }
         let file = self.transcript.as_mut().context("no transcript")?;
         for l in self.pending.drain(..) {
@@ -214,18 +338,20 @@ impl Recorder {
         Ok(())
     }
 
-    fn finish(&self) -> Result<()> {
-        let Some(done) = &self.done else {
-            return Ok(());
-        };
+    /// Write the record for a result and start counting afresh.
+    fn finish(&mut self, done: &Done) -> Result<()> {
         let id = &done.session_id;
         let record = DispatchRecord {
             ts: now_iso(),
             session_id: id.clone(),
-            task: self.req.meta.task.clone(),
-            state: self.req.meta.state.clone(),
-            agent: self.req.meta.agent.clone(),
-            model: self.model.clone().unwrap_or_else(|| self.req.model.clone()),
+            backend: self.spec.backend.clone(),
+            task: self.spec.meta.task.clone(),
+            state: self.spec.meta.state.clone(),
+            agent: self.spec.meta.agent.clone(),
+            model: self
+                .model
+                .clone()
+                .unwrap_or_else(|| self.spec.model.clone()),
             duration_ms: done.duration_ms,
             num_turns: done.num_turns,
             input_tokens: done.usage.input_tokens,
@@ -233,19 +359,19 @@ impl Recorder {
             cache_read_tokens: done.usage.cache_read_tokens,
             cache_creation_tokens: done.usage.cache_creation_tokens,
             cost_usd: done.cost_usd,
-            tool_counts: self.tool_counts.clone(),
+            tool_counts: std::mem::take(&mut self.tool_counts),
             is_error: done.is_error,
             permission_denials: done.permission_denials.clone(),
             transcript: format!(".harness/runs/transcripts/{id}.jsonl"),
         };
-        append_record(&self.req.ws, &record)
+        append_record(&self.spec.ws, &record)
     }
 }
 
 fn append_record(ws: &Workspace, record: &DispatchRecord) -> Result<()> {
     std::fs::create_dir_all(ws.runs_dir())?;
     let path = ws.dispatches_path();
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
@@ -290,18 +416,41 @@ mod tests {
 
     const FIXTURE: &str = include_str!("../tests/fixtures/read_turn.jsonl");
 
-    fn request(dir: &Path, script: &str, meta: Meta) -> TurnRequest {
+    fn request(dir: &Path, script: &str, meta: Meta) -> ProcessSpec {
         let ws = Workspace::at(dir);
         std::fs::create_dir_all(ws.dir()).unwrap();
         let script_path = dir.join("fake.sh");
         std::fs::write(&script_path, script).unwrap();
-        TurnRequest {
+        ProcessSpec {
             ws,
+            backend: "claude".into(),
             binary: "sh".into(),
             argv: vec![script_path.display().to_string()],
+            env: vec![],
             model: "sonnet".into(),
             meta,
+            parse: crate::claude::parse::parse_line,
         }
+    }
+
+    struct Collected {
+        events: usize,
+        outcome: TurnOutcome,
+    }
+
+    fn collect(req: ProcessSpec) -> Collected {
+        let mut outcome = TurnOutcome::default();
+        let mut events = 0;
+        for e in spawn_turn(req).unwrap().events {
+            events += 1;
+            match e {
+                Event::Init { session_id, .. } => outcome.session_id = session_id,
+                Event::Text { text } => outcome.text.push_str(&text),
+                Event::Error { message } => outcome.error = Some(message),
+                _ => {}
+            }
+        }
+        Collected { events, outcome }
     }
 
     fn cat_fixture(dir: &Path) -> String {
@@ -320,9 +469,9 @@ mod tests {
         };
         let req = request(tmp.path(), &cat_fixture(tmp.path()), meta);
         let ws = req.ws.clone();
-        let mut seen = 0;
-        let out = run_turn(req, |_| seen += 1).unwrap();
-        assert!(seen >= 6);
+        let out = collect(req);
+        assert!(out.events >= 6);
+        let out = out.outcome;
         assert_eq!(out.text, "hello");
         assert_eq!(out.session_id, "86be7a81-fcf7-4666-8abb-75b53ebba21a");
         assert!(out.error.is_none());
@@ -340,6 +489,7 @@ mod tests {
         assert_eq!(rec.state.as_deref(), Some("green"));
         assert!(rec.agent.is_none());
         assert_eq!(rec.model, "claude-haiku-5-5");
+        assert_eq!(rec.backend, "claude");
         assert_eq!(rec.cache_creation_tokens, 1905);
         assert_eq!(rec.num_turns, 2);
         assert!(rec.transcript.ends_with(".jsonl"));
@@ -350,8 +500,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let req = request(tmp.path(), "echo boom >&2\nexit 3\n", Meta::default());
         let ws = req.ws.clone();
-        let out = run_turn(req, |_| {}).unwrap();
-        let err = out.error.unwrap();
+        let err = collect(req).outcome.error.unwrap();
         assert!(err.contains("boom"), "{err}");
         assert!(!ws.dispatches_path().exists());
     }
@@ -361,7 +510,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut req = request(tmp.path(), "", Meta::default());
         req.binary = "/nonexistent/claude".into();
-        assert!(spawn(req).is_err());
+        assert!(spawn_turn(req).is_err());
     }
 
     #[test]

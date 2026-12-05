@@ -1,0 +1,246 @@
+//! The backend seam: everything the core needs from a coding-agent runtime, as a trait.
+//!
+//! Engine, dispatch, flow, stats and the CLI depend only on this module and the normalized
+//! [`Event`]s. Wire formats and command lines live inside each backend (see `claude/`).
+
+use crate::agents::Agent;
+use crate::claude::ClaudeCli;
+use crate::config::Config;
+use crate::engine::Meta;
+use crate::session::SessionHandle;
+use crate::stream::Event;
+use crate::workspace::Workspace;
+use anyhow::{bail, Result};
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+/// Backend kinds that can appear in `[backends.<name>] kind = ...`.
+pub const SUPPORTED_KINDS: [&str; 2] = ["claude-cli", "jsonl-adapter"];
+
+/// What a backend can do. The core warns or fails when a workspace uses a feature the selected
+/// backend lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    /// Loads MCP servers from the workspace's `mcp.json`.
+    pub mcp: bool,
+    /// Supports pre-tool-call hooks (extension `pre_tool` vetoes).
+    pub pre_tool_hooks: bool,
+    /// Can continue an earlier session by id.
+    pub resume: bool,
+    /// Offers delegated subagents (`.harness/agents`).
+    pub subagents: bool,
+    /// Reports a cost per call.
+    pub cost: bool,
+    /// Accepts further user messages while a turn is running.
+    pub live_input: bool,
+}
+
+/// Everything a backend needs to run a call, independent of any backend's flags.
+#[derive(Debug, Clone)]
+pub struct CallSpec {
+    pub ws: Workspace,
+    /// Name of the configured backend running this call (recorded in dispatch records).
+    pub backend: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub tools: Vec<String>,
+    pub allow: Vec<String>,
+    pub permission_mode: String,
+    /// Set only when `mcp.json` has at least one server.
+    pub mcp_config: Option<PathBuf>,
+    pub agents: Vec<Agent>,
+    /// Continue this session.
+    pub resume: Option<String>,
+    pub meta: Meta,
+}
+
+/// One prompt, one answer.
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub spec: CallSpec,
+    pub prompt: String,
+}
+
+/// A long-lived conversation; messages arrive through the [`SessionHandle`].
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    pub spec: CallSpec,
+}
+
+/// A running turn. The channel closes after the dispatch record has been written.
+pub struct TurnHandle {
+    pub events: Receiver<Event>,
+}
+
+/// A coding-agent runtime.
+pub trait Backend: Send + Sync {
+    /// The configured name (recorded as `backend` in dispatch records).
+    fn name(&self) -> &str;
+    fn capabilities(&self) -> Capabilities;
+    /// Start one turn; events stream over the handle, and one dispatch record is written.
+    fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle>;
+    /// Start a live session. Only called when `live_input` is true; use
+    /// [`crate::session::start`], which falls back to queued turns for other backends.
+    fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle> {
+        let _ = req;
+        bail!("backend {} has no live sessions", self.name())
+    }
+    /// Lines for `harness doctor`: the runtime, its version, how the call is built.
+    fn doctor(&self, req: &TurnRequest) -> Vec<String> {
+        let _ = req;
+        Vec::new()
+    }
+}
+
+/// `[backends.<name>]` in `harness.toml`.
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct BackendConfig {
+    pub kind: String,
+    /// `jsonl-adapter` only: the adapter command and its arguments.
+    pub command: Vec<String>,
+}
+
+/// Build the backend called `name` from the configuration. `claude` needs no entry.
+pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
+    let Some(entry) = config.backends.get(name) else {
+        if name == "claude" {
+            return Ok(Arc::new(ClaudeCli::new(name)));
+        }
+        let known: Vec<&str> = config.backends.keys().map(String::as_str).collect();
+        bail!(
+            "unknown backend {name:?}; configure it under [backends.{name}] (configured: {})",
+            if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            }
+        );
+    };
+    match entry.kind.as_str() {
+        "claude-cli" => Ok(Arc::new(ClaudeCli::new(name))),
+        "jsonl-adapter" => {
+            if entry.command.is_empty() {
+                bail!("backend {name}: kind jsonl-adapter needs `command = [..]`");
+            }
+            Ok(Arc::new(JsonlAdapter {
+                name: name.to_string(),
+                command: entry.command.clone(),
+            }))
+        }
+        other => bail!(
+            "backend {name}: unknown kind {other:?}; supported kinds: {}",
+            SUPPORTED_KINDS.join(", ")
+        ),
+    }
+}
+
+/// Reserved: an external process that gets the [`TurnRequest`] as JSON on stdin and prints
+/// [`Event`]s as JSON lines. Not implemented yet (see docs/BACKENDS.md).
+pub struct JsonlAdapter {
+    pub name: String,
+    pub command: Vec<String>,
+}
+
+impl Backend for JsonlAdapter {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Conservative until the adapter protocol can declare its own.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn start_turn(&self, _req: &TurnRequest) -> Result<TurnHandle> {
+        bail!(
+            "backend {}: kind jsonl-adapter is not implemented yet (see docs/BACKENDS.md)",
+            self.name
+        )
+    }
+
+    fn doctor(&self, _req: &TurnRequest) -> Vec<String> {
+        vec![format!(
+            "adapter command: {} (not implemented yet)",
+            self.command.join(" ")
+        )]
+    }
+}
+
+/// Warnings for features the workspace uses but `caps` lacks.
+pub fn capability_warnings(spec: &CallSpec, backend: &str, caps: &Capabilities) -> Vec<String> {
+    let mut out = Vec::new();
+    if spec.mcp_config.is_some() && !caps.mcp {
+        out.push(format!(
+            "MCP servers are configured but backend {backend} does not support MCP; they will be ignored"
+        ));
+    }
+    if !spec.agents.is_empty() && !caps.subagents {
+        out.push(format!(
+            "subagents are defined but backend {backend} does not support subagents; they will be ignored"
+        ));
+    }
+    if spec.resume.is_some() && !caps.resume {
+        out.push(format!(
+            "backend {backend} cannot resume sessions; the session id will be ignored"
+        ));
+    }
+    out
+}
+
+/// Kind of the configured backend `name` (`claude-cli` for the built-in default).
+pub fn kind_of(config: &Config, name: &str) -> String {
+    config
+        .backends
+        .get(name)
+        .map_or_else(|| "claude-cli".to_string(), |b| b.kind.clone())
+}
+
+/// Before starting a call: warn on stderr about features the backend lacks, and refuse to resume
+/// on a backend that cannot.
+pub fn preflight(backend: &dyn Backend, spec: &CallSpec) -> Result<()> {
+    let caps = backend.capabilities();
+    if spec.resume.is_some() && !caps.resume {
+        bail!("backend {} cannot resume sessions", backend.name());
+    }
+    for w in capability_warnings(spec, backend.name(), &caps) {
+        eprintln!("warning: {w}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(text: &str) -> Config {
+        Config::parse(text).unwrap()
+    }
+
+    #[test]
+    fn claude_needs_no_entry() {
+        let b = resolve(&Config::default(), "claude").unwrap();
+        assert_eq!(b.name(), "claude");
+        assert!(b.capabilities().live_input);
+    }
+
+    #[test]
+    fn unknown_kind_lists_supported() {
+        let c = cfg("[backends.x]\nkind = \"telepathy\"");
+        let err = resolve(&c, "x").err().unwrap().to_string();
+        assert!(
+            err.contains("telepathy") && err.contains("claude-cli"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn adapter_needs_a_command_and_is_a_stub() {
+        let c = cfg("[backends.a]\nkind = \"jsonl-adapter\"");
+        assert!(resolve(&c, "a").is_err());
+        let c = cfg("[backends.a]\nkind = \"jsonl-adapter\"\ncommand = [\"x\"]");
+        let b = resolve(&c, "a").unwrap();
+        assert_eq!(b.capabilities(), Capabilities::default());
+    }
+}

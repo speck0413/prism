@@ -20,8 +20,12 @@ Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different bi
 ## Commands
 
     harness init                                  create .harness/ (never overwrites)
-    harness doctor                                claude version, workspace, prompt size, argv, MCP, skills, agents
+    harness doctor                                backend, capability warnings, workspace, prompt size, argv, MCP, skills, agents
     harness ask <prompt> [--resume ID] [--model M]  stream one turn; prints session, tokens, cost
+    harness chat [--resume ID] [--model M]        live chat: type while the agent works (lines sent mid-turn print [queued]);
+                                                  /remember FACT, /interrupt, /quit
+    harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
+    harness memory [--numbered]                   print memory.md      harness forget N   remove line N
     harness mcp add NAME [--env K=V]... -- CMD [ARGS]...
     harness mcp add-http NAME URL
     harness mcp list | rm NAME

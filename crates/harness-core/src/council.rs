@@ -1,10 +1,10 @@
 //! Council retrospective: evidence file, each member's read, then the chair's merged list.
 
 use crate::agents::{self, Agent};
-use crate::claude::Setup;
 use crate::config::Member;
 use crate::dispatch::{dispatch, Call};
 use crate::engine::{iso_from_unix, now_iso, DispatchRecord, Meta};
+use crate::setup::Setup;
 use crate::stats::{self, GroupBy, Row};
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};

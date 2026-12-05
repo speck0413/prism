@@ -1,8 +1,9 @@
-//! One Claude call for a workflow role: the agent file picks model and tools.
+//! One call for a workflow role: the agent file picks model, tools and backend.
 
 use crate::agents::Agent;
-use crate::claude::{self, Setup};
-use crate::engine::{self, Meta, TurnOutcome, TurnRequest};
+use crate::backend::preflight;
+use crate::engine::{self, Meta, TurnOutcome};
+use crate::setup::{Overrides, Setup};
 use crate::workspace::Workspace;
 use anyhow::Result;
 
@@ -17,24 +18,26 @@ pub struct Call {
     pub meta: Meta,
 }
 
-/// Run the call to completion; the dispatch is recorded by the engine.
+/// Run the call to completion; the dispatch is recorded by the engine. A backend that lacks a
+/// feature the workspace uses gets a warning on stderr; resuming on one that cannot is an error.
 pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome> {
     let agent = call.agent.as_ref();
     let model = call.model.or_else(|| agent.and_then(|a| a.model.clone()));
     let tools = agent.and_then(|a| a.tools.clone());
-    let argv = setup.argv_with(
+    let backend_name = agent.and_then(|a| a.backend.clone());
+    let backend = setup.backend(backend_name.as_deref())?;
+    let req = setup.turn(
+        ws,
         &call.prompt,
-        call.resume.as_deref(),
-        model.as_deref(),
-        tools.as_deref(),
-        &call.extra_allow,
+        Overrides {
+            model: model.as_deref(),
+            tools: tools.as_deref(),
+            extra_allow: &call.extra_allow,
+            resume: call.resume.as_deref(),
+            meta: call.meta,
+            backend: backend_name.as_deref(),
+        },
     );
-    let req = TurnRequest {
-        ws: ws.clone(),
-        binary: claude::binary(),
-        argv,
-        model: setup.model(model.as_deref()),
-        meta: call.meta,
-    };
-    engine::run_turn(req, |_| {})
+    preflight(backend.as_ref(), &req.spec)?;
+    engine::run_turn(backend.as_ref(), &req, |_| {})
 }

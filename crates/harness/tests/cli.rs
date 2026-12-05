@@ -1,11 +1,15 @@
 //! End-to-end CLI tests against a fake `claude` script.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 printf '%s\0' "$@" > "$HARNESS_TEST_ARGV"
+echo "auto_memory=$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$HARNESS_TEST_ARGV.env"
 cat "$HARNESS_TEST_FIXTURE"
 "#;
 
@@ -23,6 +27,45 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 echo '{"type":"result","session_id":"sess-'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
 "#;
 
+/// A fake claude for live sessions (`--input-format stream-json`): reads one JSON user message per
+/// line. The message `slow` emits a tool use, then waits up to 5s for one more queued line and
+/// answers both in the same turn. Anything else is echoed. Logs argv/env per start (`argv.N`,
+/// `automem.N`) and the order of received lines and results (`order.log`).
+const LIVE_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/starts"
+printf '%s\0' "$@" > "$D/argv.$n"
+echo "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > "$D/automem.$n"
+sid="live-$n"
+inited=0
+content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+while IFS= read -r line; do
+  text=$(content "$line")
+  echo "recv:$text" >> "$D/order.log"
+  if [ $inited = 0 ]; then
+    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+    inited=1
+  fi
+  if [ "$text" = slow ]; then
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
+    if IFS= read -r -t 5 more; then
+      more=$(content "$more")
+      echo "recv:$more" >> "$D/order.log"
+      reply="handled slow and $more"
+    else
+      reply="handled slow"
+    fi
+  else
+    reply="echo $text"
+  fi
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
+  echo "result" >> "$D/order.log"
+  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+done
+"#;
+
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -34,7 +77,11 @@ impl Env {
             dir: tempfile::tempdir().unwrap(),
             bin: "fake-claude",
         };
-        for (name, text) in [("fake-claude", FAKE), ("fake-flow", FLOW_FAKE)] {
+        for (name, text) in [
+            ("fake-claude", FAKE),
+            ("fake-flow", FLOW_FAKE),
+            ("fake-live", LIVE_FAKE),
+        ] {
             let script = env.path(name);
             std::fs::write(&script, text).unwrap();
             make_executable(&script);
@@ -52,6 +99,51 @@ impl Env {
         let text = std::fs::read_to_string(&cfg).unwrap();
         std::fs::write(&cfg, text.replace("npx playwright test", e2e)).unwrap();
         env
+    }
+
+    /// An initialised workspace whose claude is the live-session fake.
+    fn live() -> Self {
+        let mut env = Self::new();
+        env.bin = "fake-live";
+        env.ok(&["init"]);
+        env
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn ws_file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.workspace().join(name)).unwrap_or_default()
+    }
+
+    /// Start `harness chat` with piped stdin and a line channel over stdout.
+    fn chat(&self, args: &[&str]) -> Chat {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
+        cmd.arg("chat")
+            .args(args)
+            .current_dir(self.workspace())
+            .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
+            .env("HARNESS_TEST_DIR", self.path("t"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for l in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(|l| l.ok())
+            {
+                let _ = tx.send(l);
+            }
+        });
+        Chat {
+            child,
+            stdin,
+            lines,
+            seen: String::new(),
+        }
     }
 
     fn reply(&self, n: u32, text: &str) {
@@ -122,6 +214,54 @@ impl Env {
         let mut parts: Vec<String> = raw.split('\0').map(String::from).collect();
         parts.pop(); // trailing separator
         parts
+    }
+}
+
+struct Chat {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    seen: String,
+}
+
+impl Chat {
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Read output until a line contains `needle`; panics after 10s of silence.
+    fn wait_for(&mut self, needle: &str) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| {
+                    panic!("timed out waiting for {needle:?}; saw:\n{}", self.seen)
+                });
+            self.seen.push_str(&line);
+            self.seen.push('\n');
+            if line.contains(needle) {
+                return line;
+            }
+        }
+    }
+
+    /// Close stdin (EOF), wait for exit and return all remaining output.
+    fn finish(mut self) -> String {
+        self.stdin.take();
+        let status = self.child.wait().unwrap();
+        while let Ok(l) = self.lines.recv_timeout(Duration::from_secs(2)) {
+            self.seen.push_str(&l);
+            self.seen.push('\n');
+        }
+        assert!(
+            status.success(),
+            "chat exited with {status}:\n{}",
+            self.seen
+        );
+        self.seen
     }
 }
 
@@ -534,4 +674,212 @@ fn retro_writes_evidence_and_a_chair_report() {
         "{report}"
     );
     assert!(report.contains("### skeptic (opus)"), "{report}");
+}
+
+fn dispatch_records(env: &Env) -> Vec<serde_json::Value> {
+    env.ws_file(".harness/runs/dispatches.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn chat_delivers_mid_turn_input_to_the_running_process() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("slow");
+    chat.wait_for("[Bash]");
+    chat.send("second");
+    chat.wait_for("[queued]");
+    chat.wait_for("handled slow and second");
+    let out = chat.finish();
+    assert!(out.contains("session live-1"), "{out}");
+    // The queued line reached the child before the single result.
+    assert_eq!(
+        env.read("t/order.log").lines().collect::<Vec<_>>(),
+        ["recv:slow", "recv:second", "result"]
+    );
+    assert_eq!(env.read("t/starts").trim(), "1");
+    let records = dispatch_records(&env);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["backend"], "claude");
+    assert!(env
+        .workspace()
+        .join(".harness/runs/transcripts/live-1.jsonl")
+        .exists());
+    let argv = env.read("t/argv.1");
+    assert!(argv.contains("--input-format\0stream-json"), "{argv:?}");
+    assert!(!argv.contains("bypass"));
+    assert_eq!(env.read("t/automem.1").trim(), "1");
+}
+
+#[test]
+fn chat_turns_one_after_another_write_one_record_each() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("one");
+    chat.wait_for("session live-1");
+    chat.send("two");
+    chat.wait_for("echo two");
+    let out = chat.finish();
+    assert!(!out.contains("[queued]"), "{out}");
+    assert_eq!(
+        env.read("t/order.log").lines().collect::<Vec<_>>(),
+        ["recv:one", "result", "recv:two", "result"]
+    );
+    assert_eq!(dispatch_records(&env).len(), 2);
+}
+
+#[test]
+fn chat_interrupt_restarts_with_resume() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("slow");
+    chat.wait_for("[Bash]");
+    chat.send("/interrupt");
+    chat.wait_for("[interrupted]");
+    chat.send("after");
+    chat.wait_for("echo after");
+    chat.finish();
+    assert_eq!(env.read("t/starts").trim(), "2");
+    let argv: Vec<String> = env.read("t/argv.2").split('\0').map(String::from).collect();
+    let at = argv
+        .iter()
+        .position(|a| a == "--resume")
+        .expect("no --resume");
+    assert_eq!(argv[at + 1], "live-1");
+    // The interrupted turn never produced a result.
+    assert_eq!(dispatch_records(&env).len(), 1);
+}
+
+#[test]
+fn chat_remember_is_not_sent_to_the_model() {
+    let env = Env::live();
+    let mut chat = env.chat(&[]);
+    chat.send("/remember tabs, not spaces");
+    chat.wait_for("remembered");
+    chat.finish();
+    assert_eq!(env.ws_file(".harness/memory.md"), "- tabs, not spaces\n");
+    assert_eq!(env.read("t/order.log"), "");
+}
+
+#[test]
+fn memory_is_written_only_on_request_and_reaches_the_prompt() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    assert!(!flag_of(&argv, "--system-prompt").contains("<memory>"));
+    assert_eq!(env.read("argv.env").trim(), "auto_memory=1");
+    assert!(!env.workspace().join(".harness/memory.md").exists());
+    assert_eq!(env.ok(&["memory"]), "");
+
+    env.ok(&["remember", "use tabs"]);
+    env.ok(&["remember", "ship on fridays"]);
+    assert_eq!(env.ok(&["memory"]), "- use tabs\n- ship on fridays\n");
+    assert_eq!(
+        env.ok(&["memory", "--numbered"]),
+        "1: - use tabs\n2: - ship on fridays\n"
+    );
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let sys = flag_of(&argv, "--system-prompt");
+    assert!(
+        sys.contains("<memory>\n- use tabs\n- ship on fridays\n</memory>\n<cwd>"),
+        "{sys}"
+    );
+
+    env.ok(&["forget", "1"]);
+    assert_eq!(env.ok(&["memory"]), "- ship on fridays\n");
+    assert!(!env.harness(&["forget", "9"]).status.success());
+    env.ok(&["forget", "1"]);
+    env.ok(&["ask", "hi"]);
+    assert!(!flag_of(&env.argv(), "--system-prompt").contains("<memory>"));
+}
+
+fn set_config(env: &Env, extra: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{extra}\n{text}")).unwrap();
+}
+
+#[test]
+fn dispatch_records_name_the_backend() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["ask", "hi"]);
+    assert_eq!(dispatch_records(&env)[0]["backend"], "claude");
+}
+
+#[test]
+fn unknown_backend_kind_names_the_supported_ones() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    set_config(
+        &env,
+        "backend = \"x\"\n[backends.x]\nkind = \"telepathy\"\n",
+    );
+    let out = env.harness(&["ask", "hi"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("telepathy") && err.contains("claude-cli") && err.contains("jsonl-adapter"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_backend_name_is_an_error() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    set_config(&env, "backend = \"nope\"\n");
+    let out = env.harness(&["ask", "hi"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nope"));
+}
+
+#[test]
+fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["mcp", "add", "fs", "--", "npx", "server"]);
+    set_config(
+        &env,
+        "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"my-adapter\", \"--json\"]\n",
+    );
+    let doctor = env.ok(&["doctor"]);
+    assert!(doctor.contains("backend: mine (jsonl-adapter)"), "{doctor}");
+    assert!(
+        doctor.contains("warning") && doctor.contains("MCP"),
+        "{doctor}"
+    );
+    let out = env.harness(&["ask", "hi"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not implemented yet"), "{err}");
+}
+
+#[test]
+fn agent_frontmatter_picks_the_backend() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    env.ok(&["agent", "new", "alt", "--description", "d"]);
+    let path = env.workspace().join(".harness/agents/alt.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replacen("---\n", "---\nbackend: gone\n", 1)).unwrap();
+    env.ok(&["task", "add", "t"]);
+    // A workflow role naming an unconfigured backend must fail loudly, not fall back.
+    std::fs::write(
+        env.workspace().join(".harness/workflows/alt.toml"),
+        "name = \"alt\"\n[[state]]\nid = \"go\"\nkind = \"agent\"\nagent = \"alt\"\n",
+    )
+    .unwrap();
+    env.ok(&["task", "add", "u", "--workflow", "alt"]);
+    let out = env.harness(&["flow", "run", "2"]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(all.contains("gone"), "{all}");
 }

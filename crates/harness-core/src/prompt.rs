@@ -15,6 +15,8 @@ pub struct PromptParts<'a> {
     /// `(relative path, contents)` of each project context file.
     pub project_files: &'a [(String, String)],
     pub skills: &'a [Skill],
+    /// Contents of `memory.md`.
+    pub memory: &'a str,
     pub cwd: &'a Path,
 }
 
@@ -24,6 +26,7 @@ pub fn render(template: &str, ctx: &PromptParts) -> String {
         .replace("{{tools}}", &tools_block(ctx.tools))
         .replace("{{project_context}}", &project_block(ctx.project_files))
         .replace("{{skills}}", &skills_block(ctx.skills))
+        .replace("{{memory}}", &memory_block(ctx.memory))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
     collapse_blank_lines(&filled)
 }
@@ -36,10 +39,12 @@ pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Re
     let tools = config.effective_tools(has_agents);
     let project_files = read_project_files(ws)?;
     let skills = crate::skills::list(ws)?;
+    let memory = crate::memory::read(ws)?;
     let ctx = PromptParts {
         tools: &tools,
         project_files: &project_files,
         skills: &skills,
+        memory: &memory,
         cwd: &ws.root,
     };
     Ok(render(&template, &ctx))
@@ -90,6 +95,13 @@ fn project_block(files: &[(String, String)]) -> String {
     }
     out.push_str("</project_context>");
     out
+}
+
+fn memory_block(memory: &str) -> String {
+    if memory.trim().is_empty() {
+        return String::new();
+    }
+    format!("<memory>\n{}\n</memory>", memory.trim_end())
 }
 
 fn skills_block(skills: &[Skill]) -> String {
@@ -145,6 +157,7 @@ mod tests {
             tools,
             project_files: files,
             skills,
+            memory: "",
             cwd: Path::new("/w"),
         }
     }
@@ -159,6 +172,20 @@ mod tests {
         assert!(!out.contains("\n\n\n"));
         assert!(!out.contains("project_context"));
         assert!(!out.contains("available_skills"));
+    }
+
+    #[test]
+    fn memory_section_only_when_there_is_memory() {
+        let t = tools(&["Read"]);
+        let mut c = ctx(&t, &[], &[]);
+        c.memory = "- use tabs\n";
+        let out = render(TEMPLATE, &c);
+        assert!(
+            out.contains("<memory>\n- use tabs\n</memory>\n<cwd>"),
+            "{out}"
+        );
+        c.memory = "\n";
+        assert!(!render(TEMPLATE, &c).contains("memory"));
     }
 
     #[test]

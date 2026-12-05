@@ -15,6 +15,8 @@ pub struct Agent {
     pub tools: Option<Vec<String>>,
     /// False for workflow roles that must not be offered to Claude as subagents.
     pub subagent: bool,
+    /// Run this role on a named backend instead of the configured default.
+    pub backend: Option<String>,
     pub prompt: String,
 }
 
@@ -52,6 +54,7 @@ fn load(path: &Path) -> Result<Agent> {
             .filter(|t| !t.is_empty())
             .map(|t| t.split(',').map(|s| s.trim().to_string()).collect()),
         subagent: fields.get("subagent").is_none_or(|v| v != "false"),
+        backend: fields.get("backend").filter(|b| !b.is_empty()).cloned(),
         prompt: body.trim().to_string(),
     })
 }
@@ -152,6 +155,7 @@ mod tests {
             model: Some("haiku".into()),
             tools: Some(vec!["Read".into()]),
             subagent: true,
+            backend: None,
             prompt: "p".into(),
         }];
         let v = agents_json(&agents);

@@ -1,5 +1,6 @@
 //! `.harness/harness.toml`: model, permissions, allowlist, tools, checks, council.
 
+use crate::backend::BackendConfig;
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -9,6 +10,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Name of the default backend (a key of `backends`, or the built-in `claude`).
+    pub backend: String,
+    pub backends: BTreeMap<String, BackendConfig>,
     pub model: String,
     pub permission_mode: String,
     pub allow: Vec<String>,
@@ -37,6 +41,8 @@ impl Default for Config {
     fn default() -> Self {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Self {
+            backend: "claude".into(),
+            backends: BTreeMap::new(),
             model: "sonnet".into(),
             permission_mode: "acceptEdits".into(),
             allow: strings(&[
@@ -107,6 +113,17 @@ mod tests {
         assert_eq!(council.members[1].name, "skeptic");
         assert_eq!(council.chair.agent, "council-chair");
         assert_eq!(c.model, "sonnet");
+    }
+
+    #[test]
+    fn backends_parse_with_a_default_of_claude() {
+        assert_eq!(Config::default().backend, "claude");
+        let c = Config::parse(
+            "backend = \"x\"\n[backends.x]\nkind = \"jsonl-adapter\"\ncommand = [\"a\", \"b\"]",
+        )
+        .unwrap();
+        assert_eq!(c.backend, "x");
+        assert_eq!(c.backends["x"].command, ["a", "b"]);
     }
 
     #[test]

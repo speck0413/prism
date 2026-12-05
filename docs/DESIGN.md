@@ -81,6 +81,7 @@ One process per turn: `claude -p <prompt>` with:
 --agents <json>                          (when subagents exist)
 --resume <session_id>                    (follow-up turns in a chat)
 ```
+This is the `claude-cli` backend; env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` is set on every process.
 `--bare` is **not** used: it ignores OAuth and needs an API key; subscription auth must keep working.
 The `claude` binary is `$HARNESS_CLAUDE_BIN` or `claude` on PATH (tests point it at a fake script).
 
@@ -100,8 +101,36 @@ shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. 
 The engine runs the process on a thread, sends `Event`s over an mpsc channel, writes every raw line
 to the transcript, and appends one dispatch record at the end. Both UIs consume the same channel.
 
+## Backends
+Everything above the engine talks to a `Backend` trait (`harness-core/src/backend.rs`) and the
+normalized `Event`s; Claude's flags and stream-json live only in `claude/`. Config: `backend =
+"claude"` (default) and optional `[backends.<name>] kind = "claude-cli" | "jsonl-adapter"`. An agent
+file may set `backend: <name>`. Dispatch records carry `backend`. Capabilities (`mcp`,
+`pre_tool_hooks`, `resume`, `subagents`, `cost`, `live_input`) let the core warn at `doctor` and at
+dispatch when the workspace uses something the backend lacks. `jsonl-adapter` is reserved and stubbed
+("not implemented yet"). Details: `docs/BACKENDS.md`.
+
+## Live sessions
+`session::start(backend, req)` returns a `SessionHandle`: `send(text)` (any time, including mid-turn;
+returns `Started` or `Queued`), `events()`, `interrupt()`, `close()` (finish outstanding work, then
+end). `control()` / `into_parts()` give a cloneable sender for a reader thread. Claude runs one
+`claude -p --input-format stream-json --output-format stream-json --verbose` process per session;
+user lines written to its stdin mid-turn are taken at the next step boundary and answered in the same
+turn (verified 2026-12-05: one `result` covered both). Each `result` writes one dispatch record and
+the transcript is appended per session id. `interrupt()` kills the process and restarts it with
+`--resume <session_id>`. Backends with `live_input == false` get a core fallback: mid-turn messages
+are queued and delivered, joined, as the next turn (with resume when supported). `harness chat` is
+the line-mode REPL over this; the TUI will use the same handle.
+
+## Memory
+Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+`harness remember "<fact>"` appends `- <fact>` to `.harness/memory.md`; `harness memory` prints it;
+`harness forget <n>` removes line n; `/remember <fact>` in `harness chat` does the same without
+sending it to the model. The prompt template's `{{memory}}` becomes `<memory>...</memory>` (dropped
+when empty); it is read when a session or turn starts.
+
 ## System prompt (pi-derived default, `prompts/system.md`)
-Templated with `{{tools}}`, `{{project_context}}`, `{{skills}}`, `{{cwd}}`. Empty sections are dropped.
+Templated with `{{tools}}`, `{{project_context}}`, `{{skills}}`, `{{memory}}`, `{{cwd}}`. Empty sections are dropped.
 ```
 You are a coding assistant running inside harness, a coding agent harness. Help users inspect files, run commands, and modify code.
 
@@ -116,6 +145,7 @@ You are a coding assistant running inside harness, a coding agent harness. Help 
 </rules>
 {{project_context}}
 {{skills}}
+{{memory}}
 <cwd>{{cwd}}</cwd>
 ```
 - `{{tools}}`: one `- Name: snippet` line per enabled built-in tool (Read: "Read file contents",
@@ -191,7 +221,7 @@ through HTTP. They cover more behaviour per token than unit tests and test what 
 ## Telemetry and monitoring
 `runs/dispatches.jsonl` record: `ts, session_id, task?, state?, agent?, model, duration_ms,
 num_turns, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd,
-tool_counts{name:n}, is_error, permission_denials, transcript`.
+tool_counts{name:n}, backend, is_error, permission_denials, transcript`.
 `harness stats [--by model|agent|state|tool] [--since <date>]` aggregates them. Both UIs tail the
 file, so they show runs started from any front end or terminal.
 
@@ -210,7 +240,7 @@ cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch ta
 - egui: `harness-gui`, separate crate so the TUI build never pulls in egui.
 
 ## Out of scope (fork or later)
-Own API/local-model agent loop (engine trait leaves room), worktrees and parallel tickets, planning
+Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets, planning
 from a brief, project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`).
 
 ## Extensions (embedded JavaScript)

@@ -32,6 +32,25 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Live chat: type while the agent works; lines sent mid-turn are queued
+    Chat {
+        /// Continue an earlier session
+        #[arg(long)]
+        resume: Option<String>,
+        /// Override the configured model
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Save a fact to .harness/memory.md (nothing is remembered automatically)
+    Remember { fact: String },
+    /// Print .harness/memory.md
+    Memory {
+        /// Prefix each line with its number (for `forget`)
+        #[arg(long)]
+        numbered: bool,
+    },
+    /// Remove line N of .harness/memory.md
+    Forget { n: usize },
     /// Manage MCP servers in .harness/mcp.json
     #[command(subcommand)]
     Mcp(McpCommand),
@@ -180,6 +199,10 @@ fn main() -> Result<()> {
             resume,
             model,
         }) => commands::ask(&prompt, resume, model),
+        Some(Command::Chat { resume, model }) => commands::chat(resume, model),
+        Some(Command::Remember { fact }) => commands::remember(&fact),
+        Some(Command::Memory { numbered }) => commands::memory_show(numbered),
+        Some(Command::Forget { n }) => commands::forget(n),
         Some(Command::Mcp(c)) => match c {
             McpCommand::Add { name, env, command } => commands::mcp_add(&name, &env, &command),
             McpCommand::AddHttp { name, url } => commands::mcp_add_http(&name, &url),

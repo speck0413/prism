@@ -1,14 +1,16 @@
 //! Subcommand implementations.
 
 use anyhow::{bail, Context, Result};
-use harness_core::claude::{self, Setup};
 use harness_core::dispatch::{dispatch, Call};
-use harness_core::engine::{self, Meta, TurnRequest};
+use harness_core::engine::{self, Meta};
+use harness_core::setup::{Overrides, Setup};
 use harness_core::stats::{self, GroupBy, Row};
-use harness_core::stream::Event;
+use harness_core::stream::{Done, Event};
 use harness_core::workspace::Workspace;
-use harness_core::{agents, council, flow, init as core_init, mcp, skills, tasks, workflow};
-use std::process::Command;
+use harness_core::{
+    agents, backend, council, flow, init as core_init, mcp, memory, session, skills, tasks,
+    workflow,
+};
 
 const ELIDED: &str = "<elided>";
 const NOTICE_CHARS: usize = 100;
@@ -29,16 +31,26 @@ pub fn init() -> Result<()> {
 }
 
 pub fn doctor() -> Result<()> {
-    let bin = claude::binary();
-    println!("claude: {bin} ({})", claude_version(&bin));
     let ws = workspace()?;
-    println!("workspace: {}", ws.root.display());
     let setup = Setup::load(&ws)?;
+    let backend = setup.backend(None)?;
+    let name = backend.name();
+    println!(
+        "backend: {name} ({})",
+        backend::kind_of(&setup.config, name)
+    );
+    let req = setup.turn(&ws, ELIDED, Overrides::default());
+    for line in backend.doctor(&req) {
+        println!("{line}");
+    }
+    println!("workspace: {}", ws.root.display());
     println!(
         "system prompt: {} chars",
         setup.system_prompt.chars().count()
     );
-    println!("argv: {}", elide(setup.argv(ELIDED, None, None)).join(" "));
+    for w in backend::capability_warnings(&req.spec, name, &backend.capabilities()) {
+        println!("warning: {w}");
+    }
     print_list(
         "mcp servers",
         mcp::list(&ws)?
@@ -48,26 +60,6 @@ pub fn doctor() -> Result<()> {
     print_list("skills", skills::list(&ws)?.into_iter().map(|s| s.name));
     print_list("agents", setup.agents.iter().map(|a| a.name.clone()));
     Ok(())
-}
-
-fn claude_version(bin: &str) -> String {
-    match Command::new(bin).arg("--version").output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        Ok(_) => "version check failed".into(),
-        Err(e) => format!("not runnable: {e}"),
-    }
-}
-
-/// Replace the user prompt and system prompt values so the argv stays readable.
-fn elide(mut argv: Vec<String>) -> Vec<String> {
-    for flag in ["-p", "--system-prompt"] {
-        if let Some(i) = argv.iter().position(|a| a == flag) {
-            argv[i + 1] = ELIDED.into();
-        }
-    }
-    argv.into_iter()
-        .map(|a| if a.is_empty() { "\"\"".into() } else { a })
-        .collect()
 }
 
 fn print_list(title: &str, items: impl Iterator<Item = String>) {
@@ -82,25 +74,20 @@ fn print_list(title: &str, items: impl Iterator<Item = String>) {
 pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Result<()> {
     let ws = workspace()?;
     let setup = Setup::load(&ws)?;
-    let req = TurnRequest {
-        argv: setup.argv(prompt, resume.as_deref(), model.as_deref()),
-        model: setup.model(model.as_deref()),
-        binary: claude::binary(),
-        meta: Meta::default(),
-        ws,
-    };
-    let outcome = engine::run_turn(req, print_event)?;
+    let backend = setup.backend(None)?;
+    let req = setup.turn(
+        &ws,
+        prompt,
+        Overrides {
+            model: model.as_deref(),
+            resume: resume.as_deref(),
+            ..Overrides::default()
+        },
+    );
+    backend::preflight(backend.as_ref(), &req.spec)?;
+    let outcome = engine::run_turn(backend.as_ref(), &req, print_event)?;
     if let Some(done) = &outcome.done {
-        let u = &done.usage;
-        println!(
-            "session {} | tokens in {} out {} cache read {} cache write {} | cost ${:.6}",
-            done.session_id,
-            u.input_tokens,
-            u.output_tokens,
-            u.cache_read_tokens,
-            u.cache_creation_tokens,
-            done.cost_usd
-        );
+        println!("{}", summary(done));
     }
     match outcome.error {
         Some(e) => bail!(e),
@@ -108,15 +95,100 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     }
 }
 
+fn summary(done: &Done) -> String {
+    let u = &done.usage;
+    format!(
+        "session {} | tokens in {} out {} cache read {} cache write {} | cost ${:.6}",
+        done.session_id,
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_read_tokens,
+        u.cache_creation_tokens,
+        done.cost_usd
+    )
+}
+
 fn print_event(event: &Event) {
     match event {
-        Event::Text(t) => println!("{t}"),
+        Event::Text { text } => println!("{text}"),
         Event::ToolUse { name, input, .. } => {
             let args: String = input.to_string().chars().take(NOTICE_CHARS).collect();
             println!("[{name}] {args}");
         }
         _ => {}
     }
+}
+
+/// A line-mode chat: type while the agent works; lines sent mid-turn are queued.
+/// `/remember <fact>` saves a memory without sending it, `/interrupt` aborts the running turn,
+/// `/quit` (or end of input) finishes outstanding work and exits.
+pub fn chat(resume: Option<String>, model: Option<String>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let backend = setup.backend(None)?;
+    let req = setup.session(
+        &ws,
+        Overrides {
+            model: model.as_deref(),
+            resume: resume.as_deref(),
+            ..Overrides::default()
+        },
+    );
+    backend::preflight(backend.as_ref(), &req.spec)?;
+    let (control, events) = session::start(&backend, &req)?.into_parts();
+    let printer = std::thread::spawn(move || {
+        for event in events {
+            match &event {
+                Event::Done(d) => println!("{}", summary(d)),
+                Event::Error { message } => println!("error: {message}"),
+                other => print_event(other),
+            }
+        }
+    });
+    for line in std::io::stdin().lines() {
+        let line = line?;
+        let line = line.trim();
+        if line == "/quit" {
+            break;
+        } else if line == "/interrupt" {
+            control.interrupt();
+            println!("[interrupted]");
+        } else if let Some(fact) = line.strip_prefix("/remember ") {
+            match memory::add(&ws, fact) {
+                Ok(()) => println!("remembered"),
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if !line.is_empty() && control.send(line)? == session::Delivery::Queued {
+            println!("[queued]");
+        }
+    }
+    control.close();
+    let _ = printer.join();
+    Ok(())
+}
+
+pub fn remember(fact: &str) -> Result<()> {
+    memory::add(&workspace()?, fact)?;
+    println!("remembered");
+    Ok(())
+}
+
+pub fn memory_show(numbered: bool) -> Result<()> {
+    let text = memory::read(&workspace()?)?;
+    if numbered {
+        for (i, l) in text.lines().enumerate() {
+            println!("{}: {l}", i + 1);
+        }
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+pub fn forget(n: usize) -> Result<()> {
+    let removed = memory::forget(&workspace()?, n)?;
+    println!("forgot {removed}");
+    Ok(())
 }
 
 pub fn mcp_add(name: &str, env: &[String], command: &[String]) -> Result<()> {
@@ -332,25 +404,6 @@ fn print_row(r: &Row) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn elide_hides_prompts_and_quotes_empty_values() {
-        let argv = vec![
-            "-p",
-            "secret",
-            "--system-prompt",
-            "long",
-            "--setting-sources",
-            "",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        assert_eq!(
-            elide(argv).join(" "),
-            "-p <elided> --system-prompt <elided> --setting-sources \"\""
-        );
-    }
 
     #[test]
     fn env_pairs_parse() {

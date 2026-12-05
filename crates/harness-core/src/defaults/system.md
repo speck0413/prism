@@ -11,4 +11,5 @@ You are a coding assistant running inside harness, a coding agent harness. Help 
 </rules>
 {{project_context}}
 {{skills}}
+{{memory}}
 <cwd>{{cwd}}</cwd>

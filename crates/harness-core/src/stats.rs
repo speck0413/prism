@@ -125,6 +125,7 @@ mod tests {
         DispatchRecord {
             ts: ts.into(),
             session_id: "s".into(),
+            backend: "claude".into(),
             task: None,
             state: Some("green".into()),
             agent: agent.map(String::from),

@@ -38,6 +38,9 @@ impl Workspace {
     pub fn system_prompt_path(&self) -> PathBuf {
         self.dir().join("prompts").join("system.md")
     }
+    pub fn memory_path(&self) -> PathBuf {
+        self.dir().join("memory.md")
+    }
     pub fn mcp_path(&self) -> PathBuf {
         self.dir().join("mcp.json")
     }
