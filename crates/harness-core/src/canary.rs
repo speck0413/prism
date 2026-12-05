@@ -1273,12 +1273,16 @@ mod tests {
 
     #[test]
     fn hard_results_save_beside_the_easy_ones() {
-        assert!(result_path("m", true)
-            .to_string_lossy()
-            .ends_with("canary/m-hard.json"));
-        assert!(result_path("m", false)
-            .to_string_lossy()
-            .ends_with("canary/m.json"));
+        let tail = |p: std::path::PathBuf| {
+            let c: Vec<_> = p.components().rev().take(2).collect();
+            format!(
+                "{}/{}",
+                c[1].as_os_str().to_string_lossy(),
+                c[0].as_os_str().to_string_lossy()
+            )
+        };
+        assert_eq!(tail(result_path("m", true)), "canary/m-hard.json");
+        assert_eq!(tail(result_path("m", false)), "canary/m.json");
     }
 
     #[test]

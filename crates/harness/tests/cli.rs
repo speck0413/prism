@@ -587,6 +587,16 @@ impl Env {
         self.dir.path().join(name)
     }
 
+    /// Make the workspace path go through a symlink, as macOS temp dirs do (/var is a link to
+    /// /private/var): the harness sees the resolved path, the test keeps using the link.
+    #[cfg(unix)]
+    fn through_symlink(&self) {
+        let ws = self.workspace();
+        let real = self.path("ws-real");
+        std::fs::rename(&ws, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &ws).unwrap();
+    }
+
     fn workspace(&self) -> PathBuf {
         let ws = self.path("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -840,6 +850,21 @@ fn read_only_search_commands_are_allowed_by_default_and_nothing_that_writes() {
 /// the kernel finishes tearing down a killed process just after its pipes close.
 fn gone(pid: &str) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    if !Path::new("/proc/self").exists() {
+        // No /proc (macOS): `kill -0` succeeds while the process exists.
+        while std::time::Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        return false;
+    }
     while std::time::Instant::now() < deadline {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(_) => return true,
@@ -875,7 +900,8 @@ fn leftover_ask(mode: &str, grace_ms: &str) -> (Env, Duration, String) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let alive = std::fs::read_to_string(format!("/proc/{}/stat", bystander.id())).is_ok();
+    // `try_wait` works on every OS (there is no /proc on macOS): `None` means still running.
+    let alive = bystander.try_wait().unwrap().is_none();
     bystander.kill().unwrap();
     bystander.wait().unwrap();
     assert!(alive, "a process the harness did not start was killed");
@@ -4592,11 +4618,24 @@ fn a_flow_blocks_when_the_agent_changed_a_gate_file() {
     let env = Env::flow("test -f built");
     env.ok(&["task", "add", "Login"]);
     // The red agent weakens the check; the flow must notice before it trusts any check result.
-    env.hook(1, "sed -i 's/test -f built/true/' .harness/harness.toml");
+    env.hook(1, "sed 's/test -f built/true/' .harness/harness.toml > .harness/h.tmp && mv .harness/h.tmp .harness/harness.toml");
     let out = env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "blocked", "{out}");
     assert!(out.contains("gate files changed"), "{out}");
     assert!(out.contains("harness.toml"), "{out}");
+    assert_eq!(env.calls(), 1, "no further dispatch after the change");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_flow_blocks_on_a_gate_file_change_when_the_workspace_is_behind_a_symlink() {
+    let env = Env::flow("test -f built");
+    env.through_symlink();
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "echo '# x' >> .harness/harness.toml");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked", "{out}");
+    assert!(out.contains("gate files changed"), "{out}");
     assert_eq!(env.calls(), 1, "no further dispatch after the change");
 }
 
@@ -7393,7 +7432,18 @@ fn golden(name: &str, actual: &str) {
 
 /// Replace what varies between runs (the workspace path, dates, a base commit) with fixed words.
 fn steady(env: &Env, text: &str, base: &str) -> String {
-    let mut out = text.replace(env.workspace().to_str().unwrap(), "<WS>");
+    // The workspace may be reached through a symlink (macOS /var -> /private/var): the harness
+    // prints the resolved path, the test knows the other one. Replace both, longest first.
+    let ws = env.workspace();
+    let mut forms = vec![ws.to_str().unwrap().to_string()];
+    if let Ok(c) = std::fs::canonicalize(&ws) {
+        forms.push(c.to_str().unwrap().to_string());
+    }
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    let mut out = text.to_string();
+    for f in forms {
+        out = out.replace(&f, "<WS>");
+    }
     if !base.is_empty() {
         out = out.replace(base, "<BASE>");
     }
@@ -7631,7 +7681,22 @@ fn golden_router_prompt() {
 
 #[test]
 fn golden_context_items_mcp_and_owner_feedback() {
+    golden_context(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn golden_context_is_the_same_when_the_workspace_is_behind_a_symlink() {
+    golden_context(true);
+}
+
+fn golden_context(symlinked: bool) {
     let env = Env::flow("true");
+    #[cfg(unix)]
+    if symlinked {
+        env.through_symlink();
+    }
+    let _ = symlinked;
     add_server(&env);
     env.ok(&["remember", "use tabs"]);
     std::fs::write(env.workspace().join("AGENTS.md"), "be nice\n").unwrap();

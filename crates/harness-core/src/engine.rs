@@ -40,6 +40,9 @@ fn kill_grace(guard: &GuardConfig) -> Duration {
 pub(crate) fn kill_group(pgid: u32) {
     #[cfg(unix)]
     {
+        if !may_signal_group(pgid, own_pgid()) {
+            return;
+        }
         let _ = Command::new("sh")
             .args(["-c", "kill -s KILL -- -$0 2>/dev/null", &pgid.to_string()])
             .status();
@@ -50,6 +53,23 @@ pub(crate) fn kill_group(pgid: u32) {
             .args(["/PID", &pgid.to_string(), "/T", "/F"])
             .output();
     }
+}
+
+/// The harness's own process group id.
+#[cfg(unix)]
+fn own_pgid() -> u32 {
+    extern "C" {
+        fn getpgrp() -> i32;
+    }
+    // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
+    u32::try_from(unsafe { getpgrp() }).unwrap_or(0)
+}
+
+/// A group may be signalled only when it is a real child group: never 0 or 1 (`-0`/`-1` would
+/// address the caller's group or every process) and never the harness's own group.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn may_signal_group(pgid: u32, own: u32) -> bool {
+    pgid > 1 && pgid != own
 }
 
 #[cfg(unix)]
@@ -898,6 +918,22 @@ pub fn iso_from_unix(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_foreign_or_own_process_group_is_never_signalled() {
+        assert!(!super::may_signal_group(0, 500));
+        assert!(!super::may_signal_group(1, 500));
+        assert!(!super::may_signal_group(500, 500));
+        assert!(super::may_signal_group(501, 500));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_refuses_the_harness_own_group() {
+        // If the guard failed this would SIGKILL the test process.
+        super::kill_group(super::own_pgid());
+        super::kill_group(0);
+        super::kill_group(1);
+    }
     use super::*;
     use std::path::Path;
 
