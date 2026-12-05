@@ -1,6 +1,8 @@
 //! `harness` command line.
 
 mod commands;
+mod remote;
+mod sessions;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -43,6 +45,21 @@ enum Command {
         /// Reload workspace files when they change (polls .harness/ every 2 s)
         #[arg(long)]
         watch: bool,
+        /// Start a detached session and attach to it (it keeps running when you detach)
+        #[arg(long, conflicts_with_all = ["resume", "watch"])]
+        detached: bool,
+    },
+    /// Detached sessions: a live backend session that keeps running without a terminal
+    #[command(subcommand)]
+    Session(SessionCommand),
+    /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords)
+    #[command(subcommand)]
+    Remote(RemoteCommand),
+    /// Run a harness command detached, output to .harness/runs/remote-<ts>.log (used by `remote run`)
+    #[command(hide = true)]
+    Detach {
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
     },
     /// Save a fact to .harness/memory.md (nothing is remembered automatically)
     Remember { fact: String },
@@ -109,6 +126,73 @@ enum Command {
         #[arg(long)]
         since: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Start a detached session holder and print its id
+    Start {
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// The holder itself (started by `session start`, not by hand)
+    #[command(hide = true)]
+    Serve {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// List sessions (id, status, live or stale, heartbeat age, start time)
+    List,
+    /// Print events after SEQ, then follow; stdin lines are sent; /interrupt /stop /detach
+    Attach {
+        id: String,
+        /// Skip events up to and including this sequence number
+        #[arg(long, default_value_t = 0)]
+        from: u64,
+        /// Machine-readable lines (used by `remote attach`)
+        #[arg(long, hide = true)]
+        json: bool,
+    },
+    /// Ask a session to finish its work and stop
+    Stop { id: String },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// Report harness, platform, claude and tmux on HOST
+    Check { host: String },
+    /// Copy this binary to ~/.local/bin/harness on HOST (asks first)
+    Install {
+        host: String,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run `harness init` in HOST:PATH
+    Init { target: String },
+    /// Start or reuse a detached session on HOST:PATH and attach to it
+    Chat {
+        target: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Reattach to a session (default: the most recent one still running), replaying what was missed
+    Attach { target: String, id: Option<String> },
+    /// Run a harness command detached on HOST:PATH: remote run HOST:PATH -- flow run --all
+    Run {
+        target: String,
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
+    /// Print the newest remote run log
+    Logs {
+        target: String,
+        #[arg(long)]
+        follow: bool,
+    },
+    /// List the sessions on HOST:PATH
+    Sessions { target: String },
 }
 
 #[derive(Subcommand)]
@@ -275,7 +359,35 @@ fn main() -> Result<()> {
             resume,
             model,
             watch,
-        }) => commands::chat(resume, model, watch),
+            detached,
+        }) => {
+            if detached {
+                commands::chat_detached(model)
+            } else {
+                commands::chat(resume, model, watch)
+            }
+        }
+        Some(Command::Session(c)) => match c {
+            SessionCommand::Start { model } => {
+                println!("{}", sessions::start(model.as_deref())?);
+                Ok(())
+            }
+            SessionCommand::Serve { id, model } => sessions::serve(&id, model),
+            SessionCommand::List => sessions::list(),
+            SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
+            SessionCommand::Stop { id } => sessions::stop(&id),
+        },
+        Some(Command::Detach { args }) => sessions::detach_run(&args),
+        Some(Command::Remote(c)) => match c {
+            RemoteCommand::Check { host } => remote::check(&host),
+            RemoteCommand::Install { host, yes } => remote::install(&host, yes),
+            RemoteCommand::Init { target } => remote::init(&target),
+            RemoteCommand::Chat { target, model } => remote::chat(&target, model.as_deref()),
+            RemoteCommand::Attach { target, id } => remote::attach(&target, id.as_deref()),
+            RemoteCommand::Run { target, args } => remote::run(&target, &args),
+            RemoteCommand::Logs { target, follow } => remote::logs(&target, follow),
+            RemoteCommand::Sessions { target } => remote::sessions(&target),
+        },
         Some(Command::Models { command }) => match command {
             None => commands::models_list(),
             Some(ModelsCommand::Pin { family, role }) => {

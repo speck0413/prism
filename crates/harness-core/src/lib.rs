@@ -9,6 +9,7 @@ pub mod claude;
 pub mod config;
 pub mod context;
 pub mod council;
+pub mod detached;
 pub mod dispatch;
 pub mod engine;
 pub mod ext;

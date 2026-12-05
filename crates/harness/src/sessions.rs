@@ -1,0 +1,451 @@
+//! Detached sessions: the holder (`session serve`), and the commands that start, list, attach to
+//! and stop it. All traffic goes through the files described in `harness_core::detached`.
+
+use crate::commands::{render_event, summary, workspace};
+use anyhow::{bail, Context, Result};
+use harness_core::backend;
+use harness_core::detached::{self, EventLog, Paths, State, Status, Tail};
+use harness_core::setup::{Overrides, Setup};
+use harness_core::stream::Event;
+use harness_core::workspace::Workspace;
+use harness_core::{context, session};
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(50);
+
+fn which(name: &str) -> Option<PathBuf> {
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe"] } else { &[""] };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|d| exts.iter().map(move |e| d.join(format!("{name}{e}"))))
+        .find(|p| p.is_file())
+}
+
+/// POSIX single-quote a word for a shell command line.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Start `exe args..` detached from this process and its terminal, output appended to `log`.
+/// With a `tmux_name` and tmux on PATH (and `HARNESS_NO_TMUX` unset) it runs in that tmux session;
+/// otherwise `setsid nohup` on Unix, or a detached process group on Windows.
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    log: &Path,
+    tmux_name: Option<&str>,
+) -> Result<()> {
+    let no_tmux = std::env::var_os("HARNESS_NO_TMUX").is_some_and(|v| !v.is_empty());
+    if let (Some(name), Some(tmux), false) = (tmux_name, which("tmux"), no_tmux) {
+        if spawn_tmux(&tmux, name, exe, args, cwd, log) {
+            return Ok(());
+        }
+    }
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let mut cmd = detached_command(exe, args);
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    cmd.spawn().context("starting the detached process")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn detached_command(exe: &Path, args: &[OsString]) -> Command {
+    let mut parts: Vec<OsString> = Vec::new();
+    if which("nohup").is_some() {
+        parts.push("nohup".into());
+    }
+    parts.push(exe.into());
+    parts.extend(args.iter().cloned());
+    let mut cmd;
+    if which("setsid").is_some() {
+        cmd = Command::new("setsid");
+        cmd.args(&parts);
+    } else {
+        use std::os::unix::process::CommandExt;
+        cmd = Command::new(&parts[0]);
+        cmd.args(&parts[1..]).process_group(0);
+    }
+    cmd
+}
+
+#[cfg(windows)]
+fn detached_command(exe: &Path, args: &[OsString]) -> Command {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    cmd
+}
+
+/// The tmux server has its own environment, so pass along what the holder needs.
+fn spawn_tmux(
+    tmux: &Path,
+    name: &str,
+    exe: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    log: &Path,
+) -> bool {
+    let mut line = String::from("env");
+    for (k, v) in std::env::vars() {
+        let keep = k == "PATH"
+            || k == "HOME"
+            || k == "TMPDIR"
+            || k.starts_with("HARNESS_")
+            || k.starts_with("XDG_");
+        if keep && !k.contains('=') {
+            line.push_str(&format!(" {}", shell_quote(&format!("{k}={v}"))));
+        }
+    }
+    line.push_str(&format!(" {}", shell_quote(&exe.to_string_lossy())));
+    for a in args {
+        line.push_str(&format!(" {}", shell_quote(&a.to_string_lossy())));
+    }
+    line.push_str(&format!(" >> {} 2>&1", shell_quote(&log.to_string_lossy())));
+    Command::new(tmux)
+        .args(["new-session", "-d", "-s", name, "-c"])
+        .arg(cwd)
+        .arg(line)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Start a detached holder and wait until it has written its state. Returns the session id.
+pub fn start(model: Option<&str>) -> Result<String> {
+    let ws = workspace()?;
+    let (id, paths) = detached::create(&ws)?;
+    let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
+    if let Some(m) = model {
+        args.push("--model".into());
+        args.push(m.into());
+    }
+    spawn_detached(
+        &std::env::current_exe()?,
+        &args,
+        &ws.root,
+        &paths.log(),
+        Some(&format!("harness-{id}")),
+    )?;
+    let end = Instant::now() + Duration::from_secs(15);
+    while paths.read_state().is_none() {
+        if Instant::now() > end {
+            bail!(
+                "the session holder did not start; see {}",
+                paths.log().display()
+            );
+        }
+        std::thread::sleep(TICK);
+    }
+    Ok(id)
+}
+
+fn persist(paths: &Paths, state: &Mutex<State>) {
+    if let Ok(s) = state.lock() {
+        let _ = paths.write_state(&s);
+    }
+}
+
+fn touch(state: &Mutex<State>, f: impl FnOnce(&mut State)) {
+    if let Ok(mut s) = state.lock() {
+        f(&mut s);
+        s.updated = detached::now();
+    }
+}
+
+/// The holder: owns one live backend session and serves it through the session files.
+pub fn serve(id: &str, model: Option<String>) -> Result<()> {
+    let ws = workspace()?;
+    let paths = Paths::existing(&ws, id)?;
+    let log = Arc::new(Mutex::new(EventLog::open(&paths)));
+    let state = Arc::new(Mutex::new(State::new(id, model.as_deref().unwrap_or(""))));
+    persist(&paths, &state);
+    match open_session(&ws, model.as_deref()) {
+        Ok((control, events, model_name)) => {
+            touch(&state, |s| s.model = model_name);
+            persist(&paths, &state);
+            hold(&paths, &log, &state, control, events)
+        }
+        Err(e) => {
+            let _ = log.lock().unwrap().append(&Event::Error {
+                message: format!("{e:#}"),
+            });
+            touch(&state, |s| s.status = Status::Error);
+            persist(&paths, &state);
+            Ok(())
+        }
+    }
+}
+
+fn open_session(
+    ws: &Workspace,
+    model: Option<&str>,
+) -> Result<(session::SessionControl, mpsc::Receiver<Event>, String)> {
+    context::expose_binary_on_path()?;
+    let setup = Setup::load(ws)?;
+    let backend = setup.backend(None)?;
+    let req = setup.session(
+        ws,
+        Overrides {
+            model,
+            ..Overrides::default()
+        },
+    );
+    backend::preflight(backend.as_ref(), &req.spec)?;
+    let name = req.spec.model.clone();
+    let (control, events) = session::start(&backend, &req)?.into_parts();
+    Ok((control, events, name))
+}
+
+fn hold(
+    paths: &Paths,
+    log: &Arc<Mutex<EventLog>>,
+    state: &Arc<Mutex<State>>,
+    control: session::SessionControl,
+    events: mpsc::Receiver<Event>,
+) -> Result<()> {
+    touch(state, |s| s.status = Status::Idle);
+    persist(paths, state);
+    let ended = Arc::new(AtomicBool::new(false));
+    {
+        let (paths, log, state, ended, control) = (
+            paths.clone(),
+            log.clone(),
+            state.clone(),
+            ended.clone(),
+            control.clone(),
+        );
+        std::thread::spawn(move || {
+            for event in events {
+                let seq = log.lock().unwrap().append(&event).unwrap_or(0);
+                touch(&state, |s| match &event {
+                    Event::Init { session_id, .. } => s.session_id = session_id.clone(),
+                    Event::Done(d) => {
+                        s.session_id = d.session_id.clone();
+                        if !control.is_busy() {
+                            s.status = Status::Idle;
+                        }
+                    }
+                    Event::Error { .. } if seq == 1 => s.status = Status::Error,
+                    _ => {}
+                });
+                persist(&paths, &state);
+            }
+            touch(&state, |s| {
+                if s.status != Status::Error {
+                    s.status = Status::Stopped;
+                }
+            });
+            persist(&paths, &state);
+            ended.store(true, Ordering::SeqCst);
+        });
+    }
+    let (mut inbox, mut ctl) = (Tail::new(), Tail::new());
+    let mut stopping = false;
+    let mut beat = Instant::now();
+    while !ended.load(Ordering::SeqCst) {
+        if !stopping {
+            for line in inbox.read(&paths.inbox()) {
+                let text = detached::inbox_text(&line);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                touch(state, |s| s.status = Status::Working);
+                persist(paths, state);
+                let _ = control.send(&text);
+            }
+        }
+        for line in ctl.read(&paths.control()) {
+            match line.trim() {
+                "interrupt" => control.interrupt(),
+                "stop" if !stopping => {
+                    stopping = true;
+                    control.close();
+                }
+                _ => {}
+            }
+        }
+        if beat.elapsed() >= Duration::from_secs(detached::HEARTBEAT_SECS) {
+            beat = Instant::now();
+            touch(state, |s| s.heartbeat = detached::now());
+            persist(paths, state);
+        }
+        std::thread::sleep(TICK);
+    }
+    Ok(())
+}
+
+/// One line per session: id, status, live|stale, heartbeat age in seconds, start time.
+pub fn list() -> Result<()> {
+    let ws = workspace()?;
+    for s in detached::list(&ws) {
+        let stale = if s.is_stale() { "stale" } else { "live" };
+        println!(
+            "{}\t{}\t{}\t{}s\t{}",
+            s.id,
+            s.status.name(),
+            stale,
+            detached::now().saturating_sub(s.heartbeat),
+            s.started
+        );
+    }
+    Ok(())
+}
+
+/// Ask the session to stop and wait for it; a stale holder is simply marked stopped.
+pub fn stop(id: &str) -> Result<()> {
+    let ws = workspace()?;
+    let paths = Paths::existing(&ws, id)?;
+    let Some(mut st) = paths.read_state() else {
+        bail!("session {id} has no state.json");
+    };
+    if st.status.is_over() {
+        println!("session {id} is already {}", st.status.name());
+        return Ok(());
+    }
+    if st.is_stale() {
+        st.status = Status::Stopped;
+        st.updated = detached::now();
+        paths.write_state(&st)?;
+        println!("session {id} had no heartbeat (holder gone); marked stopped");
+        return Ok(());
+    }
+    paths.command("stop")?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end {
+        if paths.read_state().is_some_and(|s| s.status.is_over()) {
+            println!("session {id} stopped");
+            return Ok(());
+        }
+        std::thread::sleep(TICK);
+    }
+    println!("stop requested for session {id}; it is finishing its work");
+    Ok(())
+}
+
+/// What the user typed while attached.
+enum In {
+    Line(String),
+    Eof,
+}
+
+/// Print events after `from`, then follow. Stdin lines go to the inbox; `/interrupt` and `/stop`
+/// go to the control file; `/detach` or end of input leaves the session running. With `json` the
+/// stored `{"seq","event"}` lines are printed as they are, ending with `{"end":"<why>"}`.
+pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
+    let ws = workspace()?;
+    let paths = Paths::existing(&ws, id)?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(In::Line(line)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(In::Eof);
+    });
+    let mut out = std::io::stdout().lock();
+    let mut emit =
+        |text: &str| -> bool { writeln!(out, "{text}").and_then(|()| out.flush()).is_ok() };
+    let mut tail = Tail::new();
+    let end;
+    'follow: loop {
+        let over = paths.read_state().is_some_and(|s| s.status.is_over());
+        let lines = tail.read(&paths.events());
+        let quiet = lines.is_empty();
+        for line in lines {
+            let Some((seq, event)) = detached::parse_event_line(&line) else {
+                continue;
+            };
+            if seq <= from {
+                continue;
+            }
+            let shown = if json {
+                Some(line)
+            } else {
+                match &event {
+                    Event::Done(d) => Some(summary(d)),
+                    Event::Error { message } => Some(format!("error: {message}")),
+                    other => render_event(other),
+                }
+            };
+            if let Some(text) = shown {
+                if !emit(&text) {
+                    return Ok(());
+                }
+            }
+        }
+        while let Ok(input) = rx.try_recv() {
+            match input {
+                In::Eof => {
+                    end = "detached";
+                    break 'follow;
+                }
+                In::Line(l) => match l.trim() {
+                    "/detach" => {
+                        end = "detached";
+                        break 'follow;
+                    }
+                    "/interrupt" => paths.command("interrupt")?,
+                    "/stop" => paths.command("stop")?,
+                    "" => {}
+                    text => paths.send(text)?,
+                },
+            }
+        }
+        if over && quiet {
+            end = "stopped";
+            break;
+        }
+        std::thread::sleep(TICK);
+    }
+    let _ = if json {
+        emit(&serde_json::json!({ "end": end }).to_string())
+    } else {
+        emit(&format!("[{end}]"))
+    };
+    Ok(())
+}
+
+/// `harness detach -- ARGS`: run this binary with ARGS detached, logging to
+/// `.harness/runs/remote-<ts>.log`; print the log path.
+pub fn detach_run(args: &[String]) -> Result<()> {
+    let ws = workspace()?;
+    std::fs::create_dir_all(ws.runs_dir())?;
+    let ts = detached::now();
+    let mut log = ws.runs_dir().join(format!("remote-{ts}.log"));
+    let mut n = 1;
+    while log.exists() {
+        log = ws.runs_dir().join(format!("remote-{ts}-{n}.log"));
+        n += 1;
+    }
+    std::fs::write(&log, "")?;
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    spawn_detached(
+        &std::env::current_exe()?,
+        &args,
+        &std::env::current_dir()?,
+        &log,
+        None,
+    )?;
+    println!("{}", log.display());
+    Ok(())
+}

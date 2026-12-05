@@ -19,6 +19,13 @@ workspace without a restart, and `harness advise` recommends changes from the re
 Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`). Phase 2 adds
 tasks, workflows, the flow runner, the planner and the council retrospective.
 
+## Remote development
+Sessions can run detached (`harness session start`, `harness chat --detached`) and on another machine
+over SSH (`harness remote chat HOST:PATH`): the session keeps running when you disconnect and
+`remote attach` replays what you missed. It uses your system `ssh` and `~/.ssh/config`, never handles
+passwords, never copies credentials, and installs harness on the host only when you ask
+(`harness remote install HOST`). See `docs/REMOTE.md`.
+
 ## Build and test
 
     cargo build
@@ -28,7 +35,8 @@ tasks, workflows, the flow runner, the planner and the council retrospective.
 
 Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different binary. Other
 environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS_CLAUDE_VERSIONS`
-(Claude versions directory), `HARNESS_WATCH_MS` (watch interval), `XDG_CACHE_HOME`.
+(Claude versions directory), `HARNESS_WATCH_MS` (watch interval), `XDG_CACHE_HOME`, `HARNESS_SSH_BIN`, `HARNESS_SCP_BIN`,
+`HARNESS_STATE_DIR`, `HARNESS_NO_TMUX`.
 
 ## Commands
 
@@ -39,6 +47,8 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   /remember FACT, /interrupt, /quit, /reload [item|all],
                                                   /skill:NAME /rules:FILE /design:NAME /memory (add to next message),
                                                   /mcp:NAME (attach an MCP server; restarts the session with resume)
+    harness session start [--model M] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
+    harness remote check|install|init|chat|attach|run|logs|sessions HOST[:PATH]      see docs/REMOTE.md
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
     harness memory [--numbered]                   print memory.md      harness forget N   remove line N
     harness ctx list                              print the manifest (one "- name: description" line per item)

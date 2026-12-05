@@ -223,6 +223,19 @@ the transcript is appended per session id. `interrupt()` kills the process and r
 are queued and delivered, joined, as the next turn (with resume when supported). `harness chat` is
 the line-mode REPL over this; the TUI will use the same handle.
 
+## Remote development
+`harness session serve <id>` is a long-lived holder that owns one live backend session
+(`SessionHandle`) and talks only through files under `.harness/runs/live/<id>/`: `inbox.jsonl`
+(user messages, tailed by byte offset), `events.jsonl` (`{"seq","event"}` per normalized event),
+`state.json` (pid, status, heartbeat) and `control` (`interrupt`, `stop`). `session start` launches it
+detached (tmux, else `setsid nohup`, else a Windows detached process group), so it outlives the
+starter; `session list|attach|stop` and `chat --detached` use the same files. `harness remote ...`
+runs the same commands on another host with the system `ssh` (BatchMode, `~/.ssh/config`, arguments
+as a vector, no passwords, nothing copied except the harness binary on a confirmed `remote install`)
+and reattaches by sequence number after a dropped connection. Core protocol:
+`harness-core/src/detached.rs`; CLI: `crates/harness/src/{sessions,remote}.rs`. Details:
+`docs/REMOTE.md`.
+
 ## Memory
 Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
 `harness remember "<fact>"` appends `- <fact>` to `.harness/memory.md`; `harness memory` prints it;

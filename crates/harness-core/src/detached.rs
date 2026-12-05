@@ -1,0 +1,324 @@
+//! Detached sessions: the file protocol between a session holder and anyone who talks to it.
+//!
+//! Everything lives under `.harness/runs/live/<id>/`:
+//! - `inbox.jsonl`: one user message per line, appended by anyone (`{"text":".."}`, or a bare line);
+//! - `events.jsonl`: every normalized event as `{"seq":N,"event":{..}}`, `seq` rising from 1;
+//! - `state.json`: pid, session id, status, timestamps and a heartbeat;
+//! - `control`: one command per line (`interrupt`, `stop`).
+//!
+//! Readers tail a file by byte offset ([`Tail`]); only complete lines are returned.
+
+use crate::stream::Event;
+use crate::workspace::{check_name, Workspace};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The heartbeat is refreshed this often (seconds).
+pub const HEARTBEAT_SECS: u64 = 2;
+/// A session whose heartbeat is older than this is stale (seconds).
+pub const STALE_SECS: u64 = 10;
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Starting,
+    Idle,
+    Working,
+    Stopped,
+    Error,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Stopped => "stopped",
+            Self::Error => "error",
+        }
+    }
+    /// Stopped or failed: nothing more will happen.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Stopped | Self::Error)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    pub id: String,
+    pub pid: u32,
+    pub session_id: String,
+    pub status: Status,
+    pub model: String,
+    pub started: u64,
+    pub updated: u64,
+    pub heartbeat: u64,
+}
+
+impl State {
+    pub fn new(id: &str, model: &str) -> Self {
+        let t = now();
+        Self {
+            id: id.to_string(),
+            pid: std::process::id(),
+            session_id: String::new(),
+            status: Status::Starting,
+            model: model.to_string(),
+            started: t,
+            updated: t,
+            heartbeat: t,
+        }
+    }
+    pub fn is_stale(&self) -> bool {
+        !self.status.is_over() && now().saturating_sub(self.heartbeat) > STALE_SECS
+    }
+}
+
+/// `.harness/runs/live`.
+pub fn live_root(ws: &Workspace) -> PathBuf {
+    ws.runs_dir().join("live")
+}
+
+/// The files of one session.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub dir: PathBuf,
+}
+
+impl Paths {
+    pub fn new(ws: &Workspace, id: &str) -> Result<Self> {
+        check_name(id)?;
+        Ok(Self {
+            dir: live_root(ws).join(id),
+        })
+    }
+    pub fn inbox(&self) -> PathBuf {
+        self.dir.join("inbox.jsonl")
+    }
+    pub fn events(&self) -> PathBuf {
+        self.dir.join("events.jsonl")
+    }
+    pub fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+    pub fn control(&self) -> PathBuf {
+        self.dir.join("control")
+    }
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("holder.log")
+    }
+    pub fn exists(&self) -> bool {
+        self.dir.is_dir()
+    }
+
+    /// Like [`Paths::new`] but the session must exist.
+    pub fn existing(ws: &Workspace, id: &str) -> Result<Self> {
+        let p = Self::new(ws, id)?;
+        if !p.exists() {
+            bail!("no session {id} in {}", live_root(ws).display());
+        }
+        Ok(p)
+    }
+
+    pub fn read_state(&self) -> Option<State> {
+        serde_json::from_str(&fs::read_to_string(self.state()).ok()?).ok()
+    }
+
+    /// Write the state atomically (temp file, then rename).
+    pub fn write_state(&self, s: &State) -> Result<()> {
+        let tmp = self.dir.join("state.json.tmp");
+        fs::write(&tmp, serde_json::to_string(s)?)?;
+        fs::rename(&tmp, self.state())?;
+        Ok(())
+    }
+
+    /// Append one user message to the inbox.
+    pub fn send(&self, text: &str) -> Result<()> {
+        append_line(
+            &self.inbox(),
+            &serde_json::json!({ "text": text }).to_string(),
+        )
+    }
+
+    /// Append a control command (`interrupt`, `stop`).
+    pub fn command(&self, cmd: &str) -> Result<()> {
+        append_line(&self.control(), cmd)
+    }
+}
+
+/// Create a new session directory with a fresh id.
+pub fn create(ws: &Workspace) -> Result<(String, Paths)> {
+    fs::create_dir_all(live_root(ws))?;
+    let mut n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    loop {
+        let id = format!("s{n}");
+        let p = Paths::new(ws, &id)?;
+        match fs::create_dir(&p.dir) {
+            Ok(()) => return Ok((id, p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).context("creating the session directory"),
+        }
+    }
+}
+
+/// Append `line` plus a newline in one write, so concurrent appenders do not interleave.
+pub fn append_line(path: &Path, line: &str) -> Result<()> {
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(format!("{}\n", line.trim_end_matches('\n')).as_bytes())?;
+    Ok(())
+}
+
+/// Tail a line file by byte offset. Only complete lines are returned.
+#[derive(Debug, Default)]
+pub struct Tail {
+    offset: u64,
+}
+
+impl Tail {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// New complete lines since the last call (none when the file does not exist yet).
+    pub fn read(&mut self, path: &Path) -> Vec<String> {
+        let Ok(mut f) = fs::File::open(path) else {
+            return Vec::new();
+        };
+        let Ok(len) = f.metadata().map(|m| m.len()) else {
+            return Vec::new();
+        };
+        if len <= self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
+            return Vec::new();
+        };
+        self.offset += end as u64 + 1;
+        String::from_utf8_lossy(&buf[..end])
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+}
+
+/// The text of one inbox line: `{"text":".."}` or a bare line.
+pub fn inbox_text(line: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str().map(String::from)))
+        .unwrap_or_else(|| line.to_string())
+}
+
+/// Appends events with rising sequence numbers (continuing after any already in the file).
+pub struct EventLog {
+    path: PathBuf,
+    seq: u64,
+}
+
+impl EventLog {
+    pub fn open(paths: &Paths) -> Self {
+        let seq = fs::read_to_string(paths.events()).map_or(0, |t| t.lines().count() as u64);
+        Self {
+            path: paths.events(),
+            seq,
+        }
+    }
+
+    pub fn append(&mut self, event: &Event) -> Result<u64> {
+        self.seq += 1;
+        let line = serde_json::json!({ "seq": self.seq, "event": event });
+        append_line(&self.path, &line.to_string())?;
+        Ok(self.seq)
+    }
+}
+
+/// One line of `events.jsonl`.
+pub fn parse_event_line(line: &str) -> Option<(u64, Event)> {
+    #[derive(Deserialize)]
+    struct Rec {
+        seq: u64,
+        event: Event,
+    }
+    let r: Rec = serde_json::from_str(line).ok()?;
+    Some((r.seq, r.event))
+}
+
+/// Every session of the workspace, newest first.
+pub fn list(ws: &Workspace) -> Vec<State> {
+    let mut out: Vec<State> = fs::read_dir(live_root(ws))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_string_lossy().into_owned();
+            Paths::new(ws, &id).ok()?.read_state()
+        })
+        .collect();
+    out.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_returns_only_complete_lines_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        let mut t = Tail::new();
+        assert!(t.read(&p).is_empty());
+        fs::write(&p, "a\nb").unwrap();
+        assert_eq!(t.read(&p), ["a"]);
+        append_line(&p, "").unwrap();
+        assert_eq!(t.read(&p), ["b"]);
+        assert!(t.read(&p).is_empty());
+    }
+
+    #[test]
+    fn inbox_lines_are_json_or_bare() {
+        assert_eq!(inbox_text("{\"text\":\"hi\\nthere\"}"), "hi\nthere");
+        assert_eq!(inbox_text("plain words"), "plain words");
+    }
+
+    #[test]
+    fn event_log_continues_its_sequence() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        let (_, p) = create(&ws).unwrap();
+        let mut log = EventLog::open(&p);
+        assert_eq!(log.append(&Event::Text { text: "x".into() }).unwrap(), 1);
+        let mut again = EventLog::open(&p);
+        assert_eq!(again.append(&Event::Text { text: "y".into() }).unwrap(), 2);
+        let lines = Tail::new().read(&p.events());
+        assert_eq!(parse_event_line(&lines[1]).unwrap().0, 2);
+    }
+
+    #[test]
+    fn stale_means_old_heartbeat_and_not_over() {
+        let mut s = State::new("a", "m");
+        assert!(!s.is_stale());
+        s.heartbeat -= 100;
+        assert!(s.is_stale());
+        s.status = Status::Stopped;
+        assert!(!s.is_stale());
+    }
+}

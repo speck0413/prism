@@ -46,7 +46,7 @@ fn auto_fingerprint(setup: &Setup) {
     }
 }
 
-fn workspace() -> Result<Workspace> {
+pub(crate) fn workspace() -> Result<Workspace> {
     Workspace::find(&std::env::current_dir()?)
 }
 
@@ -172,7 +172,7 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     }
 }
 
-fn summary(done: &Done) -> String {
+pub(crate) fn summary(done: &Done) -> String {
     let u = &done.usage;
     format!(
         "session {} | tokens in {} out {} cache read {} cache write {} | cost ${:.6}",
@@ -185,14 +185,21 @@ fn summary(done: &Done) -> String {
     )
 }
 
-fn print_event(event: &Event) {
+/// The line a text or tool-use event shows.
+pub(crate) fn render_event(event: &Event) -> Option<String> {
     match event {
-        Event::Text { text } => println!("{text}"),
+        Event::Text { text } => Some(text.clone()),
         Event::ToolUse { name, input, .. } => {
             let args: String = input.to_string().chars().take(NOTICE_CHARS).collect();
-            println!("[{name}] {args}");
+            Some(format!("[{name}] {args}"))
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+fn print_event(event: &Event) {
+    if let Some(line) = render_event(event) {
+        println!("{line}");
     }
 }
 
@@ -409,6 +416,12 @@ impl Printer {
 /// `/mcp:NAME` attaches an MCP server (the session restarts and resumes),
 /// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
 /// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
+pub fn chat_detached(model: Option<String>) -> Result<()> {
+    let id = crate::sessions::start(model.as_deref())?;
+    eprintln!("session {id} (the holder keeps running when you detach; `harness session stop {id}` ends it)");
+    crate::sessions::attach(&id, 0, false)
+}
+
 pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Result<()> {
     let ws = workspace()?;
     context::expose_binary_on_path()?;
