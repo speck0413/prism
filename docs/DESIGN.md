@@ -768,6 +768,13 @@ tasks (unset is `light`).
 - `[flow] red_model` and `redteam_model` (default empty) override the model of the `tdd-red` role and
   of the `red-team` / `milestone-red-team` roles; other roles take theirs from the agent file. Every
   default model stays `sonnet`: the flow-ladder benchmark decides.
+- **Review re-freezes tests.** When a reviewing state (`signal_fails`, such as `redteam`) replies
+  `changes_needed`, the tests it added or changed under `test_glob` are snapshotted again, so the
+  next green attempt is judged against them; the thread records "tests updated by review: re-frozen
+  (n files)". Green itself still may not edit frozen tests.
+- `[flow] auto_approve = true` (default `false`) passes human states without a human, with the thread
+  entry "auto-approved (config)". **Unsafe for real use**: it removes the approval gate. It exists so
+  unattended benchmark runs of the `full` tier can complete.
 
 **Planner and rubric.** The planner plans the fewest tasks that each deliver user-visible behaviour,
 prefers larger coherent tasks, groups them into milestones, and sets `--workflow`, `--review`,

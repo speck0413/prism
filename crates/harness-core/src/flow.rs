@@ -156,6 +156,8 @@ struct Run<'a> {
     task: Task,
     /// Hashes of the files a `freeze` state recorded (the tests red wrote).
     frozen: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// The glob the freeze used, so a review's added tests can be frozen too.
+    freeze_glob: std::cell::RefCell<String>,
     /// Set when the run is a group review rather than one task's walk.
     group: Option<GroupCtx>,
     /// Auto mode's model for the task, once a role needed it.
@@ -219,6 +221,7 @@ pub fn run_task(
         agents: agents::list(ws)?,
         task,
         frozen: Default::default(),
+        freeze_glob: Default::default(),
         group: None,
         auto: Default::default(),
         session_models: Default::default(),
@@ -236,6 +239,24 @@ impl Run<'_> {
         loop {
             let st = self.wf.states[idx].clone();
             self.enter(&st.id, &note)?;
+            if st.kind == Kind::Human && self.setup.config.flow.auto_approve {
+                thread::record(
+                    self.ws,
+                    self.task.id,
+                    Tk::Handoff,
+                    "flow",
+                    "auto-approved (config)",
+                    serde_json::json!({ "from": st.id, "to": st.id, "auto_approve": true }),
+                );
+                log(&format!("task {}: {} auto-approved", self.task.id, st.id));
+                note = "auto-approved (config)".into();
+                if idx + 1 == self.wf.task_len() {
+                    move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
+                    return Ok(Outcome::Done);
+                }
+                idx += 1;
+                continue;
+            }
             if st.kind == Kind::Human {
                 log(&format!(
                     "task {}: waiting for approval in {}",
@@ -272,6 +293,7 @@ impl Run<'_> {
                     note = n;
                     if let Some(patterns) = &st.freeze {
                         *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
+                        *self.freeze_glob.borrow_mut() = patterns.clone();
                     }
                     if idx + 1 == self.wf.task_len() {
                         move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
@@ -506,7 +528,11 @@ impl Run<'_> {
             }
             if st.frozen {
                 let changed = self.changed_frozen();
-                if !changed.is_empty() {
+                // A reviewer that sends the task back may add tests: they join the frozen set.
+                let reviewing = st.signal_fails && flagged.is_some();
+                if reviewing {
+                    self.refreeze(&st.id);
+                } else if !changed.is_empty() {
                     return Ok(Step::Fail(
                         format!(
                             "You changed tests that the red step wrote: {}. Restore them and \
@@ -771,6 +797,27 @@ impl Run<'_> {
         );
     }
 
+    /// Take a new snapshot of the test files after a reviewer's turn; record it when it differs.
+    fn refreeze(&self, state: &str) {
+        let glob = self.freeze_glob.borrow().clone();
+        let now = trust::hash_matching(&self.ws.root, &glob);
+        let n = {
+            let old = self.frozen.borrow();
+            now.iter().filter(|(k, v)| old.get(*k) != Some(*v)).count()
+        };
+        if n > 0 {
+            *self.frozen.borrow_mut() = now;
+            thread::record(
+                self.ws,
+                self.task.id,
+                Tk::Handoff,
+                "flow",
+                &format!("tests updated by review: re-frozen ({n} files)"),
+                serde_json::json!({ "from": state, "to": state, "refrozen": n }),
+            );
+        }
+    }
+
     /// Files the red step froze that changed or vanished since.
     fn changed_frozen(&self) -> Vec<String> {
         let frozen = self.frozen.borrow();
@@ -969,6 +1016,7 @@ pub fn run_review(
         agents: agents::list(ws)?,
         task: group.carrier().clone(),
         frozen: Default::default(),
+        freeze_glob: Default::default(),
         group: Some(GroupCtx {
             group: group.clone(),
             base: record.base.clone(),

@@ -4708,6 +4708,69 @@ fn a_redteam_that_adds_a_failing_test_sends_the_task_back_to_green() {
 }
 
 #[test]
+fn tests_added_by_a_reviewing_red_team_are_refrozen_for_the_next_green() {
+    let env = Env::flow("test -f built");
+    env.set_check("test_glob", "tests/**");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p tests && echo one > tests/a.spec");
+    env.hook(2, "touch built");
+    env.hook(3, "echo two > tests/b.spec; echo more >> tests/a.spec");
+    env.reply(3, "SIGNAL: changes_needed added edge cases");
+    let out = env.ok(&["flow", "run", "1"]);
+    // red, green, redteam (adds tests) -> green (leaves them alone), redteam
+    assert_eq!(env.calls(), 5, "{out}");
+    assert_eq!(env.task_state("0001"), "approve", "{out}");
+    let thread = env.thread("1");
+    assert!(
+        thread.iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("tests updated by review: re-frozen (2 files)"))),
+        "{thread:?}"
+    );
+}
+
+#[test]
+fn green_still_may_not_edit_tests_added_by_the_review() {
+    let env = Env::flow("test -f built");
+    env.set_check("test_glob", "tests/**");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p tests && echo one > tests/a.spec");
+    env.hook(2, "touch built");
+    env.hook(3, "echo two > tests/b.spec");
+    env.reply(3, "SIGNAL: changes_needed added edge cases");
+    env.hook(4, "echo weak > tests/b.spec");
+    env.hook(5, "echo two > tests/b.spec");
+    env.ok(&["flow", "run", "1"]);
+    // the second green edited a re-frozen test: it fails and goes again
+    assert_eq!(env.calls(), 6);
+    assert!(prompt_of(&env.call(5)).contains("tests/b.spec"));
+    assert_eq!(env.task_state("0001"), "approve");
+}
+
+#[test]
+fn auto_approve_passes_human_states_and_says_so() {
+    let env = Env::flow("test -f built");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("auto_approve = false"), "{text}");
+    std::fs::write(
+        &cfg,
+        text.replace("auto_approve = false", "auto_approve = true"),
+    )
+    .unwrap();
+    env.ok(&["task", "add", "Login"]);
+    env.hook(2, "touch built");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done", "{out}");
+    assert!(
+        env.thread("1")
+            .iter()
+            .any(|e| e["text"].as_str() == Some("auto-approved (config)")),
+        "{out}"
+    );
+}
+
+#[test]
 fn green_may_not_edit_the_tests_written_in_red() {
     let env = Env::flow("test -f built");
     env.set_check("test_glob", "tests/**");

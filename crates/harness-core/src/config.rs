@@ -37,6 +37,8 @@ pub struct FlowConfig {
     pub red_model: String,
     /// Model for the `red-team` and `milestone-red-team` roles.
     pub redteam_model: String,
+    /// Benchmarks only, unsafe for real use: human states pass without a human.
+    pub auto_approve: bool,
 }
 
 /// `[auto]`: the family words `model = "auto"` works between. Their order comes from catalogue
