@@ -1,0 +1,165 @@
+//! `.harness/mcp.json` in Claude's format; unknown fields are preserved on write.
+
+use crate::workspace::Workspace;
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Map, Value};
+
+const KEY: &str = "mcpServers";
+
+/// Read `mcp.json`; a missing file is an empty config.
+pub fn read(ws: &Workspace) -> Result<Value> {
+    let path = ws.mcp_path();
+    if !path.exists() {
+        return Ok(json!({ KEY: {} }));
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Write `mcp.json` pretty-printed.
+pub fn write(ws: &Workspace, value: &Value) -> Result<()> {
+    let path = ws.mcp_path();
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn servers_mut(value: &mut Value) -> Result<&mut Map<String, Value>> {
+    let root = value.as_object_mut().context("mcp.json is not an object")?;
+    root.entry(KEY)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("{KEY} is not an object"))
+}
+
+fn insert(ws: &Workspace, name: &str, entry: Value) -> Result<()> {
+    let mut value = read(ws)?;
+    let servers = servers_mut(&mut value)?;
+    if servers.contains_key(name) {
+        bail!("MCP server {name} already exists; remove it first");
+    }
+    servers.insert(name.to_string(), entry);
+    write(ws, &value)
+}
+
+/// Add a stdio server.
+pub fn add_stdio(
+    ws: &Workspace,
+    name: &str,
+    command: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<()> {
+    let mut entry = json!({ "command": command, "args": args });
+    if !env.is_empty() {
+        let env: Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        entry["env"] = Value::Object(env);
+    }
+    insert(ws, name, entry)
+}
+
+/// Add an HTTP server.
+pub fn add_http(ws: &Workspace, name: &str, url: &str) -> Result<()> {
+    insert(ws, name, json!({ "type": "http", "url": url }))
+}
+
+/// Remove a server; errors if it does not exist.
+pub fn remove(ws: &Workspace, name: &str) -> Result<()> {
+    let mut value = read(ws)?;
+    if servers_mut(&mut value)?.remove(name).is_none() {
+        bail!("no MCP server named {name}");
+    }
+    write(ws, &value)
+}
+
+/// `(name, one-line summary)` per server, sorted by name.
+pub fn list(ws: &Workspace) -> Result<Vec<(String, String)>> {
+    let mut value = read(ws)?;
+    let servers = servers_mut(&mut value)?;
+    Ok(servers
+        .iter()
+        .map(|(n, e)| (n.clone(), summary(e)))
+        .collect())
+}
+
+fn summary(entry: &Value) -> String {
+    if let Some(url) = entry.get("url").and_then(Value::as_str) {
+        return format!("http {url}");
+    }
+    let command = entry.get("command").and_then(Value::as_str).unwrap_or("?");
+    let args = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    format!("stdio {command} {args}").trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws() -> (tempfile::TempDir, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".harness")).unwrap();
+        let ws = Workspace::at(tmp.path());
+        (tmp, ws)
+    }
+
+    #[test]
+    fn missing_file_is_empty() {
+        let (_t, ws) = ws();
+        assert!(list(&ws).unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_stdio_with_env_then_list_and_remove() {
+        let (_t, ws) = ws();
+        let env = vec![("K".to_string(), "V".to_string())];
+        add_stdio(&ws, "fs", "npx", &["-y".into(), "srv".into()], &env).unwrap();
+        let v = read(&ws).unwrap();
+        assert_eq!(v["mcpServers"]["fs"]["command"], "npx");
+        assert_eq!(v["mcpServers"]["fs"]["env"]["K"], "V");
+        assert_eq!(
+            list(&ws).unwrap(),
+            vec![("fs".to_string(), "stdio npx -y srv".to_string())]
+        );
+        remove(&ws, "fs").unwrap();
+        assert!(list(&ws).unwrap().is_empty());
+        assert!(remove(&ws, "fs").is_err());
+    }
+
+    #[test]
+    fn stdio_without_env_omits_the_key() {
+        let (_t, ws) = ws();
+        add_stdio(&ws, "a", "cmd", &[], &[]).unwrap();
+        assert!(read(&ws).unwrap()["mcpServers"]["a"].get("env").is_none());
+    }
+
+    #[test]
+    fn add_http_sets_type_and_url() {
+        let (_t, ws) = ws();
+        add_http(&ws, "web", "https://x/mcp").unwrap();
+        let v = read(&ws).unwrap();
+        assert_eq!(
+            v["mcpServers"]["web"],
+            json!({"type": "http", "url": "https://x/mcp"})
+        );
+        assert_eq!(list(&ws).unwrap()[0].1, "http https://x/mcp");
+    }
+
+    #[test]
+    fn unknown_fields_survive_and_duplicates_are_rejected() {
+        let (_t, ws) = ws();
+        std::fs::write(ws.mcp_path(), r#"{"extra":{"a":1},"mcpServers":{}}"#).unwrap();
+        add_http(&ws, "w", "u").unwrap();
+        assert_eq!(read(&ws).unwrap()["extra"]["a"], 1);
+        assert!(add_http(&ws, "w", "u").is_err());
+    }
+}

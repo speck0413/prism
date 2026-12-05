@@ -1,0 +1,130 @@
+//! `.harness/harness.toml`: model, permissions, allowlist, tools, checks, council.
+
+use crate::workspace::Workspace;
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// Parsed `harness.toml`; every missing key takes its default.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub model: String,
+    pub permission_mode: String,
+    pub allow: Vec<String>,
+    pub tools: Vec<String>,
+    pub checks: BTreeMap<String, String>,
+    pub council: Option<Council>,
+}
+
+/// Council members plus the chair that merges their answers.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Council {
+    pub members: Vec<Member>,
+    pub chair: Member,
+}
+
+/// One council role: an agent file run on a model.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Member {
+    #[serde(default)]
+    pub name: String,
+    pub model: String,
+    pub agent: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        Self {
+            model: "sonnet".into(),
+            permission_mode: "acceptEdits".into(),
+            allow: strings(&[
+                "Bash(cargo:*)",
+                "Bash(git status:*)",
+                "Bash(git diff:*)",
+                "Bash(ls:*)",
+                "Bash(rg:*)",
+            ]),
+            tools: strings(&["Read", "Edit", "Write", "Bash"]),
+            checks: BTreeMap::new(),
+            council: None,
+        }
+    }
+}
+
+impl Config {
+    /// Parse TOML text.
+    pub fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).context("invalid harness.toml")
+    }
+
+    /// Load the workspace config; a missing file means all defaults.
+    pub fn load(ws: &Workspace) -> Result<Self> {
+        let path = ws.config_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| path.display().to_string())
+    }
+
+    /// Enabled tools, plus `Agent` when the workspace has subagents.
+    pub fn effective_tools(&self, has_agents: bool) -> Vec<String> {
+        let mut tools = self.tools.clone();
+        if has_agents && !tools.iter().any(|t| t == "Agent") {
+            tools.push("Agent".into());
+        }
+        tools
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_file_overrides_only_given_keys() {
+        let c = Config::parse("model = \"opus\"\nallow = []\n[checks]\ntest = \"make\"").unwrap();
+        assert_eq!(c.model, "opus");
+        assert!(c.allow.is_empty());
+        assert_eq!(c.permission_mode, "acceptEdits");
+        assert_eq!(c.checks["test"], "make");
+        assert!(c.council.is_none());
+    }
+
+    #[test]
+    fn shipped_default_file_parses_with_council() {
+        let c = Config::parse(include_str!("defaults/harness.toml")).unwrap();
+        let council = c.council.unwrap();
+        assert_eq!(council.members.len(), 2);
+        assert_eq!(council.members[1].name, "skeptic");
+        assert_eq!(council.chair.agent, "council-chair");
+        assert_eq!(c.model, "sonnet");
+    }
+
+    #[test]
+    fn agent_tool_added_once() {
+        let c = Config::default();
+        assert_eq!(c.effective_tools(false).len(), 4);
+        assert_eq!(c.effective_tools(true).last().unwrap(), "Agent");
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = Config::load(&Workspace::at(tmp.path())).unwrap();
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn invalid_toml_is_an_error() {
+        assert!(Config::parse("model = ").is_err());
+    }
+}

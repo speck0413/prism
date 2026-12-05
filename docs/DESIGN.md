@@ -1,0 +1,253 @@
+# harness: design
+
+A lean, workspace-scoped coding harness around the Claude Code CLI, written in Rust, with two front
+ends (a TUI and an egui app) over one core. Focus: software development with TDD, a red-team review
+step, and a council that runs retrospectives on token efficiency.
+
+Lineage: a fresh, small rewrite of the parts of PRISM (`../prism-starter`) that proved their value
+(owned Claude call, state machine, per-dispatch accounting, agents as markdown). PRISM's planner,
+import, packs, scaffolds and Tauri app are **not** carried over.
+
+## Principles
+1. **Minimal by default.** Pi's system prompt and four tools (Read, Edit, Write, Bash). Nothing else
+   loads unless the workspace asks for it.
+2. **Workspace only.** MCP servers, skills, subagents, prompts, tasks and workflows come only from
+   `<workspace>/.harness/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
+   user settings, plugins or global MCP.
+3. **Everything editable.** Every word an agent reads is a markdown file under `.harness/`. `harness
+   init` writes defaults; the code never hardcodes prompt text beyond those defaults.
+4. **Orchestrate, don't think.** The core is a state machine plus known prompts. Agents decide and
+   signal back. A check's verdict is its exit code. The core never parses agent prose beyond the
+   signal line.
+5. **Measure.** Every dispatch is recorded (tokens, cache, cost, turns, tools, duration). Prompt text
+   must earn its tokens.
+6. **Light dependencies.** Plain threads + `std::sync::mpsc`, no async runtime. `clap`, `serde`,
+   `serde_json`, `toml`, `anyhow`, `ratatui`/`crossterm` (TUI crate only), `eframe` (egui crate only).
+
+## Layout
+```
+Cargo.toml                 workspace
+crates/harness-core        library: everything except rendering
+crates/harness             bin `harness`: CLI subcommands; no subcommand = TUI (ratatui)
+crates/harness-egui        bin `harness-gui`: egui front end over the same core
+```
+
+## Workspace files (`.harness/`)
+```
+harness.toml               model, permission mode, allowlist, check commands, council
+prompts/system.md          system prompt (pi-derived, templated)
+mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}
+skills/<name>/SKILL.md     skills (frontmatter: name, description)
+agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools)
+workflows/<name>.toml      state machines
+tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated) + body
+runs/dispatches.jsonl      one record per Claude call (gitignored)
+runs/transcripts/<session>.jsonl  raw stream-json per call (gitignored)
+retros/<date>.md           council retrospectives
+```
+Workspace root = the nearest ancestor of cwd containing `.harness/`.
+
+### harness.toml (defaults written by `harness init`)
+```toml
+model = "sonnet"                 # passed to --model (haiku|sonnet|opus or a full id)
+permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
+tools = ["Read", "Edit", "Write", "Bash"]
+
+[checks]
+test = "cargo test"              # used by workflows as {{checks.test}}
+
+[council]
+members = [
+  { name = "economist", model = "sonnet", agent = "council-economist" },
+  { name = "skeptic",   model = "opus",   agent = "council-skeptic" },
+]
+chair = { model = "opus", agent = "council-chair" }
+```
+
+## The Claude call (engine)
+One process per turn: `claude -p <prompt>` with:
+```
+--output-format stream-json --verbose
+--model <model>
+--system-prompt <rendered .harness/prompts/system.md>
+--tools <comma list>                     (+ "Agent" only when .harness/agents has subagents)
+--setting-sources ""                     (no user/project/local settings, CLAUDE.md, skills, plugins)
+--strict-mcp-config --mcp-config <.harness/mcp.json>   (only when the file has servers;
+                                           otherwise --strict-mcp-config alone)
+--disable-slash-commands
+--permission-mode <permission_mode>
+--allowedTools <allow...>                (when non-empty)
+--agents <json>                          (when subagents exist)
+--resume <session_id>                    (follow-up turns in a chat)
+```
+`--bare` is **not** used: it ignores OAuth and needs an API key; subscription auth must keep working.
+The `claude` binary is `$HARNESS_CLAUDE_BIN` or `claude` on PATH (tests point it at a fake script).
+
+Measured (2026-12-05, claude 2.1.333, Haiku, Read only): whole-call context 3.6k tokens, init event
+shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. Fixture:
+`crates/harness-core/tests/fixtures/read_turn.jsonl`.
+
+### Stream events (parsed from stream-json lines)
+- `{"type":"system","subtype":"init"}` → `Init { session_id, model, tools, mcp_servers }`
+- `{"type":"assistant"}` content blocks → `Text(String)`, `ToolUse { id, name, input }`, plus the
+  message `usage`
+- `{"type":"user"}` with `tool_result` blocks → `ToolResult { id, is_error, preview }` (first ~400 chars)
+- `{"type":"rate_limit_event"}` → `RateLimit { status, resets_at }`
+- `{"type":"result"}` → `Done { session_id, is_error, num_turns, duration_ms, cost_usd, usage, permission_denials, result }`
+- anything else → ignored (kept in the raw transcript)
+
+The engine runs the process on a thread, sends `Event`s over an mpsc channel, writes every raw line
+to the transcript, and appends one dispatch record at the end. Both UIs consume the same channel.
+
+## System prompt (pi-derived default, `prompts/system.md`)
+Templated with `{{tools}}`, `{{project_context}}`, `{{skills}}`, `{{cwd}}`. Empty sections are dropped.
+```
+You are a coding assistant running inside harness, a coding agent harness. Help users inspect files, run commands, and modify code.
+
+<tools>
+{{tools}}
+</tools>
+
+<rules>
+- Use bash for file operations like ls, rg, find
+- Be concise in your responses
+- Show file paths clearly when working with files
+</rules>
+{{project_context}}
+{{skills}}
+<cwd>{{cwd}}</cwd>
+```
+- `{{tools}}`: one `- Name: snippet` line per enabled built-in tool (Read: "Read file contents",
+  Bash: "Execute bash commands (ls, grep, find, etc.)", Edit: "Make surgical edits to files (find exact
+  text and replace)", Write: "Create or overwrite files", Agent: "Delegate a task to a subagent").
+- `{{project_context}}`: `<project_context>` with `AGENTS.md` and/or `CLAUDE.md` from the workspace root
+  only.
+- `{{skills}}`: pi-style index, only when skills exist:
+  `<available_skills>` with one `<skill><name/><description/><location/></skill>` each, preceded by
+  "Read a skill's file when the task matches its description."
+
+## Subagents
+`.harness/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.
+The same files are the roles that workflow states dispatch (their body becomes the user-message
+preamble for that state, and their `model`/`tools` override the defaults for that call).
+
+## Tasks
+Markdown files with TOML-free YAML-ish frontmatter (`key: value` lines between `---`). IDs are
+zero-padded integers. CLI: `harness task add|list|show|move|rm`.
+
+## Workflows (state machines)
+```toml
+name = "tdd"
+description = "red -> green -> red team -> human approval"
+
+[[state]]
+id = "red"
+kind = "agent"            # agent | command | human
+agent = "tdd-red"
+check = "{{checks.test}}" # optional; run after the agent
+expect = "fail"           # pass | fail: what the check must do to advance
+
+[[state]]
+id = "green"
+kind = "agent"
+agent = "implementer"
+check = "{{checks.test}}"
+expect = "pass"
+max_attempts = 3
+
+[[state]]
+id = "redteam"
+kind = "agent"
+agent = "red-team"
+on_fail = "green"         # where a `fail` signal (or failed check) sends the task
+
+[[state]]
+id = "approve"
+kind = "human"
+```
+Rules (ported from PRISM's default policy): advance one state forward on success; on failure go to
+`on_fail` (any earlier state) or retry the same state until `max_attempts` (default 2), then the task
+is `blocked`. Every agent's reply must end with a signal line:
+`SIGNAL: pass|fail|blocked <one-line note>`; a missing signal counts as `blocked`. Command states
+and checks are judged by exit code only; the agent gets the path to the saved output, not a digest.
+A task's frontmatter `state` is the source of truth; transitions are appended to the task body under
+`## History`.
+
+### Testing stance: end-to-end first
+The default workflow and agent prompts target **integration / end-to-end tests that drive the real
+app the way a user does**: a browser app through Playwright, a CLI through its binary, a service
+through HTTP. They cover more behaviour per token than unit tests and test what users actually do.
+- `red` writes the smallest failing end-to-end test for the task's behaviour (one user story, real
+  entry point, no mocks of the app's own code).
+- `green` makes it pass without editing that test.
+- Unit tests only for pure logic whose edge cases are too many or too slow to reach end to end; the
+  agent must say why in its signal note.
+- `redteam` checks that each acceptance behaviour has an end-to-end test, tries to break the app as
+  a user would (bad input, empty states, reload, two tabs), and fails the task with the exact steps.
+- `[checks]` gains `e2e` (e.g. `npx playwright test`) and workflows use `{{checks.e2e}}` by default.
+
+
+## Telemetry and monitoring
+`runs/dispatches.jsonl` record: `ts, session_id, task?, state?, agent?, model, duration_ms,
+num_turns, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd,
+tool_counts{name:n}, is_error, permission_denials, transcript`.
+`harness stats [--by model|agent|state|tool] [--since <date>]` aggregates them. Both UIs tail the
+file, so they show runs started from any front end or terminal.
+
+## Council retrospective
+`harness retro [--since <date>]`: writes a short evidence file (stats table + paths of the
+transcripts in range), dispatches each council member read-only (tools: Read, Bash) with its agent
+prompt and that file, then the chair merges their answers into `retros/<date>.md`: ranked proposals
+to cut tokens (prompt lines, tools, workflow steps), each with the measured evidence. Nothing is
+applied automatically.
+
+## Front ends
+Both show four views: **Chat** (streaming transcript, input, status: model, context tokens, session
+cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch table, totals by model),
+**Setup** (MCP servers, subagents, skills, workflows: list, add, remove).
+- TUI: `ratatui` + `crossterm`, `harness` with no subcommand.
+- egui: `harness-gui`, separate crate so the TUI build never pulls in egui.
+
+## Out of scope (fork or later)
+Own API/local-model agent loop (engine trait leaves room), worktrees and parallel tickets, planning
+from a brief, project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`).
+
+## Extensions (embedded JavaScript)
+Goal: like pi's TypeScript extensions, an agent can extend the harness by dropping a file in the
+workspace, with no runtime to install. Engine: **QuickJS via `rquickjs`** (C source vendored and
+compiled into the binary, no system dependency at run time). JavaScript because models write it most
+fluently and it is closest to pi's extensions. TypeScript type-stripping may come later if it proves
+worth its weight.
+
+Files: `.harness/extensions/*.js` (workspace only, loaded in name order, reloaded by `/reload` or
+`harness ext reload`). Each file is an ES module whose default export receives the API:
+```js
+export default function (h) {
+  h.tool({ name, description, schema, run: (args, ctx) => result });   // tool the model can call
+  h.on("before_turn", (turn) => { turn.prompt += "..."; });           // edit prompt/model/tools
+  h.on("event", (ev) => {});                                           // every stream event
+  h.on("after_turn", (record) => {});                                  // dispatch record
+  h.on("pre_tool", (call) => ({ allow: false, reason: "..." }));       // veto a tool call
+  h.on("transition", (task, from, to) => {});                          // workflow moves
+  h.command({ name, description, run: (args, ctx) => {} });            // /name in TUI and egui
+  h.step({ kind, run: (task, ctx) => "pass" | "fail" | "blocked" });   // new workflow step kind
+  h.status((ctx) => "text");                                           // status-line segment
+}
+```
+Host API (`h.*` and `ctx.*`), deliberately small: `read(path)`, `write(path, text)`, `exec(cmd, args,
+{timeout})` → `{code, stdout, stderr}`, `log(msg)`, `config` (harness.toml as an object), `workspace`
+(root path). Paths are confined to the workspace root.
+
+How each hook reaches Claude:
+- **Tools:** the harness binary is also an MCP stdio server (`harness mcp-serve`) exposing every
+  extension tool. It is added to the call's MCP config automatically when any extension defines a
+  tool, so extension tools appear as `mcp__harness__<name>`.
+- **pre_tool:** passed as Claude Code hooks through `--settings '{"hooks":{"PreToolUse":[...]}}'`
+  whose command is `harness hook pre_tool`; it runs the extensions and answers allow/deny.
+  `--setting-sources ""` still applies, so no user hooks load.
+- **before_turn / event / after_turn / transition / step / command / status:** run in-process.
+
+`harness ext new <name>` writes a commented starter file that uses every hook once.
+`harness ext list` shows each extension and what it registered; a failing extension is
+reported and skipped, never fatal.

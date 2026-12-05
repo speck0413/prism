@@ -1,0 +1,33 @@
+# harness
+
+A lean, workspace-scoped coding harness around the Claude Code CLI, written in Rust. It runs
+`claude -p` with a minimal system prompt and four tools, loads MCP servers, skills and subagents
+only from `<workspace>/.harness/`, and records every call (tokens, cache, cost, tools). See
+`docs/DESIGN.md` for the full design.
+
+Phase 1 is the core library (`crates/harness-core`) and the CLI (`crates/harness`).
+
+## Build and test
+
+    cargo build
+    cargo test
+    cargo clippy --all-targets -- -D warnings
+    cargo fmt --check
+
+Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different binary.
+
+## Commands
+
+    harness init                                  create .harness/ (never overwrites)
+    harness doctor                                claude version, workspace, prompt size, argv, MCP, skills, agents
+    harness ask <prompt> [--resume ID] [--model M]  stream one turn; prints session, tokens, cost
+    harness mcp add NAME [--env K=V]... -- CMD [ARGS]...
+    harness mcp add-http NAME URL
+    harness mcp list | rm NAME
+    harness agent new NAME --description D [--model M] [--tools a,b]
+    harness agent list
+    harness skill new NAME --description D
+    harness skill list
+    harness stats [--by model|agent|state|tool] [--since YYYY-MM-DD]
+
+Run `harness` with no subcommand for help.

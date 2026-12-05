@@ -1,0 +1,14 @@
+model = "sonnet"                 # passed to --model (haiku|sonnet|opus or a full id)
+permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)"]
+tools = ["Read", "Edit", "Write", "Bash"]
+
+[checks]
+test = "cargo test"              # used by workflows as {{checks.test}}
+
+[council]
+members = [
+  { name = "economist", model = "sonnet", agent = "council-economist" },
+  { name = "skeptic",   model = "opus",   agent = "council-skeptic" },
+]
+chair = { model = "opus", agent = "council-chair" }
