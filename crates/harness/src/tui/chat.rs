@@ -2,18 +2,20 @@
 //! slash commands. The logic mirrors `harness chat`; only the rendering differs.
 
 use super::app::{App, Msg};
-use super::widgets::{trunc, wrap, Input};
+use super::theme::Tok;
+use super::widgets::wrap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use harness_core::auto;
+use harness_core::lineedit::{Action, Editor, Key};
 use harness_core::reload::Item;
 use harness_core::session::{self, Delivery, SessionControl};
 use harness_core::setup::Overrides;
 use harness_core::stream::Event;
 use harness_core::{catalogue, context, memory};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashSet;
 
@@ -43,7 +45,7 @@ pub(super) enum Entry {
 
 pub(super) struct Chat {
     pub items: Vec<Entry>,
-    pub input: Input,
+    pub input: Editor,
     live: Option<SessionControl>,
     gen: u64,
     sid: String,
@@ -76,7 +78,7 @@ impl Chat {
     pub fn new(routing: bool) -> Chat {
         Chat {
             items: Vec::new(),
-            input: Input::default(),
+            input: Editor::new(),
             live: None,
             gen: 0,
             sid: String::new(),
@@ -413,22 +415,31 @@ impl App {
             return;
         }
         let empty = self.chat.input.is_empty();
+        let has_tools = !self.chat.tools().is_empty();
         match k.code {
             // Esc never interrupts the agent.
             KeyCode::Esc => self.chat.scroll = 0,
-            KeyCode::Enter if empty => self.chat_toggle_tool(),
-            KeyCode::Enter => {
-                let line = self.chat.input.take();
-                self.chat_submit(line.trim());
-            }
-            KeyCode::Up if empty => self.chat_move_tool(-1),
-            KeyCode::Down if empty => self.chat_move_tool(1),
+            KeyCode::Enter if empty && k.modifiers.is_empty() => self.chat_toggle_tool(),
+            KeyCode::Up if empty && has_tools => self.chat_move_tool(-1),
+            KeyCode::Down if empty && has_tools => self.chat_move_tool(1),
             KeyCode::PageUp => self.chat.scroll += self.chat.page,
             KeyCode::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(self.chat.page),
             _ => {
-                self.chat.input.edit(k);
+                // Enter sends; Shift+Enter, Alt+Enter and Ctrl+J add a line (lineedit).
+                match crate::chatinput::key_from_event(&k) {
+                    None | Some(Key::Interrupt | Key::Eof) => {}
+                    Some(key) => {
+                        if let Action::Submit(text) = self.chat.input.apply(key) {
+                            self.chat_submit(text.trim());
+                        }
+                    }
+                }
             }
         }
+    }
+
+    pub(super) fn chat_paste(&mut self, text: &str) {
+        self.chat.input.apply(Key::Paste(text.to_string()));
     }
 
     pub(super) fn chat_mouse(&mut self, m: MouseEvent) {
@@ -686,32 +697,28 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     fn chat_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let th = &self.theme;
         let mut out: Vec<Line<'static>> = Vec::new();
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = th.dim();
         for (n, item) in self.chat.items.iter().enumerate() {
             match item {
                 Entry::User { text, queued } => {
-                    let lines = wrap(text, width.saturating_sub(5));
+                    let lines = wrap(text, width.saturating_sub(3));
                     for (i, l) in lines.iter().enumerate() {
                         let mut spans = vec![Span::styled(
-                            if i == 0 { "you> " } else { "     " },
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
+                            if i == 0 { "› " } else { "  " },
+                            th.bold(Tok::Accent),
                         )];
-                        spans.push(Span::raw(l.clone()));
+                        spans.push(Span::styled(l.clone(), th.bold(Tok::Text)));
                         if *queued && i == lines.len() - 1 {
-                            spans.push(Span::styled(
-                                " [queued]",
-                                Style::default().fg(Color::Yellow),
-                            ));
+                            spans.push(Span::styled(" [queued]", th.fg(Tok::NeedsYou)));
                         }
                         out.push(Line::from(spans));
                     }
                 }
                 Entry::Assistant(text) => {
                     for l in wrap(text, width.saturating_sub(2)) {
-                        out.push(Line::from(format!("  {l}")));
+                        out.push(Line::styled(format!("  {l}"), th.text()));
                     }
                 }
                 Entry::Tool {
@@ -722,61 +729,68 @@ impl App {
                     ..
                 } => {
                     let selected = self.chat.selected_tool == Some(n);
-                    let mark = if selected { "›" } else { " " };
                     let arrow = if *expanded { "▾" } else { "▸" };
-                    let style = if selected {
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Yellow)
+                    let (glyph, tok, word) = match result {
+                        Some(r) if r.is_error => ("✕", Tok::Error, "error"),
+                        Some(_) => ("✓", Tok::Ok, "done"),
+                        None => ("◐", Tok::NeedsYou, "running"),
                     };
-                    let tail = match result {
-                        Some(r) if r.is_error => " (error)",
-                        Some(_) => " (done)",
-                        None => " (running)",
-                    };
-                    out.push(Line::from(Span::styled(
-                        format!("{mark}{arrow} {name}{tail}"),
-                        style,
-                    )));
+                    let mut name_style = th.fg(Tok::Text);
+                    if selected {
+                        name_style = name_style.add_modifier(Modifier::BOLD);
+                    }
+                    out.push(Line::from(vec![
+                        Span::styled(if selected { "› " } else { "  " }, th.fg(Tok::Accent)),
+                        Span::styled(format!("{arrow} "), dim),
+                        Span::styled(format!("{glyph} "), th.fg(tok)),
+                        Span::styled(name.clone(), name_style),
+                        Span::styled(format!("  {word}"), dim),
+                    ]));
                     if *expanded {
                         for l in wrap(&format!("input: {input}"), width.saturating_sub(6)) {
-                            out.push(Line::from(Span::styled(format!("      {l}"), dim)));
+                            out.push(Line::styled(format!("      {l}"), dim));
                         }
                         if let Some(r) = result {
                             let text = format!("result ({} chars): {}", r.chars, r.preview);
-                            let color = if r.is_error { Color::Red } else { Color::Gray };
+                            let style = if r.is_error {
+                                th.fg(Tok::Error)
+                            } else {
+                                th.text()
+                            };
                             for l in wrap(&text, width.saturating_sub(6)) {
-                                out.push(Line::from(Span::styled(
-                                    format!("      {l}"),
-                                    Style::default().fg(color),
-                                )));
+                                out.push(Line::styled(format!("      {l}"), style));
                             }
                         }
                     }
                 }
                 Entry::Note(t) => {
                     for l in wrap(t, width.saturating_sub(2)) {
-                        out.push(Line::from(Span::styled(format!("· {l}"), dim)));
+                        out.push(Line::styled(format!("· {l}"), dim));
                     }
                 }
                 Entry::Error(t) => {
                     for l in wrap(&format!("error: {t}"), width.saturating_sub(2)) {
-                        out.push(Line::from(Span::styled(
-                            format!("! {l}"),
-                            Style::default().fg(Color::Red),
-                        )));
+                        out.push(Line::styled(format!("✕ {l}"), th.fg(Tok::Error)));
                     }
                 }
-                Entry::Summary(t) => out.push(Line::from(Span::styled(format!("  — {t}"), dim))),
+                Entry::Summary(t) => out.push(Line::styled(format!("  — {t}"), dim)),
             }
         }
         out
     }
 
     pub(super) fn draw_chat(&mut self, f: &mut Frame, area: Rect) {
-        let rows = Layout::vertical([Constraint::Min(2), Constraint::Length(3)]).split(area);
+        let th = self.theme;
+        let width = area.width as usize;
+        let text_w = width.saturating_sub(2).max(1);
+        let (rows_all, (crow, ccol)) = input_rows(&self.chat.input, text_w);
+        let input_h = rows_all.len().min(INPUT_MAX) as u16;
+        let rows = Layout::vertical([
+            Constraint::Min(2),
+            Constraint::Length(1),
+            Constraint::Length(input_h),
+        ])
+        .split(area);
         let height = rows[0].height as usize;
         self.chat.page = height.saturating_sub(2).max(1);
         let lines = self.chat_lines(rows[0].width as usize);
@@ -786,29 +800,90 @@ impl App {
         let start = end.saturating_sub(height);
         let mut shown: Vec<Line> = lines[start..end].to_vec();
         if self.chat.items.is_empty() {
-            shown.push(Line::from(Span::styled(
-                "Type a message and press Enter. /help lists the commands. Esc never interrupts; Ctrl+C asks first.",
-                Style::default().fg(Color::DarkGray),
-            )));
+            shown.push(Line::styled(
+                "  Type a message and press Enter. Shift+Enter adds a line. /help lists the commands.",
+                th.dim(),
+            ));
+            shown.push(Line::styled(
+                "  Esc never interrupts; Ctrl+C asks first.",
+                th.dim(),
+            ));
         }
         f.render_widget(Paragraph::new(shown), rows[0]);
+        // A hairline, then the input on the paper colour: it grows with what is typed.
         let title = if self.chat.busy() {
-            " message · the agent is working; Enter queues your message "
+            " Message · the agent is working; Enter queues your message"
         } else {
-            " message "
+            " Message"
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
-        let inner = block.inner(rows[1]);
-        f.render_widget(block, rows[1]);
-        let w = inner.width as usize;
-        let cursor = self.chat.input.cursor;
-        let skip = (cursor + 1).saturating_sub(w);
-        let text: String = self.chat.input.text.chars().skip(skip).take(w).collect();
-        f.render_widget(Paragraph::new(trunc(&text, w + 1)), inner);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("─", th.fg(Tok::Hairline)),
+                Span::styled(title, th.dim()),
+                Span::styled(
+                    format!(
+                        " {}",
+                        "─".repeat(width.saturating_sub(title.chars().count() + 2))
+                    ),
+                    th.fg(Tok::Hairline),
+                ),
+            ])),
+            rows[1],
+        );
+        let h = input_h as usize;
+        let first = (crow + 1)
+            .saturating_sub(h)
+            .min(rows_all.len().saturating_sub(h));
+        let mut lines: Vec<Line> = Vec::new();
+        for (i, r) in rows_all.iter().enumerate().skip(first).take(h) {
+            let prefix = if i == 0 { "› " } else { "  " };
+            let mut spans = vec![Span::styled(prefix, th.fg(Tok::Accent))];
+            if self.chat.input.is_empty() {
+                let hint = if self.chat.busy() {
+                    "Type while it works; Enter queues the message"
+                } else {
+                    "Enter sends · Shift+Enter or Ctrl+J adds a line"
+                };
+                spans.push(Span::styled(hint, th.dim()));
+            } else {
+                spans.push(Span::styled(r.clone(), th.text()));
+            }
+            lines.push(Line::from(spans));
+        }
+        f.render_widget(
+            Paragraph::new(lines).style(th.on(Tok::Text, Tok::Paper)),
+            rows[2],
+        );
         if !self.chat.confirm_interrupt {
-            f.set_cursor_position((inner.x + (cursor - skip) as u16, inner.y));
+            f.set_cursor_position((
+                rows[2].x + 2 + ccol as u16,
+                rows[2].y + (crow - first) as u16,
+            ));
         }
     }
+}
+
+/// The input grows up to this many rows.
+pub(super) const INPUT_MAX: usize = 6;
+
+/// The editor's text as screen rows of `width` columns (long lines wrap), and where the cursor
+/// is among them: (row, column).
+pub(super) fn input_rows(ed: &Editor, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(1);
+    let (crow, ccol) = ed.cursor();
+    let mut rows: Vec<String> = Vec::new();
+    let mut cursor = (0, 0);
+    for (i, line) in ed.lines().iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let chunks = chars.len() / width + 1;
+        if i == crow {
+            cursor = (rows.len() + ccol / width, ccol % width);
+        }
+        for c in 0..chunks {
+            rows.push(chars.iter().skip(c * width).take(width).collect());
+        }
+    }
+    (rows, cursor)
 }
 
 impl App {
