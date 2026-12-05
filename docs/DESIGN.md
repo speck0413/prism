@@ -915,7 +915,13 @@ cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch ta
   Edits to workspace
   files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
   Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
-- egui: `harness-gui`, separate crate so the TUI build never pulls in egui.
+- egui: `harness-gui`, separate crate so the TUI build never pulls in egui. It only renders: every
+  action goes through core (`board`, `thread`, `events`, `actions`, `session`, `breakdown`,
+  `reload`, `compaction::set_window`, `edit`, `auto`). Background threads (session events, `events::watch`,
+  sign-in, breakdown) send messages to the UI thread and request a repaint; no polling loop draws
+  continuously. Sign-in uses `claude auth status --json` (only `loggedIn`) and `claude auth login`
+  (the URL and any pasted code stay in memory and are never logged). Tokens, type and status colours
+  follow `design/egui.md` in `theme.rs`; tests find widgets by accessible name.
 
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets, planning

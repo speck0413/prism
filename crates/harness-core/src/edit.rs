@@ -83,6 +83,26 @@ pub fn new_workflow(ws: &Workspace, name: &str, description: &str) -> Result<std
     Ok(path)
 }
 
+/// The names of the workflow files, sorted.
+pub fn workflow_names(ws: &Workspace) -> Vec<String> {
+    list_workflows(ws).into_iter().map(|(n, _)| n).collect()
+}
+
+/// Write `workflows/<to>.toml` as a copy of `<from>`; never overwrites.
+pub fn copy_workflow(ws: &Workspace, from: &str, to: &str) -> Result<std::path::PathBuf> {
+    check_name(from)?;
+    check_name(to)?;
+    let src = ws.workflows_dir().join(format!("{from}.toml"));
+    let dst = ws.workflows_dir().join(format!("{to}.toml"));
+    if dst.exists() {
+        bail!("workflow {to} already exists");
+    }
+    let text =
+        std::fs::read_to_string(&src).with_context(|| format!("no workflow named {from}"))?;
+    std::fs::write(&dst, text)?;
+    Ok(dst)
+}
+
 fn checked(name: &str) -> Result<&str> {
     check_name(name)?;
     Ok(name)
@@ -167,6 +187,17 @@ mod tests {
         assert!(!ws.extensions_dir().join("hello.js").exists());
         assert!(remove_agent(&ws, "scout").is_err());
         assert!(remove_skill(&ws, "../x").is_err());
+    }
+
+    #[test]
+    fn workflows_are_copied_and_named() {
+        let (_d, ws) = ws();
+        assert!(workflow_names(&ws).contains(&"standard".to_string()));
+        copy_workflow(&ws, "standard", "mine").unwrap();
+        assert!(workflow_names(&ws).contains(&"mine".to_string()));
+        assert!(copy_workflow(&ws, "standard", "mine").is_err());
+        assert!(copy_workflow(&ws, "nope", "x").is_err());
+        assert!(copy_workflow(&ws, "standard", "../evil").is_err());
     }
 
     #[test]
