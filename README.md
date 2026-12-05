@@ -108,7 +108,7 @@ asserted frame is written as an SVG to `target/tui-shots/` (`HARNESS_TUI_SNAPSHO
 ## Remote development
 Sessions can run detached (`harness session start`, `harness chat --detached`) and on another machine
 over SSH (`harness remote chat HOST:PATH`): the session keeps running when you disconnect and
-`remote attach` replays what you missed. It uses your system `ssh` and `~/.ssh/config`, never handles
+`remote attach` replays what you missed. The host can run Linux, macOS or Windows: the client only runs `ssh HOST harness rpc` and speaks JSON over it. It uses your system `ssh` and `~/.ssh/config`, never handles
 passwords, never copies credentials, and installs harness on the host only when you ask
 (`harness remote install HOST`). `remote stop` ends a session; `remote logs --follow` ends with the run and its exit code. See `docs/REMOTE.md`.
 
@@ -153,7 +153,7 @@ and write one PNG per step to `target/egui-shots/` (software Vulkan, lavapipe, i
 
 Tests use a fake `claude` script; set `HARNESS_CLAUDE_BIN` to run a different binary. Other
 environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS_CLAUDE_VERSIONS`
-(Claude versions directory), `HARNESS_WATCH_MS` (watch interval), `XDG_CACHE_HOME`, `HARNESS_SSH_BIN`, `HARNESS_SCP_BIN`,
+(Claude versions directory), `HARNESS_WATCH_MS` (watch interval), `XDG_CACHE_HOME`, `HARNESS_SSH_BIN`, `HARNESS_SCP_BIN`, `HARNESS_REMOTE_BIN` (harness path on the host),
 `HARNESS_STATE_DIR`, `HARNESS_NO_TMUX`.
 
 ## Commands
@@ -167,6 +167,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
                                                   /mcp:NAME (attach an MCP server; restarts the session with resume)
     harness session start [--model M] [--task ID] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
     harness remote check|install|init|chat|attach|run|logs|stop|sessions HOST[:PATH]      see docs/REMOTE.md
+    harness rpc                                                    JSON-RPC on stdin/stdout (what `remote` runs on the host)
     harness remember FACT                         append "- FACT" to .harness/memory.md (never automatic)
     harness memory [--numbered]                   print memory.md      harness forget N   remove line N
     harness ctx list                              print the manifest (one "- name: description" line per item)

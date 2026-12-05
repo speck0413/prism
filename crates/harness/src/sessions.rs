@@ -20,21 +20,22 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
 
+#[cfg(unix)]
 fn which(name: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &["", ".exe"] } else { &[""] };
     std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|d| exts.iter().map(move |e| d.join(format!("{name}{e}"))))
+        .map(|d| d.join(name))
         .find(|p| p.is_file())
 }
 
-/// POSIX single-quote a word for a shell command line.
+/// POSIX single-quote a word for a shell command line (the tmux launch line only).
+#[cfg(unix)]
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Start `exe args..` detached from this process and its terminal, output appended to `log`.
-/// With a `tmux_name` and tmux on PATH (and `HARNESS_NO_TMUX` unset) it runs in that tmux session;
-/// otherwise `setsid nohup` on Unix, or a detached process group on Windows.
+/// On Unix, with a `tmux_name` and tmux on PATH (and `HARNESS_NO_TMUX` unset) it runs in that tmux
+/// session; otherwise `setsid nohup`. On Windows it is a detached process group, never tmux.
 pub fn spawn_detached(
     exe: &Path,
     args: &[OsString],
@@ -42,12 +43,17 @@ pub fn spawn_detached(
     log: &Path,
     tmux_name: Option<&str>,
 ) -> Result<()> {
-    let no_tmux = std::env::var_os("HARNESS_NO_TMUX").is_some_and(|v| !v.is_empty());
-    if let (Some(name), Some(tmux), false) = (tmux_name, which("tmux"), no_tmux) {
-        if spawn_tmux(&tmux, name, exe, args, cwd, log) {
-            return Ok(());
+    #[cfg(unix)]
+    {
+        let no_tmux = std::env::var_os("HARNESS_NO_TMUX").is_some_and(|v| !v.is_empty());
+        if let (Some(name), Some(tmux), false) = (tmux_name, which("tmux"), no_tmux) {
+            if spawn_tmux(&tmux, name, exe, args, cwd, log) {
+                return Ok(());
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = tmux_name;
     let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -92,6 +98,7 @@ fn detached_command(exe: &Path, args: &[OsString]) -> Command {
     cmd
 }
 
+#[cfg(unix)]
 /// The tmux server has its own environment, so the holder gets this process's whole environment
 /// (as the other holder does) through a private file that the command sources and deletes. Values
 /// never appear on a command line, where `ps` would show them.
@@ -132,6 +139,7 @@ fn spawn_tmux(
     started
 }
 
+#[cfg(unix)]
 /// Write `export NAME='value'` for every variable of this process to `path`, readable by the
 /// owner only.
 fn write_env_file(path: &Path) -> std::io::Result<()> {
@@ -157,8 +165,12 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
 pub fn start(model: Option<&str>, task: Option<u32>) -> Result<String> {
-    let ws = workspace()?;
-    let (id, paths) = detached::create(&ws)?;
+    start_in(&workspace()?, model, task)
+}
+
+/// [`start`] in a given workspace.
+pub fn start_in(ws: &Workspace, model: Option<&str>, task: Option<u32>) -> Result<String> {
+    let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = model {
         args.push("--model".into());
@@ -333,19 +345,46 @@ fn hold(
     Ok(())
 }
 
+/// One session as `list` and the rpc `sessions` method show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub id: String,
+    pub status: String,
+    pub stale: bool,
+    /// Seconds since the holder's last heartbeat.
+    pub heartbeat_age: u64,
+    /// Unix seconds.
+    pub started: u64,
+    pub model: String,
+    pub task: Option<u32>,
+}
+
+pub fn rows(ws: &Workspace) -> Vec<Row> {
+    let cfg = detached::settings(ws);
+    detached::list(ws)
+        .into_iter()
+        .map(|s| Row {
+            stale: s.is_stale(&cfg),
+            heartbeat_age: detached::now().saturating_sub(s.heartbeat),
+            status: s.status.name().to_string(),
+            id: s.id,
+            started: s.started,
+            model: s.model,
+            task: s.task,
+        })
+        .collect()
+}
+
 /// One line per session: id, status, live|stale, heartbeat age in seconds, start time.
 pub fn list() -> Result<()> {
-    let ws = workspace()?;
-    let cfg = detached::settings(&ws);
-    for s in detached::list(&ws) {
-        let stale = if s.is_stale(&cfg) { "stale" } else { "live" };
+    for r in rows(&workspace()?) {
         println!(
             "{}\t{}\t{}\t{}s\t{}",
-            s.id,
-            s.status.name(),
-            stale,
-            detached::now().saturating_sub(s.heartbeat),
-            s.started
+            r.id,
+            r.status,
+            if r.stale { "stale" } else { "live" },
+            r.heartbeat_age,
+            r.started
         );
     }
     Ok(())
@@ -353,33 +392,38 @@ pub fn list() -> Result<()> {
 
 /// Ask the session to stop and wait for it; a stale holder is simply marked stopped.
 pub fn stop(id: &str) -> Result<()> {
-    let ws = workspace()?;
-    let paths = Paths::existing(&ws, id)?;
+    println!("{}", stop_in(&workspace()?, id)?);
+    Ok(())
+}
+
+/// [`stop`] in a given workspace; returns what happened as one line.
+pub fn stop_in(ws: &Workspace, id: &str) -> Result<String> {
+    let paths = Paths::existing(ws, id)?;
     let Some(mut st) = paths.read_state() else {
         bail!("session {id} has no state.json");
     };
     if st.status.is_over() {
-        println!("session {id} is already {}", st.status.name());
-        return Ok(());
+        return Ok(format!("session {id} is already {}", st.status.name()));
     }
-    if st.is_stale(&detached::settings(&ws)) {
+    if st.is_stale(&detached::settings(ws)) {
         st.status = Status::Stopped;
         st.updated = detached::now();
         paths.write_state(&st)?;
-        println!("session {id} had no heartbeat (holder gone); marked stopped");
-        return Ok(());
+        return Ok(format!(
+            "session {id} had no heartbeat (holder gone); marked stopped"
+        ));
     }
     paths.command("stop")?;
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
         if paths.read_state().is_some_and(|s| s.status.is_over()) {
-            println!("session {id} stopped");
-            return Ok(());
+            return Ok(format!("session {id} stopped"));
         }
         std::thread::sleep(TICK);
     }
-    println!("stop requested for session {id}; it is finishing its work");
-    Ok(())
+    Ok(format!(
+        "stop requested for session {id}; it is finishing its work"
+    ))
 }
 
 /// What the user typed while attached.
@@ -471,6 +515,15 @@ pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
 /// `.harness/runs/remote-<ts>.log`; print the log path.
 pub fn detach_run(args: &[String]) -> Result<()> {
     let ws = workspace()?;
+    println!(
+        "{}",
+        detach_in(&ws, &std::env::current_dir()?, args)?.display()
+    );
+    Ok(())
+}
+
+/// [`detach_run`] in a given workspace and directory; returns the log path.
+pub fn detach_in(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<PathBuf> {
     std::fs::create_dir_all(ws.runs_dir())?;
     let ts = detached::now();
     let mut log = ws.runs_dir().join(format!("remote-{ts}.log"));
@@ -483,16 +536,8 @@ pub fn detach_run(args: &[String]) -> Result<()> {
     let mut wrapped: Vec<OsString> =
         vec!["detach-exec".into(), exit_file(&log).into(), "--".into()];
     wrapped.extend(args.iter().map(OsString::from));
-    let args = wrapped;
-    spawn_detached(
-        &std::env::current_exe()?,
-        &args,
-        &std::env::current_dir()?,
-        &log,
-        None,
-    )?;
-    println!("{}", log.display());
-    Ok(())
+    spawn_detached(&std::env::current_exe()?, &wrapped, cwd, &log, None)?;
+    Ok(log)
 }
 
 /// The file next to a run log that holds the run's exit code once it has finished.

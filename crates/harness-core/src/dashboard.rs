@@ -4,8 +4,8 @@
 //! Local workspaces are read from their files: the board, task threads, dispatch records and
 //! detached session state. Whether Claude is signed in comes from the caller (`Context`), because
 //! asking means running `claude`. A remote workspace is asked through a [`RemoteProbe`]; with no
-//! probe it is `unknown` with a reason. A future remote `status` rpc plugs in as
-//! [`RemoteStatus::Summary`], which the probe returns instead of the session list.
+//! probe it is `unknown` with a reason. The CLI's probe calls the host's `harness rpc` `status`
+//! method, which returns the host's own [`Summary`] as [`RemoteStatus::Summary`].
 
 use crate::board::{self, Card, Color, Status};
 use crate::detached::{self, now};
@@ -13,9 +13,9 @@ use crate::engine::iso_from_unix;
 use crate::registry::Entry;
 use crate::thread::{self, Kind as Tk};
 use crate::workspace::Workspace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     NeedsYou,
@@ -41,7 +41,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Approval,
@@ -53,7 +53,7 @@ pub enum Reason {
 
 /// The owner's colours: done green, running yellow, failed red, idle grey. Needs you is its own
 /// marker, never one of the four.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Colour {
     Green,
@@ -74,7 +74,7 @@ impl From<Color> for Colour {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: u32,
     pub title: String,
@@ -82,7 +82,7 @@ pub struct Task {
     pub step: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub name: String,
     /// `null` for a workspace on this machine.
@@ -141,9 +141,9 @@ impl Summary {
 /// What a remote host reported.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoteStatus {
-    /// `harness session list` on the host.
+    /// Just the host's sessions (a probe that cannot get a full summary).
     Sessions(Vec<RemoteSession>),
-    /// The seam for a future remote `status` rpc: the host's own summary. Name, host and path are
+    /// The `status` rpc method: the host's own summary. Name, host and path are
     /// replaced by the registry entry's.
     Summary(Box<Summary>),
 }

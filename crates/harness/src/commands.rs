@@ -79,22 +79,18 @@ pub fn which_claude(workspace: Option<&str>) -> Result<()> {
         Some(w) => PathBuf::from(w),
         None => std::env::current_dir()?,
     };
-    let cli = Workspace::find(&dir)
-        .ok()
-        .map(|ws| harness_core::config::Config::load(&ws))
-        .transpose()?
-        .and_then(|c| c.backends.get("claude").and_then(|b| b.cli.clone()));
-    let path = harness_core::claude::cli::resolve(cli.as_deref().unwrap_or("latest"))?;
-    println!("claude.path={path}");
-    let out = std::process::Command::new(&path)
-        .arg("--version")
-        .output()
-        .map_err(|e| anyhow::anyhow!("{path} is not runnable: {e}"))?;
-    if !out.status.success() {
-        anyhow::bail!("{path} --version failed");
+    let ws = Workspace::find(&dir).ok();
+    if let Some(ws) = &ws {
+        harness_core::config::Config::load(ws)?;
     }
-    let v = String::from_utf8_lossy(&out.stdout);
-    println!("claude.version={}", v.lines().next().unwrap_or("").trim());
+    let info = crate::rpc::claude_info(ws.as_ref());
+    if let Some(path) = &info.path {
+        println!("claude.path={path}");
+    }
+    if let Some(error) = info.error {
+        anyhow::bail!("{error}");
+    }
+    println!("claude.version={}", info.version.unwrap_or_default());
     Ok(())
 }
 

@@ -41,6 +41,7 @@ pub mod planner;
 pub mod prompt;
 pub mod registry;
 pub mod reload;
+pub mod rpc;
 pub mod session;
 pub mod setup;
 pub mod skills;

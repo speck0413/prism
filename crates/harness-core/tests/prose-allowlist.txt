@@ -10,9 +10,6 @@ crates/harness/src/tui/ :: *
 crates/harness-core/src/canary.rs :: Hard mode: the rules
 crates/harness-core/src/canary.rs :: Every reply starts with
 
-# Shell scripts run on the remote machine, not text a model reads.
-crates/harness/src/remote.rs :: H=$(command -v harness
-
 # Words a person reads in either front end (the chat's mode control and the planner's outcome);
 # the model never sees them.
 crates/harness-core/src/words.rs :: This looks like a change

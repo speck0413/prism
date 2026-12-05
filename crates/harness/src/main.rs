@@ -4,6 +4,7 @@ mod chatinput;
 mod commands;
 mod flowcmds;
 mod remote;
+mod rpc;
 mod sessions;
 mod tui;
 
@@ -58,6 +59,8 @@ enum Command {
     /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords)
     #[command(subcommand)]
     Remote(RemoteCommand),
+    /// Speak JSON-RPC on stdin and stdout: the one entry point `remote` uses over ssh
+    Rpc,
     /// Print the claude executable the backend would use and its version
     #[command(hide = true)]
     WhichClaude {
@@ -258,9 +261,9 @@ enum SessionCommand {
 
 #[derive(Subcommand)]
 enum RemoteCommand {
-    /// Report harness, platform, claude and tmux on HOST (HOST:PATH also reads that workspace's claude setting)
+    /// Report harness, platform, claude and its sign-in on HOST (HOST:PATH also reads that workspace's claude setting)
     Check { host: String },
-    /// Copy this binary to ~/.local/bin/harness on HOST (asks first)
+    /// Copy this binary to HOST's per-OS install path (asks first); the host's OS and architecture must match this build
     Install {
         host: String,
         /// Do not ask
@@ -523,6 +526,7 @@ fn main() -> Result<()> {
         Some(Command::WhichClaude { workspace }) => commands::which_claude(workspace.as_deref()),
         Some(Command::DetachExec { exit_file, args }) => sessions::detach_exec(&exit_file, &args),
         Some(Command::Detach { args }) => sessions::detach_run(&args),
+        Some(Command::Rpc) => rpc::serve(),
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
             RemoteCommand::Install { host, yes } => remote::install(&host, yes),

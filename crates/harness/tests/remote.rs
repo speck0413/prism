@@ -1,380 +1,10 @@
 //! Detached sessions and remote development, end to end through the binary. The remote host is a
-//! directory on this machine: a fake `ssh` runs the remote command locally with `$HOME` set to it.
-//! The Claude CLI is always a fake script; no real ssh or claude is ever started.
+//! directory on this machine behind a fake `ssh` (see `common`); the Claude CLI is a fake script.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+mod common;
 
-/// Live-session fake claude: answers `echo <text>`; `slow` waits for one more queued line.
-const LIVE_FAKE: &str = r#"#!/bin/bash
-D="$HARNESS_TEST_DIR"
-if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-if [ -n "$HARNESS_PROBE" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose"],"mcp_servers":[]}'
-  exit 0
-fi
-n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
-echo $n > "$D/starts"
-printf '%s\0' "$@" > "$D/argv.$n"
-sid="live-$n"
-inited=0
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
-while IFS= read -r line; do
-  text=$(content "$line")
-  if [ $inited = 0 ]; then
-    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
-    inited=1
-  fi
-  if [ "$text" = slow ]; then
-    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
-    if IFS= read -r -t 10 more; then
-      more=$(content "$more")
-      reply="handled slow and $more"
-    else
-      reply="handled slow"
-    fi
-  else
-    reply="echo $text"
-  fi
-  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
-  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
-done
-"#;
-
-/// Fake ssh: drops its options, logs the call, and runs the remote command string in `sh -c` with
-/// `$HOME` and `$PATH` set for the pretend host. Host `nopass` fails like a password-only host.
-/// With `$FAKE_SSH_DROP_AFTER=N` an attach connection dies after N output lines.
-const SSH: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE_REMOTE_ROOT/ssh.log"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o|-p|-i|-l|-F) shift 2;;
-    -*) shift;;
-    *) break;;
-  esac
-done
-host="$1"; shift
-if [ "$host" = nopass ]; then
-  echo "$host: Permission denied (publickey,password)." >&2
-  exit 255
-fi
-cmd="$*"
-export HOME="$FAKE_REMOTE_HOME" PATH="$FAKE_REMOTE_BIN:$PATH"
-if [ -n "$FAKE_SSH_DROP_AFTER" ]; then
-  case "$cmd" in
-    *"'attach'"*)
-      fifo="$FAKE_REMOTE_ROOT/fifo.$$"
-      mkfifo "$fifo"
-      exec 3<&0
-      sh -c "$cmd" <&3 >"$fifo" &
-      pid=$!
-      head -n "$FAKE_SSH_DROP_AFTER" < "$fifo"
-      kill "$pid" 2>/dev/null
-      rm -f "$fifo"
-      exit 255;;
-  esac
-fi
-exec sh -c "$cmd"
-"#;
-
-/// Fake scp: `scp [options] src host:dst`, dst relative to the pretend host's home.
-const SCP: &str = r#"#!/bin/sh
-echo "$*" >> "$FAKE_REMOTE_ROOT/scp.log"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -o|-P|-i|-F) shift 2;;
-    --) shift; break;;
-    -*) shift;;
-    *) break;;
-  esac
-done
-src="$1"; dst="${2#*:}"
-cp "$src" "$FAKE_REMOTE_HOME/$dst"
-"#;
-
-fn make_executable(p: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// Poll `f` until it returns Some, or panic after 15 s.
-fn poll<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(v) = f() {
-            return v;
-        }
-        assert!(Instant::now() < end, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-struct T {
-    dir: tempfile::TempDir,
-    extra_env: Vec<(String, String)>,
-    removed_env: Vec<String>,
-}
-
-struct Proc {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
-    seen: String,
-}
-
-impl Proc {
-    fn send(&mut self, line: &str) {
-        let stdin = self.stdin.as_mut().unwrap();
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-    }
-    fn wait_for(&mut self, needle: &str) -> String {
-        loop {
-            let line = self
-                .lines
-                .recv_timeout(Duration::from_secs(15))
-                .unwrap_or_else(|_| {
-                    panic!("timed out waiting for {needle:?}; saw:\n{}", self.seen)
-                });
-            self.seen.push_str(&line);
-            self.seen.push('\n');
-            if line.contains(needle) {
-                return line;
-            }
-        }
-    }
-    /// Everything until the process ends, with its exit status.
-    fn finish(mut self) -> (String, bool) {
-        drop(self.stdin.take());
-        let end = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            if let Some(s) = self.child.try_wait().unwrap() {
-                break s;
-            }
-            assert!(
-                Instant::now() < end,
-                "process did not end; saw:\n{}",
-                self.seen
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        while let Ok(l) = self.lines.recv_timeout(Duration::from_millis(200)) {
-            self.seen.push_str(&l);
-            self.seen.push('\n');
-        }
-        (self.seen, status.success())
-    }
-}
-
-impl T {
-    fn new() -> Self {
-        let t = Self {
-            dir: tempfile::tempdir().unwrap(),
-            extra_env: Vec::new(),
-            removed_env: Vec::new(),
-        };
-        for d in ["bin", "rbin", "rhome", "t", "ws", "state", "rroot"] {
-            std::fs::create_dir_all(t.p(d)).unwrap();
-        }
-        for (name, text) in [("claude", LIVE_FAKE), ("ssh", SSH), ("scp", SCP)] {
-            std::fs::write(t.p(&format!("bin/{name}")), text).unwrap();
-            make_executable(&t.p(&format!("bin/{name}")));
-        }
-        std::fs::write(t.p("catalogue.json"), "{}").unwrap();
-        let fp = t.p("cache/harness");
-        std::fs::create_dir_all(&fp).unwrap();
-        std::fs::write(
-            fp.join("cli-fingerprints.jsonl"),
-            "{\"label\":\"Claude Code\",\"cli_version\":\"9.9.9\",\"model\":\"seed\",\"input_total\":1,\"ts\":\"t\"}\n",
-        )
-        .unwrap();
-        // The pretend host has harness on its PATH, and `claude --version` works via the env.
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_harness"), t.p("rbin/harness")).unwrap();
-        t.run(&t.ws(), &["init"]);
-        std::fs::create_dir_all(t.proj()).unwrap();
-        t.run(&t.proj(), &["init"]);
-        t
-    }
-
-    fn p(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-    fn ws(&self) -> PathBuf {
-        self.p("ws")
-    }
-    /// The project directory on the pretend remote host.
-    fn proj(&self) -> PathBuf {
-        self.p("rhome/proj")
-    }
-    fn target(&self) -> String {
-        format!("fakehost:{}", self.proj().display())
-    }
-
-    fn cmd(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_harness"));
-        c.args(args)
-            .current_dir(cwd)
-            .env("HARNESS_CLAUDE_BIN", self.p("bin/claude"))
-            .env("HARNESS_TEST_DIR", self.p("t"))
-            .env("HARNESS_NO_TMUX", "1")
-            .env("HARNESS_SSH_BIN", self.p("bin/ssh"))
-            .env("HARNESS_SCP_BIN", self.p("bin/scp"))
-            .env("FAKE_REMOTE_ROOT", self.p("rroot"))
-            .env("FAKE_REMOTE_HOME", self.p("rhome"))
-            .env("FAKE_REMOTE_BIN", self.p("rbin"))
-            .env("HARNESS_STATE_DIR", self.p("state"))
-            .env(
-                "HARNESS_CATALOGUE_URL",
-                format!("file://{}", self.p("catalogue.json").display()),
-            )
-            .env("XDG_CACHE_HOME", self.p("cache"))
-            .env("HARNESS_CLAUDE_VERSIONS", self.p("versions"));
-        // Never let a real `claude` on the developer's PATH leak into a test.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let clean: Vec<PathBuf> = std::env::split_paths(&path)
-            .filter(|d| !d.join("claude").exists())
-            .collect();
-        c.env("PATH", std::env::join_paths(clean).unwrap());
-        for (k, v) in &self.extra_env {
-            c.env(k, v);
-        }
-        for k in &self.removed_env {
-            c.env_remove(k);
-        }
-        c
-    }
-
-    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        self.cmd(cwd, args).stdin(Stdio::null()).output().unwrap()
-    }
-
-    fn ok_in(&self, cwd: &Path, args: &[&str]) -> String {
-        let out = self.run(cwd, args);
-        assert!(
-            out.status.success(),
-            "{args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    /// A local harness command in the local workspace.
-    fn ok(&self, args: &[&str]) -> String {
-        self.ok_in(&self.ws(), args)
-    }
-
-    fn spawn(&self, cwd: &Path, args: &[&str]) -> Proc {
-        let mut child = self
-            .cmd(cwd, args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let (tx, lines) = std::sync::mpsc::channel();
-        let tx2 = tx.clone();
-        std::thread::spawn(move || {
-            for l in std::io::BufRead::lines(std::io::BufReader::new(stdout)).map_while(|l| l.ok())
-            {
-                let _ = tx.send(l);
-            }
-        });
-        std::thread::spawn(move || {
-            for l in std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(|l| l.ok())
-            {
-                let _ = tx2.send(l);
-            }
-        });
-        Proc {
-            child,
-            stdin,
-            lines,
-            seen: String::new(),
-        }
-    }
-
-    /// Start a local detached session and return its id.
-    fn start(&self) -> String {
-        self.ok(&["session", "start"]).trim().to_string()
-    }
-
-    fn live_dir(&self, root: &Path, id: &str) -> PathBuf {
-        root.join(".harness/runs/live").join(id)
-    }
-
-    fn events(&self, root: &Path, id: &str) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.live_dir(root, id).join("events.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
-    fn texts(&self, root: &Path, id: &str) -> Vec<String> {
-        self.events(root, id)
-            .iter()
-            .filter(|e| e["event"]["type"] == "text")
-            .map(|e| e["event"]["text"].as_str().unwrap().to_string())
-            .collect()
-    }
-
-    fn wait_text(&self, root: &Path, id: &str, text: &str) {
-        poll(text, || {
-            self.texts(root, id).iter().any(|t| t == text).then_some(())
-        });
-    }
-
-    fn state(&self, root: &Path, id: &str) -> serde_json::Value {
-        let s = std::fs::read_to_string(self.live_dir(root, id).join("state.json")).unwrap();
-        serde_json::from_str(&s).unwrap()
-    }
-
-    fn wait_status(&self, root: &Path, id: &str, status: &str) {
-        poll(status, || {
-            let s = std::fs::read_to_string(self.live_dir(root, id).join("state.json")).ok()?;
-            let v: serde_json::Value = serde_json::from_str(&s).ok()?;
-            (v["status"] == status).then_some(())
-        });
-    }
-
-    fn inbox(&self, root: &Path, id: &str, line: &str) {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.live_dir(root, id).join("inbox.jsonl"))
-            .unwrap();
-        writeln!(f, "{line}").unwrap();
-    }
-
-    fn fake_calls(&self) -> usize {
-        std::fs::read_to_string(self.p("t/starts")).map_or(0, |s| s.trim().parse().unwrap())
-    }
-}
-
-impl Drop for T {
-    /// Ask every holder to stop so none outlives the temp dir.
-    fn drop(&mut self) {
-        for root in [self.ws(), self.proj()] {
-            if let Ok(rd) = std::fs::read_dir(root.join(".harness/runs/live")) {
-                for e in rd.flatten() {
-                    let _ = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(e.path().join("control"))
-                        .and_then(|mut f| writeln!(f, "stop"));
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-}
+use common::*;
+use std::process::Command;
 
 // ---- detached sessions, local ----
 
@@ -576,7 +206,7 @@ fn a_session_runs_in_tmux_when_tmux_is_available() {
 // ---- remote ----
 
 #[test]
-fn remote_check_reports_harness_platform_claude_and_tmux() {
+fn remote_check_reports_harness_platform_claude_and_sign_in() {
     let t = T::new();
     let out = t.ok(&["remote", "check", "fakehost"]);
     assert!(
@@ -585,7 +215,7 @@ fn remote_check_reports_harness_platform_claude_and_tmux() {
     );
     assert!(out.contains("platform:"), "{out}");
     assert!(out.contains("claude: 9.9.9"), "{out}");
-    assert!(out.contains("tmux:"), "{out}");
+    assert!(out.contains("signed in: yes"), "{out}");
     let log = std::fs::read_to_string(t.p("rroot/ssh.log")).unwrap();
     assert!(log.contains("BatchMode=yes"), "{log}");
 }
@@ -624,6 +254,11 @@ fn remote_install_asks_first_and_copies_only_on_yes() {
     // The installed copy is found at ~/.local/bin even though it is not on PATH.
     let check = t.ok(&["remote", "check", "fakehost"]);
     assert!(check.contains(".local/bin/harness"), "{check}");
+    let log = std::fs::read_to_string(t.p("rroot/ssh.log")).unwrap();
+    assert!(
+        log.trim_end().ends_with("~/.local/bin/harness rpc"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -642,6 +277,17 @@ fn remote_install_yes_skips_the_question_and_a_platform_mismatch_is_refused() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("Plan9 vax") && err.contains("cross-compile"),
+        "{err}"
+    );
+    // A Windows host is refused too, and told where its own build goes.
+    std::fs::write(t.p("rbin/uname"), "#!/bin/sh\nexit 1\n").unwrap();
+    make_executable(&t.p("rbin/uname"));
+    let mut win = t.cmd(&t.ws(), &["remote", "install", "fakehost", "--yes"]);
+    let out = win.env("FAKE_WINDOWS_ARCH", "AMD64").output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("windows x86_64") && err.contains("%LOCALAPPDATA%\\harness\\harness.exe"),
         "{err}"
     );
     assert!(!t.p("rhome/.local/bin/harness").exists());
@@ -699,12 +345,10 @@ fn remote_chat_reaches_a_detached_session_and_reattach_replays_only_what_was_mis
         .unwrap()
         .count();
     assert_eq!(dirs, 1);
-    // The ssh calls used the system client with BatchMode and a single remote command argument.
+    // The ssh calls used the system client with BatchMode and nothing but `harness rpc`.
     let log = std::fs::read_to_string(t.p("rroot/ssh.log")).unwrap();
-    assert!(
-        log.contains("-tt") && log.contains("BatchMode=yes"),
-        "{log}"
-    );
+    assert!(log.contains("BatchMode=yes"), "{log}");
+    assert_only_rpc_commands(&t);
 }
 
 #[test]
@@ -1046,4 +690,21 @@ fn remote_workspaces_are_recorded_by_remote_commands_and_asked_over_ssh() {
         v[0]["host"], "nopass",
         "needs you sorts before the idle ones"
     );
+}
+
+/// Every command the fake ssh was given is exactly one of the rpc launch commands.
+fn assert_only_rpc_commands(t: &T) {
+    let log = std::fs::read_to_string(t.p("rroot/ssh.log")).unwrap();
+    let allowed = [
+        "harness rpc",
+        "~/.local/bin/harness rpc",
+        "%LOCALAPPDATA%\\harness\\harness.exe rpc",
+    ];
+    assert!(!log.trim().is_empty());
+    for line in log.lines() {
+        assert!(
+            allowed.iter().any(|a| line.ends_with(&format!(" {a}"))),
+            "ssh was given something else than the rpc launch command: {line}"
+        );
+    }
 }

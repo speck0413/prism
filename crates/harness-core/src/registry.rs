@@ -96,7 +96,7 @@ pub fn state_dir() -> PathBuf {
             return d.join("harness");
         }
     }
-    env("HOME")
+    crate::rpc::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local/state/harness")
 }
