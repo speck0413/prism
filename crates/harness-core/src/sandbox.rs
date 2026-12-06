@@ -151,6 +151,50 @@ pub fn tmp_dir(ws: &Workspace) -> PathBuf {
     ws.dir().join("tmp")
 }
 
+/// Longest scratch path (bytes) used as `TMPDIR` as it is. Claude's sandbox binds unix sockets
+/// named `<TMPDIR>/claude-host-<uid>/<id>.sock` and a unix socket path holds at most 107 bytes
+/// (`sun_path`), so a deep run folder made the sandbox fail to start ("Failed to create bridge
+/// sockets") and the CLI went on without it.
+#[cfg(unix)]
+const MAX_TMP_PATH: usize = 40;
+
+/// The `TMPDIR` a call gets: [`tmp_dir`] itself when it is short, else a short link to it (in
+/// `$XDG_RUNTIME_DIR` or `/tmp`) so socket paths stay under the limit. Writes through the link
+/// land in [`tmp_dir`], which the sandbox plan allows. Falls back to the real folder if the link
+/// cannot be made.
+pub fn tmp_env(ws: &Workspace) -> PathBuf {
+    let real = ensure_tmp(ws);
+    #[cfg(unix)]
+    {
+        if real.as_os_str().len() > MAX_TMP_PATH {
+            if let Some(link) = short_link(&real) {
+                return link;
+            }
+        }
+    }
+    real
+}
+
+#[cfg(unix)]
+fn short_link(real: &Path) -> Option<PathBuf> {
+    // FNV-1a: the same name for the same folder in every process.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in real.as_os_str().as_encoded_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let link = base.join(format!("hx{:08x}", h as u32));
+    if std::fs::read_link(&link).is_ok_and(|t| t == real) {
+        return Some(link);
+    }
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(real, &link).ok()?;
+    (link.as_os_str().len() <= MAX_TMP_PATH).then_some(link)
+}
+
 /// Create the scratch folder on demand, ignored by git (it holds its own `.gitignore`).
 pub fn ensure_tmp(ws: &Workspace) -> PathBuf {
     let dir = tmp_dir(ws);
@@ -263,7 +307,10 @@ impl Plan {
             }
         }
         Some(Plan {
-            fail_if_unavailable: cfg.fail_if_unavailable,
+            // Where the sandbox is expected to work, a failed start is a fault, never a reason to
+            // run commands freely: the CLI must refuse them.
+            fail_if_unavailable: (cfg.fail_if_unavailable && !cfg!(windows))
+                || matches!(avail, Availability::Active { .. }),
             allow_write,
             deny_write: cfg.deny_write.clone(),
             domains,
@@ -428,7 +475,7 @@ mod tests {
         let plan = Plan::resolve(&cfg, &ws, &judge(&facts())).unwrap();
         let s = plan.settings();
         assert_eq!(s["enabled"], true);
-        assert_eq!(s["failIfUnavailable"], false);
+        assert_eq!(s["failIfUnavailable"], true);
         assert_eq!(s["allowUnsandboxedCommands"], false);
         assert_eq!(s["autoAllowBashIfSandboxed"], false);
         let w = s["filesystem"]["allowWrite"].as_array().unwrap();
@@ -463,6 +510,22 @@ mod tests {
         };
         let plan = Plan::resolve(&SandboxConfig::default(), &ws, &a).unwrap();
         assert_eq!(plan.settings()["network"]["allowAllUnixSockets"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deep_workspace_gets_a_short_tmpdir_that_leads_to_its_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a".repeat(30)).join("b".repeat(30));
+        std::fs::create_dir_all(&deep).unwrap();
+        let ws = Workspace::at(&deep);
+        let t = tmp_env(&ws);
+        assert!(t.as_os_str().len() <= MAX_TMP_PATH, "{t:?}");
+        std::fs::write(t.join("f"), "x").unwrap();
+        assert!(tmp_dir(&ws).join("f").exists());
+        assert_eq!(tmp_env(&ws), t, "stable");
+        let short = Workspace::at("/w");
+        assert_eq!(tmp_env(&short), tmp_dir(&short));
     }
 
     #[test]

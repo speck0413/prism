@@ -55,7 +55,7 @@ deny = [                         # refused whatever else is allowed; the first r
 
 [sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux, WSL2 and macOS)
 enabled = true                   # commands write only in the project and its .harness/tmp, and reach only the sites listed here and the registries your tooling needs
-fail_if_unavailable = false      # true: stop when the sandbox cannot start; false: warn and run without it
+fail_if_unavailable = true       # true (not on native Windows): stop when the sandbox cannot start; false: warn and run without it
 allow_network = []               # more sites commands may reach, e.g. ["github.com", "*.example.org"]
 allow_write = ["~/.cargo", "~/.npm", "~/.cache"]   # folders outside the project commands may write to (tool caches)
 deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write

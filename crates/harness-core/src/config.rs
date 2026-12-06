@@ -188,7 +188,8 @@ pub struct SandboxConfig {
     /// On by default: commands write only in the workspace (and `allow_write`) and reach only
     /// the listed network domains.
     pub enabled: bool,
-    /// Stop a call when the sandbox cannot start (default: warn and run without).
+    /// Stop a call when the sandbox cannot start (default on Linux and macOS: stop; native Windows
+    /// has no sandbox and warns). Where the sandbox probe passes, a failed start always stops.
     pub fail_if_unavailable: bool,
     /// Network domains besides the registries of the project's own tooling.
     pub allow_network: Vec<String>,
@@ -202,7 +203,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            fail_if_unavailable: false,
+            fail_if_unavailable: !cfg!(windows),
             allow_network: Vec::new(),
             allow_write: ["~/.cargo", "~/.npm", "~/.cache"]
                 .map(String::from)

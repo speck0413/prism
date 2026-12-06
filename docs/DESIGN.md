@@ -1250,6 +1250,11 @@ Writes: the workspace, `.harness/tmp` and `[sandbox] allow_write` (tool caches; 
 keeps `~/.cargo/bin` read-only). Network: the registries of the project's own tooling (npm, crates,
 PyPI, Go, found from its files) plus `allow_network`. Every owned call gets `TMPDIR` (and `TEMP`,
 `TMP` on Windows) set to `<workspace>/.harness/tmp`, created on demand with its own `.gitignore`.
+A unix socket path holds at most 107 bytes and Claude's sandbox binds sockets under `TMPDIR`, so when
+that path is longer than 40 bytes (deep run folders) `TMPDIR` is a short link to it in
+`$XDG_RUNTIME_DIR` or `/tmp`; otherwise the sandbox failed to start and the CLI went on without it.
+`fail_if_unavailable` defaults to true (not on native Windows) and is always sent as true where the
+probe found the sandbox usable, so a failed start refuses commands instead of running them free.
 
 Availability is probed once per process (`sandbox::detect`): not on native Windows, not without
 bwrap and socat, not when the system blocks bwrap. Where the system forbids the nested user
