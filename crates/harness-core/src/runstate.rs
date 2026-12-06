@@ -34,6 +34,7 @@ impl RunLock {
                 Ok(mut f) => {
                     use std::io::Write;
                     f.write_all(me.to_string().as_bytes())?;
+                    crate::stop::hold_lock(path.clone());
                     return Ok(Self { path });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -65,9 +66,59 @@ impl RunLock {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
+        crate::stop::forget_lock();
         let held = crate::text::read(&self.path).unwrap_or_default();
         if held.trim() == std::process::id().to_string() {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// What a run-scope flow keeps so a rerun after a stop or a crash goes on where it was: the
+/// rounds already used, the session to resume and the money already spent. Nothing else of the
+/// run is saved.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunState {
+    /// The task that carries the run, and the state it is in; a file for another is ignored.
+    pub task: u32,
+    pub state: String,
+    pub attempts: u32,
+    #[serde(default)]
+    pub session_id: String,
+    /// The model the session ran on (a session resumes only on the same one).
+    #[serde(default)]
+    pub session_model: Option<String>,
+    #[serde(default)]
+    pub spent_usd: f64,
+}
+
+fn state_path(ws: &Workspace) -> PathBuf {
+    ws.runs_dir().join("run-state.json")
+}
+
+impl RunState {
+    /// The saved state, when it belongs to `task` in `state`.
+    pub fn load(ws: &Workspace, task: u32, state: &str) -> Option<Self> {
+        let text = crate::text::read(state_path(ws)).ok()?;
+        let saved: Self = serde_json::from_str(&text).ok()?;
+        (saved.task == task && saved.state == state).then_some(saved)
+    }
+
+    pub fn save(&self, ws: &Workspace) {
+        let path = state_path(ws);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            // Written whole and renamed, so a stop in the middle leaves the old file.
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn clear(ws: &Workspace) {
+        let _ = std::fs::remove_file(state_path(ws));
     }
 }

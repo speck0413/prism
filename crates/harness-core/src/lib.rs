@@ -55,6 +55,7 @@ pub mod settings;
 pub mod setup;
 pub mod skills;
 pub mod stats;
+pub mod stop;
 pub mod stream;
 pub mod tasks;
 pub mod templates;

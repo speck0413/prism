@@ -884,3 +884,90 @@ fn a_lock_left_by_a_dead_run_is_taken_over() {
     assert_eq!(env.state("0001"), "done");
     assert!(!env.workspace().join(".harness/run.lock").exists());
 }
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn signal(sig: &str, pid: u32) {
+    assert!(Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn stopping_the_run_stops_claude_keeps_the_round_count_and_a_rerun_resumes_it() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(2, "echo $PPID > claude.pid; touch in-round-2; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 2", || env.workspace().join("in-round-2").exists());
+    let claude = std::fs::read_to_string(env.workspace().join("claude.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(alive(&claude));
+    signal("-TERM", run.id());
+    let status = run.wait().unwrap();
+    assert_eq!(status.code(), Some(128 + 15), "a clean exit by signal");
+    wait_until("claude to stop", || !alive(&claude));
+    assert!(!env.workspace().join(".harness/run.lock").exists());
+    let saved = std::fs::read_to_string(env.workspace().join(".harness/runs/run-state.json"))
+        .unwrap_or_default();
+    let saved: serde_json::Value = serde_json::from_str(&saved).expect("a run-state file");
+    assert_eq!(saved["attempts"], 2, "{saved}");
+    assert_eq!(saved["session_id"], "sess-1", "{saved}");
+    assert!(
+        (saved["spent_usd"].as_f64().unwrap() - 0.01).abs() < 1e-9,
+        "{saved}"
+    );
+    assert_ne!(env.state("0001"), "blocked");
+
+    // The rerun carries on from round 3 in the same session; the cap still holds.
+    env.hook(3, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert_eq!(flag(&env.call(3), "--resume"), "sess-1");
+    assert!(env.stdin(3).contains("Round 3 of 3"), "{}", env.stdin(3));
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env
+        .workspace()
+        .join(".harness/runs/run-state.json")
+        .exists());
+}
+
+#[test]
+fn ctrl_c_exits_with_the_interrupt_code_and_a_rerun_after_the_last_round_is_blocked() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    env.hook(3, "echo $PPID > claude.pid; touch in-round-3; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 3", || env.workspace().join("in-round-3").exists());
+    let claude = std::fs::read_to_string(env.workspace().join("claude.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    signal("-INT", run.id());
+    assert_eq!(run.wait().unwrap().code(), Some(128 + 2));
+    wait_until("claude to stop", || !alive(&claude));
+    // The interrupted round counted: the run has no round left, so no new session starts.
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert_eq!(env.state("0001"), "blocked");
+}

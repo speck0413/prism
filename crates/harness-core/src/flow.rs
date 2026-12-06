@@ -6,6 +6,7 @@ use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
 use crate::milestone::{self, Group, Review};
+use crate::runstate::RunState;
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
 use crate::thread::{self, Kind as Tk};
@@ -103,17 +104,22 @@ pub fn run_check(ws: &Workspace, cmd: &str, log: &Path, timeout: Duration) -> Re
         .stderr(out)
         .spawn()
         .context("starting sh")?;
+    crate::stop::track(child.id());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
             // A server the check left running would hold its port against the next attempt.
             crate::engine::kill_group(child.id());
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
             return Ok(CheckResult::Exit(status.code().unwrap_or(-1)));
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             crate::engine::kill_group(child.id());
             let _ = child.wait();
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
             return Ok(CheckResult::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -209,6 +215,9 @@ struct Run<'a> {
     session_models: std::cell::RefCell<HashMap<String, Option<String>>>,
     /// The open tasks of a run-scope workflow, which one session works through together.
     run_tasks: Vec<Task>,
+    /// What the run's calls have cost so far, across rounds (and, for a run-scope flow, across
+    /// a stop and a rerun).
+    spent: std::cell::Cell<f64>,
 }
 
 /// The auto-mode model of a task and what escalation did to it.
@@ -305,15 +314,55 @@ fn run_task_locked(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks,
+        spent: Default::default(),
     };
     milestone::start(ws, &run.task)?;
     run.walk(start, log)
 }
 
 impl Run<'_> {
-    fn walk(&mut self, mut idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
+    /// Walk the task; a run-scope flow that ended (done or blocked) leaves no run state behind.
+    fn walk(&mut self, idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
+        let outcome = self.walk_states(idx, log)?;
+        if matches!(outcome, Outcome::Done | Outcome::Blocked { .. }) {
+            RunState::clear(self.ws);
+        }
+        Ok(outcome)
+    }
+
+    /// The run state to save: the round, the state's session and the spend so far.
+    fn save_run_state(&self, st: &State, attempts: u32, sessions: &HashMap<String, String>) {
+        if st.scope != Scope::Run {
+            return;
+        }
+        RunState {
+            task: self.task.id,
+            state: st.id.clone(),
+            attempts,
+            session_id: sessions.get(&st.id).cloned().unwrap_or_default(),
+            session_model: self.session_models.borrow().get(&st.id).cloned().flatten(),
+            spent_usd: self.spent.get(),
+        }
+        .save(self.ws);
+    }
+
+    fn walk_states(&mut self, mut idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
         let mut attempts: HashMap<String, u32> = HashMap::new();
         let mut sessions: HashMap<String, String> = HashMap::new();
+        // A run-scope flow that was stopped goes on with its rounds, session and spend.
+        let first = self.wf.states[idx].clone();
+        if first.scope == Scope::Run {
+            if let Some(saved) = RunState::load(self.ws, self.task.id, &first.id) {
+                attempts.insert(first.id.clone(), saved.attempts);
+                if !saved.session_id.is_empty() {
+                    sessions.insert(first.id.clone(), saved.session_id);
+                    self.session_models
+                        .borrow_mut()
+                        .insert(first.id.clone(), saved.session_model);
+                }
+                self.spent.set(saved.spent_usd);
+            }
+        }
         let mut feedback = String::new();
         let mut note = String::new();
         // Capability failures on the task's current model since it was last escalated.
@@ -349,10 +398,16 @@ impl Run<'_> {
             let n = attempts.entry(st.id.clone()).or_insert(0);
             *n += 1;
             let attempt = *n;
+            // The rounds used before a stop count: a rerun cannot get more than the cap.
+            if attempt > st.max_attempts {
+                let why = format!("{} failed {} times", st.id, st.max_attempts);
+                return self.block(&st.id, why, log);
+            }
             log(&format!(
                 "task {}: {} attempt {attempt}",
                 self.task.id, st.id
             ));
+            self.save_run_state(&st, attempt, &sessions);
             self.enforce_floor_review(&st);
             let model = self
                 .agent_of(&st)
@@ -371,6 +426,13 @@ impl Run<'_> {
                 }),
             );
             let step = self.attempt(&st, attempt, &feedback, &mut sessions)?;
+            // An interrupted round is not a round used.
+            let used = if matches!(step, Step::RateLimited(_)) {
+                attempt - 1
+            } else {
+                attempt
+            };
+            self.save_run_state(&st, used, &sessions);
             match step {
                 Step::Pass(n) => {
                     log(&format!("task {}: {} passed", self.task.id, st.id));
@@ -643,6 +705,8 @@ impl Run<'_> {
                 ..Call::default()
             };
             let out = dispatch(self.ws, self.setup, call)?;
+            self.spent
+                .set(self.spent.get() + out.done.as_ref().map_or(0.0, |d| d.cost_usd));
             if !out.session_id.is_empty() {
                 sessions.insert(st.id.clone(), out.session_id.clone());
                 self.session_models
@@ -1560,6 +1624,7 @@ pub fn run_review(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks: Vec::new(),
+        spent: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
     let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);

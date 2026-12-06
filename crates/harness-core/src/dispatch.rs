@@ -185,6 +185,8 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
             t.event(e);
         }
     });
+    // A run that was asked to stop does not record the killed call as a failure.
+    crate::stop::checkpoint();
     if let (Err(e), Some(id)) = (&result, task_id) {
         thread::record(
             ws,
