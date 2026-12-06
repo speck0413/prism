@@ -88,10 +88,17 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let role_text = agent.map(|a| a.prompt.as_str()).unwrap_or_default();
     // Claude Code's own prompt: the role text rides in `--append-system-prompt` instead.
     let claude_code = setup.config.prompt.claude_code();
-    let role = if claude_code { "" } else { role_text };
+    // A resumed session already holds the role text, the skills and the thread hint: the prompt
+    // carries only what is new.
+    let resumed = call.resume.is_some();
+    let role = if claude_code || resumed {
+        ""
+    } else {
+        role_text
+    };
     // The skills a task lists ride in the prompt, not left lazy.
     let mut skills = Vec::new();
-    for skill in &call.task_skills {
+    for skill in call.task_skills.iter().filter(|_| !resumed) {
         let name = format!("skill:{skill}");
         let text = crate::context::load(ws, &name)?;
         skills.push(crate::context::wrap(&name, &text));
@@ -109,7 +116,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         .iter()
         .map(|n| thread::owner_feedback(ws, &n.text))
         .collect();
-    let hint = task_id.map_or(String::new(), |id| {
+    let hint = task_id.filter(|_| !resumed).map_or(String::new(), |id| {
         crate::templates::text(Some(ws), "thread-hint", &[("id", &format!("{id:04}"))])
     });
     let run_tasks = call.run_tasks.clone();

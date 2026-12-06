@@ -1113,3 +1113,19 @@ fn a_final_message_without_a_signal_is_judged_by_the_gates_and_the_thread_says_s
     assert!(env.stdin(2).contains("e2e-boom"));
     assert_eq!(env.state("0001"), "done");
 }
+
+#[test]
+fn a_resumed_call_carries_only_new_content_not_the_role_text_again() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    let (first, again) = (env.stdin(1), env.stdin(2));
+    assert!(first.contains("Build the whole brief yourself"), "{first}");
+    assert!(first.contains("harness ctx load thread:"), "{first}");
+    assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
+    assert!(!again.contains("Build the whole brief yourself"), "{again}");
+    assert!(!again.contains("harness ctx load thread:"), "{again}");
+    // What is new is there: the failure.
+    assert!(again.contains("boom-output"), "{again}");
+}
