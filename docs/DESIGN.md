@@ -938,3 +938,10 @@ reads only the check's exit code, the frozen-test hashes and the agent's `SIGNAL
 
 Deliberately not built: a model-made brief or transcript, an LLM router, a task-type taxonomy, predicted
 multi-site risk, tool allow-list profiles, hard-coded model IDs, the "100k-token cliff" claim (unverified).
+
+## Verify on Windows locally
+CI runs only on release tags, so Windows is checked in the local Windows 11 VM (no GitHub credentials in it):
+1. Start the VM and wait for SSH (`./start.sh` then `./ssh.sh hostname` in the VM folder); stop it afterwards if you started it.
+2. Export the branch on the host and copy it in: `git fetch origin && git archive --format=tar origin/<branch> > hx.tar`, `scp` it to `C:\hx\` in the VM, extract it to `C:\hx\src` with `tar -xf`.
+3. Install the CI toolchain per user: `rustup toolchain install 1.93.1 --profile minimal --component rustfmt --component clippy`, and run with `$env:RUSTUP_TOOLCHAIN="1.93.1"`.
+4. In `C:\hx\src` run what the windows job runs: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --locked`, `cargo test --workspace --locked`.

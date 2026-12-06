@@ -132,13 +132,13 @@ fn run_check_in(
     }
 }
 
-#[cfg(test)]
+// Its one test needs a Unix sandbox stand-in, so the module is Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// A gate on a machine that cannot sandbox it (simulated with the mode, so it runs the same on
     /// every OS): with `fail_if_unavailable` it is refused before it starts, without it it runs.
-    #[cfg(unix)]
     #[test]
     fn a_gate_is_refused_when_the_sandbox_cannot_start_and_fail_if_unavailable_is_set() {
         use crate::sandbox::GateMode;

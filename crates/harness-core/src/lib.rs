@@ -27,7 +27,8 @@ pub mod fingerprint;
 pub mod flows;
 pub mod frontmatter;
 pub mod gate;
-#[cfg(test)]
+// Its only users are the Unix-only probe golden tests.
+#[cfg(all(test, unix))]
 mod golden;
 pub mod guard;
 pub mod init;
