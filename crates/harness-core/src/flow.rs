@@ -1441,80 +1441,6 @@ impl Run<'_> {
     }
 }
 
-/// One review round's fix tasks (the new `todo` tasks of the group) become one combined task, so
-/// a review is one batch of work, not one task per finding. The originals are removed.
-fn batch_fixes(
-    ws: &Workspace,
-    setup: &Setup,
-    group: &Group,
-    after: u32,
-    round: u32,
-    log: &mut dyn FnMut(&str),
-) -> Result<()> {
-    let fixes: Vec<Task> = tasks::list(ws)?
-        .into_iter()
-        .filter(|t| {
-            t.id > after && t.state == TODO && milestone::key(t) == Some(group.key.as_str())
-        })
-        .collect();
-    if fixes.len() < 2 {
-        return Ok(());
-    }
-    let first = &fixes[0];
-    let body = fixes
-        .iter()
-        .map(|t| format!("{}\n{}", t.title, t.body).trim().to_string())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let model = fixes
-        .iter()
-        .find_map(|t| t.model.clone())
-        .or_else(|| Some(setup.config.auto.review_floor.clone()));
-    let extras = tasks::Extras {
-        milestone: first.milestone.clone(),
-        review_group: first.review_group.clone(),
-        review: first.review.clone(),
-        ui: fixes.iter().any(|t| t.ui),
-        model,
-        ..tasks::Extras::default()
-    };
-    let title = crate::templates::message(
-        Some(ws),
-        "review_fixes_title",
-        &[("round", &round.to_string())],
-    );
-    // Several findings in one task are more than a quick task's single behaviour.
-    let tier = if first.workflow == "quick" && ws.workflows_dir().join("standard.toml").is_file() {
-        "standard"
-    } else {
-        &first.workflow
-    };
-    let combined = tasks::add_with(ws, &title, &body, tier, &extras)?;
-    let ids: Vec<String> = fixes.iter().map(|t| format!("{:04}", t.id)).collect();
-    for t in &fixes {
-        tasks::remove(ws, t.id)?;
-    }
-    thread::record(
-        ws,
-        combined.id,
-        Tk::Handoff,
-        "flow",
-        &crate::templates::message(
-            Some(ws),
-            "review_fixes_batched",
-            &[("tasks", &ids.join(", "))],
-        ),
-        serde_json::json!({ "batched": ids }),
-    );
-    log(&format!(
-        "review of {}: {} fix tasks combined into {:04}",
-        group.key,
-        fixes.len(),
-        combined.id
-    ));
-    Ok(())
-}
-
 /// A flow note in the task's thread.
 fn log_note(run: &Run, text: &str) {
     thread::record(
@@ -1670,7 +1596,6 @@ pub fn run_review(
         spent: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
-    let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);
     match run.attempt(&st, attempt, "", &mut HashMap::new())? {
         Step::Pass(_) => {
             record.reviewed = true;
@@ -1680,7 +1605,6 @@ pub fn run_review(
         }
         Step::Fail(text, _, _) => {
             record.rounds += 1;
-            batch_fixes(ws, setup, group, last_id, record.rounds, log)?;
             let open = milestone::groups(&tasks::list(ws)?)
                 .into_iter()
                 .find(|g| g.key == group.key)

@@ -136,7 +136,7 @@ impl Default for AutoConfig {
             review_floor: "sonnet".into(),
             floor_min_review: "light".into(),
             ui_floor: "sonnet".into(),
-            floor_max_turns: 30,
+            floor_max_turns: 80,
         }
     }
 }

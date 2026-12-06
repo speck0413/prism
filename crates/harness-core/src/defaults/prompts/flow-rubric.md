@@ -14,8 +14,8 @@ Prefer fewer, larger tasks: split only where the behaviours can be shown to a us
 
 Set each task's model family: the implementer roles start on it, and a failed attempt moves the task one rung up, so start low. Review roles run on the higher of it and a sonnet-class model. This section is **to be tuned by the flow-ladder benchmark**.
 
-- **haiku**: small, well-specified changes with clear tests. (to be tuned by the flow-ladder benchmark)
-- **sonnet**: multi-file work, UI, or unclear requirements. (to be tuned by the flow-ladder benchmark)
+- **haiku**: any task with an executable check (a test or command that judges it), however many files and UI or not. Ladder evidence: 38/38 hidden checks at $0.023 a pass, against Sonnet's 37/37 at $0.119. A failure moves the task up on its own. One finding or behaviour per task: split a bundle into one task each.
+- **sonnet**: a task with no executable check, unclear requirements, or diagnosis; also planning and review.
 - **opus**: only for review of high-risk groups, or after an escalation; do not start an implementation on it. (to be tuned by the flow-ladder benchmark)
 - **Floor audit**: a task whose implementer runs on the cheapest family is reviewed at least `light` (`[auto] floor_min_review`), even if you said `--review none`; the harness raises it and notes it in the task's thread. (to be tuned by the benchmark)
 

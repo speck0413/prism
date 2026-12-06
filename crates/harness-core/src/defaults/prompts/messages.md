@@ -34,8 +34,6 @@ escalated: escalated {{from}} → {{to}} after: {{reason}}
 escalation_mechanical: {{kind}} failure is mechanical: retried on the same model with the exact error, no escalation
 escalation_retry: first capability failure on this model ({{reason}}): retried with the feedback before any escalation
 escalation_off: escalation is off ([flow] escalation): same model
-review_fixes_title: Review fixes, round {{round}}
-review_fixes_batched: combined the review's fix tasks {{tasks}} into one
 compacted: context compacted: {{pre}} -> {{post}} tokens ({{trigger}})
 owner_delivered: owner note delivered via {{via}}
 design_ui_set: design ui {{from}} → {{to}} ({{source}})

@@ -7,7 +7,7 @@ Base commit: {{base}}. Changes since the group began: `git diff {{base}}` (and `
 No git base was recorded: read the tasks' files directly.
 {{/base}}
 Fix task flags: {{flags}}
-Review round {{round}} of {{rounds}}: report every finding now, in one fix task; the last round ends the review.
+Review round {{round}} of {{rounds}}: report every finding now, as one fix task per finding; the last round ends the review.
 
 Tasks:
 {{tasks}}

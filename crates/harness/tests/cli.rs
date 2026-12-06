@@ -8556,8 +8556,8 @@ fn the_red_prompt_asks_for_free_ports_and_the_briefs_labels_and_the_implementer_
 }
 
 #[test]
-fn a_review_that_files_several_fix_tasks_gets_one_combined_task() {
-    let env = Env::tiers("true");
+fn a_review_that_files_several_findings_leaves_one_fix_task_per_finding_on_the_floor_model() {
+    let env = auto_env("true");
     group_workflow(&env);
     add_g(&env, "One", &["--milestone", "m1", "--ui"]);
     env.hook(
@@ -8568,28 +8568,60 @@ fn a_review_that_files_several_fix_tasks_gets_one_combined_task() {
     env.reply(2, "SIGNAL: changes_needed two problems");
     let out = env.ok(&["flow", "run", "--all"]);
     let list = env.ok(&["task", "list"]);
-    assert_eq!(list.lines().count(), 2, "{list}");
-    let fix = env.ok(&["task", "show", "4"]);
-    assert!(fix.contains("Review fixes, round 1"), "{fix}");
+    assert_eq!(list.lines().count(), 3, "not combined: {list}");
+    assert!(!list.contains("Review fixes"), "{list}");
+    let one = env.ok(&["task", "show", "2"]);
+    let two = env.ok(&["task", "show", "3"]);
     assert!(
-        fix.contains("UI-94 gutter.") && fix.contains("UI-36 44px."),
-        "{fix}"
+        one.contains("UI-94 gutter.") && !one.contains("UI-36"),
+        "{one}"
     );
     assert!(
-        fix.contains("ui: true") && fix.contains("milestone: m1"),
-        "{fix}"
+        two.contains("UI-36 44px.") && !two.contains("UI-94"),
+        "{two}"
     );
-    assert!(
-        handoffs(&env, "4").iter().any(|t| t.contains("0002, 0003")),
-        "{out}"
-    );
-    assert_eq!(env.task_state("0004"), "done", "{out}");
+    assert_eq!(env.task_state("0002"), "done", "{out}");
+    assert_eq!(env.task_state("0003"), "done", "{out}");
+    // Each finding is its own call, and a checked fix starts on the cheapest family.
+    assert_eq!(flag_of(&env.call(3), "--model"), "claude-haiku-9-1");
+    assert!(prompt_of(&env.call(3)).contains("UI-94 gutter."));
+    assert!(prompt_of(&env.call(4)).contains("UI-36 44px."));
     let p = prompt_of(&env.call(2)).to_string();
-    assert!(
-        p.contains("--milestone m1 --ui"),
-        "UI groups get --ui fix tasks: {p}"
+    assert!(p.contains("one fix task per finding"), "{p}");
+}
+
+#[test]
+fn a_checked_task_with_no_model_starts_on_the_floor_and_goes_up_after_two_strikes() {
+    let env = auto_env("false");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked");
+    let models: Vec<String> = (1..=3)
+        .map(|n| flag_of(&env.call(n), "--model").to_string())
+        .collect();
+    assert_eq!(
+        models,
+        ["claude-haiku-9-1", "claude-haiku-9-1", "claude-sonnet-9-1"]
     );
-    assert!(p.contains("Review round 1 of 2"), "{p}");
+}
+
+#[test]
+fn a_floor_model_that_passes_in_forty_turns_is_not_cut_off() {
+    // The ladder bench saw passing Haiku runs of up to 40 turns; the shipped cap is 80.
+    let env = auto_env("true");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    let mut pre = String::new();
+    for i in 1..=40 {
+        pre.push_str(&format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"p{i}\",\"name\":\"Edit\",\"input\":{{\"n\":{i}}}}}],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"p{i}\",\"content\":\"ok\"}}]}}}}\n"
+        ));
+    }
+    std::fs::write(env.path("t/pre.1"), pre).unwrap();
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.calls(), 1);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
 }
 
 #[test]
