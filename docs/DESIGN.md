@@ -1394,3 +1394,52 @@ and permit it. Those files are: `harness.toml` (checks, allow list, permission m
 Not covered: interactive sessions (`chat`) do not freeze the files; they rely on items 2 to 5 and on
 the user watching. A hash check cannot stop an agent that changes a gate file and puts it back
 between two checks.
+
+## Run, ready, route (the thin path)
+
+`harness run "<words>"` sends the user's words to one session, unchanged. A model never rewrites the
+request: no brief JSON, no classifier, no model-made plan. The orchestrator is a state machine; it
+reads only the check's exit code, the frozen-test hashes and the agent's `SIGNAL:` line.
+
+- **Prompt line.** The `run` role says: "Before finishing, search the codebase for the same pattern and
+  fix or report every matching site." Measured (council6-bench E1, n=5 per cell): small model on multi-site
+  bugs 8/20 plain, 20/20 with the line, at about 1/6 of medium's cost; a "re-run the tests" control did
+  nothing (0/10 on 5-8 sites). So multi-site risk is not a routing input.
+- **`harness ready`** (optional; `[ready] enabled`, default off). Deterministic, no model: a facts file
+  exists (spec, rules file, README section), a runnable check the agent did not write exists, and for a bug
+  the check is run now and shown failing; for testbench work a known-good design and designs to reject
+  exist. Silent when the repo is good. Missing facts are listed; they are *asked for* only with `--ask` or
+  `[ready] ask = true` (at most 3 plain questions, answers written into the rules file or `harness.toml`).
+  Measured: with the spec in the repo a vague request passed as often as a templated one (templates cost
+  16-25% more); with no spec in the repo it passed 3/18. Telling the small model to ask a question gave 0
+  questions in 12 runs; a separate question step passed 3/12 against 1/12 (not significant). So asking is
+  off by default.
+- **Routing** (`route.rs`, rules in code, no model call): small model, low effort when a check or a facts
+  file exists (small passed scoped tasks at 1/5 to 1/12 the cost); medium when there is neither, and for
+  testbench authoring (thin evidence: one timeout on slow simulation loops); large only on `--large` or the
+  audit before an expensive run, and only when `[route] large` names a model (data pending). A failed check
+  that the agent did not write sends the run one rung up in a fresh session with a handoff (request, failing
+  log tail, what the earlier attempt reported). A follow-up continues the last session (`--continue`: a
+  continued session was 34% cheaper than fresh ones for related work). A model of your own in
+  `[route] private` is the only rung when data must not leave the machine; pi is a policy, not a tier.
+- **Gates.** The check's exit code; the frozen-test hash (an existing test file changed means a green check
+  proves nothing: `--unfrozen` for test authoring); the two-sided testbench gate `harness gate2`: the
+  testbench (`[checks] test`, run with `DUT=<design>`) must pass the known-good design (measured: 7/12 blind
+  testbenches rejected a correct design by pinning unspecified details) and fail the stub and planted bugs.
+  Without a known-good design the work is UNFROZEN and never passes.
+- **Blindness** for testbench work is the sandbox's: `--blind` hides `[ready] blind` (default `rtl`, `src`)
+  from every command (Claude's `denyRead`, a bwrap tmpfs or seatbelt deny for pi) and from `Read`. Not a
+  tool allow-list (denials cost 2.4x the turns and `Bash` can `cat` anyway). The gates still see the folders.
+  For pi the whole `.harness/` folder is read-only (its scratch folder excepted), files made during a call
+  included.
+- **Debrief** is a person's line, not the agent's. After a failed run `harness debrief` asks "What fact did it
+  miss?" and writes one line to the rules file. An automatic agent debrief was measured and dropped: its
+  notes listed only facts already in the repo (11 of 11 discoverable), and the learned rules changed nothing
+  (1/6 against 6/6 with a person-written line).
+- **Wizard** `harness new`: the jobs as numbered buttons (`prompts/flows/*.md`, one per job, each showing the
+  exact prompt sent, your words inside it unchanged). Nothing is gated; use and skip counts are kept in
+  `.harness/flows-used.json` so an unused job can be deleted. `prompts/company/` holds the loop for growing a
+  company's own flows (record, retro, benchmark).
+
+Deliberately not built: a model-made brief or transcript, an LLM router, a task-type taxonomy, predicted
+multi-site risk, tool allow-list profiles, hard-coded model IDs, the "100k-token cliff" claim (unverified).
