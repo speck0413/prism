@@ -1182,6 +1182,44 @@ How each hook reaches Claude:
 reported and skipped, never fatal, except that a failing extension makes the `pre_tool` guard deny
 every tool call (see Trust boundary). An extension loads only after `harness ext trust`.
 
+## Permissions: open by default, a short deny list
+
+Agents do what they do best, so inside the workspace they are not blocked from everyday work.
+`[permissions] policy` has two values:
+
+- `open` (default): the roles that build and test (`tdd-red`, `implementer`, `red-team`,
+  `milestone-red-team`) may run any command, chains, redirects, heredocs and `cd` included
+  (`Bash(*)`), except what `[permissions] deny` lists. The permission mode stays `acceptEdits`;
+  `bypassPermissions` is never used. The planner and calls with no role keep the narrow set.
+- `narrow`: only the user's `allow` list plus each role's own commands.
+
+A role's own commands live in its agent file: `allow: harness design, harness ui-check, project,
+open` (comma separated; `open` asks for the open policy; `project` expands to the project's own
+build, test and run commands, found from `[checks]`, `package.json`, `pyproject.toml`, `go.mod`,
+`Makefile` and `Cargo.toml`, never a fixed list). Every call also gets the harness's read-only
+commands (`ctx load|list`, `task list|show`, `--help`). A file without `allow:` gets the shipped
+profile of the same name; an empty `allow:` gets none. `harness tools [role]` prints the
+effective `tools`, `allow` and `deny` lines without starting anything.
+
+A user's narrow `allow` list never cancels the open default (rules only add). Only a deny does,
+and the deny list beats every allow. The default deny list, each item with its reason:
+
+| rule | why |
+|---|---|
+| `sudo`, `apt`, `apt-get`, `brew`, `choco`, `winget` | system changes, and no installs without the owner |
+| `npm install -g`, `pip install`, `pip3 install` | global installs; a venv's own pip is a different path and is not matched |
+| `git push` | nothing leaves the machine unasked, force pushes included |
+| `curl|sh`, `curl|bash`, `wget|sh`, `wget|bash` | downloading and running unread code |
+| `cat .env`, `Read(./.env*)`, `Read(~/.ssh/**)`, `Read(~/.aws/**)` | obvious secret files |
+
+Writes outside the workspace are not a rule but code: with `Bash(*)` Claude Code's own path
+check no longer applies, so the pre-tool hook (`harness hook pre_tool`, installed for every
+call under `open`) runs `writeguard` on each Bash command and refuses redirects, `tee`, `rm`,
+`mkdir`, `touch` and the target of `cp`/`mv`/`ln` that resolve outside the workspace. It reads
+command text, so a path built from a variable is not resolved: it guards against mistakes, not
+a hostile agent. The harness's own gates are unchanged and independent of the policy: the
+frozen-test hashes, the gate files, the runaway guard and the budget limit.
+
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
 and permit it. Those files are: `harness.toml` (checks, allow list, permission mode), `workflows/`,

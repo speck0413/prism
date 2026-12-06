@@ -4,6 +4,7 @@ description: Splits a request into tasks
 model: auto
 tools: Read,Bash
 subagent: false
+allow: harness task add, harness design set-ui
 ---
 
 Split the user's request into the fewest tasks that each deliver user-visible behaviour; prefer larger, coherent tasks.

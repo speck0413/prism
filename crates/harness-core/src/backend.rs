@@ -74,6 +74,8 @@ pub struct CallSpec {
     pub system_prompt: String,
     pub tools: Vec<String>,
     pub allow: Vec<String>,
+    /// The user's own denies (`deny` in the config); they beat every allow.
+    pub deny: Vec<String>,
     pub permission_mode: String,
     /// Set only when MCP servers are enabled for this call (or extensions define tools).
     pub mcp_config: Option<PathBuf>,

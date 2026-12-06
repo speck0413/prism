@@ -34,7 +34,26 @@ pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Resu
 
 /// `harness design tokens|base|shell|shots`: print a file of the UI guide's kit; `kit DIR`
 /// writes the whole kit into DIR; `set-ui KIND` records `[design] ui`.
-pub fn design(what: &str, dir: Option<PathBuf>, force: bool, paths: &str) -> Result<()> {
+pub fn design(
+    what: &str,
+    dir: Option<PathBuf>,
+    force: bool,
+    paths: &str,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    // `--out FILE` writes what would be printed, so an agent needs no shell redirect.
+    let emit = |text: &str| -> Result<()> {
+        let Some(file) = &out else {
+            print!("{text}");
+            return Ok(());
+        };
+        if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(file, text)?;
+        println!("wrote {}", file.display());
+        Ok(())
+    };
     match what {
         "kit" => {
             let Some(dir) = dir else {
@@ -43,9 +62,9 @@ pub fn design(what: &str, dir: Option<PathBuf>, force: bool, paths: &str) -> Res
             let written = kit::write(&dir, force)?;
             println!("wrote {} files under {}", written.len(), dir.display());
         }
-        "tokens" => print!("{}", context::UI_TOKENS),
-        "base" => print!("{}", context::UI_BASE),
-        "shell" => print!("{}", context::UI_SHELL),
+        "tokens" => emit(context::UI_TOKENS)?,
+        "base" => emit(context::UI_BASE)?,
+        "shell" => emit(context::UI_SHELL)?,
         "set-ui" => {
             let kind = dir
                 .as_ref()
@@ -64,7 +83,7 @@ pub fn design(what: &str, dir: Option<PathBuf>, force: bool, paths: &str) -> Res
             }
             println!("[design] ui = {kind}");
         }
-        _ => print!("{}", context::ui_shots(paths)?),
+        _ => emit(&context::ui_shots(paths)?)?,
     }
     Ok(())
 }

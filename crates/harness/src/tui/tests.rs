@@ -2139,12 +2139,12 @@ fn a_remote_chat_survives_a_dropped_connection_and_keeps_queued_messages() {
     t.shot("remote-reconnecting");
     // The dashboard card of this workspace says Reconnect, in red.
     t.key(KeyCode::F(1));
-    t.assert_frame("! Reconnect");
+    t.wait_frame("! Reconnect");
     t.key(KeyCode::F(2));
     // A message typed now is kept, and goes out once the host is back.
     t.type_text("typed while down");
     t.key(KeyCode::Enter);
-    t.assert_frame("typed while down");
+    t.wait_frame("typed while down");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(h.texts(&id), ["echo hello"], "nothing got through yet");
 
@@ -2261,10 +2261,10 @@ fn host_does(t: &T, call: u32, script: &str) {
 fn a_remote_chat_has_the_modes_and_the_host_routes_each_message() {
     let (mut t, h) = remote_t();
     t.key(KeyCode::F(2));
-    t.assert_frame("Auto · Alt+M");
+    t.wait_frame("Auto · Alt+M");
     router_says(&t, 1, "haiku", "ask");
     say(&mut t, "hello there");
-    t.assert_frame("Auto › Chat");
+    t.wait_frame("Auto › Chat");
     t.shot("remote-modes-auto-chat");
 
     // A request to build is offered as a task, by the host's router; nothing is sent to claude.
@@ -2272,20 +2272,20 @@ fn a_remote_chat_has_the_modes_and_the_host_routes_each_message() {
     t.type_text("add a login page");
     t.key(KeyCode::Enter);
     t.wait_frame("This looks like a change to your project.");
-    t.assert_frame("[Make this a task]");
+    t.wait_frame("[Make this a task]");
     t.shot("remote-modes-offer");
     t.click(MouseButton::Left, "[Just answer]");
     t.wait_frame("echo add a login page");
 
     // Chat mode answers it, never offers; Code goes to the planner on the host.
     t.alt('m');
-    t.assert_frame("Chat · Alt+M");
+    t.wait_frame("Chat · Alt+M");
     t.alt('m');
-    t.assert_frame("Code · Alt+M");
+    t.wait_frame("Code · Alt+M");
     // The workflow of the next request: the configured one (Auto), or another for this one.
-    t.assert_frame("Workflow: Auto · Alt+W");
+    t.wait_frame("Workflow: Auto · Alt+W");
     t.alt('w');
-    t.assert_frame("Workflow: Quick · Alt+W");
+    t.wait_frame("Workflow: Quick · Alt+W");
     t.shot("remote-code-workflow");
     host_does(&t, 3, "harness task add 'Login page'");
     t.type_text("build me a login");
@@ -2309,7 +2309,7 @@ fn a_remote_chat_has_the_modes_and_the_host_routes_each_message() {
             .contains("workflow: quick"));
     }
     t.key(KeyCode::F(2));
-    t.assert_frame("Workflow: Auto · Alt+W");
+    t.wait_frame("Workflow: Auto · Alt+W");
     h.stop_all();
 }
 
@@ -2335,26 +2335,26 @@ fn make_this_a_task_works_on_a_remote_chat() {
 fn remote_settings_read_and_change_the_host_and_reload_finds_its_changes() {
     let (mut t, h) = remote_t();
     t.key(KeyCode::F(5));
-    t.assert_frame("Memory");
+    t.wait_frame("Memory");
     t.shot("remote-settings");
     // Memory: added on the host.
     t.app.select_section(Section::Memory);
     t.key(KeyCode::Char('a'));
     t.type_text("we use tabs");
     t.key(KeyCode::Enter);
-    t.assert_frame("we use tabs");
+    t.wait_frame("we use tabs");
     assert!(host_file(&h, "memory.md").contains("we use tabs"));
 
     // The workflow row is always there; Enter steps it, on the host.
     t.app.select_section(Section::Options);
-    t.assert_frame("Workflow: Auto");
-    t.assert_frame("Auto: the planner picks per task.");
+    t.wait_frame("Workflow: Auto");
+    t.wait_frame("Auto: the planner picks per task.");
     t.assert_not_frame("Model:");
     t.key(KeyCode::Down);
     t.key(KeyCode::Down);
     t.key(KeyCode::Enter);
-    t.assert_frame("Workflow: Quick");
-    t.assert_frame("Quick: small changes.");
+    t.wait_frame("Workflow: Quick");
+    t.wait_frame("Quick: small changes.");
     assert!(host_file(&h, "harness.toml").contains("tier = \"quick\""));
     t.shot("remote-settings-workflow");
 
@@ -2363,15 +2363,15 @@ fn remote_settings_read_and_change_the_host_and_reload_finds_its_changes() {
     t.key(KeyCode::Char('a'));
     t.type_text("hello");
     t.key(KeyCode::Enter);
-    t.assert_frame("Not trusted. Read it, then press t to trust it");
-    t.assert_frame("Code of the selected file (sha-256):");
+    t.wait_frame("Not trusted. Read it, then press t to trust it");
+    t.wait_frame("Code of the selected file (sha-256):");
     // The whole hash of the code on the host is on screen.
     let code = std::fs::read(h.proj().join(".harness/extensions/hello.js")).unwrap();
-    t.assert_frame(&harness_core::trust::sha256(&code));
-    t.assert_frame("runs with your rights on fakehost");
+    t.wait_frame(&harness_core::trust::sha256(&code));
+    t.wait_frame("runs with your rights on fakehost");
     t.shot("remote-extension-trust");
     t.key(KeyCode::Char('t'));
-    t.assert_frame("Trusted hello.js.");
+    t.wait_frame("Trusted hello.js.");
 
     // Reload: a change made on the host is found by the host's own reload.
     std::fs::write(
@@ -2380,7 +2380,7 @@ fn remote_settings_read_and_change_the_host_and_reload_finds_its_changes() {
     )
     .unwrap();
     t.key(KeyCode::Char('R'));
-    t.assert_frame("Reloaded");
+    t.wait_frame("Reloaded");
     h.stop_all();
 }
 
@@ -2391,20 +2391,20 @@ fn remote_context_items_and_commands_work_through_the_hosts_own_items() {
     t.key(KeyCode::F(2));
     t.type_text("/memory");
     t.key(KeyCode::Enter);
-    t.assert_frame("memory will be added to your next message");
+    t.wait_frame("memory will be added to your next message");
     t.type_text("/mode code");
     t.key(KeyCode::Enter);
-    t.assert_frame("Code · Alt+M");
+    t.wait_frame("Code · Alt+M");
     t.type_text("/remember it too");
     t.key(KeyCode::Enter);
-    t.assert_frame("Remembered.");
+    t.wait_frame("Remembered.");
     assert!(host_file(&h, "memory.md").contains("it too"));
     t.type_text("/bogus");
     t.key(KeyCode::Enter);
-    t.assert_frame("unknown command /bogus");
+    t.wait_frame("unknown command /bogus");
     t.type_text("/skill:nope");
     t.key(KeyCode::Enter);
-    t.assert_frame("no context item");
+    t.wait_frame("no context item");
     h.stop_all();
 }
 

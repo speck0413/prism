@@ -94,6 +94,39 @@ pub fn which_claude(workspace: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `harness tools [ROLE]`: the tools and permission rules a call of that role gets, one per line
+/// (`tools ...`, `allow RULE`, `deny RULE`). Starts nothing, so it costs nothing.
+pub fn tools(role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let agent = match role {
+        None => None,
+        Some(name) => Some(
+            harness_core::agents::list(&ws)?
+                .into_iter()
+                .find(|a| a.name == name)
+                .with_context(|| format!("no agent {name} in .harness/agents"))?,
+        ),
+    };
+    let tools = agent
+        .as_ref()
+        .and_then(|a| a.tools.clone())
+        .unwrap_or_else(|| setup.config.effective_tools(!setup.agents.is_empty()));
+    println!("tools {}", tools.join(","));
+    let extra = Vec::new();
+    for rule in harness_core::profile::effective_allow(&ws, &setup.config, agent.as_ref(), &extra) {
+        println!("allow {rule}");
+    }
+    for rule in harness_core::claude::DENY_EDIT
+        .iter()
+        .map(|r| r.to_string())
+        .chain(setup.config.permissions.deny.iter().cloned())
+    {
+        println!("deny {rule}");
+    }
+    Ok(())
+}
+
 pub fn doctor() -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;

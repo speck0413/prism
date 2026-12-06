@@ -29,6 +29,7 @@ pub struct Config {
     pub auto: AutoConfig,
     pub modes: ModesConfig,
     pub ui: UiConfig,
+    pub permissions: PermissionsConfig,
     pub design: DesignConfig,
     pub detached: DetachedConfig,
 }
@@ -124,6 +125,55 @@ impl Default for AutoConfig {
             review_floor: "sonnet".into(),
             floor_min_review: "light".into(),
         }
+    }
+}
+
+/// The rules every call refuses, whatever else is allowed (`[permissions] deny`).
+pub const DEFAULT_DENY: [&str; 19] = [
+    "Bash(sudo:*)",
+    "Bash(apt:*)",
+    "Bash(apt-get:*)",
+    "Bash(brew:*)",
+    "Bash(choco:*)",
+    "Bash(winget:*)",
+    "Bash(npm install -g:*)",
+    "Bash(pip install:*)",
+    "Bash(pip3 install:*)",
+    "Bash(git push:*)",
+    "Bash(curl * | sh*)",
+    "Bash(curl * | bash*)",
+    "Bash(wget * | sh*)",
+    "Bash(wget * | bash*)",
+    "Bash(cat .env:*)",
+    "Read(./.env)",
+    "Read(./.env.*)",
+    "Read(~/.ssh/**)",
+    "Read(~/.aws/**)",
+];
+
+/// `[tools]`: how much a workflow role may run without asking.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    /// `open`: the roles that build and test run any command in the workspace, minus `deny`.
+    /// `narrow`: only the `allow` list plus each role's own core commands.
+    pub policy: String,
+    /// Rules refused outright; they beat every allow, the roles' own and `open` included.
+    pub deny: Vec<String>,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            policy: "open".into(),
+            deny: DEFAULT_DENY.map(String::from).to_vec(),
+        }
+    }
+}
+
+impl PermissionsConfig {
+    pub fn is_open(&self) -> bool {
+        self.policy != "narrow"
     }
 }
 
@@ -350,6 +400,7 @@ impl Default for Config {
             auto: AutoConfig::default(),
             modes: ModesConfig::default(),
             ui: UiConfig::default(),
+            permissions: PermissionsConfig::default(),
             design: DesignConfig::default(),
             detached: DetachedConfig::default(),
         }

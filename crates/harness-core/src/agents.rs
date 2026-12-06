@@ -19,6 +19,9 @@ pub struct Agent {
     pub backend: Option<String>,
     /// `compaction:` frontmatter, as written (`<tokens>`, `auto` or `off`).
     pub compaction: Option<String>,
+    /// `allow:` frontmatter: the role's core commands (`harness task add, project`), always
+    /// allowed for the role. `None` when the file has no `allow:` line.
+    pub allow: Option<Vec<String>>,
     pub prompt: String,
 }
 
@@ -57,6 +60,12 @@ fn load(path: &Path) -> Result<Agent> {
         subagent: fields.get("subagent").is_none_or(|v| v != "false"),
         backend: fields.get("backend").filter(|b| !b.is_empty()).cloned(),
         compaction: fields.get("compaction").filter(|c| !c.is_empty()).cloned(),
+        allow: fields.get("allow").map(|a| {
+            a.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }),
         prompt: body.trim().to_string(),
     })
 }
@@ -160,6 +169,7 @@ mod tests {
             subagent: true,
             backend: None,
             compaction: None,
+            allow: None,
             prompt: "p".into(),
         }];
         let v = agents_json(&agents);

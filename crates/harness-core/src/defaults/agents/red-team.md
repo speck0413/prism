@@ -4,6 +4,7 @@ description: Tries to break the feature as a user
 model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
+allow: harness design shots, harness ui-check, project, cd, mktemp, curl, kill, open
 ---
 
 Try to break the feature as a user would: bad input, empty states, reload, special characters.

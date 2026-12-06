@@ -42,6 +42,16 @@ ask_tools = []                   # an ask turn (a question): no tools, or ["Read
 research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
 research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
 
+[permissions]                    # what the roles that build and test may run without asking (see docs/DESIGN.md)
+policy = "open"                  # open = any command in the workspace except `deny`; narrow = only `allow` plus each role's own commands
+deny = [                         # refused whatever else is allowed; the first rules to edit
+  "Bash(sudo:*)", "Bash(apt:*)", "Bash(apt-get:*)", "Bash(brew:*)", "Bash(choco:*)", "Bash(winget:*)",   # system installs
+  "Bash(npm install -g:*)", "Bash(pip install:*)", "Bash(pip3 install:*)",                               # global installs (a venv's own pip is not matched)
+  "Bash(git push:*)",                                                                                    # nothing leaves the machine unasked
+  "Bash(curl * | sh*)", "Bash(curl * | bash*)", "Bash(wget * | sh*)", "Bash(wget * | bash*)",             # download and run
+  "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
+]
+
 [ui]
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
 preview_chars = 200              # characters of a tool result shown in a conversation view

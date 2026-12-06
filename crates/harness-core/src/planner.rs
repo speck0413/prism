@@ -62,9 +62,6 @@ pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<
             ..Meta::default()
         },
         agent: Some(planner),
-        extra_allow: ["harness task add", "harness design"]
-            .map(|c| format!("Bash({c}:*)"))
-            .to_vec(),
         ..Call::default()
     };
     let out = dispatch(ws, setup, call)?;

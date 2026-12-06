@@ -34,7 +34,7 @@ const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
 /// Permission rules that deny the built-in edit tools on the workspace's `.harness/` folder.
-const DENY_EDIT: [&str; 2] = ["Edit(.harness/**)", "Write(.harness/**)"];
+pub const DENY_EDIT: [&str; 2] = ["Edit(.harness/**)", "Write(.harness/**)"];
 
 const ELIDED: &str = "<elided>";
 
@@ -319,6 +319,7 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     // The agent never edits the files that judge and permit it (see DESIGN.md, Trust boundary).
     a.push(s("--disallowedTools"));
     a.extend(DENY_EDIT.iter().map(|d| s(d)));
+    a.extend(spec.deny.iter().cloned());
     a.extend(deny.iter().cloned());
     if let Some(exe) = &spec.hook_exe {
         a.extend([s("--settings"), settings_json(exe)]);
@@ -393,6 +394,7 @@ mod tests {
             ]
             .map(String::from)
             .to_vec(),
+            deny: vec![],
             permission_mode: "acceptEdits".into(),
             mcp_config: None,
             enabled_mcp: vec![],
@@ -485,6 +487,7 @@ mod tests {
             subagent: true,
             backend: None,
             compaction: None,
+            allow: None,
             prompt: "p".into(),
         }];
         let argv = argv(&s, false);

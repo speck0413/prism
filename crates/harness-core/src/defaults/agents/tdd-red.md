@@ -4,6 +4,7 @@ description: Writes the failing end-to-end test
 model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
+allow: harness design, harness ui-check, project, cd, mktemp, curl, kill, open
 ---
 
 Write the smallest failing end-to-end test that drives the real app as a user would, for this task's acceptance.

@@ -49,6 +49,7 @@ tool_WebFetch: Fetch and read a web page
 handoff_user: User
 handoff_assistant: Assistant
 hook_unreadable: harness: unreadable PreToolUse hook input
+guard_write_outside: {{path}} is outside the workspace ({{root}}); write and remove only inside it
 hook_denied: denied by {{ext}}
 hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}
 hook_failed: pre_tool hook failed: {{error}}

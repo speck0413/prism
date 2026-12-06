@@ -1292,20 +1292,35 @@ fn a_done_signal_does_not_beat_a_check_that_disagrees() {
 }
 
 #[test]
-fn missing_signal_blocks_and_run_all_stops_there() {
-    let env = Env::flow("true");
+fn a_blocked_task_needs_you_and_run_all_goes_on_with_the_rest() {
+    let env = Env::flow("test -f built");
     env.ok(&["task", "add", "One"]);
     env.ok(&["task", "add", "Two"]);
     env.reply(1, "I forgot the signal");
+    env.hook(3, "touch built");
     let out = env.ok(&["flow", "run", "--all"]);
     assert_eq!(env.task_state("0001"), "blocked");
-    assert_eq!(env.task_state("0002"), "todo");
-    assert_eq!(env.calls(), 1, "{out}");
-    assert!(out.contains("stopped at task 1"), "{out}");
+    // Two ran: red, green, red team, then the human gate.
+    assert_eq!(env.task_state("0002"), "approve", "{out}");
+    assert_eq!(env.calls(), 4, "{out}");
+    assert!(out.contains("task 1 needs you"), "{out}");
     // Running the blocked task again explains how to unblock it.
     assert!(env.harness(&["flow", "run", "1"]).status.code() != Some(0));
+}
+
+#[test]
+fn run_all_stops_when_every_remaining_task_is_blocked() {
+    let env = Env::flow("true");
+    env.ok(&["task", "add", "One"]);
+    env.reply(1, "I forgot the signal");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.task_state("0001"), "blocked");
+    assert_eq!(env.calls(), 1, "{out}");
+    assert!(out.contains("task 1 needs you"), "{out}");
     let again = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1, "{again}");
     assert!(again.contains("task 1 is blocked"), "{again}");
+    assert!(again.contains("nothing left to run"), "{again}");
 }
 
 #[test]
@@ -2207,6 +2222,7 @@ fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
 fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     let env = Env::new();
     env.init_plain();
+    set_policy(&env, "narrow"); // the open default carries the workspace hook
     env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--mcp-config".to_string()));
     assert!(!env.argv().contains(&"--settings".to_string()));
@@ -4848,6 +4864,40 @@ fn tests_added_by_a_reviewing_red_team_are_refrozen_for_the_next_green() {
             .as_str()
             .is_some_and(|t| t.contains("tests updated by review: re-frozen (2 files)"))),
         "{thread:?}"
+    );
+}
+
+#[test]
+fn a_red_team_that_says_done_may_extend_the_tests_it_added_but_not_reds() {
+    let env = Env::flow("test -f built");
+    env.set_check("test_glob", "tests/**");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p tests && echo one > tests/a.spec");
+    env.hook(2, "touch built");
+    env.hook(3, "echo two > tests/b.spec");
+    env.reply(3, "SIGNAL: changes_needed added edge cases");
+    // the second pass finds nothing wrong and adds one more case to its own file
+    env.hook(5, "echo more >> tests/b.spec");
+    let out = env.ok(&["flow", "run", "1"]);
+    // red, green, redteam (adds) -> green, redteam (done, extends its own file)
+    assert_eq!(env.calls(), 5, "{out}");
+    assert_eq!(env.task_state("0001"), "approve", "{out}");
+}
+
+#[test]
+fn a_red_team_that_says_done_still_may_not_edit_the_test_red_wrote() {
+    let env = Env::flow("test -f built");
+    env.set_check("test_glob", "tests/**");
+    env.ok(&["task", "add", "Login"]);
+    env.hook(1, "mkdir -p tests && echo one > tests/a.spec");
+    env.hook(2, "touch built");
+    env.hook(3, "echo weak > tests/a.spec");
+    let out = env.ok(&["flow", "run", "1"]);
+    assert!(
+        env.thread("1").iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("tests/a.spec"))),
+        "{out}"
     );
 }
 
@@ -7869,7 +7919,9 @@ fn plan_looks_again_for_a_ui_when_init_found_none_and_records_it_in_the_thread()
         "{h:?}"
     );
     // the planner may run `harness design`
-    assert!(env.call(1).contains(&"Bash(harness design:*)".to_string()));
+    assert!(env
+        .call(1)
+        .contains(&"Bash(harness design set-ui:*)".to_string()));
 }
 
 #[test]
@@ -7909,6 +7961,31 @@ fn design_set_ui_updates_the_config_and_the_planner_is_told_to_use_it() {
 }
 
 #[test]
+fn design_out_writes_the_file_so_no_shell_redirect_is_needed() {
+    let env = Env::new();
+    env.init_plain();
+    for (what, extra) in [
+        ("tokens", vec![]),
+        ("base", vec![]),
+        ("shell", vec![]),
+        ("shots", vec!["--paths", "/,/x"]),
+    ] {
+        let mut a = vec!["design", what];
+        a.extend(extra.iter().copied());
+        let stdout = env.ok(&a);
+        a.extend(["--out", "src/theme/deep/out.txt"]);
+        let said = env.ok(&a);
+        assert!(
+            said.trim().len() < 120 && said.contains("src/theme/deep/out.txt"),
+            "{what}: {said}"
+        );
+        let written =
+            std::fs::read_to_string(env.workspace().join("src/theme/deep/out.txt")).unwrap();
+        assert_eq!(written, stdout, "{what}");
+    }
+}
+
+#[test]
 fn design_shots_takes_its_routes_as_a_flag_not_an_env_var() {
     let env = Env::flow("true");
     let out = env.ok(&["design", "shots", "--paths", "/,/settings"]);
@@ -7927,33 +8004,290 @@ fn design_shots_takes_its_routes_as_a_flag_not_an_env_var() {
 }
 
 #[test]
-fn the_harnesss_own_commands_are_allowed_whatever_the_users_allow_list_says() {
+fn the_harnesss_read_only_commands_are_allowed_whatever_the_users_allow_list_says() {
     let env = Env::new();
     env.init_plain();
-    let cfg = env.workspace().join(".harness/harness.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
-    let start = text.find("allow = [").unwrap();
-    let end = start + text[start..].find("]\n").unwrap() + 2;
-    let narrow = format!(
-        "{}allow = [\"Bash(ls:*)\"]\n{}",
-        &text[..start],
-        &text[end..]
-    );
-    std::fs::write(&cfg, narrow).unwrap();
+    set_allow(&env, "[\"Bash(ls:*)\"]");
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
     for want in [
         "Bash(ls:*)",
         "Bash(harness ctx load:*)",
-        "Bash(harness task add:*)",
-        "Bash(harness design:*)",
-        "Bash(harness ui-check:*)",
+        "Bash(harness ctx list:*)",
+        "Bash(harness task list:*)",
+        "Bash(harness task show:*)",
+        "Bash(harness * --help)",
+        "Bash(harness --help)",
     ] {
         assert!(argv.contains(&want.to_string()), "{want}: {argv:?}");
     }
+    // Writing commands belong to the roles that need them, not to every call.
+    for not in [
+        "Bash(harness task add:*)",
+        "Bash(harness design:*)",
+        "Bash(harness:*)",
+    ] {
+        assert!(!argv.contains(&not.to_string()), "{not}: {argv:?}");
+    }
+}
+
+fn set_allow(env: &Env, list: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let start = text.find("allow = [").unwrap();
+    let end = start + text[start..].find("]").unwrap() + 1;
+    std::fs::write(
+        &cfg,
+        format!("{}allow = {list}{}", &text[..start], &text[end..]),
+    )
+    .unwrap();
+}
+
+fn rules(out: &str, kind: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix(&format!("{kind} ")))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn tools_prints_a_roles_effective_rules_without_running_claude() {
+    let env = Env::new();
+    env.init_plain();
+    std::fs::write(
+        env.workspace().join("package.json"),
+        r#"{"scripts":{"build":"x","test":"y","lint":"z"}}"#,
+    )
+    .unwrap();
+    set_allow(&env, "[\"Bash(ls:*)\"]");
+    set_policy(&env, "narrow");
+    let planner = env.ok(&["tools", "planner"]);
+    let allow = rules(&planner, "allow");
+    for want in [
+        "Bash(ls:*)",
+        "Bash(harness task list:*)",
+        "Bash(harness task add:*)",
+        "Bash(harness design set-ui:*)",
+    ] {
+        assert!(allow.contains(&want.to_string()), "{want}: {planner}");
+    }
     assert!(
-        !argv.contains(&"Bash(harness:*)".to_string()),
-        "narrow patterns only"
+        !allow
+            .iter()
+            .any(|r| r.contains("ui-check") || r.contains("npm")),
+        "{planner}"
+    );
+    let imp = env.ok(&["tools", "implementer"]);
+    let allow = rules(&imp, "allow");
+    for want in [
+        "Bash(harness design:*)",
+        "Bash(harness ui-check:*)",
+        "Bash(npm test:*)",
+        "Bash(npm run build:*)",
+        "Bash(npm run lint:*)",
+        "Bash(npx playwright test:*)",
+        "Bash(node:*)",
+        "Bash(cd:*)",
+        "Bash(mktemp:*)",
+        "Bash(curl:*)",
+    ] {
+        assert!(allow.contains(&want.to_string()), "{want}: {imp}");
+    }
+    assert!(
+        !allow.contains(&"Bash(harness task add:*)".to_string()),
+        "{imp}"
+    );
+    for r in &allow {
+        assert!(r != "Bash(*)" && r != "Bash(harness:*)", "{r}");
+    }
+    assert!(imp.contains("tools Read,Edit,Write,Bash"), "{imp}");
+    let red = env.ok(&["tools", "red-team"]);
+    let allow = rules(&red, "allow");
+    assert!(
+        allow.contains(&"Bash(harness design shots:*)".to_string()),
+        "{red}"
+    );
+    assert!(
+        !allow.contains(&"Bash(harness design:*)".to_string()),
+        "{red}"
+    );
+    assert!(env.harness(&["tools", "nobody"]).status.code() != Some(0));
+}
+
+#[test]
+fn an_explicit_deny_beats_a_roles_core_and_reaches_claude() {
+    let env = Env::new();
+    env.init_plain();
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("\ndeny = [", "\ndeny = [\"Bash(harness ui-check:*)\",", 1),
+    )
+    .unwrap();
+    let out = env.ok(&["tools", "implementer"]);
+    assert!(
+        !rules(&out, "allow").contains(&"Bash(harness ui-check:*)".to_string()),
+        "{out}"
+    );
+    assert!(
+        rules(&out, "deny").contains(&"Bash(harness ui-check:*)".to_string()),
+        "{out}"
+    );
+    assert!(
+        rules(&out, "allow").contains(&"Bash(harness design:*)".to_string()),
+        "{out}"
+    );
+    env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let at = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    assert!(
+        argv[at..].contains(&"Bash(harness ui-check:*)".to_string()),
+        "{argv:?}"
+    );
+}
+
+fn set_policy(env: &Env, policy: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("policy = \"open\"", &format!("policy = \"{policy}\""), 1),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_open_policy_lets_building_roles_run_anything_but_the_deny_list() {
+    let env = Env::new();
+    env.init_plain();
+    // A narrow user allowlist does not cancel the open default: only a deny does.
+    set_allow(&env, "[\"Bash(ls:*)\"]");
+    for role in ["tdd-red", "implementer", "red-team", "milestone-red-team"] {
+        let out = env.ok(&["tools", role]);
+        assert!(
+            rules(&out, "allow").contains(&"Bash(*)".to_string()),
+            "{role}: {out}"
+        );
+        for want in [
+            "Bash(sudo:*)",
+            "Bash(git push:*)",
+            "Bash(curl * | sh*)",
+            "Read(~/.ssh/**)",
+        ] {
+            assert!(
+                rules(&out, "deny").contains(&want.to_string()),
+                "{role} {want}: {out}"
+            );
+        }
+    }
+    // The planner and a call with no role keep the narrow set.
+    for role in [Some("planner"), None] {
+        let mut a = vec!["tools"];
+        a.extend(role);
+        let out = env.ok(&a);
+        assert!(
+            !rules(&out, "allow").contains(&"Bash(*)".to_string()),
+            "{out}"
+        );
+    }
+    // `narrow` turns it all back to the allow list plus each role's own commands.
+    set_policy(&env, "narrow");
+    let out = env.ok(&["tools", "implementer"]);
+    assert!(
+        !rules(&out, "allow").contains(&"Bash(*)".to_string()),
+        "{out}"
+    );
+    assert!(
+        rules(&out, "allow").contains(&"Bash(harness ui-check:*)".to_string()),
+        "{out}"
+    );
+    assert!(
+        rules(&out, "allow").contains(&"Bash(ls:*)".to_string()),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_flow_call_of_a_building_role_really_carries_the_open_rule_and_the_denies() {
+    let env = Env::flow("test -f built");
+    env.ok(&["task", "add", "Login"]);
+    env.ok(&["flow", "run", "1"]);
+    // call 1 is tdd-red, a building role
+    let argv = env.call(1);
+    assert!(argv.contains(&"Bash(*)".to_string()), "{argv:?}");
+    let at = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    assert!(argv[at..].contains(&"Bash(sudo:*)".to_string()), "{argv:?}");
+    set_policy(&env, "narrow");
+    let env2 = Env::flow("test -f built");
+    set_policy(&env2, "narrow");
+    env2.ok(&["task", "add", "Login"]);
+    env2.ok(&["flow", "run", "1"]);
+    assert!(!env2.call(1).contains(&"Bash(*)".to_string()));
+}
+
+#[test]
+fn the_pre_tool_hook_keeps_shell_writes_inside_the_workspace() {
+    let env = Env::new();
+    env.init_plain();
+    let call = |cmd: &str| {
+        serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+            .to_string()
+    };
+    let (ok, out) = hook(
+        &env,
+        &call("echo x > notes/a.txt && cat notes/a.txt | head -1"),
+    );
+    assert!(ok && out.is_empty(), "{out}");
+    for cmd in [
+        "echo x > /tmp/escape.txt",
+        "rm -rf ../elsewhere",
+        "cp a.txt /tmp/b",
+    ] {
+        let (ok, out) = hook(&env, &call(cmd));
+        assert!(
+            ok && out.contains("\"deny\"") && out.contains("outside the workspace"),
+            "{cmd}: {out}"
+        );
+    }
+    // Calls of an open policy carry the hook; a narrow one without extensions does not.
+    env.ok(&["ask", "hi"]);
+    assert!(env.argv().contains(&"--settings".to_string()));
+    set_policy(&env, "narrow");
+    env.ok(&["ask", "hi"]);
+    assert!(!env.argv().contains(&"--settings".to_string()));
+}
+
+#[test]
+fn a_role_file_without_allow_gets_the_shipped_profile_and_an_empty_one_gets_none() {
+    let env = Env::new();
+    env.init_plain();
+    let path = env.workspace().join(".harness/agents/planner.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\nallow: "),
+        "the shipped file carries its profile: {text}"
+    );
+    let stripped: String = text
+        .lines()
+        .filter(|l| !l.starts_with("allow:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&path, &stripped).unwrap();
+    let out = env.ok(&["tools", "planner"]);
+    assert!(
+        rules(&out, "allow").contains(&"Bash(harness task add:*)".to_string()),
+        "{out}"
+    );
+    std::fs::write(&path, stripped.replacen("---\n", "---\nallow:\n", 1)).unwrap();
+    let out = env.ok(&["tools", "planner"]);
+    assert!(
+        !rules(&out, "allow").contains(&"Bash(harness task add:*)".to_string()),
+        "{out}"
+    );
+    assert!(
+        rules(&out, "allow").contains(&"Bash(harness task list:*)".to_string()),
+        "{out}"
     );
 }
 

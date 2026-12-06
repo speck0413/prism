@@ -112,13 +112,16 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
             ("thread_hint", &hint),
         ],
     );
+    // The role's core commands come first, then what the workflow state adds.
+    let mut extra_allow = crate::profile::role_rules(ws, &setup.config, agent);
+    extra_allow.extend(call.extra_allow.iter().cloned());
     let mut req = setup.turn(
         ws,
         &prompt,
         Overrides {
             model: model.as_deref(),
             tools: tools.as_deref(),
-            extra_allow: &call.extra_allow,
+            extra_allow: &extra_allow,
             enabled_mcp: &call.task_mcp,
             resume: call.resume.as_deref(),
             meta: call.meta,

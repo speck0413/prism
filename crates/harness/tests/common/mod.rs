@@ -289,7 +289,7 @@ impl T {
     }
 
     pub fn fake_calls(&self) -> usize {
-        std::fs::read_to_string(self.p("t/starts")).map_or(0, |s| s.trim().parse().unwrap())
+        std::fs::read_to_string(self.p("t/starts")).map_or(0, |s| s.trim().parse().unwrap_or(0))
     }
 }
 

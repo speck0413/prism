@@ -15,16 +15,6 @@ use crate::workspace::Workspace;
 use anyhow::Result;
 use std::sync::Arc;
 
-/// Always allowed: how the agent loads a context item.
-/// The harness's own commands every call may run, whatever the user's `allow` list says: the
-/// prompts tell agents to use them, so a missing entry would only make the call fail.
-const OWN_ALLOW: [&str; 4] = [
-    "Bash(harness ctx load:*)",
-    "Bash(harness task add:*)",
-    "Bash(harness design:*)",
-    "Bash(harness ui-check:*)",
-];
-
 /// Workspace state needed to build a call.
 pub struct Setup {
     pub config: Config,
@@ -138,11 +128,7 @@ impl Setup {
     /// Everything a backend needs for one call.
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
-        let mut allow = self.config.allow.clone();
-        allow.extend(OWN_ALLOW.map(String::from));
-        allow.extend(o.extra_allow.iter().cloned());
-        let mut seen = std::collections::HashSet::new();
-        allow.retain(|a| seen.insert(a.clone()));
+        let allow = crate::profile::effective_allow(ws, &self.config, None, o.extra_allow);
         let backend = self.backend_name(o.backend).to_string();
         // `auto` without a task to size it by (ask, the planner, an unrouted chat) is the
         // planner family.
@@ -164,6 +150,7 @@ impl Setup {
                 <[String]>::to_vec,
             ),
             allow,
+            deny: self.config.permissions.deny.clone(),
             permission_mode: self.config.permission_mode.clone(),
             mcp_config: None,
             enabled_mcp: Vec::new(),
@@ -259,7 +246,9 @@ impl Setup {
                 Err(e) => eprintln!("warning: extension tools unavailable: {e:#}"),
             }
         }
-        spec.hook_exe = exe.filter(|_| caps.pre_tool_hooks && self.ext.has_pre_tool());
+        spec.hook_exe = exe.filter(|_| {
+            caps.pre_tool_hooks && (self.ext.has_pre_tool() || self.config.permissions.is_open())
+        });
     }
 
     /// The request that continues `outcome`'s session after the MCP servers the agent asked for

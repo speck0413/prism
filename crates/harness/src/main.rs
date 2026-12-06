@@ -28,6 +28,11 @@ enum Command {
     Init,
     /// Show the workspace, the Claude call and what it would load
     Doctor,
+    /// Print what a role may run without asking: its tools and allow and deny rules (calls nothing)
+    Tools {
+        /// An agent file's name, e.g. implementer; leave out for a call without a role
+        role: Option<String>,
+    },
     /// Send one prompt to Claude and stream the answer
     Ask {
         prompt: String,
@@ -181,6 +186,9 @@ enum Command {
         /// Overwrite the files of an existing kit
         #[arg(long)]
         force: bool,
+        /// Write a printed file here (folders are created) instead of printing it
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
     /// Council retrospective on token use: writes .harness/retros/<date>.md
     Retro {
@@ -527,6 +535,7 @@ fn main() -> Result<()> {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
         Some(Command::Init) => commands::init(),
         Some(Command::Doctor) => commands::doctor(),
+        Some(Command::Tools { role }) => commands::tools(role.as_deref()),
         Some(Command::Ask {
             prompt,
             resume,
@@ -717,7 +726,8 @@ fn main() -> Result<()> {
             dir,
             force,
             paths,
-        }) => flowcmds::design(&what, dir, force, &paths),
+            out,
+        }) => flowcmds::design(&what, dir, force, &paths, out),
         Some(Command::Retro { since }) => commands::retro(since.as_deref()),
         Some(Command::Stats { by, since }) => commands::stats(by.into(), since.as_deref()),
     }

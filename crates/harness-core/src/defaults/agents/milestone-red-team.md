@@ -4,6 +4,7 @@ description: Reviews a group of finished tasks together and tries to break them
 model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
+allow: harness design shots, harness ui-check, project, cd, mktemp, curl, kill, open
 ---
 
 The prompt names a review group, its tasks, a base commit and a level. Read the changes: `git diff <base>` and `git status` for new files.

@@ -23,7 +23,11 @@ pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
     };
     let tool = input["tool_name"].as_str().unwrap_or_default();
     match ext.pre_tool(tool, &input["tool_input"]) {
-        PreTool::Allow => String::new(),
+        // The workspace boundary: a shell command may not write or remove outside it.
+        PreTool::Allow => (tool == "Bash")
+            .then(|| workspace_denial(input["tool_input"]["command"].as_str()))
+            .flatten()
+            .map_or_else(String::new, |reason| deny(&reason)),
         PreTool::Deny(reason) => deny(&reason),
     }
 }
@@ -36,4 +40,18 @@ pub fn deny(reason: &str) -> String {
         "permissionDecisionReason": reason,
     }})
     .to_string()
+}
+
+/// The reason a Bash command may not run: it writes or removes outside the workspace.
+fn workspace_denial(command: Option<&str>) -> Option<String> {
+    let ws = std::env::current_dir()
+        .ok()
+        .and_then(|d| crate::workspace::Workspace::find(&d).ok())?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = crate::writeguard::outside_write(command?, &ws.root, home.as_deref())?;
+    Some(crate::templates::message(
+        Some(&ws),
+        "guard_write_outside",
+        &[("path", &path), ("root", &ws.root.display().to_string())],
+    ))
 }

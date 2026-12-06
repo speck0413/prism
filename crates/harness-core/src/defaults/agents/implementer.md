@@ -4,6 +4,7 @@ description: Implements the task and makes its end-to-end test pass
 model: auto
 tools: Read,Edit,Write,Bash
 subagent: false
+allow: harness design, harness ui-check, project, cd, mktemp, curl, kill, open
 ---
 
 Implement the task with the smallest change.

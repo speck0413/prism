@@ -196,6 +196,8 @@ struct Run<'a> {
     frozen: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
     /// The glob the freeze used, so a review's added tests can be frozen too.
     freeze_glob: std::cell::RefCell<String>,
+    /// The files red wrote: a reviewer that finds nothing wrong may not touch these.
+    red_files: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Set when the run is a group review rather than one task's walk.
     group: Option<GroupCtx>,
     /// Auto mode's model for the task, once a role needed it.
@@ -260,6 +262,7 @@ pub fn run_task(
         task,
         frozen: Default::default(),
         freeze_glob: Default::default(),
+        red_files: Default::default(),
         group: None,
         auto: Default::default(),
         session_models: Default::default(),
@@ -336,6 +339,8 @@ impl Run<'_> {
                     note = n;
                     if let Some(patterns) = &st.freeze {
                         *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
+                        *self.red_files.borrow_mut() =
+                            self.frozen.borrow().keys().cloned().collect();
                         *self.freeze_glob.borrow_mut() = patterns.clone();
                     }
                     if idx + 1 == self.wf.task_len() {
@@ -597,7 +602,24 @@ impl Run<'_> {
                 let reviewing = st.signal_fails && flagged.is_some();
                 if reviewing {
                     self.refreeze(&st.id);
-                } else if !changed.is_empty() {
+                }
+                // A reviewer that finds nothing wrong may still have added tests (the
+                // review asks for them), or grown ones it added before; red's own stay frozen.
+                let changed: Vec<String> = if st.signal_fails && !reviewing {
+                    let red = self.red_files.borrow().clone();
+                    let own: Vec<String> = changed
+                        .iter()
+                        .filter(|f| !red.contains(*f))
+                        .cloned()
+                        .collect();
+                    self.refreeze_files(&st.id, &own);
+                    changed.into_iter().filter(|f| red.contains(f)).collect()
+                } else if reviewing {
+                    Vec::new()
+                } else {
+                    changed
+                };
+                if !changed.is_empty() {
                     return Ok(Step::Fail(
                         crate::templates::text(
                             Some(self.ws),
@@ -941,6 +963,30 @@ impl Run<'_> {
         }
     }
 
+    /// Take a new snapshot of just `files` (tests a reviewer added); record it when they differ.
+    fn refreeze_files(&self, state: &str, files: &[String]) {
+        if files.is_empty() {
+            return;
+        }
+        let now = trust::hash_matching(&self.ws.root, &self.freeze_glob.borrow());
+        let mut frozen = self.frozen.borrow_mut();
+        for f in files {
+            match now.get(f) {
+                Some(h) => frozen.insert(f.clone(), h.clone()),
+                None => frozen.remove(f),
+            };
+        }
+        drop(frozen);
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::Handoff,
+            "flow",
+            &self.say("refrozen", &[("n", &files.len().to_string())]),
+            serde_json::json!({ "from": state, "to": state, "refrozen": files.len() }),
+        );
+    }
+
     /// Files the red step froze that changed or vanished since.
     fn changed_frozen(&self) -> Vec<String> {
         let frozen = self.frozen.borrow();
@@ -1282,6 +1328,7 @@ pub fn run_review(
         task: group.carrier().clone(),
         frozen: Default::default(),
         freeze_glob: Default::default(),
+        red_files: Default::default(),
         group: Some(GroupCtx {
             group: group.clone(),
             base: record.base.clone(),
@@ -1322,7 +1369,8 @@ pub fn run_review(
     }
 }
 
-/// Run every unfinished task in id order; stop at the first blocked or human-gated one. When the
+/// Run every unfinished task in id order. A blocked task is left for the owner and the others go
+/// on; stop at the first human-gated or rate-limited one, or when only blocked tasks remain. When the
 /// last task of a review group is done, its review runs before the next task.
 pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Result<()> {
     loop {
@@ -1351,17 +1399,36 @@ pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Resu
             None => {}
         }
         let all = tasks::list(ws)?;
-        let Some(t) = all.iter().find(|t| t.state != DONE) else {
-            log("all tasks done");
+        let Some(t) = all.iter().find(|t| t.state != DONE && t.state != BLOCKED) else {
+            let blocked: Vec<&Task> = all.iter().filter(|t| t.state == BLOCKED).collect();
+            if blocked.is_empty() {
+                log("all tasks done");
+            } else {
+                for t in &blocked {
+                    log(&format!("task {} is blocked", t.id));
+                }
+                log("stopped: nothing left to run; the rest is blocked");
+            }
             return Ok(());
         };
-        if t.state == BLOCKED {
-            log(&format!("stopped: task {} is blocked", t.id));
-            return Ok(());
-        }
-        if run_task(ws, setup, t.id, log)? != Outcome::Done {
-            log(&format!("stopped at task {}", t.id));
-            return Ok(());
+        // Tasks have no dependency field: a blocked task needs you, and the others go on.
+        match run_task(ws, setup, t.id, log)? {
+            Outcome::Done => {}
+            Outcome::Blocked { note, .. } => {
+                // Changed gate files block every task, not just this one: stop the run.
+                if let Err(why) = setup.gates.verify(ws) {
+                    log(&format!("stopped: {why}"));
+                    return Ok(());
+                }
+                log(&format!(
+                    "task {} needs you: {note}; going on with the tasks that do not wait on it",
+                    t.id
+                ));
+            }
+            _ => {
+                log(&format!("stopped at task {}", t.id));
+                return Ok(());
+            }
         }
     }
 }

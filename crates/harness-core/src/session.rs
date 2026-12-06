@@ -299,6 +299,7 @@ mod tests {
                 system_prompt: String::new(),
                 tools: vec![],
                 allow: vec![],
+                deny: vec![],
                 permission_mode: "p".into(),
                 mcp_config: None,
                 enabled_mcp: vec![],

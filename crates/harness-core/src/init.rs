@@ -12,7 +12,7 @@ const WORKFLOWS: [(&str, &str); 4] = [
     ("full", include_str!("defaults/workflows/full.toml")),
     ("tdd", include_str!("defaults/workflows/tdd.toml")),
 ];
-const AGENTS: [(&str, &str); 10] = [
+pub(crate) const AGENTS: [(&str, &str); 10] = [
     ("planner", include_str!("defaults/agents/planner.md")),
     ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
     (
