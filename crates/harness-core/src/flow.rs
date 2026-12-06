@@ -90,8 +90,10 @@ pub fn check_ok(expect: Expect, result: CheckResult) -> bool {
 
 /// Run `sh -c cmd` in the workspace root, all output going to `log`, inside the OS sandbox
 /// (`[sandbox] gates`) with the same write rules as the agent's and the agent's environment.
-/// Where no sandbox is possible the check still runs, the log says so first, and with
-/// `fail_if_unavailable` it does not run.
+/// Where no sandbox is possible the check still runs bare and with `fail_if_unavailable` it does
+/// not run. The warning is never written into the log: the log's tail goes to the agent, and what
+/// the agent is told must not depend on this machine's sandbox. The warning is kept in the run
+/// record (`sandbox`, `sandbox_warning` on the check entry) and in doctor.
 pub fn run_check(
     ws: &Workspace,
     cfg: &crate::config::SandboxConfig,
@@ -100,14 +102,12 @@ pub fn run_check(
     timeout: Duration,
 ) -> Result<CheckResult> {
     std::fs::create_dir_all(log.parent().context("log path")?)?;
-    let mut out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let mode = crate::sandbox::gate_mode(cfg);
     if let Some(w) = mode.warning() {
         if cfg.fail_if_unavailable {
             anyhow::bail!("{w} fail_if_unavailable is set, so the check was not run.");
         }
-        use std::io::Write;
-        let _ = writeln!(out, "harness: WARNING: {w}");
     }
     let mut command = crate::sandbox::gate_command(cfg, ws, &mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.
