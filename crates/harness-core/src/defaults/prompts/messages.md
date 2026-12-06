@@ -12,6 +12,7 @@ design_markdown: markdown editing and display rules (MD-nn)
 design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
 design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
 mcp_enabled: mcp:{{name}} is now enabled
+run_locked: Another `harness flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
 note_check_passed: check passed
 note_step_passed: {{kind}} passed
 step_failed: Step {{kind}} failed.

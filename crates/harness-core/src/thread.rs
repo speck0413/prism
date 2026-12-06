@@ -258,7 +258,7 @@ impl Drop for Dispatching {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     if cfg!(windows) {
         // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
         return std::process::Command::new("tasklist")

@@ -233,6 +233,17 @@ pub fn run_task(
     id: u32,
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
+    let _lock = crate::runstate::RunLock::take(ws)?;
+    run_task_locked(ws, setup, id, log)
+}
+
+/// [`run_task`] for a caller that already holds the workspace's run lock.
+fn run_task_locked(
+    ws: &Workspace,
+    setup: &Setup,
+    id: u32,
+    log: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
     let task = tasks::get(ws, id)?;
     if task.state == DONE {
         return Ok(Outcome::Done);
@@ -1587,6 +1598,7 @@ pub fn run_review(
 /// on; stop at the first human-gated or rate-limited one, or when only blocked tasks remain. When the
 /// last task of a review group is done, its review runs before the next task.
 pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Result<()> {
+    let _lock = crate::runstate::RunLock::take(ws)?;
     loop {
         match next_review(ws, setup)? {
             Some(Next::Stuck(key, note)) => {
@@ -1626,7 +1638,7 @@ pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Resu
             return Ok(());
         };
         // Tasks have no dependency field: a blocked task needs you, and the others go on.
-        match run_task(ws, setup, t.id, log)? {
+        match run_task_locked(ws, setup, t.id, log)? {
             Outcome::Done => {}
             Outcome::Blocked { note, .. } => {
                 // Changed gate files block every task, not just this one: stop the run.

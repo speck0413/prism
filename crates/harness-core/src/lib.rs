@@ -48,6 +48,7 @@ pub mod registry;
 pub mod reload;
 pub mod remote;
 pub mod rpc;
+pub mod runstate;
 pub mod sandbox;
 pub mod session;
 pub mod settings;

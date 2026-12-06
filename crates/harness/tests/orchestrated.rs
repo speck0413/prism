@@ -85,7 +85,7 @@ impl Env {
         ws
     }
 
-    fn harness(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
         cmd.args(args)
             .current_dir(self.workspace())
@@ -99,7 +99,11 @@ impl Env {
                 "HARNESS_CATALOGUE_URL",
                 format!("file://{}", self.path("catalogue.json").display()),
             );
-        cmd.output().unwrap()
+        cmd
+    }
+
+    fn harness(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -827,4 +831,56 @@ fn each_dispatch_records_the_compaction_window_it_ran_with_and_where_it_came_fro
         "COMPACTION {} {}",
         rec["compaction_window"], rec["compaction_source"]
     );
+}
+
+/// Poll until `f` is true, or panic after 15 s.
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_second_run_in_the_workspace_fails_at_once_naming_the_first_ones_pid() {
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch started; sleep 2; touch built");
+    let mut first = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the first run's session", || {
+        env.workspace().join("started").exists()
+    });
+    let second = env.harness(&["flow", "run", "--all"]);
+    assert!(!second.status.success());
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        err.contains(&format!("pid {}", first.id())) && err.contains("already"),
+        "{err}"
+    );
+    assert_eq!(env.calls(), 1, "the second run must not start a session");
+    assert!(first.wait().unwrap().success());
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.workspace().join(".harness/run.lock").exists());
+}
+
+#[test]
+fn a_lock_left_by_a_dead_run_is_taken_over() {
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch built");
+    let mut dead = Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    env.write(".harness/run.lock", &dead.id().to_string());
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.workspace().join(".harness/run.lock").exists());
 }
