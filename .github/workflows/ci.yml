@@ -1,9 +1,9 @@
 name: CI
 
 on:
-  push:
-    branches: ["**"]
-  pull_request:
+  # Runs only on release tags (via release.yml) or by hand: GitHub minutes are budgeted (owner, 2026-12-06).
+  # Day-to-day verification is local: Linux here, Windows in the local VM (see docs/DESIGN.md).
+  workflow_dispatch:
   # release.yml calls this workflow, so a tag builds only if the same checks pass on its commit.
   workflow_call:
 
