@@ -166,6 +166,59 @@ pub fn ensure_tmp(ws: &Workspace) -> PathBuf {
     dir
 }
 
+/// What Claude's sandbox leaves in the working directory (Linux/WSL2): it holds a write denial on
+/// protected files that do not exist by making 0-byte read-only placeholders while a command
+/// runs, and removes them afterwards; a killed call leaves them. `.claude/.cc-writes` stays too.
+const PLACEHOLDERS: [&str; 12] = [
+    "/.bashrc",
+    "/.bash_profile",
+    "/.gitconfig",
+    "/.gitmodules",
+    "/.idea",
+    "/.mcp.json",
+    "/.profile",
+    "/.ripgreprc",
+    "/.vscode",
+    "/.zprofile",
+    "/.zshrc",
+    "/.claude/.cc-writes",
+];
+
+/// Keep those placeholders out of `git status` and `git add -A` through the repository's own
+/// `.git/info/exclude`: not tracked, not shared, and the user's `.gitignore` is not touched.
+/// A workspace that is not a plain git checkout (no `.git` folder) is left alone. Idempotent.
+pub fn hide_placeholders(ws: &Workspace) {
+    let file = ws.root.join(".git/info/exclude");
+    if !ws.root.join(".git").is_dir() {
+        return;
+    }
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let missing: Vec<&str> = PLACEHOLDERS
+        .iter()
+        .copied()
+        .filter(|p| !old.lines().any(|l| l.trim() == *p))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut text = old;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.contains(PLACEHOLDER_NOTE) {
+        text.push_str(PLACEHOLDER_NOTE);
+        text.push('\n');
+    }
+    for p in missing {
+        text.push_str(p);
+        text.push('\n');
+    }
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    let _ = std::fs::write(file, text);
+}
+
+const PLACEHOLDER_NOTE: &str = "# harness: placeholders Claude's sandbox leaves in the project";
+
 /// Registries the project's own tooling needs, by the files it has.
 pub fn toolchain_domains(root: &Path) -> Vec<String> {
     let has = |f: &str| root.join(f).exists();
@@ -247,6 +300,28 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholders_are_excluded_in_the_repo_not_in_the_users_gitignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        // No git checkout: nothing is written.
+        hide_placeholders(&ws);
+        assert!(!tmp.path().join(".git").exists());
+        std::fs::create_dir_all(tmp.path().join(".git/info")).unwrap();
+        std::fs::write(tmp.path().join(".git/info/exclude"), "mine").unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "x\n").unwrap();
+        hide_placeholders(&ws);
+        hide_placeholders(&ws);
+        let ex = std::fs::read_to_string(tmp.path().join(".git/info/exclude")).unwrap();
+        assert!(ex.starts_with("mine\n"), "{ex}");
+        assert_eq!(ex.matches("/.bashrc\n").count(), 1, "{ex}");
+        assert!(ex.contains("/.claude/.cc-writes\n"), "{ex}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+            "x\n"
+        );
+    }
+
     use super::*;
 
     fn facts() -> Facts {

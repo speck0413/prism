@@ -24,33 +24,9 @@ pub const BLIND_ROLES_ENV: &str = "HARNESS_BLIND_ROLES";
 /// Space separated globs a blind subagent may read.
 pub const BLIND_READ_ENV: &str = "HARNESS_BLIND_READ";
 
-/// Where `harness plan` keeps the request of a run-scope flow, for when no brief file exists.
-pub fn request_file(ws: &Workspace) -> std::path::PathBuf {
-    ws.dir().join("runs").join("request.md")
-}
-
-/// Keep the request, verbatim, after any earlier ones.
-pub fn save_request(ws: &Workspace, request: &str) -> Result<()> {
-    let path = request_file(ws);
-    std::fs::create_dir_all(path.parent().unwrap_or(&ws.root))?;
-    let mut text = crate::text::read(&path).unwrap_or_default();
-    if !text.is_empty() {
-        text.push_str("\n\n---\n\n");
-    }
-    text.push_str(request.trim());
-    text.push('\n');
-    std::fs::write(&path, text)?;
-    Ok(())
-}
-
-/// The brief file, relative to the workspace: `.harness/brief.md` when it exists, else the
-/// request file.
-pub fn brief_path(ws: &Workspace) -> String {
-    if ws.dir().join("brief.md").is_file() {
-        ".harness/brief.md".into()
-    } else {
-        ".harness/runs/request.md".into()
-    }
+/// The brief file, relative to the workspace: the request `harness plan` saved at plan time.
+pub fn brief_path(_ws: &Workspace) -> String {
+    ".harness/brief.md".into()
 }
 
 fn brief_text(ws: &Workspace) -> String {

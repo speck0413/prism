@@ -311,7 +311,7 @@ fn single_and_lead_plan_without_a_planner_and_keep_the_request_as_the_brief() {
         ]);
         assert!(out.contains("Build a counter page"), "{out}");
         assert_eq!(env.calls(), 0, "no planner call");
-        let req = env.workspace().join(".harness/runs/request.md");
+        let req = env.workspace().join(".harness/brief.md");
         assert!(std::fs::read_to_string(req)
             .unwrap()
             .contains("Button labelled Add."));
@@ -320,7 +320,7 @@ fn single_and_lead_plan_without_a_planner_and_keep_the_request_as_the_brief() {
         env.hook(1, "");
         env.ok(&["flow", "run", "--all"]);
         let p = env.stdin(1);
-        assert!(p.contains("Brief file: .harness/runs/request.md"), "{p}");
+        assert!(p.contains("Brief file: .harness/brief.md"), "{p}");
         assert!(
             p.contains("Build a counter page. Button labelled Add."),
             "{p}"

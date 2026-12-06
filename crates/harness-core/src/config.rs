@@ -116,6 +116,12 @@ pub struct AutoConfig {
     /// A task whose implementer runs on the floor model gets at least this review (`none`, `light`
     /// or `full`; `none` turns the rule off).
     pub floor_min_review: String,
+    /// A UI task never runs on a family below this one, whoever created it (`""` turns it off).
+    pub ui_floor: String,
+    /// A call on the floor model that passes this many turns is stopped and the task goes up a
+    /// rung (`0` turns it off). The floor model also hands up when it blocks, or ends without
+    /// editing a file while its check still fails.
+    pub floor_max_turns: u64,
 }
 
 impl Default for AutoConfig {
@@ -126,6 +132,8 @@ impl Default for AutoConfig {
             planner: "sonnet".into(),
             review_floor: "sonnet".into(),
             floor_min_review: "light".into(),
+            ui_floor: "sonnet".into(),
+            floor_max_turns: 30,
         }
     }
 }

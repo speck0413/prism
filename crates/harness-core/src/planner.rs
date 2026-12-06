@@ -43,18 +43,32 @@ pub fn tier(config: &crate::config::Config, chosen: Option<&str>) -> String {
     }
 }
 
+/// Keep the request in `.harness/brief.md` so every role can read it by path (the tasks only
+/// carry what the planner chose to write). A later plan adds its request below the earlier ones.
+fn save_brief(ws: &Workspace, request: &str) -> Result<()> {
+    let path = ws.brief_path();
+    let old = crate::text::read(&path).unwrap_or_default();
+    if old.contains(request.trim()) {
+        return Ok(());
+    }
+    let text = if old.trim().is_empty() {
+        format!("{}\n", request.trim())
+    } else {
+        format!("{}\n\n---\n\n{}\n", old.trim_end(), request.trim())
+    };
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Run the planner on `request`. `flow` is `auto` (the planner picks each task's tier) or a
 /// workflow name that is forced on every task it adds.
 pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<Planned> {
     if flow != "auto" && !ws.workflows_dir().join(format!("{flow}.toml")).is_file() {
         bail!("no workflow {flow}: run `harness init` to add the tiers");
     }
+    save_brief(ws, request)?;
     let run_flow = flow != "auto"
         && crate::workflow::load_lenient(ws, flow)
             .is_ok_and(|w| w.states[0].scope == crate::workflow::Scope::Run);
-    if run_flow {
-        crate::orchestrate::save_request(ws, request)?;
-    }
     let before = tasks::list(ws)?.last().map_or(0, |t| t.id);
     if run_flow && !crate::workflow::load_lenient(ws, flow)?.planner {
         // No planner: the request is the brief, and one task carries it.

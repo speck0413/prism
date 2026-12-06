@@ -30,6 +30,8 @@ pub struct Call {
     pub subagents: Option<Vec<Agent>>,
     /// The tasks a run-scope call works through: dispatches show on them.
     pub run_tasks: Vec<u32>,
+    /// A lower turn limit for this call than `[guard] max_turns_per_call`.
+    pub max_turns: Option<u64>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -155,6 +157,9 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let guarded = !req.spec.meta.main_bash.is_empty() || !req.spec.meta.blind_roles.is_empty();
     if guarded && req.spec.hook_exe.is_none() {
         req.spec.hook_exe = std::env::current_exe().ok();
+    }
+    if let Some(n) = call.max_turns {
+        req.spec.guard.max_turns_per_call = n;
     }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();

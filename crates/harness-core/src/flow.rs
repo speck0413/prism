@@ -153,6 +153,9 @@ enum Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     Capability,
+    /// The floor model could not carry the task (it ran out of turns, gave up, or edited
+    /// nothing): the task goes up a rung at once, without a same-model retry.
+    Stalled,
     /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`,
     /// `port clash`).
     Mechanical(&'static str),
@@ -493,6 +496,8 @@ impl Run<'_> {
         let mut note = self.say("note_check_passed", &[]);
         let mut flagged = None;
         let mut denied = false;
+        // The floor model's name and last words, when it ran and edited no file.
+        let mut idle: Option<(String, String)> = None;
         if let Kind::Ext(kind) = &st.kind {
             if let Err(why) = self.setup.gates.verify(self.ws) {
                 return Ok(Step::Blocked(why));
@@ -521,6 +526,8 @@ impl Run<'_> {
                 .find(|a| a.name == name)
                 .with_context(|| format!("unknown agent {name}"))?;
             let (model, escalated_from) = self.model_for(st, agent);
+            let cap = self.setup.config.auto.floor_max_turns;
+            let on_floor = !st.signal_fails && self.on_floor_with_room(st, model.as_deref());
             // A retry resumes the state's own session; `session = "continue"` starts from the
             // previous state's. A session resumes only on the model it ran on, so an escalated
             // attempt starts a fresh one.
@@ -604,6 +611,7 @@ impl Run<'_> {
                 task_tools: scope.tools,
                 task_skills: scope.skills,
                 task_mcp: scope.mcp,
+                max_turns: (on_floor && cap > 0).then_some(cap),
                 compaction: self
                     .task
                     .compaction
@@ -628,7 +636,30 @@ impl Run<'_> {
                 .done
                 .as_ref()
                 .is_some_and(|d| !d.permission_denials.is_empty());
-            if let Some(rule) = out.guard_tripped {
+            let tail = |o: &crate::engine::TurnOutcome| -> String {
+                let t = o.text.trim();
+                let from = t.char_indices().rev().nth(799).map_or(0, |(i, _)| i);
+                t[from..].to_string()
+            };
+            let model_name = model.clone().unwrap_or_default();
+            if let Some(rule) = out.guard_tripped.clone() {
+                if on_floor && cap > 0 && rule == crate::guard::MAX_TURNS {
+                    return Ok(Step::Fail(
+                        self.say(
+                            "stalled_turns",
+                            &[
+                                ("model", &model_name),
+                                ("turns", &cap.to_string()),
+                                ("tried", &tail(&out)),
+                            ],
+                        ),
+                        self.say(
+                            "reason_stalled",
+                            &[("model", &model_name), ("what", "turn cap")],
+                        ),
+                        Cause::Stalled,
+                    ));
+                }
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
             }
             if let Some(e) = out.error {
@@ -671,7 +702,21 @@ impl Run<'_> {
                     },
                 }),
             );
+            if on_floor && out.edits == 0 {
+                idle = Some((model_name.clone(), tail(&out)));
+            }
             match signal {
+                // The floor model giving up is a capability limit: a stronger one takes over.
+                Signal::Blocked if on_floor => {
+                    return Ok(Step::Fail(
+                        self.say("stalled_blocked", &[("model", &model_name), ("note", &n)]),
+                        self.say(
+                            "reason_stalled",
+                            &[("model", &model_name), ("what", "gave up")],
+                        ),
+                        Cause::Stalled,
+                    ))
+                }
                 Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
                 Signal::ChangesNeeded if st.check.is_none() => {
                     return Ok(Step::Fail(
@@ -767,8 +812,20 @@ impl Run<'_> {
                 _ => Ok(Step::Pass(note)),
             };
         }
+        let text = self.feedback("check", cmd, st.expect, result, &log, &note);
+        // The floor model that edited nothing and still fails the check hands the task up.
+        if let (Some((model, tried)), Cause::Capability) =
+            (idle, self.cause_of(result, &log, denied))
+        {
+            let idle_note = self.say("stalled_noedits", &[("model", &model), ("tried", &tried)]);
+            return Ok(Step::Fail(
+                format!("{idle_note}\n\n{text}"),
+                self.say("reason_stalled", &[("model", &model), ("what", "no edits")]),
+                Cause::Stalled,
+            ));
+        }
         Ok(Step::Fail(
-            self.feedback("check", cmd, st.expect, result, &log, &note),
+            text,
             self.say("reason_check_failed", &[]),
             self.cause_of(result, &log, denied),
         ))
@@ -817,13 +874,28 @@ impl Run<'_> {
                     .collect(),
                 None => self.task.model.as_deref().into_iter().collect(),
             };
-            let cur = models
+            let mut cur = models
                 .into_iter()
                 .fold(None, |best: Option<&str>, m| {
                     Some(best.map_or(m, |b| ladder.higher(b, m)))
                 })
                 .unwrap_or(&cfg.floor)
                 .to_string();
+            // A UI task never runs below `[auto] ui_floor`, whoever created it.
+            if self.group.is_none() && self.task.ui && !cfg.ui_floor.is_empty() {
+                let to = ladder.higher(&cur, &cfg.ui_floor).to_string();
+                if to != cur {
+                    thread::record(
+                        self.ws,
+                        self.task.id,
+                        Tk::Handoff,
+                        "flow",
+                        &self.say("ui_floor_raised", &[("from", &cur), ("to", &to)]),
+                        serde_json::json!({ "ui_floor": true, "from": cur, "to": to }),
+                    );
+                    cur = to;
+                }
+            }
             AutoRun {
                 ladder,
                 cur,
@@ -837,6 +909,20 @@ impl Run<'_> {
             a.cur.clone()
         };
         (Some(model), a.from.clone())
+    }
+
+    /// Whether `model` is the floor family of an auto task that has a rung above it, so that a
+    /// stalled call can be handed up. Review groups never are.
+    fn on_floor_with_room(&self, st: &State, model: Option<&str>) -> bool {
+        let (Some(model), true) = (model, self.group.is_none() && self.role_is_auto(st)) else {
+            return false;
+        };
+        let cfg = &self.setup.config.auto;
+        self.auto.borrow().as_ref().is_some_and(|a| {
+            a.ladder.rung(model).is_some()
+                && a.ladder.rung(model) == a.ladder.rung(&cfg.floor)
+                && a.ladder.next(&a.cur).is_some()
+        })
     }
 
     /// A task whose implementer runs on the floor model gets at least `[auto] floor_min_review`:
@@ -908,6 +994,10 @@ impl Run<'_> {
         match (policy, cause) {
             ("any", _) => self.escalate(st, reason, log),
             ("never", _) => held("escalation_off", &[]),
+            (_, Cause::Stalled) => {
+                *strikes = 0;
+                self.escalate(st, reason, log)
+            }
             (_, Cause::Mechanical(kind)) => held("escalation_mechanical", &[("kind", kind)]),
             (_, Cause::Capability) => {
                 *strikes += 1;
@@ -1159,6 +1249,14 @@ impl Run<'_> {
             "state",
             &[
                 ("task_block", &block),
+                (
+                    "brief",
+                    if self.ws.brief_path().is_file() {
+                        ".harness/brief.md"
+                    } else {
+                        ""
+                    },
+                ),
                 ("check", st.check.as_deref().unwrap_or_default()),
                 ("feedback", feedback),
             ],
@@ -1261,7 +1359,13 @@ fn batch_fixes(
         "review_fixes_title",
         &[("round", &round.to_string())],
     );
-    let combined = tasks::add_with(ws, &title, &body, &first.workflow, &extras)?;
+    // Several findings in one task are more than a quick task's single behaviour.
+    let tier = if first.workflow == "quick" && ws.workflows_dir().join("standard.toml").is_file() {
+        "standard"
+    } else {
+        &first.workflow
+    };
+    let combined = tasks::add_with(ws, &title, &body, tier, &extras)?;
     let ids: Vec<String> = fixes.iter().map(|t| format!("{:04}", t.id)).collect();
     for t in &fixes {
         tasks::remove(ws, t.id)?;

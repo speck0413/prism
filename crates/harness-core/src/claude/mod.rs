@@ -116,6 +116,9 @@ impl ClaudeCli {
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
         crate::sandbox::ensure_tmp(&spec.ws);
+        if spec.sandbox.is_some() {
+            crate::sandbox::hide_placeholders(&spec.ws);
+        }
         ProcessSpec {
             stdin: None,
             ws: spec.ws.clone(),

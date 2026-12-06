@@ -71,6 +71,10 @@ impl Workspace {
     pub fn agents_dir(&self) -> PathBuf {
         self.dir().join("agents")
     }
+    /// The request the plan was made from, saved at plan time for every role to read.
+    pub fn brief_path(&self) -> PathBuf {
+        self.dir().join("brief.md")
+    }
     pub fn tasks_dir(&self) -> PathBuf {
         self.dir().join("tasks")
     }
