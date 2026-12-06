@@ -390,7 +390,7 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     // Typing is possible while the agent works; the message is queued.
     t.type_text("second");
     t.key(KeyCode::Enter);
-    let frame = t.assert_frame("Queued – read at the next step");
+    let frame = t.wait_frame("Queued – read at the next step");
     // Queued is grey, never the running yellow (HS-10).
     let (y, line) = frame
         .lines()
@@ -416,7 +416,7 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     );
     // Cost and context are in the status line.
     t.wait("the turn to end", |a| !a.chat_busy());
-    let frame = t.assert_frame("$0.01");
+    let frame = t.wait_frame("$0.01");
     assert!(
         frame.contains("Context 1%"),
         "context percent of haiku's 200000 (the router picked haiku)\n{frame}"
@@ -469,7 +469,7 @@ fn esc_never_interrupts_and_ctrl_c_asks_first() {
 
     t.ctrl('c');
     t.key(KeyCode::Char('y'));
-    t.assert_frame("Stopped. Changes made so far stay.");
+    t.wait_frame("Stopped. Changes made so far stay.");
 }
 
 #[test]
@@ -477,30 +477,30 @@ fn slash_commands_remember_model_reload_and_unknown() {
     let mut t = T::new();
     t.type_text("/remember the build uses cargo");
     t.key(KeyCode::Enter);
-    t.assert_frame("Remembered.");
+    t.wait_frame("Remembered.");
     assert!(std::fs::read_to_string(t.ws.memory_path())
         .unwrap()
         .contains("the build uses cargo"));
     t.type_text("/model");
     t.key(KeyCode::Enter);
-    t.assert_frame("model: Picked per message");
+    t.wait_frame("model: Picked per message");
     t.type_text("/model auto");
     t.key(KeyCode::Enter);
-    t.assert_frame("Auto: the next message picks its own model.");
+    t.wait_frame("Auto: the next message picks its own model.");
     t.type_text("/reload");
     t.key(KeyCode::Enter);
     // The reload summary is a message in the status bar; the details are in Logs, not the chat.
-    let frame = t.assert_frame("Reloaded 1 setting.");
+    let frame = t.wait_frame("Reloaded 1 setting.");
     assert!(!frame.contains("reloaded memory"), "{frame}");
     t.key(KeyCode::F(7));
-    t.assert_frame("reloaded memory");
+    t.wait_frame("reloaded memory");
     t.key(KeyCode::Esc);
     t.type_text("/nonsense");
     t.key(KeyCode::Enter);
-    t.assert_frame("unknown command /nonsense");
+    t.wait_frame("unknown command /nonsense");
     t.type_text("/skill:nothing");
     t.key(KeyCode::Enter);
-    t.assert_frame("✗ ");
+    t.wait_frame("✗ ");
 }
 
 // ---------------------------------------------------------------- modes
@@ -596,7 +596,7 @@ fn auto_routes_each_message_and_restarts_only_when_the_profile_changes() {
     assert!(!frame.contains("restarts"), "{frame}");
     t.shot("modes-auto-research");
     t.key(KeyCode::F(7));
-    let logs = t.assert_frame("restarts with --resume");
+    let logs = t.wait_frame("restarts with --resume");
     assert!(logs.contains("uncached turn"), "{logs}");
     t.key(KeyCode::Esc);
 
@@ -1273,7 +1273,7 @@ fn setup_models_pin_unpin_memory_and_reload_all() {
     t.key(KeyCode::Enter);
     t.assert_frame("tabs not spaces");
     t.key(KeyCode::Char('R'));
-    t.assert_frame("Reloaded");
+    t.wait_frame("Reloaded");
 }
 
 // ---------------------------------------------------------------- status line
@@ -1778,7 +1778,7 @@ fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
     t.type_text("/model");
     t.key(KeyCode::Enter);
     assert_eq!(t.app.chat_input(), "");
-    t.assert_frame("model: Picked per message");
+    t.wait_frame("model: Picked per message");
 }
 
 #[test]
@@ -2135,7 +2135,7 @@ fn a_remote_workspace_opens_from_ctrl_k_and_works_like_a_local_one() {
     // It is the workspace named with its host, and its board is the host's.
     assert_eq!(t.app.api.title(), "proj · fakehost");
     t.assert_frame("proj · fakehost");
-    t.assert_frame("Connected to fakehost");
+    t.wait_frame("Connected to fakehost");
     t.key(KeyCode::F(3));
     t.wait_frame("Login page");
     t.shot("remote-board");
