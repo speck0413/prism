@@ -239,7 +239,7 @@ One process per turn: `claude -p <prompt>` with:
 --permission-mode <permission_mode>
 --allowedTools <allow...>                (config allow + `Bash(harness ctx load:*)`)
 --agents <json>                          (when subagents exist)
---disallowedTools Edit(.harness/**) Write(.harness/**) [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
+--disallowedTools Edit/Write(.harness/<entry>[/**]) for every entry but .harness/tmp [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
 --resume <session_id>                    (follow-up turns in a chat)
 ```
 This is the `claude-cli` backend; env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` is set on every process.

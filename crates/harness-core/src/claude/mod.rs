@@ -33,8 +33,49 @@ const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// Unverified: found in the binary, not yet seen to work.
 const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
-/// Permission rules that deny the built-in edit tools on the workspace's `.harness/` folder.
-pub const DENY_EDIT: [&str; 2] = ["Edit(.harness/**)", "Write(.harness/**)"];
+/// What the harness keeps in `.harness/` besides the scratch folder `tmp`: the files that judge
+/// and permit the agent. Claude's rules have no "all but", so the deny rules are listed per entry.
+const GUARDED: [&str; 14] = [
+    ".gitignore",
+    "agents",
+    "brief.md",
+    "design",
+    "extensions",
+    "harness.toml",
+    "mcp.json",
+    "memory.md",
+    "prompts",
+    "retros",
+    "runs",
+    "skills",
+    "tasks",
+    "workflows",
+];
+
+/// Permission rules that deny the built-in edit tools (and `rm`, `mv` and the like, which Claude
+/// checks against the same rules) on everything the harness keeps in `.harness/` except its
+/// scratch folder `.harness/tmp`, where the agent works: the entries named in [`GUARDED`] plus
+/// whatever else the folder holds now.
+pub fn deny_edit(ws: &crate::workspace::Workspace) -> Vec<String> {
+    let mut names: Vec<String> = GUARDED.iter().map(|n| n.to_string()).collect();
+    if let Ok(rd) = std::fs::read_dir(ws.dir()) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n != "tmp" && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names.sort();
+    let mut rules = Vec::new();
+    for tool in ["Edit", "Write"] {
+        for n in &names {
+            rules.push(format!("{tool}(.harness/{n})"));
+            rules.push(format!("{tool}(.harness/{n}/**)"));
+        }
+    }
+    rules
+}
 
 const ELIDED: &str = "<elided>";
 
@@ -337,7 +378,7 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     }
     // The agent never edits the files that judge and permit it (see DESIGN.md, Trust boundary).
     a.push(s("--disallowedTools"));
-    a.extend(DENY_EDIT.iter().map(|d| s(d)));
+    a.extend(deny_edit(&spec.ws));
     a.extend(spec.deny.iter().cloned());
     a.extend(deny.iter().cloned());
     if spec.hook_exe.is_some() || spec.repin_exe.is_some() || spec.sandbox.is_some() {
@@ -463,6 +504,25 @@ mod tests {
     }
 
     #[test]
+    fn the_scratch_folder_is_the_one_harness_entry_the_edit_tools_may_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        std::fs::create_dir_all(ws.dir().join("tmp/r")).unwrap();
+        std::fs::create_dir_all(ws.dir().join("newthing")).unwrap();
+        let rules = deny_edit(&ws);
+        for want in [
+            "Edit(.harness/harness.toml)",
+            "Write(.harness/agents/**)",
+            "Edit(.harness/newthing/**)",
+        ] {
+            assert!(rules.contains(&want.to_string()), "{want} in {rules:?}");
+        }
+        assert!(!rules
+            .iter()
+            .any(|r| r.contains("tmp") || r.contains(".harness/**")));
+    }
+
+    #[test]
     fn default_argv_is_exact() {
         let argv = argv(&spec(), false);
         let expected = [
@@ -489,11 +549,10 @@ mod tests {
             "Bash(ls:*)",
             "Bash(rg:*)",
             "--disallowedTools",
-            "Edit(.harness/**)",
-            "Write(.harness/**)",
-            "--max-budget-usd",
-            "5",
         ];
+        let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        expected.extend(deny_edit(&Workspace::at("/w")));
+        expected.extend(["--max-budget-usd".to_string(), "5".to_string()]);
         assert_eq!(argv, expected);
     }
 

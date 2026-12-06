@@ -117,9 +117,8 @@ pub fn tools(role: Option<&str>) -> Result<()> {
     for rule in harness_core::profile::effective_allow(&ws, &setup.config, agent.as_ref(), &extra) {
         println!("allow {rule}");
     }
-    for rule in harness_core::claude::DENY_EDIT
-        .iter()
-        .map(|r| r.to_string())
+    for rule in harness_core::claude::deny_edit(&ws)
+        .into_iter()
         .chain(setup.config.permissions.deny.iter().cloned())
     {
         println!("deny {rule}");

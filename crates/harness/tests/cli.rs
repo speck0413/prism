@@ -3540,8 +3540,8 @@ fn built_in_agent_types_are_excluded_except_workspace_ones() {
         "Agent(Explore)",
         "Agent(general-purpose)",
         "Agent(statusline-setup)",
-        "Edit(.harness/**)",
-        "Write(.harness/**)",
+        "Edit(.harness/harness.toml)",
+        "Write(.harness/agents/**)",
     ] {
         assert!(deny.contains(&want.to_string()), "{want} in {deny:?}");
     }
@@ -4644,12 +4644,22 @@ fn agents_cannot_edit_the_harness_folder_with_the_edit_tools() {
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
     let i = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+    let denied = &argv[i + 1..];
+    for want in [
+        "Edit(.harness/harness.toml)",
+        "Write(.harness/harness.toml)",
+        "Edit(.harness/agents/**)",
+        "Write(.harness/prompts/**)",
+        "Edit(.harness/runs/**)",
+    ] {
+        assert!(denied.contains(&want.to_string()), "{want} in {argv:?}");
+    }
+    // The agent's own scratch folder is not among them: it may delete and edit there.
     assert!(
-        argv[i + 1..i + 3].contains(&"Edit(.harness/**)".to_string()),
-        "{argv:?}"
-    );
-    assert!(
-        argv[i + 1..i + 3].contains(&"Write(.harness/**)".to_string()),
+        !denied.iter().any(|a| {
+            (a.starts_with("Edit(") || a.starts_with("Write("))
+                && (a.contains(".harness/tmp") || a.contains(".harness/**"))
+        }),
         "{argv:?}"
     );
     assert!(!argv.iter().any(|a| a.contains("bypass")));

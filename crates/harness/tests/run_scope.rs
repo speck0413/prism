@@ -429,7 +429,10 @@ fn the_prompt_mode_picks_the_system_prompt_flags_and_keeps_the_isolation() {
         assert!(cc.contains(&"--strict-mcp-config".to_string()));
         assert!(cc.contains(&"--disable-slash-commands".to_string()));
         let denied = values(&cc, "--disallowedTools");
-        assert!(denied.contains(&"Edit(.harness/**)"), "{denied:?}");
+        assert!(
+            denied.contains(&"Edit(.harness/harness.toml)"),
+            "{denied:?}"
+        );
         assert!(denied.contains(&"Bash(sudo:*)"), "{denied:?}");
         // The role is not repeated in the user prompt; the brief is.
         let p = env.stdin(1);
@@ -813,4 +816,56 @@ fn a_resumed_call_carries_only_new_content_not_the_role_text_again() {
     assert!(!again.contains("harness ctx load thread:"), "{again}");
     // What is new is there: the failure.
     assert!(again.contains("boom-output"), "{again}");
+}
+
+/// The same run on a machine where the sandbox cannot start (Linux: no `bwrap` on PATH), with
+/// `fail_if_unavailable` left at its default `true`: the session runs, the gate does not.
+#[test]
+fn a_gate_does_not_run_when_the_sandbox_cannot_start_and_fail_if_unavailable_is_true() {
+    if !cfg!(target_os = "linux") {
+        eprintln!("skipped: only Linux can be made to lack its sandbox tool (bwrap) by PATH");
+        return;
+    }
+    let env = Env::new("touch gate-ran");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("fail_if_unavailable = false", "fail_if_unavailable = true "),
+    )
+    .unwrap();
+    // A PATH holding the plain tools the fake and the harness need, and no bwrap.
+    let bin = env.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in [
+        "sh", "cat", "echo", "printf", "touch", "git", "env", "true", "false", "mkdir", "rm",
+        "sleep", "date", "tr", "head", "tail", "sed", "grep", "ls", "dirname", "basename", "id",
+        "uname", "which", "test", "[", "node", "npx",
+    ] {
+        for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+            let from = Path::new(dir).join(tool);
+            if from.exists() {
+                std::os::unix::fs::symlink(&from, bin.join(tool)).unwrap();
+                break;
+            }
+        }
+    }
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    let out = env
+        .command(&["flow", "run", "--all"])
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !env.workspace().join("gate-ran").exists(),
+        "the gate ran without a sandbox: {all}"
+    );
+    assert!(all.contains("fail_if_unavailable"), "{all}");
+    assert_ne!(env.state("0001"), "done", "{all}");
 }
