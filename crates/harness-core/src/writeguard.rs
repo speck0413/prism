@@ -166,7 +166,32 @@ fn is_rooted(path: &str) -> bool {
 /// On Windows commands run in Git Bash, so `/tmp/x`, `/c/x`, `C:\x` and `~` all count, and a
 /// path that is not the workspace's is outside.
 fn escapes(path: &str, root: &Path, home: Option<&Path>) -> Option<String> {
-    escapes_on(path, root, home, cfg!(windows))
+    let bad = escapes_on(path, root, home, cfg!(windows))?;
+    // A workspace reached through a symlink (macOS /var -> /private/var) is inside by either name,
+    // whichever of the two the root and the path use.
+    let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if real != root && escapes_on(path, &real, home, cfg!(windows)).is_none() {
+        return None;
+    }
+    let via = resolved(Path::new(path)).display().to_string();
+    if via != path && is_rooted(path) && escapes_on(&via, &real, home, cfg!(windows)).is_none() {
+        return None;
+    }
+    Some(bad)
+}
+
+/// `path` with its longest existing ancestor resolved through symlinks (the file may not exist).
+pub(crate) fn resolved(path: &Path) -> std::path::PathBuf {
+    let mut tail = Vec::new();
+    let mut at = path;
+    while let Some(parent) = at.parent() {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return tail.iter().rev().fold(real, |p, c| p.join(c));
+        }
+        tail.extend(at.file_name());
+        at = parent;
+    }
+    path.to_path_buf()
 }
 
 fn escapes_on(path: &str, root: &Path, home: Option<&Path>, windows: bool) -> Option<String> {

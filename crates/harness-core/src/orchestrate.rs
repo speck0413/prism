@@ -215,9 +215,16 @@ pub fn hook_denial(input: &Value) -> Option<String> {
         .or_else(|| input["tool_input"]["path"].as_str())
         .unwrap_or_default();
     let rel = match &ws {
-        Some(w) => std::path::Path::new(given)
-            .strip_prefix(&w.root)
-            .map_or(given.to_string(), |p| p.to_string_lossy().into_owned()),
+        Some(w) => {
+            // The workspace is inside by its given name or its resolved one (a symlinked path).
+            let real = std::fs::canonicalize(&w.root).unwrap_or_else(|_| w.root.clone());
+            let path = std::path::Path::new(given);
+            let via = crate::writeguard::resolved(path);
+            path.strip_prefix(&w.root)
+                .or_else(|_| path.strip_prefix(&real))
+                .or_else(|_| via.strip_prefix(&real))
+                .map_or(given.to_string(), |p| p.to_string_lossy().into_owned())
+        }
         None => given.to_string(),
     };
     let rel = rel.trim_start_matches("./").replace('\\', "/");

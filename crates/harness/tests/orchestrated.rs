@@ -557,6 +557,33 @@ fn the_lean_shell_and_the_blind_tester_are_held_by_the_hook() {
     assert_eq!(hook_call(&env, &blind, &read("src/app.js", "builder")), "");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_blind_tester_reads_the_brief_when_the_workspace_is_behind_a_symlink() {
+    let env = Env::new("true");
+    let ws = env.workspace();
+    let real = env.path("ws-real");
+    std::fs::rename(&ws, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &ws).unwrap();
+    let blind = [
+        ("HARNESS_BLIND_ROLES", "e2e-tester"),
+        ("HARNESS_BLIND_READ", ".harness/** e2e/**"),
+    ];
+    let read = |root: &Path, path: &str| {
+        format!(
+            r#"{{"tool_name":"Read","tool_input":{{"file_path":"{}/{path}"}},"agent_id":"a2","agent_type":"e2e-tester"}}"#,
+            root.display()
+        )
+    };
+    for root in [&ws, &real] {
+        assert_eq!(
+            hook_call(&env, &blind, &read(root, ".harness/brief.md")),
+            ""
+        );
+        assert!(hook_call(&env, &blind, &read(root, "src/app.js")).contains("deny"));
+    }
+}
+
 #[test]
 fn no_dispatch_uses_a_model_above_the_ceiling_unless_it_is_raised() {
     let env = Env::new("test -f built");
