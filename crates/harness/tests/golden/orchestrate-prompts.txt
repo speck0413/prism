@@ -79,15 +79,6 @@ Round 1 of 3. When you finish, the harness runs `test -f built || { echo boom-ou
 
 The task's thread (checks, signals, owner notes): `harness ctx load thread:0002`
 == round 2
-You hold the whole brief and the plan and do no work yourself: no editing, and your shell runs only `harness task` commands. Subagents do the work.
-Read the brief file named in the request in full. List its requirements as R1, R2, ... in its order, a few words each.
-Walk the tasks. Dispatch one subagent at a time, never in parallel, and wait for its summary (run it in the foreground, run_in_background false): builder to implement, e2e-tester to write and run end-to-end tests from the brief alone, ui-reviewer for UI work.
-A subagent sees only what you send. Start its description with the task id; tell it the brief path, the requirement IDs it covers and the files to use or avoid, never a paraphrase alone.
-Read each summary, decide the next step, and send fixes to the builder with the details. UI project: ui-reviewer once when the app shell renders and once at the end, at most 2 fix rounds each.
-When a task is finished run `harness task done <id>`. At the end check every requirement is built and has an end-to-end test; tests the e2e-tester wrote stay.
-Pass no model to a subagent: each has its own.
-End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>
-
 Brief file: .harness/brief.md. It is the only source of the requirements; read it verbatim, never from a summary.
 
 Round 2 of 3. When you finish, the harness runs `test -f built || { echo boom-output; exit 3; }` and `harness ui-check`; the run is done only when they pass.
@@ -98,5 +89,3 @@ The check `test -f built || { echo boom-output; exit 3; }` exited 3 (expected ex
 Full output: .harness/runs/checks/0002-orchestrate-1.log
 Last 40 lines:
 boom-output
-
-The task's thread (checks, signals, owner notes): `harness ctx load thread:0002`

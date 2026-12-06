@@ -55,6 +55,8 @@ case "$*" in
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
       if IFS= read -r -t 5 more; then
         more=$(content "$more"); echo "recv:$more" >> "$D/order.log"
+        # A test that wants to look at the queued message first holds the answer back.
+        while [ -f "$D/hold" ]; do sleep 0.02; done
         reply="handled slow and $more"
       else
         reply="handled slow"
@@ -387,7 +389,9 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
         "tool calls start collapsed\n{frame}"
     );
 
-    // Typing is possible while the agent works; the message is queued.
+    // Typing is possible while the agent works; the message is queued. The fake holds its
+    // answer back until the queued tag has been seen, so a loaded machine cannot skip it.
+    std::fs::write(t.path("t/hold"), "").unwrap();
     t.type_text("second");
     t.key(KeyCode::Enter);
     let frame = t.wait_frame("Queued – read at the next step");
@@ -404,6 +408,7 @@ fn chat_streams_tool_calls_collapsed_and_marks_a_message_sent_mid_turn_as_queued
     assert_ne!(t.last[(x, y)].fg, th.c(super::theme::Tok::Running));
     assert!(frame.contains("second"), "{frame}");
     t.shot("chat-queued");
+    std::fs::remove_file(t.path("t/hold")).unwrap();
 
     // The agent answers both in one turn, so the tag goes away.
     let frame = t.wait_frame("handled slow and second");

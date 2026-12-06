@@ -12,6 +12,10 @@ design_markdown: markdown editing and display rules (MD-nn)
 design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
 design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
 mcp_enabled: mcp:{{name}} is now enabled
+run_locked: Another `harness flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
+budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in harness.toml). Raise the limit and run again, or take over.
+signal_missing: The final message had no usable SIGNAL line; the gates decided.
+run_stopped: Stopped (signal {{signal}}): the session was ended and the run's state kept. Run the same command again to carry on.
 note_check_passed: check passed
 note_step_passed: {{kind}} passed
 step_failed: Step {{kind}} failed.

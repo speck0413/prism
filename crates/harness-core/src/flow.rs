@@ -6,6 +6,7 @@ use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::ext::{Extensions, StepResult};
 use crate::milestone::{self, Group, Review};
+use crate::runstate::RunState;
 use crate::setup::Setup;
 use crate::tasks::{self, Task, BLOCKED, DONE, TODO};
 use crate::thread::{self, Kind as Tk};
@@ -118,17 +119,22 @@ pub fn run_check(
         .stderr(out)
         .spawn()
         .context("starting the check")?;
+    crate::stop::track(child.id());
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
             // A server the check left running would hold its port against the next attempt.
             crate::engine::kill_group(child.id());
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
             return Ok(CheckResult::Exit(status.code().unwrap_or(-1)));
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             crate::engine::kill_group(child.id());
             let _ = child.wait();
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
             return Ok(CheckResult::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -164,39 +170,22 @@ enum Step {
 
 /// Why an attempt failed, for the escalation policy. A capability failure means the model could
 /// not do the work; a mechanical one is a lint finding, a frozen-test edit, a permission denial,
-/// a timeout or a port clash, which the same model fixes when it is told the exact error.
+/// or a timeout, which the same model fixes when it is told the exact error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     Capability,
     /// The floor model could not carry the task (it ran out of turns, gave up, or edited
     /// nothing): the task goes up a rung at once, without a same-model retry.
     Stalled,
-    /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`,
-    /// `port clash`).
+    /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`).
     Mechanical(&'static str),
 }
 
-/// Words in a check's output that mean two processes wanted one port.
-const PORT_CLASH: [&str; 4] = [
-    "eaddrinuse",
-    "address already in use",
-    "address in use",
-    "port is already in use",
-];
-
-/// The cause of a failed check: a timeout, a port clash in its last lines, a permission denial
-/// during the attempt, or else the model's own work.
-fn cause_of_check(result: CheckResult, log: &Path, tail_lines: usize, denied: bool) -> Cause {
+/// The cause of a failed check, from facts only: a timeout, a permission denial during the
+/// attempt, or else the model's own work. The check's output is never read.
+fn cause_of_check(result: CheckResult, denied: bool) -> Cause {
     if result == CheckResult::TimedOut {
         return Cause::Mechanical("timeout");
-    }
-    let text = crate::text::read(log).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    let tail = lines[lines.len().saturating_sub(tail_lines)..]
-        .join("\n")
-        .to_lowercase();
-    if PORT_CLASH.iter().any(|m| tail.contains(m)) {
-        return Cause::Mechanical("port clash");
     }
     if denied {
         return Cause::Mechanical("permission denial");
@@ -224,6 +213,9 @@ struct Run<'a> {
     session_models: std::cell::RefCell<HashMap<String, Option<String>>>,
     /// The open tasks of a run-scope workflow, which one session works through together.
     run_tasks: Vec<Task>,
+    /// What the run's calls have cost so far, across rounds (and, for a run-scope flow, across
+    /// a stop and a rerun).
+    spent: std::cell::Cell<f64>,
 }
 
 /// The auto-mode model of a task and what escalation did to it.
@@ -243,6 +235,17 @@ struct GroupCtx {
 
 /// Run one task from its current state until it is done, blocked or waiting for a human.
 pub fn run_task(
+    ws: &Workspace,
+    setup: &Setup,
+    id: u32,
+    log: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    let _lock = crate::runstate::RunLock::take(ws)?;
+    run_task_locked(ws, setup, id, log)
+}
+
+/// [`run_task`] for a caller that already holds the workspace's run lock.
+fn run_task_locked(
     ws: &Workspace,
     setup: &Setup,
     id: u32,
@@ -309,15 +312,61 @@ pub fn run_task(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks,
+        spent: Default::default(),
     };
     milestone::start(ws, &run.task)?;
     run.walk(start, log)
 }
 
 impl Run<'_> {
-    fn walk(&mut self, mut idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
+    /// Walk the task; a run-scope flow that ended (done or blocked) leaves no run state behind.
+    fn walk(&mut self, idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
+        let outcome = self.walk_states(idx, log)?;
+        if matches!(outcome, Outcome::Done | Outcome::Blocked { .. }) {
+            RunState::clear(self.ws);
+        }
+        Ok(outcome)
+    }
+
+    /// The run state to save: the round, the state's session and the spend so far.
+    fn save_run_state(&self, st: &State, attempts: u32, sessions: &HashMap<String, String>) {
+        if st.scope != Scope::Run {
+            return;
+        }
+        RunState {
+            task: self.task.id,
+            state: st.id.clone(),
+            attempts,
+            session_id: sessions.get(&st.id).cloned().unwrap_or_default(),
+            session_model: self.session_models.borrow().get(&st.id).cloned().flatten(),
+            spent_usd: self.spent.get(),
+        }
+        .save(self.ws);
+    }
+
+    fn walk_states(&mut self, mut idx: usize, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
         let mut attempts: HashMap<String, u32> = HashMap::new();
         let mut sessions: HashMap<String, String> = HashMap::new();
+        // A run-scope flow that was stopped goes on with its rounds, session and spend.
+        let first = self.wf.states[idx].clone();
+        if first.scope == Scope::Run {
+            // The tests that exist before the session starts stay as they are; the ones it
+            // writes itself stay editable by it.
+            if let Some(patterns) = &first.freeze {
+                *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
+                *self.freeze_glob.borrow_mut() = patterns.clone();
+            }
+            if let Some(saved) = RunState::load(self.ws, self.task.id, &first.id) {
+                attempts.insert(first.id.clone(), saved.attempts);
+                if !saved.session_id.is_empty() {
+                    sessions.insert(first.id.clone(), saved.session_id);
+                    self.session_models
+                        .borrow_mut()
+                        .insert(first.id.clone(), saved.session_model);
+                }
+                self.spent.set(saved.spent_usd);
+            }
+        }
         let mut feedback = String::new();
         let mut note = String::new();
         // Capability failures on the task's current model since it was last escalated.
@@ -353,10 +402,16 @@ impl Run<'_> {
             let n = attempts.entry(st.id.clone()).or_insert(0);
             *n += 1;
             let attempt = *n;
+            // The rounds used before a stop count: a rerun cannot get more than the cap.
+            if attempt > st.max_attempts {
+                let why = format!("{} failed {} times", st.id, st.max_attempts);
+                return self.block(&st.id, why, log);
+            }
             log(&format!(
                 "task {}: {} attempt {attempt}",
                 self.task.id, st.id
             ));
+            self.save_run_state(&st, attempt, &sessions);
             self.enforce_floor_review(&st);
             let model = self
                 .agent_of(&st)
@@ -375,6 +430,13 @@ impl Run<'_> {
                 }),
             );
             let step = self.attempt(&st, attempt, &feedback, &mut sessions)?;
+            // An interrupted round is not a round used.
+            let used = if matches!(step, Step::RateLimited(_)) {
+                attempt - 1
+            } else {
+                attempt
+            };
+            self.save_run_state(&st, used, &sessions);
             match step {
                 Step::Pass(n) => {
                     log(&format!("task {}: {} passed", self.task.id, st.id));
@@ -432,8 +494,9 @@ impl Run<'_> {
                             "attempt": attempt,
                         }),
                     );
-                    if st.scope == Scope::Run {
-                        self.keep_run_tests(&st);
+                    if self.budget_left().is_some_and(|left| left <= 0.0) {
+                        let why = self.budget_spent();
+                        return self.block(&st.id, why, log);
                     }
                     if attempt >= st.max_attempts {
                         let why = format!("{} failed {attempt} times", st.id);
@@ -475,16 +538,21 @@ impl Run<'_> {
         }
     }
 
-    /// The tests a run wrote in a round stay: new test files join the frozen set, so a later
-    /// round that deletes or edits one is sent back.
-    fn keep_run_tests(&self, st: &State) {
-        let Some(glob) = &st.freeze else { return };
-        let now = trust::hash_matching(&self.ws.root, glob);
-        let mut frozen = self.frozen.borrow_mut();
-        for (k, v) in now {
-            frozen.entry(k).or_insert(v);
-        }
-        *self.freeze_glob.borrow_mut() = glob.clone();
+    /// What is left of the run's budget; `None` when the cap is off.
+    fn budget_left(&self) -> Option<f64> {
+        let limit = self.setup.config.budget.run_usd;
+        (limit > 0.0).then(|| limit - self.spent.get())
+    }
+
+    /// The reason the run stops when its budget is gone.
+    fn budget_spent(&self) -> String {
+        self.say(
+            "budget_spent",
+            &[
+                ("spent", &format!("{:.2}", self.spent.get())),
+                ("limit", &format!("{:.2}", self.setup.config.budget.run_usd)),
+            ],
+        )
     }
 
     fn enter(&mut self, state: &str, note: &str) -> Result<()> {
@@ -564,6 +632,15 @@ impl Run<'_> {
                     .then(|| usable(&self.wf.states[prev].id))
                     .flatten()
             });
+            // A round may spend what is left of the run's budget, no more.
+            let left = self.budget_left();
+            if left.is_some_and(|l| l <= 0.0) {
+                return Ok(Step::Blocked(self.budget_spent()));
+            }
+            let per_call = self.setup.config.guard.max_budget_usd_per_call;
+            let max_budget_usd = left
+                .map(|l| (l * 1e6).round() / 1e6)
+                .filter(|l| per_call <= 0.0 || *l < per_call);
             let ui_cmd = st.ui_check.as_ref().filter(|_| self.task.ui);
             let mut extra_allow: Vec<String> = [&st.check, &st.precheck, &ui_cmd.cloned()]
                 .into_iter()
@@ -633,6 +710,7 @@ impl Run<'_> {
                 task_skills: scope.skills,
                 task_mcp: scope.mcp,
                 max_turns: (on_floor && cap > 0).then_some(cap),
+                max_budget_usd,
                 compaction: self
                     .task
                     .compaction
@@ -647,6 +725,8 @@ impl Run<'_> {
                 ..Call::default()
             };
             let out = dispatch(self.ws, self.setup, call)?;
+            self.spent
+                .set(self.spent.get() + out.done.as_ref().map_or(0.0, |d| d.cost_usd));
             if !out.session_id.is_empty() {
                 sessions.insert(st.id.clone(), out.session_id.clone());
                 self.session_models
@@ -680,6 +760,10 @@ impl Run<'_> {
                         ),
                         Cause::Stalled,
                     ));
+                }
+                // The cap of this call was what was left of the run's budget: say that.
+                if rule == crate::guard::MAX_BUDGET && max_budget_usd.is_some() {
+                    return Ok(Step::Blocked(self.budget_spent()));
                 }
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
             }
@@ -738,7 +822,26 @@ impl Run<'_> {
                         Cause::Stalled,
                     ))
                 }
-                Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
+                // Outside a run-scope flow (or with no gate to judge the work) an unusable
+                // signal blocks the task.
+                Signal::Blocked => return Ok(Step::Blocked(n)),
+                Signal::Malformed if st.check.is_none() || st.scope != Scope::Run => {
+                    return Ok(Step::Blocked(n))
+                }
+                // A run's gates decide by their exit codes; the thread says the signal was missing.
+                Signal::Malformed => thread::record(
+                    self.ws,
+                    self.task.id,
+                    Tk::Signal,
+                    &agent.name,
+                    &self.say("signal_missing", &[]),
+                    serde_json::json!({
+                        "state": st.id,
+                        "attempt": attempt,
+                        "signal": "missing",
+                        "gates_decided": true,
+                    }),
+                ),
                 Signal::ChangesNeeded if st.check.is_none() => {
                     return Ok(Step::Fail(
                         self.say("agent_reported", &[("note", &n)]),
@@ -781,7 +884,10 @@ impl Run<'_> {
                         crate::templates::text(
                             Some(self.ws),
                             "frozen-tests",
-                            &[("files", &changed.join(", "))],
+                            &[
+                                ("files", &changed.join(", ")),
+                                ("run", if st.scope == Scope::Run { "yes" } else { "" }),
+                            ],
                         ),
                         self.say("reason_frozen", &[]),
                         Cause::Mechanical("frozen tests"),
@@ -814,14 +920,20 @@ impl Run<'_> {
                 return Ok(Step::Fail(
                     self.feedback("precheck", pre, Expect::Pass, result, &plog, &note),
                     self.say("reason_precheck_failed", &[]),
-                    self.cause_of(result, &plog, denied),
+                    self.cause_of(result, denied),
                 ));
             }
         }
         let result = run_check(self.ws, &self.setup.config.sandbox, cmd, &log, timeout)?;
         self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
+        // A run's gates both run every round, so one round's feedback has every failure.
+        let ui = if check_ok(st.expect, result) || st.scope == Scope::Run {
+            self.ui_gate(st, attempt, &note)?
+        } else {
+            None
+        };
         if check_ok(st.expect, result) {
-            if let Some(fail) = self.ui_gate(st, attempt, &note)? {
+            if let Some(fail) = ui {
                 return Ok(fail);
             }
             return match flagged {
@@ -833,11 +945,12 @@ impl Run<'_> {
                 _ => Ok(Step::Pass(note)),
             };
         }
-        let text = self.feedback("check", cmd, st.expect, result, &log, &note);
+        let mut text = self.feedback("check", cmd, st.expect, result, &log, &note);
+        if let Some(Step::Fail(ui_text, _, _)) = ui {
+            text = format!("{text}\n\n{ui_text}");
+        }
         // The floor model that edited nothing and still fails the check hands the task up.
-        if let (Some((model, tried)), Cause::Capability) =
-            (idle, self.cause_of(result, &log, denied))
-        {
+        if let (Some((model, tried)), Cause::Capability) = (idle, self.cause_of(result, denied)) {
             let idle_note = self.say("stalled_noedits", &[("model", &model), ("tried", &tried)]);
             return Ok(Step::Fail(
                 format!("{idle_note}\n\n{text}"),
@@ -848,12 +961,12 @@ impl Run<'_> {
         Ok(Step::Fail(
             text,
             self.say("reason_check_failed", &[]),
-            self.cause_of(result, &log, denied),
+            self.cause_of(result, denied),
         ))
     }
 
-    fn cause_of(&self, result: CheckResult, log: &Path, denied: bool) -> Cause {
-        cause_of_check(result, log, self.setup.config.flow.tail_lines, denied)
+    fn cause_of(&self, result: CheckResult, denied: bool) -> Cause {
+        cause_of_check(result, denied)
     }
 
     fn agent_of(&self, st: &State) -> Option<&Agent> {
@@ -1566,6 +1679,7 @@ pub fn run_review(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks: Vec::new(),
+        spent: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
     let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);
@@ -1604,6 +1718,7 @@ pub fn run_review(
 /// on; stop at the first human-gated or rate-limited one, or when only blocked tasks remain. When the
 /// last task of a review group is done, its review runs before the next task.
 pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Result<()> {
+    let _lock = crate::runstate::RunLock::take(ws)?;
     loop {
         match next_review(ws, setup)? {
             Some(Next::Stuck(key, note)) => {
@@ -1643,7 +1758,7 @@ pub fn run_all(ws: &Workspace, setup: &Setup, log: &mut dyn FnMut(&str)) -> Resu
             return Ok(());
         };
         // Tasks have no dependency field: a blocked task needs you, and the others go on.
-        match run_task(ws, setup, t.id, log)? {
+        match run_task_locked(ws, setup, t.id, log)? {
             Outcome::Done => {}
             Outcome::Blocked { note, .. } => {
                 // Changed gate files block every task, not just this one: stop the run.
@@ -1785,27 +1900,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_mechanical_for_timeouts_port_clashes_and_denials_else_capability() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("c.log");
-        std::fs::write(
-            &log,
-            "1 failing\nError: listen EADDRINUSE: address already in use :::4319\n",
-        )
-        .unwrap();
+    fn a_failure_is_mechanical_for_timeouts_and_denials_else_capability() {
         let fail = CheckResult::Exit(1);
         assert_eq!(
-            cause_of_check(fail, &log, 40, false),
-            Cause::Mechanical("port clash")
-        );
-        assert_eq!(
-            cause_of_check(CheckResult::TimedOut, &log, 40, false),
+            cause_of_check(CheckResult::TimedOut, false),
             Cause::Mechanical("timeout")
         );
-        std::fs::write(&log, "expected 3, got 4\n").unwrap();
-        assert_eq!(cause_of_check(fail, &log, 40, false), Cause::Capability);
+        assert_eq!(cause_of_check(fail, false), Cause::Capability);
         assert_eq!(
-            cause_of_check(fail, &log, 40, true),
+            cause_of_check(fail, true),
             Cause::Mechanical("permission denial")
         );
     }

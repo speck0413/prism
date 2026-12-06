@@ -17,33 +17,12 @@ Check: test -f built
 
 The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 === call 2 ===
-Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
-Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
-Refactor while the tests stay green.
-Run the e2e check yourself before you reply.
-Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
-Block only when a requirement is too ambiguous to test.
-End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>
-
 Task 0001: Login
 
 
 State: green
 Check: test -f built
-
-
-The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 === call 3 ===
-Implement the task with the smallest change.
-If a failing test from the red step exists, make it pass; never edit a frozen test, change the code.
-Otherwise write at least one end-to-end test that drives the real entry point, and make it pass.
-Refactor while the tests stay green.
-Run the e2e check yourself before you reply.
-Follow first principles: make the smallest change, reuse what exists, build only what is needed, keep it readable, handle errors, never write secrets.
-Block only when a requirement is too ambiguous to test.
-End your reply with one line: SIGNAL: done|changes_needed|blocked <short note; list assumptions you made>
-
 Task 0001: Login
 
 
@@ -52,9 +31,6 @@ Check: test -f built
 
 Feedback from the last attempt:
 You changed tests that the red step wrote: e2e/a.test.js. Restore them and change the code instead; add new tests if you need more.
-
-
-The task's thread (checks, signals, owner notes): `harness ctx load thread:0001`
 [transition] harness: 
 [attempt_started] flow: red attempt 1
 [signal] tdd-red: ok

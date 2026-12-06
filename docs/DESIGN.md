@@ -809,8 +809,8 @@ through every open task of the workflow, then the harness judges it in code. Sel
 - **Gates in code.** The state's `check` (e2e) and `ui_check` run after the session; on failure the harness resumes
   the same session (`--resume`) with the failure, up to `max_attempts` rounds, then blocks every task of the run.
   Runaway guard, budget, sandbox, open policy and deny list apply as to any call.
-- **Frozen tests.** After each failed round the files matching `test_glob` are hashed; a later round that edits or
-  deletes one is sent back (the existing frozen-tests path). Files added in a round join the set.
+- **Frozen tests.** Before the session starts the files matching `test_glob` are hashed; a round that edits or
+  deletes one of those is sent back before the gates run. Tests the session wrote itself during the run stay editable.
 - **Team.** A role's `team:` frontmatter lists the subagents it may spawn; the call's `--agents` holds exactly
   those, built-in types are denied (`Agent(<type>)`), and shipped team files are `subagent: false` so no other
   call sees them. `max_turns:` becomes `maxTurns`. No parallel edits and no Haiku are template lines, and the

@@ -32,6 +32,9 @@ pub struct Call {
     pub run_tasks: Vec<u32>,
     /// A lower turn limit for this call than `[guard] max_turns_per_call`.
     pub max_turns: Option<u64>,
+    /// A lower spend limit for this call than `[guard] max_budget_usd_per_call`: what is left of
+    /// the run's budget.
+    pub max_budget_usd: Option<f64>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -85,10 +88,17 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let role_text = agent.map(|a| a.prompt.as_str()).unwrap_or_default();
     // Claude Code's own prompt: the role text rides in `--append-system-prompt` instead.
     let claude_code = setup.config.prompt.claude_code();
-    let role = if claude_code { "" } else { role_text };
+    // A resumed session already holds the role text, the skills and the thread hint: the prompt
+    // carries only what is new.
+    let resumed = call.resume.is_some();
+    let role = if claude_code || resumed {
+        ""
+    } else {
+        role_text
+    };
     // The skills a task lists ride in the prompt, not left lazy.
     let mut skills = Vec::new();
-    for skill in &call.task_skills {
+    for skill in call.task_skills.iter().filter(|_| !resumed) {
         let name = format!("skill:{skill}");
         let text = crate::context::load(ws, &name)?;
         skills.push(crate::context::wrap(&name, &text));
@@ -106,7 +116,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         .iter()
         .map(|n| thread::owner_feedback(ws, &n.text))
         .collect();
-    let hint = task_id.map_or(String::new(), |id| {
+    let hint = task_id.filter(|_| !resumed).map_or(String::new(), |id| {
         crate::templates::text(Some(ws), "thread-hint", &[("id", &format!("{id:04}"))])
     });
     let run_tasks = call.run_tasks.clone();
@@ -169,6 +179,9 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     if let Some(n) = call.max_turns {
         req.spec.guard.max_turns_per_call = n;
     }
+    if let Some(usd) = call.max_budget_usd {
+        req.spec.guard.max_budget_usd_per_call = usd;
+    }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();
     req.spec.meta.mcp = call.task_mcp.clone();
@@ -185,6 +198,8 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
             t.event(e);
         }
     });
+    // A run that was asked to stop does not record the killed call as a failure.
+    crate::stop::checkpoint();
     if let (Err(e), Some(id)) = (&result, task_id) {
         thread::record(
             ws,

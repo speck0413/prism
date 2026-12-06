@@ -35,6 +35,7 @@ pub struct Config {
     pub detached: DetachedConfig,
     pub prompt: PromptConfig,
     pub gates: GatesConfig,
+    pub budget: BudgetConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -260,6 +261,23 @@ pub struct GatesConfig {
 impl Default for GatesConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+/// `[budget]`: what a whole run may spend, over all its rounds.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BudgetConfig {
+    /// Dollars a run may spend over all its rounds together (0 turns the cap off). The run stops
+    /// as needs-you once it has spent this much, and a round is capped at what is left. 10 is
+    /// about three times the dearest run measured (a few dollars, in the brownfield reports) and
+    /// still below three rounds at the per-call cap of 5.
+    pub run_usd: f64,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self { run_usd: 10.0 }
     }
 }
 
@@ -493,6 +511,7 @@ impl Default for Config {
             detached: DetachedConfig::default(),
             prompt: PromptConfig::default(),
             gates: GatesConfig::default(),
+            budget: BudgetConfig::default(),
         }
     }
 }
@@ -592,6 +611,7 @@ mod tests {
         assert_eq!(parsed.detached, d.detached);
         assert_eq!(parsed.prompt, d.prompt);
         assert_eq!(parsed.gates, d.gates);
+        assert_eq!(parsed.budget, d.budget);
         // Nothing else in the template differs from the code's defaults either.
         let mut whole = parsed.clone();
         whole.council = None;
@@ -616,6 +636,7 @@ mod tests {
             ("detached", format!("{:?}", d.detached)),
             ("prompt", format!("{:?}", d.prompt)),
             ("gates", format!("{:?}", d.gates)),
+            ("budget", format!("{:?}", d.budget)),
         ];
         for (section, debug) in sections {
             let body = template

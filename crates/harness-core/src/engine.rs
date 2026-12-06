@@ -288,6 +288,7 @@ fn spawn(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", spec.binary))?;
+    crate::stop::track(child.id());
     let stdout = child.stdout.take().context("no stdout")?;
     let mut stderr = child.stderr.take().context("no stderr")?;
     let stdin = child.stdin.take();
@@ -407,6 +408,7 @@ fn reap_group(
             .and_then(|r| r.ok());
         if exited.is_some_and(|s| s.is_some()) {
             kill_group(pgid);
+            crate::stop::untrack(pgid);
             return;
         }
         let started = watch.turn_start.lock().ok().and_then(|g| *g);

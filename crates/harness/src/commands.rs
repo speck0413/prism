@@ -1087,6 +1087,7 @@ pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
     auto_fingerprint(&setup);
+    harness_core::stop::install();
     let mut log = |line: &str| println!("{line}");
     match (id, all) {
         (Some(id), false) => {

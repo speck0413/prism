@@ -8601,7 +8601,7 @@ fn a_ui_check_failure_is_mechanical_retried_on_the_same_model_and_never_escalate
 }
 
 #[test]
-fn a_port_clash_is_mechanical_and_so_are_repeated_ones() {
+fn the_check_output_is_never_read_so_a_port_clash_message_is_an_ordinary_failure() {
     let env = auto_env("test -f built || { echo 'Error: listen EADDRINUSE: address already in use :::4319'; exit 1; }");
     env.ok(&[
         "task",
@@ -8615,20 +8615,13 @@ fn a_port_clash_is_mechanical_and_so_are_repeated_ones() {
     env.hook(3, "touch built");
     env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "done");
-    for n in 1..=3 {
-        assert_eq!(
-            flag_of(&env.call(n), "--model"),
-            "claude-haiku-9-1",
-            "call {n}"
-        );
-    }
+    // The exit code alone decides: a failing check that repeats goes up a rung.
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-haiku-9-1");
+    assert_eq!(flag_of(&env.call(3), "--model"), "claude-sonnet-9-1");
     let h = handoffs(&env, "1");
-    assert!(
-        h.iter()
-            .any(|t| t.contains("port clash failure is mechanical")),
-        "{h:?}"
-    );
-    assert!(h.iter().all(|t| !t.starts_with("escalated")), "{h:?}");
+    assert!(h.iter().all(|t| !t.contains("port clash")), "{h:?}");
+    assert!(h.iter().any(|t| t.starts_with("escalated")), "{h:?}");
 }
 
 #[test]

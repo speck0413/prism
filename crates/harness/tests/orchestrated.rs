@@ -85,7 +85,7 @@ impl Env {
         ws
     }
 
-    fn harness(&self, args: &[&str]) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
         cmd.args(args)
             .current_dir(self.workspace())
@@ -99,7 +99,11 @@ impl Env {
                 "HARNESS_CATALOGUE_URL",
                 format!("file://{}", self.path("catalogue.json").display()),
             );
-        cmd.output().unwrap()
+        cmd
+    }
+
+    fn harness(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -438,16 +442,34 @@ fn the_round_cap_stops_the_run_and_blocks_every_task() {
 }
 
 #[test]
-fn tests_written_in_a_round_are_kept_and_a_later_round_may_not_delete_them() {
-    let env = Env::new("test -f built");
-    env.run_ready("orchestrated");
-    env.hook(1, "mkdir -p e2e && echo t > e2e/a.spec.ts");
-    env.hook(2, "rm e2e/a.spec.ts; touch built");
-    env.hook(3, "echo t > e2e/a.spec.ts; touch built");
+fn tests_the_session_wrote_in_the_run_stay_editable_by_it() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(1, "mkdir -p e2e && echo wrong-selector > e2e/a.spec.ts");
+    env.hook(2, "echo fixed > e2e/a.spec.ts; touch built");
     env.ok(&["flow", "run", "--all"]);
-    assert_eq!(env.calls(), 3);
-    let p = env.stdin(3);
-    assert!(p.contains("e2e/a.spec.ts"), "{p}");
+    assert_eq!(
+        env.calls(),
+        2,
+        "the fix of its own test must not cost a round"
+    );
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.stdin(2).contains("e2e/a.spec.ts"), "{}", env.stdin(2));
+}
+
+#[test]
+fn tests_that_existed_before_the_run_stay_frozen_with_a_message_that_says_so() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.write("e2e/old.spec.ts", "orig\n");
+    env.run_ready("single");
+    env.hook(1, "echo weakened > e2e/old.spec.ts; touch built");
+    env.hook(2, "echo orig > e2e/old.spec.ts; touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    let p = env.stdin(2);
+    assert!(p.contains("e2e/old.spec.ts"), "{p}");
+    assert!(p.contains("existed before this run"), "{p}");
+    assert!(!p.contains("red step"), "{p}");
     assert_eq!(env.state("0001"), "done");
 }
 
@@ -827,4 +849,283 @@ fn each_dispatch_records_the_compaction_window_it_ran_with_and_where_it_came_fro
         "COMPACTION {} {}",
         rec["compaction_window"], rec["compaction_source"]
     );
+}
+
+/// Poll until `f` is true, or panic after 15 s.
+fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_second_run_in_the_workspace_fails_at_once_naming_the_first_ones_pid() {
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch started; sleep 2; touch built");
+    let mut first = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the first run's session", || {
+        env.workspace().join("started").exists()
+    });
+    let second = env.harness(&["flow", "run", "--all"]);
+    assert!(!second.status.success());
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        err.contains(&format!("pid {}", first.id())) && err.contains("already"),
+        "{err}"
+    );
+    assert_eq!(env.calls(), 1, "the second run must not start a session");
+    assert!(first.wait().unwrap().success());
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.workspace().join(".harness/run.lock").exists());
+}
+
+#[test]
+fn a_lock_left_by_a_dead_run_is_taken_over() {
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch built");
+    let mut dead = Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    env.write(".harness/run.lock", &dead.id().to_string());
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.workspace().join(".harness/run.lock").exists());
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn signal(sig: &str, pid: u32) {
+    assert!(Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn stopping_the_run_stops_claude_keeps_the_round_count_and_a_rerun_resumes_it() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(2, "echo $PPID > claude.pid; touch in-round-2; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 2", || env.workspace().join("in-round-2").exists());
+    let claude = std::fs::read_to_string(env.workspace().join("claude.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(alive(&claude));
+    signal("-TERM", run.id());
+    let status = run.wait().unwrap();
+    assert_eq!(status.code(), Some(128 + 15), "a clean exit by signal");
+    wait_until("claude to stop", || !alive(&claude));
+    assert!(!env.workspace().join(".harness/run.lock").exists());
+    let saved = std::fs::read_to_string(env.workspace().join(".harness/runs/run-state.json"))
+        .unwrap_or_default();
+    let saved: serde_json::Value = serde_json::from_str(&saved).expect("a run-state file");
+    assert_eq!(saved["attempts"], 2, "{saved}");
+    assert_eq!(saved["session_id"], "sess-1", "{saved}");
+    assert!(
+        (saved["spent_usd"].as_f64().unwrap() - 0.01).abs() < 1e-9,
+        "{saved}"
+    );
+    assert_ne!(env.state("0001"), "blocked");
+
+    // The rerun carries on from round 3 in the same session; the cap still holds.
+    env.hook(3, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert_eq!(flag(&env.call(3), "--resume"), "sess-1");
+    assert!(env.stdin(3).contains("Round 3 of 3"), "{}", env.stdin(3));
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env
+        .workspace()
+        .join(".harness/runs/run-state.json")
+        .exists());
+}
+
+#[test]
+fn ctrl_c_exits_with_the_interrupt_code_and_a_rerun_after_the_last_round_is_blocked() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    env.hook(3, "echo $PPID > claude.pid; touch in-round-3; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 3", || env.workspace().join("in-round-3").exists());
+    let claude = std::fs::read_to_string(env.workspace().join("claude.pid"))
+        .unwrap()
+        .trim()
+        .to_string();
+    signal("-INT", run.id());
+    assert_eq!(run.wait().unwrap().code(), Some(128 + 2));
+    wait_until("claude to stop", || !alive(&claude));
+    // The interrupted round counted: the run has no round left, so no new session starts.
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert_eq!(env.state("0001"), "blocked");
+}
+
+fn set_run_budget(env: &Env, usd: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("run_usd = "),
+        "the template documents [budget] run_usd"
+    );
+    let text = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("run_usd = ") {
+                format!("run_usd = {usd}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(cfg, text).unwrap();
+}
+
+#[test]
+fn the_run_budget_covers_all_rounds_and_stops_the_run_as_needs_you() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.015");
+    let out = env.ok(&["flow", "run", "--all"]);
+    // Each fake call costs 0.01: round 2 takes the run over 0.015, so there is no round 3.
+    assert_eq!(env.calls(), 2, "{out}");
+    let remaining: f64 = flag(&env.call(2), "--max-budget-usd").parse().unwrap();
+    assert!((remaining - 0.005).abs() < 1e-9, "{remaining}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert_eq!(env.state("0002"), "blocked");
+    assert!(out.contains("run budget"), "{out}");
+    assert!(out.contains("0.02") && out.contains("0.01"), "{out}");
+}
+
+#[test]
+fn the_run_budget_holds_across_a_stop_and_a_rerun() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.015");
+    env.hook(2, "touch in-round-2; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 2", || env.workspace().join("in-round-2").exists());
+    signal("-TERM", run.id());
+    run.wait().unwrap();
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3, "{out}");
+    let remaining: f64 = flag(&env.call(3), "--max-budget-usd").parse().unwrap();
+    assert!((remaining - 0.005).abs() < 1e-9, "{remaining}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert!(out.contains("run budget"), "{out}");
+}
+
+#[test]
+fn a_run_budget_already_spent_starts_no_session() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.005");
+    let out = env.ok(&["flow", "run", "--all"]);
+    // The first round is paid for before its cost is known; then the run stops.
+    assert_eq!(env.calls(), 1, "{out}");
+    assert_eq!(env.state("0001"), "blocked");
+}
+
+fn set_ui_check(env: &Env, cmd: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("ui = \"harness ui-check\""));
+    std::fs::write(
+        cfg,
+        text.replace("ui = \"harness ui-check\"", &format!("ui = \"{cmd}\"")),
+    )
+    .unwrap();
+}
+
+#[test]
+fn both_gates_run_every_round_and_the_feedback_has_both_failures() {
+    let env = Env::new("test -f built || { echo e2e-boom; exit 3; }");
+    set_ui_check(&env, "test -f styled || { echo ui-boom; exit 4; }");
+    env.run_ready("single");
+    env.hook(2, "touch built styled");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    let p = env.stdin(2);
+    assert!(p.contains("e2e-boom") && p.contains("exited 3"), "{p}");
+    assert!(p.contains("ui-boom") && p.contains("exited 4"), "{p}");
+    assert_eq!(env.state("0001"), "done");
+}
+
+#[test]
+fn a_final_message_without_a_signal_is_judged_by_the_gates_and_the_thread_says_so() {
+    // The gates pass: the run is done, not blocked.
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch built");
+    std::fs::write(env.path("t/reply.1"), "finished the work, nothing more").unwrap();
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    assert_eq!(env.state("0001"), "done");
+    // The run's thread is the one of the UI task that carries it.
+    assert!(
+        env.thread("0002").contains("gates decided"),
+        "{}",
+        env.thread("0002")
+    );
+
+    // The gates fail: a normal failed round, resumed with the failure.
+    let env = Env::new("test -f built || { echo e2e-boom; exit 3; }");
+    env.run_ready("single");
+    std::fs::write(env.path("t/reply.1"), "I ran out of room").unwrap();
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    assert!(env.stdin(2).contains("e2e-boom"));
+    assert_eq!(env.state("0001"), "done");
+}
+
+#[test]
+fn a_resumed_call_carries_only_new_content_not_the_role_text_again() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    let (first, again) = (env.stdin(1), env.stdin(2));
+    assert!(first.contains("Build the whole brief yourself"), "{first}");
+    assert!(first.contains("harness ctx load thread:"), "{first}");
+    assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
+    assert!(!again.contains("Build the whole brief yourself"), "{again}");
+    assert!(!again.contains("harness ctx load thread:"), "{again}");
+    // What is new is there: the failure.
+    assert!(again.contains("boom-output"), "{again}");
 }
