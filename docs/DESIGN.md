@@ -100,7 +100,7 @@ cli = "latest"                   # latest | <version> | <path> (see Claude CLI p
 price_ratio = 4.0
 
 [compaction]                     # see Compaction
-default = "auto"
+default = "off"
 tier_margin = 0.15
 default_window = 200000          # what "auto" compacts at without a price tier or a lower canary result
 
@@ -287,14 +287,19 @@ model whose price steps up at a context size (or whose instructions slip past on
 below it.
 ```toml
 [compaction]
-default = "auto"        # "auto" | "off" | <tokens>
+default = "off"         # "off" (the CLI's own window, like stock) | <tokens> | "auto" (stale)
 tier_margin = 0.15      # "auto" targets the context price tier minus this fraction
 default_window = 200000 # "auto" without a price tier (or a lower canary result) compacts here
 
 [compaction.haiku]      # a family word or a pinned model id
 window = 90000          # <tokens> | "auto" | "off"
 ```
-- **auto**: the target is, in order:
+- **off** (the default): the harness sets no window variable, so the CLI uses its own default,
+  exactly like stock Claude Code. An explicit `<tokens>` window, per model or per task, still applies.
+- **auto** (KNOWN STALE: its calibration, the 40000/65000 probe ratio, was measured on an older CLI;
+  it gave Sonnet a window of 123076 and real runs compacted at 89-107k where stock never compacted,
+  and `choose` reinforces its own settings; `doctor` says so. Prefer off or an explicit window.
+  Recalibrating or removing it is the owner's call): the target is, in order:
   1. the resolved model's catalogue context price tier (`tiers: [{..., tier: {type: "context",
      size}}]`, kept by the catalogue parser as `Model.context_tier`) times `1 - tier_margin`: Haiku's
      rule, unchanged;
@@ -314,7 +319,8 @@ window = 90000          # <tokens> | "auto" | "off"
 - **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
   environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
   `autoCompactWindow` settings key is clamped to at least 100000 and is never used. `off` sets
-  `DISABLE_AUTO_COMPACT=1`; **that variable is in the binary but unverified** against a real run.
+  nothing. Only the canary's clean run asks for `DISABLE_AUTO_COMPACT=1` (**that variable is in the
+  binary but unverified** against a real run).
 - **Calibration.** The real trigger is higher than the setting (a window of 40000 compacted at
   65000 tokens). Every `compact_boundary` event with trigger `auto` appends `{model, setting,
   observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. For a target T, "auto"

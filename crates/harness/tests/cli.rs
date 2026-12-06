@@ -3792,6 +3792,13 @@ fn compact_env() -> Env {
     env
 }
 
+/// `compact_env` with `[compaction] default = "auto"` (the stale calibration, still available).
+fn auto_compact_env() -> Env {
+    let env = compact_env();
+    append_config(&env, "[compaction]\ndefault = \"auto\"");
+    env
+}
+
 fn compaction_env_of(env: &Env) -> String {
     env.read("t/env").trim().to_string()
 }
@@ -3807,16 +3814,44 @@ fn compaction_window_from_config_is_set_on_claude_by_env() {
 }
 
 #[test]
-fn compaction_off_disables_auto_compact() {
+fn the_default_sets_no_compaction_environment_and_is_recorded_as_off() {
     let env = compact_env();
-    append_config(&env, "[compaction]\ndefault = \"off\"");
     env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window= off=1");
+    assert_eq!(compaction_env_of(&env), "window= off=");
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window= off=");
+    let log = env.ws_file(".harness/runs/dispatches.jsonl");
+    let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert!(
+        rec["compaction_source"].as_str().unwrap().contains("off"),
+        "{rec}"
+    );
+    assert!(rec["compaction_window"].is_null(), "{rec}");
+}
+
+#[test]
+fn an_explicit_default_window_is_passed_through() {
+    let env = compact_env();
+    append_config(&env, "[compaction]\ndefault = 150000");
+    env.ok(&["ask", "--model", "sonnet", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window=150000 off=");
+}
+
+#[test]
+fn doctor_flags_auto_compaction_as_stale_only_when_configured() {
+    let env = compact_env();
+    assert!(!env.ok(&["doctor"]).contains("calibration is stale"));
+    let env = auto_compact_env();
+    let doctor = env.ok(&["doctor"]);
+    assert!(
+        doctor.contains("auto compaction calibration is stale"),
+        "{doctor}"
+    );
 }
 
 #[test]
 fn compaction_auto_follows_the_price_tier_scaled_by_the_probe_ratio() {
-    let env = compact_env();
+    let env = auto_compact_env();
     // Tier 100000 minus the 15 % margin is 85000; uncalibrated, scaled by 40000/65000.
     env.ok(&["ask", "--model", "haiku", "hi"]);
     assert_eq!(compaction_env_of(&env), "window=52307 off=");
@@ -3827,7 +3862,7 @@ fn compaction_auto_follows_the_price_tier_scaled_by_the_probe_ratio() {
 
 #[test]
 fn compaction_auto_uses_the_calibration_and_the_margin_is_configurable() {
-    let env = compact_env();
+    let env = auto_compact_env();
     let dir = env.path("cache/harness");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -3877,7 +3912,7 @@ fn a_compact_boundary_is_recorded_counted_and_calibrates() {
 
 #[test]
 fn models_and_doctor_show_the_effective_compaction_and_its_source() {
-    let env = compact_env();
+    let env = auto_compact_env();
     let models = env.ok(&["models"]);
     let haiku = models.lines().find(|l| l.starts_with("haiku")).unwrap();
     assert!(
@@ -3928,7 +3963,7 @@ fn canary_report(env: &Env, model: &str, rows: &[(u64, usize, usize)]) {
 
 #[test]
 fn a_measured_canary_failure_lowers_auto_below_the_default_window() {
-    let env = compact_env();
+    let env = auto_compact_env();
     // Passes at 50000 and 77000, fails at 100000: the largest pass below it, rounded down to
     // the 25000 step, is 75000, which is under the 200000 default.
     canary_report(
@@ -3948,7 +3983,7 @@ fn a_measured_canary_failure_lowers_auto_below_the_default_window() {
 
 #[test]
 fn a_canary_failure_above_the_default_window_changes_nothing() {
-    let env = compact_env();
+    let env = auto_compact_env();
     canary_report(
         &env,
         "claude-sonnet-9-1",
@@ -3960,7 +3995,7 @@ fn a_canary_failure_above_the_default_window_changes_nothing() {
 
 #[test]
 fn default_window_is_configurable_and_a_family_entry_beats_it() {
-    let env = compact_env();
+    let env = auto_compact_env();
     append_config(&env, "[compaction]\ndefault_window = 100000");
     env.ok(&["ask", "--model", "sonnet", "hi"]);
     assert_eq!(compaction_env_of(&env), "window=61538 off=");
@@ -4010,19 +4045,19 @@ fn compaction_precedence_is_task_then_agent_then_config_then_default() {
     env.hook(2, "touch built");
     env.ok(&["flow", "run", "1"]);
     for n in 1..=3 {
-        assert_eq!(cenv(&env, n), "window= off=1", "call {n}");
+        assert_eq!(cenv(&env, n), "window= off=", "call {n}");
     }
     // The setting survives the task file being rewritten with its history.
     assert!(std::fs::read_to_string(&task)
         .unwrap()
         .contains("compaction: off"));
 
-    // No override anywhere: the default window.
+    // No override anywhere: the default is off, the CLI's own window.
     let env = Env::flow("test -f built");
     env.ok(&["task", "add", "Login"]);
     env.hook(2, "touch built");
     env.ok(&["flow", "run", "1"]);
-    assert_eq!(cenv(&env, 1), "window=123076 off=");
+    assert_eq!(cenv(&env, 1), "window= off=");
 }
 
 #[test]
@@ -4130,6 +4165,7 @@ fn context_measures_the_call_profile_the_session_last_used_or_the_one_asked_for(
 #[test]
 fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     let env = ctx_env();
+    append_config(&env, "[compaction]\ndefault = \"auto\"");
     std::fs::write(env.path("t/overhead"), "4000").unwrap();
     ctx_session(&env, "ctx1", 6000, &[]);
     let v = ctx_json(&env, &[]);

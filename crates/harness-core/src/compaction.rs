@@ -9,6 +9,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 
+/// KNOWN STALE: the auto calibration (this probe ratio, `choose`, the calibration file) was
+/// measured on an older CLI. With it, Sonnet got a window of 123076 and real runs compacted at
+/// 89-107k where stock Claude Code never compacted; `choose` also reinforces itself. Hence
+/// `[compaction] default = "off"` (no window env var). Recalibrate or remove: the owner's call.
+///
 /// Measured with claude 2.1.333: a window of 40000 compacted at 65000 tokens. Used to scale a
 /// target down to a setting until the model has calibration points of its own.
 pub const PROBE_SETTING: u64 = 40_000;
@@ -32,8 +37,9 @@ pub enum Compaction {
 /// A `window` value in `harness.toml`: tokens, `"auto"` or `"off"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Window {
-    #[default]
     Auto,
+    /// The harness sets no window: the CLI uses its own default, as stock does.
+    #[default]
     Off,
     Tokens(u64),
 }
@@ -115,7 +121,7 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            default: Window::Auto,
+            default: Window::Off,
             tier_margin: 0.15,
             default_window: DEFAULT_WINDOW,
             models: BTreeMap::new(),
@@ -179,7 +185,8 @@ pub enum Basis {
     Uncalibrated,
 }
 
-/// The setting that makes compaction fire near `target` tokens.
+/// The setting that makes compaction fire near `target` tokens. KNOWN STALE (see
+/// `PROBE_SETTING`): calibrated on an older CLI, and it reinforces its own past settings.
 pub fn choose(target: u64, points: &[Point]) -> (u64, Basis) {
     let scale =
         |num: u64, den: u64| (u128::from(target) * u128::from(num) / u128::from(den.max(1))) as u64;
@@ -301,9 +308,10 @@ pub fn effective(cfg: &CompactionConfig, model: &str, inputs: &Inputs) -> Effect
     };
     let explicit = place != "config [compaction] default" || cfg.default != Window::Auto;
     match window {
+        // "off" asks the backend for nothing: the CLI's own window, exactly like stock.
         Window::Off => Effective {
-            compaction: Compaction::Off,
-            source: place,
+            compaction: Compaction::Default,
+            source: format!("{place}: off, the CLI's own window"),
             trigger: None,
         },
         Window::Tokens(n) => Effective {
@@ -452,7 +460,7 @@ mod tests {
         assert_eq!(c.models["haiku"].window, Window::Tokens(90000));
         assert_eq!(c.models["x-1"].window, Window::Auto);
         assert!(toml::from_str::<CompactionConfig>("default = \"sometimes\"").is_err());
-        assert_eq!(CompactionConfig::default().default, Window::Auto);
+        assert_eq!(CompactionConfig::default().default, Window::Off);
     }
 
     #[test]
@@ -483,7 +491,7 @@ mod tests {
 
     #[test]
     fn auto_uses_the_tier_or_leaves_the_default() {
-        let cfg = CompactionConfig::default();
+        let cfg: CompactionConfig = toml::from_str("default = \"auto\"").unwrap();
         let tiered = model(Some(100_000));
         let plain = model(None);
         let with = |entry| Inputs {
@@ -501,9 +509,12 @@ mod tests {
         assert_eq!(e.trigger, Some(200_000));
         assert!(e.describe().contains("default_window 200000"), "{e:?}");
         let off: CompactionConfig = toml::from_str("default = \"off\"").unwrap();
+        let e = effective(&off, "m", &with(None));
+        assert_eq!(e.compaction, Compaction::Default);
+        assert!(e.describe().contains("off"), "{e:?}");
         assert_eq!(
-            effective(&off, "m", &with(None)).compaction,
-            Compaction::Off
+            effective(&CompactionConfig::default(), "m", &with(None)).compaction,
+            Compaction::Default
         );
     }
 
@@ -519,8 +530,8 @@ mod tests {
                 ..Inputs::default()
             },
         );
-        assert_eq!(e.compaction, Compaction::Off);
-        assert_eq!(e.source, "task 0001 frontmatter");
+        assert_eq!(e.compaction, Compaction::Default);
+        assert!(e.source.starts_with("task 0001 frontmatter: off"));
         let auto = Override::parse("auto", "agent x frontmatter".into()).unwrap();
         let plain = model(None);
         let low = Inputs {

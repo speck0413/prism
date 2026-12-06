@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn compaction_and_guard_defaults_and_overrides() {
         let d = Config::default();
-        assert_eq!(d.compaction.default, crate::compaction::Window::Auto);
+        assert_eq!(d.compaction.default, crate::compaction::Window::Off);
         assert_eq!(d.compaction.tier_margin, 0.15);
         assert_eq!(d.guard.max_turns_per_call, 200);
         let c = Config::parse(

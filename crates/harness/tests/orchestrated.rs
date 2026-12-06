@@ -817,9 +817,10 @@ fn each_dispatch_records_the_compaction_window_it_ran_with_and_where_it_came_fro
     let d =
         std::fs::read_to_string(env.workspace().join(".harness/runs/dispatches.jsonl")).unwrap();
     let rec: serde_json::Value = serde_json::from_str(d.lines().next().unwrap()).unwrap();
-    assert!(rec["compaction_window"].as_u64().unwrap() > 0, "{rec}");
+    // The default is off: no window asked, the CLI's own.
+    assert!(rec["compaction_window"].is_null(), "{rec}");
     assert!(
-        !rec["compaction_source"].as_str().unwrap().is_empty(),
+        rec["compaction_source"].as_str().unwrap().contains("off"),
         "{rec}"
     );
     eprintln!(

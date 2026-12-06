@@ -169,6 +169,15 @@ pub fn doctor() -> Result<()> {
             .describe(),
         req.spec.model
     );
+    {
+        use harness_core::compaction::Window;
+        let c = &setup.config.compaction;
+        if c.default == Window::Auto || c.models.values().any(|e| e.window == Window::Auto) {
+            println!(
+                "note: auto compaction calibration is stale (measured on an older CLI); prefer off or an explicit window"
+            );
+        }
+    }
     for agent in agents::list(&ws)? {
         if let Some(c) = &agent.compaction {
             println!(
