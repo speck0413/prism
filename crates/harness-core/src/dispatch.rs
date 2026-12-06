@@ -9,7 +9,7 @@ use crate::thread::{self, Kind};
 use crate::workspace::Workspace;
 use anyhow::{bail, Result};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Call {
     pub prompt: String,
     pub agent: Option<Agent>,

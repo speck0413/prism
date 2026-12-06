@@ -19,6 +19,8 @@ agent_reported: The agent reported: {{note}}
 auto_approved: auto-approved (config)
 evidence_beginning: the beginning
 attempt_started: {{state}} attempt {{attempt}}
+polish_started: polish pass after the gates passed
+polish_done: polish pass done, cost {{cost}} USD
 review_raised: review raised {{from}} → {{to}}: the implementer runs on the floor model ({{model}})
 refrozen: tests updated by review: re-frozen ({{n}} files)
 ui_floor_raised: UI task: model raised {{from}} → {{to}} ([auto] ui_floor)

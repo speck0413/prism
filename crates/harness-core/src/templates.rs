@@ -69,6 +69,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "check-failed",
         include_str!("defaults/prompts/check-failed.md"),
     ),
+    ("polish", include_str!("defaults/prompts/polish.md")),
     ("repin", include_str!("defaults/prompts/repin.md")),
     (
         "frozen-tests",

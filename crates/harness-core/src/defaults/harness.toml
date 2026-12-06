@@ -70,6 +70,7 @@ mode = "own"                     # own: the harness's minimal prompt and tools |
 
 [gates]                          # the harness's own checks after a run-scope session (single, lead, orchestrated)
 enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
+polish = false                   # true: after the gates pass, resume the session once with prompts/polish.md (screenshots, fix the worst visual problems), then run the gates again
 
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often

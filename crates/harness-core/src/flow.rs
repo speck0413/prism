@@ -209,6 +209,8 @@ struct Run<'a> {
     session_models: std::cell::RefCell<HashMap<String, Option<String>>>,
     /// The open tasks of a run-scope workflow, which one session works through together.
     run_tasks: Vec<Task>,
+    /// The polish pass (`[gates] polish`) runs once per run.
+    polished: std::cell::Cell<bool>,
 }
 
 /// The auto-mode model of a task and what escalation did to it.
@@ -294,6 +296,7 @@ pub fn run_task(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks,
+        polished: Default::default(),
     };
     milestone::start(ws, &run.task)?;
     run.walk(start, log)
@@ -502,6 +505,8 @@ impl Run<'_> {
         let mut note = self.say("note_check_passed", &[]);
         let mut flagged = None;
         let mut denied = false;
+        // The agent call of this attempt, kept for the polish pass when one is due.
+        let mut polish_base: Option<Call> = None;
         // The floor model's name and last words, when it ran and edited no file.
         let mut idle: Option<(String, String)> = None;
         if let Kind::Ext(kind) = &st.kind {
@@ -631,6 +636,16 @@ impl Run<'_> {
                     .transpose()?,
                 ..Call::default()
             };
+            if run
+                && self.setup.config.gates.polish
+                && !self.polished.get()
+                && agent
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.iter().any(|t| t == "Edit"))
+            {
+                polish_base = Some(call.clone());
+            }
             let out = dispatch(self.ws, self.setup, call)?;
             if !out.session_id.is_empty() {
                 sessions.insert(st.id.clone(), out.session_id.clone());
@@ -803,10 +818,25 @@ impl Run<'_> {
                 ));
             }
         }
-        let result = run_check(self.ws, cmd, &log, timeout)?;
+        let mut result = run_check(self.ws, cmd, &log, timeout)?;
         self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
+        let mut ui_fail = None;
         if check_ok(st.expect, result) {
-            if let Some(fail) = self.ui_gate(st, attempt, &note)? {
+            ui_fail = self.ui_gate(st, attempt, &note)?;
+            // The gates passed: the polish pass runs once, then the gates run again.
+            if let (None, Some(base)) = (&ui_fail, polish_base) {
+                if let Some(stop) = self.polish(st, base, attempt, sessions)? {
+                    return Ok(stop);
+                }
+                result = run_check(self.ws, cmd, &log, timeout)?;
+                self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
+                if check_ok(st.expect, result) {
+                    ui_fail = self.ui_gate(st, attempt, &note)?;
+                }
+            }
+        }
+        if check_ok(st.expect, result) {
+            if let Some(fail) = ui_fail {
                 return Ok(fail);
             }
             return match flagged {
@@ -835,6 +865,59 @@ impl Run<'_> {
             self.say("reason_check_failed", &[]),
             self.cause_of(result, &log, denied),
         ))
+    }
+
+    /// The polish pass: resume the run's session once with `prompts/polish.md`. The harness
+    /// reads nothing of the answer; it only watches for failure and records the round. `None`
+    /// means the gates may run again.
+    fn polish(
+        &self,
+        st: &State,
+        mut call: Call,
+        attempt: u32,
+        sessions: &mut HashMap<String, String>,
+    ) -> Result<Option<Step>> {
+        self.polished.set(true);
+        let Some(session) = sessions.get(&st.id).cloned() else {
+            return Ok(None);
+        };
+        call.prompt = crate::templates::text(Some(self.ws), "polish", &[]);
+        call.resume = Some(session);
+        call.meta.state = Some("polish".into());
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::AttemptStarted,
+            "flow",
+            &self.say("polish_started", &[]),
+            serde_json::json!({ "state": st.id, "attempt": attempt, "polish": true }),
+        );
+        let out = dispatch(self.ws, self.setup, call)?;
+        if !out.session_id.is_empty() {
+            sessions.insert(st.id.clone(), out.session_id.clone());
+        }
+        let cost = out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+        thread::record(
+            self.ws,
+            self.task.id,
+            Tk::Handoff,
+            "flow",
+            &self.say("polish_done", &[("cost", &format!("{cost:.4}"))]),
+            serde_json::json!({ "state": st.id, "attempt": attempt, "polish": true, "cost_usd": cost }),
+        );
+        if let Some(rule) = out.guard_tripped {
+            return Ok(Some(Step::Blocked(format!("guard tripped: {rule}"))));
+        }
+        if let Some(e) = out.error {
+            return Ok(Some(Step::Blocked(format!("claude call failed: {e}"))));
+        }
+        if let Some(d) = out.done.as_ref().filter(|d| d.is_error) {
+            if let Some((_, resets_at)) = out.rate_limit {
+                return Ok(Some(Step::RateLimited(resets_at)));
+            }
+            return Ok(Some(Step::Blocked(format!("backend error: {}", d.result))));
+        }
+        Ok(None)
     }
 
     fn cause_of(&self, result: CheckResult, log: &Path, denied: bool) -> Cause {
@@ -1549,6 +1632,7 @@ pub fn run_review(
         auto: Default::default(),
         session_models: Default::default(),
         run_tasks: Vec::new(),
+        polished: Default::default(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
     let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);

@@ -247,11 +247,17 @@ pub struct GatesConfig {
     /// False: a run-scope flow runs its session once and never runs the e2e and ui checks or
     /// the resume rounds (the signal alone ends it).
     pub enabled: bool,
+    /// True: once the gates pass, the same session is resumed once with `prompts/polish.md`, and
+    /// the gates run again.
+    pub polish: bool,
 }
 
 impl Default for GatesConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            polish: false,
+        }
     }
 }
 

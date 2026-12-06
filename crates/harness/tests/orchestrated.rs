@@ -757,6 +757,135 @@ fn with_the_gates_off_the_session_runs_once_and_no_check_judges_it() {
     );
 }
 
+fn polish_on(env: &Env) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let on = text.replace("polish = false", "polish = true");
+    assert_ne!(on, text);
+    std::fs::write(&cfg, on).unwrap();
+}
+
+const POLISH_TEXT: &str = "Take screenshots of the app at 1440 and 390 px wide (`harness design shots`), compare them with the UI guide, and fix the three worst visual problems.\nThen stop.";
+
+#[test]
+fn polish_is_off_by_default_and_the_template_is_two_lines_at_most() {
+    let env = Env::new("test -f built");
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    let t = std::fs::read_to_string(env.workspace().join(".harness/prompts/polish.md")).unwrap();
+    assert_eq!(t.trim_end(), POLISH_TEXT);
+    assert!(t.trim_end().lines().count() <= 2);
+}
+
+#[test]
+fn polish_resumes_the_session_once_with_the_template_and_runs_the_gates_again() {
+    for flow in ["single", "lead"] {
+        // The check counts its own runs.
+        let env = Env::new("echo x >> $HARNESS_TEST_DIR/ran; test -f built");
+        polish_on(&env);
+        env.write(".harness/brief.md", "BRIEF-MARKER\n");
+        env.ok(&["task", "add", "All of it", "--workflow", flow]);
+        env.hook(1, "touch built");
+        env.ok(&["flow", "run", "--all"]);
+        assert_eq!(env.calls(), 2, "{flow}: one build call and one polish");
+        let again = env.call(2);
+        assert_eq!(flag(&again, "--resume"), "sess-1", "{flow}");
+        assert!(
+            env.stdin(2).contains(POLISH_TEXT),
+            "{flow}: {}",
+            env.stdin(2)
+        );
+        let ran = std::fs::read_to_string(env.path("t/ran")).unwrap();
+        assert_eq!(
+            ran.lines().count(),
+            2,
+            "{flow}: gates run again after polish"
+        );
+        assert_eq!(env.state("0001"), "done", "{flow}");
+        // The polish round is in the thread and in the dispatches, with its cost.
+        let thread = env.thread("0001");
+        assert!(
+            thread.contains("polish pass") && thread.contains("\"polish\":true"),
+            "{thread}"
+        );
+        assert!(thread.contains("\"cost_usd\":0.01"), "{thread}");
+        let d = std::fs::read_to_string(env.workspace().join(".harness/runs/dispatches.jsonl"))
+            .unwrap();
+        let polish: Vec<&str> = d
+            .lines()
+            .filter(|l| l.contains("\"state\":\"polish\""))
+            .collect();
+        assert_eq!(polish.len(), 1, "{d}");
+        assert!(polish[0].contains("\"cost_usd\":0.01"), "{}", polish[0]);
+    }
+}
+
+#[test]
+fn the_polish_template_is_editable() {
+    let env = Env::new("test -f built");
+    polish_on(&env);
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.write(".harness/prompts/polish.md", "CUSTOM-POLISH words\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert!(env.stdin(2).contains("CUSTOM-POLISH words"));
+}
+
+#[test]
+fn a_polish_that_breaks_the_gates_goes_through_the_normal_fix_rounds() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    polish_on(&env);
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.hook(2, "rm built"); // the polish breaks the build
+    env.hook(3, "touch built"); // the fix round repairs it
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    let p = env.stdin(3);
+    assert!(p.contains("exited 3") && p.contains("boom-output"), "{p}");
+    assert!(p.contains("Round 2 of 3"), "{p}");
+    assert_eq!(env.state("0001"), "done");
+}
+
+#[test]
+fn polish_runs_once_and_the_round_cap_still_holds() {
+    let env = Env::new("test -f built");
+    polish_on(&env);
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.hook(2, "rm built");
+    env.ok(&["flow", "run", "--all"]);
+    // Rounds 1-3 are builds; the one polish is extra and never repeats.
+    assert_eq!(env.calls(), 4);
+    assert_eq!(env.state("0001"), "blocked");
+    let polishes = (1..=4)
+        .filter(|n| env.stdin(*n).contains("Take screenshots"))
+        .count();
+    assert_eq!(polishes, 1);
+}
+
+#[test]
+fn no_polish_when_the_gates_fail_and_none_for_the_orchestrator_that_never_edits() {
+    let env = Env::new("false");
+    polish_on(&env);
+    env.run_ready("orchestrated");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert!((1..=3).all(|n| !env.stdin(n).contains("Take screenshots")));
+    let env = Env::new("test -f built");
+    polish_on(&env);
+    env.run_ready("orchestrated");
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+}
+
 #[test]
 fn every_owned_call_installs_the_compaction_repin_hook() {
     let env = Env::new("test -f built");
