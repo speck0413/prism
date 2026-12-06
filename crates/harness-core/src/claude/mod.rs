@@ -43,7 +43,7 @@ const ELIDED: &str = "<elided>";
 fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
     let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
     // Scratch files go inside the workspace, where the sandbox and the write guard allow them.
-    let tmp = crate::sandbox::tmp_dir(&spec.ws).display().to_string();
+    let tmp = crate::sandbox::tmp_env(&spec.ws).display().to_string();
     let names: &[&str] = if cfg!(windows) {
         &["TMPDIR", "TEMP", "TMP"]
     } else {

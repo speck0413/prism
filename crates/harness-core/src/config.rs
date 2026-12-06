@@ -188,7 +188,8 @@ pub struct SandboxConfig {
     /// On by default: commands write only in the workspace (and `allow_write`) and reach only
     /// the listed network domains.
     pub enabled: bool,
-    /// Stop a call when the sandbox cannot start (default: warn and run without).
+    /// Stop a call when the sandbox cannot start (default: stop; sent as false on native Windows, which
+    /// has no sandbox and warns). Where the sandbox probe passes, a failed start always stops.
     pub fail_if_unavailable: bool,
     /// Run the harness's own gate commands (checks, ui check) inside the same kind of sandbox
     /// (default true; only has an effect while `enabled`). `false` opts out.
@@ -208,7 +209,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            fail_if_unavailable: false,
+            fail_if_unavailable: true,
             gates: true,
             gates_network: false,
             allow_network: Vec::new(),
