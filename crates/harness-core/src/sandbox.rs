@@ -367,7 +367,14 @@ mod tests {
         assert_eq!(s["autoAllowBashIfSandboxed"], false);
         let w = s["filesystem"]["allowWrite"].as_array().unwrap();
         assert_eq!(w[0], dir.path().display().to_string());
-        assert_eq!(w[1], dir.path().join(".harness/tmp").display().to_string());
+        assert_eq!(
+            w[1],
+            dir.path()
+                .join(".harness")
+                .join("tmp")
+                .display()
+                .to_string()
+        );
         assert!(w.contains(&json!("~/.cargo")));
         assert!(s["filesystem"]["denyWrite"]
             .as_array()
@@ -407,7 +414,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path());
         let t = ensure_tmp(&ws);
-        assert_eq!(t, dir.path().join(".harness/tmp"));
+        assert_eq!(t, dir.path().join(".harness").join("tmp"));
         assert_eq!(
             std::fs::read_to_string(t.join(".gitignore")).unwrap(),
             "*\n"

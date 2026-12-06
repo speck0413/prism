@@ -565,10 +565,12 @@ mod tests {
     #[test]
     fn scratch_files_go_to_a_folder_in_the_workspace() {
         let env = process_env(&spec());
-        assert!(
-            env.contains(&("TMPDIR".into(), "/w/.harness/tmp".into())),
-            "{env:?}"
-        );
+        let want = std::path::Path::new("/w")
+            .join(".harness")
+            .join("tmp")
+            .display()
+            .to_string();
+        assert!(env.contains(&("TMPDIR".into(), want)), "{env:?}");
     }
 
     #[test]
