@@ -66,7 +66,9 @@ impl Env {
         let text = text
             .replace("npx playwright test --list", "true")
             .replace("npx playwright test", e2e)
-            .replacen("model = \"auto\"", "model = \"sonnet\"", 1);
+            .replacen("model = \"auto\"", "model = \"sonnet\"", 1)
+            // About the run, not the sandbox: a host without bubblewrap must not refuse the gates.
+            .replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
         std::fs::write(&cfg, text).unwrap();
         let planner = env.workspace().join(".harness/agents/planner.md");
         let text = std::fs::read_to_string(&planner).unwrap();

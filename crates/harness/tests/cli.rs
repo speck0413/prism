@@ -653,9 +653,26 @@ impl Env {
     /// `harness init` as shipped, minus the two default subagents.
     fn init_defaults(&self) {
         self.ok(&["init"]);
+        self.no_sandbox_needed();
         for n in ["worker", "explorer"] {
             std::fs::remove_file(self.workspace().join(format!(".harness/agents/{n}.md"))).unwrap();
         }
+    }
+
+    /// These tests are about the harness, not the sandbox: a host without bubblewrap must not
+    /// refuse their fake gates. The sandbox's own behaviour has its own tests.
+    fn no_sandbox_needed(&self) {
+        let cfg = self.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("fail_if_unavailable = true "),
+            "template changed"
+        );
+        std::fs::write(
+            &cfg,
+            text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false"),
+        )
+        .unwrap();
     }
 
     fn ok(&self, args: &[&str]) -> String {

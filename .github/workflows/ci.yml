@@ -44,10 +44,11 @@ jobs:
           sudo apt-get update
           # winit/eframe/rfd headers, plus lavapipe (software Vulkan) so the egui_kittest wgpu
           # end-to-end tests render on a runner without a GPU.
+          # bubblewrap so the gate sandbox is really exercised (the fake-gate tests do not need it).
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxcb1-dev libgtk-3-dev \
-            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev mesa-vulkan-drivers tmux
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan-dev mesa-vulkan-drivers tmux bubblewrap
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
