@@ -31,5 +31,3 @@ crates/harness-core/src/sandbox.rs :: *
 
 # The one-line hints of the run-scope workflows in the Settings row; a person reads them.
 crates/harness-core/src/words.rs :: One session: one agent
-crates/harness-core/src/words.rs :: Lead builder: one agent
-crates/harness-core/src/words.rs :: Orchestrated: a planner

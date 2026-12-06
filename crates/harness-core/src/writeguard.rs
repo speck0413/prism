@@ -1,6 +1,6 @@
 //! The workspace boundary for shell commands: a Bash call may not write or remove outside the
 //! workspace. Claude Code's own path checks do not apply once a role may run any command (the
-//! `open` policy), so this check runs in the pre-tool hook, in code, before the command starts.
+//! open permissions), so this check runs in the pre-tool hook, in code, before the command starts.
 //!
 //! It reads the command text with a small shell tokenizer (quotes, comments, here-documents; no
 //! parser crate is a dependency): redirect targets (`> file`, `>> file`, `&> file`), and the path

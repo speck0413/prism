@@ -1,4 +1,4 @@
-//! The run-scope flows (`single`, `lead`, `orchestrated`) against a fake `claude` script.
+//! The run-scope flow (`single`) against a fake `claude` script.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -15,7 +15,6 @@ n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"
 printf '%s\0' "$@" > "$D/argv.$n"
-echo "main_bash=$HARNESS_MAIN_BASH blind=$HARNESS_BLIND_ROLES" > "$D/env.$n"
 sid="sess-$n"
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
 text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
@@ -126,10 +125,6 @@ impl Env {
         std::fs::write(self.path(&format!("t/hook.{n}")), script).unwrap();
     }
 
-    fn pre(&self, n: u32, lines: &str) {
-        std::fs::write(self.path(&format!("t/pre.{n}")), lines).unwrap();
-    }
-
     fn calls(&self) -> usize {
         std::fs::read_to_string(self.path("t/n")).map_or(0, |n| n.trim().parse().unwrap())
     }
@@ -202,10 +197,6 @@ fn values<'a>(argv: &'a [String], f: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn agents_of(argv: &[String]) -> serde_json::Value {
-    serde_json::from_str(flag(argv, "--agents")).unwrap()
-}
-
 fn golden(name: &str, actual: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/{name}.txt"));
     if std::env::var_os("GOLDEN_UPDATE").is_some() {
@@ -217,95 +208,22 @@ fn golden(name: &str, actual: &str) {
 }
 
 #[test]
-fn the_orchestrator_call_has_only_the_allowed_tools_the_team_and_the_brief() {
+fn single_has_no_subagents_and_its_shell_is_its_own() {
     let env = Env::new("test -f built");
-    env.run_ready("orchestrated");
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
     env.hook(1, "touch built");
-    let out = env.ok(&["flow", "run", "--all"]);
-    assert_eq!(env.calls(), 1, "{out}");
+    env.ok(&["flow", "run", "--all"]);
     let argv = env.call(1);
-    assert_eq!(flag(&argv, "--tools"), "Agent,Read,Bash");
-    assert!(!flag(&argv, "--tools").contains("Edit"));
-    assert_eq!(flag(&argv, "--model"), "claude-sonnet-9-1");
-    let team = agents_of(&argv);
-    let mut names: Vec<&str> = team
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    names.sort();
-    assert_eq!(names, ["builder", "e2e-tester", "ui-reviewer"]);
-    assert_eq!(team["builder"]["model"], "sonnet");
-    assert_eq!(team["builder"]["maxTurns"], 60);
-    let denied = values(&argv, "--disallowedTools");
-    for t in ["Explore", "general-purpose", "Plan", "statusline-setup"] {
-        assert!(
-            denied.contains(&format!("Agent({t})").as_str()),
-            "{denied:?}"
-        );
-    }
-    let allowed = values(&argv, "--allowedTools");
-    assert!(
-        allowed.contains(&"Bash(harness task done:*)"),
-        "{allowed:?}"
-    );
-    assert!(allowed.contains(&"Bash(harness task note:*)"));
-    assert!(flag(&argv, "--settings").contains("PreToolUse"));
-    let envs = std::fs::read_to_string(env.path("t/env.1")).unwrap();
-    assert!(envs.contains("harness task done"), "{envs}");
-    assert!(envs.contains("blind=e2e-tester"), "{envs}");
-    let p = env.stdin(1);
-    assert!(p.contains("BRIEF-MARKER: a counter page"), "{p}");
-    assert!(p.contains("Brief file: .harness/brief.md"), "{p}");
-    assert!(
-        p.contains("Counter page") && p.contains("Styling (UI)"),
-        "{p}"
-    );
-    assert!(p.contains("UI project. Rules"), "{p}");
+    assert_eq!(flag(&argv, "--tools"), "Read,Edit,Write,Bash");
+    assert!(!argv.contains(&"--agents".to_string()));
     assert_eq!(env.state("0001"), "done");
-    assert_eq!(env.state("0002"), "done");
 }
 
 #[test]
-fn single_has_no_subagents_and_lead_has_only_the_checkers() {
-    for (flow, tools, team) in [
-        ("single", "Read,Edit,Write,Bash", vec![]),
-        (
-            "lead",
-            "Read,Edit,Write,Bash,Agent",
-            vec!["e2e-tester", "ui-reviewer"],
-        ),
-    ] {
-        let env = Env::new("test -f built");
-        env.write(".harness/brief.md", "BRIEF-MARKER\n");
-        env.ok(&["task", "add", "All of it", "--workflow", flow]);
-        env.hook(1, "touch built");
-        env.ok(&["flow", "run", "--all"]);
-        let argv = env.call(1);
-        assert_eq!(flag(&argv, "--tools"), tools, "{flow}");
-        if team.is_empty() {
-            assert!(!argv.contains(&"--agents".to_string()), "{flow}");
-        } else {
-            let mut names: Vec<String> = agents_of(&argv)
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect();
-            names.sort();
-            assert_eq!(names, team, "{flow}");
-        }
-        // The shell is the builder's own: no lean restriction.
-        let envs = std::fs::read_to_string(env.path("t/env.1")).unwrap();
-        assert!(envs.starts_with("main_bash= "), "{flow}: {envs}");
-        assert_eq!(env.state("0001"), "done");
-    }
-}
-
-#[test]
-fn single_and_lead_plan_without_a_planner_and_keep_the_request_as_the_brief() {
-    for flow in ["single", "lead"] {
+fn single_plans_without_a_planner_and_keep_the_request_as_the_brief() {
+    {
+        let flow = "single";
         let env = Env::new("true");
         let out = env.ok(&[
             "plan",
@@ -333,84 +251,9 @@ fn single_and_lead_plan_without_a_planner_and_keep_the_request_as_the_brief() {
 }
 
 #[test]
-fn the_orchestrated_flow_runs_the_planner_and_is_chosen_by_flag_or_config() {
-    let env = Env::new("true");
-    env.hook(
-        1,
-        "\"$HARNESS_TEST_BIN\" task add 'Counter' --body 'R1' --workflow standard",
-    );
-    env.ok(&["plan", "Build a counter.", "--flow", "orchestrated"]);
-    assert_eq!(env.calls(), 1);
-    assert!(env
-        .stdin(1)
-        .contains("Use --workflow orchestrated for every task."));
-    assert!(env
-        .ok(&["task", "show", "1"])
-        .contains("workflow: orchestrated"));
-    // The config setting does the same without the flag.
-    let cfg = env.workspace().join(".harness/harness.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(
-        &cfg,
-        text.replace("tier = \"auto\"", "tier = \"orchestrated\""),
-    )
-    .unwrap();
-    env.hook(2, "\"$HARNESS_TEST_BIN\" task add 'Other' --workflow quick");
-    env.ok(&["plan", "Build more."]);
-    assert!(env
-        .ok(&["task", "show", "2"])
-        .contains("workflow: orchestrated"));
-    let bad = env.harness(&["plan", "x", "--flow", "bogus"]);
-    assert!(!bad.status.success());
-}
-
-#[test]
-fn the_team_files_are_shipped_loaded_from_the_workspace_and_not_offered_elsewhere() {
-    let env = Env::new("test -f built");
-    for n in [
-        "orchestrator",
-        "lead",
-        "single",
-        "builder",
-        "e2e-tester",
-        "ui-reviewer",
-    ] {
-        let text = std::fs::read_to_string(env.workspace().join(format!(".harness/agents/{n}.md")))
-            .unwrap();
-        assert!(text.contains("subagent: false"), "{n}");
-        assert!(text.contains("model: sonnet"), "{n}");
-        assert!(!text.to_lowercase().contains("haiku"), "{n}");
-    }
-    let team_summary = "at most 10 lines";
-    for n in ["builder", "e2e-tester", "ui-reviewer"] {
-        let text = std::fs::read_to_string(env.workspace().join(format!(".harness/agents/{n}.md")))
-            .unwrap();
-        assert!(text.contains(team_summary), "{n}");
-    }
-    // An edit is live on the next call.
-    let f = env.workspace().join(".harness/agents/builder.md");
-    let text = std::fs::read_to_string(&f).unwrap();
-    std::fs::write(
-        &f,
-        text.replace("Read the brief file", "EDITED-BUILDER Read the brief file"),
-    )
-    .unwrap();
-    env.run_ready("orchestrated");
-    env.hook(1, "touch built");
-    env.ok(&["flow", "run", "--all"]);
-    assert!(agents_of(&env.call(1))["builder"]["prompt"]
-        .as_str()
-        .unwrap()
-        .contains("EDITED-BUILDER"));
-    // Other calls do not offer the team.
-    env.ok(&["task", "add", "Plain", "--workflow", "quick"]);
-    env.ok(&["flow", "run", "3"]);
-    assert!(agents_of(&env.call(2)).get("builder").is_none());
-}
-
-#[test]
 fn a_failing_final_check_resumes_the_session_with_the_failure_then_passes() {
-    for flow in ["single", "lead", "orchestrated"] {
+    {
+        let flow = "single";
         let env = Env::new("test -f built || { echo boom-output; exit 3; }");
         env.run_ready(flow);
         env.hook(2, "touch built");
@@ -433,7 +276,7 @@ fn a_failing_final_check_resumes_the_session_with_the_failure_then_passes() {
 #[test]
 fn the_round_cap_stops_the_run_and_blocks_every_task() {
     let env = Env::new("false");
-    env.run_ready("orchestrated");
+    env.run_ready("single");
     let out = env.ok(&["flow", "run", "--all"]);
     assert_eq!(env.calls(), 3, "{out}");
     assert_eq!(env.state("0001"), "blocked");
@@ -474,163 +317,17 @@ fn tests_that_existed_before_the_run_stay_frozen_with_a_message_that_says_so() {
 }
 
 #[test]
-fn every_subagent_dispatch_shows_on_the_task_it_names() {
-    let env = Env::new("test -f built");
-    env.run_ready("orchestrated");
-    env.hook(1, "touch built");
-    env.pre(
-        1,
-        concat!(
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"Agent","input":{"description":"0002: style the page","subagent_type":"builder","prompt":"p"}}],"usage":{}}}"#,
-            "\n",
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"R1 done."}]}}"#,
-            "\n"
-        ),
-    );
-    env.ok(&["flow", "run", "--all"]);
-    let t2 = env.thread("0002");
-    assert!(
-        t2.contains("dispatched builder: 0002: style the page"),
-        "{t2}"
-    );
-    assert!(
-        t2.contains("builder returned a summary of 8 characters"),
-        "{t2}"
-    );
-    assert!(!env.thread("0001").contains("dispatched builder"));
-}
-
-fn hook_call(env: &Env, vars: &[(&str, &str)], input: &str) -> String {
-    use std::io::Write;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_harness"));
-    cmd.args(["hook", "pre_tool"])
-        .current_dir(env.workspace())
-        .env(
-            "HARNESS_TRUST_DIR",
-            std::env::var("HARNESS_TRUST_DIR").unwrap(),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (k, v) in vars {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
-}
-
-#[test]
-fn the_lean_shell_and_the_blind_tester_are_held_by_the_hook() {
-    let env = Env::new("true");
-    let lean = [("HARNESS_MAIN_BASH", "harness task list,harness task done")];
-    let bash = |cmd: &str, agent: bool| {
-        let extra = if agent {
-            r#","agent_id":"a1","agent_type":"builder""#
-        } else {
-            ""
-        };
-        format!(
-            r#"{{"tool_name":"Bash","tool_input":{{"command":{}}}{extra}}}"#,
-            serde_json::to_string(cmd).unwrap()
-        )
-    };
-    assert_eq!(
-        hook_call(&env, &lean, &bash("harness task done 1", false)),
-        ""
-    );
-    let denied = hook_call(&env, &lean, &bash("ls", false));
-    assert!(
-        denied.contains("deny") && denied.contains("harness task done"),
-        "{denied}"
-    );
-    assert!(hook_call(&env, &lean, &bash("harness task done 1; ls", false)).contains("deny"));
-    // A subagent's shell is not the orchestrator's.
-    assert_eq!(hook_call(&env, &lean, &bash("npm test", true)), "");
-
-    let blind = [
-        ("HARNESS_BLIND_ROLES", "e2e-tester"),
-        ("HARNESS_BLIND_READ", ".harness/** e2e/** package.json"),
-    ];
-    let read = |path: &str, agent: &str| {
-        format!(
-            r#"{{"tool_name":"Read","tool_input":{{"file_path":"{}/{path}"}},"agent_id":"a2","agent_type":"{agent}"}}"#,
-            env.workspace().display()
-        )
-    };
-    assert_eq!(
-        hook_call(&env, &blind, &read(".harness/brief.md", "e2e-tester")),
-        ""
-    );
-    assert_eq!(
-        hook_call(&env, &blind, &read("e2e/a.spec.ts", "e2e-tester")),
-        ""
-    );
-    let denied = hook_call(&env, &blind, &read("src/app.js", "e2e-tester"));
-    assert!(
-        denied.contains("deny") && denied.contains("src/app.js"),
-        "{denied}"
-    );
-    assert_eq!(hook_call(&env, &blind, &read("src/app.js", "builder")), "");
-}
-
-#[cfg(unix)]
-#[test]
-fn the_blind_tester_reads_the_brief_when_the_workspace_is_behind_a_symlink() {
-    let env = Env::new("true");
-    let ws = env.workspace();
-    let real = env.path("ws-real");
-    std::fs::rename(&ws, &real).unwrap();
-    std::os::unix::fs::symlink(&real, &ws).unwrap();
-    let blind = [
-        ("HARNESS_BLIND_ROLES", "e2e-tester"),
-        ("HARNESS_BLIND_READ", ".harness/** e2e/**"),
-    ];
-    let read = |root: &Path, path: &str| {
-        format!(
-            r#"{{"tool_name":"Read","tool_input":{{"file_path":"{}/{path}"}},"agent_id":"a2","agent_type":"e2e-tester"}}"#,
-            root.display()
-        )
-    };
-    for root in [&ws, &real] {
-        assert_eq!(
-            hook_call(&env, &blind, &read(root, ".harness/brief.md")),
-            ""
-        );
-        assert!(hook_call(&env, &blind, &read(root, "src/app.js")).contains("deny"));
-    }
-}
-
-#[test]
 fn no_dispatch_uses_a_model_above_the_ceiling_unless_it_is_raised() {
     let env = Env::new("test -f built");
-    env.run_ready("orchestrated");
-    for n in ["orchestrator", "builder", "e2e-tester", "ui-reviewer"] {
-        let f = env.workspace().join(format!(".harness/agents/{n}.md"));
-        let text = std::fs::read_to_string(&f).unwrap();
-        std::fs::write(&f, text.replacen("model: sonnet", "model: opus", 1)).unwrap();
-    }
+    env.run_ready("single");
+    let f = env.workspace().join(".harness/agents/single.md");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replacen("model: sonnet", "model: opus", 1)).unwrap();
     env.hook(1, "touch built");
     env.ok(&["flow", "run", "--all"]);
     let argv = env.call(1);
     assert_eq!(flag(&argv, "--model"), "claude-sonnet-9-1");
-    assert!(
-        !argv
-            .iter()
-            .any(|a| a.contains("opus") && a != flag(&argv, "--agents")),
-        "{argv:?}"
-    );
-    // The team's own model words are families Claude resolves itself: they are the ceiling too.
-    assert!(
-        !flag(&argv, "--agents").contains("opus"),
-        "{}",
-        flag(&argv, "--agents")
-    );
+    assert!(!argv.iter().any(|a| a.contains("opus")), "{argv:?}");
     // Raised on purpose, opus runs.
     let cfg = env.workspace().join(".harness/harness.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -639,7 +336,7 @@ fn no_dispatch_uses_a_model_above_the_ceiling_unless_it_is_raised() {
         text.replace("ceiling = \"sonnet\"", "ceiling = \"opus\""),
     )
     .unwrap();
-    env.ok(&["task", "add", "More", "--workflow", "orchestrated"]);
+    env.ok(&["task", "add", "More", "--workflow", "single"]);
     std::fs::remove_file(env.workspace().join("built")).unwrap();
     env.hook(2, "touch built");
     env.ok(&["flow", "run", "--all"]);
@@ -676,7 +373,7 @@ fn an_escalation_at_the_ceiling_is_refused_and_recorded_for_the_owner() {
 #[test]
 fn golden_run_prompts() {
     let env = Env::new("test -f built || { echo boom-output; exit 3; }");
-    env.run_ready("orchestrated");
+    env.run_ready("single");
     env.hook(2, "touch built");
     env.ok(&["flow", "run", "--all"]);
     let text = format!(
@@ -684,20 +381,13 @@ fn golden_run_prompts() {
         env.stdin(1),
         env.stdin(2)
     );
-    golden("orchestrate-prompts", &text);
+    golden("run-scope-prompts", &text);
 }
 
 #[test]
 fn the_prompt_mode_picks_the_system_prompt_flags_and_keeps_the_isolation() {
-    for (flow, role, tools) in [
-        ("single", "Build the whole brief yourself", None),
-        ("lead", "Your subagents only check", None),
-        (
-            "orchestrated",
-            "You hold the whole brief",
-            Some("Agent,Read,Bash"),
-        ),
-    ] {
+    {
+        let (flow, role) = ("single", "Build the whole brief yourself");
         // Own (the default): the harness prompt and the role's minimal tools.
         let env = Env::new("test -f built");
         env.write(".harness/brief.md", "BRIEF-MARKER\n");
@@ -728,17 +418,10 @@ fn the_prompt_mode_picks_the_system_prompt_flags_and_keeps_the_isolation() {
         let cc = env.call(1);
         assert!(!cc.contains(&"--system-prompt".to_string()), "{flow}");
         assert!(flag(&cc, "--append-system-prompt").contains(role), "{flow}");
-        match tools {
-            None => assert!(
-                !cc.contains(&"--tools".to_string()),
-                "{flow}: default tools"
-            ),
-            Some(t) => assert_eq!(
-                flag(&cc, "--tools"),
-                t,
-                "{flow}: the lean role keeps its own"
-            ),
-        }
+        assert!(
+            !cc.contains(&"--tools".to_string()),
+            "{flow}: default tools"
+        );
         // Isolation, sandbox settings, the deny list and the hook stay.
         assert_eq!(flag(&cc, "--setting-sources"), "");
         assert!(cc.contains(&"--strict-mcp-config".to_string()));

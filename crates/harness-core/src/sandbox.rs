@@ -1,6 +1,6 @@
 //! Claude Code's built-in sandbox (bubblewrap on Linux and WSL2, Seatbelt on macOS): what the
 //! harness asks of it, and whether it can run on this machine. The sandbox is what makes the
-//! `open` command policy safe: commands may write only in the workspace and its scratch folder,
+//! open command permissions safe: commands may write only in the workspace and its scratch folder,
 //! and reach only the listed network domains.
 //!
 //! Setting names verified against claude 2.1.333 (see DESIGN.md, "Sandbox").
@@ -46,7 +46,7 @@ pub struct Facts {
 }
 
 /// The one sentence a person is given when commands run without a sandbox, with what to do.
-const ADVICE: &str = "Turn on the narrow command policy, or use WSL2.";
+const ADVICE: &str = "Use WSL2.";
 
 /// Decide from the facts.
 pub fn judge(f: &Facts) -> Availability {
@@ -122,18 +122,15 @@ pub fn detect() -> Availability {
 }
 
 /// The warning to show next to the status: the sandbox is off or cannot run while commands run
-/// freely (`open` policy). `None` when nothing needs saying.
-pub fn warning(cfg: &SandboxConfig, avail: &Availability, open_policy: bool) -> Option<String> {
-    (open_policy && !(cfg.enabled && avail.is_active())).then(|| NO_SANDBOX.to_string())
+/// freely. `None` when nothing needs saying.
+pub fn warning(cfg: &SandboxConfig, avail: &Availability) -> Option<String> {
+    (!(cfg.enabled && avail.is_active())).then(|| NO_SANDBOX.to_string())
 }
 
 /// What `harness doctor` prints.
-pub fn doctor_line(cfg: &SandboxConfig, avail: &Availability, open_policy: bool) -> String {
+pub fn doctor_line(cfg: &SandboxConfig, avail: &Availability) -> String {
     match (cfg.enabled, avail) {
-        (false, _) if open_policy => {
-            "sandbox: off. Commands run without a sandbox. Turn it on in Settings, or use the narrow command policy.".into()
-        }
-        (false, _) => "sandbox: off (the narrow command policy is on)".into(),
+        (false, _) => "sandbox: off. Commands run without a sandbox. Turn it on in Settings.".into(),
         (true, Availability::Active { all_unix_sockets: false }) => {
             "sandbox: active (files limited to the project, network limited to listed sites)".into()
         }
@@ -280,7 +277,7 @@ impl Plan {
     }
 
     /// The `sandbox` object of Claude's `--settings` JSON. Bash is not auto-allowed: the command
-    /// policy (open or narrow) alone says what may run; the sandbox says what it can touch. A
+    /// policy alone says what may run; the sandbox says what it can touch. A
     /// command cannot ask to leave the sandbox.
     pub fn settings(&self) -> Value {
         let mut network = json!({"allowedDomains": self.domains});
@@ -387,10 +384,7 @@ mod tests {
                 why.starts_with("Commands run without a sandbox here"),
                 "{why}"
             );
-            assert!(
-                why.ends_with("Turn on the narrow command policy, or use WSL2."),
-                "{why}"
-            );
+            assert!(why.ends_with("Use WSL2."), "{why}");
         }
     }
 
@@ -403,25 +397,22 @@ mod tests {
         };
         let active = judge(&facts());
         let gone = Availability::Unavailable("x".into());
-        assert_eq!(warning(&on, &active, true), None);
-        assert_eq!(warning(&off, &active, true).as_deref(), Some("No sandbox"));
-        assert_eq!(warning(&on, &gone, true).as_deref(), Some("No sandbox"));
-        assert_eq!(warning(&off, &gone, false), None);
-        assert_eq!(warning(&on, &gone, false), None);
+        assert_eq!(warning(&on, &active), None);
+        assert_eq!(warning(&off, &active).as_deref(), Some("No sandbox"));
+        assert_eq!(warning(&on, &gone).as_deref(), Some("No sandbox"));
     }
 
     #[test]
     fn doctor_says_what_is_going_on() {
         let on = SandboxConfig::default();
         let gone = Availability::Unavailable("Commands run without a sandbox here.".into());
-        assert!(doctor_line(&on, &judge(&facts()), true).starts_with("sandbox: active"));
-        assert!(doctor_line(&on, &gone, true).starts_with("sandbox: not available."));
+        assert!(doctor_line(&on, &judge(&facts())).starts_with("sandbox: active"));
+        assert!(doctor_line(&on, &gone).starts_with("sandbox: not available."));
         let off = SandboxConfig {
             enabled: false,
             ..on
         };
-        assert!(doctor_line(&off, &gone, true).contains("Commands run without a sandbox"));
-        assert!(doctor_line(&off, &gone, false).contains("narrow"));
+        assert!(doctor_line(&off, &gone).contains("Commands run without a sandbox"));
     }
 
     #[test]

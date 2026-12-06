@@ -634,18 +634,6 @@ impl Run<'_> {
                 .map(|c| format!("Bash({c}:*)"))
                 .collect();
             let run = st.scope == Scope::Run;
-            let team = if run {
-                crate::orchestrate::team(&self.agents, agent)
-            } else {
-                Vec::new()
-            };
-            if run {
-                extra_allow.extend(crate::orchestrate::team_allow(
-                    self.ws,
-                    &self.setup.config,
-                    &team,
-                ));
-            }
             if self.group.is_some() {
                 extra_allow.extend(
                     ["harness task add", "harness task move", "harness design"]
@@ -668,7 +656,7 @@ impl Run<'_> {
                     self.prompt(st, feedback, attempt)
                 },
                 extra_allow,
-                subagents: run.then(|| team.clone()),
+                no_subagents: run,
                 run_tasks: self.run_tasks.iter().map(|t| t.id).collect(),
                 agent: Some(agent.clone()),
                 model: model.clone(),
@@ -678,17 +666,6 @@ impl Run<'_> {
                     state: Some(st.id.clone()),
                     agent: Some(agent.name.clone()),
                     escalated_from,
-                    main_bash: crate::orchestrate::main_bash(agent),
-                    blind_roles: team
-                        .iter()
-                        .filter(|a| a.blind)
-                        .map(|a| a.name.clone())
-                        .collect(),
-                    blind_read: if team.iter().any(|a| a.blind) {
-                        crate::orchestrate::blind_globs(&self.setup.config)
-                    } else {
-                        Vec::new()
-                    },
                     ..Meta::default()
                 },
                 task_tools: scope.tools,

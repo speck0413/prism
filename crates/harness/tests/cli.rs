@@ -2257,11 +2257,9 @@ fn extension_tools_are_added_to_the_mcp_config_without_touching_mcp_json() {
 fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     let env = Env::new();
     env.init_plain();
-    set_policy(&env, "narrow"); // the open default carries the workspace hook
-    set_sandbox(&env, false); // and the sandbox default carries its own settings
+    set_sandbox(&env, false); // the sandbox default carries its own settings
     env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--mcp-config".to_string()));
-    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
     write_ext(
         &env,
         "t.js",
@@ -2269,7 +2267,6 @@ fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     );
     env.ok(&["ask", "hi"]);
     assert!(env.argv().contains(&"--mcp-config".to_string()));
-    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
 }
 
 #[test]
@@ -3792,15 +3789,17 @@ fn compact_env() -> Env {
     env
 }
 
-/// `compact_env` with `[compaction] default = "auto"` (the stale calibration, still available).
-fn auto_compact_env() -> Env {
-    let env = compact_env();
-    append_config(&env, "[compaction]\ndefault = \"auto\"");
-    env
-}
-
 fn compaction_env_of(env: &Env) -> String {
     env.read("t/env").trim().to_string()
+}
+
+#[test]
+fn the_removed_auto_mode_reads_as_off() {
+    let env = compact_env();
+    append_config(&env, "[compaction]\ndefault = \"auto\"");
+    env.ok(&["ask", "--model", "haiku", "hi"]);
+    assert_eq!(compaction_env_of(&env), "window= off=");
+    assert!(!env.ok(&["doctor"]).contains("stale"));
 }
 
 #[test]
@@ -3838,57 +3837,6 @@ fn an_explicit_default_window_is_passed_through() {
 }
 
 #[test]
-fn doctor_flags_auto_compaction_as_stale_only_when_configured() {
-    let env = compact_env();
-    assert!(!env.ok(&["doctor"]).contains("calibration is stale"));
-    let env = auto_compact_env();
-    let doctor = env.ok(&["doctor"]);
-    assert!(
-        doctor.contains("auto compaction calibration is stale"),
-        "{doctor}"
-    );
-}
-
-#[test]
-fn compaction_auto_follows_the_price_tier_scaled_by_the_probe_ratio() {
-    let env = auto_compact_env();
-    // Tier 100000 minus the 15 % margin is 85000; uncalibrated, scaled by 40000/65000.
-    env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=52307 off=");
-    // A model with no price tier compacts at default_window (200000), scaled the same way.
-    env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=123076 off=");
-}
-
-#[test]
-fn compaction_auto_uses_the_calibration_and_the_margin_is_configurable() {
-    let env = auto_compact_env();
-    let dir = env.path("cache/harness");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("compaction-calibration.jsonl"),
-        concat!(
-            "{\"model\":\"claude-haiku-9-1\",\"setting\":60000,\"observed_pre_tokens\":80000}\n",
-            "{\"model\":\"claude-haiku-9-1\",\"setting\":70000,\"observed_pre_tokens\":90000}\n",
-            "{\"model\":\"claude-sonnet-9-1\",\"setting\":10000,\"observed_pre_tokens\":1}\n"
-        ),
-    )
-    .unwrap();
-    std::fs::write(env.path("t/pre"), "none").unwrap();
-    // Target 85000: the largest setting whose observed trigger is at most that is 60000.
-    env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=60000 off=");
-    // A larger margin lowers the target to 70000, below every observed trigger of 70000's point.
-    append_config(&env, "[compaction]\ntier_margin = 0.3");
-    env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(
-        compaction_env_of(&env),
-        "window=52500 off=",
-        "no point at or below 70000: scale the target by the best observed ratio (60000/80000)"
-    );
-}
-
-#[test]
 fn a_compact_boundary_is_recorded_counted_and_calibrates() {
     let env = compact_env();
     append_config(&env, "[compaction.haiku]\nwindow = 40000");
@@ -3912,18 +3860,11 @@ fn a_compact_boundary_is_recorded_counted_and_calibrates() {
 
 #[test]
 fn models_and_doctor_show_the_effective_compaction_and_its_source() {
-    let env = auto_compact_env();
+    let env = compact_env();
     let models = env.ok(&["models"]);
     let haiku = models.lines().find(|l| l.starts_with("haiku")).unwrap();
     assert!(
-        haiku.contains("compaction: 52307")
-            && haiku.contains("tier 100000 - 15%")
-            && haiku.contains("uncalibrated"),
-        "{models}"
-    );
-    let sonnet = models.lines().find(|l| l.starts_with("sonnet")).unwrap();
-    assert!(
-        sonnet.contains("compaction: 123076") && sonnet.contains("default_window 200000"),
+        haiku.contains("compaction: default") && haiku.contains("off, the CLI's own window"),
         "{models}"
     );
     append_config(&env, "[compaction.haiku]\nwindow = 90000");
@@ -3943,65 +3884,6 @@ fn models_and_doctor_show_the_effective_compaction_and_its_source() {
         doctor.contains("compaction override: agent tdd-red = 30000"),
         "{doctor}"
     );
-}
-
-fn canary_report(env: &Env, model: &str, rows: &[(u64, usize, usize)]) {
-    // (size, tries_run, passed); the saved shape of `harness canary`.
-    let rows: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|(size, run, passed)| {
-            serde_json::json!({"size": size, "actual": size, "tries_run": run, "george": passed,
-                "very": passed, "codename": passed, "passed": passed})
-        })
-        .collect();
-    let dir = env.path("cache/harness/canary");
-    std::fs::create_dir_all(&dir).unwrap();
-    let report = serde_json::json!({"model": model, "ts": "t", "step": 25000, "tries": 1,
-        "max": 400000, "rows": rows});
-    std::fs::write(dir.join(format!("{model}.json")), report.to_string()).unwrap();
-}
-
-#[test]
-fn a_measured_canary_failure_lowers_auto_below_the_default_window() {
-    let env = auto_compact_env();
-    // Passes at 50000 and 77000, fails at 100000: the largest pass below it, rounded down to
-    // the 25000 step, is 75000, which is under the 200000 default.
-    canary_report(
-        &env,
-        "claude-sonnet-9-1",
-        &[(50_000, 1, 1), (77_000, 1, 1), (100_000, 1, 0)],
-    );
-    env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=46153 off=");
-    let models = env.ok(&["models"]);
-    let sonnet = models.lines().find(|l| l.starts_with("sonnet")).unwrap();
-    assert!(
-        sonnet.contains("canary") && sonnet.contains("75000"),
-        "{models}"
-    );
-}
-
-#[test]
-fn a_canary_failure_above_the_default_window_changes_nothing() {
-    let env = auto_compact_env();
-    canary_report(
-        &env,
-        "claude-sonnet-9-1",
-        &[(300_000, 1, 1), (400_000, 1, 0)],
-    );
-    env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=123076 off=");
-}
-
-#[test]
-fn default_window_is_configurable_and_a_family_entry_beats_it() {
-    let env = auto_compact_env();
-    append_config(&env, "[compaction]\ndefault_window = 100000");
-    env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=61538 off=");
-    append_config(&env, "[compaction.sonnet]\nwindow = 33000");
-    env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=33000 off=");
 }
 
 fn put_frontmatter(path: &Path, line: &str) {
@@ -4165,7 +4047,7 @@ fn context_measures_the_call_profile_the_session_last_used_or_the_one_asked_for(
 #[test]
 fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     let env = ctx_env();
-    append_config(&env, "[compaction]\ndefault = \"auto\"");
+    append_config(&env, "[compaction.haiku]\nwindow = 40000");
     std::fs::write(env.path("t/overhead"), "4000").unwrap();
     ctx_session(&env, "ctx1", 6000, &[]);
     let v = ctx_json(&env, &[]);
@@ -4194,14 +4076,14 @@ fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     assert!(part("system_prompt") > 0);
     // The server in the stream is not in mcp.json, so its tools cannot be listed.
     assert!(category(&v, "mcp_tools")["tokens"].is_null());
-    // Haiku has a price tier: 100000 minus 15 % is 85000, 115000 below the window.
-    assert_eq!(v["auto_compact"]["setting"], "52307");
-    assert_eq!(v["auto_compact"]["trigger"], 85000);
-    assert_eq!(v["auto_compact"]["buffer"], 115000);
+    // An explicit window of 40000 is expected to fire at 65000, 135000 below the limit.
+    assert_eq!(v["auto_compact"]["setting"], "40000");
+    assert_eq!(v["auto_compact"]["trigger"], 65000);
+    assert_eq!(v["auto_compact"]["buffer"], 135000);
     assert!(v["auto_compact"]["source"]
         .as_str()
         .unwrap()
-        .contains("tier 100000"));
+        .contains("[compaction.haiku]"));
     assert!(v["last_compaction"].is_null());
 
     let text = env.ok(&["context"]);
@@ -8144,7 +8026,6 @@ fn tools_prints_a_roles_effective_rules_without_running_claude() {
     )
     .unwrap();
     set_allow(&env, "[\"Bash(ls:*)\"]");
-    set_policy(&env, "narrow");
     let planner = env.ok(&["tools", "planner"]);
     let allow = rules(&planner, "allow");
     for want in [
@@ -8182,7 +8063,7 @@ fn tools_prints_a_roles_effective_rules_without_running_claude() {
         "{imp}"
     );
     for r in &allow {
-        assert!(r != "Bash(*)" && r != "Bash(harness:*)", "{r}");
+        assert!(r != "Bash(harness:*)", "{r}");
     }
     assert!(imp.contains("tools Read,Edit,Write,Bash"), "{imp}");
     let red = env.ok(&["tools", "red-team"]);
@@ -8241,18 +8122,8 @@ fn set_sandbox(env: &Env, on: bool) {
     .unwrap();
 }
 
-fn set_policy(env: &Env, policy: &str) {
-    let cfg = env.workspace().join(".harness/harness.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(
-        &cfg,
-        text.replacen("policy = \"open\"", &format!("policy = \"{policy}\""), 1),
-    )
-    .unwrap();
-}
-
 #[test]
-fn the_open_policy_lets_building_roles_run_anything_but_the_deny_list() {
+fn building_roles_run_anything_but_the_deny_list() {
     let env = Env::new();
     env.init_plain();
     // A narrow user allowlist does not cancel the open default: only a deny does.
@@ -8285,13 +8156,8 @@ fn the_open_policy_lets_building_roles_run_anything_but_the_deny_list() {
             "{out}"
         );
     }
-    // `narrow` turns it all back to the allow list plus each role's own commands.
-    set_policy(&env, "narrow");
+    // The user's own allow list and each role's own commands stay in the list.
     let out = env.ok(&["tools", "implementer"]);
-    assert!(
-        !rules(&out, "allow").contains(&"Bash(*)".to_string()),
-        "{out}"
-    );
     assert!(
         rules(&out, "allow").contains(&"Bash(harness ui-check:*)".to_string()),
         "{out}"
@@ -8312,12 +8178,6 @@ fn a_flow_call_of_a_building_role_really_carries_the_open_rule_and_the_denies() 
     assert!(argv.contains(&"Bash(*)".to_string()), "{argv:?}");
     let at = argv.iter().position(|a| a == "--disallowedTools").unwrap();
     assert!(argv[at..].contains(&"Bash(sudo:*)".to_string()), "{argv:?}");
-    set_policy(&env, "narrow");
-    let env2 = Env::flow("test -f built");
-    set_policy(&env2, "narrow");
-    env2.ok(&["task", "add", "Login"]);
-    env2.ok(&["flow", "run", "1"]);
-    assert!(!env2.call(1).contains(&"Bash(*)".to_string()));
 }
 
 #[test]
@@ -8344,26 +8204,20 @@ fn the_pre_tool_hook_keeps_shell_writes_inside_the_workspace() {
             "{cmd}: {out}"
         );
     }
-    // Calls of an open policy carry the hook; a narrow one without extensions does not.
-    env.ok(&["ask", "hi"]);
-    assert!(env.argv().contains(&"--settings".to_string()));
-    set_policy(&env, "narrow");
+    // Every owned call carries the hook and, by default, the sandbox.
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
     let settings: serde_json::Value =
         serde_json::from_str(&argv[argv.iter().position(|a| a == "--settings").unwrap() + 1])
             .unwrap();
-    assert!(
-        settings["hooks"].get("PreToolUse").is_none(),
-        "narrow carries no pre-tool hook: {settings}"
-    );
+    assert!(settings["hooks"].get("PreToolUse").is_some(), "{settings}");
     assert_eq!(
         settings["sandbox"]["enabled"], true,
         "the sandbox is the default: {settings}"
     );
     set_sandbox(&env, false);
     env.ok(&["ask", "hi"]);
-    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
+    assert!(arg_after(&env.argv(), "--settings").contains("PreToolUse"));
 }
 
 #[test]
@@ -8734,7 +8588,4 @@ fn doctor_reports_the_sandbox_and_warns_when_commands_run_freely_without_one() {
     std::fs::write(&cfg, text.replacen("enabled = true", "enabled = false", 1)).unwrap();
     let off = line(&env.ok(&["doctor"]));
     assert!(off.contains("Commands run without a sandbox"), "{off}");
-    set_policy(&env, "narrow");
-    let narrow = line(&env.ok(&["doctor"]));
-    assert!(narrow.contains("narrow"), "{narrow}");
 }

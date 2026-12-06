@@ -101,8 +101,6 @@ price_ratio = 4.0
 
 [compaction]                     # see Compaction
 default = "off"
-tier_margin = 0.15
-default_window = 200000          # what "auto" compacts at without a price tier or a lower canary result
 
 [guard]                          # see Guard; 0 turns a rule off
 max_budget_usd_per_call = 5.0
@@ -282,39 +280,24 @@ dispatch when the workspace uses something the backend lacks. `jsonl-adapter` is
 ("not implemented yet"). Details: `docs/BACKENDS.md`.
 
 ## Compaction
-Claude auto-compacts when the context nears its window. `[compaction]` sets that per model, so a
-model whose price steps up at a context size (or whose instructions slip past one, see Canary) stays
-below it.
+Claude auto-compacts when the context nears its window. `[compaction]` sets that per model: by
+default nothing (the CLI's own window), or an explicit token count.
 ```toml
 [compaction]
-default = "off"         # "off" (the CLI's own window, like stock) | <tokens> | "auto" (stale)
-tier_margin = 0.15      # "auto" targets the context price tier minus this fraction
-default_window = 200000 # "auto" without a price tier (or a lower canary result) compacts here
+default = "off"         # "off" (the CLI's own window, like stock) | <tokens>
 
 [compaction.haiku]      # a family word or a pinned model id
-window = 90000          # <tokens> | "auto" | "off"
+window = 90000          # <tokens> | "off"
 ```
 - **off** (the default): the harness sets no window variable, so the CLI uses its own default,
   exactly like stock Claude Code. An explicit `<tokens>` window, per model or per task, still applies.
-- **auto** (KNOWN STALE: its calibration, the 40000/65000 probe ratio, was measured on an older CLI;
-  it gave Sonnet a window of 123076 and real runs compacted at 89-107k where stock never compacted,
-  and `choose` reinforces its own settings; `doctor` says so. Prefer off or an explicit window.
-  Recalibrating or removing it is the owner's call): the target is, in order:
-  1. the resolved model's catalogue context price tier (`tiers: [{..., tier: {type: "context",
-     size}}]`, kept by the catalogue parser as `Model.context_tier`) times `1 - tier_margin`: Haiku's
-     rule, unchanged;
-  2. with no tier, `default_window` (200000 tokens): it keeps the context clean and the per-turn cost
-     bounded, and the number is never the CLI's own default;
-  3. then, if a canary result is in the user cache (`<cache>/canary/<model-id>.json`) with a measured
-     first failure, the largest all-pass size below that failure, rounded down to the result's step,
-     when that is lower than (1) or (2). A failure with no all-pass size below it, or one above the
-     target, changes nothing. (Applying it to a tier target too is a choice: the canary is a measured
-     fact about this model, the tier only a price.)
-  The target then goes through Calibration below to become the setting.
-- **Overrides**, highest precedence first: a task's frontmatter `compaction: <tokens|auto|off>`,
+- The removed `auto` mode (a target from the model's context price tier, `default_window` and the
+  canary, then calibrated) is gone; an old `"auto"` value reads as `off`, and the old `tier_margin` and
+  `default_window` keys are ignored.
+- **Overrides**, highest precedence first: a task's frontmatter `compaction: <tokens|off>`,
   then the agent's frontmatter `compaction:` (workflow roles and the council; the task's beats the
-  agent's), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. A task
-  or agent value of `auto` runs the auto rule above. An invalid value is an error before the call
+  agent's), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. An
+  invalid value is an error before the call
   (never a guess). Interactive `ask` and `chat` have no task or agent, so only the config applies.
 - **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
   environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
@@ -323,10 +306,9 @@ window = 90000          # <tokens> | "auto" | "off"
   binary but unverified** against a real run).
 - **Calibration.** The real trigger is higher than the setting (a window of 40000 compacted at
   65000 tokens). Every `compact_boundary` event with trigger `auto` appends `{model, setting,
-  observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. For a target T, "auto"
-  picks the largest setting whose observed trigger is at most T; with points but none that low it
-  scales T by the best observed ratio (setting / trigger); with none it scales T by 40000/65000 and
-  says "uncalibrated".
+  observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. The expected trigger of an
+  explicit window is its observed point, else the window scaled by the best observed ratio (setting /
+  trigger), else by 65000/40000; `harness context` shows it.
 - **Events.** `system/status` becomes `Event::Status { status }` (`compacting`, then cleared) and
   `system/compact_boundary` becomes `Event::Compacted { pre_tokens, post_tokens, duration_ms,
   trigger }`. Dispatch records carry `compactions` (omitted when 0); `harness stats` has a
@@ -334,9 +316,7 @@ window = 90000          # <tokens> | "auto" | "off"
 - **Visibility.** `harness models` appends `compaction: <setting> (<source>)` to each family row and
   `harness doctor` prints it for the configured model, followed by one `compaction override: agent
   <name> = <value>` line per agent file that sets one. The source says `config [compaction.haiku]`,
-  `task 0003 frontmatter`, `agent tdd-red frontmatter`, `config [compaction] default`, or for
-  "auto" the arithmetic: `tier 100000 - 15% = 85000` or `default_window 200000 (no context price
-  tier)` or `canary: every session passed up to N, then one failed`, and whether it was calibrated.
+  `task 0003 frontmatter`, `agent tdd-red frontmatter`, or `config [compaction] default`.
 
 ## Context panel
 `harness context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
@@ -347,8 +327,8 @@ transcript). `--json` prints `Breakdown` serialized; the keys below are stable a
 {
  "session_id": "...", "model": "claude-haiku-9-1", "limit": 200000,
  "total":   {"tokens": 6000, "limit": 200000, "percent": 3.0, "exact": true},
- "auto_compact": {"setting": "52307" | "off" | "default", "window": 52307, "trigger": 85000,
-                  "buffer": 115000, "source": "auto: tier 100000 - 15% = 85000, ..."},
+ "auto_compact": {"setting": "40000" | "off" | "default", "window": 40000, "trigger": 65000,
+                  "buffer": 135000, "source": "config [compaction.haiku]"},
  "categories": [{"key": "messages", "label": "Messages", "tokens": 2001, "percent": 1.0, "exact": false}, ...],
  "overhead": {"tokens": 3999, "measured": true, "cached": true, "cli_version": "2.1.333", "probe_model": "..."},
  "last_compaction": {"ts": "...", "pre_tokens": 150000, "post_tokens": 9000, "trigger": "auto"} | null,
@@ -429,7 +409,7 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
 - **Accepting.** `harness canary --accept <model>` writes the saved recommendation to
   `[compaction.<model>] window = N` in harness.toml (the model as given: a family or a pinned id),
   replacing an existing `window`. Nothing else ever writes it. Without accepting, a saved result
-  that measured a first failure still lowers "auto" (see Compaction).
+  changes nothing.
 - **Hard mode** (`--hard`; the easy canary was passed by every model up to 800k). Same search,
   budget and output, but: the system prompt is the harness's normal minimal one (no rules); turn 1
   is a normal task (read `corpus/0000.txt`) that gives the codename; turn 2 gives the rules
@@ -790,41 +770,23 @@ exactly as before.
   `[tools] tools = [...]` set to the task's list it reports the system-prompt-plus-tool-definition
   size (its cache key includes the tool set); compare it with the default list.
 
-## Run-scope workflows: single, lead, orchestrated
+## Run-scope workflow: single
 
-Three A/B variants for the structural UX gap (a task split loses the brief's hard requirements and nobody
-owns the whole experience). Each is a workflow with one state of `scope = "run"`: one long Sonnet session works
-through every open task of the workflow, then the harness judges it in code. Select one with `--flow` or
-`[flow] tier`. No red step; end-to-end tests only.
-
-| flow | planner | main session | subagents |
-|---|---|---|---|
-| `single` | none: `harness plan` makes one task from the request | `single` builds everything | none |
-| `lead` | none: the lead lists requirement IDs R1.. itself | `lead` builds everything | `e2e-tester`, `ui-reviewer` (check only) |
-| `orchestrated` | the planner, as usual | `orchestrator`: Agent, Read and `harness task` only | `builder`, `e2e-tester`, `ui-reviewer` |
+The `single` workflow answers a structural UX gap (a task split loses the brief's hard requirements and
+nobody owns the whole experience). It is one state of `scope = "run"`: one long Sonnet session works
+through every open task of the workflow, then the harness judges it in code. Select it with `--flow` or
+`[flow] tier`. No red step; end-to-end tests only. `harness plan` makes one task from the request and no
+planner runs; the `single` agent builds everything and has no subagents. (The `lead` and `orchestrated`
+variants, with a team of subagents, a lean shell and a blind tester, were tried and removed; they are in
+git history, tag `pre-prune-2026-12-06`.)
 
 - **Brief.** `harness plan` saves the request to `.harness/brief.md`. Every run prompt (`prompts/orchestrate.md`)
-  carries it verbatim and names the path; later rounds resume the session and send only the failure. Subagents
-  are told the path plus requirement IDs, never a paraphrase alone (a line in the agent files).
+  carries it verbatim and names the path; later rounds resume the session and send only the failure. 
 - **Gates in code.** The state's `check` (e2e) and `ui_check` run after the session; on failure the harness resumes
   the same session (`--resume`) with the failure, up to `max_attempts` rounds, then blocks every task of the run.
   Runaway guard, budget, sandbox, open policy and deny list apply as to any call.
 - **Frozen tests.** Before the session starts the files matching `test_glob` are hashed; a round that edits or
   deletes one of those is sent back before the gates run. Tests the session wrote itself during the run stay editable.
-- **Team.** A role's `team:` frontmatter lists the subagents it may spawn; the call's `--agents` holds exactly
-  those, built-in types are denied (`Agent(<type>)`), and shipped team files are `subagent: false` so no other
-  call sees them. `max_turns:` becomes `maxTurns`. No parallel edits and no Haiku are template lines, and the
-  team's models are held to the ceiling in code.
-- **Lean shell** (`lean: true`, the orchestrator). Only Agent, Read and Bash are available, and the pre-tool hook
-  denies the main thread's Bash unless it is a `harness ...` command from the role's `allow:` (no separators,
-  redirects or substitution). Claude Code puts `agent_id`/`agent_type` on a subagent's hook calls, so the
-  subagents' shells keep the session's allow list. Verified on claude 2.1.333.
-- **Blind tester** (`blind: true`, the e2e-tester). The hook allows its Read only of `.harness/**`, the
-  `test_glob` files and run files (`package.json`, configs, README); Glob and Grep are denied. Its shell is limited
-  by a template line only: Bash cannot be path-scoped.
-- **Board.** The dispatch tracker turns the stream's `Agent` tool_use (its `description`, led by a task id) and its
-  tool_result into thread entries on that task (`dispatched builder: ...`, `returned a summary of N characters`).
-  `harness task done <id>` lets the orchestrator close tasks as it goes.
 - **Ceiling.** `[auto] ceiling` defaults to `sonnet`: no call, role, subagent or escalation uses a family above it
   (price ranked from the catalogue). An escalation at the ceiling is refused and recorded as an error in the
   thread. Opus is opt-in by raising the ceiling; the council keeps its own models.
@@ -833,8 +795,7 @@ through every open task of the workflow, then the harness judges it in code. Sel
 
 `[prompt] mode = "own"` (default) runs workflow calls under the harness's pi-style `--system-prompt` and the
 role's minimal `--tools`. `"claude-code"` passes no `--system-prompt` and no `--tools` (Claude Code's own prompt
-and default tools); the role text goes to `--append-system-prompt`. A `lean` role (the orchestrator) keeps its own
-tool set. Isolation (`--setting-sources ""`, `--strict-mcp-config`, no slash commands), the sandbox settings, the
+and default tools); the role text goes to `--append-system-prompt`. Isolation (`--setting-sources ""`, `--strict-mcp-config`, no slash commands), the sandbox settings, the
 deny list, `--disallowedTools` and the pre-tool hook (writeguard) are unchanged. It applies to calls made through
 the flow runner and the planner, not to chat or `ask`. `[gates] enabled = false` makes a run-scope flow run its
 session once with no e2e or ui check and no resume rounds. Flag names verified against `claude --help` (2.1.333).
@@ -1241,23 +1202,22 @@ every tool call (see Trust boundary). An extension loads only after `harness ext
 ## Permissions: open by default, a short deny list
 
 Agents do what they do best, so inside the workspace they are not blocked from everyday work.
-`[permissions] policy` has two values:
-
-- `open` (default): the roles that build and test (`tdd-red`, `implementer`, `red-team`,
-  `milestone-red-team`) may run any command, chains, redirects, heredocs and `cd` included
-  (`Bash(*)`), except what `[permissions] deny` lists. The permission mode stays `acceptEdits`;
-  `bypassPermissions` is never used. The planner and calls with no role keep the narrow set.
-- `narrow`: only the user's `allow` list plus each role's own commands.
+The roles that build and test (`tdd-red`, `implementer`, `red-team`, `milestone-red-team`, `single`)
+may run any command, chains, redirects, heredocs and `cd` included (`Bash(*)`), except what
+`[permissions] deny` lists. The permission mode stays `acceptEdits`; `bypassPermissions` is never
+used. The planner and calls with no role keep the narrow set: the user's `allow` list plus each
+role's own commands. (The old `[permissions] policy = "narrow"` switch is removed; a `policy` line
+in `harness.toml` is ignored.)
 
 A role's own commands live in its agent file: `allow: harness design, harness ui-check, project,
-open` (comma separated; `open` asks for the open policy; `project` expands to the project's own
+open` (comma separated; `open` asks for `Bash(*)`; `project` expands to the project's own
 build, test and run commands, found from `[checks]`, `package.json`, `pyproject.toml`, `go.mod`,
 `Makefile` and `Cargo.toml`, never a fixed list). Every call also gets the harness's read-only
 commands (`ctx load|list`, `task list|show`, `--help`). A file without `allow:` gets the shipped
 profile of the same name; an empty `allow:` gets none. `harness tools [role]` prints the
 effective `tools`, `allow` and `deny` lines without starting anything.
 
-A user's narrow `allow` list never cancels the open default (rules only add). Only a deny does,
+A user's narrow `allow` list never cancels `Bash(*)` (rules only add). Only a deny does,
 and the deny list beats every allow. The default deny list, each item with its reason:
 
 | rule | why |
@@ -1270,19 +1230,18 @@ and the deny list beats every allow. The default deny list, each item with its r
 
 Writes outside the workspace are not a rule but code: with `Bash(*)` Claude Code's own path
 check no longer applies, so the pre-tool hook (`harness hook pre_tool`, installed for every
-call under `open`) runs `writeguard` on each Bash command and refuses redirects, `tee`, `rm`,
+call) runs `writeguard` on each Bash command and refuses redirects, `tee`, `rm`,
 `mkdir`, `touch` and the target of `cp`/`mv`/`ln` that resolve outside the workspace. It reads
 command text, so a path built from a variable is not resolved: it guards against mistakes, not
-a hostile agent. The harness's own gates are unchanged and independent of the policy: the
+a hostile agent. The harness's own gates are unchanged and independent of the permissions: the
 frozen-test hashes, the gate files, the runaway guard and the budget limit.
 
-### Sandbox: what makes `open` safe
+### Sandbox: what makes the open permissions safe
 
 `[sandbox] enabled = true` (default) passes Claude Code's own sandbox (bubblewrap and socat on
 Linux and WSL2, Seatbelt on macOS) to every owned call in `--settings`. Setting names, checked
 against claude 2.1.333: `sandbox.enabled`, `sandbox.failIfUnavailable`,
-`sandbox.autoAllowBashIfSandboxed` (sent as false: the policy alone says what may run, so
-`narrow` stays narrow), `sandbox.allowUnsandboxedCommands` (sent as false: a command cannot ask to
+`sandbox.autoAllowBashIfSandboxed` (sent as false: the permission rules alone say what may run), `sandbox.allowUnsandboxedCommands` (sent as false: a command cannot ask to
 leave), `sandbox.filesystem.allowWrite|denyWrite` (absolute or `~/` paths; deny beats allow),
 `sandbox.network.allowedDomains` (an unlisted domain is refused with no prompt, headless too) and
 `sandbox.network.allowAllUnixSockets`.
@@ -1296,9 +1255,9 @@ Availability is probed once per process (`sandbox::detect`): not on native Windo
 bwrap and socat, not when the system blocks bwrap. Where the system forbids the nested user
 namespace Claude's socket filter needs (Ubuntu's AppArmor), every command fails with an
 `apply-seccomp` error, so the harness sets `allowAllUnixSockets`; files and network stay isolated.
-`harness doctor` says which case applies; while the policy is open and there is no working
-sandbox, both front ends show a "No sandbox" chip. Settings has a Safety group for the sandbox and
-the policy (`sandbox` and `permissions.policy` over `settings.set`, so remote works too).
+`harness doctor` says which case applies; while there is no working
+sandbox, both front ends show a "No sandbox" chip. Settings has a Safety group for the sandbox
+(`sandbox` over `settings.set`, so remote works too).
 
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge

@@ -169,15 +169,6 @@ pub fn doctor() -> Result<()> {
             .describe(),
         req.spec.model
     );
-    {
-        use harness_core::compaction::Window;
-        let c = &setup.config.compaction;
-        if c.default == Window::Auto || c.models.values().any(|e| e.window == Window::Auto) {
-            println!(
-                "note: auto compaction calibration is stale (measured on an older CLI); prefer off or an explicit window"
-            );
-        }
-    }
     for agent in agents::list(&ws)? {
         if let Some(c) = &agent.compaction {
             println!(
@@ -201,11 +192,7 @@ pub fn doctor() -> Result<()> {
     println!("allow: {}", req.spec.allow.join(" "));
     println!(
         "{}",
-        harness_core::sandbox::doctor_line(
-            &setup.config.sandbox,
-            &harness_core::sandbox::detect(),
-            setup.config.permissions.is_open()
-        )
+        harness_core::sandbox::doctor_line(&setup.config.sandbox, &harness_core::sandbox::detect(),)
     );
     for line in backend.doctor(&req) {
         println!("{line}");

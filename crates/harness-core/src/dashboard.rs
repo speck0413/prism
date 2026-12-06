@@ -298,10 +298,7 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         .sum::<f64>()
         // An empty f64 sum is -0.0, which prints as "$-0.00"; adding 0.0 makes it +0.0.
         + 0.0;
-    let window = crate::config::Config::load(&ws)
-        .map(|c| c.compaction.default_window)
-        .unwrap_or(0)
-        .max(1);
+    let window = crate::compaction::DEFAULT_WINDOW;
     s.context_pct = records
         .iter()
         .rev()

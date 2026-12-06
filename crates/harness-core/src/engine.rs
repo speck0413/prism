@@ -95,11 +95,6 @@ pub struct Meta {
     pub mcp: Vec<String>,
     /// The task lists tools, skills or servers: loads outside its lists are logged `unlisted`.
     pub scoped: bool,
-    /// A lean role's own shell may run only these commands (enforced by the pre-tool hook).
-    pub main_bash: Vec<String>,
-    /// Subagent types that may read only `blind_read` globs, and those globs.
-    pub blind_roles: Vec<String>,
-    pub blind_read: Vec<String>,
     /// `[prompt] mode = "claude-code"`: the role text goes to `--append-system-prompt`, there is
     /// no `--system-prompt`, and (unless `own_tools`) no `--tools`: Claude Code's defaults.
     pub append_system: Option<String>,

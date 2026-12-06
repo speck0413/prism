@@ -160,7 +160,7 @@ enum Command {
         request: String,
         /// Force every task's workflow tier instead of letting the planner choose
         /// (default: `[flow] tier` of harness.toml, itself `auto`)
-        #[arg(long, value_parser = ["auto", "quick", "standard", "full", "single", "lead", "orchestrated"])]
+        #[arg(long, value_parser = ["auto", "quick", "standard", "full", "single"])]
         flow: Option<String>,
     },
     /// Lint CSS, HTML and scripts against the UI guide's machine-checkable rules (UI-10, 11, 15, 17, 36, 72, 81)

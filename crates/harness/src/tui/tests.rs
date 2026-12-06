@@ -1301,12 +1301,12 @@ fn the_status_line_shows_the_reload_indicator_when_files_change() {
 }
 
 #[test]
-fn the_safety_rows_toggle_the_sandbox_and_the_policy_and_the_chip_shows_when_it_is_off() {
+fn the_safety_row_toggles_the_sandbox_and_the_chip_shows_when_it_is_off() {
     let mut t = T::new();
     t.key(KeyCode::F(5));
     t.app.select_section(Section::Options);
     t.assert_frame("Sandbox commands (recommended): on");
-    // Rows: Theme, Show model choices, Workflow, Sandbox, Commands.
+    // Rows: Theme, Show model choices, Workflow, Sandbox.
     for _ in 0..3 {
         t.key(KeyCode::Down);
     }
@@ -1318,16 +1318,9 @@ fn the_safety_rows_toggle_the_sandbox_and_the_policy_and_the_chip_shows_when_it_
     );
     // The flash message takes the status bar for one key press; then the chip is back.
     t.key(KeyCode::Down);
-    let frame = t.assert_frame("! No sandbox");
-    assert!(frame.contains("Commands: run freely"), "{frame}");
-    t.key(KeyCode::Enter);
-    let frame = t.assert_frame("Commands: ask for most");
-    assert!(
-        !frame.contains("No sandbox"),
-        "narrow policy needs no chip\n{frame}"
-    );
+    t.assert_frame("! No sandbox");
     let text = std::fs::read_to_string(t.ws.config_path()).unwrap();
-    assert!(text.contains("enabled = false") && text.contains("policy = \"narrow\""));
+    assert!(text.contains("enabled = false"));
 }
 
 // ---------------------------------------------------------------- sign-in
@@ -2457,8 +2450,6 @@ fn the_workflow_row_works_on_a_local_workspace_and_shows_without_the_models_togg
         ("Standard", "Standard: tests first."),
         ("Full review", "Full review: tests, review, approval."),
         ("One session", "One session: one agent builds"),
-        ("Lead builder", "Lead builder: one agent builds"),
-        ("Orchestrated", "Orchestrated: a planner, then"),
         ("Auto", "Auto: the planner picks per task."),
     ] {
         t.key(KeyCode::Enter);

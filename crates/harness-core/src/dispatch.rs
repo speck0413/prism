@@ -26,8 +26,8 @@ pub struct Call {
     pub task_tools: Vec<String>,
     pub task_skills: Vec<String>,
     pub task_mcp: Vec<String>,
-    /// A run-scope role's team: replaces the workspace's subagents for this call (empty: none).
-    pub subagents: Option<Vec<Agent>>,
+    /// A run-scope call offers no subagents: the workspace's are not offered to it.
+    pub no_subagents: bool,
     /// The tasks a run-scope call works through: dispatches show on them.
     pub run_tasks: Vec<u32>,
     /// A lower turn limit for this call than `[guard] max_turns_per_call`.
@@ -166,15 +166,11 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     if claude_code {
         req.spec.meta.append_system = Some(role_text.to_string());
-        // A lean role keeps its own small tool set; the others get Claude Code's.
-        req.spec.meta.own_tools = agent.is_some_and(|a| a.lean) || !call.task_tools.is_empty();
+        // A task that lists tools keeps its own small tool set; the others get Claude Code's.
+        req.spec.meta.own_tools = !call.task_tools.is_empty();
     }
-    if let Some(team) = call.subagents {
-        req.spec.agents = setup.agents_under_ceiling(&req.spec.backend, team);
-    }
-    let guarded = !req.spec.meta.main_bash.is_empty() || !req.spec.meta.blind_roles.is_empty();
-    if guarded && req.spec.hook_exe.is_none() {
-        req.spec.hook_exe = std::env::current_exe().ok();
+    if call.no_subagents {
+        req.spec.agents.clear();
     }
     if let Some(n) = call.max_turns {
         req.spec.guard.max_turns_per_call = n;
@@ -187,15 +183,9 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     req.spec.meta.mcp = call.task_mcp.clone();
     req.spec.meta.scoped = scoped;
     preflight(backend.as_ref(), &req.spec)?;
-    let mut tracker = (!run_tasks.is_empty()).then(|| {
-        crate::orchestrate::Tracker::new(ws, call_agent.as_deref().unwrap_or("harness"), run_tasks)
-    });
     let result = run_with_mcp(ws, setup, backend.as_ref(), &req, |e| {
         if let Some(id) = task_id {
             thread_event(ws, id, call_agent.as_deref(), e);
-        }
-        if let Some(t) = tracker.as_mut() {
-            t.event(e);
         }
     });
     // A run that was asked to stop does not record the killed call as a failure.

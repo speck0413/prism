@@ -164,13 +164,11 @@ pub const DEFAULT_DENY: [&str; 19] = [
     "Read(~/.aws/**)",
 ];
 
-/// `[tools]`: how much a workflow role may run without asking.
+/// `[permissions]`: the roles that build and test run any command in the workspace, minus `deny`.
+/// (An old `policy = ...` line is ignored, like any unknown key.)
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct PermissionsConfig {
-    /// `open`: the roles that build and test run any command in the workspace, minus `deny`.
-    /// `narrow`: only the `allow` list plus each role's own core commands.
-    pub policy: String,
     /// Rules refused outright; they beat every allow, the roles' own and `open` included.
     pub deny: Vec<String>,
 }
@@ -178,15 +176,8 @@ pub struct PermissionsConfig {
 impl Default for PermissionsConfig {
     fn default() -> Self {
         Self {
-            policy: "open".into(),
             deny: DEFAULT_DENY.map(String::from).to_vec(),
         }
-    }
-}
-
-impl PermissionsConfig {
-    pub fn is_open(&self) -> bool {
-        self.policy != "narrow"
     }
 }
 
@@ -747,13 +738,9 @@ mod tests {
     fn compaction_and_guard_defaults_and_overrides() {
         let d = Config::default();
         assert_eq!(d.compaction.default, crate::compaction::Window::Off);
-        assert_eq!(d.compaction.tier_margin, 0.15);
         assert_eq!(d.guard.max_turns_per_call, 200);
-        let c = Config::parse(
-            "[compaction]\ntier_margin = 0.1\n[compaction.haiku]\nwindow = 90000\n[guard]\nrepeat_tool_limit = 3",
-        )
-        .unwrap();
-        assert_eq!(c.compaction.tier_margin, 0.1);
+        let c = Config::parse("[compaction.haiku]\nwindow = 90000\n[guard]\nrepeat_tool_limit = 3")
+            .unwrap();
         assert_eq!(
             c.compaction.models["haiku"].window,
             crate::compaction::Window::Tokens(90000)

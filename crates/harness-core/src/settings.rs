@@ -82,7 +82,7 @@ pub struct Settings {
     /// in (sign-in is per host), `None` here.
     #[serde(default)]
     pub host_signed_in: Option<bool>,
-    /// The Safety group: the sandbox and the command policy.
+    /// The Safety group: the sandbox.
     #[serde(default)]
     pub safety: Safety,
 }
@@ -94,8 +94,6 @@ pub struct Safety {
     pub sandbox: bool,
     /// The sandbox can run on that machine.
     pub sandbox_available: bool,
-    /// `open` or `narrow`.
-    pub policy: String,
     /// The warning chip ("No sandbox"), when commands run freely without a working sandbox.
     #[serde(default)]
     pub warning: Option<String>,
@@ -107,12 +105,10 @@ pub struct Safety {
 impl Safety {
     pub fn of(config: &Config) -> Self {
         let avail = crate::sandbox::detect();
-        let open = config.permissions.is_open();
         Safety {
             sandbox: config.sandbox.enabled,
             sandbox_available: avail.is_active(),
-            policy: if open { "open" } else { "narrow" }.into(),
-            warning: crate::sandbox::warning(&config.sandbox, &avail, open),
+            warning: crate::sandbox::warning(&config.sandbox, &avail),
             note: match &avail {
                 crate::sandbox::Availability::Unavailable(why) => Some(why.clone()),
                 _ => None,
@@ -227,7 +223,7 @@ fn model_rows(ws: &Workspace, config: &Config) -> Result<Vec<ModelRow>> {
         .collect())
 }
 
-/// Change one setting: `show_models` (bool), `sandbox` (bool), `permissions.policy` (open or narrow), `flow.tier` (a tier) or `model` (a setting). The
+/// Change one setting: `show_models` (bool), `sandbox` (bool), `flow.tier` (a tier) or `model` (a setting). The
 /// answer is a short sentence for the person.
 pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
     let text = |v: &Value| {
@@ -266,14 +262,6 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 } else {
                     "without a sandbox"
                 }
-            ))
-        }
-        "permissions.policy" => {
-            let p = text(value)?;
-            edit::set_policy(ws, &p)?;
-            Ok(format!(
-                "Commands now follow the {} policy.",
-                if p == "open" { "open" } else { "narrow" }
             ))
         }
         "model" => {

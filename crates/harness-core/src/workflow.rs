@@ -60,7 +60,7 @@ pub enum Scope {
     /// task of the group is done. Such states come last in the file.
     Milestone,
     /// Once for the whole run: one long agent session works through every open task of the
-    /// workflow (the orchestrated, lead and single flows). Such a state is the only one.
+    /// workflow (the single flow). Such a state is the only one.
     Run,
 }
 

@@ -44,8 +44,7 @@ ask_tools = []                   # an ask turn (a question): no tools, or ["Read
 research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
 research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
 
-[permissions]                    # what the roles that build and test may run without asking (see docs/DESIGN.md)
-policy = "open"                  # open = any command in the workspace except `deny`; narrow = only `allow` plus each role's own commands
+[permissions]                    # the roles that build and test may run any command in the workspace except `deny` (see docs/DESIGN.md)
 deny = [                         # refused whatever else is allowed; the first rules to edit
   "Bash(sudo:*)", "Bash(apt:*)", "Bash(apt-get:*)", "Bash(brew:*)", "Bash(choco:*)", "Bash(winget:*)",   # system installs
   "Bash(npm install -g:*)", "Bash(pip install:*)", "Bash(pip3 install:*)",                               # global installs (a venv's own pip is not matched)
@@ -54,7 +53,7 @@ deny = [                         # refused whatever else is allowed; the first r
   "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
 ]
 
-[sandbox]                        # Claude Code's sandbox around every command: what makes the open policy safe (Linux, WSL2 and macOS)
+[sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux, WSL2 and macOS)
 enabled = true                   # commands write only in the project and its .harness/tmp, and reach only the sites listed here and the registries your tooling needs
 fail_if_unavailable = false      # true: stop when the sandbox cannot start; false: warn and run without it
 allow_network = []               # more sites commands may reach, e.g. ["github.com", "*.example.org"]
@@ -68,7 +67,7 @@ preview_chars = 200              # characters of a tool result shown in a conver
 [prompt]                         # the system prompt of workflow calls
 mode = "own"                     # own: the harness's minimal prompt and tools | claude-code: Claude Code's own prompt and default tools, the role text appended (gates, sandbox, deny list and isolation stay)
 
-[gates]                          # the harness's own checks after a run-scope session (single, lead, orchestrated)
+[gates]                          # the harness's own checks after a run-scope session (single)
 enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
 
 [budget]                         # what a whole run may spend, over all its rounds together
@@ -79,9 +78,7 @@ heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale
 
 [compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
-default = "off"                  # off (the CLI's own window, like stock) | a token count | auto (stale: measured on an older CLI)
-tier_margin = 0.15               # "auto" aims this far under a model's context price step
-default_window = 200000          # "auto" without a price tier (or a lower canary result) compacts here
+default = "off"                  # off (the CLI's own window, like stock) | a token count
 
 [guard]                          # stops a runaway call; 0 turns a rule off
 max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit

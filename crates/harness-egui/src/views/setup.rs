@@ -984,26 +984,6 @@ impl App {
                     "Commands can only change files in this project. Turn it off only if a command needs more.",
                 ),
             );
-            let opts = vec![
-                ("Run freely".to_string(), "Commands: run freely".to_string()),
-                (
-                    "Ask for most".to_string(),
-                    "Commands: ask for most".to_string(),
-                ),
-            ];
-            let cur = usize::from(safety.policy == "narrow");
-            if let Some(i) = segmented(ui, &opts, cur) {
-                let chosen = if i == 0 { "open" } else { "narrow" };
-                self.change(
-                    "Command policy saved",
-                    |api| api.settings_set("permissions.policy", &chosen.into()),
-                    "The command policy couldn't be saved.",
-                );
-            }
-            help(
-                ui,
-                "Run freely: agents run any command except a short list of refused ones. Ask for most: only a short list of commands is allowed.",
-            );
         });
         // The workflow is always here, not behind the model toggle: Auto lets the planner pick
         // per task; the others force one for every new task.

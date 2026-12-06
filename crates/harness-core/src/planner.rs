@@ -19,15 +19,7 @@ pub struct Planned {
 }
 
 /// The tiers the planner can force, besides `auto`.
-pub const TIERS: [&str; 7] = [
-    "auto",
-    "quick",
-    "standard",
-    "full",
-    "single",
-    "lead",
-    "orchestrated",
-];
+pub const TIERS: [&str; 5] = ["auto", "quick", "standard", "full", "single"];
 
 /// The tier a plan uses: an explicit choice (a flag, one request's override) wins over `[flow]
 /// tier`; anything unknown counts as `auto`.

@@ -35,11 +35,9 @@ pub fn role_rules(ws: &Workspace, config: &Config, agent: Option<&Agent>) -> Vec
         if item == "project" {
             out.extend(project_commands(ws, config));
         } else if item == "open" {
-            // The open default: the role runs what the project needs. The deny list and the
-            // workspace guard in the pre-tool hook are what keep it safe.
-            if config.permissions.is_open() {
-                out.push("Bash(*)".to_string());
-            }
+            // The role runs what the project needs. The deny list and the workspace guard in
+            // the pre-tool hook are what keep it safe.
+            out.push("Bash(*)".to_string());
         } else {
             out.push(format!("Bash({item}:*)"));
         }

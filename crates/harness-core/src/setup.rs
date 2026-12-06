@@ -267,19 +267,12 @@ impl Setup {
                 trigger: None,
             };
         }
-        let entry = backend::provider_of(&self.config, backend)
-            .and_then(|p| self.models.catalogue().find(p, model));
-        let canary = crate::canary::load(model)
-            .ok()
-            .and_then(|r| compaction::canary_limit(&r));
         compaction::effective(
             &self.config.compaction,
             model,
             &compaction::Inputs {
-                entry,
                 points: &compaction::points(model),
                 over,
-                canary,
             },
         )
     }
@@ -316,9 +309,7 @@ impl Setup {
                 Err(e) => eprintln!("warning: extension tools unavailable: {e:#}"),
             }
         }
-        spec.hook_exe = exe.filter(|_| {
-            caps.pre_tool_hooks && (self.ext.has_pre_tool() || self.config.permissions.is_open())
-        });
+        spec.hook_exe = exe.filter(|_| caps.pre_tool_hooks);
     }
 
     /// The request that continues `outcome`'s session after the MCP servers the agent asked for

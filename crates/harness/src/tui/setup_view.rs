@@ -163,19 +163,6 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                     }),
                     "sandbox",
                 ),
-                row(
-                    &format!(
-                        "Commands: {}",
-                        if st.safety.policy == "narrow" {
-                            "ask for most"
-                        } else {
-                            "run freely"
-                        }
-                    ),
-                    "Enter switches between running freely and a short list of allowed commands."
-                        .to_string(),
-                    "permissions.policy",
-                ),
             ];
             if st.show_models {
                 let auto = harness_core::auto::is_auto(&st.model);
@@ -337,7 +324,6 @@ impl App {
                     Some("theme") => self.run_cmd(super::app::Cmd::ToggleTheme),
                     Some("flow.tier") => self.setup_cycle_tier(),
                     Some("sandbox") => self.setup_toggle_sandbox(),
-                    Some("permissions.policy") => self.setup_toggle_policy(),
                     Some("model") => self.setup_toggle_model_auto(),
                     _ => self.setup_toggle_models(),
                 }
@@ -376,17 +362,7 @@ impl App {
         self.setup_set("sandbox", on.into());
     }
 
-    /// The command policy: open or narrow.
-    fn setup_toggle_policy(&mut self) {
-        let next = if self.safety().policy == "narrow" {
-            "open"
-        } else {
-            "narrow"
-        };
-        self.setup_set("permissions.policy", next.into());
-    }
-
-    /// The sandbox and the command policy of the workspace on screen.
+    /// The sandbox of the workspace on screen.
     pub(super) fn safety(&self) -> harness_core::settings::Safety {
         match &self.setup.settings {
             Some(s) => s.safety.clone(),
