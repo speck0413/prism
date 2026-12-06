@@ -22,6 +22,9 @@ pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
         ));
     };
     let tool = input["tool_name"].as_str().unwrap_or_default();
+    if let Some(reason) = crate::orchestrate::hook_denial(&input) {
+        return deny(&reason);
+    }
     match ext.pre_tool(tool, &input["tool_input"]) {
         // The workspace boundary: a shell command may not write or remove outside it.
         PreTool::Allow => (tool == "Bash")

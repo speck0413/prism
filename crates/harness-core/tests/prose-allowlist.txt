@@ -28,3 +28,8 @@ crates/harness-core/src/settings.rs :: Added {name}. It is not trusted yet
 
 # What a person reads in `harness doctor` when the sandbox cannot run.
 crates/harness-core/src/sandbox.rs :: *
+
+# The one-line hints of the run-scope workflows in the Settings row; a person reads them.
+crates/harness-core/src/words.rs :: One session: one agent
+crates/harness-core/src/words.rs :: Lead builder: one agent
+crates/harness-core/src/words.rs :: Orchestrated: a planner

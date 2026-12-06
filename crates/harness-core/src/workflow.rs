@@ -59,6 +59,9 @@ pub enum Scope {
     /// Once per review group (a milestone, or the tasks sharing a `review_group`), after every
     /// task of the group is done. Such states come last in the file.
     Milestone,
+    /// Once for the whole run: one long agent session works through every open task of the
+    /// workflow (the orchestrated, lead and single flows). Such a state is the only one.
+    Run,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -110,8 +113,15 @@ pub struct Workflow {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// False for flows that need no planner: `harness plan` makes one task from the request.
+    #[serde(default = "yes")]
+    pub planner: bool,
     #[serde(rename = "state")]
     pub states: Vec<State>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Workflow {
@@ -216,6 +226,14 @@ pub fn parse(
                 );
             }
         }
+        if s.scope == Scope::Run
+            && (s.kind != Kind::Agent || s.on_fail.is_some() || !earlier.is_empty())
+        {
+            bail!(
+                "state {}: a run state is an agent state with no on_fail, and the workflow's only state",
+                s.id
+            );
+        }
         if s.scope == Scope::Milestone {
             if !matches!(s.kind, Kind::Agent | Kind::Command)
                 || s.on_fail.is_some()
@@ -227,6 +245,8 @@ pub fn parse(
                     s.id
                 );
             }
+        } else if earlier.iter().any(|e| e.scope == Scope::Run) {
+            bail!("state {}: a run state is the workflow's only state", s.id);
         } else if earlier.iter().any(|e| e.scope == Scope::Milestone) {
             bail!(
                 "state {}: a task state cannot follow a milestone state",
@@ -297,6 +317,20 @@ mod tests {
             &agents(),
             &["lint".to_string()],
         )
+    }
+
+    #[test]
+    fn a_run_state_is_the_only_state_and_a_planner_is_on_unless_turned_off() {
+        let run = "name='w'\n[[state]]\nid='x'\nkind='agent'\nagent='a'\nscope='run'\n";
+        let wf = p(run).unwrap();
+        assert!(wf.planner);
+        assert_eq!(wf.states[0].scope, Scope::Run);
+        assert!(!p(&format!("planner=false\n{run}")).unwrap().planner);
+        let two = format!("{run}[[state]]\nid='y'\nkind='agent'\nagent='a'\n");
+        assert!(p(&two).is_err());
+        assert!(
+            p("name='w'\n[[state]]\nid='x'\nkind='command'\ncheck='c'\nscope='run'\n").is_err()
+        );
     }
 
     #[test]

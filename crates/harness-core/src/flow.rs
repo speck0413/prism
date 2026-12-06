@@ -204,6 +204,8 @@ struct Run<'a> {
     auto: std::cell::RefCell<Option<AutoRun>>,
     /// The model each state's session ran on: a session resumes only on the same model.
     session_models: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// The open tasks of a run-scope workflow, which one session works through together.
+    run_tasks: Vec<Task>,
 }
 
 /// The auto-mode model of a task and what escalation did to it.
@@ -245,6 +247,22 @@ pub fn run_task(
         });
     }
     let wf = workflow::load(ws, &task.workflow, &setup.ext.step_kinds())?;
+    // A run-scope workflow works through every open task of the workflow at once.
+    let mut task = task;
+    let mut run_tasks = Vec::new();
+    if wf.states.first().is_some_and(|s| s.scope == Scope::Run) {
+        run_tasks = crate::orchestrate::open_tasks(ws, &wf.name)?;
+        if run_tasks.is_empty() {
+            return Ok(Outcome::Done);
+        }
+        let state = wf.states[0].id.clone();
+        for t in &mut run_tasks {
+            if t.state != state {
+                *t = move_task(ws, &setup.ext, t.id, &state, "")?;
+            }
+        }
+        task = crate::orchestrate::carrier(&run_tasks).clone();
+    }
     let start = match task.state.as_str() {
         TODO => 0,
         s => wf.index(s).with_context(|| {
@@ -266,6 +284,7 @@ pub fn run_task(
         group: None,
         auto: Default::default(),
         session_models: Default::default(),
+        run_tasks,
     };
     milestone::start(ws, &run.task)?;
     run.walk(start, log)
@@ -345,6 +364,7 @@ impl Run<'_> {
                     }
                     if idx + 1 == self.wf.task_len() {
                         move_task(self.ws, &self.setup.ext, self.task.id, DONE, &note)?;
+                        self.settle_run(DONE, &note);
                         return Ok(Outcome::Done);
                     }
                     idx += 1;
@@ -388,9 +408,15 @@ impl Run<'_> {
                             "attempt": attempt,
                         }),
                     );
+                    if st.scope == Scope::Run {
+                        self.keep_run_tests(&st);
+                    }
                     if attempt >= st.max_attempts {
                         let why = format!("{} failed {attempt} times", st.id);
                         return self.block(&st.id, why, log);
+                    }
+                    if st.scope == Scope::Run {
+                        self.reopen_run(&st.id);
                     }
                     self.maybe_escalate(&st, &reason, cause, &mut strikes, log);
                     if let Some(target) = &st.on_fail {
@@ -403,6 +429,40 @@ impl Run<'_> {
         }
     }
 
+    /// A run-scope flow ends for every task of the run at once: the ones the agent has not
+    /// already finished go to `to`.
+    fn settle_run(&self, to: &str, note: &str) {
+        for t in &self.run_tasks {
+            let now = tasks::get(self.ws, t.id)
+                .map(|t| t.state)
+                .unwrap_or_default();
+            if t.id != self.task.id && now != DONE && now != BLOCKED {
+                let _ = move_task(self.ws, &self.setup.ext, t.id, to, note);
+            }
+        }
+    }
+
+    /// A failed round of a run-scope flow: tasks the agent marked done go back to the state.
+    fn reopen_run(&self, state: &str) {
+        for t in &self.run_tasks {
+            if tasks::get(self.ws, t.id).is_ok_and(|t| t.state == DONE) {
+                let _ = move_task(self.ws, &self.setup.ext, t.id, state, "");
+            }
+        }
+    }
+
+    /// The tests a run wrote in a round stay: new test files join the frozen set, so a later
+    /// round that deletes or edits one is sent back.
+    fn keep_run_tests(&self, st: &State) {
+        let Some(glob) = &st.freeze else { return };
+        let now = trust::hash_matching(&self.ws.root, glob);
+        let mut frozen = self.frozen.borrow_mut();
+        for (k, v) in now {
+            frozen.entry(k).or_insert(v);
+        }
+        *self.freeze_glob.borrow_mut() = glob.clone();
+    }
+
     fn enter(&mut self, state: &str, note: &str) -> Result<()> {
         if self.task.state != state {
             self.task = move_task(self.ws, &self.setup.ext, self.task.id, state, note)?;
@@ -412,6 +472,7 @@ impl Run<'_> {
 
     fn block(&mut self, state: &str, note: String, log: &mut dyn FnMut(&str)) -> Result<Outcome> {
         move_task(self.ws, &self.setup.ext, self.task.id, BLOCKED, &note)?;
+        self.settle_run(BLOCKED, &note);
         log(&format!(
             "task {}: blocked in {state}: {note}",
             self.task.id
@@ -482,6 +543,19 @@ impl Run<'_> {
                 // The agent may run exactly the commands that judge it, nothing broader.
                 .map(|c| format!("Bash({c}:*)"))
                 .collect();
+            let run = st.scope == Scope::Run;
+            let team = if run {
+                crate::orchestrate::team(&self.agents, agent)
+            } else {
+                Vec::new()
+            };
+            if run {
+                extra_allow.extend(crate::orchestrate::team_allow(
+                    self.ws,
+                    &self.setup.config,
+                    &team,
+                ));
+            }
             if self.group.is_some() {
                 extra_allow.extend(
                     ["harness task add", "harness task move", "harness design"]
@@ -498,8 +572,14 @@ impl Run<'_> {
             };
             #[allow(clippy::needless_update)] // keeps compiling when `Call` grows a field
             let call = Call {
-                prompt: self.prompt(st, feedback, attempt),
+                prompt: if run {
+                    crate::orchestrate::prompt(self.ws, &self.run_tasks, st, feedback, attempt)
+                } else {
+                    self.prompt(st, feedback, attempt)
+                },
                 extra_allow,
+                subagents: run.then(|| team.clone()),
+                run_tasks: self.run_tasks.iter().map(|t| t.id).collect(),
                 agent: Some(agent.clone()),
                 model: model.clone(),
                 resume,
@@ -508,6 +588,17 @@ impl Run<'_> {
                     state: Some(st.id.clone()),
                     agent: Some(agent.name.clone()),
                     escalated_from,
+                    main_bash: crate::orchestrate::main_bash(agent),
+                    blind_roles: team
+                        .iter()
+                        .filter(|a| a.blind)
+                        .map(|a| a.name.clone())
+                        .collect(),
+                    blind_read: if team.iter().any(|a| a.blind) {
+                        crate::orchestrate::blind_globs(&self.setup.config)
+                    } else {
+                        Vec::new()
+                    },
                     ..Meta::default()
                 },
                 task_tools: scope.tools,
@@ -851,6 +942,18 @@ impl Run<'_> {
         let mut slot = self.auto.borrow_mut();
         let Some(a) = slot.as_mut() else { return };
         let Some(next) = a.ladder.next(&a.cur).map(String::from) else {
+            if a.ladder.rung(&a.cur).is_some() {
+                let text = self.say("escalation_refused", &[("from", &a.cur)]);
+                log(&format!("task {}: {text}", self.task.id));
+                thread::record(
+                    self.ws,
+                    self.task.id,
+                    Tk::Error,
+                    "flow",
+                    &text,
+                    serde_json::json!({ "escalation_refused": true, "ceiling": a.cur }),
+                );
+            }
             return;
         };
         let text = self.say(
@@ -1335,6 +1438,7 @@ pub fn run_review(
         }),
         auto: Default::default(),
         session_models: Default::default(),
+        run_tasks: Vec::new(),
     };
     log(&format!("review of {}: attempt {attempt}", group.key));
     let last_id = tasks::list(ws)?.last().map_or(0, |t| t.id);

@@ -50,6 +50,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("dispatch", include_str!("defaults/prompts/dispatch.md")),
     (
+        "orchestrate",
+        include_str!("defaults/prompts/orchestrate.md"),
+    ),
+    (
+        "orchestrate-task",
+        include_str!("defaults/prompts/orchestrate-task.md"),
+    ),
+    (
         "thread-hint",
         include_str!("defaults/prompts/thread-hint.md"),
     ),

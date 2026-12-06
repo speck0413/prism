@@ -32,7 +32,7 @@ escalation = "capability"       # capability: a stronger model only when a capab
 
 [auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
 floor = "haiku"                  # cheapest family; a task with no model: starts here
-ceiling = "opus"                 # escalation never goes past this
+ceiling = "sonnet"               # no call, role or escalation uses a family above this; raise it to opt in to opus
 planner = "sonnet"               # used where there is no task to size a model by
 review_floor = "sonnet"          # review roles run on max(task model, this)
 floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)

@@ -26,7 +26,10 @@ pub fn actor(agent_or_role: &str) -> &str {
         "implementer" => "Builder",
         "red-team" | "milestone-red-team" => "Reviewer",
         "planner" => "Planner",
-        "worker" => "Builder",
+        "worker" | "builder" | "single" | "lead" => "Builder",
+        "orchestrator" => "Orchestrator",
+        "e2e-tester" => "Tester",
+        "ui-reviewer" => "UI reviewer",
         "explorer" => "Explorer",
         "council-chair" | "council-economist" | "council-skeptic" => "Council",
         "owner" | "human" | "user" => "You",
@@ -60,6 +63,9 @@ pub fn workflow(name: &str) -> &str {
         "standard" => "Standard",
         "full" => "Full review",
         "tdd" => "Tests first",
+        "single" => "One session",
+        "lead" => "Lead builder",
+        "orchestrated" => "Orchestrated",
         other => other,
     }
 }
@@ -70,6 +76,11 @@ pub fn workflow_hint(tier: &str) -> &'static str {
         "quick" => "Quick: small changes.",
         "standard" => "Standard: tests first.",
         "full" => "Full review: tests, review, approval.",
+        "single" => "One session: one agent builds the brief, checks run in code.",
+        "lead" => "Lead builder: one agent builds, subagents check.",
+        "orchestrated" => {
+            "Orchestrated: a planner, then an orchestrator sends subagents to build and check."
+        }
         _ => "Auto: the planner picks per task.",
     }
 }
@@ -231,7 +242,8 @@ mod tests {
         assert_eq!(event("transition"), "moved");
         assert_eq!(event("nope"), "nope");
         assert_eq!(workflow("auto"), "Auto");
-        assert_eq!(next_workflow("full"), "auto");
+        assert_eq!(next_workflow("full"), "single");
+        assert_eq!(next_workflow("orchestrated"), "auto");
         assert!(workflow_hint("standard").contains("tests first"));
         assert_eq!(workflow("quick"), "Quick");
         assert_eq!(workflow("standard"), "Standard");

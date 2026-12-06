@@ -22,6 +22,16 @@ pub struct Agent {
     /// `allow:` frontmatter: the role's core commands (`harness task add, project`), always
     /// allowed for the role. `None` when the file has no `allow:` line.
     pub allow: Option<Vec<String>>,
+    /// `team:` frontmatter: the agents a run-scope role may spawn as subagents (none when absent).
+    pub team: Vec<String>,
+    /// `lean: true`: the role's own shell may only run its `allow:` harness commands; the
+    /// subagents it spawns keep the session's allow list.
+    pub lean: bool,
+    /// `blind: true`: the role may read only the brief, the tests, `.harness/` and the project's
+    /// run files, never the source.
+    pub blind: bool,
+    /// `max_turns:` frontmatter: the turn cap of a subagent (`maxTurns` in `--agents`).
+    pub max_turns: Option<u32>,
     pub prompt: String,
 }
 
@@ -66,8 +76,22 @@ fn load(path: &Path) -> Result<Agent> {
                 .filter(|s| !s.is_empty())
                 .collect()
         }),
+        team: list_of(fields.get("team")),
+        lean: fields.get("lean").is_some_and(|v| v == "true"),
+        blind: fields.get("blind").is_some_and(|v| v == "true"),
+        max_turns: fields.get("max_turns").and_then(|v| v.trim().parse().ok()),
         prompt: body.trim().to_string(),
     })
+}
+
+fn list_of(v: Option<&String>) -> Vec<String> {
+    v.map(|a| {
+        a.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The `--agents` JSON object for these agents.
@@ -82,6 +106,9 @@ pub fn agents_json(agents: &[Agent]) -> Value {
         }
         if let Some(m) = &a.model {
             def.insert("model".into(), json!(m));
+        }
+        if let Some(n) = a.max_turns {
+            def.insert("maxTurns".into(), json!(n));
         }
         map.insert(a.name.clone(), Value::Object(def));
     }
@@ -170,6 +197,10 @@ mod tests {
             backend: None,
             compaction: None,
             allow: None,
+            team: Vec::new(),
+            lean: false,
+            blind: false,
+            max_turns: None,
             prompt: "p".into(),
         }];
         let v = agents_json(&agents);

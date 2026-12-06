@@ -105,7 +105,8 @@ impl Default for ModesConfig {
 pub struct AutoConfig {
     /// The cheapest family auto mode starts on; a task without a `model:` starts here.
     pub floor: String,
-    /// The family escalation never goes past.
+    /// The highest family any call uses: escalation, routing and every role stop here. Raising
+    /// it (to `opus`) is how a workspace opts in to the heavier model.
     pub ceiling: String,
     /// Used where there is no task to size a model by (the planner role, `ask`, a chat that has
     /// not routed yet).
@@ -121,7 +122,7 @@ impl Default for AutoConfig {
     fn default() -> Self {
         Self {
             floor: "haiku".into(),
-            ceiling: "opus".into(),
+            ceiling: "sonnet".into(),
             planner: "sonnet".into(),
             review_floor: "sonnet".into(),
             floor_min_review: "light".into(),

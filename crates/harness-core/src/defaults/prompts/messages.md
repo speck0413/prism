@@ -53,6 +53,12 @@ guard_write_outside: {{path}} is outside the workspace ({{root}}); write and rem
 hook_denied: denied by {{ext}}
 hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}
 hook_failed: pre_tool hook failed: {{error}}
+lean_bash_denied: Your shell is only for: {{allowed}}. Send any other work to a subagent.
+blind_read_denied: {{path}} is not for you: you test the running app from the brief, never the source.
+ceiling_clamped: {{model}} is above [auto] ceiling ({{ceiling}}); using {{ceiling}}
+escalation_refused: escalation from {{from}} refused: it is the [auto] ceiling; raise it in the config to allow a stronger model. The task needs you.
+subagent_dispatched: dispatched {{agent}}: {{description}}
+subagent_returned: {{agent}} returned a summary of {{chars}} characters
 ---
 One short line per message the harness puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave

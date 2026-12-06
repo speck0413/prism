@@ -101,7 +101,7 @@ pub fn snapshot(ws: &Workspace) -> Result<Board> {
         for s in wf
             .iter()
             .flat_map(|w| &w.states)
-            .filter(|s| s.scope == workflow::Scope::Task)
+            .filter(|s| s.scope != workflow::Scope::Milestone)
         {
             if !columns.iter().any(|c| c.id == s.id) {
                 columns.push(Column {

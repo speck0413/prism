@@ -2451,6 +2451,9 @@ fn the_workflow_row_works_on_a_local_workspace_and_shows_without_the_models_togg
         ("Quick", "Quick: small changes."),
         ("Standard", "Standard: tests first."),
         ("Full review", "Full review: tests, review, approval."),
+        ("One session", "One session: one agent builds"),
+        ("Lead builder", "Lead builder: one agent builds"),
+        ("Orchestrated", "Orchestrated: a planner, then"),
         ("Auto", "Auto: the planner picks per task."),
     ] {
         t.key(KeyCode::Enter);

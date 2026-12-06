@@ -160,7 +160,7 @@ enum Command {
         request: String,
         /// Force every task's workflow tier instead of letting the planner choose
         /// (default: `[flow] tier` of harness.toml, itself `auto`)
-        #[arg(long, value_parser = ["auto", "quick", "standard", "full"])]
+        #[arg(long, value_parser = ["auto", "quick", "standard", "full", "single", "lead", "orchestrated"])]
         flow: Option<String>,
     },
     /// Lint CSS, HTML and scripts against the UI guide's machine-checkable rules (UI-10, 11, 15, 17, 36, 72, 81)
@@ -471,6 +471,12 @@ enum TaskCommand {
         #[arg(long, default_value = "")]
         note: String,
     },
+    /// Mark a task done
+    Done {
+        id: String,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
     /// Delete a task
     Rm { id: String },
     /// Print a task's thread (checks, signals, transitions, owner notes)
@@ -706,6 +712,7 @@ fn main() -> Result<()> {
             TaskCommand::List { state } => commands::task_list(state.as_deref()),
             TaskCommand::Show { id } => commands::task_show(&id),
             TaskCommand::Move { id, state, note } => commands::task_move(&id, &state, &note),
+            TaskCommand::Done { id, note } => commands::task_move(&id, "done", &note),
             TaskCommand::Rm { id } => commands::task_rm(&id),
             TaskCommand::Thread { id, follow, json } => commands::task_thread(&id, follow, json),
             TaskCommand::Note { id, text } => commands::task_note(&id, &text),

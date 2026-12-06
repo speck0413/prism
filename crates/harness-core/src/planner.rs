@@ -19,7 +19,15 @@ pub struct Planned {
 }
 
 /// The tiers the planner can force, besides `auto`.
-pub const TIERS: [&str; 4] = ["auto", "quick", "standard", "full"];
+pub const TIERS: [&str; 7] = [
+    "auto",
+    "quick",
+    "standard",
+    "full",
+    "single",
+    "lead",
+    "orchestrated",
+];
 
 /// The tier a plan uses: an explicit choice (a flag, one request's override) wins over `[flow]
 /// tier`; anything unknown counts as `auto`.
@@ -41,7 +49,37 @@ pub fn plan(ws: &Workspace, setup: &Setup, request: &str, flow: &str) -> Result<
     if flow != "auto" && !ws.workflows_dir().join(format!("{flow}.toml")).is_file() {
         bail!("no workflow {flow}: run `harness init` to add the tiers");
     }
+    let run_flow = flow != "auto"
+        && crate::workflow::load_lenient(ws, flow)
+            .is_ok_and(|w| w.states[0].scope == crate::workflow::Scope::Run);
+    if run_flow {
+        crate::orchestrate::save_request(ws, request)?;
+    }
     let before = tasks::list(ws)?.last().map_or(0, |t| t.id);
+    if run_flow && !crate::workflow::load_lenient(ws, flow)?.planner {
+        // No planner: the request is the brief, and one task carries it.
+        let ui = crate::design::redetect(ws, request)?.is_some()
+            || !matches!(
+                crate::config::Config::load(ws)?.design.ui.as_str(),
+                "" | "none"
+            );
+        let title: String = request
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect();
+        let extras = tasks::Extras {
+            ui,
+            ..tasks::Extras::default()
+        };
+        let t = tasks::add_with(ws, title.trim(), "", flow, &extras)?;
+        return Ok(Planned {
+            text: String::new(),
+            added: vec![t],
+        });
+    }
     // `init` may have run in a folder with nothing in it: look again while the UI kind is none.
     let detected = crate::design::redetect(ws, request)?;
     let planner = agents::list(ws)?

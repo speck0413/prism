@@ -6441,6 +6441,14 @@ fn auto_env(e2e: &str) -> Env {
     let env = Env::tiers(e2e);
     env.catalogue(CATALOGUE);
     env.seed_fingerprint();
+    // These tests exercise the whole ladder; the shipped ceiling is sonnet.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("ceiling = \"sonnet\"", "ceiling = \"opus\""),
+    )
+    .unwrap();
     for role in ["implementer", "tdd-red", "red-team", "milestone-red-team"] {
         let f = env.workspace().join(format!(".harness/agents/{role}.md"));
         let text = std::fs::read_to_string(&f).unwrap();
@@ -6745,7 +6753,9 @@ fn auto_chat_env() -> Env {
     env.seed_fingerprint();
     set_toml(
         &env,
-        &toml_text(&env).replacen("model = \"sonnet\"", "model = \"auto\"", 1),
+        &toml_text(&env)
+            .replacen("model = \"sonnet\"", "model = \"auto\"", 1)
+            .replacen("ceiling = \"sonnet\"", "ceiling = \"opus\"", 1),
     );
     env
 }

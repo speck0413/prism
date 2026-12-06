@@ -68,6 +68,16 @@ fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
             env.push((crate::context::LISTED_ENV.to_string(), listed.join(",")));
         }
     }
+    let m = &spec.meta;
+    for (key, list, sep) in [
+        (crate::orchestrate::MAIN_BASH_ENV, &m.main_bash, ","),
+        (crate::orchestrate::BLIND_ROLES_ENV, &m.blind_roles, ","),
+        (crate::orchestrate::BLIND_READ_ENV, &m.blind_read, " "),
+    ] {
+        if !list.is_empty() {
+            env.push((key.to_string(), list.join(sep)));
+        }
+    }
     match spec.compaction {
         Compaction::Default => {}
         Compaction::Window(n) => env.push((COMPACT_WINDOW_ENV.to_string(), n.to_string())),
@@ -505,6 +515,10 @@ mod tests {
             backend: None,
             compaction: None,
             allow: None,
+            team: Vec::new(),
+            lean: false,
+            blind: false,
+            max_turns: None,
             prompt: "p".into(),
         }];
         let argv = argv(&s, false);

@@ -40,6 +40,7 @@ pub mod memory;
 pub mod milestone;
 pub mod models;
 pub mod modes;
+pub mod orchestrate;
 pub mod planner;
 pub mod profile;
 pub mod prompt;

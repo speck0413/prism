@@ -6,13 +6,19 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
-const WORKFLOWS: [(&str, &str); 4] = [
+const WORKFLOWS: [(&str, &str); 7] = [
     ("quick", include_str!("defaults/workflows/quick.toml")),
     ("standard", include_str!("defaults/workflows/standard.toml")),
     ("full", include_str!("defaults/workflows/full.toml")),
     ("tdd", include_str!("defaults/workflows/tdd.toml")),
+    ("single", include_str!("defaults/workflows/single.toml")),
+    ("lead", include_str!("defaults/workflows/lead.toml")),
+    (
+        "orchestrated",
+        include_str!("defaults/workflows/orchestrated.toml"),
+    ),
 ];
-pub(crate) const AGENTS: [(&str, &str); 10] = [
+pub(crate) const AGENTS: [(&str, &str); 16] = [
     ("planner", include_str!("defaults/agents/planner.md")),
     ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
     (
@@ -38,6 +44,18 @@ pub(crate) const AGENTS: [(&str, &str); 10] = [
     ),
     ("worker", include_str!("defaults/agents/worker.md")),
     ("explorer", include_str!("defaults/agents/explorer.md")),
+    ("single", include_str!("defaults/agents/single.md")),
+    ("lead", include_str!("defaults/agents/lead.md")),
+    (
+        "orchestrator",
+        include_str!("defaults/agents/orchestrator.md"),
+    ),
+    ("builder", include_str!("defaults/agents/builder.md")),
+    ("e2e-tester", include_str!("defaults/agents/e2e-tester.md")),
+    (
+        "ui-reviewer",
+        include_str!("defaults/agents/ui-reviewer.md"),
+    ),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
 const GITIGNORE: &str = "runs/\n";

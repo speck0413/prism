@@ -26,6 +26,10 @@ pub struct Call {
     pub task_tools: Vec<String>,
     pub task_skills: Vec<String>,
     pub task_mcp: Vec<String>,
+    /// A run-scope role's team: replaces the workspace's subagents for this call (empty: none).
+    pub subagents: Option<Vec<Agent>>,
+    /// The tasks a run-scope call works through: dispatches show on them.
+    pub run_tasks: Vec<u32>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -100,7 +104,18 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let hint = task_id.map_or(String::new(), |id| {
         crate::templates::text(Some(ws), "thread-hint", &[("id", &format!("{id:04}"))])
     });
-    let _dispatching = task_id.map(|id| thread::dispatching(ws, id));
+    let run_tasks = call.run_tasks.clone();
+    let _dispatching: Vec<_> = if run_tasks.is_empty() {
+        task_id
+            .map(|id| thread::dispatching(ws, id))
+            .into_iter()
+            .collect()
+    } else {
+        run_tasks
+            .iter()
+            .map(|id| thread::dispatching(ws, *id))
+            .collect()
+    };
     let prompt = crate::templates::text(
         Some(ws),
         "dispatch",
@@ -134,14 +149,27 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     if !call.task_tools.is_empty() && !req.spec.tools.iter().any(|t| t == "Agent") {
         req.spec.agents.clear();
     }
+    if let Some(team) = call.subagents {
+        req.spec.agents = setup.agents_under_ceiling(&req.spec.backend, team);
+    }
+    let guarded = !req.spec.meta.main_bash.is_empty() || !req.spec.meta.blind_roles.is_empty();
+    if guarded && req.spec.hook_exe.is_none() {
+        req.spec.hook_exe = std::env::current_exe().ok();
+    }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();
     req.spec.meta.mcp = call.task_mcp.clone();
     req.spec.meta.scoped = scoped;
     preflight(backend.as_ref(), &req.spec)?;
+    let mut tracker = (!run_tasks.is_empty()).then(|| {
+        crate::orchestrate::Tracker::new(ws, call_agent.as_deref().unwrap_or("harness"), run_tasks)
+    });
     let result = run_with_mcp(ws, setup, backend.as_ref(), &req, |e| {
         if let Some(id) = task_id {
             thread_event(ws, id, call_agent.as_deref(), e);
+        }
+        if let Some(t) = tracker.as_mut() {
+            t.event(e);
         }
     });
     if let (Err(e), Some(id)) = (&result, task_id) {
