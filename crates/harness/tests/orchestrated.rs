@@ -971,3 +971,74 @@ fn ctrl_c_exits_with_the_interrupt_code_and_a_rerun_after_the_last_round_is_bloc
     assert_eq!(env.calls(), 3);
     assert_eq!(env.state("0001"), "blocked");
 }
+
+fn set_run_budget(env: &Env, usd: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("run_usd = "),
+        "the template documents [budget] run_usd"
+    );
+    let text = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("run_usd = ") {
+                format!("run_usd = {usd}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(cfg, text).unwrap();
+}
+
+#[test]
+fn the_run_budget_covers_all_rounds_and_stops_the_run_as_needs_you() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.015");
+    let out = env.ok(&["flow", "run", "--all"]);
+    // Each fake call costs 0.01: round 2 takes the run over 0.015, so there is no round 3.
+    assert_eq!(env.calls(), 2, "{out}");
+    let remaining: f64 = flag(&env.call(2), "--max-budget-usd").parse().unwrap();
+    assert!((remaining - 0.005).abs() < 1e-9, "{remaining}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert_eq!(env.state("0002"), "blocked");
+    assert!(out.contains("run budget"), "{out}");
+    assert!(out.contains("0.02") && out.contains("0.01"), "{out}");
+}
+
+#[test]
+fn the_run_budget_holds_across_a_stop_and_a_rerun() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.015");
+    env.hook(2, "touch in-round-2; sleep 60");
+    let mut run = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("round 2", || env.workspace().join("in-round-2").exists());
+    signal("-TERM", run.id());
+    run.wait().unwrap();
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3, "{out}");
+    let remaining: f64 = flag(&env.call(3), "--max-budget-usd").parse().unwrap();
+    assert!((remaining - 0.005).abs() < 1e-9, "{remaining}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert!(out.contains("run budget"), "{out}");
+}
+
+#[test]
+fn a_run_budget_already_spent_starts_no_session() {
+    let env = Env::new("false");
+    env.run_ready("single");
+    set_run_budget(&env, "0.005");
+    let out = env.ok(&["flow", "run", "--all"]);
+    // The first round is paid for before its cost is known; then the run stops.
+    assert_eq!(env.calls(), 1, "{out}");
+    assert_eq!(env.state("0001"), "blocked");
+}

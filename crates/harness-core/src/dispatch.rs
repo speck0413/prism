@@ -32,6 +32,9 @@ pub struct Call {
     pub run_tasks: Vec<u32>,
     /// A lower turn limit for this call than `[guard] max_turns_per_call`.
     pub max_turns: Option<u64>,
+    /// A lower spend limit for this call than `[guard] max_budget_usd_per_call`: what is left of
+    /// the run's budget.
+    pub max_budget_usd: Option<f64>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -168,6 +171,9 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     if let Some(n) = call.max_turns {
         req.spec.guard.max_turns_per_call = n;
+    }
+    if let Some(usd) = call.max_budget_usd {
+        req.spec.guard.max_budget_usd_per_call = usd;
     }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();

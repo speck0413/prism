@@ -71,6 +71,9 @@ mode = "own"                     # own: the harness's minimal prompt and tools |
 [gates]                          # the harness's own checks after a run-scope session (single, lead, orchestrated)
 enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
 
+[budget]                         # what a whole run may spend, over all its rounds together
+run_usd = 10.0                   # stops the run as needs-you at this many dollars (0 = no cap); each round is capped at what is left. About 3x the dearest run measured, below 3 rounds at the per-call cap
+
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale

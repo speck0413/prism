@@ -493,6 +493,10 @@ impl Run<'_> {
                     if st.scope == Scope::Run {
                         self.keep_run_tests(&st);
                     }
+                    if self.budget_left().is_some_and(|left| left <= 0.0) {
+                        let why = self.budget_spent();
+                        return self.block(&st.id, why, log);
+                    }
                     if attempt >= st.max_attempts {
                         let why = format!("{} failed {attempt} times", st.id);
                         return self.block(&st.id, why, log);
@@ -543,6 +547,23 @@ impl Run<'_> {
             frozen.entry(k).or_insert(v);
         }
         *self.freeze_glob.borrow_mut() = glob.clone();
+    }
+
+    /// What is left of the run's budget; `None` when the cap is off.
+    fn budget_left(&self) -> Option<f64> {
+        let limit = self.setup.config.budget.run_usd;
+        (limit > 0.0).then(|| limit - self.spent.get())
+    }
+
+    /// The reason the run stops when its budget is gone.
+    fn budget_spent(&self) -> String {
+        self.say(
+            "budget_spent",
+            &[
+                ("spent", &format!("{:.2}", self.spent.get())),
+                ("limit", &format!("{:.2}", self.setup.config.budget.run_usd)),
+            ],
+        )
     }
 
     fn enter(&mut self, state: &str, note: &str) -> Result<()> {
@@ -622,6 +643,15 @@ impl Run<'_> {
                     .then(|| usable(&self.wf.states[prev].id))
                     .flatten()
             });
+            // A round may spend what is left of the run's budget, no more.
+            let left = self.budget_left();
+            if left.is_some_and(|l| l <= 0.0) {
+                return Ok(Step::Blocked(self.budget_spent()));
+            }
+            let per_call = self.setup.config.guard.max_budget_usd_per_call;
+            let max_budget_usd = left
+                .map(|l| (l * 1e6).round() / 1e6)
+                .filter(|l| per_call <= 0.0 || *l < per_call);
             let ui_cmd = st.ui_check.as_ref().filter(|_| self.task.ui);
             let mut extra_allow: Vec<String> = [&st.check, &st.precheck, &ui_cmd.cloned()]
                 .into_iter()
@@ -691,6 +721,7 @@ impl Run<'_> {
                 task_skills: scope.skills,
                 task_mcp: scope.mcp,
                 max_turns: (on_floor && cap > 0).then_some(cap),
+                max_budget_usd,
                 compaction: self
                     .task
                     .compaction
@@ -740,6 +771,10 @@ impl Run<'_> {
                         ),
                         Cause::Stalled,
                     ));
+                }
+                // The cap of this call was what was left of the run's budget: say that.
+                if rule == crate::guard::MAX_BUDGET && max_budget_usd.is_some() {
+                    return Ok(Step::Blocked(self.budget_spent()));
                 }
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
             }
