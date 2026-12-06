@@ -1060,3 +1060,56 @@ fn a_run_budget_already_spent_starts_no_session() {
     assert_eq!(env.calls(), 1, "{out}");
     assert_eq!(env.state("0001"), "blocked");
 }
+
+fn set_ui_check(env: &Env, cmd: &str) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("ui = \"harness ui-check\""));
+    std::fs::write(
+        cfg,
+        text.replace("ui = \"harness ui-check\"", &format!("ui = \"{cmd}\"")),
+    )
+    .unwrap();
+}
+
+#[test]
+fn both_gates_run_every_round_and_the_feedback_has_both_failures() {
+    let env = Env::new("test -f built || { echo e2e-boom; exit 3; }");
+    set_ui_check(&env, "test -f styled || { echo ui-boom; exit 4; }");
+    env.run_ready("single");
+    env.hook(2, "touch built styled");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    let p = env.stdin(2);
+    assert!(p.contains("e2e-boom") && p.contains("exited 3"), "{p}");
+    assert!(p.contains("ui-boom") && p.contains("exited 4"), "{p}");
+    assert_eq!(env.state("0001"), "done");
+}
+
+#[test]
+fn a_final_message_without_a_signal_is_judged_by_the_gates_and_the_thread_says_so() {
+    // The gates pass: the run is done, not blocked.
+    let env = Env::new("test -f built");
+    env.run_ready("single");
+    env.hook(1, "touch built");
+    std::fs::write(env.path("t/reply.1"), "finished the work, nothing more").unwrap();
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    assert_eq!(env.state("0001"), "done");
+    // The run's thread is the one of the UI task that carries it.
+    assert!(
+        env.thread("0002").contains("gates decided"),
+        "{}",
+        env.thread("0002")
+    );
+
+    // The gates fail: a normal failed round, resumed with the failure.
+    let env = Env::new("test -f built || { echo e2e-boom; exit 3; }");
+    env.run_ready("single");
+    std::fs::write(env.path("t/reply.1"), "I ran out of room").unwrap();
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    assert!(env.stdin(2).contains("e2e-boom"));
+    assert_eq!(env.state("0001"), "done");
+}

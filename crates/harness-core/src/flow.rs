@@ -824,7 +824,26 @@ impl Run<'_> {
                         Cause::Stalled,
                     ))
                 }
-                Signal::Blocked | Signal::Malformed => return Ok(Step::Blocked(n)),
+                // Outside a run-scope flow (or with no gate to judge the work) an unusable
+                // signal blocks the task.
+                Signal::Blocked => return Ok(Step::Blocked(n)),
+                Signal::Malformed if st.check.is_none() || st.scope != Scope::Run => {
+                    return Ok(Step::Blocked(n))
+                }
+                // A run's gates decide by their exit codes; the thread says the signal was missing.
+                Signal::Malformed => thread::record(
+                    self.ws,
+                    self.task.id,
+                    Tk::Signal,
+                    &agent.name,
+                    &self.say("signal_missing", &[]),
+                    serde_json::json!({
+                        "state": st.id,
+                        "attempt": attempt,
+                        "signal": "missing",
+                        "gates_decided": true,
+                    }),
+                ),
                 Signal::ChangesNeeded if st.check.is_none() => {
                     return Ok(Step::Fail(
                         self.say("agent_reported", &[("note", &n)]),
@@ -909,8 +928,14 @@ impl Run<'_> {
         }
         let result = run_check(self.ws, cmd, &log, timeout)?;
         self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
+        // A run's gates both run every round, so one round's feedback has every failure.
+        let ui = if check_ok(st.expect, result) || st.scope == Scope::Run {
+            self.ui_gate(st, attempt, &note)?
+        } else {
+            None
+        };
         if check_ok(st.expect, result) {
-            if let Some(fail) = self.ui_gate(st, attempt, &note)? {
+            if let Some(fail) = ui {
                 return Ok(fail);
             }
             return match flagged {
@@ -922,7 +947,10 @@ impl Run<'_> {
                 _ => Ok(Step::Pass(note)),
             };
         }
-        let text = self.feedback("check", cmd, st.expect, result, &log, &note);
+        let mut text = self.feedback("check", cmd, st.expect, result, &log, &note);
+        if let Some(Step::Fail(ui_text, _, _)) = ui {
+            text = format!("{text}\n\n{ui_text}");
+        }
         // The floor model that edited nothing and still fails the check hands the task up.
         if let (Some((model, tried)), Cause::Capability) =
             (idle, self.cause_of(result, &log, denied))
