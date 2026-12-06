@@ -419,8 +419,9 @@ mod tests {
         for file in ["messages", "ui-check"] {
             let t = Template::parse(default_text(file).unwrap());
             for key in t.meta.keys() {
-                if key.starts_with("tool_") || key.starts_with("design_") {
-                    continue; // named from a tool or a guide
+                if key.starts_with("tool_") || key.starts_with("design_") || key.starts_with("esc_")
+                {
+                    continue; // named from a tool, a guide or an escalation option
                 }
                 assert!(
                     src.contains(&format!("\"{key}\"")),

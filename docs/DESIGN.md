@@ -895,10 +895,48 @@ between two checks.
 Only what has measured evidence is kept. `harness run "<words>"` sends the user's words to one
 session, unchanged. A model never rewrites the request: no brief, no classifier, no plan. The
 orchestrator is a state machine; it reads only the check's exit code, the frozen-test hashes and the
-agent's `SIGNAL:` line. A run starts on `[route] small` at low effort; a failed check (one the agent
-did not write) sends it up one rung (`medium`, then `large` if named) in a fresh session with a
-handoff. `--continue` carries on the last session. `--unfrozen` turns the frozen-test check off for
-test authoring.
+agent's `SIGNAL:` line. A run starts on `[route] small` at low effort. `--continue` with words
+carries on the last session. `--unfrozen` turns the frozen-test check off for test authoring.
+
+### Escalation is recommended, not automatic
+
+Changed 2026-12-06 (owner: "find a path to recommend escalation; the user should step in").
+**This is a control and UX change that needs the owner's approval; it is not auto-approved.**
+The old behaviour (a failed check steps up small -> medium -> large by itself) is still there
+behind `[escalate] auto = true`.
+
+- Strike 1: the check (one the agent did not write) fails. The run tries once more on the same size,
+  in a fresh session with a handoff (the user's words, the check's output tail, the agent's own
+  `SIGNAL:` note as the ruled-out line).
+- Strike 2 on the same size: the run stops, the work tree stays, and the run is "needs you" (red in
+  the TUI and egui dashboards; a terminal message; `needs_you` in
+  `.harness/runs/run-state.json`). It shows the check command, the last 15 lines of its output, what
+  the agent said it tried (the structured `SIGNAL:` note, no prose parsing), and ranked options with a
+  one-line reason and rough cost, default first:
+  1. Add the missing fact: the user types one line, it is appended to the rules file (`AGENTS.md` or
+     `CLAUDE.md`), and the run retries on the same size. Evidence: a person-written rules line moved
+     results 6/18 -> 18/18, and agents do not ask for missing facts on their own.
+  2. Try the next size: a fresh session with a compact handoff (brief, failing log tail, ruled-out
+     note). Shown in plain words ("medium"), with "about 5 to 8 times the cost of a run at this size"
+     (small -> medium; models stay hidden unless advanced choices are on). Absent on the last size.
+  3. Split it: the user names a smaller first step, which becomes the request.
+  4. Stop here: nothing more runs; the tree is the user's.
+- Enter takes the default: `add-fact`, or `[escalate] default = "add-fact" | "size-up" | "stop"`.
+  The default is listed first.
+- `harness run --continue` answers a stopped run: on a terminal it asks (Enter, a letter or a number);
+  `--option add-fact|size-up|split|stop` with `--text "..."` answers from a script, and `--size up`
+  is the explicit size-up. A budget stop, a usage limit or a guard stop are unchanged.
+- Headless (`--headless`, or no terminal): stop with **exit code 3** and the options in the
+  run-state JSON so a script or remote client can pick with `--continue --option`. Nothing escalates
+  unless `[escalate] auto = true` (default false), which steps up on the first failed check as before.
+- Prompt and option texts live in `prompts/messages.md` (`esc_*`), not in Rust.
+
+Blind benchmark that would measure it (not yet run): tasks where the small size fails its check
+twice. Arms: (A) automatic size-up (`auto = true`), (B) add-fact with a scripted user who types the
+one missing fact, (C) size-up chosen by a scripted user, (D) stop. Same tasks, same frozen tests,
+checks the agent did not write; report pass rate, dollars and minutes per arm, and how often the
+scripted user's fact matched the real cause. Until then the order of the options is a recommendation
+from the evidence table, not a measured ranking.
 
 ### Evidence
 

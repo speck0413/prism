@@ -42,6 +42,8 @@ impl State {
 pub enum Reason {
     SignIn,
     ConnectionLost,
+    /// A run failed its check twice and waits for the user to choose.
+    Choose,
 }
 
 /// The owner's colours: done green, running yellow, failed red, idle grey. Needs you is its own
@@ -285,8 +287,12 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         .chain(sessions.iter().map(|d| iso_from_unix(d.updated)))
         .max();
 
+    let waiting = crate::runstate::RunState::load(&ws, 0, "run").and_then(|r| r.needs_you);
     if cx.signed_in == Some(false) {
         s.set(State::NeedsYou, Some(Reason::SignIn));
+    } else if let Some(n) = waiting.filter(|_| !live) {
+        s.detail = Some(n.why);
+        s.set(State::NeedsYou, Some(Reason::Choose));
     } else if live {
         s.set(State::Running, None);
     } else {

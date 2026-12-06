@@ -29,7 +29,8 @@ enum Command {
     Init,
     /// Do what you ask in one session: your words go to the agent unchanged, the check judges the result
     Run {
-        request: String,
+        /// Your words; leave out with --continue to answer a run that stopped and asked
+        request: Option<String>,
         /// Use this model instead of the routing (a family word or a [models.<name>] entry)
         #[arg(long)]
         model: Option<String>,
@@ -42,6 +43,18 @@ enum Command {
         /// Tests that exist may change (writing tests)
         #[arg(long)]
         unfrozen: bool,
+        /// Never ask: a run that fails its check twice stops with exit code 3 and the options in the run-state file
+        #[arg(long)]
+        headless: bool,
+        /// Answer a run that stopped: add-fact, size-up, split or stop (with --continue)
+        #[arg(long)]
+        option: Option<String>,
+        /// The line that add-fact or split takes
+        #[arg(long)]
+        text: Option<String>,
+        /// `up`: try one size up (the same as --option size-up; with --continue)
+        #[arg(long)]
+        size: Option<String>,
     },
     /// Show the workspace, the Claude call and what it would load
     Doctor,
@@ -442,7 +455,20 @@ fn main() -> Result<()> {
             blind,
             cont,
             unfrozen,
-        }) => runcmd::run(&request, model, blind, cont, unfrozen),
+            headless,
+            option,
+            text,
+            size,
+        }) => runcmd::run(runcmd::Args {
+            request,
+            model,
+            blind,
+            cont,
+            unfrozen,
+            headless,
+            option: option.or(size.filter(|s| s == "up").map(|_| "size-up".into())),
+            text,
+        }),
         Some(Command::Doctor) => commands::doctor(),
         Some(Command::Tools { role }) => commands::tools(role.as_deref()),
         Some(Command::Ask {

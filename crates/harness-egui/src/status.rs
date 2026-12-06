@@ -41,6 +41,7 @@ pub fn reason_word(r: Reason) -> &'static str {
     match r {
         Reason::SignIn => "Sign in",
         Reason::ConnectionLost => "Reconnect",
+        Reason::Choose => "Choose next step",
     }
 }
 
@@ -48,5 +49,6 @@ pub fn reason_icon(r: Reason) -> Icon {
     match r {
         Reason::SignIn => Icon::Lock,
         Reason::ConnectionLost => Icon::LinkOff,
+        Reason::Choose => Icon::Person,
     }
 }

@@ -1,37 +1,170 @@
 //! `harness run`: one session with the user's words unchanged, judged by a check the agent did
-//! not write.
+//! not write. A check that fails twice stops the run and asks the user what next.
 
-use anyhow::Result;
-use harness_core::run::{self, Opts, Outcome};
+use anyhow::{bail, Result};
+use harness_core::run::{self, Choice, Opts, Outcome};
+use harness_core::runstate::Recommendation;
 use harness_core::setup::Setup;
+use harness_core::templates;
+use std::io::{BufRead, IsTerminal, Write};
 
-pub fn run(
-    request: &str,
-    model: Option<String>,
-    blind: bool,
-    cont: bool,
-    unfrozen: bool,
-) -> Result<()> {
+pub struct Args {
+    pub request: Option<String>,
+    pub model: Option<String>,
+    pub blind: bool,
+    pub cont: bool,
+    pub unfrozen: bool,
+    pub headless: bool,
+    pub option: Option<String>,
+    pub text: Option<String>,
+}
+
+/// Red on a terminal: this needs you.
+fn red(s: &str) -> String {
+    if std::io::stdout().is_terminal() {
+        format!("\x1b[31m{s}\x1b[0m")
+    } else {
+        s.to_string()
+    }
+}
+
+/// The card of a stopped run: what failed, what the agent said, the ranked options.
+fn show(ws: &harness_core::workspace::Workspace, rec: &Recommendation) {
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    println!("{}", red(&format!("needs you: {}", rec.why)));
+    if !rec.tried.is_empty() {
+        println!("{}", say("esc_tried", &[("tried", &rec.tried)]));
+    }
+    println!("{}", say("esc_tail_head", &[]));
+    for l in rec.tail.lines() {
+        println!("  {l}");
+    }
+    for (i, o) in rec.options.iter().enumerate() {
+        let letter = (b'a' + i as u8) as char;
+        let star = if o.id == rec.default {
+            " (default)"
+        } else {
+            ""
+        };
+        println!(
+            "{letter}) {}{star}\n     {} Cost: {}.",
+            o.title, o.reason, o.cost
+        );
+    }
+}
+
+pub fn run(a: Args) -> Result<()> {
     let ws = crate::commands::workspace()?;
     let setup = Setup::load(&ws)?;
     harness_core::context::expose_binary_on_path()?;
     harness_core::stop::install();
-    let opts = Opts {
-        request: request.into(),
-        model,
-        blind,
-        cont,
-        unfrozen,
-    };
-    let mut log = |l: &str| println!("{l}");
-    match run::run(&ws, &setup, &opts, &mut log)? {
-        Outcome::Done => {
-            println!("done");
-            Ok(())
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(&ws), k, v);
+    let interactive =
+        !a.headless && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut choice = None;
+    if let Some(id) = &a.option {
+        if !a.cont {
+            bail!("--option and --size answer a run that stopped: add --continue");
         }
-        Outcome::NeedsYou { why } => {
-            println!("needs you: {why}");
+        choice = Some(match Choice::from_id(id, a.text.as_deref()) {
+            Some(c) => c,
+            None => bail!(say(
+                if matches!(id.as_str(), "add-fact" | "split") {
+                    "esc_need_text"
+                } else {
+                    "esc_bad_option"
+                },
+                &[]
+            )),
+        });
+    }
+    // `--continue` with no words and no option: answer the stopped run (ask here, or say how).
+    let pending = a.cont && a.request.is_none() && choice.is_none();
+    let mut opts = Opts {
+        request: a.request.clone().unwrap_or_default(),
+        model: a.model,
+        blind: a.blind,
+        cont: a.cont,
+        unfrozen: a.unfrozen,
+        choice,
+    };
+    if pending {
+        let rec = harness_core::runstate::RunState::load(&ws, 0, "run").and_then(|s| s.needs_you);
+        let Some(rec) = rec else {
+            println!("{}", say("esc_no_pending", &[]));
             std::process::exit(2);
+        };
+        if !interactive {
+            show(&ws, &rec);
+            println!("{}", say("esc_headless", &[]));
+            std::process::exit(3);
+        }
+        opts.choice = Some(ask(&ws, &rec)?);
+    } else if opts.request.is_empty() && opts.choice.is_none() {
+        bail!("give your words: harness run \"...\"");
+    }
+    let mut log = |l: &str| println!("{l}");
+    loop {
+        match run::run(&ws, &setup, &opts, &mut log)? {
+            Outcome::Done => {
+                println!("done");
+                return Ok(());
+            }
+            Outcome::Left => {
+                println!("{}", say("esc_left", &[]));
+                return Ok(());
+            }
+            Outcome::NeedsYou { why } => {
+                println!("needs you: {why}");
+                std::process::exit(2);
+            }
+            Outcome::Choose(rec) => {
+                show(&ws, &rec);
+                if !interactive {
+                    println!("{}", say("esc_headless", &[]));
+                    std::process::exit(3);
+                }
+                opts.choice = Some(ask(&ws, &rec)?);
+                opts.cont = false;
+            }
+        }
+    }
+}
+
+/// Ask on the terminal; Enter takes the default.
+fn ask(ws: &harness_core::workspace::Workspace, rec: &Recommendation) -> Result<Choice> {
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    let stdin = std::io::stdin();
+    let line = |prompt: &str| -> Result<String> {
+        print!("{prompt} ");
+        std::io::stdout().flush()?;
+        let mut s = String::new();
+        if stdin.lock().read_line(&mut s)? == 0 {
+            bail!("no answer given");
+        }
+        Ok(s)
+    };
+    loop {
+        let title = rec
+            .options
+            .iter()
+            .find(|o| o.id == rec.default)
+            .map_or("", |o| o.title.as_str());
+        let answer = line(&say("esc_pick", &[("default", title)]))?;
+        let Some(id) = run::pick(rec, &answer) else {
+            println!("{}", say("esc_bad_option", &[]));
+            continue;
+        };
+        let text = match id.as_str() {
+            "add-fact" | "split" => {
+                let key = format!("esc_ask_text_{}", id.replace('-', "_"));
+                Some(line(&say(&key, &[]))?)
+            }
+            _ => None,
+        };
+        match Choice::from_id(&id, text.as_deref()) {
+            Some(c) => return Ok(c),
+            None => println!("{}", say("esc_need_text", &[])),
         }
     }
 }

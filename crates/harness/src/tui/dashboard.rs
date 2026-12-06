@@ -192,6 +192,7 @@ fn reason_word(r: Option<Reason>) -> &'static str {
     match r {
         Some(Reason::SignIn) => "Sign in",
         Some(Reason::ConnectionLost) => "Reconnect",
+        Some(Reason::Choose) => "Choose next step",
         None => "Your turn",
     }
 }

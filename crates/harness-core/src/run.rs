@@ -1,14 +1,16 @@
 //! One run: the user's words go to one session unchanged; the gates judge the result in code
-//! (the check's exit code, the frozen tests); a failed check sends the run to the next rung in a
-//! fresh session with a short handoff. The orchestrator is a state machine: it never reads prose,
-//! only the exit code and the agent's `SIGNAL:` line.
+//! (the check's exit code, the frozen tests). A failed check gets one more try at the same size in
+//! a fresh session with a short handoff; a second failure stops the run and RECOMMENDS what to do
+//! next, and the user chooses (a bigger size only by choice, or `[escalate] auto`). The
+//! orchestrator is a state machine: it never reads prose, only the exit code and the agent's
+//! `SIGNAL:` line.
 
 use crate::agents;
 use crate::config::Config;
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::gate::{self as flow, parse_signal, CheckResult, Signal};
-use crate::runstate::{RunLock, RunState};
+use crate::runstate::{EscalateOption, Recommendation, RunLock, RunState};
 use crate::setup::Setup;
 use crate::templates;
 use crate::trust;
@@ -95,6 +97,70 @@ pub struct Opts {
     pub cont: bool,
     /// Tests may change (test authoring): the frozen-test check is off.
     pub unfrozen: bool,
+    /// The user's pick for a run that stopped and asked (`harness run --continue`).
+    pub choice: Option<Choice>,
+}
+
+/// What the user picked when a run stopped after two failed checks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Choice {
+    /// One line for the rules file, then retry at the same size.
+    AddFact(String),
+    /// A fresh session one size up, with a handoff.
+    SizeUp,
+    /// The user's smaller first step becomes the request.
+    Split(String),
+    /// Leave the files as they are.
+    Stop,
+}
+
+impl Choice {
+    /// The choice for an option id; `text` is the user's line where the option takes one.
+    pub fn from_id(id: &str, text: Option<&str>) -> Option<Self> {
+        let t = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        match id {
+            "add-fact" => t.map(Self::AddFact),
+            "split" => t.map(Self::Split),
+            "size-up" => Some(Self::SizeUp),
+            "stop" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// The option id a typed answer means: empty takes the default; a number, a letter (a, b, ...) or
+/// an id picks that option.
+pub fn pick(rec: &Recommendation, line: &str) -> Option<String> {
+    let l = line.trim().to_lowercase();
+    if l.is_empty() {
+        return Some(rec.default.clone());
+    }
+    let by_index = |i: usize| rec.options.get(i).map(|o| o.id.clone());
+    if let Ok(n) = l.parse::<usize>() {
+        return by_index(n.checked_sub(1)?);
+    }
+    if l.len() == 1 && l.as_bytes()[0].is_ascii_lowercase() {
+        return by_index((l.as_bytes()[0] - b'a') as usize);
+    }
+    rec.options.iter().find(|o| o.id == l).map(|o| o.id.clone())
+}
+
+/// Put the user's fact into the rules file: the first of `AGENTS.md` and `CLAUDE.md` that
+/// exists, else a new `CLAUDE.md`.
+fn add_fact(ws: &Workspace, fact: &str) -> Result<()> {
+    let name = crate::context::RULES_FILES
+        .iter()
+        .find(|f| ws.root.join(f).exists())
+        .unwrap_or(&"CLAUDE.md");
+    let path = ws.root.join(name);
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(fact.trim());
+    text.push('\n');
+    std::fs::write(&path, text)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +169,11 @@ pub enum Outcome {
     Done,
     /// Needs a person: why.
     NeedsYou { why: String },
+    /// The user chose to stop: nothing more runs, the files stay as they are.
+    Left,
+    /// The check failed twice: stopped, with ranked options to choose from (also in the
+    /// run-state file).
+    Choose(Box<Recommendation>),
 }
 
 /// The check that judges the run, and that the agent did not write: `[checks] e2e` when the owner
@@ -174,18 +245,59 @@ pub fn run(
         ..RunState::default()
     };
     let last = RunState::load(ws, 0, "run");
-    let mut prompt = opts.request.clone();
+    let mut request = opts.request.clone();
+    let mut prompt = request.clone();
     let mut resume = None;
-    if opts.cont {
+    let mut ri = 0usize;
+    let mut strikes = 0u32;
+    if let Some(choice) = &opts.choice {
+        let Some(l) = last.as_ref().filter(|l| l.needs_you.is_some()) else {
+            return Ok(Outcome::NeedsYou {
+                why: say("esc_no_pending", &[]),
+            });
+        };
+        let rec = l.needs_you.clone().unwrap_or_default();
+        request = l.request.clone();
+        ri = l.rung.min(rungs.len() - 1);
+        state.spent_usd = l.spent_usd;
+        state.request = request.clone();
+        let again = |ws: &Workspace, req: &str| handoff(ws, req, &rec.cmd, &rec.tried, &rec.tail);
+        match choice {
+            Choice::Stop => {
+                RunState::clear(ws);
+                return Ok(Outcome::Left);
+            }
+            Choice::AddFact(fact) => {
+                add_fact(ws, fact)?;
+                prompt = again(ws, &request);
+            }
+            Choice::SizeUp => {
+                if ri + 1 >= rungs.len() {
+                    return Ok(Outcome::NeedsYou {
+                        why: say("esc_bad_option", &[]),
+                    });
+                }
+                ri += 1;
+                log(&say("run_escalated", &[("model", &rungs[ri].model)]));
+                prompt = again(ws, &request);
+            }
+            Choice::Split(step) => {
+                request = step.clone();
+                state.request = request.clone();
+                prompt = request.clone();
+            }
+        }
+    } else if opts.cont {
         if let Some(l) = &last {
             resume = Some((l.session_id.clone(), l.session_model.clone()));
             state.spent_usd = 0.0;
         }
     }
-    for (i, rung) in rungs.iter().enumerate() {
-        if i > 0 {
-            log(&say("run_escalated", &[("model", &rung.model)]));
-        }
+    state.request = request.clone();
+    loop {
+        let rung = &rungs[ri];
+        let last_rung = ri + 1 >= rungs.len();
+        state.rung = ri;
         let left = (cfg.budget.run_usd > 0.0).then_some(cfg.budget.run_usd - state.spent_usd);
         if left.is_some_and(|l| l <= 0.0) {
             return Ok(Outcome::NeedsYou {
@@ -225,6 +337,7 @@ pub fn run(
         state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
         state.session_id = out.session_id.clone();
         state.session_model = Some(rung.model.clone());
+        state.needs_you = None;
         state.save(ws);
         if let Some((_, resets)) = &out.rate_limit {
             return Ok(Outcome::NeedsYou {
@@ -244,8 +357,10 @@ pub fn run(
                 .as_ref()
                 .or(out.done.as_ref().filter(|d| d.is_error).map(|d| &d.result))
         {
-            if i + 1 < rungs.len() {
-                prompt = handoff(ws, opts, gate.as_deref().unwrap_or(""), "", e);
+            if cfg.escalate.auto && !last_rung {
+                prompt = handoff(ws, &request, gate.as_deref().unwrap_or(""), "", e);
+                ri += 1;
+                log(&say("run_escalated", &[("model", &rungs[ri].model)]));
                 continue;
             }
             return Ok(Outcome::NeedsYou {
@@ -282,21 +397,107 @@ pub fn run(
         let tail = std::fs::read_to_string(&logp).unwrap_or_default();
         let lines: Vec<&str> = tail.lines().collect();
         let tail = lines[lines.len().saturating_sub(cfg.run.tail_lines)..].join("\n");
-        log(&say(
-            "run_check_failed",
-            &[("cmd", cmd), ("model", &rung.model)],
-        ));
-        prompt = handoff(ws, opts, cmd, &out.last_text, &tail);
-        if matches!(result, CheckResult::TimedOut) && i + 1 >= rungs.len() {
-            break;
+        strikes += 1;
+        let tried = if signal == Signal::Malformed {
+            String::new()
+        } else {
+            note
+        };
+        prompt = handoff(ws, &request, cmd, &tried, &tail);
+        if cfg.escalate.auto && !last_rung {
+            log(&say(
+                "run_check_failed",
+                &[("cmd", cmd), ("model", &rung.model)],
+            ));
+            ri += 1;
+            strikes = 0;
+            log(&say("run_escalated", &[("model", &rungs[ri].model)]));
+            continue;
         }
+        if strikes < 2 && !last_rung_final(cfg.escalate.auto, last_rung) {
+            log(&say("run_retry", &[("cmd", cmd)]));
+            continue;
+        }
+        let shown = lines[lines.len().saturating_sub(15)..].join("\n");
+        let rec = recommend(ws, setup, ri, rungs.len(), cmd, &shown, &tried);
+        state.needs_you = Some(rec.clone());
+        state.save(ws);
+        return Ok(Outcome::Choose(Box::new(rec)));
     }
-    Ok(Outcome::NeedsYou {
-        why: say("run_gave_up", &[("cmd", gate.as_deref().unwrap_or(""))]),
-    })
 }
 
-fn handoff(ws: &Workspace, opts: &Opts, cmd: &str, ruled_out: &str, log_tail: &str) -> String {
+/// With `auto` on the last size there is no retry: the first failure stops.
+fn last_rung_final(auto: bool, last_rung: bool) -> bool {
+    auto && last_rung
+}
+
+/// The size in plain words.
+fn size_word(i: usize, n: usize) -> &'static str {
+    match (n, i) {
+        (1, _) => "chosen",
+        (_, 0) => "small",
+        (_, 1) => "medium",
+        _ => "large",
+    }
+}
+
+/// The ranked options for a run that failed twice, the default first.
+fn recommend(
+    ws: &Workspace,
+    setup: &Setup,
+    ri: usize,
+    n: usize,
+    cmd: &str,
+    tail: &str,
+    tried: &str,
+) -> Recommendation {
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    let size = size_word(ri, n);
+    let next = size_word(ri + 1, n);
+    let mult = say(
+        if ri == 0 {
+            "esc_mult_first"
+        } else {
+            "esc_mult_later"
+        },
+        &[],
+    );
+    let opt = |id: &str, key: &str, text: bool| EscalateOption {
+        id: id.into(),
+        title: say(&format!("esc_{key}_title"), &[("next", next)]),
+        reason: say(&format!("esc_{key}_reason"), &[]),
+        cost: say(&format!("esc_{key}_cost"), &[("mult", &mult)]),
+        needs_text: text,
+    };
+    let mut options = vec![opt("add-fact", "add_fact", true)];
+    if ri + 1 < n {
+        options.push(opt("size-up", "size_up", false));
+    }
+    options.push(opt("split", "split", true));
+    options.push(opt("stop", "stop", false));
+    let want = setup.config.escalate.default.as_str();
+    let default = options
+        .iter()
+        .find(|o| o.id == want)
+        .map_or("add-fact", |o| o.id.as_str())
+        .to_string();
+    // The default goes first.
+    if let Some(i) = options.iter().position(|o| o.id == default) {
+        let o = options.remove(i);
+        options.insert(0, o);
+    }
+    Recommendation {
+        why: say("esc_stopped", &[("cmd", cmd), ("size", size)]),
+        cmd: cmd.into(),
+        tail: tail.into(),
+        tried: tried.into(),
+        size: size.into(),
+        options,
+        default,
+    }
+}
+
+fn handoff(ws: &Workspace, request: &str, cmd: &str, ruled_out: &str, log_tail: &str) -> String {
     let t = |s: &str| {
         s.chars()
             .rev()
@@ -310,7 +511,7 @@ fn handoff(ws: &Workspace, opts: &Opts, cmd: &str, ruled_out: &str, log_tail: &s
         Some(ws),
         "run-handoff",
         &[
-            ("request", &opts.request),
+            ("request", request),
             ("cmd", cmd),
             ("ruled_out", &t(ruled_out)),
             ("log_tail", &t(log_tail)),

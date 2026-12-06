@@ -119,6 +119,43 @@ pub struct RunState {
     pub session_model: Option<String>,
     #[serde(default)]
     pub spent_usd: f64,
+    /// The user's words of the run that stopped for a choice, and the rung it stopped on.
+    #[serde(default)]
+    pub request: String,
+    #[serde(default)]
+    pub rung: usize,
+    /// Set while the run waits for the user: what failed and the options to pick from.
+    #[serde(default)]
+    pub needs_you: Option<Recommendation>,
+}
+
+/// What a run that failed its check twice shows the user, and keeps in the run-state file so a
+/// script or a remote client can pick without a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recommendation {
+    /// The sentence that says what happened.
+    pub why: String,
+    pub cmd: String,
+    /// The last lines of the check's output.
+    pub tail: String,
+    /// The agent's own note from its final `SIGNAL:` line.
+    pub tried: String,
+    /// Plain-word size the run stopped on (small, medium, large).
+    pub size: String,
+    pub options: Vec<EscalateOption>,
+    /// The id of the option Enter takes.
+    pub default: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EscalateOption {
+    /// `add-fact`, `size-up`, `split` or `stop`.
+    pub id: String,
+    pub title: String,
+    pub reason: String,
+    pub cost: String,
+    /// Whether the option needs a line of text from the user.
+    pub needs_text: bool,
 }
 
 fn state_path(ws: &Workspace) -> PathBuf {

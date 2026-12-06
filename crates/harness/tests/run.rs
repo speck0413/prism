@@ -191,21 +191,220 @@ fn the_users_words_reach_the_agent_unchanged_with_the_search_line_and_the_run_is
     );
 }
 
-#[test]
-fn a_failed_check_goes_up_one_rung_in_a_fresh_session_with_a_handoff() {
+/// A run whose check fails on the first two calls (the third succeeds when `built` exists).
+fn stopped_env() -> (Env, Output) {
     let env = Env::new(Some("echo STILL-RED; test -f built"));
     env.write("CLAUDE.md", GOOD_RULES);
+    for n in [1, 2] {
+        std::fs::write(
+            env.path(&format!("t/reply.{n}")),
+            "SIGNAL: changes_needed tried the obvious fix",
+        )
+        .unwrap();
+    }
+    env.hook(3, "touch built");
+    let out = env.with(&["run", "make it work"], "");
+    (env, out)
+}
+
+fn state(env: &Env) -> serde_json::Value {
+    let t = std::fs::read_to_string(env.workspace().join(".harness/runs/run-state.json")).unwrap();
+    serde_json::from_str(&t).unwrap()
+}
+
+#[test]
+fn a_first_failed_check_retries_at_the_same_size_and_a_second_stops_for_the_user() {
+    let (env, out) = stopped_env();
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(env.calls(), 2, "two attempts, then it stops");
+    assert!(flag(&env.call(1), "--model").contains("haiku"));
+    assert!(flag(&env.call(2), "--model").contains("haiku"), "same size");
+    assert!(
+        !env.call(2).contains(&"--resume".to_string()),
+        "fresh session"
+    );
+    let p = env.stdin(2);
+    assert!(
+        p.contains("STILL-RED") && p.contains("the obvious fix"),
+        "{p}"
+    );
+    let t = text(&out);
+    assert!(t.contains("needs you") && t.contains("STILL-RED"), "{t}");
+    assert!(t.contains("the obvious fix"), "{t}");
+    for w in [
+        "Add the missing fact",
+        "Try the medium size",
+        "Split it",
+        "Stop here",
+    ] {
+        assert!(t.contains(w), "{w} in {t}");
+    }
+    assert!(t.contains("5 to 8 times"), "{t}");
+    assert!(
+        !t.contains("haiku") && !t.contains("sonnet"),
+        "models stay hidden: {t}"
+    );
+    // The run-state file carries the same for a script.
+    let s = state(&env);
+    let n = &s["needs_you"];
+    let ids: Vec<&str> = n["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["add-fact", "size-up", "split", "stop"]);
+    assert_eq!(n["default"], "add-fact");
+    assert!(n["tail"].as_str().unwrap().contains("STILL-RED"));
+    assert_eq!(n["tried"], "tried the obvious fix");
+    // Headless is the same exit code.
+    let h = Env::new(Some("false"));
+    h.write("CLAUDE.md", GOOD_RULES);
+    let out = h.with(&["run", "--headless", "x"], "");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert!(text(&out).contains("--option"), "{}", text(&out));
+}
+
+#[test]
+fn add_fact_appends_the_line_to_the_rules_file_and_retries_at_the_same_size() {
+    let (env, _) = stopped_env();
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "add-fact",
+            "--text",
+            "ids are u16 in wire.rs",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let rules = std::fs::read_to_string(env.workspace().join("CLAUDE.md")).unwrap();
+    assert!(
+        rules.starts_with(GOOD_RULES) && rules.ends_with("ids are u16 in wire.rs\n"),
+        "{rules}"
+    );
+    assert_eq!(env.calls(), 3);
+    assert!(flag(&env.call(3), "--model").contains("haiku"));
+    assert!(!env.call(3).contains(&"--resume".to_string()));
+    assert!(env.stdin(3).contains("STILL-RED"));
+    assert!(state(&env)["needs_you"].is_null());
+    // It needs its line.
+    let (env, _) = stopped_env();
+    let out = env.with(&["run", "--continue", "--option", "add-fact"], "");
+    assert!(!out.status.success());
+    assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn size_up_starts_the_next_size_fresh_with_the_handoff() {
+    let (env, _) = stopped_env();
+    // `--size up` is the explicit escalation.
+    env.hook(3, "touch built");
+    let out = env.with(&["run", "--continue", "--size", "up"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 3);
+    assert!(
+        flag(&env.call(3), "--model").contains("sonnet"),
+        "{:?}",
+        env.call(3)
+    );
+    assert!(
+        !env.call(3).contains(&"--resume".to_string()),
+        "fresh session"
+    );
+    let p = env.stdin(3);
+    assert!(
+        p.contains("make it work") && p.contains("STILL-RED") && p.contains("the obvious fix"),
+        "{p}"
+    );
+}
+
+#[test]
+fn split_runs_the_users_smaller_step_and_stop_leaves_the_tree() {
+    let (env, _) = stopped_env();
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "split",
+            "--text",
+            "only the parser first",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        env.stdin(3).contains("only the parser first") && !env.stdin(3).contains("make it work"),
+        "{}",
+        env.stdin(3)
+    );
+    let (env, _) = stopped_env();
+    env.write("keep.txt", "mine\n");
+    let out = env.with(&["run", "--continue", "--option", "stop"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 2, "nothing more runs");
+    assert!(env.workspace().join("keep.txt").exists());
+    // Nothing waits any more.
+    let out = env.with(&["run", "--continue"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn the_default_comes_from_config_and_goes_first() {
+    let env = Env::new(Some("false"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        t.replace("default = \"add-fact\"", "default = \"size-up\""),
+    )
+    .unwrap();
+    let out = env.with(&["run", "x"], "");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let s = state(&env);
+    assert_eq!(s["needs_you"]["default"], "size-up");
+    assert_eq!(s["needs_you"]["options"][0]["id"], "size-up");
+}
+
+#[test]
+fn auto_true_steps_up_on_the_first_failed_check_without_asking() {
+    let env = Env::new(Some("echo STILL-RED; test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, t.replace("auto = false", "auto = true")).unwrap();
     env.hook(2, "touch built");
     env.ok(&["run", "make it work"]);
     assert_eq!(env.calls(), 2);
     assert!(flag(&env.call(1), "--model").contains("haiku"));
     assert!(flag(&env.call(2), "--model").contains("sonnet"));
-    assert!(
-        !env.call(2).contains(&"--resume".to_string()),
-        "a fresh session"
-    );
-    let p = env.stdin(2);
-    assert!(p.contains("make it work") && p.contains("STILL-RED"), "{p}");
+    assert!(env.stdin(2).contains("STILL-RED"));
+}
+
+#[test]
+fn a_typed_answer_picks_an_option_and_enter_takes_the_default() {
+    let rec = harness_core::runstate::Recommendation {
+        default: "add-fact".into(),
+        options: ["add-fact", "size-up", "split", "stop"]
+            .iter()
+            .map(|id| harness_core::runstate::EscalateOption {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let p = |l: &str| harness_core::run::pick(&rec, l);
+    assert_eq!(p("").as_deref(), Some("add-fact"));
+    assert_eq!(p("b").as_deref(), Some("size-up"));
+    assert_eq!(p("4").as_deref(), Some("stop"));
+    assert_eq!(p("split").as_deref(), Some("split"));
+    assert_eq!(p("z"), None);
+    assert_eq!(p("0"), None);
 }
 
 #[test]

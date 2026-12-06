@@ -37,6 +37,26 @@ pub struct Config {
     pub budget: BudgetConfig,
     pub testbench: TestbenchConfig,
     pub route: RouteConfig,
+    pub escalate: EscalateConfig,
+}
+
+/// `[escalate]`: what happens when the check fails twice on one size.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EscalateConfig {
+    /// The option Enter takes: `add-fact`, `size-up` or `stop`.
+    pub default: String,
+    /// True: step up a size on the first failed check without asking (the old behaviour).
+    pub auto: bool,
+}
+
+impl Default for EscalateConfig {
+    fn default() -> Self {
+        Self {
+            default: "add-fact".into(),
+            auto: false,
+        }
+    }
 }
 
 /// `[run]`: what one `harness run` shows and waits for.
@@ -262,8 +282,8 @@ impl Default for TestbenchConfig {
     }
 }
 
-/// `[route]`: the models a run climbs through. It starts on `small` at low effort; a failed check
-/// (one the agent did not write) goes up one step, in a new session with a handoff.
+/// `[route]`: the sizes of a run. It starts on `small` at low effort; a size up is the user's
+/// choice after two failed checks (or `[escalate] auto`), in a new session with a handoff.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct RouteConfig {
@@ -558,6 +578,7 @@ impl Default for Config {
             budget: BudgetConfig::default(),
             testbench: TestbenchConfig::default(),
             route: RouteConfig::default(),
+            escalate: EscalateConfig::default(),
         }
     }
 }
