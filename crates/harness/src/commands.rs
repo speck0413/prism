@@ -207,6 +207,15 @@ pub fn doctor() -> Result<()> {
             setup.config.permissions.is_open()
         )
     );
+    {
+        let mode = harness_core::sandbox::gate_mode(&setup.config.sandbox);
+        let (line, red) = harness_core::sandbox::gates_doctor_line(&setup.config.sandbox, &mode);
+        if red && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            println!("\x1b[31m{line}\x1b[0m");
+        } else {
+            println!("{line}");
+        }
+    }
     for line in backend.doctor(&req) {
         println!("{line}");
     }

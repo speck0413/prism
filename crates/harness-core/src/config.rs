@@ -198,6 +198,12 @@ pub struct SandboxConfig {
     pub enabled: bool,
     /// Stop a call when the sandbox cannot start (default: warn and run without).
     pub fail_if_unavailable: bool,
+    /// Run the harness's own gate commands (checks, ui check) inside the same kind of sandbox
+    /// (default true; only has an effect while `enabled`). `false` opts out.
+    pub gates: bool,
+    /// Let gate commands use the network (default false: none at all; loopback still works, since
+    /// a per-domain filter needs Claude's proxy, which the harness does not run).
+    pub gates_network: bool,
     /// Network domains besides the registries of the project's own tooling.
     pub allow_network: Vec<String>,
     /// Folders outside the workspace commands may write to (tool caches).
@@ -211,6 +217,8 @@ impl Default for SandboxConfig {
         Self {
             enabled: true,
             fail_if_unavailable: false,
+            gates: true,
+            gates_network: false,
             allow_network: Vec::new(),
             allow_write: ["~/.cargo", "~/.npm", "~/.cache"]
                 .map(String::from)

@@ -5256,17 +5256,26 @@ fn a_timed_out_check_leaves_no_process_behind() {
     let env = Env::flow("true");
     std::fs::write(
         env.workspace().join(".harness/workflows/srv.toml"),
-        "name='srv'\n[[state]]\nid='serve'\nkind='command'\ncheck='sleep 600 & echo $! > leftover.pid; wait'\ntimeout=1\nmax_attempts=1\n",
+        "name='srv'\n[[state]]\nid='serve'\nkind='command'\ncheck='sleep 47123 & wait'\ntimeout=1\nmax_attempts=1\n",
     )
     .unwrap();
     env.ok(&["task", "add", "Srv", "--workflow", "srv"]);
     env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "blocked");
-    let pid = env.ws_file("leftover.pid");
-    assert!(
-        gone(pid.trim()),
-        "the check's background process {pid} survived"
-    );
+    // Looked up by its command line: inside the gate sandbox the pid the shell sees is not the
+    // host's.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let alive = || {
+        Command::new("pgrep")
+            .args(["-f", "[s]leep 47123"])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(), "the check's background process survived");
 }
 
 #[test]

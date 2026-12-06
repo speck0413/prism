@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,21 +88,36 @@ pub fn check_ok(expect: Expect, result: CheckResult) -> bool {
     }
 }
 
-/// Run `sh -c cmd` in the workspace root, all output going to `log`.
-pub fn run_check(ws: &Workspace, cmd: &str, log: &Path, timeout: Duration) -> Result<CheckResult> {
+/// Run `sh -c cmd` in the workspace root, all output going to `log`, inside the OS sandbox
+/// (`[sandbox] gates`) with the same write rules as the agent's and the agent's environment.
+/// Where no sandbox is possible the check still runs, the log says so first, and with
+/// `fail_if_unavailable` it does not run.
+pub fn run_check(
+    ws: &Workspace,
+    cfg: &crate::config::SandboxConfig,
+    cmd: &str,
+    log: &Path,
+    timeout: Duration,
+) -> Result<CheckResult> {
     std::fs::create_dir_all(log.parent().context("log path")?)?;
-    let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let mut command = Command::new("sh");
+    let mut out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let mode = crate::sandbox::gate_mode(cfg);
+    if let Some(w) = mode.warning() {
+        if cfg.fail_if_unavailable {
+            anyhow::bail!("{w} fail_if_unavailable is set, so the check was not run.");
+        }
+        use std::io::Write;
+        let _ = writeln!(out, "harness: WARNING: {w}");
+    }
+    let mut command = crate::sandbox::gate_command(cfg, ws, &mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.
     crate::engine::own_group(&mut command);
     let mut child = command
-        .args(["-c", cmd])
-        .current_dir(&ws.root)
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out)
         .spawn()
-        .context("starting sh")?;
+        .context("starting the check")?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -793,7 +808,7 @@ impl Run<'_> {
                 "{:04}-{}-{attempt}-precheck.log",
                 self.task.id, st.id
             ));
-            let result = run_check(self.ws, pre, &plog, timeout)?;
+            let result = run_check(self.ws, &self.setup.config.sandbox, pre, &plog, timeout)?;
             self.record_check(st, attempt, "precheck", pre, Expect::Pass, result, &plog);
             if !check_ok(Expect::Pass, result) {
                 return Ok(Step::Fail(
@@ -803,7 +818,7 @@ impl Run<'_> {
                 ));
             }
         }
-        let result = run_check(self.ws, cmd, &log, timeout)?;
+        let result = run_check(self.ws, &self.setup.config.sandbox, cmd, &log, timeout)?;
         self.record_check(st, attempt, "check", cmd, st.expect, result, &log);
         if check_ok(st.expect, result) {
             if let Some(fail) = self.ui_gate(st, attempt, &note)? {
@@ -1091,7 +1106,7 @@ impl Run<'_> {
             .checks_dir()
             .join(format!("{:04}-{}-{attempt}-ui.log", self.task.id, st.id));
         let timeout = Duration::from_secs(st.timeout);
-        let result = run_check(self.ws, cmd, &log, timeout)?;
+        let result = run_check(self.ws, &self.setup.config.sandbox, cmd, &log, timeout)?;
         self.record_check(st, attempt, "ui check", cmd, Expect::Pass, result, &log);
         if check_ok(Expect::Pass, result) {
             return Ok(None);
@@ -1133,6 +1148,8 @@ impl Run<'_> {
                 "attempt": attempt,
                 "check": what,
                 "cmd": cmd,
+                "sandbox": crate::sandbox::gate_mode(&self.setup.config.sandbox).label(),
+                "sandbox_warning": crate::sandbox::gate_mode(&self.setup.config.sandbox).warning(),
                 "exit_code": match result { CheckResult::Exit(c) => Some(c), CheckResult::TimedOut => None },
                 "timed_out": result == CheckResult::TimedOut,
                 "log": shown.to_string(),
