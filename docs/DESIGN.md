@@ -905,7 +905,7 @@ test authoring.
 | Kept | Measured result | Report |
 |---|---|---|
 | "search every matching site" line in the `run` role | small model on 2/5/8-site bugs 0/5 -> 5/5 with the line; a "re-run the tests" control did nothing | council6-bench E1 (`~/Documents/projects/council6-bench/REPORT.md`) |
-| Blind folders by sandbox mount (`--blind`, `[testbench] blind`): hidden from every command and from `Read` | blind testbenches caught 99% of hard planted bugs vs 87-92% for self-written ones (n=12 per arm); needed for honest benchmarks | testbench blind-vs-self-written report (name to be filled in by the owner) |
+| Blind folders by sandbox mount (`--blind`, `[testbench] blind`): hidden from every command and from `Read` | blind testbenches caught 99% of hard planted bugs vs 87-92% for self-written ones (n=12 per arm); needed for honest benchmarks | sv-shaping benchmark report (2026-12-06): blind vs self-written testbenches against 19 hard mutants |
 | Frozen-test hash + check exit code as the gates | a green check obtained by editing existing tests proves nothing (covered by `tests/run.rs`) | `tests/run.rs` |
 | Deleting the old task machinery | one run path instead of tasks, board, planner, workflows | commit 71461c9 |
 | `prompts/company/*` | docs and templates only; no code path | none needed |
