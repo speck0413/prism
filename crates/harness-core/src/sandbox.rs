@@ -256,6 +256,8 @@ pub struct GateRules {
     pub root: PathBuf,
     pub writable: Vec<PathBuf>,
     pub read_only: Vec<PathBuf>,
+    /// Neither readable nor writable: credentials, for an agent that has the network open.
+    pub hidden: Vec<PathBuf>,
     pub network: bool,
 }
 
@@ -292,6 +294,7 @@ impl GateRules {
                 .filter_map(|p| expand_home(p, home.as_deref())),
         );
         GateRules {
+            hidden: Vec::new(),
             root: ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone()),
             writable: existing(writable),
             read_only: paths(&cfg.deny_write),
@@ -318,6 +321,13 @@ pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
     }
     for d in &r.read_only {
         a.extend(["--ro-bind".into(), s(d), s(d)]);
+    }
+    for h in &r.hidden {
+        if h.is_dir() {
+            a.extend(["--tmpfs".into(), s(h)]);
+        } else {
+            a.extend(["--ro-bind".into(), "/dev/null".into(), s(h)]);
+        }
     }
     a.extend(
         [
@@ -357,6 +367,9 @@ pub fn seatbelt_profile(r: &GateRules) -> String {
     }
     for d in &r.read_only {
         p.push_str(&format!("(deny file-write* (subpath {}))\n", sb_quote(d)));
+    }
+    for h in &r.hidden {
+        p.push_str(&format!("(deny file-read* (subpath {}))\n", sb_quote(h)));
     }
     if !r.network {
         p.push_str("(deny network*)\n");
@@ -448,6 +461,7 @@ impl AgentSandbox {
         }
         let mut rules = GateRules::resolve(cfg, ws);
         rules.network = true;
+        rules.hidden = secret_paths(&rules.root);
         if let Ok(rd) = std::fs::read_dir(ws.dir()) {
             for e in rd.flatten() {
                 if e.file_name() != "tmp" {
@@ -472,6 +486,33 @@ impl AgentSandbox {
             GateMode::Off | GateMode::Bare(_) => (binary.to_string(), args.to_vec()),
         }
     }
+}
+
+/// What the Claude deny list keeps from Claude (`Read(~/.ssh/**)`, `.env`, ...) and an agent
+/// without hooks must not see either: it has the network open, so a readable secret could leave.
+fn secret_paths(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+        for p in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gh",
+            ".git-credentials",
+            ".netrc",
+        ] {
+            out.push(h.join(p));
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n == ".env" || n.starts_with(".env.") {
+                out.push(e.path());
+            }
+        }
+    }
+    existing(out)
 }
 
 /// The folder commands may use for scratch files, inside the workspace.
@@ -879,6 +920,7 @@ mod tests {
     }
     fn rules(net: bool) -> GateRules {
         GateRules {
+            hidden: Vec::new(),
             root: "/w".into(),
             writable: vec!["/w".into(), "/w/.harness/tmp".into(), "/h/.cache".into()],
             read_only: vec!["/h/.cargo/bin".into()],
@@ -1219,5 +1261,31 @@ mod tests {
             std::fs::read_to_string(ws.dir().join("harness.toml")).unwrap(),
             "x"
         );
+    }
+
+    #[test]
+    fn an_agent_with_the_network_cannot_read_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".env"), "KEY=1").unwrap();
+        let hidden = secret_paths(tmp.path());
+        assert!(hidden.iter().any(|p| p.ends_with(".env")));
+        let mut r = rules(true);
+        r.hidden = hidden.clone();
+        let a = bwrap_wrap(&r, &["true".into()]);
+        assert!(a
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null"));
+        assert!(seatbelt_profile(&r).contains("(deny file-read* (subpath"));
+        if probe().bwrap_runs {
+            let out = Command::new("bwrap")
+                .args(bwrap_wrap(
+                    &r,
+                    &["sh".into(), "-c".into(), "cat .env".into()],
+                ))
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.stdout.is_empty());
+        }
     }
 }
