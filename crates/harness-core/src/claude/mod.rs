@@ -127,6 +127,43 @@ pub fn binary() -> String {
 pub struct ClaudeCli {
     pub(crate) name: String,
     pub(crate) binary: String,
+    /// Set for a `[models.<name>]` entry with a `base_url`: the same CLI, another server.
+    pub(crate) endpoint: Option<Endpoint>,
+}
+
+/// A server that speaks Anthropic's /v1/messages other than Anthropic's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub base_url: String,
+    /// The model name the server knows.
+    pub model: String,
+    pub effort: String,
+    /// What a call costs (nothing unless the entry sets prices): the CLI's own figure is for
+    /// Anthropic's models and means nothing here.
+    pub price: crate::engine::Price,
+    /// More variables, which beat the ones set here (a real auth token, say).
+    pub env: Vec<(String, String)>,
+}
+
+impl Endpoint {
+    /// What turns Claude Code to this server: its address and model (for the big and the small
+    /// fast model alike), a placeholder login, and nothing sent to Anthropic.
+    fn env(&self) -> Vec<(String, String)> {
+        let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let mut env = vec![
+            kv("ANTHROPIC_BASE_URL", &self.base_url),
+            kv("ANTHROPIC_MODEL", &self.model),
+            kv("ANTHROPIC_SMALL_FAST_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_HAIKU_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_SONNET_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_OPUS_MODEL", &self.model),
+            kv("ANTHROPIC_AUTH_TOKEN", "harness-endpoint"),
+            kv("ANTHROPIC_API_KEY", ""),
+            kv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ];
+        env.extend(self.env.iter().cloned());
+        env
+    }
 }
 
 impl ClaudeCli {
@@ -134,7 +171,25 @@ impl ClaudeCli {
         Self {
             name: name.to_string(),
             binary: cli::resolve("latest").unwrap_or_else(|_| binary()),
+            endpoint: None,
         }
+    }
+
+    /// The backend of a `[models.<name>]` entry with a `base_url`; `cli` is the claude backend's.
+    pub fn at_endpoint(name: &str, cli: Option<&str>, endpoint: Endpoint) -> Result<Self> {
+        Ok(Self {
+            endpoint: Some(endpoint),
+            ..Self::configured(name, cli)?
+        })
+    }
+
+    /// The environment of one call: the harness's variables, then the endpoint's.
+    fn call_env(&self, spec: &CallSpec) -> Vec<(String, String)> {
+        let mut env = process_env(spec);
+        if let Some(e) = &self.endpoint {
+            env.extend(e.env());
+        }
+        env
     }
 
     /// The backend for `[backends.<name>] cli = ...`: `latest` (default), a version or a path.
@@ -142,6 +197,7 @@ impl ClaudeCli {
         Ok(Self {
             name: name.to_string(),
             binary: cli::resolve(cli.unwrap_or("latest"))?,
+            endpoint: None,
         })
     }
 
@@ -156,8 +212,9 @@ impl ClaudeCli {
             backend: self.name.clone(),
             binary: self.binary.clone(),
             argv,
-            env: process_env(spec),
+            env: self.call_env(spec),
             model: spec.model.clone(),
+            price: self.endpoint.as_ref().map(|e| e.price),
             meta: spec.meta.clone(),
             ext: spec.ext.clone(),
             parse: parse::parse_line,
@@ -195,7 +252,7 @@ impl ClaudeCli {
                 ),
             }
         }
-        argv_with(spec, live, &deny)
+        argv_with(spec, live, &deny, self.endpoint.as_ref())
     }
 
     /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
@@ -284,7 +341,7 @@ impl Backend for ClaudeCli {
         probe::run_argv(
             &self.binary,
             &argv,
-            &process_env(&spec),
+            &self.call_env(&spec),
             &prompt,
             &spec.ws.root,
         )
@@ -332,11 +389,16 @@ pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
 /// Arguments for `claude` (without the binary itself); the prompt is never among them.
 #[cfg(test)]
 fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
-    argv_with(spec, live, &[])
+    argv_with(spec, live, &[], None)
 }
 
 /// `argv` with extra `--disallowedTools` rules.
-fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
+fn argv_with(
+    spec: &CallSpec,
+    live: bool,
+    deny: &[String],
+    endpoint: Option<&Endpoint>,
+) -> Vec<String> {
     let s = |v: &str| v.to_string();
     // `-p` alone: a one-shot call's prompt is sent on stdin (see `start_turn`), a live
     // session's messages follow on stdin too.
@@ -399,8 +461,12 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     } else if let Some(id) = &spec.session_id {
         a.extend([s("--session-id"), s(id)]);
     }
-    // A live session's cost accumulates over many turns, so only one-shot calls carry the limit.
-    if !live && spec.guard.max_budget_usd_per_call > 0.0 {
+    if let Some(e) = endpoint.filter(|e| !e.effort.is_empty()) {
+        a.extend([s("--effort"), e.effort.clone()]);
+    }
+    // A live session's cost accumulates over many turns, so only one-shot calls carry the limit;
+    // a server of another maker has no Anthropic prices for the CLI to count against it.
+    if !live && endpoint.is_none() && spec.guard.max_budget_usd_per_call > 0.0 {
         a.extend([
             s("--max-budget-usd"),
             spec.guard.max_budget_usd_per_call.to_string(),

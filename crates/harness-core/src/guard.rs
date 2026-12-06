@@ -11,6 +11,7 @@ pub const MAX_BUDGET: &str = "max_budget_usd_per_call";
 pub const MAX_TURNS: &str = "max_turns_per_call";
 pub const MAX_WALL: &str = "max_wall_minutes_per_call";
 pub const REPEAT_TOOL: &str = "repeat_tool_limit";
+pub const FIRST_EDIT: &str = "first_edit_tool_calls";
 
 /// `[guard]` in `harness.toml`. `0` turns a rule off.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -24,6 +25,9 @@ pub struct GuardConfig {
     pub max_wall_minutes_per_call: f64,
     /// The same tool with identical input this many times in a row.
     pub repeat_tool_limit: usize,
+    /// Tool calls a call may make before its first file edit (an agent that only reads is
+    /// stuck). Off by default; `[auto] floor_first_edit_calls` sets it for the floor model.
+    pub first_edit_tool_calls: u64,
     /// Seconds a one-shot call's process may linger after its result before its process group
     /// is killed (`$HARNESS_KILL_GRACE_MS` overrides, for tests).
     pub kill_grace_secs: u64,
@@ -38,6 +42,7 @@ impl Default for GuardConfig {
             max_turns_per_call: 200,
             max_wall_minutes_per_call: 60.0,
             repeat_tool_limit: 8,
+            first_edit_tool_calls: 0,
             kill_grace_secs: 10,
             stderr_tail_lines: 20,
         }
@@ -74,6 +79,8 @@ pub struct Tracker {
     fresh: bool,
     last: Option<(String, Value)>,
     repeats: usize,
+    /// Tool calls made so far; `None` once the call has edited a file.
+    before_edit: Option<u64>,
 }
 
 impl Tracker {
@@ -84,6 +91,7 @@ impl Tracker {
             fresh: true,
             last: None,
             repeats: 0,
+            before_edit: Some(0),
         }
     }
 
@@ -117,6 +125,25 @@ impl Tracker {
                 None
             }
             Event::ToolUse { name, input, .. } => {
+                if let Some(n) = self.before_edit.as_mut() {
+                    if matches!(
+                        name.as_str(),
+                        "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+                    ) {
+                        self.before_edit = None;
+                    } else {
+                        *n += 1;
+                        let max = self.cfg.first_edit_tool_calls;
+                        if max > 0 && *n >= max {
+                            return Some(Trip {
+                                rule: FIRST_EDIT,
+                                message: format!(
+                                    "{FIRST_EDIT}: {n} tool calls without editing a file"
+                                ),
+                            });
+                        }
+                    }
+                }
                 if self
                     .last
                     .as_ref()

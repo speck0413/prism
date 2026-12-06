@@ -103,6 +103,20 @@ pub struct Meta {
     pub compaction_source: Option<String>,
 }
 
+/// What a model costs, US dollars per million input and output tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+}
+
+impl Price {
+    /// What a call used costs at this price.
+    pub fn cost(&self, u: &Usage) -> f64 {
+        (u.input_tokens as f64 * self.input + u.output_tokens as f64 * self.output) / 1e6
+    }
+}
+
 /// A process to run for a backend.
 #[derive(Clone)]
 pub struct ProcessSpec {
@@ -125,6 +139,9 @@ pub struct ProcessSpec {
     pub guard: GuardConfig,
     /// The auto-compaction window the process was started with, for calibration.
     pub window: Option<u64>,
+    /// Set for a model that is not Anthropic's: the cost of a call is worked out from this, never
+    /// taken from what the process reports.
+    pub price: Option<Price>,
 }
 
 /// The collected result of a blocking turn.
@@ -481,6 +498,7 @@ fn pump(
     let result_at = end.result_at;
     let name = spec.backend.clone();
     let parse = spec.parse;
+    let price = spec.price;
     let ext = spec.ext.clone();
     let watch = end.watch;
     let tail_lines = spec.guard.stderr_tail_lines;
@@ -493,7 +511,17 @@ fn pump(
                 t.get_or_insert_with(Instant::now);
             }
         }
-        let events = parse(&line);
+        let mut events = parse(&line);
+        if let Some(price) = price {
+            for e in &mut events {
+                if let Event::Done(d) = e {
+                    for m in d.models.values_mut() {
+                        m.cost_usd = price.cost(&m.usage);
+                    }
+                    d.cost_usd = price.cost(&d.usage);
+                }
+            }
+        }
         if let Err(e) = rec.observe(&line, &events) {
             let _ = tx.send(Event::Error {
                 message: format!("{e:#}"),
@@ -662,7 +690,9 @@ impl Recorder {
                     session_id, model, ..
                 } => {
                     self.session_id.get_or_insert_with(|| session_id.clone());
-                    self.model = Some(model.clone());
+                    if !model.is_empty() {
+                        self.model = Some(model.clone());
+                    }
                 }
                 Event::ToolUse { name, .. } => {
                     *self.tool_counts.entry(name.clone()).or_insert(0) += 1
@@ -985,6 +1015,7 @@ mod tests {
             parse: crate::claude::parse::parse_line,
             guard: GuardConfig::default(),
             window: None,
+            price: None,
         }
     }
 

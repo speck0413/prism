@@ -187,6 +187,9 @@ pub struct BackendConfig {
 
 /// Build the backend called `name` from the configuration. `claude` needs no entry.
 pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
+    if let Some(model) = config.model_entry(name) {
+        return resolve_model(config, name, model);
+    }
     let Some(entry) = config.backends.get(name) else {
         if name == "claude" {
             return Ok(Arc::new(ClaudeCli::new(name)));
@@ -217,6 +220,50 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
             "backend {name}: unknown kind {other:?}; supported kinds: {}",
             SUPPORTED_KINDS.join(", ")
         ),
+    }
+}
+
+/// The backend of a `[models.<name>]` entry: `pi`, or Claude Code (against its own server when
+/// the entry has a `base_url`).
+fn resolve_model(
+    config: &Config,
+    name: &str,
+    model: &crate::config::ModelEntry,
+) -> Result<Arc<dyn Backend>> {
+    if model.is_pi() {
+        return Ok(Arc::new(crate::pi::PiCli::new(
+            name,
+            model,
+            &config.sandbox,
+        )));
+    }
+    let cli = config.backends.get("claude").and_then(|b| b.cli.as_deref());
+    if model.base_url.is_empty() {
+        return Ok(Arc::new(ClaudeCli::configured(name, cli)?));
+    }
+    let endpoint = crate::claude::Endpoint {
+        base_url: model.base_url.clone(),
+        model: if model.model.is_empty() {
+            name.to_string()
+        } else {
+            model.model.clone()
+        },
+        effort: model.effort.clone(),
+        price: crate::engine::Price {
+            input: model.price_in,
+            output: model.price_out,
+        },
+        env: model.env.clone().into_iter().collect(),
+    };
+    Ok(Arc::new(ClaudeCli::at_endpoint(name, cli, endpoint)?))
+}
+
+/// The backend a call with this model setting must use: the model's own when it names a
+/// `[models.<name>]` entry, else `over` (an agent's choice), else the configured default.
+pub fn name_for<'a>(config: &'a Config, model: Option<&'a str>, over: Option<&'a str>) -> &'a str {
+    match model.filter(|m| config.model_entry(m).is_some()) {
+        Some(m) => m,
+        None => over.unwrap_or(&config.backend),
     }
 }
 
@@ -275,6 +322,9 @@ pub fn capability_warnings(spec: &CallSpec, backend: &str, caps: &Capabilities) 
 
 /// Kind of the configured backend `name` (`claude-cli` for the built-in default).
 pub fn kind_of(config: &Config, name: &str) -> String {
+    if let Some(m) = config.model_entry(name) {
+        return if m.is_pi() { "pi" } else { "claude-cli" }.to_string();
+    }
     match config.backends.get(name) {
         Some(b) if !(b.kind.is_empty() && name == "claude") => b.kind.clone(),
         _ => "claude-cli".to_string(),
@@ -288,6 +338,13 @@ pub fn provider_for_kind(kind: &str) -> Option<&'static str> {
 
 /// The catalogue provider of the configured backend `name`.
 pub fn provider_of(config: &Config, name: &str) -> Option<&'static str> {
+    // A server of your own has no catalogue: its model names are used as written.
+    if config
+        .model_entry(name)
+        .is_some_and(|m| !m.base_url.is_empty() || m.is_pi())
+    {
+        return None;
+    }
     provider_for_kind(&kind_of(config, name))
 }
 

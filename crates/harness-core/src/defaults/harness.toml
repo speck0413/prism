@@ -38,6 +38,9 @@ review_floor = "sonnet"          # review roles run on max(task model, this)
 floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)
 ui_floor = "sonnet"              # a UI task never runs below this family, whoever made it ("" = off)
 floor_max_turns = 80             # a call on the floor model past this many turns is stopped and the task goes up a rung (0 = off); Haiku passed with up to 40
+floor_first_edit_calls = 0       # a floor-model call that makes this many tool calls without editing a file is stopped and the task goes up a rung (0 = off)
+floor_max_minutes = 0.0          # a floor-model call that runs longer than this is stopped and the task goes up a rung (0 = off)
+ladder = []                      # models in escalation order, cheapest first; replaces floor and ceiling. e.g. ["qwen4", "haiku", "sonnet"] (see [models.<name>] below)
 
 [modes]                          # what a chat message may use, by what the router says it is (Auto | Chat | Code)
 ask_tools = []                   # an ask turn (a question): no tools, or ["Read"]; no subagents, rules not inlined
@@ -87,6 +90,7 @@ max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit
 max_turns_per_call = 200         # round trips (an assistant message and its tool results) in one call
 max_wall_minutes_per_call = 60.0 # wall-clock minutes of one call
 repeat_tool_limit = 8            # the same tool with the same input this many times in a row
+first_edit_tool_calls = 0        # tool calls before the first file edit (0 = off; [auto] floor_first_edit_calls sets it for the floor model)
 kill_grace_secs = 10             # a one-shot call's process may linger this long after its result, then its process group is killed
 stderr_tail_lines = 20           # how many last lines of a failed process's stderr an error shows
 
@@ -100,6 +104,30 @@ chair = { model = "opus", agent = "council-chair" }
 [models]
 catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; $HARNESS_CATALOGUE_URL overrides
 catalogue_ttl_hours = 24         # a cached catalogue is used this long before it is fetched again
+
+# Models of your own. haiku, sonnet and opus need no entry; name an entry in [auto] ladder or a task's `model:`.
+# Qwen4-35B-A3B on a llama.cpp server, run by the pi agent inside the sandbox (settings from docs/research):
+# [models.qwen4]
+# backend = "pi"
+# base_url = "http://127.0.0.1:18764/v1"   # OpenAI-compatible; reach a remote host through an ssh tunnel
+# model = "qwen4-35b-a3b"
+# thinking = "high"                        # thinking off or low makes agent work worse; keep high
+# thinking_format = "qwen-chat-template"   # how the server takes the thinking switch
+# max_tokens = 32768                       # thinking counts toward this; raise it for long tasks
+# context_window = 131072
+# sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0 }
+# [auto]
+# ladder = ["qwen4", "haiku", "sonnet"]
+# floor_first_edit_calls = 12              # no edit after 12 tool calls: hand the task up
+# floor_max_minutes = 25                   # a cap on wall time: hand the task up
+#
+# The same Claude Code CLI on a server that speaks Anthropic's /v1/messages (cost counts as 0 unless priced):
+# [models.local]
+# backend = "claude"
+# base_url = "http://127.0.0.1:18764"
+# model = "qwen4-35b-a3b"
+# price_in = 0.0                           # US dollars per million tokens; leave out for free
+# price_out = 0.0
 
 [backends.claude]
 cli = "latest"                # latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path

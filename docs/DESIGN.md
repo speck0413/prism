@@ -440,7 +440,8 @@ floor_min_review = "light"  # a task implemented on the floor model gets at leas
 ```
 All four are family words resolved through the catalogue. **Their order is never written down**: the
 ladder is the catalogue's newest-per-family models ranked by `rank_by_price`, cut to the families from
-`floor` to `ceiling`. With no priced catalogue the ladder is empty and nothing escalates.
+`floor` to `ceiling`. With no priced catalogue the ladder is empty and nothing escalates. (A written
+`[auto] ladder` replaces all of this; see "Named models and mixed backends".)
 
 **Defaults.** `harness init` writes `model = "auto"` and `model: auto` in the planner, `tdd-red`,
 `implementer`, `red-team` and `milestone-red-team` agent files (the subagents `worker` and `explorer`
@@ -496,6 +497,72 @@ family.
 groups the dispatches by `escalated_from` (`from haiku`, `none`). `harness advise` adds the rule
 `escalation`: "role X escalated in N of M tasks: consider starting it on <higher>", when N reaches
 `[advisor] escalation_min_tasks` (2) and N/M reaches `escalation_ratio` (0.5).
+
+## Named models and mixed backends (`[models.<name>]`, `[auto] ladder`)
+The ladder can mix Claude and other agents, so a cheap local model has an escalation path.
+`haiku`, `sonnet` and `opus` need no entry. Any other name comes from a `[models.<name>]` table,
+and a model setting (a task's `model:`, an agent file, `[auto] ladder`) that names one runs on that
+entry's backend; the dispatch record's `backend` is the entry's name.
+```toml
+[auto]
+ladder = ["qwen4", "haiku", "sonnet"]   # cheapest first; first = floor, last = ceiling
+floor_first_edit_calls = 12             # floor model: this many tool calls with no edit hands the task up
+floor_max_minutes = 25                  # floor model: a wall-time cap hands the task up (and floor_max_turns)
+```
+`ladder` replaces `floor` and `ceiling` (they map onto its two ends, and a config without `ladder`
+works exactly as before). Escalation is unchanged and does not care about the backend: the first
+capability failure is retried on the same model with the feedback, the second goes up a rung; a floor
+model that blocks, edits nothing, hits a cap, or cannot be reached (an error from the server) is
+replaced at once. A rung that cannot resume (pi) starts every attempt afresh. Partial work stays in
+the working tree, so the next rung continues from the files as they are (no commit is made).
+
+**`backend = "claude"` with a `base_url`** runs the same Claude Code CLI, with the same hooks, write
+guard, sandbox settings and tools, against a server that speaks Anthropic's `/v1/messages`. The call
+gets `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` and the three
+`ANTHROPIC_DEFAULT_*_MODEL` variables set to `model`, a placeholder `ANTHROPIC_AUTH_TOKEN`
+(`env = { ... }` overrides any of them), and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
+`effort` becomes `--effort`. The CLI's cost figures are Anthropic's prices and mean nothing here, so
+the harness works the cost out itself: `price_in` and `price_out` (US dollars per million tokens),
+which default to 0, and `--max-budget-usd` is left off. Whether a given server accepts Claude Code's
+requests (tool use, `count_tokens`, streaming) is for that server to prove; the harness only sets the
+variables. Claude Code's own prompt is large (about 20k tokens) and assumes a 200k window, which
+small local models handle badly: that is what the pi backend is for.
+
+**`backend = "pi"`** runs `pi --mode json` headless in the workspace: the task prompt on stdin,
+`--no-session`, no extensions, skills, MCP or project context files, the harness's system prompt,
+and pi's own tool names for the call's tools. Either `base_url` (an OpenAI-compatible server; the
+harness writes a one-provider pi configuration under `.harness/tmp/pi/<name>/` and points
+`PI_CODING_AGENT_DIR` at it, so nothing of the user's pi setup leaks in) or `provider` (a provider of
+the user's own pi configuration) says where the model is. Per request: `thinking` (`--thinking`),
+`max_tokens`, `context_window`, `sampling` (any request fields: `temperature`, `top_p`, `top_k`,
+`min_p`, ...) and `thinking_format` (how the server takes the thinking switch, e.g.
+`qwen-chat-template`) go into the provider file. pi's events become the same normalized events
+Claude's stream does (text, tool uses with Claude's tool names so edits are counted, results, usage
+summed over the call, one `done`), so the flow, stats and dispatch records do not care which ran.
+pi reports its own cost (0 for a model without a price in its file); `price_in`/`price_out` here
+override it.
+
+*Sandbox.* pi has no pre-tool hooks, so the whole process runs in the gate sandbox (bubblewrap on
+Linux and WSL2, `sandbox-exec` on macOS): the machine read-only, writes only in the workspace,
+`.harness/tmp` and `allow_write`, and everything the harness keeps in `.harness/` (tasks, prompts,
+`harness.toml`, runs, ...) read-only. The network stays open because pi must reach its model server
+(the sandbox cannot filter to one address); `allow_network` does not apply. Like gates, when no
+sandbox can start and `[sandbox] fail_if_unavailable` is true the call is refused with the reason;
+with it false pi runs bare and a warning is printed; `[sandbox] enabled = false` is the owner's
+opt-out. Not enforced for pi: Claude's per-tool allow/deny rules and the shell write guard; the
+frozen-test hash check after the call still applies. A `provider` entry may need `allow_write =
+["~/.pi"]` if pi writes there.
+
+*Capabilities.* pi has no resume, subagents, MCP, hooks or compaction window; the core warns as for any
+backend. A run that ends without text and with an error (server down) is a failed call, which hands
+the task up when the model is the floor.
+
+**Qwen4-35B-A3B** (llama.cpp, from the research notes): keep thinking `high` (low or off lengthens
+agent runs through retries), the official thinking sampling (temperature 1.0, top_p 0.95, top_k 20,
+min_p 0), a large `max_tokens` because thinking counts toward it, one request at a time on the server
+(`-np 1`, so its prompt cache stays warm), a stable prompt prefix, and a nudge to start editing early
+(`floor_first_edit_calls`). The commented block in the `harness.toml` template has all of these.
+`pi` is looked up on PATH; `$HARNESS_PI_BIN` overrides it (tests use a fake).
 
 ## Modes
 Chat has three modes, kept per chat session (persisted under the session id in

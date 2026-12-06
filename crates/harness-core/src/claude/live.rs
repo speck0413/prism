@@ -19,6 +19,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         cli: ClaudeCli {
             name: cli.name.clone(),
             binary: cli.binary.clone(),
+            endpoint: cli.endpoint.clone(),
         },
         req: req.clone(),
         events: wiring.events,

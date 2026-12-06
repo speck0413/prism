@@ -304,6 +304,11 @@ impl GateRules {
 /// the whole machine read-only, writes only in the writable folders (read-only folders on top of
 /// them again: deny beats allow), no network unless asked, gone with its parent. Pure.
 pub fn bwrap_args(r: &GateRules, cmd: &str) -> Vec<String> {
+    bwrap_wrap(r, &["sh".into(), "-c".into(), cmd.into()])
+}
+
+/// [`bwrap_args`] for any command line.
+pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
     let s = |p: &Path| p.display().to_string();
     let mut a: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         .map(String::from)
@@ -327,13 +332,8 @@ pub fn bwrap_args(r: &GateRules, cmd: &str) -> Vec<String> {
     if !r.network {
         a.push("--unshare-net".into());
     }
-    a.extend([
-        "--chdir".into(),
-        s(&r.root),
-        "sh".into(),
-        "-c".into(),
-        cmd.into(),
-    ]);
+    a.extend(["--chdir".into(), s(&r.root)]);
+    a.extend(argv.iter().cloned());
     a
 }
 
@@ -414,6 +414,64 @@ pub fn gate_command(cfg: &SandboxConfig, ws: &Workspace, mode: &GateMode, cmd: &
         c.current_dir(&ws.root);
     }
     c
+}
+
+/// What `harness` runs an agent that has no hooks of its own in (the `pi` agent): the gate
+/// sandbox with the network open, since the agent talks to its model server, and the files the
+/// harness keeps in `.harness/` read-only, which Claude's rules and write guard otherwise protect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSandbox {
+    pub mode: GateMode,
+    pub rules: GateRules,
+}
+
+impl AgentSandbox {
+    /// The sandbox this machine gives an agent. `Err` when it cannot start and
+    /// `fail_if_unavailable` says not to run without one.
+    pub fn resolve(cfg: &SandboxConfig, ws: &Workspace) -> Result<Self, String> {
+        let wanted = SandboxConfig {
+            gates: true,
+            ..cfg.clone()
+        };
+        Self::with_mode(cfg, ws, gate_mode(&wanted))
+    }
+
+    /// [`Self::resolve`] with the mode given (tests simulate a machine without a sandbox).
+    pub fn with_mode(cfg: &SandboxConfig, ws: &Workspace, mode: GateMode) -> Result<Self, String> {
+        if let Some(w) = mode.warning() {
+            if cfg.fail_if_unavailable {
+                return Err(format!(
+                    "{w} fail_if_unavailable is set, so the agent was not started."
+                ));
+            }
+            eprintln!("warning: {w}");
+        }
+        let mut rules = GateRules::resolve(cfg, ws);
+        rules.network = true;
+        if let Ok(rd) = std::fs::read_dir(ws.dir()) {
+            for e in rd.flatten() {
+                if e.file_name() != "tmp" {
+                    rules.read_only.extend(e.path().canonicalize().ok());
+                }
+            }
+        }
+        Ok(Self { mode, rules })
+    }
+
+    /// `binary` and `args` as they must be run to be inside the sandbox.
+    pub fn wrap(&self, binary: &str, args: &[String]) -> (String, Vec<String>) {
+        let mut line = vec![binary.to_string()];
+        line.extend(args.iter().cloned());
+        match self.mode {
+            GateMode::Bwrap => ("bwrap".into(), bwrap_wrap(&self.rules, &line)),
+            GateMode::Seatbelt => {
+                let mut a = vec!["-p".into(), seatbelt_profile(&self.rules)];
+                a.extend(line);
+                (SANDBOX_EXEC.into(), a)
+            }
+            GateMode::Off | GateMode::Bare(_) => (binary.to_string(), args.to_vec()),
+        }
+    }
 }
 
 /// The folder commands may use for scratch files, inside the workspace.
@@ -1092,5 +1150,74 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn an_agent_is_refused_without_a_sandbox_when_fail_if_unavailable_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let broken = GateMode::Bare("bubblewrap is not installed".into());
+        let strict = SandboxConfig {
+            fail_if_unavailable: true,
+            ..SandboxConfig::default()
+        };
+        let err = AgentSandbox::with_mode(&strict, &ws, broken.clone()).unwrap_err();
+        assert!(
+            err.contains("bubblewrap is not installed") && err.contains("fail_if_unavailable"),
+            "{err}"
+        );
+        let lax = SandboxConfig {
+            fail_if_unavailable: false,
+            ..strict
+        };
+        let sb = AgentSandbox::with_mode(&lax, &ws, broken).unwrap();
+        // Run bare, as the owner allowed: the command is left as it is.
+        assert_eq!(
+            sb.wrap("pi", &["-x".into()]),
+            ("pi".into(), vec!["-x".into()])
+        );
+    }
+
+    #[test]
+    fn an_agents_sandbox_keeps_the_network_and_the_harness_files_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir().join("tasks")).unwrap();
+        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap).unwrap();
+        assert!(sb.rules.network);
+        let (bin, args) = sb.wrap("pi", &["--mode".into(), "json".into()]);
+        assert_eq!(bin, "bwrap");
+        assert!(!args.contains(&"--unshare-net".to_string()));
+        assert_eq!(&args[args.len() - 3..], ["pi", "--mode", "json"]);
+        let tasks = ws.dir().join("tasks").canonicalize().unwrap();
+        assert!(sb.rules.read_only.contains(&tasks));
+        assert!(!sb.rules.read_only.iter().any(|p| p.ends_with("tmp")));
+    }
+
+    #[test]
+    fn a_sandboxed_agent_writes_in_the_workspace_but_not_to_the_harness_files() {
+        if !probe().bwrap_runs {
+            eprintln!("skipped: bwrap cannot run on this machine");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        std::fs::write(ws.dir().join("harness.toml"), "x").unwrap();
+        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap).unwrap();
+        let script =
+            "echo a > made.txt && ! echo b > .harness/harness.toml && echo c > .harness/tmp/s.txt";
+        let (bin, args) = sb.wrap("sh", &["-c".into(), script.into()]);
+        let status = Command::new(bin)
+            .args(args)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(tmp.path().join("made.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(ws.dir().join("harness.toml")).unwrap(),
+            "x"
+        );
     }
 }

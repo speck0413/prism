@@ -125,6 +125,25 @@ pub struct AutoConfig {
     /// rung (`0` turns it off). The floor model also hands up when it blocks, or ends without
     /// editing a file while its check still fails.
     pub floor_max_turns: u64,
+    /// A call on the floor model that makes this many tool calls without editing a file is
+    /// stopped and the task goes up a rung (`0` turns it off).
+    pub floor_first_edit_calls: u64,
+    /// A call on the floor model that runs longer than this many minutes is stopped and the task
+    /// goes up a rung (`0` turns it off; `[guard] max_wall_minutes_per_call` still applies).
+    pub floor_max_minutes: f64,
+    /// The models escalation moves through, cheapest first: built-in family words (`haiku`,
+    /// `sonnet`, `opus`) and names of `[models.<name>]` entries. The first is the floor and the
+    /// last the ceiling, so it replaces `floor` and `ceiling` when it is not empty.
+    pub ladder: Vec<String>,
+}
+
+impl AutoConfig {
+    /// With a `ladder`, the floor and ceiling are its two ends.
+    fn apply_ladder(&mut self) {
+        if let (Some(first), Some(last)) = (self.ladder.first(), self.ladder.last()) {
+            (self.floor, self.ceiling) = (first.clone(), last.clone());
+        }
+    }
 }
 
 impl Default for AutoConfig {
@@ -137,6 +156,9 @@ impl Default for AutoConfig {
             floor_min_review: "light".into(),
             ui_floor: "sonnet".into(),
             floor_max_turns: 80,
+            floor_first_edit_calls: 0,
+            floor_max_minutes: 0.0,
+            ladder: Vec::new(),
         }
     }
 }
@@ -321,7 +343,7 @@ pub struct DesignConfig {
     pub ui: String,
 }
 
-/// `[models]`: where the model catalogue comes from.
+/// `[models]`: where the model catalogue comes from, and the named models of `[models.<name>]`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
@@ -329,6 +351,49 @@ pub struct ModelsConfig {
     pub catalogue_url: String,
     /// Hours a cached catalogue is used before it is fetched again.
     pub catalogue_ttl_hours: u64,
+    /// `[models.<name>]`: models of your own, which `[auto] ladder` and `model:` can name.
+    #[serde(flatten)]
+    pub entries: BTreeMap<String, ModelEntry>,
+}
+
+/// `[models.<name>]`: a model the harness reaches in its own way. `haiku`, `sonnet` and `opus`
+/// need no entry. A `claude` entry with a `base_url` runs the same Claude Code CLI against another
+/// server; a `pi` entry runs the `pi` agent (inside the sandbox, since pi has no hooks).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelEntry {
+    /// `claude` (default) or `pi`.
+    pub backend: String,
+    /// The model name on the wire; the entry's own name when empty.
+    pub model: String,
+    /// claude: a server that speaks Anthropic's /v1/messages. pi: an OpenAI-compatible server
+    /// (the harness writes pi's provider file for it).
+    pub base_url: String,
+    /// pi: a provider of the user's own pi configuration, used instead of `base_url`.
+    pub provider: String,
+    /// claude: more environment variables for the call (e.g. an auth token).
+    pub env: BTreeMap<String, String>,
+    /// claude: Claude Code's reasoning effort (`low`, `medium`, `high`, ...).
+    pub effort: String,
+    /// pi: thinking level (`off`, `low`, `high`, `xhigh`, ...).
+    pub thinking: String,
+    /// pi: the most tokens one answer may have (thinking counts).
+    pub max_tokens: u64,
+    /// pi: the context size of the model.
+    pub context_window: u64,
+    /// pi: request fields such as `temperature`, `top_p`, `top_k`, `min_p`.
+    pub sampling: BTreeMap<String, toml::Value>,
+    /// pi: how the server wants the thinking switch sent (`qwen-chat-template`, `qwen`, ...).
+    pub thinking_format: String,
+    /// US dollars per million input and output tokens. Without them a call costs nothing.
+    pub price_in: f64,
+    pub price_out: f64,
+}
+
+impl ModelEntry {
+    pub fn is_pi(&self) -> bool {
+        self.backend == "pi"
+    }
 }
 
 impl Default for ModelsConfig {
@@ -336,6 +401,7 @@ impl Default for ModelsConfig {
         Self {
             catalogue_url: crate::catalogue::DEFAULT_URL.into(),
             catalogue_ttl_hours: 24,
+            entries: BTreeMap::new(),
         }
     }
 }
@@ -511,7 +577,49 @@ impl Default for Config {
 impl Config {
     /// Parse TOML text.
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("invalid harness.toml")
+        let mut c: Self = toml::from_str(text).context("invalid harness.toml")?;
+        c.auto.apply_ladder();
+        c.check_models()?;
+        Ok(c)
+    }
+
+    /// The `[models.<name>]` entry a model setting names.
+    pub fn model_entry(&self, name: &str) -> Option<&ModelEntry> {
+        self.models.entries.get(name)
+    }
+
+    /// Entries must say how to reach their model; the ladder may only name models that exist.
+    fn check_models(&self) -> Result<()> {
+        for (name, e) in &self.models.entries {
+            match e.backend.as_str() {
+                "claude" | "" if e.base_url.is_empty() && !e.env.is_empty() => {
+                    anyhow::bail!("[models.{name}]: `env` needs a `base_url`")
+                }
+                "claude" | "" => {}
+                "pi" if e.base_url.is_empty() == e.provider.is_empty() => anyhow::bail!(
+                    "[models.{name}]: a pi model needs exactly one of `base_url` and `provider`"
+                ),
+                "pi" => {}
+                other => anyhow::bail!(
+                    "[models.{name}]: unknown backend {other:?}; use \"claude\" or \"pi\""
+                ),
+            }
+        }
+        if self.auto.ladder.iter().any(|m| m.trim().is_empty()) {
+            anyhow::bail!("[auto] ladder has an empty name");
+        }
+        Ok(())
+    }
+
+    /// The model for the small router call: the floor, unless it is a pi model (the router sends
+    /// no tools), then the first Claude model of the ladder, else the planner's.
+    pub fn router_model(&self) -> String {
+        let pi = |m: &String| self.model_entry(m).is_some_and(ModelEntry::is_pi);
+        if !pi(&self.auto.floor) {
+            return self.auto.floor.clone();
+        }
+        let next = self.auto.ladder.iter().find(|m| !pi(m));
+        next.unwrap_or(&self.auto.planner).clone()
     }
 
     /// Load the workspace config; a missing file means all defaults.
@@ -637,7 +745,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("no [{section}] in the template"));
             let body = body.split("\n[").next().unwrap();
             for name in field_names(&debug) {
-                if section == "compaction" && name == "models" {
+                if (section == "compaction" && name == "models")
+                    || (section == "models" && name == "entries")
+                {
                     continue; // the per-model tables, not a key
                 }
                 assert!(
@@ -655,6 +765,57 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_ladder_sets_the_floor_and_ceiling_and_the_old_keys_work_without_it() {
+        let c =
+            Config::parse("[auto]\nladder = [\"qwen4\", \"haiku\", \"sonnet\"]\nfloor = \"opus\"")
+                .unwrap();
+        assert_eq!(
+            (c.auto.floor.as_str(), c.auto.ceiling.as_str()),
+            ("qwen4", "sonnet")
+        );
+        let old = Config::parse("[auto]\nfloor = \"sonnet\"\nceiling = \"opus\"").unwrap();
+        assert!(old.auto.ladder.is_empty());
+        assert_eq!(
+            (old.auto.floor.as_str(), old.auto.ceiling.as_str()),
+            ("sonnet", "opus")
+        );
+        assert!(Config::parse("[auto]\nladder = [\"\"]").is_err());
+    }
+
+    #[test]
+    fn models_tables_parse_and_are_checked() {
+        let c = Config::parse(
+            "[models]\ncatalogue_ttl_hours = 3\n[models.q]\nbackend = \"pi\"\nbase_url = \"http://x/v1\"\n\
+             thinking = \"high\"\nsampling = { top_k = 20, temperature = 1.0 }\n\
+             [models.c]\nbase_url = \"http://y\"\nenv = { A = \"b\" }\n",
+        )
+        .unwrap();
+        assert_eq!(c.models.catalogue_ttl_hours, 3);
+        let q = c.model_entry("q").unwrap();
+        assert!(q.is_pi() && q.sampling["top_k"].as_integer() == Some(20));
+        assert_eq!(c.model_entry("c").unwrap().env["A"], "b");
+        assert!(c.model_entry("haiku").is_none());
+        for bad in [
+            "[models.q]\nbackend = \"pi\"",
+            "[models.q]\nbackend = \"pi\"\nbase_url = \"u\"\nprovider = \"p\"",
+            "[models.q]\nbackend = \"gpt\"",
+            "[models.q]\nenv = { A = \"b\" }",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_router_never_runs_on_a_pi_floor() {
+        let c = Config::parse(
+            "[models.q]\nbackend = \"pi\"\nprovider = \"p\"\n[auto]\nladder = [\"q\", \"haiku\"]",
+        )
+        .unwrap();
+        assert_eq!(c.router_model(), "haiku");
+        assert_eq!(Config::default().router_model(), "haiku");
     }
 
     #[test]

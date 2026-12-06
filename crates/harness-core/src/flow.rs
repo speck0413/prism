@@ -627,6 +627,8 @@ impl Run<'_> {
                 .with_context(|| format!("unknown agent {name}"))?;
             let (model, escalated_from) = self.model_for(st, agent);
             let cap = self.setup.config.auto.floor_max_turns;
+            let first_edit_cap = self.setup.config.auto.floor_first_edit_calls;
+            let wall_cap = self.setup.config.auto.floor_max_minutes;
             let on_floor = !st.signal_fails && self.on_floor_with_room(st, model.as_deref());
             // A retry resumes the state's own session; `session = "continue"` starts from the
             // previous state's. A session resumes only on the model it ran on, so an escalated
@@ -698,6 +700,8 @@ impl Run<'_> {
                 task_skills: scope.skills,
                 task_mcp: scope.mcp,
                 max_turns: (on_floor && cap > 0).then_some(cap),
+                first_edit_tool_calls: Some(first_edit_cap).filter(|n| on_floor && *n > 0),
+                max_wall_minutes: Some(wall_cap).filter(|m| on_floor && *m > 0.0),
                 max_budget_usd,
                 compaction: self
                     .task
@@ -715,7 +719,16 @@ impl Run<'_> {
             let out = dispatch(self.ws, self.setup, call)?;
             self.spent
                 .set(self.spent.get() + out.done.as_ref().map_or(0.0, |d| d.cost_usd));
-            if !out.session_id.is_empty() {
+            // A backend that cannot resume (pi) starts every attempt afresh.
+            let resumable = self
+                .setup
+                .backend(Some(crate::backend::name_for(
+                    &self.setup.config,
+                    model.as_deref(),
+                    agent.backend.as_deref(),
+                )))
+                .map_or(true, |b| b.capabilities().resume);
+            if !out.session_id.is_empty() && resumable {
                 sessions.insert(st.id.clone(), out.session_id.clone());
                 self.session_models
                     .borrow_mut()
@@ -749,18 +762,53 @@ impl Run<'_> {
                         Cause::Stalled,
                     ));
                 }
+                // The floor model that only looked, or took too long, is replaced the same way.
+                let (stuck, what) = match rule.as_str() {
+                    crate::guard::FIRST_EDIT if on_floor && first_edit_cap > 0 => (true, "no edit"),
+                    crate::guard::MAX_WALL if on_floor && wall_cap > 0.0 => (true, "time cap"),
+                    _ => (false, ""),
+                };
+                if stuck {
+                    return Ok(Step::Fail(
+                        self.say(
+                            "stalled_slow",
+                            &[("model", &model_name), ("tried", &tail(&out))],
+                        ),
+                        self.say("reason_stalled", &[("model", &model_name), ("what", what)]),
+                        Cause::Stalled,
+                    ));
+                }
                 // The cap of this call was what was left of the run's budget: say that.
                 if rule == crate::guard::MAX_BUDGET && max_budget_usd.is_some() {
                     return Ok(Step::Blocked(self.budget_spent()));
                 }
                 return Ok(Step::Blocked(format!("guard tripped: {rule}")));
             }
-            if let Some(e) = out.error {
+            // A model of your own that cannot be reached or fails on its floor rung hands the task
+            // up the ladder instead of stopping it.
+            let own_floor = on_floor && self.setup.config.model_entry(&model_name).is_some();
+            let failed_call = |why: &str| {
+                Step::Fail(
+                    self.say("stalled_error", &[("model", &model_name), ("note", why)]),
+                    self.say(
+                        "reason_stalled",
+                        &[("model", &model_name), ("what", "call failed")],
+                    ),
+                    Cause::Stalled,
+                )
+            };
+            if let Some(e) = &out.error {
+                if own_floor {
+                    return Ok(failed_call(e));
+                }
                 return Ok(Step::Blocked(format!("claude call failed: {e}")));
             }
             if let Some(d) = out.done.as_ref().filter(|d| d.is_error) {
                 if let Some((_, resets_at)) = out.rate_limit {
                     return Ok(Step::RateLimited(resets_at));
+                }
+                if own_floor {
+                    return Ok(failed_call(&d.result));
                 }
                 thread::record(
                     self.ws,

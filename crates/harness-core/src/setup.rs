@@ -122,6 +122,19 @@ impl Setup {
     /// Resolve a model setting (family word or pinned id) for the named backend; warns once about
     /// a pinned id the catalogue does not list.
     pub fn resolve_model(&self, backend: &str, setting: &str) -> Resolved {
+        if let Some(e) = self.config.model_entry(setting) {
+            return Resolved {
+                id: if e.model.is_empty() {
+                    setting
+                } else {
+                    &e.model
+                }
+                .to_string(),
+                family: None,
+                pinned: true,
+                known: true,
+            };
+        }
         let Some(provider) = backend::provider_of(&self.config, backend) else {
             return Resolved {
                 id: setting.to_string(),
@@ -180,7 +193,6 @@ impl Setup {
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
         let allow = crate::profile::effective_allow(ws, &self.config, None, o.extra_allow);
-        let backend = self.backend_name(o.backend).to_string();
         // `auto` without a task to size it by (ask, the planner, an unrouted chat) is the
         // planner family.
         let setting = self.model(o.model);
@@ -189,6 +201,8 @@ impl Setup {
         } else {
             setting
         };
+        // A model of your own (`[models.<name>]`) brings its backend with it.
+        let backend = backend::name_for(&self.config, Some(&setting), o.backend).to_string();
         let mut model = self.resolve_model(&backend, &setting);
         // The council measures the system and keeps its own models.
         if !o

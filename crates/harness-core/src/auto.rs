@@ -31,6 +31,12 @@ impl Ladder {
     /// `ceiling` (a bound the catalogue does not know leaves that end open). Empty without a
     /// priced catalogue: then nothing escalates.
     pub fn build(setup: &Setup, backend: &str) -> Self {
+        // A ladder written in the config is used as written: the owner picked the order.
+        if !setup.config.auto.ladder.is_empty() {
+            return Self {
+                rungs: setup.config.auto.ladder.clone(),
+            };
+        }
         let Some(provider) = backend::provider_of(&setup.config, backend) else {
             return Self::default();
         };
@@ -155,12 +161,11 @@ pub fn parse_choice(text: &str, ladder: &Ladder) -> Option<String> {
 /// One cheap call that picks a family for `message`: the floor model with no tools, a system
 /// prompt that is the router file and nothing else.
 pub fn route(ws: &Workspace, setup: &Setup, message: &str) -> Result<Routed> {
-    let backend = setup.backend(None)?;
     let ladder = Ladder::build(setup, setup.backend_name(None));
     let mut spec = setup.spec(
         ws,
         Overrides {
-            model: Some(&setup.config.auto.floor),
+            model: Some(&setup.config.router_model()),
             tools: Some(&[]),
             meta: Meta {
                 agent: Some("router".into()),
@@ -169,6 +174,7 @@ pub fn route(ws: &Workspace, setup: &Setup, message: &str) -> Result<Routed> {
             ..Overrides::default()
         },
     );
+    let backend = setup.backend(Some(&spec.backend))?;
     spec.system_prompt = router_prompt(ws);
     spec.allow.clear();
     let req = TurnRequest {

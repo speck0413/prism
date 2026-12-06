@@ -41,6 +41,7 @@ pub mod milestone;
 pub mod models;
 pub mod modes;
 pub mod orchestrate;
+pub mod pi;
 pub mod planner;
 pub mod profile;
 pub mod prompt;

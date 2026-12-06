@@ -51,6 +51,7 @@ echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"; printf '%s\0' "$@" > "$D/rawargv.$n"; shift; set -- -p "$prompt" "$@"
 printf '%s\0' "$@" > "$D/argv.$n"
 echo "window=$CLAUDE_CODE_AUTO_COMPACT_WINDOW off=$DISABLE_AUTO_COMPACT" > "$D/cenv.$n"
+env | grep -E '^(ANTHROPIC_|CLAUDE_CODE_DISABLE_NONESSENTIAL)' | sort > "$D/aenv.$n"
 sid="sess-$n"
 if [ -f "$D/honor-sid" ]; then prev=""; for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done; fi
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
@@ -68,6 +69,31 @@ fi
 if [ -f "$D/result.$n" ]; then cat "$D/result.$n"; else
 echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
 fi
+"#;
+
+/// A fake `pi --mode json`: call N logs its argv, stdin and environment (`pi-argv.N`, `pi-stdin.N`,
+/// `pi-env.N`), runs `pihook.N`, and answers `pireply.N` (default: a pass signal) after one edit.
+const FAKE_PI: &str = r#"#!/bin/sh
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/pn" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/pn"
+cat > "$D/pi-stdin.$n"
+printf '%s\0' "$@" > "$D/pi-argv.$n"
+echo "dir=$PI_CODING_AGENT_DIR tmp=$TMPDIR" > "$D/pi-env.$n"
+[ -f "$D/pihook.$n" ] && sh "$D/pihook.$n"
+text=$(cat "$D/pireply.$n" 2>/dev/null || echo "SIGNAL: done ok")
+echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+[ -f "$D/pipre.$n" ] && cat "$D/pipre.$n"
+if [ -f "$D/pierror.$n" ]; then
+  echo '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"Connection error."}}'
+  echo '{"type":"agent_settled","aborted":false}'
+  exit 0
+fi
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"c'$n'","name":"edit","arguments":{}}],"usage":{"input":100,"output":20,"cacheRead":0,"cacheWrite":0,"cost":{"total":0}},"stopReason":"toolUse"}}'
+echo '{"type":"tool_execution_end","toolCallId":"c'$n'","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$text"'"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
 "#;
 
 /// A fake claude for live sessions (`--input-format stream-json`): reads one JSON user message per
@@ -380,6 +406,9 @@ impl Env {
             std::fs::write(&script, text).unwrap();
             make_executable(&script);
         }
+        let pi = env.path("fake-pi");
+        std::fs::write(&pi, FAKE_PI).unwrap();
+        make_executable(&pi);
         std::fs::create_dir_all(env.path("t")).unwrap();
         env.catalogue("{}");
         env
@@ -616,6 +645,7 @@ impl Env {
         cmd.args(args)
             .current_dir(self.workspace())
             .env("HARNESS_CLAUDE_BIN", self.path(self.bin))
+            .env("HARNESS_PI_BIN", self.path("fake-pi"))
             .env("HARNESS_TEST_DIR", self.path("t"))
             .env("HARNESS_TEST_ARGV", self.path("argv"))
             .env("HARNESS_TEST_FIXTURE", fixture);
@@ -6524,6 +6554,230 @@ fn a_failed_check_escalates_the_next_attempt_one_rung_by_price_in_a_fresh_sessio
     let row = |k: &str| out.lines().find(|l| l.starts_with(k)).unwrap().to_string();
     assert!(row("from haiku").contains(" 1 "), "{out}");
     assert!(row("none").contains(" 2 "), "{out}");
+}
+
+// ---- named models and mixed backends: pi and a custom Claude Code endpoint on the ladder ----
+
+const QWEN4: &str = "[models.qwen4]
+backend = \"pi\"
+base_url = \"http://127.0.0.1:18764/v1\"
+model = \"qwen4-35b-a3b\"
+thinking = \"high\"
+thinking_format = \"qwen-chat-template\"
+max_tokens = 65536
+context_window = 131072
+sampling = { temperature = 1.0, top_p = 0.95, top_k = 20 }
+";
+
+/// An auto workspace whose ladder starts on `first`; the sandbox is off (the fakes live outside
+/// the workspace), which the tests of the sandbox's own rules turn back on.
+fn ladder_env(e2e: &str, models: &str, ladder: &str) -> Env {
+    let env = auto_env(e2e);
+    set_sandbox(&env, false);
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let old = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{old}\n{models}")).unwrap();
+    append_config(&env, &format!("[auto]\nladder = {ladder}"));
+    env
+}
+
+fn pi_argv(env: &Env, n: u32) -> Vec<String> {
+    let raw = std::fs::read_to_string(env.path(&format!("t/pi-argv.{n}"))).unwrap();
+    let mut parts: Vec<String> = raw.split('\0').map(String::from).collect();
+    parts.pop();
+    parts
+}
+
+#[test]
+fn a_pi_model_on_the_floor_fails_twice_and_the_task_goes_up_to_claude() {
+    let env = ladder_env("test -f built", QWEN4, "[\"qwen4\", \"haiku\", \"sonnet\"]");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    // pi ran the floor twice (the check failed, was retried with the feedback, failed again).
+    assert_eq!(
+        std::fs::read_to_string(env.path("t/pn")).unwrap().trim(),
+        "2"
+    );
+    let a = pi_argv(&env, 1);
+    assert_eq!(flag_of(&a, "--model"), "qwen4-35b-a3b");
+    assert_eq!(flag_of(&a, "--provider"), "harness");
+    assert_eq!(flag_of(&a, "--thinking"), "high");
+    assert_eq!(flag_of(&a, "--tools"), "read,edit,write,bash");
+    assert!(a.contains(&"--no-session".to_string()) && a.contains(&"--mode".to_string()));
+    // The task text came on stdin, in the task's workspace, with its own provider file.
+    assert!(std::fs::read_to_string(env.path("t/pi-stdin.1"))
+        .unwrap()
+        .contains("Tiny"));
+    let e = std::fs::read_to_string(env.path("t/pi-env.1")).unwrap();
+    assert!(e.contains("/.harness/tmp/pi/qwen4"), "{e}");
+    let models = env.ws_file(".harness/tmp/pi/qwen4/models.json");
+    let m: serde_json::Value = serde_json::from_str(&models).unwrap();
+    let p = &m["providers"]["harness"];
+    assert_eq!(p["baseUrl"], "http://127.0.0.1:18764/v1");
+    let model = &p["models"][0];
+    assert_eq!(model["maxTokens"], 65536);
+    assert_eq!(model["samplingParams"]["top_k"], 20);
+    assert_eq!(model["compat"]["thinkingFormat"], "qwen-chat-template");
+    // Then Claude's haiku took over, in a session of its own.
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    assert!(!env.call(1).contains(&"--resume".to_string()));
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t.starts_with("escalated qwen4 \u{2192} haiku after: check failed")),
+        "{h:?}"
+    );
+    let recs = dispatch_records(&env);
+    assert_eq!(recs[0]["backend"], "qwen4");
+    assert_eq!(recs[0]["cost_usd"], 0.0);
+    assert_eq!(recs[0]["input_tokens"], 220);
+    assert_eq!(recs[0]["output_tokens"], 30);
+    assert_eq!(recs[0]["tool_counts"]["Edit"], 1);
+    assert_eq!(recs[2]["backend"], "claude");
+    assert_eq!(recs[2]["escalated_from"], "qwen4");
+}
+
+#[test]
+fn a_pi_model_that_cannot_be_reached_hands_the_task_up_at_once() {
+    let env = ladder_env("test -f built", QWEN4, "[\"qwen4\", \"haiku\"]");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.hook(1, "touch built");
+    // The server is down: pi settles with an error message and no text.
+    std::fs::write(env.path("t/pierror.1"), "").unwrap();
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(
+        std::fs::read_to_string(env.path("t/pn")).unwrap().trim(),
+        "1"
+    );
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    let h = handoffs(&env, "1");
+    assert!(h.iter().any(|t| t.contains("Connection error.")), "{h:?}");
+}
+
+#[test]
+fn the_floor_that_only_reads_is_stopped_after_the_set_number_of_tool_calls() {
+    let env = ladder_env("test -f built", QWEN4, "[\"qwen4\", \"haiku\"]");
+    append_config(&env, "[auto]\nfloor_first_edit_calls = 3");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.hook(1, "touch built");
+    // Haiku (the first claude call) makes its edit; a pi that reads forever is stopped.
+    let mut reads = String::new();
+    for i in 1..=5 {
+        reads.push_str(&format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"id\":\"r{i}\",\"name\":\"read\",\"arguments\":{{\"path\":\"f{i}\"}}}}],\"usage\":{{\"input\":1,\"output\":1}}}}}}\n\
+             {{\"type\":\"tool_execution_end\",\"toolCallId\":\"r{i}\",\"toolName\":\"read\",\"result\":{{\"content\":[]}},\"isError\":false}}\n"
+        ));
+    }
+    std::fs::write(env.path("t/pipre.1"), reads).unwrap();
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    let h = handoffs(&env, "1");
+    assert!(h.iter().any(|t| t.contains("stalled on qwen4")), "{h:?}");
+}
+
+#[test]
+fn a_claude_model_with_a_base_url_runs_the_same_cli_against_that_server_for_free() {
+    let local = "[models.local]
+backend = \"claude\"
+base_url = \"http://127.0.0.1:18764\"
+model = \"qwen4-35b-a3b\"
+effort = \"high\"
+env = { ANTHROPIC_AUTH_TOKEN = \"real-token\" }
+";
+    let env = ladder_env("true", local, "[\"local\", \"sonnet\"]");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    let a = env.call(1);
+    assert_eq!(flag_of(&a, "--model"), "qwen4-35b-a3b");
+    assert_eq!(flag_of(&a, "--effort"), "high");
+    // Hooks, the write guard and the sandbox settings are the same; the dollar limit, which
+    // counts in Anthropic's prices, is left off.
+    assert!(a.contains(&"--disallowedTools".to_string()));
+    assert!(!a.contains(&"--max-budget-usd".to_string()), "{a:?}");
+    let e = std::fs::read_to_string(env.path("t/aenv.1")).unwrap();
+    for want in [
+        "ANTHROPIC_BASE_URL=http://127.0.0.1:18764",
+        "ANTHROPIC_MODEL=qwen4-35b-a3b",
+        "ANTHROPIC_SMALL_FAST_MODEL=qwen4-35b-a3b",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b",
+        "ANTHROPIC_AUTH_TOKEN=real-token",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+    ] {
+        assert!(e.lines().any(|l| l == want), "{want} in {e}");
+    }
+    // The fake reports $0.01; the model has no price, so the call costs nothing.
+    let recs = dispatch_records(&env);
+    assert_eq!(recs[0]["backend"], "local");
+    assert_eq!(recs[0]["cost_usd"], 0.0);
+    // A built-in model gets none of it.
+    let sonnet_env = std::fs::read_to_string(env.path("t/aenv.2")).unwrap_or_default();
+    assert!(!sonnet_env.contains("ANTHROPIC_BASE_URL"), "{sonnet_env}");
+}
+
+#[test]
+fn a_priced_endpoint_model_costs_what_its_tokens_cost() {
+    let local = "[models.local]
+backend = \"claude\"
+base_url = \"http://127.0.0.1:18764\"
+price_in = 1000000.0
+price_out = 0.0
+";
+    let env = ladder_env("true", local, "[\"local\", \"sonnet\"]");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "1"]);
+    // The fake's result carries 10 input tokens: one dollar each at this price.
+    assert_eq!(dispatch_records(&env)[0]["cost_usd"], 10.0);
+    assert_eq!(flag_of(&env.call(1), "--model"), "local");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pi_is_not_started_when_its_sandbox_cannot_start_and_fail_if_unavailable_is_set() {
+    let env = ladder_env("true", QWEN4, "[\"qwen4\", \"haiku\"]");
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    // Sandbox wanted and required; no bubblewrap on this PATH.
+    let text = text
+        .replacen("enabled = false", "enabled = true", 1)
+        .replace("fail_if_unavailable = false", "fail_if_unavailable = true");
+    std::fs::write(&cfg, text).unwrap();
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    let mut cmd = harness_cmd();
+    cmd.args(["flow", "run", "1"])
+        .current_dir(env.workspace())
+        .env("HARNESS_CLAUDE_BIN", env.path("fake-flow"))
+        .env("HARNESS_PI_BIN", env.path("fake-pi"))
+        .env("HARNESS_TEST_DIR", env.path("t"))
+        .env("PATH", env.path("no-such-bin"));
+    env.isolate(&mut cmd);
+    let out = cmd.output().unwrap();
+    let all = format!(
+        "{}{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        env.ws_file(".harness/tasks/0001.thread.jsonl")
+    );
+    assert!(!env.path("t/pn").exists(), "pi must not have run: {all}");
+    assert!(all.contains("bubblewrap is not installed"), "{all}");
+    assert!(all.contains("fail_if_unavailable"), "{all}");
+}
+
+#[test]
+fn the_old_floor_and_ceiling_keys_still_make_the_ladder() {
+    let env = auto_env("test -f built");
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    env.hook(3, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    // haiku, haiku again, then sonnet: no ladder key anywhere.
+    assert!(!env
+        .ws_file(".harness/harness.toml")
+        .lines()
+        .any(|l| l.starts_with("ladder = [\"")));
+    assert_eq!(flag_of(&env.call(3), "--model"), "claude-sonnet-9-1");
 }
 
 #[test]

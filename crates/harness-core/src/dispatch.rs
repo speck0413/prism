@@ -32,6 +32,10 @@ pub struct Call {
     pub run_tasks: Vec<u32>,
     /// A lower turn limit for this call than `[guard] max_turns_per_call`.
     pub max_turns: Option<u64>,
+    /// Tool calls the call may make before its first file edit.
+    pub first_edit_tool_calls: Option<u64>,
+    /// A lower wall-clock limit (minutes) for this call than `[guard] max_wall_minutes_per_call`.
+    pub max_wall_minutes: Option<f64>,
     /// A lower spend limit for this call than `[guard] max_budget_usd_per_call`: what is left of
     /// the run's budget.
     pub max_budget_usd: Option<f64>,
@@ -73,7 +77,12 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     for server in &call.task_mcp {
         crate::context::server_exists(ws, server)?;
     }
+    // A model of your own (`[models.<name>]`) brings its backend with it.
     let backend_name = agent.and_then(|a| a.backend.clone());
+    let backend_name = Some(
+        crate::backend::name_for(&setup.config, model.as_deref(), backend_name.as_deref())
+            .to_string(),
+    );
     let backend = setup.backend(backend_name.as_deref())?;
     let compaction = match (call.compaction, agent) {
         (Some(o), _) => Some(o),
@@ -174,6 +183,17 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     if let Some(n) = call.max_turns {
         req.spec.guard.max_turns_per_call = n;
+    }
+    if let Some(n) = call.first_edit_tool_calls {
+        req.spec.guard.first_edit_tool_calls = n;
+    }
+    if let Some(m) = call.max_wall_minutes {
+        let g = &mut req.spec.guard;
+        g.max_wall_minutes_per_call = if g.max_wall_minutes_per_call > 0.0 {
+            g.max_wall_minutes_per_call.min(m)
+        } else {
+            m
+        };
     }
     if let Some(usd) = call.max_budget_usd {
         req.spec.guard.max_budget_usd_per_call = usd;
