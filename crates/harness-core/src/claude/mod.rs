@@ -314,18 +314,25 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     if live {
         a.extend([s("--input-format"), s("stream-json")]);
     }
-    a.extend([
-        s("--verbose"),
-        s("--model"),
-        spec.model.clone(),
-        s("--system-prompt"),
-        spec.system_prompt.clone(),
-        s("--tools"),
-        spec.tools.join(","),
-        s("--setting-sources"),
-        s(""),
-        s("--strict-mcp-config"),
-    ]);
+    a.extend([s("--verbose"), s("--model"), spec.model.clone()]);
+    match &spec.meta.append_system {
+        // Claude Code's own prompt, the role text added to it.
+        Some(role) => {
+            if !role.is_empty() {
+                a.extend([s("--append-system-prompt"), role.clone()]);
+            }
+            if spec.meta.own_tools {
+                a.extend([s("--tools"), spec.tools.join(",")]);
+            }
+        }
+        None => a.extend([
+            s("--system-prompt"),
+            spec.system_prompt.clone(),
+            s("--tools"),
+            spec.tools.join(","),
+        ]),
+    }
+    a.extend([s("--setting-sources"), s(""), s("--strict-mcp-config")]);
     if let Some(path) = &spec.mcp_config {
         a.extend([s("--mcp-config"), path.display().to_string()]);
     }
@@ -390,8 +397,10 @@ fn elide(mut argv: Vec<String>) -> Vec<String> {
     if let Some(i) = argv.iter().position(|a| a == "-p") {
         argv.insert(i + 1, "<prompt on stdin>".into());
     }
-    if let Some(i) = argv.iter().position(|a| a == "--system-prompt") {
-        argv[i + 1] = ELIDED.into();
+    for flag in ["--system-prompt", "--append-system-prompt"] {
+        if let Some(i) = argv.iter().position(|a| a == flag) {
+            argv[i + 1] = ELIDED.into();
+        }
     }
     argv.into_iter()
         .map(|a| if a.is_empty() { "\"\"".into() } else { a })

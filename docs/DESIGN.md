@@ -823,6 +823,16 @@ through every open task of the workflow, then the harness judges it in code. Sel
   (price ranked from the catalogue). An escalation at the ceiling is refused and recorded as an error in the
   thread. Opus is opt-in by raising the ceiling; the council keeps its own models.
 
+### Prompt mode and gates (the 2x2)
+
+`[prompt] mode = "own"` (default) runs workflow calls under the harness's pi-style `--system-prompt` and the
+role's minimal `--tools`. `"claude-code"` passes no `--system-prompt` and no `--tools` (Claude Code's own prompt
+and default tools); the role text goes to `--append-system-prompt`. A `lean` role (the orchestrator) keeps its own
+tool set. Isolation (`--setting-sources ""`, `--strict-mcp-config`, no slash commands), the sandbox settings, the
+deny list, `--disallowedTools` and the pre-tool hook (writeguard) are unchanged. It applies to calls made through
+the flow runner and the planner, not to chat or `ask`. `[gates] enabled = false` makes a run-scope flow run its
+session once with no e2e or ui check and no resume rounds. Flag names verified against `claude --help` (2.1.333).
+
 ## Workflows (state machines)
 ```toml
 name = "full"        # the shipped tiers are described below; this is `full`

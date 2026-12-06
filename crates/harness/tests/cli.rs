@@ -2763,7 +2763,7 @@ fn pin_writes_the_resolved_id_and_unpin_reverts_it() {
     let out = env.ok(&["models", "unpin"]);
     assert!(out.contains("claude-sonnet-9-1 -> sonnet"), "{out}");
     assert!(toml_text(&env).contains("model = \"sonnet\""));
-    assert!(!toml_text(&env).contains("claude-"));
+    assert!(!toml_text(&env).contains("claude-sonnet"));
     env.ok(&["ask", "hi"]);
     assert_eq!(model_arg(&env), "claude-sonnet-9-3");
 }

@@ -637,3 +637,95 @@ fn golden_run_prompts() {
     );
     golden("orchestrate-prompts", &text);
 }
+
+#[test]
+fn the_prompt_mode_picks_the_system_prompt_flags_and_keeps_the_isolation() {
+    for (flow, role, tools) in [
+        ("single", "Build the whole brief yourself", None),
+        ("lead", "Your subagents only check", None),
+        (
+            "orchestrated",
+            "You hold the whole brief",
+            Some("Agent,Read,Bash"),
+        ),
+    ] {
+        // Own (the default): the harness prompt and the role's minimal tools.
+        let env = Env::new("test -f built");
+        env.write(".harness/brief.md", "BRIEF-MARKER\n");
+        env.ok(&["task", "add", "All of it", "--workflow", flow]);
+        env.hook(1, "touch built");
+        env.ok(&["flow", "run", "--all"]);
+        let own = env.call(1);
+        assert!(own.contains(&"--system-prompt".to_string()), "{flow}");
+        assert!(
+            !own.contains(&"--append-system-prompt".to_string()),
+            "{flow}"
+        );
+        assert!(own.contains(&"--tools".to_string()), "{flow}");
+
+        // Claude Code's own prompt: no --system-prompt, the role appended, default tools.
+        let env = Env::new("test -f built");
+        let cfg = env.workspace().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(
+            &cfg,
+            text.replace("mode = \"own\"", "mode = \"claude-code\""),
+        )
+        .unwrap();
+        env.write(".harness/brief.md", "BRIEF-MARKER\n");
+        env.ok(&["task", "add", "All of it", "--workflow", flow]);
+        env.hook(1, "touch built");
+        env.ok(&["flow", "run", "--all"]);
+        let cc = env.call(1);
+        assert!(!cc.contains(&"--system-prompt".to_string()), "{flow}");
+        assert!(flag(&cc, "--append-system-prompt").contains(role), "{flow}");
+        match tools {
+            None => assert!(
+                !cc.contains(&"--tools".to_string()),
+                "{flow}: default tools"
+            ),
+            Some(t) => assert_eq!(
+                flag(&cc, "--tools"),
+                t,
+                "{flow}: the lean role keeps its own"
+            ),
+        }
+        // Isolation, sandbox settings, the deny list and the hook stay.
+        assert_eq!(flag(&cc, "--setting-sources"), "");
+        assert!(cc.contains(&"--strict-mcp-config".to_string()));
+        assert!(cc.contains(&"--disable-slash-commands".to_string()));
+        let denied = values(&cc, "--disallowedTools");
+        assert!(denied.contains(&"Edit(.harness/**)"), "{denied:?}");
+        assert!(denied.contains(&"Bash(sudo:*)"), "{denied:?}");
+        // The role is not repeated in the user prompt; the brief is.
+        let p = env.stdin(1);
+        assert!(
+            !p.contains(role) && p.contains("BRIEF-MARKER"),
+            "{flow}: {p}"
+        );
+    }
+}
+
+#[test]
+fn with_the_gates_off_the_session_runs_once_and_no_check_judges_it() {
+    let env = Env::new("false"); // a check that would always fail
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let off = text.replace(
+        "enabled = true                   # false: the session",
+        "enabled = false                  # false: the session",
+    );
+    assert_ne!(off, text);
+    std::fs::write(&cfg, off).unwrap();
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    assert_eq!(env.state("0001"), "done");
+    assert_eq!(flag(&env.call(1), "--tools"), "Read,Edit,Write,Bash");
+    assert!(
+        !env.stdin(1).contains("the harness runs `"),
+        "{}",
+        env.stdin(1)
+    );
+}

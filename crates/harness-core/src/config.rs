@@ -33,6 +33,8 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub design: DesignConfig,
     pub detached: DetachedConfig,
+    pub prompt: PromptConfig,
+    pub gates: GatesConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -235,6 +237,42 @@ impl Default for UiConfig {
             show_models: false,
             preview_chars: 200,
         }
+    }
+}
+
+/// `[gates]`: the harness's own checks after a run-scope session.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GatesConfig {
+    /// False: a run-scope flow runs its session once and never runs the e2e and ui checks or
+    /// the resume rounds (the signal alone ends it).
+    pub enabled: bool,
+}
+
+impl Default for GatesConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// `[prompt]`: which system prompt a workflow call runs under.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PromptConfig {
+    /// `own`: the harness's minimal prompt and tools. `claude-code`: Claude Code's own system
+    /// prompt and default tools, with the role text appended; gates, sandbox and isolation stay.
+    pub mode: String,
+}
+
+impl Default for PromptConfig {
+    fn default() -> Self {
+        Self { mode: "own".into() }
+    }
+}
+
+impl PromptConfig {
+    pub fn claude_code(&self) -> bool {
+        self.mode.trim() == "claude-code"
     }
 }
 
@@ -445,6 +483,8 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             design: DesignConfig::default(),
             detached: DetachedConfig::default(),
+            prompt: PromptConfig::default(),
+            gates: GatesConfig::default(),
         }
     }
 }
@@ -542,6 +582,8 @@ mod tests {
         assert_eq!(parsed.ui, d.ui);
         assert_eq!(parsed.models, d.models);
         assert_eq!(parsed.detached, d.detached);
+        assert_eq!(parsed.prompt, d.prompt);
+        assert_eq!(parsed.gates, d.gates);
         // Nothing else in the template differs from the code's defaults either.
         let mut whole = parsed.clone();
         whole.council = None;
@@ -564,6 +606,8 @@ mod tests {
             ("ui", format!("{:?}", d.ui)),
             ("models", format!("{:?}", d.models)),
             ("detached", format!("{:?}", d.detached)),
+            ("prompt", format!("{:?}", d.prompt)),
+            ("gates", format!("{:?}", d.gates)),
         ];
         for (section, debug) in sections {
             let body = template

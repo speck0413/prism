@@ -65,6 +65,12 @@ deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
 preview_chars = 200              # characters of a tool result shown in a conversation view
 
+[prompt]                         # the system prompt of workflow calls
+mode = "own"                     # own: the harness's minimal prompt and tools | claude-code: Claude Code's own prompt and default tools, the role text appended (gates, sandbox, deny list and isolation stay)
+
+[gates]                          # the harness's own checks after a run-scope session (single, lead, orchestrated)
+enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
+
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale

@@ -82,7 +82,10 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         (None, None) => None,
     };
     // The role's text is added here and nowhere else.
-    let role = agent.map(|a| a.prompt.as_str()).unwrap_or_default();
+    let role_text = agent.map(|a| a.prompt.as_str()).unwrap_or_default();
+    // Claude Code's own prompt: the role text rides in `--append-system-prompt` instead.
+    let claude_code = setup.config.prompt.claude_code();
+    let role = if claude_code { "" } else { role_text };
     // The skills a task lists ride in the prompt, not left lazy.
     let mut skills = Vec::new();
     for skill in &call.task_skills {
@@ -150,6 +153,11 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     // Subagent definitions are dead weight for a task that did not keep the Agent tool.
     if !call.task_tools.is_empty() && !req.spec.tools.iter().any(|t| t == "Agent") {
         req.spec.agents.clear();
+    }
+    if claude_code {
+        req.spec.meta.append_system = Some(role_text.to_string());
+        // A lean role keeps its own small tool set; the others get Claude Code's.
+        req.spec.meta.own_tools = agent.is_some_and(|a| a.lean) || !call.task_tools.is_empty();
     }
     if let Some(team) = call.subagents {
         req.spec.agents = setup.agents_under_ceiling(&req.spec.backend, team);

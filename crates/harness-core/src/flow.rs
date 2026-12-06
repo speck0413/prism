@@ -249,7 +249,13 @@ pub fn run_task(
             note,
         });
     }
-    let wf = workflow::load(ws, &task.workflow, &setup.ext.step_kinds())?;
+    let mut wf = workflow::load(ws, &task.workflow, &setup.ext.step_kinds())?;
+    // `[gates] enabled = false`: the run's session runs once, with no check to judge it.
+    if !setup.config.gates.enabled && wf.states.first().is_some_and(|s| s.scope == Scope::Run) {
+        let s = &mut wf.states[0];
+        (s.check, s.precheck, s.ui_check, s.frozen) = (None, None, None, false);
+        s.max_attempts = 1;
+    }
     // A run-scope workflow works through every open task of the workflow at once.
     let mut task = task;
     let mut run_tasks = Vec::new();
