@@ -963,4 +963,80 @@ mod tests {
         let net = run("(exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null");
         assert!(!check_ok(Expect::Pass, net));
     }
+
+    /// Ctrl+C: the stop path signals every tracked group; a sandboxed gate (bwrap and its
+    /// child) must die with it, leaving nothing behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_gate_that_sleeps_is_killed_by_the_stop_path() {
+        use crate::flow::{run_check, CheckResult};
+        use std::time::{Duration, Instant};
+        if !judge_gates(&SandboxConfig::default(), &probe()).eq(&GateMode::Bwrap) {
+            eprintln!("skipped: bwrap cannot run on this machine");
+            return;
+        }
+        let marker = "sleep 987.654";
+        let alive = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+                .any(|c| String::from_utf8_lossy(&c).contains(marker))
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let log = ws_dir.join("log.txt");
+        let runner = {
+            let ws_dir = ws_dir.clone();
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let ws = Workspace::at(&ws_dir);
+                run_check(
+                    &ws,
+                    &SandboxConfig::default(),
+                    &format!("{marker} & wait"),
+                    &log,
+                    Duration::from_secs(120),
+                )
+                .unwrap()
+            })
+        };
+        let start = Instant::now();
+        while !alive() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "gate never started"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // What stop_now does, for this gate's group only (other tests may track their own).
+        let find = || -> Vec<u32> {
+            crate::stop::tracked()
+                .into_iter()
+                .filter(|g| {
+                    std::fs::read(format!("/proc/{g}/cmdline"))
+                        .map(|c| String::from_utf8_lossy(&c).contains(marker))
+                        .unwrap_or(false)
+                })
+                .collect()
+        };
+        let mut mine = find();
+        while mine.is_empty() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+            mine = find();
+        }
+        assert_eq!(mine.len(), 1, "the sandboxed gate is tracked: {mine:?}");
+        crate::engine::kill_group(mine[0]);
+        let result = runner.join().unwrap();
+        assert_ne!(result, CheckResult::Exit(0));
+        let start = Instant::now();
+        while alive() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the sleeper outlived the stop"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
