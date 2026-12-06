@@ -133,6 +133,8 @@ pub struct TurnOutcome {
     pub error: Option<String>,
     /// The `[guard]` rule that stopped the call, if one did.
     pub guard_tripped: Option<String>,
+    /// File edits the agent made with its edit tools (`Edit`, `Write`, ...).
+    pub edits: u64,
     /// The backend refused the call for a usage limit: `(status, reset time as unix seconds)`.
     pub rate_limit: Option<(String, Option<u64>)>,
 }
@@ -338,7 +340,16 @@ pub fn run_turn(
                 }
                 outcome.last_text.push_str(&text);
             }
-            Event::Usage(_) | Event::ToolUse { .. } | Event::ToolResult { .. } => boundary = true,
+            Event::ToolUse { name, .. } => {
+                boundary = true;
+                if matches!(
+                    name.as_str(),
+                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+                ) {
+                    outcome.edits += 1;
+                }
+            }
+            Event::Usage(_) | Event::ToolResult { .. } => boundary = true,
             Event::RateLimit { status, resets_at } => {
                 if status != "allowed" && !status.starts_with("allowed_") {
                     outcome.rate_limit = Some((status, resets_at));

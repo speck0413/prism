@@ -21,6 +21,11 @@ evidence_beginning: the beginning
 attempt_started: {{state}} attempt {{attempt}}
 review_raised: review raised {{from}} → {{to}}: the implementer runs on the floor model ({{model}})
 refrozen: tests updated by review: re-frozen ({{n}} files)
+ui_floor_raised: UI task: model raised {{from}} → {{to}} ([auto] ui_floor)
+stalled_turns: {{model}} used more than {{turns}} turns without passing the check and was stopped. What it was doing, from its last words: {{tried}}
+stalled_blocked: {{model}} gave up: {{note}}. Take over from the files as they are now.
+stalled_noedits: {{model}} ended without editing any file while the check still fails. What it said: {{tried}}
+reason_stalled: stalled on {{model}} ({{what}})
 escalated: escalated {{from}} → {{to}} after: {{reason}}
 escalation_mechanical: {{kind}} failure is mechanical: retried on the same model with the exact error, no escalation
 escalation_retry: first capability failure on this model ({{reason}}): retried with the feedback before any escalation

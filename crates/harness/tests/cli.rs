@@ -56,6 +56,7 @@ if [ -f "$D/honor-sid" ]; then prev=""; for a in "$@"; do [ "$prev" = "--session
 [ -f "$D/hook.$n" ] && sh "$D/hook.$n"
 text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
 echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+if [ -f "$D/edits" ]; then echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e'$n'","name":"Edit","input":{}}],"usage":{}}}'; fi
 if [ -f "$D/msgs.$n" ]; then
   while IFS= read -r m; do
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$m"'"}],"usage":{}}}'
@@ -1396,6 +1397,40 @@ fn plan_lets_the_planner_add_tasks_through_the_harness_binary() {
     assert!(prompt_of(&argv).contains("build a login"));
     assert!(out.contains("Sign in"), "{out}");
     assert_eq!(env.task_state("0001"), "todo");
+}
+
+#[test]
+fn the_brief_is_saved_at_plan_time_and_every_task_prompt_points_to_it() {
+    let env = Env::flow("true");
+    // Before any plan there is no brief, so a hand-made task's prompt has no brief line.
+    env.ok(&["task", "add", "Hand made"]);
+    env.ok(&["flow", "run", "1"]);
+    assert!(!env.read("t/stdin.1").contains("Brief:"));
+
+    let brief = "Use the vendored /vendor/editor.js for the editor; fetch nothing.";
+    env.hook(
+        env.calls() as u32 + 1,
+        "harness task add \"Editor\" --body \"Editor opens a file.\nConstraints:\n- load /vendor/editor.js (vendored), no network\"",
+    );
+    env.ok(&["plan", brief]);
+    let saved = std::fs::read_to_string(env.workspace().join(".harness/brief.md")).unwrap();
+    assert!(saved.contains("/vendor/editor.js"), "{saved}");
+    // The plan again with the same request does not repeat it; a new request is added below.
+    env.ok(&["plan", "Also add a help overlay."]);
+    let saved = std::fs::read_to_string(env.workspace().join(".harness/brief.md")).unwrap();
+    assert_eq!(saved.matches("vendored").count(), 1, "{saved}");
+    assert!(saved.contains("help overlay"), "{saved}");
+
+    let n = env.calls();
+    env.ok(&["flow", "run", "2"]);
+    let prompt = env.read(&format!("t/stdin.{}", n + 1));
+    assert!(prompt.contains("Brief: .harness/brief.md"), "{prompt}");
+    assert!(
+        prompt.contains("- load /vendor/editor.js (vendored)"),
+        "{prompt}"
+    );
+    // The brief is referenced, never copied into the prompt.
+    assert!(!prompt.contains("fetch nothing"), "{prompt}");
 }
 
 #[test]
@@ -6441,6 +6476,8 @@ fn auto_env(e2e: &str) -> Env {
     let env = Env::tiers(e2e);
     env.catalogue(CATALOGUE);
     env.seed_fingerprint();
+    // The fake agent edits a file on every call, as a working one does.
+    std::fs::write(env.path("t/edits"), "").unwrap();
     for role in ["implementer", "tdd-red", "red-team", "milestone-red-team"] {
         let f = env.workspace().join(format!(".harness/agents/{role}.md"));
         let text = std::fs::read_to_string(&f).unwrap();
@@ -8343,6 +8380,140 @@ fn set_escalation(env: &Env, how: &str) {
 }
 
 #[test]
+fn a_ui_task_never_runs_on_the_floor_model_whoever_made_it() {
+    let env = auto_env("true");
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&[
+        "task",
+        "add",
+        "Page",
+        "--workflow",
+        "quick",
+        "--ui",
+        "--model",
+        "haiku",
+    ]);
+    env.ok(&["task", "add", "Plain", "--workflow", "quick"]);
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-sonnet-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    assert_eq!(flag_of(&env.call(3), "--model"), "claude-haiku-9-1");
+    for id in ["1", "2"] {
+        let h = handoffs(&env, id);
+        assert!(
+            h.iter()
+                .any(|t| t.starts_with("UI task: model raised haiku \u{2192} sonnet")),
+            "{h:?}"
+        );
+    }
+    assert!(handoffs(&env, "3").is_empty());
+
+    // The floor can be changed or turned off.
+    let env = auto_env("true");
+    append_config(&env, "[auto]\nui_floor = \"\"");
+    env.ok(&["task", "add", "Screen", "--workflow", "quick", "--ui"]);
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+}
+
+#[test]
+fn a_floor_model_that_edits_nothing_and_fails_its_check_hands_up_at_once() {
+    let env = auto_env("test -f built");
+    std::fs::remove_file(env.path("t/edits")).unwrap();
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag_of(&env.call(1), "--model"), "claude-haiku-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    let p = prompt_of(&env.call(2)).to_string();
+    assert!(p.contains("ended without editing any file"), "{p}");
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter()
+            .any(|t| t
+                .starts_with("escalated haiku \u{2192} sonnet after: stalled on haiku (no edits)")),
+        "{h:?}"
+    );
+}
+
+#[test]
+fn a_floor_model_that_blocks_is_replaced_by_the_next_one_up() {
+    let env = auto_env("true");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    env.reply(1, "SIGNAL: blocked cannot find the editor");
+    env.reply(2, "SIGNAL: done ok");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    assert!(prompt_of(&env.call(2)).contains("gave up: cannot find the editor"));
+    // A stronger model that blocks stays blocked.
+    let env = auto_env("true");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "sonnet",
+    ]);
+    env.reply(1, "SIGNAL: blocked unclear");
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "blocked");
+    assert_eq!(env.calls(), 1);
+}
+
+#[test]
+fn a_floor_model_call_past_the_turn_cap_is_stopped_and_handed_to_sonnet() {
+    let env = auto_env("true");
+    append_config(&env, "[auto]\nfloor_max_turns = 2");
+    env.ok(&[
+        "task",
+        "add",
+        "Tiny",
+        "--workflow",
+        "quick",
+        "--model",
+        "haiku",
+    ]);
+    let mut pre = String::new();
+    for i in 1..=4 {
+        pre.push_str(&format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"p{i}\",\"name\":\"Edit\",\"input\":{{\"n\":{i}}}}}],\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"p{i}\",\"content\":\"ok\"}}]}}}}\n"
+        ));
+    }
+    std::fs::write(env.path("t/pre.1"), pre).unwrap();
+    env.ok(&["flow", "run", "1"]);
+    assert_eq!(env.task_state("0001"), "done");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
+    assert!(prompt_of(&env.call(2)).contains("more than 2 turns"));
+    let h = handoffs(&env, "1");
+    assert!(
+        h.iter().any(|t| t.contains("stalled on haiku (turn cap)")),
+        "{h:?}"
+    );
+}
+
+#[test]
 fn a_ui_check_failure_is_mechanical_retried_on_the_same_model_and_never_escalates() {
     let env = auto_env("true");
     env.set_check("ui", "test -f uiok");
@@ -8353,14 +8524,14 @@ fn a_ui_check_failure_is_mechanical_retried_on_the_same_model_and_never_escalate
         "--workflow",
         "quick",
         "--model",
-        "haiku",
+        "sonnet",
         "--ui",
     ]);
     env.hook(2, "touch uiok");
     env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "done");
     assert_eq!(env.calls(), 2);
-    assert_eq!(flag_of(&env.call(2), "--model"), "claude-haiku-9-1");
+    assert_eq!(flag_of(&env.call(2), "--model"), "claude-sonnet-9-1");
     assert!(
         prompt_of(&env.call(2)).contains("ui check"),
         "the exact error is shown"

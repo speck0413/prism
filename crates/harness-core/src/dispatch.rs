@@ -26,6 +26,8 @@ pub struct Call {
     pub task_tools: Vec<String>,
     pub task_skills: Vec<String>,
     pub task_mcp: Vec<String>,
+    /// A lower turn limit for this call than `[guard] max_turns_per_call`.
+    pub max_turns: Option<u64>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -133,6 +135,9 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     // Subagent definitions are dead weight for a task that did not keep the Agent tool.
     if !call.task_tools.is_empty() && !req.spec.tools.iter().any(|t| t == "Agent") {
         req.spec.agents.clear();
+    }
+    if let Some(n) = call.max_turns {
+        req.spec.guard.max_turns_per_call = n;
     }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();

@@ -36,6 +36,8 @@ ceiling = "opus"                 # escalation never goes past this
 planner = "sonnet"               # used where there is no task to size a model by
 review_floor = "sonnet"          # review roles run on max(task model, this)
 floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)
+ui_floor = "sonnet"              # a UI task never runs below this family, whoever made it ("" = off)
+floor_max_turns = 30             # a call on the floor model past this many turns is stopped and the task goes up a rung (0 = off)
 
 [modes]                          # what a chat message may use, by what the router says it is (Auto | Chat | Code)
 ask_tools = []                   # an ask turn (a question): no tools, or ["Read"]; no subagents, rules not inlined

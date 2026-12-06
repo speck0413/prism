@@ -2,82 +2,93 @@
 //! workspace. Claude Code's own path checks do not apply once a role may run any command (the
 //! `open` policy), so this check runs in the pre-tool hook, in code, before the command starts.
 //!
-//! It reads the command text, not the shell: redirects (`> file`, `>> file`), and the path
-//! arguments of `rm`, `tee`, `mkdir`, `touch`, and the last of `cp`, `mv` and `ln`. A path that
-//! starts with `/` or `~`, or climbs out with `..`, must lie inside the workspace. A path built
-//! from a variable is not resolved and passes. It is a guard against mistakes, not a sandbox.
+//! It reads the command text with a small shell tokenizer (quotes, comments, here-documents; no
+//! parser crate is a dependency): redirect targets (`> file`, `>> file`, `&> file`), and the path
+//! arguments of `rm`, `rmdir`, `tee`, `mkdir`, `touch`, and the last of `cp`, `mv` and `ln`, only
+//! where such a command is run. Everything else is data and is never read as a path: quoted text
+//! given to `harness task add`, `echo`, `git commit -m` and the like. `bash -c "..."` and `eval`
+//! are read as command lines. A path that starts with `/` or `~`, or climbs out with `..`, must
+//! lie inside the workspace. A path built from a variable is not resolved and passes. It is a
+//! guard against mistakes, not a sandbox.
 
 use std::path::Path;
 
 /// The first path a command would write outside `root`, if any.
 pub fn outside_write(command: &str, root: &Path, home: Option<&Path>) -> Option<String> {
-    let words = words(&without_heredocs(command));
-    let mut i = 0;
-    while i < words.len() {
-        let w = &words[i];
-        // `>file`, `>>file`, `2>file`, `&>file` joined, or `>` then the file as the next word.
-        if let Some(rest) = redirect_target(w) {
-            let target = if rest.is_empty() {
-                i += 1;
-                words.get(i).cloned().unwrap_or_default()
-            } else {
-                rest
-            };
-            if let Some(bad) = escapes(&target, root, home) {
-                return Some(bad);
-            }
-        } else if let Some(kind) = Writer::of(w) {
-            let mut args: Vec<&String> = Vec::new();
-            let mut j = i + 1;
-            while j < words.len() && !is_separator(&words[j]) {
-                if !words[j].starts_with('-') && redirect_target(&words[j]).is_none() {
-                    args.push(&words[j]);
-                }
-                j += 1;
-            }
-            let checked: Vec<&&String> = match kind {
-                Writer::All => args.iter().collect(),
-                Writer::Last => args.last().into_iter().collect(),
-            };
-            for a in checked {
-                if let Some(bad) = escapes(a, root, home) {
+    let mut simple: Vec<Vec<Tok>> = vec![Vec::new()];
+    for t in lex(command) {
+        if matches!(t, Tok::Op) {
+            simple.push(Vec::new());
+        } else if let Some(last) = simple.last_mut() {
+            last.push(t);
+        }
+    }
+    simple
+        .iter()
+        .find_map(|cmd| outside_in_simple(cmd, root, home))
+}
+
+/// One simple command: its redirect targets, and the path arguments of a writing command.
+fn outside_in_simple(cmd: &[Tok], root: &Path, home: Option<&Path>) -> Option<String> {
+    let mut words: Vec<&str> = Vec::new();
+    for t in cmd {
+        match t {
+            Tok::Target(w) => {
+                if let Some(bad) = escapes(w, root, home) {
                     return Some(bad);
                 }
             }
+            Tok::Word(w) => words.push(w),
+            _ => {}
         }
-        i += 1;
     }
-    None
+    // Skip what comes before the command name: assignments, `if`/`then`/`do`, and wrappers.
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let assignment = w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+        });
+        if assignment || PREFIX.contains(w) {
+            i += 1;
+            while WRAPPER.contains(&words[i - 1])
+                && words.get(i).is_some_and(|n| n.starts_with('-'))
+            {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let name = words.get(i)?.rsplit('/').next().unwrap_or_default();
+    let args = &words[i + 1..];
+    match name {
+        // A shell run on a string: its text is a command line of its own.
+        "bash" | "sh" | "zsh" | "dash" => {
+            let at = args
+                .iter()
+                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))?;
+            outside_write(args.get(at + 1)?, root, home)
+        }
+        "eval" => outside_write(&args.join(" "), root, home),
+        _ => {
+            let kind = Writer::of(name)?;
+            let paths: Vec<&&str> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            let checked: Vec<&&&str> = match kind {
+                Writer::All => paths.iter().collect(),
+                Writer::Last => paths.last().into_iter().collect(),
+            };
+            checked.into_iter().find_map(|a| escapes(a, root, home))
+        }
+    }
 }
 
-/// The command with the bodies of its here-documents removed: text being written is not a command.
-fn without_heredocs(command: &str) -> String {
-    let mut out = String::new();
-    let mut end: Option<String> = None;
-    for line in command.lines() {
-        if let Some(e) = &end {
-            if line.trim() == e {
-                end = None;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-        if let Some(at) = line.find("<<") {
-            let tag: String = line[at + 2..]
-                .trim_start_matches('-')
-                .trim_start()
-                .trim_start_matches(['\'', '"'])
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !tag.is_empty() {
-                end = Some(tag);
-            }
-        }
-    }
-    out
-}
+/// Words that may stand before a command name without being it.
+const PREFIX: [&str; 17] = [
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "time",
+    "sudo", "env", "command", "nohup",
+];
+/// Prefix words whose own options (`sudo -u x`) are skipped too.
+const WRAPPER: [&str; 2] = ["sudo", "env"];
 
 enum Writer {
     All,
@@ -92,25 +103,6 @@ impl Writer {
             _ => None,
         }
     }
-}
-
-fn is_separator(w: &str) -> bool {
-    matches!(w, "&&" | "||" | ";" | "|" | "&" | "|&")
-}
-
-/// `Some("")` for a bare `>`/`>>`, `Some(target)` for `>target`, `None` for a word that is not a
-/// redirect. Descriptor duplication (`2>&1`) and `=>`/`->` are not redirects.
-fn redirect_target(w: &str) -> Option<String> {
-    let at = w.find('>')?;
-    let (before, after) = w.split_at(at);
-    if !before.chars().all(|c| c.is_ascii_digit() || c == '&') {
-        return None;
-    }
-    let after = after.trim_start_matches('>');
-    if after.starts_with('&') {
-        return None;
-    }
-    Some(after.to_string())
 }
 
 /// A path as text, resolved without touching the disk: its drive (Windows only), its components
@@ -203,54 +195,175 @@ fn escapes_on(path: &str, root: &Path, home: Option<&Path>, windows: bool) -> Op
     (!inside).then_some(norm.shown)
 }
 
-/// Split on whitespace, drop quotes, and make `;`, `&&`, `|` and the like words of their own.
-/// Text inside quotes is kept (so `bash -c "echo x > /tmp/y"` is seen).
-fn words(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = command.chars().collect();
+/// A piece of a command line.
+#[derive(Debug, PartialEq)]
+enum Tok {
+    /// A word, quotes removed. Quoted text is data, never a path to check, unless it is the
+    /// target of a redirect or the argument of a writing command.
+    Word(String),
+    /// The file a `>`, `>>` or `&>` writes.
+    Target(String),
+    /// `>`-style operator, waiting for its target.
+    Redir,
+    /// `<`, `<<` (true: here-document) or `<<<`: the word after it is read, never written.
+    In(bool),
+    /// A command separator: newline, `;`, `&`, `&&`, `|`, `||`, `(`, `)` or a backtick.
+    Op,
+}
+
+/// Split a command line the way a shell reads it: quotes (single, double, `\`) group words and
+/// are removed, comments are dropped, here-document bodies are skipped, and the operators that
+/// end a command or start a redirect stand alone. Nothing is expanded.
+fn lex(command: &str) -> Vec<Tok> {
+    let ch: Vec<char> = command.chars().collect();
+    let mut toks: Vec<Tok> = Vec::new();
+    let (mut cur, mut has) = (String::new(), false);
+    let mut pending: Vec<String> = Vec::new();
     let mut i = 0;
-    let flush = |cur: &mut String, out: &mut Vec<String>| {
-        if !cur.is_empty() {
-            out.push(std::mem::take(cur));
+    // End the current word: a here-document tag, a redirect target, a file read, or a plain word.
+    fn flush(toks: &mut Vec<Tok>, cur: &mut String, has: &mut bool, pending: &mut Vec<String>) {
+        if !std::mem::take(has) {
+            return;
         }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) if c.is_whitespace() => flush(&mut cur, &mut out),
-            (Some(_), c) => cur.push(c),
-            (None, '\'' | '"') => quote = Some(c),
-            (None, c) if c.is_whitespace() => flush(&mut cur, &mut out),
-            (None, ';' | '(' | ')') => {
-                flush(&mut cur, &mut out);
-                if c == ';' {
-                    out.push(";".into());
+        let w = std::mem::take(cur);
+        match toks.last() {
+            Some(Tok::Redir) => {
+                toks.pop();
+                toks.push(Tok::Target(w));
+            }
+            Some(Tok::In(true)) => {
+                toks.pop();
+                pending.push(w);
+            }
+            Some(Tok::In(false)) => {
+                toks.pop();
+            }
+            _ => toks.push(Tok::Word(w)),
+        }
+    }
+    while i < ch.len() {
+        let c = ch[i];
+        let next = ch.get(i + 1).copied();
+        match c {
+            '\'' => {
+                has = true;
+                i += 1;
+                while i < ch.len() && ch[i] != '\'' {
+                    cur.push(ch[i]);
+                    i += 1;
                 }
             }
-            (None, '&' | '|') if chars.get(i + 1) == Some(&c) => {
-                flush(&mut cur, &mut out);
-                out.push(format!("{c}{c}"));
+            '"' => {
+                has = true;
                 i += 1;
+                while i < ch.len() && ch[i] != '"' {
+                    if ch[i] == '\\' && matches!(ch.get(i + 1), Some('"' | '$' | '`' | '\\')) {
+                        i += 1;
+                    }
+                    cur.push(ch[i]);
+                    i += 1;
+                }
             }
-            (None, '|') => {
-                flush(&mut cur, &mut out);
-                out.push("|".into());
+            '\\' => match next {
+                Some('\n') => i += 1,
+                Some(n) if " \t\"'$;&|<>()#`".contains(n) => {
+                    has = true;
+                    cur.push(n);
+                    i += 1;
+                }
+                _ => {
+                    has = true;
+                    cur.push('\\');
+                }
+            },
+            '#' if !has => {
+                while i + 1 < ch.len() && ch[i + 1] != '\n' {
+                    i += 1;
+                }
             }
-            (None, '&') if chars.get(i + 1) == Some(&'>') => cur.push('&'),
-            (None, '&') if cur.ends_with('>') => cur.push('&'),
-            (None, '&') => {
-                flush(&mut cur, &mut out);
-                out.push("&".into());
+            '\n' => {
+                flush(&mut toks, &mut cur, &mut has, &mut pending);
+                toks.push(Tok::Op);
+                for tag in std::mem::take(&mut pending) {
+                    i += 1;
+                    while i < ch.len() {
+                        let end = ch[i..]
+                            .iter()
+                            .position(|c| *c == '\n')
+                            .map_or(ch.len(), |p| i + p);
+                        let line: String = ch[i..end].iter().collect();
+                        i = end + 1;
+                        if line.trim() == tag {
+                            break;
+                        }
+                    }
+                    i -= 1;
+                }
             }
-            (None, c) => cur.push(c),
+            c if c.is_whitespace() => flush(&mut toks, &mut cur, &mut has, &mut pending),
+            ';' | '(' | ')' | '`' => {
+                flush(&mut toks, &mut cur, &mut has, &mut pending);
+                toks.push(Tok::Op);
+            }
+            '&' | '|' => {
+                if c == '&' && next == Some('>') {
+                    flush(&mut toks, &mut cur, &mut has, &mut pending);
+                    i += if ch.get(i + 2) == Some(&'>') { 2 } else { 1 };
+                    toks.push(Tok::Redir);
+                } else {
+                    flush(&mut toks, &mut cur, &mut has, &mut pending);
+                    toks.push(Tok::Op);
+                    if matches!(next, Some(n) if n == c || (c == '|' && n == '&')) {
+                        i += 1;
+                    }
+                }
+            }
+            '>' | '<' => {
+                // A leading file descriptor (`2>`) is part of the operator.
+                if !cur.is_empty() && cur.chars().all(|d| d.is_ascii_digit()) {
+                    cur.clear();
+                    has = false;
+                }
+                flush(&mut toks, &mut cur, &mut has, &mut pending);
+                if c == '>' {
+                    if next == Some('&')
+                        && matches!(ch.get(i + 2), Some(d) if d.is_ascii_digit() || *d == '-')
+                    {
+                        i += 2;
+                        while matches!(ch.get(i + 1), Some(d) if d.is_ascii_digit() || *d == '-') {
+                            i += 1;
+                        }
+                    } else {
+                        if matches!(next, Some('>' | '|' | '&')) {
+                            i += 1;
+                        }
+                        toks.push(Tok::Redir);
+                    }
+                } else if next == Some('<') && ch.get(i + 2) == Some(&'<') {
+                    i += 2;
+                    toks.push(Tok::In(false));
+                } else if next == Some('<') {
+                    i += 1;
+                    if ch.get(i + 1) == Some(&'-') {
+                        i += 1;
+                    }
+                    toks.push(Tok::In(true));
+                } else if next == Some('&') {
+                    i += 1;
+                    toks.push(Tok::In(false));
+                } else if next != Some('(') {
+                    toks.push(Tok::In(false));
+                }
+            }
+            c => {
+                has = true;
+                cur.push(c);
+            }
         }
         i += 1;
     }
-    flush(&mut cur, &mut out);
-    out
+    flush(&mut toks, &mut cur, &mut has, &mut pending);
+    toks
 }
 
 #[cfg(test)]
@@ -293,6 +406,48 @@ mod tests {
             ("cp a.txt /tmp/b", "/tmp/b"),
             ("bash -c \"echo x > /tmp/y\"", "/tmp/y"),
             ("echo x &> /tmp/z", "/tmp/z"),
+        ] {
+            assert_eq!(bad(c).as_deref(), Some(path), "{c}");
+        }
+    }
+
+    #[test]
+    fn the_commands_denied_in_the_hx_auto_3_run_pass() {
+        // Real `harness task add` calls whose prose has "touch targets", " / ", "~24-28px" and
+        // `>`: the old guard read the prose as paths and refused them.
+        let root = Path::new("/w/proj");
+        for c in [
+            include_str!("../tests/fixtures/denied_1.sh"),
+            include_str!("../tests/fixtures/denied_2.sh"),
+            include_str!("../tests/fixtures/denied_3.sh"),
+            include_str!("../tests/fixtures/denied_4.sh"),
+        ] {
+            assert_eq!(outside_write(c, root, Some(Path::new("/h/u"))), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn quoted_text_is_never_a_path_but_real_targets_still_trip() {
+        for c in [
+            "harness task add \"touch targets ~24-28px / and rm /etc/x > /tmp/y\" --body 'a\nb: cp x /tmp/z'",
+            "echo 'rm -rf /' && git commit -m \"mkdir /tmp/q > x\"",
+            "harness task add t --body \"line one\nline two / three\n~24px -> 28px\"",
+            "cat <<EOF\nrm /etc/passwd\nEOF\nls",
+            "ls # rm /tmp/x",
+            "echo a 2>&1 | tee out.log",
+            "make 2>/dev/null; cp a b",
+        ] {
+            assert_eq!(bad(c), None, "{c}");
+        }
+        for (c, path) in [
+            ("harness task add \"x\" > /tmp/x", "/tmp/x"),
+            ("harness task add \"a > b\"; rm -rf ~/x", "/home/u/x"),
+            ("cd d; if true; then rm /tmp/a; fi", "/tmp/a"),
+            ("FOO=1 mkdir /tmp/m", "/tmp/m"),
+            ("echo \"hi\" > \"/tmp/q\"", "/tmp/q"),
+            ("cat <<EOF > /tmp/h\nbody\nEOF", "/tmp/h"),
+            ("sh -c 'touch /tmp/t'", "/tmp/t"),
+            ("echo x\nrm /tmp/after", "/tmp/after"),
         ] {
             assert_eq!(bad(c).as_deref(), Some(path), "{c}");
         }
