@@ -150,7 +150,11 @@ impl T {
         let cfg = root.join(".harness/harness.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();
         let text = text.replace("npx playwright test --list", "true");
-        std::fs::write(&cfg, text.replace("npx playwright test", "test -f built")).unwrap();
+        let text = text.replace("npx playwright test", "test -f built");
+        // These tests are about the screens, not the sandbox: a CI host without bubblewrap must not
+        // refuse the fake gates (the sandbox's own behaviour is covered in the CLI tests).
+        let text = text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
+        std::fs::write(&cfg, text).unwrap();
         let ws = Workspace::find(&root).unwrap();
         // The dashboard reads a registry of this test, never the user's.
         let registry = Registry::at(&p("state"));
