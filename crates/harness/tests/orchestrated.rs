@@ -600,9 +600,6 @@ fn no_dispatch_uses_a_model_above_the_ceiling_unless_it_is_raised() {
 #[test]
 fn an_escalation_at_the_ceiling_is_refused_and_recorded_for_the_owner() {
     let env = Env::new("false");
-    let f = env.workspace().join(".harness/agents/implementer.md");
-    let text = std::fs::read_to_string(&f).unwrap();
-    std::fs::write(&f, text.replacen("model: auto", "model: auto", 1)).unwrap();
     let wf = env.workspace().join(".harness/workflows/quick.toml");
     let w = std::fs::read_to_string(&wf).unwrap();
     std::fs::write(&wf, w.replace("max_attempts = 3", "max_attempts = 4")).ok();

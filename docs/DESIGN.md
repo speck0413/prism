@@ -784,6 +784,45 @@ exactly as before.
   `[tools] tools = [...]` set to the task's list it reports the system-prompt-plus-tool-definition
   size (its cache key includes the tool set); compare it with the default list.
 
+## Run-scope workflows: single, lead, orchestrated
+
+Three A/B variants for the structural UX gap (a task split loses the brief's hard requirements and nobody
+owns the whole experience). Each is a workflow with one state of `scope = "run"`: one long Sonnet session works
+through every open task of the workflow, then the harness judges it in code. Select one with `--flow` or
+`[flow] tier`. No red step; end-to-end tests only.
+
+| flow | planner | main session | subagents |
+|---|---|---|---|
+| `single` | none: `harness plan` makes one task from the request | `single` builds everything | none |
+| `lead` | none: the lead lists requirement IDs R1.. itself | `lead` builds everything | `e2e-tester`, `ui-reviewer` (check only) |
+| `orchestrated` | the planner, as usual | `orchestrator`: Agent, Read and `harness task` only | `builder`, `e2e-tester`, `ui-reviewer` |
+
+- **Brief.** `harness plan` saves the request to `.harness/brief.md`. Every run prompt (`prompts/orchestrate.md`)
+  carries it verbatim and names the path; later rounds resume the session and send only the failure. Subagents
+  are told the path plus requirement IDs, never a paraphrase alone (a line in the agent files).
+- **Gates in code.** The state's `check` (e2e) and `ui_check` run after the session; on failure the harness resumes
+  the same session (`--resume`) with the failure, up to `max_attempts` rounds, then blocks every task of the run.
+  Runaway guard, budget, sandbox, open policy and deny list apply as to any call.
+- **Frozen tests.** After each failed round the files matching `test_glob` are hashed; a later round that edits or
+  deletes one is sent back (the existing frozen-tests path). Files added in a round join the set.
+- **Team.** A role's `team:` frontmatter lists the subagents it may spawn; the call's `--agents` holds exactly
+  those, built-in types are denied (`Agent(<type>)`), and shipped team files are `subagent: false` so no other
+  call sees them. `max_turns:` becomes `maxTurns`. No parallel edits and no Haiku are template lines, and the
+  team's models are held to the ceiling in code.
+- **Lean shell** (`lean: true`, the orchestrator). Only Agent, Read and Bash are available, and the pre-tool hook
+  denies the main thread's Bash unless it is a `harness ...` command from the role's `allow:` (no separators,
+  redirects or substitution). Claude Code puts `agent_id`/`agent_type` on a subagent's hook calls, so the
+  subagents' shells keep the session's allow list. Verified on claude 2.1.333.
+- **Blind tester** (`blind: true`, the e2e-tester). The hook allows its Read only of `.harness/**`, the
+  `test_glob` files and run files (`package.json`, configs, README); Glob and Grep are denied. Its shell is limited
+  by a template line only: Bash cannot be path-scoped.
+- **Board.** The dispatch tracker turns the stream's `Agent` tool_use (its `description`, led by a task id) and its
+  tool_result into thread entries on that task (`dispatched builder: ...`, `returned a summary of N characters`).
+  `harness task done <id>` lets the orchestrator close tasks as it goes.
+- **Ceiling.** `[auto] ceiling` defaults to `sonnet`: no call, role, subagent or escalation uses a family above it
+  (price ranked from the catalogue). An escalation at the ceiling is refused and recorded as an error in the
+  thread. Opus is opt-in by raising the ceiling; the council keeps its own models.
+
 ## Workflows (state machines)
 ```toml
 name = "full"        # the shipped tiers are described below; this is `full`
@@ -1113,6 +1152,7 @@ the context manifest, the canary protocol, the probes and the UI check's finding
 | `dispatch.md` | what surrounds a call: the role's text, the prompt, listed skills, owner notes, the thread hint |
 | `thread-hint.md` | the line that offers the task's thread as a context item |
 | `owner-feedback.md` | one owner note, in a prompt or a session's inbox |
+| `orchestrate.md`, `orchestrate-task.md` | the run-scope flows' prompt (brief, tasks, UI card, checks, feedback) and one task line in it |
 | `check-failed.md` | what the next attempt is told after a failed check, precheck or ui check |
 | `frozen-tests.md` | the message when a state changed the tests red wrote |
 | `mcp-continue.md` | the message that resumes a session after servers were attached |
