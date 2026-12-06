@@ -153,6 +153,8 @@ mod tests {
             is_error: false,
             permission_denials: vec![],
             transcript: String::new(),
+            compaction_window: None,
+            compaction_source: None,
             compactions: 0,
             requests: 0,
             peak_context_tokens: 0,

@@ -386,6 +386,8 @@ enum HookCommand {
     /// PreToolUse hook: reads Claude's hook JSON on stdin, answers allow or deny
     #[command(name = "pre_tool")]
     PreTool,
+    /// SessionStart hook (after compaction): adds the brief's path to the context
+    Repin,
 }
 
 #[derive(Subcommand)]
@@ -668,6 +670,7 @@ fn main() -> Result<()> {
         },
         Some(Command::McpServe) => commands::mcp_serve(),
         Some(Command::Hook(HookCommand::PreTool)) => commands::hook_pre_tool(),
+        Some(Command::Hook(HookCommand::Repin)) => commands::hook_repin(),
         Some(Command::Agent(c)) => match c {
             AgentCommand::New {
                 name,

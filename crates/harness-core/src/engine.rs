@@ -104,6 +104,8 @@ pub struct Meta {
     /// no `--system-prompt`, and (unless `own_tools`) no `--tools`: Claude Code's defaults.
     pub append_system: Option<String>,
     pub own_tools: bool,
+    /// Where the call's compaction setting came from (`Effective::source`).
+    pub compaction_source: Option<String>,
 }
 
 /// A process to run for a backend.
@@ -177,6 +179,12 @@ pub struct DispatchRecord {
     pub is_error: bool,
     pub permission_denials: Vec<serde_json::Value>,
     pub transcript: String,
+    /// The auto-compaction window the call ran with (tokens); absent: the backend's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_window: Option<u64>,
+    /// Where that setting came from (config, per-model entry, catalogue, canary, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_source: Option<String>,
     /// Auto-compactions during the call.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub compactions: u64,
@@ -853,6 +861,8 @@ impl Recorder {
                 .unwrap_or_else(|| self.spec.model.clone()),
             duration_ms: done.duration_ms,
             num_turns: done.num_turns,
+            compaction_window: self.spec.window,
+            compaction_source: self.spec.meta.compaction_source.clone(),
             compactions: std::mem::take(&mut self.compactions),
             requests: std::mem::take(&mut self.requests),
             peak_context_tokens: std::mem::take(&mut self.peak_context),

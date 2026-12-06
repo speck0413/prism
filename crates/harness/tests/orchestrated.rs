@@ -756,3 +756,74 @@ fn with_the_gates_off_the_session_runs_once_and_no_check_judges_it() {
         env.stdin(1)
     );
 }
+
+#[test]
+fn every_owned_call_installs_the_compaction_repin_hook() {
+    let env = Env::new("test -f built");
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    let settings: serde_json::Value =
+        serde_json::from_str(flag(&env.call(1), "--settings")).unwrap();
+    let start = &settings["hooks"]["SessionStart"][0];
+    assert_eq!(start["matcher"], "compact");
+    assert_eq!(start["hooks"][0]["type"], "command");
+    assert!(start["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .ends_with("harness' hook repin"));
+}
+
+#[test]
+fn the_repin_hook_adds_the_brief_path_from_an_editable_template() {
+    let env = Env::new("true");
+    let run = |env: &Env| {
+        let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(["hook", "repin"])
+            .current_dir(env.workspace())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(&env), "", "no brief, nothing to re-pin");
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    let v: serde_json::Value = serde_json::from_str(&run(&env)).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains(".harness/brief.md") && text.contains("requirement IDs"),
+        "{text}"
+    );
+    env.write(".harness/prompts/repin.md", "AGAIN {{brief_path}}\n");
+    let v: serde_json::Value = serde_json::from_str(&run(&env)).unwrap();
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        "AGAIN .harness/brief.md"
+    );
+}
+
+#[test]
+fn each_dispatch_records_the_compaction_window_it_ran_with_and_where_it_came_from() {
+    let env = Env::new("test -f built");
+    env.write(".harness/brief.md", "BRIEF-MARKER\n");
+    env.ok(&["task", "add", "All of it", "--workflow", "single"]);
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    let d =
+        std::fs::read_to_string(env.workspace().join(".harness/runs/dispatches.jsonl")).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(d.lines().next().unwrap()).unwrap();
+    assert!(rec["compaction_window"].as_u64().unwrap() > 0, "{rec}");
+    assert!(
+        !rec["compaction_source"].as_str().unwrap().is_empty(),
+        "{rec}"
+    );
+    eprintln!(
+        "COMPACTION {} {}",
+        rec["compaction_window"], rec["compaction_source"]
+    );
+}

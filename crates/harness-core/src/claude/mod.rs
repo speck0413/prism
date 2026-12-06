@@ -350,10 +350,14 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     a.extend(DENY_EDIT.iter().map(|d| s(d)));
     a.extend(spec.deny.iter().cloned());
     a.extend(deny.iter().cloned());
-    if spec.hook_exe.is_some() || spec.sandbox.is_some() {
+    if spec.hook_exe.is_some() || spec.repin_exe.is_some() || spec.sandbox.is_some() {
         a.extend([
             s("--settings"),
-            settings_json(spec.hook_exe.as_deref(), spec.sandbox.as_ref()),
+            settings_json(
+                spec.hook_exe.as_deref(),
+                spec.repin_exe.as_deref(),
+                spec.sandbox.as_ref(),
+            ),
         ]);
     }
     if !spec.agents.is_empty() {
@@ -376,15 +380,27 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
 
 /// The `--settings` value: the sandbox, and the hook that runs `<exe> hook pre_tool` before every
 /// tool call (Claude Code's PreToolUse hook; `matcher: "*"` matches all tools). Auto memory stays
-/// off.
-fn settings_json(exe: Option<&std::path::Path>, sandbox: Option<&crate::sandbox::Plan>) -> String {
+/// off. A SessionStart hook with the `compact` matcher runs `<exe> hook repin` after a
+/// compaction and adds the brief's path to the context (Claude Code's `additionalContext`).
+fn settings_json(
+    exe: Option<&std::path::Path>,
+    repin: Option<&std::path::Path>,
+    sandbox: Option<&crate::sandbox::Plan>,
+) -> String {
     let mut v = serde_json::json!({"autoMemoryEnabled": false});
+    let quote =
+        |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
     if let Some(exe) = exe {
-        let quoted = format!("'{}'", exe.display().to_string().replace('\'', "'\\''"));
         v["hooks"] = serde_json::json!({"PreToolUse": [{
             "matcher": "*",
-            "hooks": [{"type": "command", "command": format!("{quoted} hook pre_tool")}],
+            "hooks": [{"type": "command", "command": format!("{} hook pre_tool", quote(exe))}],
         }]});
+    }
+    if let Some(exe) = repin {
+        v["hooks"]["SessionStart"] = serde_json::json!([{
+            "matcher": "compact",
+            "hooks": [{"type": "command", "command": format!("{} hook repin", quote(exe))}],
+        }]);
     }
     if let Some(plan) = sandbox {
         v["sandbox"] = plan.settings();
@@ -442,6 +458,7 @@ mod tests {
             meta: Meta::default(),
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
+            repin_exe: None,
             sandbox: None,
             compaction: Default::default(),
             compaction_over: None,
@@ -560,6 +577,23 @@ mod tests {
             "'/opt/my dir/harness' hook pre_tool"
         );
         assert!(!super::argv(&spec(), false).contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn the_repin_hook_runs_after_compaction() {
+        let mut s = spec();
+        s.repin_exe = Some(PathBuf::from("/opt/my dir/harness"));
+        let argv = argv(&s, false);
+        let v: serde_json::Value =
+            serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
+        let hook = &v["hooks"]["SessionStart"][0];
+        assert_eq!(hook["matcher"], "compact");
+        assert_eq!(hook["hooks"][0]["type"], "command");
+        assert_eq!(
+            hook["hooks"][0]["command"],
+            "'/opt/my dir/harness' hook repin"
+        );
+        assert!(v["hooks"].get("PreToolUse").is_none());
     }
 
     #[test]

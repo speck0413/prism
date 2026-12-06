@@ -312,9 +312,9 @@ the one fix:
   - errors are one plain sentence plus an action button
 
 ### Layout behaviours
-- HS-30 (must) Content spans the window, like VS Code. No fixed-width centred column and no
-  side-by-side split preview for documents (a single live-preview editor; Source and Reading are one
-  switch away).
+- HS-30 (must) Content spans the window, like VS Code. No fixed-width centred column. Only long
+  paragraphs of reading text wrap at about 720 px. Documents use one live-preview editor (Source and
+  Reading one switch away), never a side-by-side split preview.
 - HS-31 (must) Everything collapsible that can grow: runs, phases, per-run details, long lists.
   Finished items start collapsed; active, failed and queued items start open.
 - HS-32 (must) A home dashboard when several projects or sessions are open:

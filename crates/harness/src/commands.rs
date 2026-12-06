@@ -895,6 +895,14 @@ pub fn hook_pre_tool() -> Result<()> {
     Ok(())
 }
 
+/// SessionStart (compact) hook command: the re-pin context on stdout. Never blocks anything.
+pub fn hook_repin() -> Result<()> {
+    if let Ok(ws) = Workspace::locate(&std::env::current_dir()?) {
+        print!("{}", ext::hook::repin(&ws));
+    }
+    Ok(())
+}
+
 fn pre_tool_answer() -> Result<String> {
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;

@@ -35,6 +35,24 @@ pub fn pre_tool(ext: &Extensions, stdin: &str) -> String {
     }
 }
 
+/// The stdout for the SessionStart hook that fires after a compaction: the re-pin line
+/// (`prompts/repin.md`) as `additionalContext`. Empty when the workspace has no brief file.
+pub fn repin(ws: &crate::workspace::Workspace) -> String {
+    if !ws.brief_path().is_file() {
+        return String::new();
+    }
+    let text = crate::templates::text(
+        Some(ws),
+        "repin",
+        &[("brief_path", &crate::orchestrate::brief_path(ws))],
+    );
+    json!({"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": text,
+    }})
+    .to_string()
+}
+
 /// The stdout text that denies the tool call (exit 0, as Claude Code expects).
 pub fn deny(reason: &str) -> String {
     json!({"hookSpecificOutput": {

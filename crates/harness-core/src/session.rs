@@ -309,6 +309,7 @@ mod tests {
                 meta: Meta::default(),
                 ext: crate::ext::Extensions::none(),
                 hook_exe: None,
+                repin_exe: None,
                 sandbox: None,
                 compaction: Default::default(),
                 compaction_over: None,

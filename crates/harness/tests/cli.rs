@@ -2261,7 +2261,7 @@ fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     set_sandbox(&env, false); // and the sandbox default carries its own settings
     env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--mcp-config".to_string()));
-    assert!(!env.argv().contains(&"--settings".to_string()));
+    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
     write_ext(
         &env,
         "t.js",
@@ -2269,7 +2269,7 @@ fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     );
     env.ok(&["ask", "hi"]);
     assert!(env.argv().contains(&"--mcp-config".to_string()));
-    assert!(!env.argv().contains(&"--settings".to_string()));
+    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
 }
 
 #[test]
@@ -8318,8 +8318,8 @@ fn the_pre_tool_hook_keeps_shell_writes_inside_the_workspace() {
         serde_json::from_str(&argv[argv.iter().position(|a| a == "--settings").unwrap() + 1])
             .unwrap();
     assert!(
-        settings.get("hooks").is_none(),
-        "narrow carries no hook: {settings}"
+        settings["hooks"].get("PreToolUse").is_none(),
+        "narrow carries no pre-tool hook: {settings}"
     );
     assert_eq!(
         settings["sandbox"]["enabled"], true,
@@ -8327,7 +8327,7 @@ fn the_pre_tool_hook_keeps_shell_writes_inside_the_workspace() {
     );
     set_sandbox(&env, false);
     env.ok(&["ask", "hi"]);
-    assert!(!env.argv().contains(&"--settings".to_string()));
+    assert!(!arg_after(&env.argv(), "--settings").contains("PreToolUse"));
 }
 
 #[test]

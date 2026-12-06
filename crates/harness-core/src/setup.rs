@@ -156,13 +156,13 @@ impl Setup {
         let mut retry = req.clone();
         retry.spec.model = next.id;
         retry.spec.family = next.family;
-        retry.spec.compaction = self
-            .compaction_with(
-                &retry.spec.backend,
-                &retry.spec.model,
-                retry.spec.compaction_over.as_ref(),
-            )
-            .compaction;
+        let eff = self.compaction_with(
+            &retry.spec.backend,
+            &retry.spec.model,
+            retry.spec.compaction_over.as_ref(),
+        );
+        retry.spec.compaction = eff.compaction;
+        retry.spec.meta.compaction_source = Some(eff.source);
         Some(retry)
     }
 
@@ -221,15 +221,19 @@ impl Setup {
             meta: o.meta,
             ext: self.ext.clone(),
             hook_exe: None,
+            repin_exe: None,
             sandbox: None,
             compaction: Default::default(),
             compaction_over: o.compaction,
             guard: self.config.guard.clone(),
         };
-        spec.compaction = self.compaction_of(&spec).compaction;
+        let eff = self.compaction_of(&spec);
+        spec.compaction = eff.compaction;
+        spec.meta.compaction_source = Some(eff.source);
         if backend::kind_of(&self.config, &spec.backend) == "claude-cli" {
             spec.sandbox =
                 crate::sandbox::Plan::resolve(&self.config.sandbox, ws, &crate::sandbox::detect());
+            spec.repin_exe = std::env::current_exe().ok();
         }
         self.attach_mcp(ws, &mut spec, o.enabled_mcp);
         spec
@@ -353,7 +357,9 @@ impl Setup {
         if turn.model != spec.model {
             let r = self.resolve_model(&spec.backend, &turn.model);
             (spec.model, spec.family) = (r.id, r.family);
-            spec.compaction = self.compaction_of(&spec).compaction;
+            let eff = self.compaction_of(&spec);
+            spec.compaction = eff.compaction;
+            spec.meta.compaction_source = Some(eff.source);
         }
         spec.tools = turn.tools;
         TurnRequest {
