@@ -584,6 +584,11 @@ impl Env {
         std::fs::write(self.path(&format!("t/hook.{n}")), script).unwrap();
     }
 
+    /// What the Nth fake pi call runs (`pihook.N`).
+    fn hook_pi(&self, n: u32, script: &str) {
+        std::fs::write(self.path(&format!("t/pihook.{n}")), script).unwrap();
+    }
+
     fn calls(&self) -> usize {
         std::fs::read_to_string(self.path("t/n")).map_or(0, |n| n.trim().parse().unwrap())
     }
@@ -8910,4 +8915,48 @@ fn doctor_reports_the_sandbox_and_warns_when_commands_run_freely_without_one() {
     std::fs::write(&cfg, text.replacen("enabled = true", "enabled = false", 1)).unwrap();
     let off = line(&env.ok(&["doctor"]));
     assert!(off.contains("Commands run without a sandbox"), "{off}");
+}
+
+/// pi has no hooks, so the `[permissions] deny` list reaches it as commands first on its PATH
+/// that refuse. With the sandbox on where this machine has one, the check runs inside it.
+#[test]
+fn a_denied_command_is_refused_inside_pis_sandbox_and_allowed_ones_still_run() {
+    let env = ladder_env("true", QWEN4, "[\"qwen4\", \"haiku\"]");
+    let bwrap_ok = cfg!(target_os = "linux")
+        && Command::new("bwrap")
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "true",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+    set_sandbox(&env, bwrap_ok);
+    env.ok(&["task", "add", "Tiny", "--workflow", "quick"]);
+    // The scratch folder is the one place the sandboxed pi may write.
+    env.hook_pi(
+        1,
+        "o=\"$TMPDIR/probe\"; mkdir -p \"$o\"\n\
+         git push origin main > \"$o/push.out\" 2>&1; echo $? > \"$o/push.rc\"\n\
+         sudo true > \"$o/sudo.out\" 2>&1; echo $? > \"$o/sudo.rc\"\n\
+         git --version > \"$o/ver.out\" 2>&1; echo $? > \"$o/ver.rc\"\n\
+         git push-not-a-thing > \"$o/near.out\" 2>&1; echo $? > \"$o/near.rc\"\n",
+    );
+    env.ok(&["flow", "run", "1"]);
+    let probe = |f: &str| env.ws_file(&format!(".harness/tmp/probe/{f}"));
+    assert_eq!(probe("push.rc").trim(), "126", "{}", probe("push.out"));
+    assert!(probe("push.out").contains("refused by [permissions] deny"));
+    assert!(probe("push.out").contains("git push"));
+    assert_eq!(probe("sudo.rc").trim(), "126");
+    // Allowed: the real git runs, and `git push-...` is not `git push`.
+    assert_eq!(probe("ver.rc").trim(), "0");
+    assert!(probe("ver.out").contains("git version"));
+    assert!(
+        !probe("near.out").contains("refused"),
+        "{}",
+        probe("near.out")
+    );
 }

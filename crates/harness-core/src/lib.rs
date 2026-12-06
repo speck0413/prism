@@ -54,6 +54,7 @@ pub mod sandbox;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod shim;
 pub mod skills;
 pub mod stats;
 pub mod stop;

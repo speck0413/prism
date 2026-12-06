@@ -550,7 +550,19 @@ Linux and WSL2, `sandbox-exec` on macOS): the machine read-only, writes only in 
 sandbox can start and `[sandbox] fail_if_unavailable` is true the call is refused with the reason;
 with it false pi runs bare and a warning is printed; `[sandbox] enabled = false` is the owner's
 opt-out. Not enforced for pi: Claude's per-tool allow/deny rules and the shell write guard; the
-frozen-test hash check after the call still applies. A `provider` entry may need `allow_write =
+frozen-test hash check after the call still applies.
+
+*Deny list for pi.* The plain command rules of `[permissions] deny` (`Bash(git push:*)`,
+`Bash(sudo:*)`, `Bash(pip install:*)`, ...) become small `sh` scripts in `.harness/shims/`, written
+before the sandbox is made (so they are read-only to pi) and put first on pi's `PATH`. A shim
+refuses a denied argument prefix with a plain message naming the rule and exits 126; any other use
+runs the real program. Rules with wildcards or pipes (`curl * | sh*`) and other tools' rules
+(`Read(...)`) are not shimmed. Not on native Windows. Limits, plainly: this is a filter, not a wall.
+An agent that calls a binary by its absolute path (`/usr/bin/git push`), through another
+interpreter, or by editing `PATH` skips it. What really bounds a determined pi is the sandbox: no
+writes outside the workspace, and the credentials it would need to push or install as the owner
+(`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, workspace
+`.env*`) are hidden from it. A `provider` entry may need `allow_write =
 ["~/.pi"]` if pi writes there.
 
 *Capabilities.* pi has no resume, subagents, MCP, hooks or compaction window; the core warns as for any

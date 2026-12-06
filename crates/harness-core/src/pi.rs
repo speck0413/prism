@@ -161,6 +161,9 @@ impl Backend for PiCli {
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let spec = &req.spec;
+        // The deny list of [permissions] reaches pi as commands that refuse (see `shim`), written
+        // before the sandbox is made so that the sandbox keeps them read-only.
+        let shims = crate::shim::install(&spec.ws, &spec.deny);
         let sandbox = AgentSandbox::resolve(&self.sandbox, &spec.ws).map_err(|e| anyhow!(e))?;
         let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
         let tmp = crate::sandbox::tmp_env(&spec.ws).display().to_string();
@@ -172,6 +175,9 @@ impl Backend for PiCli {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
         env.push(("TMPDIR".into(), tmp));
+        if let Some(dir) = shims {
+            env.push(("PATH".into(), crate::shim::path_with(&dir)));
+        }
         if !self.entry.base_url.is_empty() {
             env.push((
                 "PI_CODING_AGENT_DIR".into(),
