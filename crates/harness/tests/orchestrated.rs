@@ -1129,3 +1129,131 @@ fn a_resumed_call_carries_only_new_content_not_the_role_text_again() {
     // What is new is there: the failure.
     assert!(again.contains("boom-output"), "{again}");
 }
+
+// The run engine (`[flow] engine = "run"`): the single workflow as a state machine.
+
+const CHANGING: &str = "n=$(cat cnt 2>/dev/null || echo 0); echo $((n+1)) > cnt; test -f built || { echo fail-$n; exit 3; }";
+
+impl Env {
+    /// Switch the workspace to the run engine, with `extra` replacing the run budget line.
+    fn engine_run(&self, run_usd: Option<&str>) {
+        let cfg = self.workspace().join(".harness/harness.toml");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("engine = \"\""));
+        text = text.replace("engine = \"\"", "engine = \"run\"");
+        if let Some(v) = run_usd {
+            text = text.replace("run_usd = 10.0", &format!("run_usd = {v}"));
+        }
+        std::fs::write(&cfg, text).unwrap();
+    }
+
+    fn run_state(&self) -> serde_json::Value {
+        let text = std::fs::read_to_string(self.workspace().join(".harness/runs/run-state.json"))
+            .unwrap_or_else(|_| "null".into());
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[test]
+fn run_engine_passes_in_round_one_and_leaves_no_state() {
+    let env = Env::new("test -f built");
+    env.engine_run(None);
+    env.run_ready("single");
+    env.hook(1, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 1);
+    assert_eq!(env.state("0001"), "done");
+    assert_eq!(env.state("0002"), "done");
+    assert!(env.run_state().is_null());
+}
+
+#[test]
+fn run_engine_resumes_the_session_after_a_failed_check_then_passes() {
+    let env = Env::new(CHANGING);
+    env.engine_run(None);
+    env.run_ready("single");
+    env.hook(2, "touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
+    let p = env.stdin(2);
+    assert!(p.contains("exited 3") && p.contains("fail-0"), "{p}");
+    assert!(p.contains("Round 2 of 3"), "{p}");
+    assert!(!p.contains("BRIEF-MARKER"), "{p}");
+    assert_eq!(env.state("0001"), "done");
+    assert_eq!(env.state("0002"), "done");
+}
+
+#[test]
+fn run_engine_round_cap_needs_you_and_blocks_every_task() {
+    let env = Env::new(CHANGING);
+    env.engine_run(None);
+    env.run_ready("single");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3, "{out}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert_eq!(env.state("0002"), "blocked");
+    assert_eq!(env.run_state()["phase"], "needs_you");
+    assert!(out.contains("still fail after 3 rounds"), "{out}");
+}
+
+#[test]
+fn run_engine_identical_failure_needs_you_without_a_third_round() {
+    let env = Env::new("echo same-output; exit 3");
+    env.engine_run(None);
+    env.run_ready("single");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2, "{out}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert_eq!(env.run_state()["phase"], "needs_you");
+    assert!(out.contains("failed the same way twice"), "{out}");
+}
+
+#[test]
+fn run_engine_budget_stops_the_run() {
+    let env = Env::new(CHANGING);
+    env.engine_run(Some("0.015"));
+    env.run_ready("single");
+    let out = env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2, "{out}");
+    assert_eq!(env.state("0001"), "blocked");
+    assert_eq!(env.run_state()["phase"], "failed");
+    assert!(out.contains("run budget"), "{out}");
+}
+
+#[test]
+fn run_engine_a_killed_run_resumes_where_it_was() {
+    let env = Env::new(CHANGING);
+    env.engine_run(None);
+    env.run_ready("single");
+    env.hook(2, "sleep 30");
+    env.hook(3, "touch built");
+    let mut child = env
+        .command(&["flow", "run", "--all"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while env.calls() < 2 {
+        assert!(start.elapsed().as_secs() < 60, "round 2 never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    child.wait().unwrap();
+    let saved = env.run_state();
+    assert_eq!(saved["phase"], "fixing", "{saved}");
+    assert_eq!(saved["attempts"], 2);
+    assert_eq!(saved["session_id"], "sess-1");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 3);
+    assert_eq!(flag(&env.call(3), "--resume"), "sess-1");
+    let p = env.stdin(3);
+    assert!(p.contains("fail-0") && p.contains("Round 2 of 3"), "{p}");
+    assert_eq!(env.state("0001"), "done");
+    assert!(env.run_state().is_null());
+}

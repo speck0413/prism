@@ -14,6 +14,11 @@ design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, un
 mcp_enabled: mcp:{{name}} is now enabled
 run_locked: Another `harness flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
 budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in harness.toml). Raise the limit and run again, or take over.
+run_stuck: The checks failed the same way twice in a row (same exit codes, same output), so more rounds would not help. Take over, or change the approach, then run again.
+run_round_cap: The checks still fail after {{rounds}} rounds. Take over from the files as they are now, then run again.
+run_guard: The session was stopped by the guard ({{rule}}). Raise the limit in [guard] or take over, then run again.
+run_session_failed: The session ended with an error before the checks could run. Look at the log, then run again.
+run_blocked: The session reported it is blocked: {{note}}
 signal_missing: The final message had no usable SIGNAL line; the gates decided.
 run_stopped: Stopped (signal {{signal}}): the session was ended and the run's state kept. Run the same command again to carry on.
 note_check_passed: check passed

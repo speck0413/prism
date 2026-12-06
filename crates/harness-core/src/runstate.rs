@@ -90,6 +90,17 @@ pub struct RunState {
     pub session_model: Option<String>,
     #[serde(default)]
     pub spent_usd: f64,
+    /// The run engine's phase (`[flow] engine = "run"`, see `run.rs`); empty for the flow runner.
+    #[serde(default)]
+    pub phase: String,
+    /// The exit codes and output hash of the last failed gates, to spot the same failure twice.
+    #[serde(default)]
+    pub fail_codes: Vec<i32>,
+    #[serde(default)]
+    pub fail_hash: String,
+    /// What the next round is told about the failed gates.
+    #[serde(default)]
+    pub feedback: String,
 }
 
 fn state_path(ws: &Workspace) -> PathBuf {

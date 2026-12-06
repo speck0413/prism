@@ -61,6 +61,9 @@ pub struct FlowConfig {
     /// repeats after a same-model retry; mechanical failures never escalate), `any` (every
     /// failure) or `never`.
     pub escalation: String,
+    /// `run` sends the `single` workflow through the run engine (`run.rs`); empty keeps the
+    /// flow runner.
+    pub engine: String,
 }
 
 impl Default for FlowConfig {
@@ -74,6 +77,7 @@ impl Default for FlowConfig {
             default_max_attempts: 2,
             default_check_timeout_secs: 600,
             escalation: "capability".into(),
+            engine: String::new(),
         }
     }
 }

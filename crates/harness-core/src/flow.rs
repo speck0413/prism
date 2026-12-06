@@ -275,6 +275,26 @@ fn run_task_locked(
         }
         task = crate::orchestrate::carrier(&run_tasks).clone();
     }
+    // `[flow] engine = "run"`: the single workflow goes through the run engine (`run.rs`).
+    if setup.config.flow.engine == "run" && wf.name == "single" && !run_tasks.is_empty() {
+        let agents = agents::list(ws)?;
+        let st = &wf.states[0];
+        let name = st.agent.as_deref().unwrap_or_default();
+        let agent = agents
+            .iter()
+            .find(|a| a.name == name)
+            .with_context(|| format!("unknown agent {name}"))?;
+        let job = crate::run::Job {
+            ws,
+            setup,
+            st,
+            agent,
+            agents: &agents,
+            tasks: &run_tasks,
+            carrier: &task,
+        };
+        return crate::run::drive(&job, log);
+    }
     let start = match task.state.as_str() {
         TODO => 0,
         s => wf.index(s).with_context(|| {
@@ -325,6 +345,7 @@ impl Run<'_> {
             session_id: sessions.get(&st.id).cloned().unwrap_or_default(),
             session_model: self.session_models.borrow().get(&st.id).cloned().flatten(),
             spent_usd: self.spent.get(),
+            ..Default::default()
         }
         .save(self.ws);
     }
@@ -1530,7 +1551,7 @@ struct TaskScope {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_feedback(
+pub(crate) fn check_feedback(
     ws: &Workspace,
     tail_lines: usize,
     what: &str,
