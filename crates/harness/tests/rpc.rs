@@ -245,16 +245,14 @@ fn init_creates_the_workspace_once() {
 #[test]
 fn status_is_the_dashboard_summary_of_the_workspace() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "Login page"]);
     let mut r = Rpc::open(&t);
     let s = r.call("status", json!({"path": path(&t)}));
     assert_eq!(s["name"], "proj");
     assert_eq!(s["state"], "idle", "{s}");
-    assert_eq!(s["tasks_total"], 1);
     assert_eq!(s["host"], Value::Null);
     // The result is the shape the dashboard parses.
     let parsed: harness_core::dashboard::Summary = serde_json::from_value(s).unwrap();
-    assert_eq!(parsed.tasks_total, 1);
+    assert_eq!(parsed.name, "proj");
 
     // Signed out: the workspace needs the person.
     std::fs::write(t.p("t/loggedout"), "").unwrap();
@@ -413,10 +411,10 @@ fn closing_the_connection_ends_streams_and_the_server() {
 #[test]
 fn run_and_logs_stream_a_detached_command_with_its_exit_code() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "streamed task"]);
+    t.ok_in(&t.proj(), &["remember", "streamed task"]);
     let p = path(&t);
     let mut r = Rpc::open(&t);
-    let run = r.call("run", json!({"path": p, "args": ["task", "list"]}));
+    let run = r.call("run", json!({"path": p, "args": ["ctx", "load", "memory"]}));
     let log_id = run["log_id"].as_str().unwrap().to_string();
     assert!(log_id.starts_with("remote-"), "{run}");
     let id = r.send("logs", json!({"path": p, "log_id": log_id, "follow": true}));
@@ -450,17 +448,6 @@ fn run_and_logs_stream_a_detached_command_with_its_exit_code() {
 }
 
 #[test]
-fn board_returns_the_columns_and_cards() {
-    let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "on the board"]);
-    let mut r = Rpc::open(&t);
-    let b = r.call("board", json!({"path": path(&t)}));
-    assert!(b["columns"].as_array().unwrap().len() >= 3, "{b}");
-    assert_eq!(b["cards"][0]["title"], "on the board");
-    r.close();
-}
-
-#[test]
 fn context_returns_the_breakdown_or_a_typed_error() {
     let t = T::new();
     let mut r = Rpc::open(&t);
@@ -486,7 +473,6 @@ fn errors_are_typed() {
     for method in [
         "status",
         "sessions",
-        "board",
         "session.start",
         "run",
         "logs",
@@ -577,12 +563,14 @@ fn only_the_launch_command_ever_reaches_ssh_and_no_shell_runs_for_any_method() {
         .to_string();
     r.call("session.send", json!({"path": p, "id": id, "text": evil}));
     t.wait_text(&t.proj(), &id, &format!("echo {evil}"));
-    let run = r.call("run", json!({"path": p, "args": ["task", "add", evil]}));
+    let run = r.call("run", json!({"path": p, "args": ["remember", evil]}));
     let _ = r.call(
         "logs",
         json!({"path": p, "log_id": run["log_id"], "follow": true}),
     );
-    assert!(t.ok_in(&t.proj(), &["task", "list"]).contains("rm -rf"));
+    assert!(t
+        .ok_in(&t.proj(), &["ctx", "load", "memory"])
+        .contains("rm -rf"));
     assert!(
         !std::path::Path::new(&pwned).exists(),
         "a shell ran something"
@@ -698,19 +686,12 @@ fn a_host_with_an_older_harness_gets_one_clear_upgrade_message() {
 #[test]
 fn the_dashboard_shows_real_remote_state_and_a_lost_connection_needs_you() {
     let t = T::new();
-    t.ok_in(
-        &t.proj(),
-        &["task", "add", "Remote task", "--workflow", "tdd"],
-    );
-    t.ok_in(&t.proj(), &["task", "move", "1", "approve"]);
     t.ok(&["remote", "sessions", &t.target()]);
     let out = t.ok(&["dashboard", "--json"]);
     let v: Vec<Value> = serde_json::from_str(&out).unwrap();
     let card = v.iter().find(|s| s["host"] == "fakehost").unwrap();
     // The host's own summary, not just its session list.
-    assert_eq!(card["state"], "needs_you", "{card}");
-    assert_eq!(card["needs_you_reason"], "approval");
-    assert_eq!(card["task"]["title"], "Remote task");
+    assert_eq!(card["state"], "idle", "{card}");
     assert_eq!(card["name"], "proj");
 
     // A host that cannot be reached: the card says reconnect.
@@ -733,82 +714,9 @@ fn the_dashboard_shows_real_remote_state_and_a_lost_connection_needs_you() {
 #[test]
 fn the_data_methods_answer_what_the_local_functions_answer() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "Login page"]);
     let mut r = Rpc::open(&t);
     let p = path(&t);
-
-    let wf = r.call("workflows", json!({"path": p}));
-    assert!(wf["names"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n == "standard"));
-    let added = r.call(
-        "tasks.add",
-        json!({"path": p, "title": "Second", "workflow": "standard"}),
-    );
-    assert_eq!(
-        (added["id"].as_u64(), added["title"].as_str()),
-        (Some(2), Some("Second"))
-    );
-    let (kind, _) = r.fail("tasks.add", json!({"path": p, "title": "  "}));
-    assert_eq!(kind, "bad_params");
-
-    let note = r.call(
-        "actions.note",
-        json!({"path": p, "id": 1, "text": "use bcrypt"}),
-    );
-    assert_eq!(note["delivery"]["delivery"], "pending", "{note}");
-    let moved = r.call(
-        "actions.move",
-        json!({"path": p, "id": 2, "to": "blocked", "note": "waiting"}),
-    );
-    assert_eq!(moved["state"], "blocked");
-    let retried = r.call("actions.retry", json!({"path": p, "id": 2}));
-    assert_ne!(retried["state"], "blocked");
-    let (kind, _) = r.fail("actions.approve", json!({"path": p, "id": 99}));
-    assert_eq!(kind, "internal");
-    let (kind, _) = r.fail("actions.move", json!({"path": p, "id": 1}));
-    assert_eq!(kind, "bad_params");
-    let (kind, _) = r.fail("actions.reject", json!({"path": p}));
-    assert_eq!(kind, "bad_params");
-
-    let th = r.call("thread", json!({"path": p, "id": 1}));
-    assert!(
-        th["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["text"] == "use bcrypt"),
-        "{th}"
-    );
-    assert_eq!(
-        r.call("conversation", json!({"path": p, "id": 1}))["turns"],
-        json!([])
-    );
     assert_eq!(r.call("runs", json!({"path": p}))["records"], json!([]));
-    assert_eq!(
-        r.call("check_log", json!({"path": p, "id": 1}))["log"],
-        Value::Null
-    );
-    r.close();
-}
-
-#[test]
-fn ws_watch_streams_the_workspace_events_until_the_connection_closes() {
-    let t = T::new();
-    let mut r = Rpc::open(&t);
-    let id = r.send("ws.watch", json!({"path": path(&t)}));
-    std::thread::sleep(Duration::from_millis(600));
-    t.ok_in(&t.proj(), &["task", "add", "Seen live"]);
-    let n = loop {
-        let n = r.note("ws.event");
-        if n["params"]["event"]["type"] == "task_changed" {
-            break n;
-        }
-    };
-    assert_eq!(n["params"]["stream"], id);
-    assert_eq!(n["params"]["event"]["id"], 1);
     r.close();
 }
 
@@ -889,35 +797,18 @@ fn host_file(t: &T, name: &str) -> String {
     std::fs::read_to_string(t.proj().join(".harness").join(name)).unwrap_or_default()
 }
 
-/// The next one-shot call (router or planner) of the fake claude answers `reply`, after `hook`
-/// ran in the host's workspace.
-fn script_call(t: &T, n: u32, reply: &str, hook: Option<&str>) {
-    std::fs::write(t.p(&format!("t/reply.{n}")), reply).unwrap();
-    if let Some(h) = hook {
-        std::fs::write(t.p(&format!("t/hook.{n}")), h).unwrap();
-    }
-}
-
 #[test]
 fn settings_get_returns_the_hosts_config_as_data_and_every_list() {
     let t = T::new();
     let mut r = Rpc::open(&t);
     let p = path(&t);
     let s = r.call("settings.get", json!({"path": p}));
-    assert_eq!(s["flow_tier"], "auto");
     assert_eq!(s["show_models"], false);
     assert_eq!(
-        s["config"]["flow"]["tier"], "auto",
+        s["config"]["run"]["tail_lines"], 40,
         "harness.toml as data: {s}"
     );
     assert_eq!(s["config"]["ui"]["show_models"], false);
-    let workflows: Vec<&str> = s["workflows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| w["name"].as_str().unwrap())
-        .collect();
-    assert!(workflows.contains(&"standard"), "{workflows:?}");
     for list in ["mcp", "agents", "skills", "extensions", "memory"] {
         assert!(s[list].is_array(), "{list}: {s}");
     }
@@ -934,15 +825,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
     let t = T::new();
     let mut r = Rpc::open(&t);
     let p = path(&t);
-    r.call(
-        "settings.set",
-        json!({"path": p, "key": "flow.tier", "value": "quick"}),
-    );
-    assert!(host_file(&t, "harness.toml").contains("tier = \"quick\""));
-    assert_eq!(
-        r.call("settings.get", json!({"path": p}))["flow_tier"],
-        "quick"
-    );
     r.call(
         "settings.set",
         json!({"path": p, "key": "show_models", "value": true}),
@@ -970,12 +852,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         json!({"path": p, "key": "sandbox", "value": true}),
     );
     // Wrong values and unknown keys are refused, and change nothing.
-    let (kind, msg) = r.fail(
-        "settings.set",
-        json!({"path": p, "key": "flow.tier", "value": "huge"}),
-    );
-    assert_eq!(kind, "internal");
-    assert!(msg.contains("auto, quick, standard, full"), "{msg}");
     assert_eq!(
         r.fail(
             "settings.set",
@@ -984,7 +860,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         .0,
         "internal"
     );
-    assert!(host_file(&t, "harness.toml").contains("tier = \"quick\""));
 
     // Lists: add and remove each kind.
     r.call(
@@ -1003,10 +878,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         "settings.add",
         json!({"path": p, "section": "agents", "text": "scout | looks around"}),
     );
-    r.call(
-        "settings.add",
-        json!({"path": p, "section": "workflows", "text": "mine | | standard"}),
-    );
     let s = r.call("settings.get", json!({"path": p}));
     assert_eq!(s["memory"], json!(["- we use tabs"]));
     assert_eq!(s["skills"][0]["name"], "release");
@@ -1016,11 +887,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         .unwrap()
         .iter()
         .any(|a| a["name"] == "scout"));
-    assert!(s["workflows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|a| a["name"] == "mine"));
     assert_eq!(
         r.fail(
             "settings.add",
@@ -1042,7 +908,6 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         ("skills", "release"),
         ("mcp", "files"),
         ("agents", "scout"),
-        ("workflows", "mine"),
     ] {
         r.call(
             "settings.remove",
@@ -1171,176 +1036,15 @@ fn context_items_come_from_the_host_and_load_wrapped() {
 }
 
 #[test]
-fn plan_runs_the_planner_on_the_host_and_the_tasks_are_there() {
-    let t = T::new();
-    let mut r = Rpc::open(&t);
-    let p = path(&t);
-    script_call(
-        &t,
-        1,
-        "planned",
-        Some("harness task add 'Login page'; harness task add 'Logout'"),
-    );
-    let out = r.call(
-        "plan",
-        json!({"path": p, "request": "build login", "tier": "quick"}),
-    );
-    let titles: Vec<&str> = out["added"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["title"].as_str().unwrap())
-        .collect();
-    assert_eq!(titles, ["Login page", "Logout"], "{out}");
-    let board = r.call("board", json!({"path": p}));
-    assert_eq!(board["cards"].as_array().unwrap().len(), 2);
-    // The tier of this request reached the planner and the tasks.
-    let prompt = std::fs::read_to_string(t.p("t/prompt.1")).unwrap();
-    assert!(
-        prompt.contains("quick") && prompt.contains("build login"),
-        "{prompt}"
-    );
-    let task = std::fs::read_to_string(
-        t.proj().join(".harness/tasks").join(
-            std::fs::read_dir(t.proj().join(".harness/tasks"))
-                .unwrap()
-                .flatten()
-                .next()
-                .unwrap()
-                .file_name(),
-        ),
-    )
-    .unwrap();
-    assert!(task.contains("quick"), "{task}");
-
-    // A chat is framed by the host's own template.
-    script_call(&t, 2, "planned", None);
-    r.call("plan", json!({"path": p, "turns": [{"user": true, "text": "I want dark mode"}, {"user": false, "text": "Sure"}]}));
-    let prompt = std::fs::read_to_string(t.p("t/prompt.2")).unwrap();
-    assert!(
-        prompt.contains("I want dark mode") && prompt.contains("Sure"),
-        "{prompt}"
-    );
-    assert_eq!(r.fail("plan", json!({"path": p})).0, "bad_params");
-    assert_eq!(
-        r.fail("plan", json!({"path": p, "request": "  "})).0,
-        "bad_params"
-    );
-}
-
-fn events_of(t: &T, id: &str, kind: &str) -> Vec<Value> {
-    t.events(&t.proj(), id)
-        .into_iter()
-        .map(|e| e["event"].clone())
-        .filter(|e| e["type"] == kind)
-        .collect()
-}
-
-#[test]
-fn the_host_routes_each_message_by_the_mode_and_switches_profiles() {
-    let t = T::new();
-    let mut r = Rpc::open(&t);
-    let p = path(&t);
-    let id = r.call("session.start", json!({"path": p, "mode": "auto"}))["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        r.call("sessions", json!({"path": p}))["sessions"][0]["mode"],
-        "auto"
-    );
-
-    // Auto: the router (on the host) says ask: a chat turn on the ask profile.
-    script_call(&t, 1, "MODEL: haiku\\nKIND: ask", None);
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "what is rust", "mode": "auto", "cid": "a1"}),
-    );
-    t.wait_text(&t.proj(), &id, "echo what is rust");
-    assert_eq!(events_of(&t, &id, "routed")[0]["route"], "ask");
-    assert_eq!(t.fake_calls(), 1);
-
-    // Auto, a build request: an offer, not an answer, and no second claude.
-    script_call(&t, 2, "MODEL: sonnet\\nKIND: build", None);
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "add a login page", "mode": "auto"}),
-    );
-    poll("the offer", || {
-        (events_of(&t, &id, "routed").len() == 2).then_some(())
-    });
-    let offer = &events_of(&t, &id, "routed")[1];
-    assert_eq!(
-        (offer["route"].as_str(), offer["text"].as_str()),
-        (Some("suggest"), Some("add a login page"))
-    );
-    assert_eq!(t.fake_calls(), 1);
-
-    // "Just answer": the same message with profile ask goes straight through.
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "add a login page", "mode": "auto", "profile": "ask"}),
-    );
-    t.wait_text(&t.proj(), &id, "echo add a login page");
-
-    // Research needs another profile: the session restarts once with --resume.
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "latest rust", "mode": "chat", "profile": "research"}),
-    );
-    t.wait_text(&t.proj(), &id, "echo latest rust");
-    assert_eq!(t.fake_calls(), 2);
-    let argv = std::fs::read(t.p("t/argv.2")).unwrap();
-    let argv = String::from_utf8_lossy(&argv).replace('\0', " ");
-    assert!(argv.contains("--resume live-1"), "{argv}");
-    // The same profile again does not restart it.
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "more", "mode": "chat", "profile": "research"}),
-    );
-    t.wait_text(&t.proj(), &id, "echo more");
-    assert_eq!(t.fake_calls(), 2);
-
-    // Code: straight to the planner, whose tasks are on the host and reported to every viewer.
-    script_call(&t, 3, "done", Some("harness task add 'Login'"));
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "add login", "mode": "code", "tier": "full"}),
-    );
-    poll("planned", || {
-        (!events_of(&t, &id, "planned").is_empty()).then_some(())
-    });
-    let planned = &events_of(&t, &id, "planned")[0];
-    assert_eq!(planned["added"][0]["title"], "Login", "{planned}");
-    assert_eq!(
-        events_of(&t, &id, "routed").last().unwrap()["route"],
-        "plan"
-    );
-    assert!(std::fs::read_to_string(t.p("t/prompt.3"))
-        .unwrap()
-        .contains("full"));
-    assert_eq!(t.state(&t.proj(), &id)["mode"], "code");
-    assert_eq!(t.fake_calls(), 2, "a plan never starts a chat turn");
-    r.call(
-        "session.control",
-        json!({"path": p, "id": id, "cmd": "stop"}),
-    );
-}
-
-#[test]
 fn a_reload_tells_the_hosts_session_to_restart_at_its_next_message() {
     let t = T::new();
     let mut r = Rpc::open(&t);
     let p = path(&t);
-    let id = r.call("session.start", json!({"path": p, "mode": "chat"}))["id"]
+    let id = r.call("session.start", json!({"path": p, "routed": true}))["id"]
         .as_str()
         .unwrap()
         .to_string();
-    script_call(&t, 1, "MODEL: haiku\\nKIND: ask", None);
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "one", "mode": "chat"}),
-    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
     t.wait_text(&t.proj(), &id, "echo one");
     r.call("reload", json!({"path": p}));
     r.call(
@@ -1349,11 +1053,7 @@ fn a_reload_tells_the_hosts_session_to_restart_at_its_next_message() {
     );
     let rep = r.call("reload", json!({"path": p, "items": ["memory"]}));
     assert_eq!(rep["restart"], true, "{rep}");
-    script_call(&t, 2, "MODEL: haiku\\nKIND: ask", None);
-    r.call(
-        "session.send",
-        json!({"path": p, "id": id, "text": "two", "mode": "chat"}),
-    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
     t.wait_text(&t.proj(), &id, "echo two");
     assert_eq!(
         t.fake_calls(),
@@ -1369,7 +1069,6 @@ fn a_reload_tells_the_hosts_session_to_restart_at_its_next_message() {
 #[test]
 fn the_method_list_names_every_new_method() {
     for m in [
-        "plan",
         "settings.get",
         "settings.set",
         "settings.add",

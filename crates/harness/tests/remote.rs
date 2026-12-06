@@ -423,8 +423,8 @@ fn a_host_that_looks_like_an_ssh_option_is_refused() {
 #[test]
 fn remote_run_detaches_a_harness_command_and_logs_its_output() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "remote task"]);
-    let out = t.ok(&["remote", "run", &t.target(), "--", "task", "list"]);
+    t.ok_in(&t.proj(), &["remember", "remote task"]);
+    let out = t.ok(&["remote", "run", &t.target(), "--", "ctx", "load", "memory"]);
     let log = out
         .lines()
         .find_map(|l| l.split_whitespace().find(|w| w.ends_with(".log")))
@@ -555,8 +555,8 @@ fn a_hard_killed_attach_still_reattaches_after_the_last_seen_event() {
 #[test]
 fn remote_logs_follow_exits_with_the_runs_exit_code_through_a_pipe() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "followed task"]);
-    let out = t.ok(&["remote", "run", &t.target(), "--", "task", "list"]);
+    t.ok_in(&t.proj(), &["remember", "followed task"]);
+    let out = t.ok(&["remote", "run", &t.target(), "--", "ctx", "load", "memory"]);
     assert!(out.contains("--follow"), "{out}");
     // `run` captures stdout through a pipe, as a script would.
     let out = t.run(&t.ws(), &["remote", "logs", &t.target(), "--follow"]);
@@ -602,8 +602,8 @@ fn remote_stop_stops_the_newest_live_session_or_the_named_one() {
 #[test]
 fn remote_output_has_its_terminal_control_characters_removed() {
     let t = T::new();
-    t.ok_in(&t.proj(), &["task", "add", "evil\u{1b}[2Jtitle\u{7}"]);
-    let out = t.ok(&["remote", "run", &t.target(), "--", "task", "list"]);
+    t.ok_in(&t.proj(), &["remember", "evil\u{1b}[2Jtitle\u{7}"]);
+    let out = t.ok(&["remote", "run", &t.target(), "--", "ctx", "load", "memory"]);
     assert!(out.contains("--follow"), "{out}");
     let followed = t.run(&t.ws(), &["remote", "logs", &t.target(), "--follow"]);
     let text = String::from_utf8_lossy(&followed.stdout);
@@ -638,31 +638,18 @@ fn every_command_that_opens_a_workspace_records_it_and_the_dashboard_sorts_them(
     );
     assert!(!t.ws().join(".harness/workspaces.json").exists());
 
-    // A second project with a task waiting for approval needs the person: it sorts first.
+    // A second project is listed too, idle, with no host.
     let other = t.p("other");
     std::fs::create_dir_all(&other).unwrap();
     t.ok_in(&other, &["init"]);
-    t.ok_in(&other, &["task", "add", "Login page", "--workflow", "tdd"]);
-    t.ok_in(&other, &["task", "move", "1", "approve"]);
 
     let v = dashboard(&t);
-    assert_eq!(v[0]["name"], "other");
-    assert_eq!(v[0]["state"], "needs_you");
-    assert_eq!(v[0]["needs_you_reason"], "approval");
-    assert_eq!(v[0]["colour"], "needs_you");
-    assert_eq!(v[0]["task"]["title"], "Login page");
-    assert_eq!(v[0]["host"], serde_json::Value::Null);
+    assert_eq!(find(&v, "other")["state"], "idle");
+    assert_eq!(find(&v, "other")["host"], serde_json::Value::Null);
     assert_eq!(find(&v, "ws")["state"], "idle");
 
     // Text output has a line per workspace.
     let text = t.ok(&["dashboard"]);
-    assert!(
-        text.lines()
-            .next()
-            .unwrap()
-            .contains("needs you (approval)"),
-        "{text}"
-    );
     assert_eq!(text.lines().count(), v.len());
 }
 

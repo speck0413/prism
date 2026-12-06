@@ -8,9 +8,8 @@
 mod common;
 
 use common::*;
-use harness_core::api::{Action, LinkState, Workspace};
+use harness_core::api::{LinkState, Workspace};
 use harness_core::client::SshTransport;
-use harness_core::events::WsEvent;
 use harness_core::remote::{RemoteWorkspace, Retry};
 use harness_core::stream::Event;
 use std::sync::mpsc::Receiver;
@@ -71,97 +70,6 @@ fn count_text(seen: &[Event], text: &str) -> usize {
     seen.iter()
         .filter(|e| matches!(e, Event::Text { text: t } if t == text))
         .count()
-}
-
-#[test]
-fn a_remote_workspace_answers_the_data_apis_like_a_local_one() {
-    let f = fixture();
-    f.t.ok_in(&f.t.proj(), &["task", "add", "Login page"]);
-    let ws = f.open();
-    assert_eq!(ws.name(), "proj");
-    assert_eq!(ws.title(), "proj · fakehost");
-    assert!(ws.is_remote());
-
-    let board = ws.board().unwrap();
-    assert_eq!(board.cards.len(), 1);
-    assert_eq!(board.cards[0].title, "Login page");
-    // The same board the host's own code computes.
-    let local =
-        harness_core::board::snapshot(&harness_core::workspace::Workspace::at(f.t.proj())).unwrap();
-    assert_eq!(board, local);
-
-    assert!(ws
-        .workflow_names()
-        .unwrap()
-        .contains(&"standard".to_string()));
-    let added = ws.add_task("Second", "standard").unwrap();
-    assert_eq!((added.title.as_str(), added.id), ("Second", 2));
-    assert_eq!(ws.board().unwrap().cards.len(), 2);
-
-    // A note waits for the next run; moving a task changes its state; both are on the thread.
-    let out = ws
-        .act(&Action::Note {
-            id: 1,
-            text: "use bcrypt".into(),
-        })
-        .unwrap();
-    assert!(out.delivery.is_some());
-    let out = ws
-        .act(&Action::Move {
-            id: 2,
-            to: "blocked".into(),
-            note: "waiting".into(),
-        })
-        .unwrap();
-    assert_eq!(out.state, "blocked");
-    let thread = ws.thread(1).unwrap();
-    assert!(
-        thread.iter().any(|e| e.text.contains("use bcrypt")),
-        "{thread:?}"
-    );
-    assert!(ws
-        .act(&Action::Retry {
-            id: 2,
-            note: String::new()
-        })
-        .is_ok());
-    assert!(ws
-        .act(&Action::Approve {
-            id: 99,
-            note: String::new()
-        })
-        .is_err());
-
-    assert!(ws.conversation(1).unwrap().is_empty());
-    assert!(ws.runs(None).unwrap().is_empty());
-    assert_eq!(ws.check_log(1).unwrap(), None);
-    // The context breakdown is the host's own: a typed error before any session, never a crash.
-    let _ = ws.context(None, false);
-
-    let status = ws.status().unwrap();
-    assert_eq!(status.host.as_deref(), Some("fakehost"));
-    assert_eq!(status.tasks_total, 2);
-    assert_eq!(ws.link(), LinkState::Up);
-    assert!(ws.sessions().unwrap().is_empty());
-}
-
-#[test]
-fn the_host_streams_live_workspace_events() {
-    let f = fixture();
-    let ws = f.open();
-    let rx = ws.watch();
-    // Give the host's watcher a moment to take its baseline, then change something there.
-    std::thread::sleep(Duration::from_millis(600));
-    f.t.ok_in(&f.t.proj(), &["task", "add", "Appears live"]);
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(std::time::Instant::now() < end, "no live event arrived");
-        if let Ok(WsEvent::TaskChanged { id }) = rx.recv_timeout(Duration::from_millis(100)) {
-            assert_eq!(id, 1);
-            break;
-        }
-    }
-    assert_eq!(ws.board().unwrap().cards[0].title, "Appears live");
 }
 
 #[test]
@@ -243,7 +151,7 @@ fn a_dropped_connection_comes_back_from_the_last_seq_and_no_message_is_lost() {
         matches!(ws.link(), LinkState::Reconnecting { .. }).then_some(())
     });
     assert!(ws
-        .board()
+        .runs(None)
         .is_err_and(|e| harness_core::api::is_link_down(&e)));
     // Typed while down: held here, never lost.
     a.control.send("while down").unwrap();
@@ -263,8 +171,8 @@ fn a_dropped_connection_comes_back_from_the_last_seq_and_no_message_is_lost() {
     assert_eq!(count_text(&before, "echo before"), 1);
     let texts = f.t.texts(&f.t.proj(), &a.id);
     assert_eq!(texts, ["echo before", "echo while down"]);
-    // And the board works again.
-    assert!(ws.board().is_ok());
+    // And the data calls work again.
+    assert!(ws.runs(None).is_ok());
 }
 
 /// The fake host's switches (`down`, `conns`) for a `T`.
@@ -297,55 +205,4 @@ impl FakeRoot {
             let _ = std::fs::remove_file(e.path());
         }
     }
-}
-
-/// By hand, against a real host over real ssh (never run by `cargo test`):
-///
-///     HARNESS_REAL_HOST=devai HARNESS_REAL_PATH=/tmp/harness-rui/ws \
-///     HARNESS_REMOTE_BIN='env HARNESS_STATE_DIR=/tmp/harness-rui/state /tmp/harness-rui/harness' \
-///     HARNESS_STATE_DIR=/tmp/harness-rui/client \
-///     cargo test -p harness --test remote_ws -- --ignored --nocapture
-///
-/// It opens the workspace through the core `RemoteWorkspace` and prints what comes back. No
-/// claude session is started.
-#[test]
-#[ignore = "needs ssh to a real host; see the doc comment"]
-fn real_ssh_opens_a_workspace_and_returns_the_board_and_context() {
-    let host = std::env::var("HARNESS_REAL_HOST").expect("HARNESS_REAL_HOST");
-    let path = std::env::var("HARNESS_REAL_PATH").expect("HARNESS_REAL_PATH");
-    let ws = RemoteWorkspace::open(Arc::new(SshTransport), Retry::default(), &host, &path)
-        .unwrap_or_else(|e| panic!("open {host}:{path}: {e}"));
-    println!("title: {}", ws.title());
-    println!(
-        "hello: harness {} on {} {}",
-        ws.hello().version,
-        ws.hello().os,
-        ws.hello().arch
-    );
-    let board = ws.board().expect("board");
-    println!(
-        "board: {} columns, {} cards",
-        board.columns.len(),
-        board.cards.len()
-    );
-    for c in &board.cards {
-        println!("  #{} {} [{}]", c.id, c.title, c.state);
-    }
-    assert!(!board.cards.is_empty(), "the workspace has tasks");
-    match ws.context(None, false) {
-        Ok(b) => println!(
-            "context: {} tokens of {:?} ({} categories)",
-            b.total.tokens,
-            b.limit,
-            b.categories.len()
-        ),
-        // Before any session there is nothing to measure: the host says so in words.
-        Err(e) => println!("context: {e:#}"),
-    }
-    println!(
-        "status: {:?}",
-        ws.status().map(|s| (s.name, s.host, s.tasks_total))
-    );
-    println!("sessions: {}", ws.sessions().expect("sessions").len());
-    assert_eq!(ws.link(), LinkState::Up);
 }

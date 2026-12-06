@@ -118,7 +118,6 @@ fn a_remote_workspace_works_over_tls_with_chat_reconnect_and_two_viewers() {
     let t = T::new();
     t.apply_env();
     std::fs::create_dir_all(t.p("sstate")).unwrap();
-    t.ok_in(&t.proj(), &["task", "add", "Login page"]);
 
     let mut server = serve(&t, "127.0.0.1:0");
     let addr = server.addr.clone();
@@ -148,16 +147,9 @@ fn a_remote_workspace_works_over_tls_with_chat_reconnect_and_two_viewers() {
             .unwrap_or_else(|e| panic!("open: {e}"))
     };
 
-    // The board, as the host computes it.
     let ws = open();
     assert!(ws.is_remote());
     assert_eq!(ws.title(), format!("proj · {host}"));
-    let board = ws.board().unwrap();
-    assert_eq!(board.cards.len(), 1);
-    assert_eq!(board.cards[0].title, "Login page");
-    let local =
-        harness_core::board::snapshot(&harness_core::workspace::Workspace::at(t.proj())).unwrap();
-    assert_eq!(board, local);
 
     // Chat through the fake claude, and a second viewer of the same session.
     let a = ws.chat(None).unwrap();
@@ -183,7 +175,7 @@ fn a_remote_workspace_works_over_tls_with_chat_reconnect_and_two_viewers() {
         matches!(ws.link(), LinkState::Reconnecting { .. }).then_some(())
     });
     assert!(ws
-        .board()
+        .runs(None)
         .is_err_and(|e| harness_core::api::is_link_down(&e)));
     a.control.send("while down").unwrap();
     std::thread::sleep(Duration::from_millis(500));
@@ -204,7 +196,7 @@ fn a_remote_workspace_works_over_tls_with_chat_reconnect_and_two_viewers() {
         t.texts(&t.proj(), &a.id),
         ["echo hello", "echo from b", "echo while down"]
     );
-    assert!(ws.board().is_ok());
+    assert!(ws.runs(None).is_ok());
     // The second viewer came back too.
     poll("the other viewer is back", || {
         (two.link() == LinkState::Up && ws.viewers() == 2).then_some(())

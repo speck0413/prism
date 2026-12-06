@@ -1,8 +1,8 @@
 //! A workspace whose files have CRLF line endings (an editor or git on Windows) behaves exactly
-//! like the LF original: templates, prompts, agents, workflows and the trust hashes.
+//! like the LF original: templates, prompts, agents and the trust hashes.
 
 use harness_core::workspace::Workspace;
-use harness_core::{agents, init, prompt, templates, trust, workflow};
+use harness_core::{agents, init, prompt, templates, trust};
 use std::path::Path;
 
 fn to_crlf(dir: &Path) {
@@ -29,7 +29,7 @@ fn crlf_files_render_load_and_hash_like_lf_files() {
     let (_b, crlf) = workspace();
     to_crlf(&crlf.dir());
     assert!(
-        std::fs::read_to_string(crlf.dir().join("prompts/router.md"))
+        std::fs::read_to_string(crlf.dir().join("prompts/dispatch.md"))
             .unwrap()
             .contains("\r\n")
     );
@@ -64,22 +64,13 @@ fn crlf_files_render_load_and_hash_like_lf_files() {
     assert!(!p.contains('\r'));
     assert_eq!(agents::list(&lf).unwrap(), agents::list(&crlf).unwrap());
 
-    // The workflows.
-    for w in ["quick", "standard", "full", "tdd"] {
-        assert_eq!(
-            format!("{:?}", workflow::load_lenient(&lf, w).unwrap()),
-            format!("{:?}", workflow::load_lenient(&crlf, w).unwrap()),
-            "workflow {w}"
-        );
-    }
-
     // Hashing ignores line endings: gates and frozen tests.
     assert_eq!(trust::Gates::take(&lf), trust::Gates::take(&crlf));
     let g = trust::Gates::take(&lf);
     assert!(g.changed(&crlf).is_empty());
     assert_eq!(
-        trust::hash_matching(&lf.dir(), "prompts/** workflows/**"),
-        trust::hash_matching(&crlf.dir(), "prompts/** workflows/**")
+        trust::hash_matching(&lf.dir(), "prompts/** agents/**"),
+        trust::hash_matching(&crlf.dir(), "prompts/** agents/**")
     );
     assert_eq!(
         trust::sha256_text(b"a\r\nb\n"),

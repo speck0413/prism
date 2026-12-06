@@ -5,7 +5,7 @@
 // Unix only: every test drives a shell-script fake `claude`.
 #![cfg(unix)]
 
-use harness_core::modes::{self, Kind, Mode, Saved};
+use harness_core::modes::{self, Kind, Saved};
 use harness_core::session;
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stream::Event;
@@ -263,17 +263,19 @@ fn a_code_call_keeps_the_roles_tools_subagents_and_inlined_rules() {
 }
 
 #[test]
-fn the_saved_mode_comes_back_per_session() {
+fn the_saved_profile_comes_back_per_session() {
     let env = Env::new();
     modes::save(
         &env.ws,
         "abc",
         &Saved {
-            mode: Mode::Code,
-            profile: None,
+            profile: Some(Kind::Research),
         },
     );
-    assert_eq!(modes::recall(&env.ws, "abc").unwrap().mode, Mode::Code);
+    assert_eq!(
+        modes::recall(&env.ws, "abc").unwrap().profile,
+        Some(Kind::Research)
+    );
     assert!(env.ws.dir().join("runs/chat-modes.json").is_file());
 }
 
@@ -315,7 +317,7 @@ fn the_overhead_probe_measures_each_profile_with_its_own_flags() {
     let setup = Setup::load(&env.ws).unwrap();
     let ask = probe_total(&env, &setup, Some(Kind::Ask));
     let research = probe_total(&env, &setup, Some(Kind::Research));
-    let build = probe_total(&env, &setup, Some(Kind::Build));
+    let build = probe_total(&env, &setup, None);
     println!("fake overhead (tokens): ask {ask}, research {research}, build {build}");
     assert!(ask < research, "ask {ask} research {research}");
     assert!(research < build, "research {research} build {build}");
@@ -324,7 +326,6 @@ fn the_overhead_probe_measures_each_profile_with_its_own_flags() {
         &env.ws,
         "s1",
         &Saved {
-            mode: Mode::Auto,
             profile: Some(Kind::Ask),
         },
     );
