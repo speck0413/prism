@@ -36,6 +36,8 @@ pub struct Config {
     pub prompt: PromptConfig,
     pub gates: GatesConfig,
     pub budget: BudgetConfig,
+    pub ready: ReadyConfig,
+    pub route: RouteConfig,
 }
 
 /// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
@@ -292,6 +294,83 @@ pub struct BudgetConfig {
 impl Default for BudgetConfig {
     fn default() -> Self {
         Self { run_usd: 10.0 }
+    }
+}
+
+/// `[ready]`: the optional check that a task has the facts it needs, and the two-sided gate for
+/// testbench work. Deterministic: no model is called.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ReadyConfig {
+    /// `harness flow run` runs the readiness check first (and `route` sizes the model).
+    pub enabled: bool,
+    /// With `enabled`, ask for what is missing (off: only say what is missing). Measured: a small
+    /// model told to ask asks nothing, and a person rarely gains from being asked; see DESIGN.md.
+    pub ask: bool,
+    /// Files that hold the facts the code does not show; `*` stands for any text in the last part.
+    pub spec: Vec<String>,
+    /// The rules files; answers about the project are written to the first one that exists.
+    pub rules_files: Vec<String>,
+    /// Folders a blind task (testbench author) cannot read.
+    pub blind: Vec<String>,
+    /// A design known to be right, for the positive side of the testbench gate.
+    pub reference: String,
+    /// Designs a good testbench must fail: a stub and planted bugs (a folder is every file in it).
+    pub negative: Vec<String>,
+}
+
+impl Default for ReadyConfig {
+    fn default() -> Self {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        Self {
+            enabled: false,
+            ask: false,
+            spec: strings(&[
+                "spec.md",
+                "SPEC.md",
+                "docs/spec*",
+                "docs/SPEC*",
+                "docs/requirements*",
+                "specs/*",
+            ]),
+            rules_files: strings(&["CLAUDE.md", "AGENTS.md"]),
+            blind: strings(&["rtl", "src"]),
+            reference: String::new(),
+            negative: Vec::new(),
+        }
+    }
+}
+
+/// `[route]`: which model a task starts on when `[ready] enabled`; rules in code, no model call.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RouteConfig {
+    /// The everyday model.
+    pub small: String,
+    /// For work with nothing to check it against, and testbench authoring; where a failed check
+    /// sends the run.
+    pub medium: String,
+    /// Only when asked for, and for the audit before an expensive run; empty means never.
+    pub large: String,
+    /// A model of your own (a `[models.<name>]` entry): when set, every task runs on it, because
+    /// the project's data must not leave the machine. Empty means not needed.
+    pub private: String,
+    pub effort_small: String,
+    pub effort_medium: String,
+    pub effort_large: String,
+}
+
+impl Default for RouteConfig {
+    fn default() -> Self {
+        Self {
+            small: "haiku".into(),
+            medium: "sonnet".into(),
+            large: String::new(),
+            private: String::new(),
+            effort_small: "low".into(),
+            effort_medium: "medium".into(),
+            effort_large: "high".into(),
+        }
     }
 }
 
@@ -570,6 +649,8 @@ impl Default for Config {
             prompt: PromptConfig::default(),
             gates: GatesConfig::default(),
             budget: BudgetConfig::default(),
+            ready: ReadyConfig::default(),
+            route: RouteConfig::default(),
         }
     }
 }
@@ -737,6 +818,8 @@ mod tests {
             ("prompt", format!("{:?}", d.prompt)),
             ("gates", format!("{:?}", d.gates)),
             ("budget", format!("{:?}", d.budget)),
+            ("ready", format!("{:?}", d.ready)),
+            ("route", format!("{:?}", d.route)),
         ];
         for (section, debug) in sections {
             let body = template

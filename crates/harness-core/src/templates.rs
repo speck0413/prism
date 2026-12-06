@@ -71,6 +71,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("repin", include_str!("defaults/prompts/repin.md")),
     (
+        "run-handoff",
+        include_str!("defaults/prompts/run-handoff.md"),
+    ),
+    (
         "frozen-tests",
         include_str!("defaults/prompts/frozen-tests.md"),
     ),
@@ -105,6 +109,49 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (
         "router-request",
         include_str!("defaults/prompts/router-request.md"),
+    ),
+    ("flows/new", include_str!("defaults/prompts/flows/new.md")),
+    (
+        "flows/change",
+        include_str!("defaults/prompts/flows/change.md"),
+    ),
+    ("flows/bug", include_str!("defaults/prompts/flows/bug.md")),
+    (
+        "flows/tests",
+        include_str!("defaults/prompts/flows/tests.md"),
+    ),
+    (
+        "flows/review",
+        include_str!("defaults/prompts/flows/review.md"),
+    ),
+    (
+        "flows/refactor",
+        include_str!("defaults/prompts/flows/refactor.md"),
+    ),
+    ("flows/pair", include_str!("defaults/prompts/flows/pair.md")),
+    (
+        "flows/audit",
+        include_str!("defaults/prompts/flows/audit.md"),
+    ),
+    (
+        "company/README",
+        include_str!("defaults/prompts/company/README.md"),
+    ),
+    (
+        "company/record",
+        include_str!("defaults/prompts/company/record.md"),
+    ),
+    (
+        "company/retro",
+        include_str!("defaults/prompts/company/retro.md"),
+    ),
+    (
+        "company/make-company-specific",
+        include_str!("defaults/prompts/company/make-company-specific.md"),
+    ),
+    (
+        "company/benchmark-from-records",
+        include_str!("defaults/prompts/company/benchmark-from-records.md"),
     ),
     ("probe", include_str!("defaults/prompts/probe.md")),
     (
@@ -438,7 +485,9 @@ mod tests {
         for (name, _) in DEFAULTS {
             let base = name.rsplit('/').next().unwrap();
             // The prompts the harness writes for its own files are read by other paths.
-            if matches!(*name, "messages" | "ui-check" | "router" | "flow-rubric") {
+            if matches!(*name, "messages" | "ui-check" | "router" | "flow-rubric")
+                || name.starts_with("company/")
+            {
                 continue;
             }
             assert!(

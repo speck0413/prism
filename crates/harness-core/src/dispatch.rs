@@ -39,6 +39,10 @@ pub struct Call {
     /// A lower spend limit for this call than `[guard] max_budget_usd_per_call`: what is left of
     /// the run's budget.
     pub max_budget_usd: Option<f64>,
+    /// Folders (relative to the workspace) the call may not read: a blind task's.
+    pub hide: Vec<String>,
+    /// The routed effort (`low`, `medium`, `high`).
+    pub effort: Option<String>,
 }
 
 /// The tools of a call: the role's, narrowed to the task's list. Never wider than the role's; an
@@ -197,6 +201,18 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     if let Some(usd) = call.max_budget_usd {
         req.spec.guard.max_budget_usd_per_call = usd;
+    }
+    req.spec.effort = call.effort.clone().unwrap_or_default();
+    if !call.hide.is_empty() {
+        // Blindness is the sandbox's: without one there is nothing to keep the folder shut.
+        if !setup.config.sandbox.enabled {
+            bail!("a blind task needs the sandbox: set [sandbox] enabled = true");
+        }
+        for h in &call.hide {
+            let abs = ws.root.join(h);
+            req.spec.hide.push(abs.display().to_string());
+            req.spec.deny.push(format!("Read(./{h}/**)"));
+        }
     }
     req.spec.meta.tools = req.spec.tools.clone();
     req.spec.meta.skills = call.task_skills.clone();

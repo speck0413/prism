@@ -78,6 +78,24 @@ enabled = true                   # false: the session runs once; no e2e or ui ch
 [budget]                         # what a whole run may spend, over all its rounds together
 run_usd = 10.0                   # stops the run as needs-you at this many dollars (0 = no cap); each round is capped at what is left. About 3x the dearest run measured, below 3 rounds at the per-call cap
 
+[ready]                          # optional: `harness ready` checks the task has what it needs and asks only for what is missing; no model is called
+enabled = false                  # true: `harness flow run` runs it first and sizes each task's model (see [route])
+ask = false                      # true: ask for what is missing (at most 3 plain questions, answers written into the repo); false: only say what is missing
+spec = ["spec.md", "SPEC.md", "docs/spec*", "docs/SPEC*", "docs/requirements*", "specs/*"]   # files that state what the code cannot show (a rules file counts too)
+rules_files = ["CLAUDE.md", "AGENTS.md"]   # answers about the project are added to the first that exists
+blind = ["rtl", "src"]           # folders a task marked --blind (a testbench author) cannot read: the sandbox hides them
+reference = ""                   # testbench gate, positive side: a design known to be right; the testbench must pass on it
+negative = []                    # testbench gate, negative side: a stub and planted bugs (paths or folders); the testbench must fail on each
+
+[route]                          # which model a task starts on when [ready] enabled = true: rules in code, no model call
+small = "haiku"                  # everyday work that has a check or a facts file to lean on (a family word floats to the newest model)
+medium = "sonnet"                # no check and no facts file, or testbench authoring; where a failed check sends the run
+large = ""                       # only on request (`harness run --large`) and for the audit before an expensive run; empty = never; also the last rung after medium fails
+private = ""                     # a [models.<name>] entry: when set every task runs on it (the data must not leave the machine)
+effort_small = "low"             # Claude Code's effort for each
+effort_medium = "medium"
+effort_large = "high"
+
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale

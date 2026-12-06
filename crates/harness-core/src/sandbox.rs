@@ -322,6 +322,9 @@ pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
     for d in &r.read_only {
         a.extend(["--ro-bind".into(), s(d), s(d)]);
     }
+    for w in inside_read_only(r) {
+        a.extend(["--bind".into(), s(w), s(w)]);
+    }
     for h in &r.hidden {
         if h.is_dir() {
             a.extend(["--tmpfs".into(), s(h)]);
@@ -347,6 +350,14 @@ pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
     a
 }
 
+/// Writable folders that lie inside a read-only one (`.harness/tmp` in `.harness`): they are
+/// mounted again after it, since the later mount wins.
+fn inside_read_only(r: &GateRules) -> impl Iterator<Item = &PathBuf> {
+    r.writable
+        .iter()
+        .filter(|w| r.read_only.iter().any(|d| w.starts_with(d) && *w != d))
+}
+
 fn sb_quote(p: &Path) -> String {
     format!(
         "\"{}\"",
@@ -367,6 +378,9 @@ pub fn seatbelt_profile(r: &GateRules) -> String {
     }
     for d in &r.read_only {
         p.push_str(&format!("(deny file-write* (subpath {}))\n", sb_quote(d)));
+    }
+    for w in inside_read_only(r) {
+        p.push_str(&format!("(allow file-write* (subpath {}))\n", sb_quote(w)));
     }
     for h in &r.hidden {
         p.push_str(&format!("(deny file-read* (subpath {}))\n", sb_quote(h)));
@@ -441,16 +455,21 @@ pub struct AgentSandbox {
 impl AgentSandbox {
     /// The sandbox this machine gives an agent. `Err` when it cannot start and
     /// `fail_if_unavailable` says not to run without one.
-    pub fn resolve(cfg: &SandboxConfig, ws: &Workspace) -> Result<Self, String> {
+    pub fn resolve(cfg: &SandboxConfig, ws: &Workspace, hide: &[String]) -> Result<Self, String> {
         let wanted = SandboxConfig {
             gates: true,
             ..cfg.clone()
         };
-        Self::with_mode(cfg, ws, gate_mode(&wanted))
+        Self::with_mode(cfg, ws, gate_mode(&wanted), hide)
     }
 
     /// [`Self::resolve`] with the mode given (tests simulate a machine without a sandbox).
-    pub fn with_mode(cfg: &SandboxConfig, ws: &Workspace, mode: GateMode) -> Result<Self, String> {
+    pub fn with_mode(
+        cfg: &SandboxConfig,
+        ws: &Workspace,
+        mode: GateMode,
+        hide: &[String],
+    ) -> Result<Self, String> {
         if let Some(w) = mode.warning() {
             if cfg.fail_if_unavailable {
                 return Err(format!(
@@ -462,13 +481,12 @@ impl AgentSandbox {
         let mut rules = GateRules::resolve(cfg, ws);
         rules.network = true;
         rules.hidden = secret_paths(&rules.root);
-        if let Ok(rd) = std::fs::read_dir(ws.dir()) {
-            for e in rd.flatten() {
-                if e.file_name() != "tmp" {
-                    rules.read_only.extend(e.path().canonicalize().ok());
-                }
-            }
-        }
+        rules
+            .hidden
+            .extend(existing(hide.iter().map(|h| ws.root.join(h))));
+        // Everything the harness keeps is read-only, files made during the call included; only
+        // its scratch folder stays writable (mounted again on top).
+        rules.read_only.extend(ws.dir().canonicalize().ok());
         Ok(Self { mode, rules })
     }
 
@@ -1203,7 +1221,7 @@ mod tests {
             fail_if_unavailable: true,
             ..SandboxConfig::default()
         };
-        let err = AgentSandbox::with_mode(&strict, &ws, broken.clone()).unwrap_err();
+        let err = AgentSandbox::with_mode(&strict, &ws, broken.clone(), &[]).unwrap_err();
         assert!(
             err.contains("bubblewrap is not installed") && err.contains("fail_if_unavailable"),
             "{err}"
@@ -1212,7 +1230,7 @@ mod tests {
             fail_if_unavailable: false,
             ..strict
         };
-        let sb = AgentSandbox::with_mode(&lax, &ws, broken).unwrap();
+        let sb = AgentSandbox::with_mode(&lax, &ws, broken, &[]).unwrap();
         // Run bare, as the owner allowed: the command is left as it is.
         assert_eq!(
             sb.wrap("pi", &["-x".into()]),
@@ -1225,15 +1243,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
         std::fs::create_dir_all(ws.dir().join("tasks")).unwrap();
-        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap).unwrap();
+        let sb =
+            AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[]).unwrap();
         assert!(sb.rules.network);
         let (bin, args) = sb.wrap("pi", &["--mode".into(), "json".into()]);
         assert_eq!(bin, "bwrap");
         assert!(!args.contains(&"--unshare-net".to_string()));
         assert_eq!(&args[args.len() - 3..], ["pi", "--mode", "json"]);
-        let tasks = ws.dir().join("tasks").canonicalize().unwrap();
-        assert!(sb.rules.read_only.contains(&tasks));
-        assert!(!sb.rules.read_only.iter().any(|p| p.ends_with("tmp")));
+        // The whole folder is read-only, so a file made during the call cannot be written either;
+        // the scratch folder is writable again on top of it.
+        let harness = ws.dir().canonicalize().unwrap();
+        assert!(sb.rules.read_only.contains(&harness));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--bind" && w[1].ends_with("tmp")));
     }
 
     #[test]
@@ -1246,9 +1269,10 @@ mod tests {
         let ws = Workspace::at(tmp.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
         std::fs::write(ws.dir().join("harness.toml"), "x").unwrap();
-        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap).unwrap();
+        let sb =
+            AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[]).unwrap();
         let script =
-            "echo a > made.txt && ! echo b > .harness/harness.toml && echo c > .harness/tmp/s.txt";
+            "echo a > made.txt && ! echo b > .harness/harness.toml && ! echo d > .harness/new.txt && echo c > .harness/tmp/s.txt";
         let (bin, args) = sb.wrap("sh", &["-c".into(), script.into()]);
         let status = Command::new(bin)
             .args(args)
@@ -1261,6 +1285,33 @@ mod tests {
             std::fs::read_to_string(ws.dir().join("harness.toml")).unwrap(),
             "x"
         );
+    }
+
+    #[test]
+    fn a_blind_folder_is_empty_to_the_agent_and_still_there_for_the_gates() {
+        if !probe().bwrap_runs {
+            eprintln!("skipped: bwrap cannot run on this machine");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("rtl")).unwrap();
+        std::fs::write(tmp.path().join("rtl/dut.sv"), "secret design").unwrap();
+        let sb = AgentSandbox::with_mode(
+            &SandboxConfig::default(),
+            &ws,
+            GateMode::Bwrap,
+            &["rtl".to_string()],
+        )
+        .unwrap();
+        let (bin, args) = sb.wrap("sh", &["-c".into(), "cat rtl/dut.sv; ls rtl".into()]);
+        let out = Command::new(bin)
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(tmp.path().join("rtl/dut.sv").exists());
     }
 
     #[test]

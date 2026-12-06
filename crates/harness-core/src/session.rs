@@ -314,6 +314,8 @@ mod tests {
                 compaction: Default::default(),
                 compaction_over: None,
                 guard: Default::default(),
+                hide: vec![],
+                effort: String::new(),
             },
         }
     }

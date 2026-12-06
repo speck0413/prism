@@ -240,6 +240,8 @@ impl Setup {
             compaction: Default::default(),
             compaction_over: o.compaction,
             guard: self.config.guard.clone(),
+            hide: Vec::new(),
+            effort: String::new(),
         };
         let eff = self.compaction_of(&spec);
         spec.compaction = eff.compaction;

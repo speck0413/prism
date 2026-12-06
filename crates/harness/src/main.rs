@@ -3,6 +3,7 @@
 mod chatinput;
 mod commands;
 mod flowcmds;
+mod readycmds;
 mod remote;
 mod rpc;
 mod sessions;
@@ -26,6 +27,60 @@ struct Cli {
 enum Command {
     /// Create .harness/ in the current directory
     Init,
+    /// Do what you ask in one session: your words go to the agent unchanged, the check judges the result
+    Run {
+        request: String,
+        /// Use this model instead of the routing (a family word or a [models.<name>] entry)
+        #[arg(long)]
+        model: Option<String>,
+        /// Testbench authoring: the agent cannot read [ready] blind folders
+        #[arg(long)]
+        blind: bool,
+        /// The audit before an expensive run: the large model, if [route] large names one
+        #[arg(long)]
+        audit: bool,
+        /// Use the large model, if [route] large names one
+        #[arg(long)]
+        large: bool,
+        /// Carry on the last run's session
+        #[arg(long = "continue")]
+        cont: bool,
+        /// Tests that exist may change (writing tests)
+        #[arg(long)]
+        unfrozen: bool,
+        /// A bug: with [ready] enabled, the check is shown failing before the agent starts
+        #[arg(long)]
+        bug: bool,
+    },
+    /// Check the repo has what the work needs (facts, a check, a known-good design); asks only for what is missing
+    Ready {
+        /// A bug: run the check now and show it failing
+        #[arg(long)]
+        bug: bool,
+        /// Testbench work: needs a known-good design and designs to reject
+        #[arg(long)]
+        testbench: bool,
+        /// Ask for what is missing (at most 3 questions) and write the answers into the repo
+        #[arg(long)]
+        ask: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Say which model a run would start on, and why
+    Route {
+        #[arg(long)]
+        blind: bool,
+        #[arg(long)]
+        large: bool,
+        #[arg(long)]
+        audit: bool,
+    },
+    /// The two-sided testbench gate: passes the known-good design, fails every design it must reject
+    Gate2,
+    /// After a failed run: say what fact it missed; one line goes to the rules file
+    Debrief,
+    /// A guided start: pick a job, say it in your words, see the prompt, start
+    New,
     /// Show the workspace, the Claude call and what it would load
     Doctor,
     /// Print what a role may run without asking: its tools and allow and deny rules (calls nothing)
@@ -542,6 +597,30 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
         Some(Command::Init) => commands::init(),
+        Some(Command::Run {
+            request,
+            model,
+            blind,
+            audit,
+            large,
+            cont,
+            unfrozen,
+            bug,
+        }) => readycmds::run(&request, model, blind, audit, large, cont, unfrozen, bug),
+        Some(Command::Ready {
+            bug,
+            testbench,
+            ask,
+            json,
+        }) => readycmds::ready(bug, testbench, ask, json),
+        Some(Command::Route {
+            blind,
+            large,
+            audit,
+        }) => readycmds::route(blind, large, audit),
+        Some(Command::Gate2) => readycmds::gate2(),
+        Some(Command::Debrief) => readycmds::debrief(),
+        Some(Command::New) => readycmds::new(),
         Some(Command::Doctor) => commands::doctor(),
         Some(Command::Tools { role }) => commands::tools(role.as_deref()),
         Some(Command::Ask {

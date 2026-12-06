@@ -103,6 +103,10 @@ pub struct CallSpec {
     pub compaction_over: Option<crate::compaction::Override>,
     /// Runaway-guard limits; the engine enforces them and the backend passes on what it can.
     pub guard: crate::guard::GuardConfig,
+    /// Folders (absolute) no command and no Read of this call may touch: a blind task's.
+    pub hide: Vec<String>,
+    /// How hard the model thinks (`low`, `medium`, `high`); empty leaves it to the CLI.
+    pub effort: String,
 }
 
 /// One prompt, one answer.

@@ -450,6 +450,7 @@ fn argv_with(
                 spec.hook_exe.as_deref(),
                 spec.repin_exe.as_deref(),
                 spec.sandbox.as_ref(),
+                &spec.hide,
             ),
         ]);
     }
@@ -461,8 +462,12 @@ fn argv_with(
     } else if let Some(id) = &spec.session_id {
         a.extend([s("--session-id"), s(id)]);
     }
-    if let Some(e) = endpoint.filter(|e| !e.effort.is_empty()) {
-        a.extend([s("--effort"), e.effort.clone()]);
+    // The routed effort, unless the model's own entry fixes one.
+    let own = endpoint
+        .map(|e| e.effort.as_str())
+        .filter(|e| !e.is_empty());
+    if let Some(e) = own.or(Some(spec.effort.as_str()).filter(|e| !e.is_empty())) {
+        a.extend([s("--effort"), e.to_string()]);
     }
     // A live session's cost accumulates over many turns, so only one-shot calls carry the limit;
     // a server of another maker has no Anthropic prices for the CLI to count against it.
@@ -483,6 +488,7 @@ fn settings_json(
     exe: Option<&std::path::Path>,
     repin: Option<&std::path::Path>,
     sandbox: Option<&crate::sandbox::Plan>,
+    hide: &[String],
 ) -> String {
     let mut v = serde_json::json!({"autoMemoryEnabled": false});
     let quote =
@@ -501,6 +507,9 @@ fn settings_json(
     }
     if let Some(plan) = sandbox {
         v["sandbox"] = plan.settings();
+        if !hide.is_empty() {
+            v["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(hide);
+        }
     }
     v.to_string()
 }
@@ -560,6 +569,8 @@ mod tests {
             compaction: Default::default(),
             compaction_over: None,
             guard: Default::default(),
+            hide: vec![],
+            effort: String::new(),
         }
     }
 

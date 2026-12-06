@@ -64,6 +64,50 @@ hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}
 hook_failed: pre_tool hook failed: {{error}}
 ceiling_clamped: {{model}} is above [auto] ceiling ({{ceiling}}); using {{ceiling}}
 escalation_refused: escalation from {{from}} refused: it is the [auto] ceiling; raise it in the config to allow a stronger model. The task needs you.
+ready_found_spec: Facts are in {{file}}.
+ready_found_check: The work is checked by `{{cmd}}`.
+ready_found_gate: The testbench is judged on a known-good design ({{ref}}) and on designs it must reject.
+ready_q_spec: What must the work do that the code does not show? One or two lines; they are added to {{file}}.
+ready_q_check: What command checks the work? It should fail while the problem exists. (Not a test the agent will write.)
+ready_q_check_green: `{{cmd}}` passes right now, so it does not show the problem. What command fails while the problem exists?
+ready_q_reference: Where is a design known to be right (a path)? Press Enter if there is none: the testbench then stays UNFROZEN until a person approves its assumptions.
+ready_q_negative: Where are the stub and the designs with planted bugs that the testbench must reject (paths or folders, separated by commas)?
+ready_red: The check fails now, as it should (`{{cmd}}`):
+ready_not_red: The check does not fail now (`{{cmd}}`), so it cannot show that the work is done.
+ready_wrote: Wrote {{what}} to {{file}}.
+ready_facts_heading: ## Facts the code does not show
+ready_unfrozen: No known-good design: the testbench stays UNFROZEN. Its assumptions go in {{file}}; a person approves them before it counts.
+ready_unfrozen_file: UNFROZEN. There is no known-good design for this testbench. List what was assumed, one line each; a person approves the list before the testbench counts.
+ready_skipped: Not answered: {{what}}.
+gate2_unfrozen: UNFROZEN: no known-good design ([ready] reference), so the testbench cannot be judged. A person approves its assumptions first.
+gate2_positive_ok: passes the known-good design ({{design}})
+gate2_positive_fail: fails the known-good design ({{design}}): it checks details nobody specified
+gate2_negative_ok: fails {{design}}, as it should
+gate2_negative_fail: passes {{design}}, which is wrong: the testbench would accept a broken design
+gate2_no_negative: no design to reject ([ready] negative): a testbench that fails nothing proves nothing
+route_decision: {{what}} ({{why}})
+route_private: {{model}}, because the data must not leave the machine ([route] private)
+route_large: the large model, because you asked for it
+route_audit: the large model, for the audit before an expensive run
+route_blind: the medium model: testbench authoring ran past the small model's time on slow simulations
+route_unchecked: the medium model: nothing to check the work against and no facts file
+route_small: the small model, low effort: there is a check or facts file to lean on
+debrief_ask: What fact did it miss? One line; it goes to {{file}} (Enter to skip).
+ready_missing: Missing: {{what}}
+debrief_hint: To tell it what it missed, run `harness debrief`.
+debrief_added: Added to {{file}}.
+run_escalated: Trying again in a new session on {{model}}.
+run_check_failed: The check `{{cmd}}` still fails after {{model}}.
+run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
+run_gave_up: The check `{{cmd}}` still fails on the last model. Take over from the files as they are now.
+wizard_title: What are you doing today?
+wizard_free: Something else: send my words as they are
+wizard_free_ask: What do you want done?
+wizard_nothing: nothing to send
+wizard_send: I will send:
+wizard_plan: Plan: {{why}}
+wizard_missing: Still missing: {{what}}.
+wizard_start: Press Enter to start, or n to stop.
 ---
 One short line per message the harness puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave

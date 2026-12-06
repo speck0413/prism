@@ -164,7 +164,8 @@ impl Backend for PiCli {
         // The deny list of [permissions] reaches pi as commands that refuse (see `shim`), written
         // before the sandbox is made so that the sandbox keeps them read-only.
         let shims = crate::shim::install(&spec.ws, &spec.deny);
-        let sandbox = AgentSandbox::resolve(&self.sandbox, &spec.ws).map_err(|e| anyhow!(e))?;
+        let sandbox =
+            AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide).map_err(|e| anyhow!(e))?;
         let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
         let tmp = crate::sandbox::tmp_env(&spec.ws).display().to_string();
         let mut env: Vec<(String, String)> = [
