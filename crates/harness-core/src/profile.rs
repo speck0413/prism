@@ -11,11 +11,9 @@ use crate::config::Config;
 use crate::workspace::Workspace;
 
 /// What every call may run: looking things up, never changing anything.
-pub const COMMON: [&str; 5] = [
+pub const COMMON: [&str; 3] = [
     "Bash(harness ctx load:*)",
     "Bash(harness ctx list:*)",
-    "Bash(harness task list:*)",
-    "Bash(harness task show:*)",
     "Bash(harness * --help)",
 ];
 

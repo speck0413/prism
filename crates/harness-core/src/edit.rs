@@ -31,78 +31,6 @@ pub fn remove_extension(ws: &Workspace, name: &str) -> Result<()> {
     )
 }
 
-/// Delete `.harness/workflows/<name>.toml`.
-pub fn remove_workflow(ws: &Workspace, name: &str) -> Result<()> {
-    remove_file(
-        ws.workflows_dir().join(format!("{}.toml", checked(name)?)),
-        "workflow",
-        name,
-    )
-}
-
-/// The workflows of the workspace as `(name, description)`, sorted by name. A file that does not
-/// parse is listed with its error as the description.
-pub fn list_workflows(ws: &Workspace) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = std::fs::read_dir(ws.workflows_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let name = p.file_stem()?.to_string_lossy().into_owned();
-            (p.extension()? == "toml").then_some((name, p))
-        })
-        .map(|(name, p)| {
-            let text = std::fs::read_to_string(&p).unwrap_or_default();
-            let desc = match toml::from_str::<crate::workflow::Workflow>(&text) {
-                Ok(w) => w.description,
-                Err(e) => format!("invalid: {}", e.message()),
-            };
-            (name, desc)
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// Write a one-state workflow `<name>.toml` (the `worker` agent does the work); never overwrites.
-pub fn new_workflow(ws: &Workspace, name: &str, description: &str) -> Result<std::path::PathBuf> {
-    check_name(name)?;
-    let path = ws.workflows_dir().join(format!("{name}.toml"));
-    if path.exists() {
-        bail!("workflow {name} already exists at {}", path.display());
-    }
-    let desc = description.replace('\\', "\\\\").replace('"', "\\\"");
-    std::fs::create_dir_all(ws.workflows_dir())?;
-    std::fs::write(
-        &path,
-        format!(
-            "name = \"{name}\"\ndescription = \"{desc}\"\n\n[[state]]\nid = \"work\"\nkind = \"agent\"\nagent = \"worker\"\n"
-        ),
-    )?;
-    Ok(path)
-}
-
-/// The names of the workflow files, sorted.
-pub fn workflow_names(ws: &Workspace) -> Vec<String> {
-    list_workflows(ws).into_iter().map(|(n, _)| n).collect()
-}
-
-/// Write `workflows/<to>.toml` as a copy of `<from>`; never overwrites.
-pub fn copy_workflow(ws: &Workspace, from: &str, to: &str) -> Result<std::path::PathBuf> {
-    check_name(from)?;
-    check_name(to)?;
-    let src = ws.workflows_dir().join(format!("{from}.toml"));
-    let dst = ws.workflows_dir().join(format!("{to}.toml"));
-    if dst.exists() {
-        bail!("workflow {to} already exists");
-    }
-    let text =
-        std::fs::read_to_string(&src).with_context(|| format!("no workflow named {from}"))?;
-    std::fs::write(&dst, text)?;
-    Ok(dst)
-}
-
 fn checked(name: &str) -> Result<&str> {
     check_name(name)?;
     Ok(name)
@@ -118,18 +46,6 @@ fn remove_file(path: std::path::PathBuf, what: &str, name: &str) -> Result<()> {
 /// Set `[ui] show_models` in `.harness/harness.toml` (the toggle front ends offer in Setup).
 pub fn set_show_models(ws: &Workspace, on: bool) -> Result<()> {
     set_toml_value(ws, "ui", "show_models", if on { "true" } else { "false" })
-}
-
-/// Set `[flow] tier`: the workflow tier the planner gives new tasks (`auto`, `quick`,
-/// `standard`, `full`).
-pub fn set_flow_tier(ws: &Workspace, tier: &str) -> Result<()> {
-    if !crate::planner::TIERS.contains(&tier) {
-        bail!(
-            "the workflow is one of {}, not {tier:?}",
-            crate::planner::TIERS.join(", ")
-        );
-    }
-    set_toml_value(ws, "flow", "tier", &format!("\"{tier}\""))
 }
 
 /// Set `[sandbox] enabled`.
@@ -230,30 +146,6 @@ mod tests {
         assert!(!ws.extensions_dir().join("hello.js").exists());
         assert!(remove_agent(&ws, "scout").is_err());
         assert!(remove_skill(&ws, "../x").is_err());
-    }
-
-    #[test]
-    fn workflows_are_copied_and_named() {
-        let (_d, ws) = ws();
-        assert!(workflow_names(&ws).contains(&"standard".to_string()));
-        copy_workflow(&ws, "standard", "mine").unwrap();
-        assert!(workflow_names(&ws).contains(&"mine".to_string()));
-        assert!(copy_workflow(&ws, "standard", "mine").is_err());
-        assert!(copy_workflow(&ws, "nope", "x").is_err());
-        assert!(copy_workflow(&ws, "standard", "../evil").is_err());
-    }
-
-    #[test]
-    fn workflows_are_listed_created_and_removed() {
-        let (_d, ws) = ws();
-        assert!(list_workflows(&ws).iter().any(|(n, _)| n == "standard"));
-        new_workflow(&ws, "mine", "one step \"only\"").unwrap();
-        assert!(new_workflow(&ws, "mine", "").is_err());
-        let all = list_workflows(&ws);
-        assert!(all.contains(&("mine".to_string(), "one step \"only\"".to_string())));
-        assert!(crate::workflow::load(&ws, "mine", &[]).is_ok());
-        remove_workflow(&ws, "mine").unwrap();
-        assert!(list_workflows(&ws).iter().all(|(n, _)| n != "mine"));
     }
 }
 

@@ -71,16 +71,7 @@ pub fn design(
                 .map(|d| d.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let ws = harness_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-            let from = harness_core::design::set_ui(&ws, &kind)?;
-            if let Some(last) = harness_core::tasks::list(&ws)?.last() {
-                harness_core::design::record_change(
-                    &ws,
-                    last.id,
-                    &from,
-                    &kind,
-                    "set by the planner",
-                );
-            }
+            harness_core::design::set_ui(&ws, &kind)?;
             println!("[design] ui = {kind}");
         }
         _ => emit(&context::ui_shots(paths)?)?,

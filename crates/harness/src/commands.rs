@@ -1,7 +1,6 @@
 //! Subcommand implementations.
 
 use anyhow::{bail, Context, Result};
-use harness_core::auto;
 use harness_core::backend::{self, TurnRequest};
 use harness_core::config::Config;
 use harness_core::dispatch;
@@ -12,8 +11,8 @@ use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
 use harness_core::workspace::Workspace;
 use harness_core::{
-    actions, advisor, agents, board, catalogue, context, council, detached, events, fingerprint,
-    flow, init as core_init, mcp, memory, models, session, skills, tasks, thread,
+    advisor, agents, catalogue, context, council, fingerprint, init as core_init, mcp, memory,
+    models, session, skills,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -34,7 +33,7 @@ fn load_extensions(ws: &Workspace) -> Extensions {
 }
 
 /// Load the workspace setup, with `harness` resolving to this binary for the agent's Bash calls
-/// (`harness ctx load`, `harness task add`).
+/// (`harness ctx load`).
 fn load_setup(ws: &Workspace) -> Result<Setup> {
     context::expose_binary_on_path()?;
     Setup::load(ws)
@@ -147,7 +146,7 @@ pub fn doctor() -> Result<()> {
         spec: setup.spec(&ws, Overrides::default()),
         prompt: ELIDED.into(),
     };
-    if auto::is_auto(&setup.config.model) && !setup.config.show_models() {
+    if setup.config.model == "auto" && !setup.config.show_models() {
         println!("model: auto (resolved: {})", req.spec.model);
     } else {
         println!(
@@ -363,17 +362,11 @@ struct Chat {
     /// A fallback model was already tried for the last message.
     retried: bool,
     hints_seen: Arc<Mutex<HashSet<String>>>,
-    /// Auto mode: the next message goes to the router, which picks the model (once).
-    routing: bool,
 }
 
 impl Chat {
     /// Start (or restart) the session with the current settings.
     fn start(&mut self) -> Result<()> {
-        if self.routing {
-            // No model yet: the first message is routed, then the session starts.
-            return Ok(());
-        }
         let setup = &self.rl.setup;
         let backend = setup.backend(None)?;
         let id = self.sid.lock().unwrap().clone();
@@ -408,18 +401,6 @@ impl Chat {
         let printer = std::thread::spawn(move || printer.run(events));
         self.live = Some(Live { control, printer });
         Ok(())
-    }
-
-    /// Auto mode: one cheap call picks the model for `message`; the session then starts (or
-    /// restarts, resuming) on it and keeps it until the user asks `/model auto` again.
-    fn route(&mut self, message: &str) -> Result<()> {
-        let (family, notes) = auto::route_or_planner(&self.ws, &self.rl.setup, message, true);
-        for note in notes {
-            println!("{note}");
-        }
-        self.model_override = Some(family);
-        self.routing = false;
-        self.restart()
     }
 
     /// End the running session and start a new one that resumes it.
@@ -553,7 +534,7 @@ impl Printer {
 /// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
 /// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
 pub fn chat_detached(model: Option<String>) -> Result<()> {
-    let id = crate::sessions::start(model.as_deref(), None, None)?;
+    let id = crate::sessions::start(model.as_deref())?;
     eprintln!("session {id} (the holder keeps running when you detach; `harness session stop {id}` ends it)");
     crate::sessions::attach(&id, 0, false)
 }
@@ -580,13 +561,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         last_prompt: String::new(),
         retried: false,
         hints_seen: Arc::new(Mutex::new(HashSet::new())),
-        routing: false,
     };
-    chat.routing = auto::is_auto(
-        chat.model_override
-            .as_deref()
-            .unwrap_or(&chat.rl.setup.config.model),
-    );
     chat.start()?;
     let lines = tx.clone();
     // On a terminal, the line editor (Enter sends, Shift+Enter or Ctrl+J adds a line); otherwise
@@ -656,13 +631,6 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 c.interrupt();
                 println!("[interrupted]");
             }
-        } else if line == "/model" || line.starts_with("/model ") {
-            if line.strip_prefix("/model").map(str::trim) == Some(auto::AUTO) {
-                chat.routing = true;
-                println!("the router picks the model for your next message");
-            } else {
-                println!("usage: /model auto (the router picks the model for your next message)");
-            }
         } else if let Some(fact) = line.strip_prefix("/remember ") {
             match memory::add(&ws, fact) {
                 Ok(()) => println!("remembered"),
@@ -703,9 +671,6 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 Err(e) => println!("error: {e:#}"),
             }
         } else if !line.is_empty() {
-            if chat.routing {
-                chat.route(line)?;
-            }
             // Model and tools of a running session cannot change; only the prompt is edited.
             let mut turn = Turn {
                 prompt: line.to_string(),
@@ -949,149 +914,6 @@ pub fn skill_list() -> Result<()> {
         println!("{}\t{}", s.name, s.description);
     }
     Ok(())
-}
-
-pub fn task_add(title: &str, body: &str, workflow: &str, extras: tasks::Extras) -> Result<()> {
-    let t = tasks::add_with(&workspace()?, title, body, workflow, &extras)?;
-    println!("added task {:04}: {}", t.id, t.title);
-    Ok(())
-}
-
-pub fn task_list(state: Option<&str>) -> Result<()> {
-    for t in tasks::list(&workspace()?)? {
-        if state.is_none_or(|s| s == t.state) {
-            println!("{:04}\t{}\t{}", t.id, t.state, t.title);
-        }
-    }
-    Ok(())
-}
-
-pub fn task_show(id: &str) -> Result<()> {
-    print!(
-        "{}",
-        tasks::get(&workspace()?, tasks::parse_id(id)?)?.render()
-    );
-    Ok(())
-}
-
-pub fn task_move(id: &str, state: &str, note: &str) -> Result<()> {
-    let ws = workspace()?;
-    let id = tasks::parse_id(id)?;
-    let before = tasks::get(&ws, id)?.state;
-    actions::move_to(&ws, &load_extensions(&ws), id, state, note)?;
-    println!("task {id:04}: {before} -> {state}");
-    Ok(())
-}
-
-pub fn task_thread(id: &str, follow: bool, json: bool) -> Result<()> {
-    let ws = workspace()?;
-    let id = tasks::parse_id(id)?;
-    tasks::get(&ws, id)?;
-    let show = |lines: Vec<String>| {
-        for l in lines {
-            match (json, serde_json::from_str::<thread::Entry>(&l)) {
-                (true, _) => println!("{l}"),
-                (false, Ok(e)) => println!("{}", thread::render_entry(&e)),
-                _ => {}
-            }
-        }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-    };
-    let mut tail = detached::Tail::new();
-    let path = thread::path(&ws, id);
-    show(tail.read(&path));
-    if !follow {
-        return Ok(());
-    }
-    loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        show(tail.read(&path));
-    }
-}
-
-pub fn task_note(id: &str, text: &str) -> Result<()> {
-    let ws = workspace()?;
-    let id = tasks::parse_id(id)?;
-    match actions::note(&ws, id, text)? {
-        thread::Delivery::Session(s) => println!("task {id:04}: note sent to session {s}"),
-        thread::Delivery::Pending => {
-            println!("task {id:04}: note saved; it goes into the next dispatch")
-        }
-    }
-    Ok(())
-}
-
-pub fn board_show(json: bool, watch: bool) -> Result<()> {
-    let ws = workspace()?;
-    let print = |b: &board::Board| -> Result<()> {
-        if json {
-            println!("{}", serde_json::to_string(b)?);
-        } else {
-            println!("{}", board::render_text(b));
-        }
-        std::io::Write::flush(&mut std::io::stdout())?;
-        Ok(())
-    };
-    // Subscribe first, so a change between the first snapshot and the wait is not lost.
-    let events = watch.then(|| events::watch(&ws));
-    let mut last = board::snapshot(&ws)?;
-    print(&last)?;
-    let Some(events) = events else {
-        return Ok(());
-    };
-    while events.recv().is_ok() {
-        let now = board::snapshot(&ws)?;
-        if now != last {
-            print(&now)?;
-            last = now;
-        }
-    }
-    Ok(())
-}
-
-pub fn task_rm(id: &str) -> Result<()> {
-    tasks::remove(&workspace()?, tasks::parse_id(id)?)?;
-    println!("removed task {id}");
-    Ok(())
-}
-
-pub fn task_approve(id: &str, note: &str) -> Result<()> {
-    let ws = workspace()?;
-    let t = flow::approve(&ws, &load_extensions(&ws), tasks::parse_id(id)?, note)?;
-    println!("task {:04} is now {}", t.id, t.state);
-    Ok(())
-}
-
-pub fn task_reject(id: &str, note: &str) -> Result<()> {
-    let ws = workspace()?;
-    let t = flow::reject(&ws, &load_extensions(&ws), tasks::parse_id(id)?, note)?;
-    println!("task {:04} is now {}", t.id, t.state);
-    Ok(())
-}
-
-pub fn flow_run(id: Option<&str>, all: bool) -> Result<()> {
-    let ws = workspace()?;
-    let setup = load_setup(&ws)?;
-    auto_fingerprint(&setup);
-    harness_core::stop::install();
-    let mut log = |line: &str| println!("{line}");
-    match (id, all) {
-        (Some(id), false) => {
-            flow::run_task(&ws, &setup, tasks::parse_id(id)?, &mut log)?;
-            Ok(())
-        }
-        (None, true) => flow::run_all(&ws, &setup, &mut log),
-        _ => bail!("give a task id or --all"),
-    }
-}
-
-pub fn plan(request: &str, flow: Option<&str>) -> Result<()> {
-    let ws = workspace()?;
-    let setup = load_setup(&ws)?;
-    let flow = harness_core::planner::tier(&setup.config, flow);
-    let planned = harness_core::planner::plan(&ws, &setup, request, &flow)?;
-    println!("{}", planned.text.trim());
-    task_list(Some(tasks::TODO))
 }
 
 pub fn retro(since: Option<&str>) -> Result<()> {
@@ -1438,15 +1260,10 @@ pub fn dashboard(json: bool) -> Result<()> {
         let place = s.host.as_deref().map_or("local".to_string(), |h| {
             harness_core::registry::spec(h, &s.path)
         });
-        let task = match &s.task {
-            Some(t) => format!("#{} {} · {}", t.id, t.title, t.step),
-            None => s.detail.clone().unwrap_or_default(),
-        };
+        let detail = s.detail.clone().unwrap_or_default();
         println!(
-            "{word:<24} {:<18} {place:<24} {}/{} tasks  ${:.2} today  {}  {task}",
+            "{word:<24} {:<18} {place:<24} ${:.2} today  {}  {detail}",
             s.name,
-            s.tasks_done,
-            s.tasks_total,
             s.cost_today_usd,
             s.context_pct
                 .map_or("ctx -".to_string(), |p| format!("ctx {p}%")),

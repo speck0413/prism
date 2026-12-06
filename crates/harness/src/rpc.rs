@@ -8,12 +8,12 @@ use crate::sessions;
 use anyhow::Context as _;
 use harness_core::claude::cli;
 use harness_core::config::Config;
+use harness_core::context;
 use harness_core::dashboard::{self, Context as DashContext};
 use harness_core::detached::{self, Paths};
 use harness_core::registry::Entry;
 use harness_core::rpc::{self, ClaudeInfo, ErrorKind, Hello, RpcError, PROTOCOL};
 use harness_core::workspace::{check_name, Workspace};
-use harness_core::{board, context};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -119,13 +119,6 @@ impl Call {
                 )
             }),
         }
-    }
-
-    /// The task `id` parameter.
-    fn id_param(&self) -> Result<u32, RpcError> {
-        self.opt_u64("id")?
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| err(ErrorKind::BadParams, "`id` (a task number) is required"))
     }
 
     fn flag(&self, key: &str, default: bool) -> bool {
@@ -258,22 +251,9 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "session.control" => session_control(c),
         "run" => run(c),
         "logs" => logs(c),
-        "board" => board_snapshot(c),
         "context" => context_breakdown(c),
-        "thread" => thread_entries(c),
-        "conversation" => conversation_turns(c),
         "runs" => run_records(c),
-        "workflows" => workflow_names(c),
-        "tasks.add" => task_add(c),
-        "actions.approve" => action(c, "approve"),
-        "actions.reject" => action(c, "reject"),
-        "actions.retry" => action(c, "retry"),
-        "actions.move" => action(c, "move"),
-        "actions.note" => action(c, "note"),
-        "actions.run" => action(c, "run"),
-        "check_log" => check_log(c),
         "ws.watch" => ws_watch(c),
-        "plan" => plan(c),
         "settings.get" => settings_get(c),
         "settings.set" => settings_set(c),
         "settings.add" => settings_add(c),
@@ -454,19 +434,8 @@ fn sessions_list(c: &Call) -> Res {
 fn session_start(c: &Call) -> Res {
     let ws = c.ws()?;
     let model = c.opt_str("model")?;
-    let task = c
-        .opt_u64("task")?
-        .map(|t| u32::try_from(t).map_err(|_| err(ErrorKind::BadParams, "`task` is too large")))
-        .transpose()?;
     check_claude(c, &ws)?;
-    let mode = c
-        .opt_str("mode")?
-        .map(|m| {
-            harness_core::modes::Mode::parse(m)
-                .ok_or_else(|| err(ErrorKind::BadParams, "`mode` is auto, chat or code"))
-        })
-        .transpose()?;
-    let id = sessions::start_in(&ws, model, task, mode).map_err(internal)?;
+    let id = sessions::start_in(&ws, model, c.flag("routed", false)).map_err(internal)?;
     Ok(json!({ "id": id }))
 }
 
@@ -561,13 +530,8 @@ fn session_send(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
-    let opts: harness_core::modes::SendOpts =
-        serde_json::from_value(c.params.clone()).map_err(|e| {
-            err(
-                ErrorKind::BadParams,
-                format!("mode, profile, web or mcp: {e}"),
-            )
-        })?;
+    let opts: harness_core::modes::SendOpts = serde_json::from_value(c.params.clone())
+        .map_err(|e| err(ErrorKind::BadParams, format!("profile, web or mcp: {e}")))?;
     paths
         .send_routed(text, c.opt_str("cid")?, &opts)
         .map_err(internal)?;
@@ -697,11 +661,6 @@ fn logs(c: &Call) -> Res {
     }
 }
 
-fn board_snapshot(c: &Call) -> Res {
-    let ws = c.ws()?;
-    serde_json::to_value(board::snapshot(&ws).map_err(internal)?).map_err(internal)
-}
-
 fn context_breakdown(c: &Call) -> Res {
     let ws = c.ws()?;
     context::expose_binary_on_path().map_err(internal)?;
@@ -715,74 +674,10 @@ fn context_breakdown(c: &Call) -> Res {
     serde_json::to_value(b).map_err(internal)
 }
 
-fn thread_entries(c: &Call) -> Res {
-    let ws = c.ws()?;
-    let id = c.id_param()?;
-    Ok(json!({ "entries": harness_core::thread::read(&ws, id) }))
-}
-
-fn conversation_turns(c: &Call) -> Res {
-    let ws = c.ws()?;
-    let id = c.id_param()?;
-    let turns = harness_core::conversation::for_task(&ws, id).map_err(internal)?;
-    Ok(json!({ "turns": turns }))
-}
-
 fn run_records(c: &Call) -> Res {
     let ws = c.ws()?;
     let records = harness_core::stats::load(&ws, c.opt_str("since")?).map_err(internal)?;
     Ok(json!({ "records": records }))
-}
-
-fn workflow_names(c: &Call) -> Res {
-    let ws = c.ws()?;
-    Ok(json!({ "names": harness_core::edit::workflow_names(&ws) }))
-}
-
-fn task_add(c: &Call) -> Res {
-    let ws = c.ws()?;
-    let title = c.str("title")?;
-    if title.trim().is_empty() {
-        return Err(err(ErrorKind::BadParams, "`title` is empty"));
-    }
-    let t = harness_core::tasks::add(
-        &ws,
-        title.trim(),
-        "",
-        c.opt_str("workflow")?.unwrap_or("standard"),
-    )
-    .map_err(internal)?;
-    Ok(json!({ "id": t.id, "title": t.title, "state": t.state }))
-}
-
-fn action(c: &Call, what: &str) -> Res {
-    use harness_core::api::Action;
-    let ws = c.ws()?;
-    let id = c.id_param()?;
-    let note = c.opt_str("note")?.unwrap_or("").to_string();
-    let a = match what {
-        "approve" => Action::Approve { id, note },
-        "reject" => Action::Reject { id, note },
-        "retry" => Action::Retry { id, note },
-        "move" => Action::Move {
-            id,
-            to: c.str("to")?.to_string(),
-            note,
-        },
-        "note" => Action::Note {
-            id,
-            text: c.str("text")?.to_string(),
-        },
-        _ => Action::RunNow { id },
-    };
-    let out = harness_core::api::run_action(&ws, &a).map_err(internal)?;
-    serde_json::to_value(out).map_err(internal)
-}
-
-fn check_log(c: &Call) -> Res {
-    let ws = c.ws()?;
-    let id = c.id_param()?;
-    Ok(json!({ "log": harness_core::api::check_log(&ws, id) }))
 }
 
 /// Stream the workspace's live events (`ws.event`) until the client goes away.
@@ -805,36 +700,7 @@ fn ws_watch(c: &Call) -> Res {
     }
 }
 
-// ---- planning, settings, reload and context: the same functions a local folder uses ----
-
-fn plan(c: &Call) -> Res {
-    use harness_core::api::PlanInput;
-    let ws = c.ws()?;
-    let input = if let Some(turns) = c.params.get("turns").and_then(Value::as_array) {
-        PlanInput::Chat(
-            turns
-                .iter()
-                .map(|t| {
-                    (
-                        t["user"].as_bool().unwrap_or(false),
-                        t["text"].as_str().unwrap_or("").to_string(),
-                    )
-                })
-                .collect(),
-        )
-    } else {
-        PlanInput::Request(c.str("request")?.to_string())
-    };
-    if matches!(&input, PlanInput::Request(r) if r.trim().is_empty())
-        || matches!(&input, PlanInput::Chat(t) if t.is_empty())
-    {
-        return Err(err(ErrorKind::BadParams, "there is nothing to plan"));
-    }
-    check_claude(c, &ws)?;
-    context::expose_binary_on_path().map_err(internal)?;
-    let out = harness_core::api::plan(&ws, &input, c.opt_str("tier")?).map_err(internal)?;
-    serde_json::to_value(out).map_err(internal)
-}
+// ---- settings, reload and context: the same functions a local folder uses ----
 
 fn settings_get(c: &Call) -> Res {
     let ws = c.ws()?;

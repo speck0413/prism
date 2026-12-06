@@ -261,7 +261,7 @@ pub fn random_codename() -> String {
 // ---- filler corpus ----
 
 /// Docs and source built into the binary, so `harness canary` needs no source tree.
-const BUILTIN: [(&str, &str); 9] = [
+const BUILTIN: [(&str, &str); 8] = [
     ("docs/DESIGN.md", include_str!("../../../docs/DESIGN.md")),
     (
         "docs/BACKENDS.md",
@@ -272,7 +272,6 @@ const BUILTIN: [(&str, &str); 9] = [
         include_str!("../../../docs/EXTENSIONS.md"),
     ),
     ("docs/REMOTE.md", include_str!("../../../docs/REMOTE.md")),
-    ("crates/harness-core/src/flow.rs", include_str!("flow.rs")),
     (
         "crates/harness-core/src/engine.rs",
         include_str!("engine.rs"),

@@ -1,11 +1,9 @@
-//! One registry of commands. The ribbon draws them in groups, Ctrl+K searches them, and the card
-//! menu and the contextual Task tab reuse the same ids. A command that cannot run stays visible
-//! with the reason as its tooltip.
+//! One registry of commands. The ribbon draws them in groups and Ctrl+K searches them. A command
+//! that cannot run stays visible with the reason as its tooltip.
 
 use crate::app::{App, Drawer, Main, Ribbon};
 use crate::icons::Icon;
 use crate::views::setup::Section;
-use harness_core::board::Card;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cmd {
@@ -17,19 +15,7 @@ pub(crate) enum Cmd {
     AddContext,
     ShowDashboard,
     ShowChat,
-    ShowBoard,
     ShowRuns,
-    Requests,
-    AddTask,
-    RunNow,
-    Retry,
-    Approve,
-    Reject,
-    Feedback,
-    History,
-    Conversation,
-    Move,
-    Details,
     Panel(Drawer),
     ThemeMenu,
     SetTheme(egui::ThemePreference),
@@ -90,17 +76,9 @@ pub(crate) struct Group {
 }
 
 impl App {
-    pub(crate) fn selected_card(&self) -> Option<Card> {
-        let id = self.board.selected?;
-        self.board
-            .data()
-            .and_then(|b| b.cards.iter().find(|c| c.id == id).cloned())
-    }
-
+    /// What needs the person: a missing sign-in.
     pub(crate) fn needs_you_count(&self) -> usize {
-        self.board.data().map_or(0, |b| {
-            b.cards.iter().filter(|c| c.waiting_for_human).count()
-        })
+        usize::from(self.signed_in() == Some(false))
     }
 
     fn folder_ready(&self) -> bool {
@@ -110,9 +88,6 @@ impl App {
     pub(crate) fn ribbon_groups(&self, tab: Ribbon) -> Vec<Group> {
         let open = self.folder_ready();
         let first = "Open a folder first";
-        let card = self.selected_card();
-        let picked = card.is_some();
-        let pick = "Select a task first";
         match tab {
             Ribbon::Home => vec![
                 Group {
@@ -137,64 +112,9 @@ impl App {
                         spec(Cmd::ShowChat, "Chat", Icon::Chat)
                             .pressed(self.main == Main::Chat)
                             .when(open, first),
-                        spec(Cmd::ShowBoard, "Board", Icon::Board)
-                            .pressed(self.main == Main::Board)
-                            .when(open, first),
                         spec(Cmd::ShowRuns, "Runs", Icon::Runs)
                             .pressed(self.main == Main::Runs)
                             .when(open, first),
-                    ],
-                },
-                Group {
-                    cmds: vec![{
-                        let mut s = spec(Cmd::Requests, "Requests", Icon::Person).when(open, first);
-                        s.badge = self.needs_you_count() as u32;
-                        s
-                    }],
-                },
-            ],
-            Ribbon::Tasks => vec![
-                Group {
-                    cmds: vec![
-                        spec(Cmd::AddTask, "Add task…", Icon::Add).when(open, first),
-                        spec(Cmd::RunNow, "Run now", Icon::PlayArrow).when(
-                            card.as_ref().is_some_and(|c| c.state != "done"),
-                            if picked { "This task is done" } else { pick },
-                        ),
-                        spec(Cmd::Retry, "Retry", Icon::Retry).when(
-                            card.as_ref().is_some_and(|c| c.state == "blocked"),
-                            if picked {
-                                "Only a blocked task can try again"
-                            } else {
-                                pick
-                            },
-                        ),
-                    ],
-                },
-                Group {
-                    cmds: vec![
-                        spec(Cmd::Approve, "Approve", Icon::CheckCircle).when(
-                            card.as_ref().is_some_and(|c| c.waiting_for_human),
-                            if picked {
-                                "Only a task waiting for you can be approved"
-                            } else {
-                                pick
-                            },
-                        ),
-                        spec(Cmd::Reject, "Reject…", Icon::Block).when(
-                            card.as_ref().is_some_and(|c| c.waiting_for_human),
-                            if picked {
-                                "Only a task waiting for you can be sent back"
-                            } else {
-                                pick
-                            },
-                        ),
-                    ],
-                },
-                Group {
-                    cmds: vec![
-                        spec(Cmd::Feedback, "Give feedback…", Icon::NoteAdd).when(picked, pick),
-                        spec(Cmd::History, "Status and history", Icon::History).when(picked, pick),
                     ],
                 },
             ],
@@ -206,8 +126,6 @@ impl App {
                             .when(open, first),
                         spec(Cmd::Panel(Drawer::Logs), "Logs", Icon::Terminal)
                             .pressed(self.drawer == Some(Drawer::Logs)),
-                        spec(Cmd::Panel(Drawer::History), "History", Icon::History)
-                            .pressed(self.drawer == Some(Drawer::History)),
                     ],
                 },
                 Group {
@@ -227,27 +145,6 @@ impl App {
             Ribbon::Settings => vec![Group {
                 cmds: vec![spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first)],
             }],
-            Ribbon::Task => {
-                let Some(c) = card else { return Vec::new() };
-                let mut v = vec![
-                    spec(Cmd::Details, "Open details", Icon::Info),
-                    spec(Cmd::Conversation, "Open conversation", Icon::Chat),
-                    spec(Cmd::Feedback, "Give feedback…", Icon::NoteAdd),
-                    spec(Cmd::History, "Status and history", Icon::History),
-                    spec(Cmd::Move, "Move to…", Icon::ChevronRight),
-                ];
-                if c.waiting_for_human {
-                    v.push(spec(Cmd::Approve, "Approve", Icon::CheckCircle));
-                    v.push(spec(Cmd::Reject, "Reject…", Icon::Block));
-                }
-                if c.state == "blocked" {
-                    v.push(spec(Cmd::Retry, "Retry", Icon::Retry));
-                }
-                if c.state != "done" {
-                    v.push(spec(Cmd::RunNow, "Run now", Icon::PlayArrow));
-                }
-                vec![Group { cmds: v }]
-            }
         }
     }
 
@@ -255,7 +152,7 @@ impl App {
     /// menus (remember, themes).
     pub(crate) fn palette_commands(&self) -> Vec<Spec> {
         let mut out: Vec<Spec> = Vec::new();
-        for tab in [Ribbon::Home, Ribbon::Tasks, Ribbon::View, Ribbon::Settings] {
+        for tab in [Ribbon::Home, Ribbon::View, Ribbon::Settings] {
             for g in self.ribbon_groups(tab) {
                 for c in g.cmds {
                     if c.enabled && !matches!(c.cmd, Cmd::Commands | Cmd::ThemeMenu) {
@@ -300,32 +197,7 @@ impl App {
             Cmd::AddContext => self.open_add_context(),
             Cmd::ShowDashboard => self.show_main(Main::Dashboard),
             Cmd::ShowChat => self.show_main(Main::Chat),
-            Cmd::ShowBoard => self.show_main(Main::Board),
             Cmd::ShowRuns => self.show_main(Main::Runs),
-            Cmd::Requests => {
-                self.show_main(Main::Board);
-                if let Some(c) = self
-                    .board
-                    .data()
-                    .and_then(|b| b.cards.iter().find(|c| c.waiting_for_human).cloned())
-                {
-                    self.select_card(c.id);
-                }
-                self.requests_open = true;
-            }
-            Cmd::AddTask => self.add_task = Some(String::new()),
-            Cmd::RunNow => self.card_act(crate::views::board::Act::RunNow),
-            Cmd::Retry => self.card_act(crate::views::board::Act::Retry),
-            Cmd::Approve => self.card_act(crate::views::board::Act::Approve),
-            Cmd::Reject => self.card_act(crate::views::board::Act::Reject),
-            Cmd::Feedback => self.card_act(crate::views::board::Act::Feedback),
-            Cmd::Move => self.card_act(crate::views::board::Act::Move),
-            Cmd::Conversation => self.card_act(crate::views::board::Act::Conversation),
-            Cmd::History => {
-                self.drawer = Some(Drawer::History);
-                self.board.detail_dirty = true;
-            }
-            Cmd::Details => self.requests_open = true,
             Cmd::Panel(d) => {
                 self.drawer = if self.drawer == Some(d) {
                     None
@@ -334,9 +206,6 @@ impl App {
                 };
                 if self.drawer == Some(Drawer::Context) {
                     self.context.dirty = true;
-                }
-                if self.drawer == Some(Drawer::History) {
-                    self.board.detail_dirty = true;
                 }
             }
             Cmd::SetTheme(p) => {

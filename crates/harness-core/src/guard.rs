@@ -26,7 +26,7 @@ pub struct GuardConfig {
     /// The same tool with identical input this many times in a row.
     pub repeat_tool_limit: usize,
     /// Tool calls a call may make before its first file edit (an agent that only reads is
-    /// stuck). Off by default; `[auto] floor_first_edit_calls` sets it for the floor model.
+    /// stuck). Off by default.
     pub first_edit_tool_calls: u64,
     /// Seconds a one-shot call's process may linger after its result before its process group
     /// is killed (`$HARNESS_KILL_GRACE_MS` overrides, for tests).

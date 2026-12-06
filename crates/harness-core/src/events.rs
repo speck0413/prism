@@ -2,20 +2,18 @@
 //! offsets (no dependency) and sends coalesced [`WsEvent`]s.
 //!
 //! Changes are debounced: events are held until the files have been quiet for [`DEBOUNCE`], or at
-//! most [`MAX_HOLD`] when changes never stop (a streaming session), then sent together. Task
-//! changes and reload items are deduplicated; thread entries of one task are merged.
+//! most [`MAX_HOLD`] when changes never stop (a streaming session), then sent together. Reload
+//! items are deduplicated.
 
 use crate::detached::{self, Tail};
 use crate::engine::DispatchRecord;
 use crate::reload::Item;
 use crate::stream::Event;
-use crate::thread::{self, Entry};
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
 pub const MAX_HOLD: Duration = Duration::from_millis(600);
@@ -24,10 +22,6 @@ const POLL: Duration = Duration::from_millis(40);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsEvent {
-    /// A task file was created, changed or removed.
-    TaskChanged { id: u32 },
-    /// New lines in a task's thread.
-    ThreadAppended { id: u32, entries: Vec<Entry> },
     /// A new line in `runs/dispatches.jsonl`.
     DispatchRecorded { record: Box<DispatchRecord> },
     /// A new event in a live or detached session's `events.jsonl`.
@@ -37,7 +31,7 @@ pub enum WsEvent {
         event: Event,
     },
     /// Workspace files a running session may need to reload (config, prompts, skills, agents,
-    /// mcp, extensions, workflows, memory, design), by [`Item::name`].
+    /// mcp, extensions, memory, design), by [`Item::name`].
     ReloadNeeded { items: Vec<String> },
     /// The context panel's numbers may have changed: an item was loaded (`runs/context.jsonl`),
     /// a call was recorded, or memory, skills, design guides, prompts or mcp changed.
@@ -79,27 +73,11 @@ pub fn watch_with(ws: &Workspace, debounce: Duration) -> Receiver<WsEvent> {
     rx
 }
 
-/// Merge duplicates: one `TaskChanged` per task, thread entries per task in order, one
-/// `ReloadNeeded` with every item, one `ContextChanged`; other events keep their order.
+/// Merge duplicates: one `ReloadNeeded` with every item, one `ContextChanged`; other events keep their order.
 fn coalesce(events: Vec<WsEvent>) -> Vec<WsEvent> {
     let mut out: Vec<WsEvent> = Vec::new();
     for e in events {
         match e {
-            WsEvent::TaskChanged { id } => {
-                if !out.contains(&WsEvent::TaskChanged { id }) {
-                    out.push(WsEvent::TaskChanged { id });
-                }
-            }
-            WsEvent::ThreadAppended { id, entries } => {
-                let found = out.iter_mut().find_map(|o| match o {
-                    WsEvent::ThreadAppended { id: i, entries: es } if *i == id => Some(es),
-                    _ => None,
-                });
-                match found {
-                    Some(es) => es.extend(entries),
-                    None => out.push(WsEvent::ThreadAppended { id, entries }),
-                }
-            }
             WsEvent::ReloadNeeded { items } => {
                 let found = out.iter_mut().find_map(|o| match o {
                     WsEvent::ReloadNeeded { items: is } => Some(is),
@@ -127,18 +105,8 @@ fn coalesce(events: Vec<WsEvent>) -> Vec<WsEvent> {
     out
 }
 
-type Sig = (u128, u64);
-
-fn sig(path: &PathBuf) -> Option<Sig> {
-    let m = std::fs::metadata(path).ok()?;
-    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some((t.as_nanos(), m.len()))
-}
-
 struct Watcher {
     ws: Workspace,
-    tasks: BTreeMap<u32, Sig>,
-    threads: BTreeMap<u32, Tail>,
     sessions: BTreeMap<String, Tail>,
     dispatches: Tail,
     context: Tail,
@@ -148,19 +116,12 @@ struct Watcher {
 impl Watcher {
     fn new(ws: Workspace) -> Self {
         let mut w = Self {
-            tasks: BTreeMap::new(),
-            threads: BTreeMap::new(),
             sessions: BTreeMap::new(),
             dispatches: Tail::from_end(&ws.dispatches_path()),
             context: Tail::from_end(&ws.context_log_path()),
             items: crate::watch::signatures(&ws),
             ws,
         };
-        w.tasks = w.task_sigs();
-        for id in w.thread_ids() {
-            w.threads
-                .insert(id, Tail::from_end(&thread::path(&w.ws, id)));
-        }
         for id in w.session_ids() {
             let p = detached::Paths::new(&w.ws, &id).map(|p| p.events());
             if let Ok(p) = p {
@@ -168,39 +129,6 @@ impl Watcher {
             }
         }
         w
-    }
-
-    fn task_sigs(&self) -> BTreeMap<u32, Sig> {
-        let mut out = BTreeMap::new();
-        for e in std::fs::read_dir(self.ws.tasks_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".md") else {
-                continue;
-            };
-            let Some(id) = stem.split('-').next().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            if let Some(s) = sig(&e.path()) {
-                out.insert(id, s);
-            }
-        }
-        out
-    }
-
-    fn thread_ids(&self) -> Vec<u32> {
-        std::fs::read_dir(self.ws.tasks_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.strip_suffix(".thread.jsonl")?.parse().ok()
-            })
-            .collect()
     }
 
     fn session_ids(&self) -> Vec<String> {
@@ -214,30 +142,6 @@ impl Watcher {
 
     fn poll(&mut self) -> Vec<WsEvent> {
         let mut out = Vec::new();
-        // Tasks.
-        let now = self.task_sigs();
-        let mut changed: Vec<u32> = now
-            .iter()
-            .filter(|(k, v)| self.tasks.get(k) != Some(v))
-            .map(|(k, _)| *k)
-            .collect();
-        changed.extend(self.tasks.keys().filter(|k| !now.contains_key(k)));
-        changed.sort();
-        self.tasks = now;
-        out.extend(changed.into_iter().map(|id| WsEvent::TaskChanged { id }));
-        // Threads.
-        for id in self.thread_ids() {
-            let p = thread::path(&self.ws, id);
-            let tail = self.threads.entry(id).or_default();
-            let entries: Vec<Entry> = tail
-                .read(&p)
-                .iter()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .collect();
-            if !entries.is_empty() {
-                out.push(WsEvent::ThreadAppended { id, entries });
-            }
-        }
         // Dispatch records.
         let mut recorded = false;
         for l in self.dispatches.read(&self.ws.dispatches_path()) {
@@ -295,7 +199,6 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thread::{append, Kind};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -319,32 +222,9 @@ mod tests {
     }
 
     #[test]
-    fn tasks_threads_and_dispatches_are_reported() {
+    fn dispatches_are_reported() {
         let (_d, ws) = setup();
         let rx = watch(&ws);
-        crate::tasks::add(&ws, "t", "", "tdd").unwrap();
-        expect(&rx, |e| {
-            matches!(e, WsEvent::TaskChanged { id: 1 }).then_some(())
-        });
-        for n in 0..3 {
-            append(
-                &ws,
-                1,
-                Kind::Signal,
-                "a",
-                &format!("n{n}"),
-                serde_json::json!({}),
-            )
-            .unwrap();
-        }
-        // The three quick appends arrive as one event.
-        let entries = expect(&rx, |e| match e {
-            WsEvent::ThreadAppended { id: 1, entries } => Some(entries.clone()),
-            _ => None,
-        });
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[2].text, "n2");
-
         let rec = serde_json::json!({
             "ts":"t","session_id":"s","model":"m","duration_ms":1,"num_turns":1,
             "input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_creation_tokens":0,
@@ -391,26 +271,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_for_what_existed_before_the_watch() {
-        let (_d, ws) = setup();
-        crate::tasks::add(&ws, "t", "", "tdd").unwrap();
-        append(&ws, 1, Kind::Signal, "a", "old", serde_json::json!({})).unwrap();
-        let rx = watch_with(&ws, Duration::from_millis(20));
-        append(&ws, 1, Kind::Signal, "a", "new", serde_json::json!({})).unwrap();
-        let entries = expect(&rx, |e| match e {
-            WsEvent::ThreadAppended { entries, .. } => Some(entries.clone()),
-            _ => None,
-        });
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].text, "new");
-    }
-
-    #[test]
     fn events_serialize_with_a_type_tag() {
-        let e = WsEvent::TaskChanged { id: 4 };
+        let e = WsEvent::ContextChanged;
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
-            r#"{"type":"task_changed","id":4}"#
+            r#"{"type":"context_changed"}"#
         );
     }
 }

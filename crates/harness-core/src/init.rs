@@ -6,26 +6,8 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
-const WORKFLOWS: [(&str, &str); 5] = [
-    ("quick", include_str!("defaults/workflows/quick.toml")),
-    ("standard", include_str!("defaults/workflows/standard.toml")),
-    ("full", include_str!("defaults/workflows/full.toml")),
-    ("tdd", include_str!("defaults/workflows/tdd.toml")),
-    ("single", include_str!("defaults/workflows/single.toml")),
-];
-pub(crate) const AGENTS: [(&str, &str); 12] = [
+pub(crate) const AGENTS: [(&str, &str); 6] = [
     ("run", include_str!("defaults/agents/run.md")),
-    ("planner", include_str!("defaults/agents/planner.md")),
-    ("tdd-red", include_str!("defaults/agents/tdd-red.md")),
-    (
-        "implementer",
-        include_str!("defaults/agents/implementer.md"),
-    ),
-    ("red-team", include_str!("defaults/agents/red-team.md")),
-    (
-        "milestone-red-team",
-        include_str!("defaults/agents/milestone-red-team.md"),
-    ),
     (
         "council-economist",
         include_str!("defaults/agents/council-economist.md"),
@@ -40,11 +22,10 @@ pub(crate) const AGENTS: [(&str, &str); 12] = [
     ),
     ("worker", include_str!("defaults/agents/worker.md")),
     ("explorer", include_str!("defaults/agents/explorer.md")),
-    ("single", include_str!("defaults/agents/single.md")),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
 const GITIGNORE: &str = "runs/\n";
-const EMPTY_DIRS: [&str; 5] = ["skills", "agents", "workflows", "tasks", "retros"];
+const EMPTY_DIRS: [&str; 3] = ["skills", "agents", "retros"];
 
 /// Create the `.harness/` tree under `root`; returns the paths that were newly created.
 pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
@@ -58,13 +39,6 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
     write_new(&ws.system_prompt_path(), SYSTEM, &mut created)?;
     write_new(&ws.mcp_path(), MCP, &mut created)?;
     write_new(&ws.dir().join(".gitignore"), GITIGNORE, &mut created)?;
-    for (name, text) in WORKFLOWS {
-        write_new(
-            &ws.workflows_dir().join(format!("{name}.toml")),
-            text,
-            &mut created,
-        )?;
-    }
     created.extend(crate::templates::write_defaults(&ws)?);
     make_dir(&ws.design_dir(), &mut created)?;
     for (name, text) in crate::context::design_defaults() {
@@ -206,14 +180,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         init(tmp.path()).unwrap();
         let h = tmp.path().join(".harness");
-        for d in [
-            "skills",
-            "agents",
-            "workflows",
-            "tasks",
-            "retros",
-            "prompts",
-        ] {
+        for d in ["skills", "agents", "retros", "prompts"] {
             assert!(h.join(d).is_dir(), "{d}");
         }
         assert_eq!(

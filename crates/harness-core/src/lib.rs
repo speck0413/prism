@@ -1,13 +1,10 @@
 //! Core of harness: workspace files, prompt rendering, the backend seam (Claude is the one
 //! implemented backend), live sessions, the engine threads and run statistics. Front ends only render.
 
-pub mod actions;
 pub mod advisor;
 pub mod agents;
 pub mod api;
-pub mod auto;
 pub mod backend;
-pub mod board;
 pub mod breakdown;
 pub mod canary;
 pub mod catalogue;
@@ -16,7 +13,6 @@ pub mod client;
 pub mod compaction;
 pub mod config;
 pub mod context;
-pub mod conversation;
 pub mod council;
 pub mod dashboard;
 pub mod debrief;
@@ -28,9 +24,9 @@ pub mod engine;
 pub mod events;
 pub mod ext;
 pub mod fingerprint;
-pub mod flow;
 pub mod flows;
 pub mod frontmatter;
+pub mod gate;
 #[cfg(test)]
 mod golden;
 pub mod guard;
@@ -39,12 +35,9 @@ pub mod kit;
 pub mod lineedit;
 pub mod mcp;
 pub mod memory;
-pub mod milestone;
 pub mod models;
 pub mod modes;
-pub mod orchestrate;
 pub mod pi;
-pub mod planner;
 pub mod profile;
 pub mod prompt;
 pub mod ready;
@@ -64,16 +57,13 @@ pub mod skills;
 pub mod stats;
 pub mod stop;
 pub mod stream;
-pub mod tasks;
 pub mod templates;
 pub mod text;
-pub mod thread;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod trust;
 pub mod uicheck;
 pub mod watch;
 pub mod words;
-pub mod workflow;
 pub mod workspace;
 pub mod writeguard;

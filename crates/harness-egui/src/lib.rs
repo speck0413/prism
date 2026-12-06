@@ -16,4 +16,4 @@ pub mod theme;
 mod views;
 mod widgets;
 
-pub use app::{App, AppConfig, PaintedCard};
+pub use app::{App, AppConfig};

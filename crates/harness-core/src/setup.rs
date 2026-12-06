@@ -67,53 +67,6 @@ impl Setup {
         })
     }
 
-    /// `agents` with every model setting above the `[auto] ceiling` brought down to it.
-    pub fn agents_under_ceiling(&self, backend: &str, mut agents: Vec<Agent>) -> Vec<Agent> {
-        for a in &mut agents {
-            if let Some(m) = a.model.clone().filter(|m| !m.is_empty() && m != "inherit") {
-                let r = self.resolve_model(backend, &m);
-                let kept = self.under_ceiling(backend, r.clone());
-                if kept != r {
-                    a.model = Some(self.config.auto.ceiling.clone());
-                }
-            }
-        }
-        agents
-    }
-
-    /// `model`, or the `[auto] ceiling` family when it is a family above it (by catalogue price).
-    pub fn under_ceiling(&self, backend: &str, model: Resolved) -> Resolved {
-        let Some(provider) = backend::provider_of(&self.config, backend) else {
-            return model;
-        };
-        let ceiling = &self.config.auto.ceiling;
-        let fams: Vec<String> = self
-            .models
-            .families(provider)
-            .into_iter()
-            .map(|(f, _)| f)
-            .collect();
-        let rank = |f: &str| fams.iter().position(|x| x == f);
-        let own = model
-            .family
-            .clone()
-            .or_else(|| crate::catalogue::family_of(&model.id));
-        match (own.as_deref().and_then(rank), rank(ceiling)) {
-            (Some(m), Some(c)) if m > c => {
-                eprintln!(
-                    "{}",
-                    crate::templates::message(
-                        None,
-                        "ceiling_clamped",
-                        &[("model", &model.id), ("ceiling", ceiling)],
-                    )
-                );
-                self.models.resolve(provider, ceiling)
-            }
-            _ => model,
-        }
-    }
-
     /// The model for a call: the override if given, else the configured one.
     pub fn model(&self, model: Option<&str>) -> String {
         model.unwrap_or(&self.config.model).to_string()
@@ -158,7 +111,6 @@ impl Setup {
         let next = self
             .models
             .fallback(backend.provider()?, &req.spec.model, family)?;
-        let next = self.under_ceiling(&req.spec.backend, next);
         if next.id == req.spec.model {
             return None;
         }
@@ -193,27 +145,17 @@ impl Setup {
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
         let allow = crate::profile::effective_allow(ws, &self.config, None, o.extra_allow);
-        // `auto` without a task to size it by (ask, the planner, an unrouted chat) is the
-        // planner family.
+        // `auto` is the small rung of `[route]`.
         let setting = self.model(o.model);
-        let setting = if crate::auto::is_auto(&setting) {
-            self.config.auto.planner.clone()
+        let setting = if setting == "auto" {
+            self.config.route.small.clone()
         } else {
             setting
         };
         // A model of your own (`[models.<name>]`) brings its backend with it.
         let backend = backend::name_for(&self.config, Some(&setting), o.backend).to_string();
-        let mut model = self.resolve_model(&backend, &setting);
-        // The council measures the system and keeps its own models.
-        if !o
-            .meta
-            .agent
-            .as_deref()
-            .is_some_and(|a| a.starts_with("council"))
-        {
-            model = self.under_ceiling(&backend, model);
-        }
-        let agents = self.agents_under_ceiling(&backend, self.agents.clone());
+        let model = self.resolve_model(&backend, &setting);
+        let agents = self.agents.clone();
         let mut spec = CallSpec {
             ws: ws.clone(),
             backend,

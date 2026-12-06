@@ -25,8 +25,7 @@ pub struct Config {
     pub advisor: AdvisorConfig,
     pub compaction: crate::compaction::CompactionConfig,
     pub guard: crate::guard::GuardConfig,
-    pub flow: FlowConfig,
-    pub auto: AutoConfig,
+    pub run: RunConfig,
     pub modes: ModesConfig,
     pub ui: UiConfig,
     pub permissions: PermissionsConfig,
@@ -40,42 +39,21 @@ pub struct Config {
     pub route: RouteConfig,
 }
 
-/// `[flow]`: model overrides for two workflow roles; empty means the agent file decides.
+/// `[run]`: what one `harness run` shows and waits for.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct FlowConfig {
-    /// The workflow tier the planner gives new tasks: `auto` (it picks per task), `quick`,
-    /// `standard` or `full`.
-    pub tier: String,
-    /// Model for the `tdd-red` role.
-    pub red_model: String,
-    /// Model for the `red-team` and `milestone-red-team` roles.
-    pub redteam_model: String,
-    /// Benchmarks only, unsafe for real use: human states pass without a human.
-    pub auto_approve: bool,
+pub struct RunConfig {
     /// How many last lines of a failed check's output the next attempt is shown.
     pub tail_lines: usize,
-    /// A workflow state without its own `max_attempts` gets this many.
-    pub default_max_attempts: u32,
-    /// A command state without its own `timeout` gets this many seconds.
+    /// A check without its own timeout gets this many seconds.
     pub default_check_timeout_secs: u64,
-    /// When a failed task moves to a stronger model: `capability` (a capability failure that
-    /// repeats after a same-model retry; mechanical failures never escalate), `any` (every
-    /// failure) or `never`.
-    pub escalation: String,
 }
 
-impl Default for FlowConfig {
+impl Default for RunConfig {
     fn default() -> Self {
         Self {
-            tier: "auto".into(),
-            red_model: String::new(),
-            redteam_model: String::new(),
-            auto_approve: false,
             tail_lines: 40,
-            default_max_attempts: 2,
             default_check_timeout_secs: 600,
-            escalation: "capability".into(),
         }
     }
 }
@@ -103,65 +81,22 @@ impl Default for ModesConfig {
     }
 }
 
-/// `[auto]`: the family words `model = "auto"` works between. Their order comes from catalogue
-/// prices, never from this list.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct AutoConfig {
-    /// The cheapest family auto mode starts on; a task without a `model:` starts here.
-    pub floor: String,
-    /// The highest family any call uses: escalation, routing and every role stop here. Raising
-    /// it (to `opus`) is how a workspace opts in to the heavier model.
-    pub ceiling: String,
-    /// Used where there is no task to size a model by (the planner role, `ask`, a chat that has
-    /// not routed yet).
-    pub planner: String,
-    /// Review roles run on the higher of the task's model and this family.
-    pub review_floor: String,
-    /// A task whose implementer runs on the floor model gets at least this review (`none`, `light`
-    /// or `full`; `none` turns the rule off).
-    pub floor_min_review: String,
-    /// A UI task never runs on a family below this one, whoever created it (`""` turns it off).
-    pub ui_floor: String,
-    /// A call on the floor model that passes this many turns is stopped and the task goes up a
-    /// rung (`0` turns it off). The floor model also hands up when it blocks, or ends without
-    /// editing a file while its check still fails.
-    pub floor_max_turns: u64,
-    /// A call on the floor model that makes this many tool calls without editing a file is
-    /// stopped and the task goes up a rung (`0` turns it off).
-    pub floor_first_edit_calls: u64,
-    /// A call on the floor model that runs longer than this many minutes is stopped and the task
-    /// goes up a rung (`0` turns it off; `[guard] max_wall_minutes_per_call` still applies).
-    pub floor_max_minutes: f64,
-    /// The models escalation moves through, cheapest first: built-in family words (`haiku`,
-    /// `sonnet`, `opus`) and names of `[models.<name>]` entries. The first is the floor and the
-    /// last the ceiling, so it replaces `floor` and `ceiling` when it is not empty.
-    pub ladder: Vec<String>,
-}
+/// Sections of old versions of `harness.toml` that nothing reads any more.
+const OLD_SECTIONS: [&str; 2] = ["auto", "flow"];
 
-impl AutoConfig {
-    /// With a `ladder`, the floor and ceiling are its two ends.
-    fn apply_ladder(&mut self) {
-        if let (Some(first), Some(last)) = (self.ladder.first(), self.ladder.last()) {
-            (self.floor, self.ceiling) = (first.clone(), last.clone());
-        }
-    }
-}
-
-impl Default for AutoConfig {
-    fn default() -> Self {
-        Self {
-            floor: "haiku".into(),
-            ceiling: "sonnet".into(),
-            planner: "sonnet".into(),
-            review_floor: "sonnet".into(),
-            floor_min_review: "light".into(),
-            ui_floor: "sonnet".into(),
-            floor_max_turns: 80,
-            floor_first_edit_calls: 0,
-            floor_max_minutes: 0.0,
-            ladder: Vec::new(),
-        }
+/// Say once per process which old sections a `harness.toml` still has.
+fn warn_ignored(text: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Ok(toml::Value::Table(t)) = text.parse::<toml::Value>() else {
+        return;
+    };
+    let old: Vec<String> = OLD_SECTIONS
+        .iter()
+        .filter(|s| t.contains_key(**s))
+        .map(|s| format!("[{s}]"))
+        .collect();
+    if !old.is_empty() {
+        ONCE.call_once(|| eprintln!("ignored old settings: {}", old.join(", ")));
     }
 }
 
@@ -430,7 +365,7 @@ pub struct ModelsConfig {
     pub catalogue_url: String,
     /// Hours a cached catalogue is used before it is fetched again.
     pub catalogue_ttl_hours: u64,
-    /// `[models.<name>]`: models of your own, which `[auto] ladder` and `model:` can name.
+    /// `[models.<name>]`: models of your own, which `model` and `[route]` can name.
     #[serde(flatten)]
     pub entries: BTreeMap<String, ModelEntry>,
 }
@@ -514,12 +449,6 @@ pub struct AdvisorConfig {
     pub delegate_read_max_chars: usize,
     /// A Claude CLI update that adds or removes more input tokens per call than this.
     pub fingerprint_drift_tokens: u64,
-    /// A role escalated in at least this many tasks...
-    pub escalation_min_tasks: usize,
-    /// ...and in at least this share of the tasks it ran in.
-    pub escalation_ratio: f64,
-    /// A task that loaded at least this many skills or servers it did not list was under-scoped.
-    pub unlisted_load_min: usize,
 }
 
 impl Default for AdvisorConfig {
@@ -539,9 +468,6 @@ impl Default for AdvisorConfig {
             delegate_min_tool_calls: 8,
             delegate_read_max_chars: 20_000,
             fingerprint_drift_tokens: 100,
-            escalation_min_tasks: 2,
-            escalation_ratio: 0.5,
-            unlisted_load_min: 2,
         }
     }
 }
@@ -638,8 +564,7 @@ impl Default for Config {
             advisor: AdvisorConfig::default(),
             compaction: Default::default(),
             guard: Default::default(),
-            flow: FlowConfig::default(),
-            auto: AutoConfig::default(),
+            run: RunConfig::default(),
             modes: ModesConfig::default(),
             ui: UiConfig::default(),
             permissions: PermissionsConfig::default(),
@@ -656,11 +581,12 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Parse TOML text.
+    /// Parse TOML text. Sections of settings that no longer exist are ignored, with one warning
+    /// line on stderr for the whole process.
     pub fn parse(text: &str) -> Result<Self> {
-        let mut c: Self = toml::from_str(text).context("invalid harness.toml")?;
-        c.auto.apply_ladder();
+        let c: Self = toml::from_str(text).context("invalid harness.toml")?;
         c.check_models()?;
+        warn_ignored(text);
         Ok(c)
     }
 
@@ -686,21 +612,7 @@ impl Config {
                 ),
             }
         }
-        if self.auto.ladder.iter().any(|m| m.trim().is_empty()) {
-            anyhow::bail!("[auto] ladder has an empty name");
-        }
         Ok(())
-    }
-
-    /// The model for the small router call: the floor, unless it is a pi model (the router sends
-    /// no tools), then the first Claude model of the ladder, else the planner's.
-    pub fn router_model(&self) -> String {
-        let pi = |m: &String| self.model_entry(m).is_some_and(ModelEntry::is_pi);
-        if !pi(&self.auto.floor) {
-            return self.auto.floor.clone();
-        }
-        let next = self.auto.ladder.iter().find(|m| !pi(m));
-        next.unwrap_or(&self.auto.planner).clone()
     }
 
     /// Load the workspace config; a missing file means all defaults.
@@ -760,21 +672,6 @@ mod tests {
     }
 
     #[test]
-    fn the_flow_tier_defaults_to_auto_and_is_read_from_the_config() {
-        assert_eq!(Config::default().flow.tier, "auto");
-        let c = Config::parse("[flow]\ntier = \"standard\"\n").unwrap();
-        assert_eq!(c.flow.tier, "standard");
-        // The explicit choice beats the config; an unknown word is auto.
-        assert_eq!(crate::planner::tier(&c, None), "standard");
-        assert_eq!(crate::planner::tier(&c, Some("quick")), "quick");
-        assert_eq!(crate::planner::tier(&c, Some("HUGE")), "auto");
-        let bad = Config::parse("[flow]\ntier = \"sometimes\"\n").unwrap();
-        assert_eq!(crate::planner::tier(&bad, None), "auto");
-        let template = include_str!("defaults/harness.toml");
-        assert!(template.contains("tier = \"auto\""));
-    }
-
-    #[test]
     fn every_tunable_is_in_the_init_template_with_its_default() {
         let template = include_str!("defaults/harness.toml");
         let parsed = Config::parse(template).unwrap();
@@ -784,8 +681,7 @@ mod tests {
         assert_eq!(parsed.advisor, d.advisor);
         assert_eq!(parsed.compaction, d.compaction);
         assert_eq!(parsed.guard, d.guard);
-        assert_eq!(parsed.flow, d.flow);
-        assert_eq!(parsed.auto, d.auto);
+        assert_eq!(parsed.run, d.run);
         assert_eq!(parsed.modes, d.modes);
         assert_eq!(parsed.ui, d.ui);
         assert_eq!(parsed.models, d.models);
@@ -809,8 +705,7 @@ mod tests {
             ("advisor", format!("{:?}", d.advisor)),
             ("compaction", format!("{:?}", d.compaction)),
             ("guard", format!("{:?}", d.guard)),
-            ("flow", format!("{:?}", d.flow)),
-            ("auto", format!("{:?}", d.auto)),
+            ("run", format!("{:?}", d.run)),
             ("modes", format!("{:?}", d.modes)),
             ("ui", format!("{:?}", d.ui)),
             ("models", format!("{:?}", d.models)),
@@ -851,24 +746,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ladder_sets_the_floor_and_ceiling_and_the_old_keys_work_without_it() {
-        let c =
-            Config::parse("[auto]\nladder = [\"qwen4\", \"haiku\", \"sonnet\"]\nfloor = \"opus\"")
-                .unwrap();
-        assert_eq!(
-            (c.auto.floor.as_str(), c.auto.ceiling.as_str()),
-            ("qwen4", "sonnet")
-        );
-        let old = Config::parse("[auto]\nfloor = \"sonnet\"\nceiling = \"opus\"").unwrap();
-        assert!(old.auto.ladder.is_empty());
-        assert_eq!(
-            (old.auto.floor.as_str(), old.auto.ceiling.as_str()),
-            ("sonnet", "opus")
-        );
-        assert!(Config::parse("[auto]\nladder = [\"\"]").is_err());
-    }
-
-    #[test]
     fn models_tables_parse_and_are_checked() {
         let c = Config::parse(
             "[models]\ncatalogue_ttl_hours = 3\n[models.q]\nbackend = \"pi\"\nbase_url = \"http://x/v1\"\n\
@@ -892,13 +769,13 @@ mod tests {
     }
 
     #[test]
-    fn the_router_never_runs_on_a_pi_floor() {
+    fn old_sections_are_ignored_and_the_rest_still_applies() {
         let c = Config::parse(
-            "[models.q]\nbackend = \"pi\"\nprovider = \"p\"\n[auto]\nladder = [\"q\", \"haiku\"]",
+            "[auto]\nfloor = \"opus\"\n[flow]\ntier = \"full\"\ntail_lines = 7\n[run]\ntail_lines = 9\n",
         )
         .unwrap();
-        assert_eq!(c.router_model(), "haiku");
-        assert_eq!(Config::default().router_model(), "haiku");
+        assert_eq!(c.run.tail_lines, 9);
+        assert_eq!(c.route, Config::default().route);
     }
 
     #[test]
@@ -925,18 +802,6 @@ mod tests {
         assert_eq!(council.chair.agent, "council-chair");
         assert_eq!(c.model, "auto");
         assert!(!c.show_models());
-        assert_eq!(c.auto, AutoConfig::default());
-        assert_eq!(c.auto.floor_min_review, "light");
-    }
-
-    #[test]
-    fn ui_show_models_and_floor_min_review_parse() {
-        assert!(!Config::default().show_models());
-        let c = Config::parse("[ui]\nshow_models = true\n[auto]\nfloor_min_review = \"none\"\n")
-            .unwrap();
-        assert!(c.show_models());
-        assert_eq!(c.auto.floor_min_review, "none");
-        assert_eq!(c.auto.floor, "haiku", "other keys keep their defaults");
     }
 
     #[test]

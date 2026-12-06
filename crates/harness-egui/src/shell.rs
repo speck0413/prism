@@ -6,14 +6,12 @@
 use crate::app::{App, Drawer, Main, Palette, Ribbon, Stage};
 use crate::commands::{Cmd, Spec};
 use crate::icons::{self, Icon};
-use crate::status;
 use crate::theme::{self, Tokens, Width};
 use crate::widgets::*;
 use egui::{
     Align, Align2, Color32, Context, FontId, Frame, Layout, Margin, Panel, Pos2, Rect, Response,
     RichText, Sense, Stroke, Ui, Vec2,
 };
-use harness_core::board::Status;
 
 fn bar(fill: Color32, margin: Margin) -> Frame {
     Frame::new().fill(fill).inner_margin(margin)
@@ -27,7 +25,6 @@ impl App {
     pub(crate) fn shell(&mut self, ui: &mut Ui, class: Width) {
         let ctx = ui.ctx().clone();
         let t = *theme::current(&ctx);
-        self.ensure_board();
         self.ensure_runs();
         self.ensure_context();
         self.shortcuts(&ctx);
@@ -47,13 +44,6 @@ impl App {
                     .exact_size(theme::COMMAND_ROW)
                     .frame(bar(t.surface_app, Margin::symmetric(8, 0)))
                     .show(ui, |ui| self.command_row(ui, &t, short));
-            }
-            // A tab strip only for opened documents (a task's conversation), never for views.
-            if self.ws.is_some() && !self.open_tabs.is_empty() {
-                Panel::top("main_tabs")
-                    .exact_size(theme::FILE_TABS)
-                    .frame(bar(t.surface_paper, Margin::symmetric(8, 0)))
-                    .show(ui, |ui| self.main_tabs(ui, &t));
             }
             Panel::bottom("status_bar")
                 .exact_size(theme::STATUS_BAR)
@@ -117,9 +107,6 @@ impl App {
                 .frame(bar(t.surface_paper, Margin::symmetric(8, 8)))
                 .show(ui, |ui| self.sidebar(ui, &t));
         }
-        if self.ws.is_some() && self.detail_visible(class) {
-            self.detail_panel(ui, class);
-        }
         let main_fill = t.surface_app;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(main_fill))
@@ -164,7 +151,6 @@ impl App {
             ui.add_space(6.0);
             let tabs: &[(Ribbon, &str)] = &[
                 (Ribbon::Home, "Home"),
-                (Ribbon::Tasks, "Tasks"),
                 (Ribbon::View, "View"),
                 (Ribbon::Settings, "Settings"),
             ];
@@ -182,16 +168,6 @@ impl App {
                         self.show_main(back);
                     }
                 }
-            }
-            if let Some(c) = self.selected_card() {
-                ui.add_space(8.0);
-                let label = format!("Task · #{}", c.id);
-                if ribbon_tab(ui, &label, self.ribbon == Ribbon::Task, true, t).clicked() {
-                    self.ribbon = Ribbon::Task;
-                    self.ribbon_collapsed = false;
-                }
-            } else if self.ribbon == Ribbon::Task {
-                self.ribbon = Ribbon::Home;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -221,24 +197,6 @@ impl App {
                         egui::ThemePreference::Dark
                     };
                     run = Some(Cmd::SetTheme(p));
-                }
-                // The bell: needs-you count.
-                let n = self.needs_you_count();
-                let r =
-                    icons::icon_button_sized(ui, Icon::Bell, "Requests that need you", 18.0, 28.0);
-                if n > 0 {
-                    let c = r.rect.right_top() + egui::vec2(-4.0, 6.0);
-                    ui.painter().circle_filled(c, 7.0, t.error.solid);
-                    ui.painter().text(
-                        c,
-                        Align2::CENTER_CENTER,
-                        n.min(9).to_string(),
-                        FontId::new(10.0, crate::fonts::semibold()),
-                        t.error.on_solid,
-                    );
-                }
-                if r.clicked() {
-                    run = Some(Cmd::Requests);
                 }
                 // Ctrl+K search box.
                 let w = (ui.available_width() - 8.0).clamp(0.0, 300.0);
@@ -633,241 +591,15 @@ impl App {
         }
     }
 
-    // ---- main-area tabs ----
-
-    fn main_tabs(&mut self, ui: &mut Ui, t: &Tokens) {
-        // Only opened documents: the views are switched by the ribbon and Ctrl+1 to 4.
-        let mut tabs: Vec<(Main, String, bool)> = Vec::new();
-        for m in &self.open_tabs {
-            if let Main::Task(id) = m {
-                tabs.push((*m, format!("Task #{id} conversation"), true));
-            }
-        }
-        let mut go: Option<Main> = None;
-        let mut close: Option<Main> = None;
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (m, label, closable) in tabs {
-                let sel = self.main == m;
-                let font = FontId::new(
-                    13.0,
-                    if sel {
-                        crate::fonts::semibold()
-                    } else {
-                        egui::FontFamily::Proportional
-                    },
-                );
-                let g = ui.painter().layout_no_wrap(
-                    label.clone(),
-                    font,
-                    if sel {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    },
-                );
-                let w = g.size().x + 24.0 + if closable { 22.0 } else { 0.0 };
-                let (rect, r) =
-                    ui.allocate_exact_size(egui::vec2(w, theme::FILE_TABS), Sense::click());
-                if sel {
-                    ui.painter().rect_filled(rect, 0, t.surface_app);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(rect.min.x + 6.0, rect.max.y - 2.0),
-                            egui::vec2(rect.width() - 12.0, 2.0),
-                        ),
-                        0,
-                        t.accent_fg,
-                    );
-                } else if r.hovered() {
-                    ui.painter().rect_filled(rect, 0, t.action_hover);
-                }
-                ui.painter().galley(
-                    Pos2::new(rect.min.x + 12.0, rect.center().y - g.size().y / 2.0),
-                    g,
-                    if sel {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    },
-                );
-                let name = format!("{label} tab");
-                r.widget_info(move || {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, sel, name.clone())
-                });
-                if r.clicked() {
-                    go = Some(m);
-                }
-                if closable {
-                    let cr = Rect::from_center_size(
-                        Pos2::new(rect.max.x - 14.0, rect.center().y),
-                        Vec2::splat(18.0),
-                    );
-                    let cid = ui.id().with(("close", label.as_str()));
-                    let cresp = ui.interact(cr, cid, Sense::click());
-                    if cresp.hovered() {
-                        ui.painter().rect_filled(cr, 4, t.action_hover);
-                    }
-                    icons::paint(
-                        ui,
-                        Icon::Close,
-                        Rect::from_center_size(cr.center(), Vec2::splat(14.0)),
-                        t.text_secondary,
-                    );
-                    let cn = format!("Close {label}");
-                    cresp.widget_info(move || {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cn.clone())
-                    });
-                    if cresp.clicked() {
-                        close = Some(m);
-                    }
-                }
-            }
-        });
-        if let Some(m) = close {
-            self.close_main(m);
-        } else if let Some(m) = go {
-            self.show_main(m);
-        }
-    }
-
     // ---- sidebar ----
 
     fn sidebar(&mut self, ui: &mut Ui, t: &Tokens) {
-        let opts = [
-            ("Tasks".to_string(), "Show tasks".to_string()),
-            ("Chats".to_string(), "Show chats".to_string()),
-        ];
-        if let Some(i) = segmented(ui, &opts, usize::from(self.sidebar_chats)) {
-            self.sidebar_chats = i == 1;
-        }
-        ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if self.sidebar_chats {
-                    self.sidebar_chats_list(ui, t);
-                } else {
-                    self.sidebar_tasks(ui, t);
-                }
+                self.sidebar_chats_list(ui, t);
             });
-    }
-
-    fn sidebar_tasks(&mut self, ui: &mut Ui, t: &Tokens) {
-        let Some(board) = self.board.data().cloned() else {
-            return;
-        };
-        if board.cards.is_empty() {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                icons::icon_colored(ui, Icon::Board, 24.0, t.text_secondary);
-                ui.label(
-                    RichText::new("No tasks yet")
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
-                );
-                if button(ui, "Add task…").clicked() {
-                    self.add_task = Some(String::new());
-                }
-            });
-            return;
-        }
-        let titles = status::board_titles(&board);
-        let mut pick: Option<u32> = None;
-        // Needs you first, then blocked, running, queued and done (HS-11).
-        for (col, title) in board
-            .sidebar_order()
-            .into_iter()
-            .map(|i| (&board.columns[i], titles[i].clone()))
-        {
-            let cards: Vec<_> = board.cards.iter().filter(|c| c.state == col.id).collect();
-            if cards.is_empty() {
-                continue;
-            }
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
-            icons::paint(
-                ui,
-                Icon::Flag,
-                Rect::from_center_size(
-                    Pos2::new(rect.min.x + 14.0, rect.center().y),
-                    Vec2::splat(14.0),
-                ),
-                t.text_secondary,
-            );
-            ui.painter().text(
-                Pos2::new(rect.min.x + 28.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                &title,
-                FontId::new(12.0, crate::fonts::semibold()),
-                t.text_secondary,
-            );
-            ui.painter().text(
-                Pos2::new(rect.max.x - 8.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                cards.len().to_string(),
-                FontId::new(12.0, egui::FontFamily::Proportional),
-                t.text_secondary,
-            );
-            for c in cards {
-                let sc = status::card_colors(t, c);
-                let (rect, r) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
-                let sel = self.board.selected == Some(c.id);
-                if sel {
-                    ui.painter().rect_filled(rect, 4, t.action_selected);
-                } else if r.hovered() {
-                    ui.painter().rect_filled(rect, 4, t.action_hover);
-                }
-                icons::paint(
-                    ui,
-                    status::status_icon(c.status, c.waiting_for_human),
-                    Rect::from_center_size(
-                        Pos2::new(rect.min.x + 18.0, rect.center().y),
-                        Vec2::splat(14.0),
-                    ),
-                    sc.fg,
-                );
-                let idg = ui.painter().layout_no_wrap(
-                    format!("#{}", c.id),
-                    FontId::new(13.0, crate::fonts::semibold()),
-                    t.text_primary,
-                );
-                let idw = idg.size().x;
-                ui.painter().galley(
-                    Pos2::new(rect.min.x + 32.0, rect.center().y - idg.size().y / 2.0),
-                    idg,
-                    t.text_primary,
-                );
-                let tx = rect.min.x + 32.0 + idw + 6.0;
-                let clip = Rect::from_min_max(
-                    Pos2::new(tx, rect.min.y),
-                    Pos2::new(rect.max.x - 4.0, rect.max.y),
-                );
-                let tg = ui.painter().layout_no_wrap(
-                    c.title.clone(),
-                    FontId::new(13.0, egui::FontFamily::Proportional),
-                    t.text_primary,
-                );
-                ui.painter().with_clip_rect(clip).galley(
-                    Pos2::new(tx, rect.center().y - tg.size().y / 2.0),
-                    tg,
-                    t.text_primary,
-                );
-                let name = format!("Select task #{}: {}", c.id, c.title);
-                r.widget_info(move || {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, sel, name.clone())
-                });
-                if r.clicked() {
-                    pick = Some(c.id);
-                }
-            }
-        }
-        if let Some(id) = pick {
-            self.select_card(id);
-        }
     }
 
     fn sidebar_chats_list(&mut self, ui: &mut Ui, t: &Tokens) {
@@ -927,50 +659,20 @@ impl App {
     fn header_needed(&self) -> bool {
         self.ws.is_some()
             && self.stage() == Stage::Main
-            && (self.chat.is_busy()
-                || self.needs_you_count() > 0
-                || self.all_done()
-                || self
-                    .board
-                    .data()
-                    .is_some_and(|b| b.cards.iter().any(|c| c.status == Status::InProgress)))
-    }
-
-    /// Every task is done (there is at least one).
-    fn all_done(&self) -> bool {
-        self.board
-            .data()
-            .is_some_and(|b| !b.cards.is_empty() && b.cards.iter().all(|c| c.state == "done"))
+            && (self.chat.is_busy() || self.needs_you_count() > 0)
     }
 
     fn status_header(&mut self, ui: &mut Ui, t: &Tokens) {
         let needs = self.needs_you_count();
-        let (total, done, spent, active) = match self.board.data() {
-            Some(b) => (
-                b.cards.len(),
-                b.cards.iter().filter(|c| c.state == "done").count(),
-                b.cards.iter().map(|c| c.cost_usd).sum::<f64>(),
-                b.cards
-                    .iter()
-                    .find(|c| c.status == Status::InProgress && !c.waiting_for_human)
-                    .cloned(),
-            ),
-            None => (0, 0, 0.0, None),
-        };
         // One source for money: the Runs list, the same data the Runs panel totals.
-        let _ = spent;
         let spent = self.spent();
         let busy = self.chat.is_busy();
-        let finished = self.all_done() && needs == 0 && !busy && active.is_none();
         let (sc, icon, word, sub) = if needs > 0 {
             (
                 t.error,
                 Icon::Person,
                 "Needs you",
-                format!(
-                    "{needs} request{} to review",
-                    if needs == 1 { "" } else { "s" }
-                ),
+                "Claude needs you to sign in".to_string(),
             )
         } else if busy {
             (
@@ -978,20 +680,6 @@ impl App {
                 Icon::Running,
                 "Working",
                 "Claude is answering your message".to_string(),
-            )
-        } else if finished {
-            (
-                t.ok,
-                Icon::CheckCircle,
-                "Finished",
-                format!("All {total} tasks are done"),
-            )
-        } else if let Some(c) = &active {
-            (
-                t.running,
-                Icon::Running,
-                "Working",
-                format!("#{} {} · {}", c.id, c.title, status::card_word(c)),
             )
         } else {
             (t.waiting, Icon::Pause, "Idle", String::new())
@@ -1043,25 +731,6 @@ impl App {
                 }
             });
             ui.add_space(12.0);
-            if total > 0 {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new(format!("{done} of {total} tasks done"))
-                            .size(12.0)
-                            .color(t.text_secondary),
-                    );
-                    let frac = done as f32 / total as f32;
-                    progress_bar(
-                        ui,
-                        frac,
-                        6.0,
-                        t.ok.solid,
-                        160.0f32.min(ui.available_width()),
-                    );
-                });
-            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(12.0);
@@ -1083,28 +752,9 @@ impl App {
                         run = Some(Cmd::Panel(Drawer::Logs));
                         ui.close();
                     }
-                    if menu_item(ui, Some(Icon::Board), "Open the board", true).clicked() {
-                        run = Some(Cmd::ShowBoard);
-                        ui.close();
-                    }
                 });
-                if needs > 0
-                    && primary_button(
-                        ui,
-                        &format!(
-                            "Review {needs} request{}",
-                            if needs == 1 { "" } else { "s" }
-                        ),
-                    )
-                    .clicked()
-                {
-                    run = Some(Cmd::Requests);
-                }
                 if busy && button(ui, "Stop").clicked() {
                     stop = true;
-                }
-                if finished && primary_button(ui, "Add task…").clicked() {
-                    run = Some(Cmd::AddTask);
                 }
             });
         });
@@ -1136,7 +786,6 @@ impl App {
             for (d, label, icon) in [
                 (Drawer::Context, "Context use", Icon::Speed),
                 (Drawer::Logs, "Logs", Icon::Terminal),
-                (Drawer::History, "History", Icon::History),
             ] {
                 let sel = self.drawer == Some(d);
                 let font = FontId::new(
@@ -1192,9 +841,6 @@ impl App {
                     if d == Drawer::Context {
                         self.context.dirty = true;
                     }
-                    if d == Drawer::History {
-                        self.board.detail_dirty = true;
-                    }
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1209,7 +855,6 @@ impl App {
         hairline(ui);
         if refresh {
             self.context.dirty = true;
-            self.board.detail_dirty = true;
         }
         let d = self.drawer;
         let body = ui.available_rect_before_wrap();
@@ -1222,7 +867,6 @@ impl App {
         match d {
             Some(Drawer::Context) => self.context_panel(&mut body_ui),
             Some(Drawer::Logs) => self.logs_panel(&mut body_ui, t),
-            Some(Drawer::History) => self.history_panel(&mut body_ui, t),
             None => {}
         }
         if close {
@@ -1357,14 +1001,6 @@ impl App {
                     tips = true;
                 }
             }
-            let n = self.needs_you_count();
-            if n > 0
-                && bar_item(ui, Icon::Person, &n.to_string(), t.error.fg, t, false)
-                    .on_hover_text("Needs you")
-                    .clicked()
-            {
-                run = Some(Cmd::Requests);
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let logs = self.drawer == Some(Drawer::Logs);
@@ -1394,24 +1030,12 @@ impl App {
                     bar_item(ui, Icon::Memory, &name, t.text_secondary, t, false)
                         .on_hover_text("Model");
                 }
-                // The mode: an icon, the word, and what Auto picked for the last message.
-                // (This row runs right to left, so the parts go in last first.)
-                let text = self.chat.mode_text();
-                let tip = harness_core::words::mode_tip(self.chat.mode, self.chat.last_route);
-                let picked = self
-                    .chat
-                    .last_route
-                    .map(harness_core::words::route)
-                    .unwrap_or(harness_core::words::mode(self.chat.mode));
-                let parts: Vec<&str> = text.split(harness_core::words::MODE_SEP).collect();
-                for (i, part) in parts.iter().enumerate().rev() {
-                    ui.label(RichText::new(*part).size(12.0).color(t.text_secondary))
-                        .on_hover_text(&tip);
-                    if i > 0 {
-                        icons::icon_colored(ui, Icon::ChevronRight, 12.0, t.text_secondary);
-                    }
+                // What the last message was treated as: an icon and the word.
+                if let Some(k) = self.chat.last_route {
+                    let word = harness_core::words::kind(k);
+                    ui.label(RichText::new(word).size(12.0).color(t.text_secondary));
+                    icons::icon_colored(ui, mode_icon(word), 14.0, t.text_secondary);
                 }
-                icons::icon_colored(ui, mode_icon(picked), 14.0, t.text_secondary);
             });
         });
         let r = ui.interact(
@@ -1436,9 +1060,7 @@ impl App {
         let title = match self.main {
             Main::Dashboard => "Dashboard".to_string(),
             Main::Chat => "Chat".into(),
-            Main::Board => "Board".into(),
             Main::Runs => "Runs".into(),
-            Main::Task(id) => format!("Task #{id}"),
             Main::Settings => "Settings".into(),
         };
         Panel::top("phone_bar")
@@ -1460,14 +1082,13 @@ impl App {
             .exact_size(theme::PHONE_BAR_BOTTOM)
             .frame(bar(t.surface_paper, Margin::symmetric(4, 0)))
             .show(ui, |ui| {
-                let items: [(&str, Icon, Option<Main>); 5] = [
+                let items: [(&str, Icon, Option<Main>); 4] = [
                     ("Dashboard", Icon::Dashboard, Some(Main::Dashboard)),
                     ("Chat", Icon::Chat, Some(Main::Chat)),
-                    ("Board", Icon::Board, Some(Main::Board)),
                     ("Runs", Icon::Runs, Some(Main::Runs)),
                     ("More", Icon::MoreHoriz, None),
                 ];
-                ui.columns(5, |cols| {
+                ui.columns(4, |cols| {
                     for (col, (label, icon, main)) in cols.iter_mut().zip(items) {
                         let sel = main == Some(self.main);
                         let (rect, r) = col.allocate_exact_size(
@@ -1560,14 +1181,6 @@ impl App {
             Main::Chat => {
                 self.chat_view(ui, class);
             }
-            Main::Board => {
-                Frame::new()
-                    .inner_margin(Margin::same(if class == Width::Phone { 16 } else { 12 }))
-                    .show(ui, |ui| {
-                        self.banner_ui(ui);
-                        self.board_view(ui, class);
-                    });
-            }
             Main::Runs => {
                 Frame::new()
                     .inner_margin(Margin::symmetric(pad, 12))
@@ -1575,11 +1188,6 @@ impl App {
                         self.banner_ui(ui);
                         self.runs_view(ui, class);
                     });
-            }
-            Main::Task(id) => {
-                Frame::new()
-                    .inner_margin(Margin::symmetric(pad, 12))
-                    .show(ui, |ui| self.task_view(ui, id));
             }
             Main::Settings => {
                 self.settings_view(ui, class);
@@ -1612,46 +1220,6 @@ impl App {
             );
             if out.closed {
                 self.show_hints = false;
-            }
-        }
-        if let Some(title) = self.add_task.clone() {
-            let mut title = title;
-            let mut result: Option<bool> = None;
-            let out = dialog_with(ctx, "add_task_dialog", 420.0, "Add task", |ui, part| {
-                if part == Part::Body {
-                    let r = field(
-                        ui,
-                        "What should be done?",
-                        &mut title,
-                        "For example: A login page",
-                    );
-                    r.request_focus();
-                    if r.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && !title.trim().is_empty()
-                    {
-                        result = Some(true);
-                    }
-                } else {
-                    if primary_button_enabled(ui, "Add task", !title.trim().is_empty()).clicked() {
-                        result = Some(true);
-                    }
-                    if button(ui, "Cancel").clicked() {
-                        result = Some(false);
-                    }
-                }
-            });
-            if out.closed {
-                result = Some(false);
-            }
-            match result {
-                Some(true) => {
-                    self.board.new_title = title;
-                    self.add_task = None;
-                    self.add_task_now();
-                }
-                Some(false) => self.add_task = None,
-                None => self.add_task = Some(title),
             }
         }
         if self.sign_in_visible() {
@@ -1946,7 +1514,6 @@ fn mode_icon(word: &str) -> Icon {
     match word {
         "Chat" => Icon::ChatBubble,
         "Web search" => Icon::Search,
-        "Code" => Icon::Terminal,
         _ => Icon::Lightbulb,
     }
 }

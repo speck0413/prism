@@ -19,21 +19,19 @@ pub enum Item {
     Agents,
     Mcp,
     Extensions,
-    Workflows,
     Memory,
     Design,
     Models,
 }
 
 impl Item {
-    pub const ALL: [Item; 10] = [
+    pub const ALL: [Item; 9] = [
         Item::Config,
         Item::Prompts,
         Item::Skills,
         Item::Agents,
         Item::Mcp,
         Item::Extensions,
-        Item::Workflows,
         Item::Memory,
         Item::Design,
         Item::Models,
@@ -47,7 +45,6 @@ impl Item {
             Item::Agents => "agents",
             Item::Mcp => "mcp",
             Item::Extensions => "extensions",
-            Item::Workflows => "workflows",
             Item::Memory => "memory",
             Item::Design => "design",
             Item::Models => "models",
@@ -81,7 +78,6 @@ impl Item {
             Item::Agents => vec![ws.agents_dir()],
             Item::Mcp => vec![ws.mcp_path()],
             Item::Extensions => vec![ws.extensions_dir()],
-            Item::Workflows => vec![ws.workflows_dir()],
             Item::Memory => vec![ws.memory_path()],
             Item::Design => vec![ws.design_dir()],
             Item::Models => Vec::new(),

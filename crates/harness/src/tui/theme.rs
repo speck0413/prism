@@ -40,7 +40,8 @@ pub enum Tok {
     OnErrorSolid,
     /// `waiting-fg`: grey, queued and idle.
     Waiting,
-    /// `usage-fg`: purple.
+    /// `usage-fg`: purple (part of the design kit's status colours).
+    #[allow(dead_code)]
     Usage,
     /// `ok-fg`: green.
     Ok,
@@ -247,7 +248,6 @@ impl Theme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
     NeedsYou,
-    Done,
     Running,
     Failed,
     Idle,
@@ -257,7 +257,6 @@ impl Look {
     pub fn glyph(self) -> &'static str {
         match self {
             Look::NeedsYou => "!",
-            Look::Done => "✓",
             Look::Running => "◐",
             Look::Failed => "✕",
             Look::Idle => "○",
@@ -267,7 +266,6 @@ impl Look {
     pub fn tok(self) -> Tok {
         match self {
             Look::Running => Tok::Running,
-            Look::Done => Tok::Ok,
             Look::Failed | Look::NeedsYou => Tok::Error,
             Look::Idle => Tok::Waiting,
         }

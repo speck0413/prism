@@ -3,14 +3,11 @@
 
 use crate::commands::{render_event, summary, workspace};
 use anyhow::{bail, Context, Result};
-use harness_core::api::PlanInput;
-use harness_core::auto;
 use harness_core::backend;
 use harness_core::detached::{self, EventLog, Paths, State, Status, Tail};
-use harness_core::modes::{self, Kind, Mode, Profile, Route, SendOpts};
+use harness_core::modes::{self, Kind, Profile, SendOpts};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stream::Event;
-use harness_core::stream::PlannedTask;
 use harness_core::workspace::Workspace;
 use harness_core::{context, session};
 use std::ffi::OsString;
@@ -168,31 +165,22 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
-pub fn start(model: Option<&str>, task: Option<u32>, mode: Option<Mode>) -> Result<String> {
-    start_in(&workspace()?, model, task, mode)
+pub fn start(model: Option<&str>) -> Result<String> {
+    start_in(&workspace()?, model, false)
 }
 
-/// [`start`] in a given workspace. With a `mode` the holder routes each message the way a chat
-/// on this machine does (see [`Routed`]).
-pub fn start_in(
-    ws: &Workspace,
-    model: Option<&str>,
-    task: Option<u32>,
-    mode: Option<Mode>,
-) -> Result<String> {
+/// [`start`] in a given workspace. A `routed` holder runs each message on the profile it asks
+/// for (a plain chat turn, or `/web` research), the way a chat on this machine does (see
+/// [`Routed`]).
+pub fn start_in(ws: &Workspace, model: Option<&str>, routed: bool) -> Result<String> {
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = model {
         args.push("--model".into());
         args.push(m.into());
     }
-    if let Some(t) = task {
-        args.push("--task".into());
-        args.push(t.to_string().into());
-    }
-    if let Some(m) = mode {
-        args.push("--mode".into());
-        args.push(m.label().to_ascii_lowercase().into());
+    if routed {
+        args.push("--routed".into());
     }
     spawn_detached(
         &std::env::current_exe()?,
@@ -296,17 +284,13 @@ trait Driver {
     fn control(&mut self, cmd: &str);
 }
 
-/// The holder: owns one live backend session and serves it through the session files. With a
-/// `mode` it routes every message like a chat on this machine does.
-pub fn serve(id: &str, model: Option<String>, task: Option<u32>, mode: Option<Mode>) -> Result<()> {
+/// The holder: owns one live backend session and serves it through the session files. A
+/// `routed` holder runs every message on the profile it asks for.
+pub fn serve(id: &str, model: Option<String>, routed: bool) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
     let log = Arc::new(Mutex::new(EventLog::open(&paths)));
-    let mut initial = State::new(id, model.as_deref().unwrap_or(""));
-    initial.task = task;
-    if let Some(m) = mode {
-        initial.mode = m.label().to_ascii_lowercase();
-    }
+    let initial = State::new(id, model.as_deref().unwrap_or(""));
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     let cx = Ctx {
@@ -316,13 +300,13 @@ pub fn serve(id: &str, model: Option<String>, task: Option<u32>, mode: Option<Mo
         ended: Arc::new(AtomicBool::new(false)),
     };
     let beat = detached::settings(&ws).heartbeat_secs;
-    if let Some(mode) = mode {
+    if routed {
         let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
         return match start {
             Ok(_) => {
                 touch(&state, |s| s.model = model.clone().unwrap_or_default());
                 cx.set_status(Status::Idle);
-                let driver = Routed::new(cx.clone(), ws, mode, model);
+                let driver = Routed::new(cx.clone(), ws, model);
                 hold(&cx, beat, driver)
             }
             Err(e) => fail(&cx, &e),
@@ -460,11 +444,10 @@ struct Live {
     stopping: bool,
 }
 
-/// A holder that does what a chat on this machine does with each message: the mode and the
-/// router decide whether it is a question, a web lookup, a request for the planner or an offer to
-/// make a task; a turn runs on the profile of its kind, restarting the session with `--resume`
+/// A holder that does what a chat on this machine does with each message: a question or a web
+/// lookup (`/web`); a turn runs on the profile of its kind, restarting the session with `--resume`
 /// only when the profile differs. Every wire of it goes through the session's events, so every
-/// viewer sees the route and the planner's result.
+/// viewer sees the route.
 struct Routed {
     cx: Ctx,
     live: Arc<Mutex<Live>>,
@@ -472,8 +455,7 @@ struct Routed {
 }
 
 impl Routed {
-    fn new(cx: Ctx, ws: Workspace, mode: Mode, model: Option<String>) -> Self {
-        let auto_model = model.is_none();
+    fn new(cx: Ctx, ws: Workspace, model: Option<String>) -> Self {
         let live = Arc::new(Mutex::new(Live {
             model_override: model,
             ..Live::default()
@@ -483,8 +465,6 @@ impl Routed {
             cx: cx.clone(),
             ws,
             live: live.clone(),
-            mode,
-            auto_model,
         };
         std::thread::spawn(move || {
             let mut w = worker;
@@ -538,19 +518,10 @@ struct Worker {
     cx: Ctx,
     ws: Workspace,
     live: Arc<Mutex<Live>>,
-    mode: Mode,
-    /// The router picks the model while the config says `auto` and nothing was pinned.
-    auto_model: bool,
 }
 
 impl Worker {
     fn handle(&mut self, text: &str, _cid: Option<String>, opts: SendOpts) {
-        if let Some(m) = opts.mode {
-            if m != self.mode {
-                self.mode = m;
-            }
-            touch(&self.cx.state, |s| s.mode = m.label().to_ascii_lowercase());
-        }
         {
             let mut l = self.live.lock().unwrap();
             for m in &opts.mcp {
@@ -563,66 +534,16 @@ impl Worker {
             Ok(s) => s,
             Err(e) => return self.say_error(&format!("{e:#}")),
         };
-        let route = self.route(&setup, text, &opts);
+        let kind = if opts.web {
+            Kind::Research
+        } else {
+            opts.profile.unwrap_or(Kind::Ask)
+        };
         self.cx.emit(&Event::Routed {
-            route: route.wire().to_string(),
-            text: if route == Route::Suggest {
-                text.to_string()
-            } else {
-                String::new()
-            },
+            route: kind.word().to_string(),
         });
-        match route {
-            Route::Chat(kind) => self.deliver(&setup, text, kind),
-            Route::Plan => {
-                let tier = (!opts.tier.is_empty()).then_some(opts.tier.as_str());
-                let r =
-                    harness_core::api::plan(&self.ws, &PlanInput::Request(text.to_string()), tier);
-                self.cx.emit(&match r {
-                    Ok(o) => Event::Planned {
-                        added: o
-                            .added
-                            .into_iter()
-                            .map(|t| PlannedTask {
-                                id: t.id,
-                                title: t.title,
-                            })
-                            .collect(),
-                        error: None,
-                    },
-                    Err(e) => Event::Planned {
-                        added: Vec::new(),
-                        error: Some(format!("{e:#}")),
-                    },
-                });
-                self.idle_if_quiet();
-            }
-            Route::Suggest => self.idle_if_quiet(),
-        }
-        self.save_mode();
-    }
-
-    fn route(&mut self, setup: &Setup, text: &str, opts: &SendOpts) -> Route {
-        if let Some(k) = opts.profile {
-            return Route::Chat(k);
-        }
-        if !modes::needs_router(self.mode, opts.web) {
-            return modes::decide(self.mode, None, opts.web);
-        }
-        // A message sent mid-turn joins the turn, on the profile it has.
-        {
-            let l = self.live.lock().unwrap();
-            if l.control.as_ref().is_some_and(|c| c.is_busy()) {
-                return Route::Chat(l.profile.as_ref().map_or(Kind::Ask, |p| p.kind));
-            }
-        }
-        let decision = auto::route_message(&self.ws, setup, text, setup.config.show_models());
-        if self.auto_model && auto::is_auto(&setup.config.model) {
-            let mut l = self.live.lock().unwrap();
-            let family = auto::keep_higher(setup, l.model_override.as_deref(), &decision.family);
-            l.model_override = Some(family);
-        }
-        modes::decide(self.mode, Some(decision.kind), false)
+        self.deliver(&setup, text, kind);
+        self.save_profile();
     }
 
     fn say_error(&self, message: &str) {
@@ -645,13 +566,12 @@ impl Worker {
         }
     }
 
-    fn save_mode(&self) {
+    fn save_profile(&self) {
         let l = self.live.lock().unwrap();
         modes::save(
             &self.ws,
             &l.sid,
             &modes::Saved {
-                mode: self.mode,
                 profile: l.profile.as_ref().map(|p| p.kind),
             },
         );

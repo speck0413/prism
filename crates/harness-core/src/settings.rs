@@ -1,5 +1,5 @@
 //! The workspace's settings as the Settings views show and change them: `harness.toml` as
-//! structured data and the lists of MCP servers, subagents, skills, extensions, workflows, models
+//! structured data and the lists of MCP servers, subagents, skills, extensions, models
 //! and memory. The same functions answer a folder here and the rpc methods `settings.*` of a
 //! folder on another computer, so both front ends have one code path for both.
 
@@ -64,16 +64,10 @@ pub struct Settings {
     pub config: Value,
     pub show_models: bool,
     pub model: String,
-    /// `[flow] tier`.
-    pub flow_tier: String,
-    /// `[auto] planner`: the family `model = "auto"` falls back to.
-    #[serde(default)]
-    pub auto_planner: String,
     pub mcp: Vec<Named>,
     pub agents: Vec<AgentRow>,
     pub skills: Vec<Named>,
     pub extensions: Vec<ExtRow>,
-    pub workflows: Vec<Named>,
     pub memory: Vec<String>,
     pub models: Vec<ModelRow>,
     #[serde(default)]
@@ -118,14 +112,7 @@ impl Safety {
 }
 
 /// The list sections `add` and `remove` take.
-pub const SECTIONS: [&str; 6] = [
-    "mcp",
-    "agents",
-    "skills",
-    "extensions",
-    "workflows",
-    "memory",
-];
+pub const SECTIONS: [&str; 5] = ["mcp", "agents", "skills", "extensions", "memory"];
 
 /// Read everything the Settings views show.
 pub fn read(ws: &Workspace) -> Result<Settings> {
@@ -139,8 +126,6 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
         config: structured,
         show_models: config.show_models(),
         model: config.model.clone(),
-        flow_tier: crate::planner::tier(&config, None),
-        auto_planner: config.auto.planner.clone(),
         safety: Safety::of(&config),
         ..Settings::default()
     };
@@ -184,10 +169,6 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
                 hash,
             }
         })
-        .collect();
-    s.workflows = edit::list_workflows(ws)
-        .into_iter()
-        .map(|(name, detail)| Named { name, detail })
         .collect();
     s.memory = memory::read(ws)?.lines().map(String::from).collect();
     match model_rows(ws, &config) {
@@ -242,14 +223,6 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 if on { "shown" } else { "hidden" }
             ))
         }
-        "flow.tier" => {
-            let t = text(value)?;
-            edit::set_flow_tier(ws, &t)?;
-            Ok(format!(
-                "New tasks use the {} workflow.",
-                crate::words::workflow(&t)
-            ))
-        }
         "sandbox" => {
             let on = value
                 .as_bool()
@@ -280,7 +253,7 @@ pub fn add(ws: &Workspace, section: &str, text: &str) -> Result<String> {
     if text.is_empty() {
         bail!("there is nothing to add");
     }
-    // `NAME | description | extra`: an agent's model, or the workflow a new one is copied from.
+    // `NAME | description | extra`: an agent's model.
     let mut fields = text.splitn(3, '|').map(str::trim);
     let name = fields.next().unwrap_or("");
     let desc = fields.next().unwrap_or("");
@@ -310,10 +283,6 @@ pub fn add(ws: &Workspace, section: &str, text: &str) -> Result<String> {
         "skills" => skills::new_skill(ws, name, desc).map(|_| added(name)),
         "extensions" => crate::ext::new_extension(ws, name)
             .map(|_| format!("Added {name}. It is not trusted yet: read it, then trust it.")),
-        "workflows" if !extra.is_empty() => {
-            edit::copy_workflow(ws, extra, name).map(|_| added(name))
-        }
-        "workflows" => edit::new_workflow(ws, name, desc).map(|_| added(name)),
         "memory" => memory::add(ws, text).map(|_| "Remembered.".to_string()),
         other => bail!("{other:?} is not a list"),
     }
@@ -326,7 +295,6 @@ pub fn remove(ws: &Workspace, section: &str, key: &str) -> Result<String> {
         "agents" => edit::remove_agent(ws, key)?,
         "skills" => edit::remove_skill(ws, key)?,
         "extensions" => edit::remove_extension(ws, key)?,
-        "workflows" => edit::remove_workflow(ws, key)?,
         "memory" => {
             memory::forget(ws, key.parse::<usize>()?)?;
         }

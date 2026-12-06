@@ -143,11 +143,6 @@ impl App {
         );
         ui.add_space(4.0);
         let today = harness_core::engine::now_iso()[..10].to_string();
-        let titles: std::collections::HashMap<u32, String> = self
-            .board
-            .data()
-            .map(|b| b.cards.iter().map(|c| (c.id, c.title.clone())).collect())
-            .unwrap_or_default();
         let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
         let show_models = self.show_models;
         if class == Width::Phone {
@@ -265,13 +260,7 @@ impl App {
                         .task
                         .as_deref()
                         .and_then(|s| s.parse::<u32>().ok())
-                        .map_or_else(
-                            || "–".to_string(),
-                            |id| match titles.get(&id) {
-                                Some(title) => format!("#{id} {title}"),
-                                None => format!("#{id}"),
-                            },
-                        );
+                        .map_or_else(|| "–".to_string(), |id| format!("#{id}"));
                     let mut cells: Vec<String> = vec![when(&r.ts, &today), task, step_of(r)];
                     if show_models {
                         cells.push(r.model.clone());
@@ -323,15 +312,7 @@ impl App {
 }
 
 fn step_of(r: &DispatchRecord) -> String {
-    r.state
-        .as_deref()
-        .map(|s| harness_core::words::step(s).to_string())
-        .or_else(|| {
-            r.agent
-                .as_deref()
-                .map(|a| harness_core::words::actor(a).to_string())
-        })
-        .unwrap_or_else(|| "Chat".into())
+    r.agent.clone().unwrap_or_else(|| "Chat".into())
 }
 
 fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {

@@ -2,7 +2,6 @@
 //! commands, Ctrl+K searches all of them, and the mouse clicks both.
 
 use super::app::{Cmd, Panel, Ribbon, Section, View};
-use super::board::Act;
 
 pub struct CmdDef {
     pub cmd: Cmd,
@@ -27,43 +26,8 @@ const fn d(cmd: Cmd, ribbon: Ribbon, group: u8, label: &'static str, key: &'stat
 pub const CMDS: &[CmdDef] = &[
     d(Cmd::Go(View::Dashboard), Ribbon::Home, 0, "Dashboard", "F1"),
     d(Cmd::Go(View::Chat), Ribbon::Home, 0, "Chat", "F2"),
-    d(Cmd::Go(View::Board), Ribbon::Home, 0, "Board", "F3"),
-    d(Cmd::Go(View::Runs), Ribbon::Home, 0, "Runs", "F4"),
+    d(Cmd::Go(View::Runs), Ribbon::Home, 0, "Runs", "F3"),
     d(Cmd::ReloadAll, Ribbon::Home, 1, "Reload everything", ""),
-    d(Cmd::AddTask, Ribbon::Tasks, 0, "Add task…", ""),
-    d(Cmd::Task(Act::RunNow), Ribbon::Tasks, 0, "Run now", ""),
-    d(Cmd::Task(Act::Retry), Ribbon::Tasks, 0, "Retry", ""),
-    d(
-        Cmd::Review,
-        Ribbon::Tasks,
-        1,
-        "Review what is waiting",
-        "F9",
-    ),
-    d(Cmd::MakeTask, Ribbon::Tasks, 3, "Make this a task", ""),
-    d(Cmd::Task(Act::Approve), Ribbon::Tasks, 1, "Approve", ""),
-    d(Cmd::Task(Act::Reject), Ribbon::Tasks, 1, "Reject…", ""),
-    d(
-        Cmd::Task(Act::Feedback),
-        Ribbon::Tasks,
-        2,
-        "Give feedback…",
-        "",
-    ),
-    d(
-        Cmd::Task(Act::History),
-        Ribbon::Tasks,
-        2,
-        "Status and history",
-        "",
-    ),
-    d(
-        Cmd::Task(Act::Conversation),
-        Ribbon::Tasks,
-        2,
-        "View conversation",
-        "",
-    ),
     d(
         Cmd::ShowPanel(Panel::Context),
         Ribbon::View,
@@ -73,20 +37,12 @@ pub const CMDS: &[CmdDef] = &[
     ),
     d(Cmd::ShowPanel(Panel::Logs), Ribbon::View, 0, "Logs", "F7"),
     d(
-        Cmd::ShowPanel(Panel::History),
-        Ribbon::View,
-        0,
-        "History",
-        "F8",
-    ),
-    d(
         Cmd::TogglePanel,
         Ribbon::View,
         0,
         "Show or hide panel",
         "F12",
     ),
-    d(Cmd::ToggleSidebar, Ribbon::View, 1, "Sidebar", "Ctrl+B"),
     d(
         Cmd::ToggleTheme,
         Ribbon::View,
@@ -95,14 +51,6 @@ pub const CMDS: &[CmdDef] = &[
         "Ctrl+T",
     ),
     d(Cmd::ToggleDetails, Ribbon::View, 2, "Details", "Ctrl+D"),
-    d(Cmd::CycleMode, Ribbon::View, 3, "Next chat mode", "Alt+M"),
-    d(
-        Cmd::CycleTier,
-        Ribbon::View,
-        3,
-        "Workflow for the next Code request",
-        "Alt+W",
-    ),
     d(Cmd::ToggleModels, Ribbon::View, 2, "Show model choices", ""),
     d(
         Cmd::Section(Section::Memory),
@@ -137,13 +85,6 @@ pub const CMDS: &[CmdDef] = &[
         Ribbon::Settings,
         0,
         "Extensions",
-        "",
-    ),
-    d(
-        Cmd::Section(Section::Workflows),
-        Ribbon::Settings,
-        0,
-        "Workflows",
         "",
     ),
     d(

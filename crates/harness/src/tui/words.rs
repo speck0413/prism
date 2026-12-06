@@ -1,43 +1,4 @@
-//! Plain words for what the screen shows: step names, thread entry kinds, task references and
-//! times. Internal ids (`0001`, `human_note`, `redteam`) never reach the screen.
-
-use harness_core::thread::Kind;
-use harness_core::words;
-
-/// A workflow state or column as a person says it ("To do", "Writing tests", "Approve").
-pub fn plain_state(state: &str) -> String {
-    let word = words::step(state).to_string();
-    let mut c = word.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => word,
-    }
-}
-
-/// `#1` for a task id.
-pub fn task_ref(id: u32) -> String {
-    format!("#{id}")
-}
-
-/// `#1` for the id text of a dispatch record (`0001`), `-` when it is not a task number.
-pub fn task_ref_text(text: &str) -> String {
-    text.trim().parse::<u32>().map_or("-".into(), task_ref)
-}
-
-pub fn kind_word(k: Kind) -> &'static str {
-    let id = match k {
-        Kind::AttemptStarted => "attempt_started",
-        Kind::Signal => "signal",
-        Kind::Check => "check",
-        Kind::Transition => "transition",
-        Kind::HumanNote => "human_note",
-        Kind::Handoff => "handoff",
-        Kind::Guard => "guard",
-        Kind::Error => "error",
-        Kind::Compaction => "compaction",
-    };
-    words::event(id)
-}
+//! Plain words for what the screen shows: numbers, money and times.
 
 /// Thousands separators: `194000` is `194,000`.
 pub fn thousands(n: u64) -> String {
@@ -50,15 +11,6 @@ pub fn thousands(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-/// `no tool calls`, `1 tool call`, `3 tool calls`.
-pub fn count(n: usize, one: &str, many: &str) -> String {
-    match n {
-        0 => format!("no {many}"),
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    }
 }
 
 /// A cost for people: `$0.01`.
@@ -140,22 +92,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn states_are_plain_words() {
-        assert_eq!(plain_state("todo"), "To do");
-        assert_eq!(plain_state("red"), "Writing tests");
-        assert_eq!(plain_state("redteam"), "Reviewing");
-        assert_eq!(plain_state("approve"), "Waiting for you");
+    fn numbers_and_times_are_plain_words() {
         assert_eq!(thousands(194_000), "194,000");
         assert_eq!(thousands(999), "999");
         assert_eq!(took(400), "1s");
         assert_eq!(took(125_000), "2m 5s");
         assert_eq!(clock_iso("nope"), "-");
-        assert_eq!(count(0, "tool call", "tool calls"), "no tool calls");
-        assert_eq!(count(1, "tool call", "tool calls"), "1 tool call");
-        assert_eq!(count(2, "tool call", "tool calls"), "2 tool calls");
-        assert_eq!(task_ref(1), "#1");
-        assert_eq!(task_ref_text("0007"), "#7");
-        assert_eq!(task_ref_text("x"), "-");
     }
 
     #[test]

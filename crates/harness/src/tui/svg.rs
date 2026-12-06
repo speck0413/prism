@@ -9,10 +9,6 @@ const CW: f32 = 8.4;
 const CH: f32 = 18.0;
 const BG: &str = "#14161a";
 const FG: &str = "#e6e9ef";
-/// The terminal background and text of the light screenshots (PRISM's surface-app and text).
-const LIGHT_BG: &str = "#f3f4f7";
-const LIGHT_FG: &str = "#1b1f27";
-
 fn hex(c: Color, default: &str) -> String {
     match c {
         Color::Reset => default.into(),
@@ -173,17 +169,6 @@ pub fn dir() -> PathBuf {
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tui-shots"),
         PathBuf::from,
     )
-}
-
-/// Write `buf` as `<dir>/<name>.svg` on the light terminal background.
-pub fn write_light(name: &str, buf: &Buffer) {
-    let dir = dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join(format!("{name}.svg")),
-        render_on(buf, LIGHT_BG, LIGHT_FG),
-    )
-    .unwrap();
 }
 
 /// Write `buf` as `<dir>/<name>.svg`.

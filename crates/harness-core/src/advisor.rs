@@ -56,15 +56,12 @@ pub fn advise(
     let transcripts = read_transcripts(ws, config, &sessions);
     let mut out = Vec::new();
     expensive_for_tiny_turns(config, models, &records, &mut out);
-    repeated_retries(ws, config, models, &records, &mut out);
-    escalations(config, &records, &mut out);
     skills_never_loaded(ws, a, &records, &mut out);
     skills_without_follow_up(a, &transcripts, &mut out);
     size_limits(ws, config, &mut out);
     mcp_unused(ws, a, &transcripts, &mut out);
     oversized_output(ws, a, &transcripts, &mut out);
     should_delegate(ws, a, &transcripts, &mut out);
-    unlisted_loads(ws, a, &mut out);
     cli_drift(a, &mut out);
     Ok(out)
 }
@@ -135,87 +132,6 @@ fn expensive_for_tiny_turns(
     }
 }
 
-fn repeated_retries(
-    ws: &Workspace,
-    config: &Config,
-    models: &Models,
-    records: &[DispatchRecord],
-    out: &mut Vec<Hint>,
-) {
-    let Some(provider) = records.last().and_then(|r| provider_of(config, r)) else {
-        return;
-    };
-    let Some(cheapest) = models.cheapest_available(provider).map(|m| m.id.clone()) else {
-        return;
-    };
-    let Ok(tasks) = crate::tasks::list(ws) else {
-        return;
-    };
-    for task in tasks.iter().filter(|t| t.state == crate::tasks::BLOCKED) {
-        let Ok(wf) = crate::workflow::load_lenient(ws, &task.workflow) else {
-            continue;
-        };
-        let id = format!("{:04}", task.id);
-        for st in &wf.states {
-            let runs: Vec<&DispatchRecord> = records
-                .iter()
-                .filter(|r| r.task.as_deref() == Some(&id) && r.state.as_deref() == Some(&st.id))
-                .collect();
-            let all_cheapest = !runs.is_empty() && runs.iter().all(|r| r.model == cheapest);
-            if runs.len() as u32 >= st.max_attempts && all_cheapest {
-                out.push(hint(
-                    "repeated-retries",
-                    agent_target(&st.agent),
-                    format!(
-                        "task {id} state {} used {} attempts on {cheapest}, the cheapest model, \
-                         and ended blocked; try a stronger model for this role",
-                        st.id,
-                        runs.len()
-                    ),
-                ));
-            }
-        }
-    }
-}
-
-/// Per role: the tasks it ran in, the tasks it was escalated in, and the model it escalated to.
-type RoleTasks<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>, Option<String>);
-
-/// A role that auto mode escalated in many of its tasks should start on a higher model.
-fn escalations(config: &Config, records: &[DispatchRecord], out: &mut Vec<Hint>) {
-    let a = &config.advisor;
-    let mut roles: BTreeMap<String, RoleTasks> = BTreeMap::new();
-    for r in records {
-        let (Some(agent), Some(task)) = (&r.agent, r.task.as_deref()) else {
-            continue;
-        };
-        let e = roles.entry(agent.clone()).or_default();
-        e.0.insert(task);
-        if r.escalated_from.is_some() {
-            e.1.insert(task);
-            e.2.get_or_insert_with(|| {
-                catalogue::family_of(&r.model).unwrap_or_else(|| r.model.clone())
-            });
-        }
-    }
-    for (agent, (all, esc, higher)) in roles {
-        let (n, m) = (esc.len(), all.len());
-        let (Some(higher), true) = (higher, n >= a.escalation_min_tasks.max(1)) else {
-            continue;
-        };
-        if n as f64 / m as f64 >= a.escalation_ratio {
-            out.push(hint(
-                "escalation",
-                agent_target(&Some(agent.clone())),
-                format!(
-                    "role {agent} escalated in {n} of {m} tasks: consider starting it on {higher}"
-                ),
-            ));
-        }
-    }
-}
-
-/// Session ids, oldest first, keeping the last `n`.
 fn recent_sessions(records: &[DispatchRecord], n: usize) -> Vec<(String, String)> {
     let mut seen = BTreeSet::new();
     let mut v: Vec<(String, String)> = Vec::new();
@@ -261,38 +177,6 @@ fn skills_never_loaded(
                     "skill {} was never loaded in the last {} sessions; its manifest line is paid \
                      on every call; remove it or sharpen its description",
                     s.name, a.skill_sessions
-                ),
-            ));
-        }
-    }
-}
-
-/// A task whose agent loaded skills or servers outside the task's `skills:`/`mcp:` lists.
-fn unlisted_loads(ws: &Workspace, a: &AdvisorConfig, out: &mut Vec<Hint>) {
-    let mut by_task: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for v in std::fs::read_to_string(ws.context_log_path())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["unlisted"] == true)
-    {
-        if let (Some(task), Some(item)) = (v["task"].as_str(), v["item"].as_str()) {
-            by_task
-                .entry(task.to_string())
-                .or_default()
-                .insert(item.to_string());
-        }
-    }
-    for (task, items) in by_task {
-        if items.len() >= a.unlisted_load_min.max(1) {
-            let names: Vec<&str> = items.iter().map(String::as_str).collect();
-            out.push(hint(
-                "task-under-scoped",
-                format!(".harness/tasks/{task}-*.md (skills, mcp)"),
-                format!(
-                    "task {task} loaded {} unlisted items ({}): the planner under-scoped it",
-                    items.len(),
-                    names.join(", ")
                 ),
             ));
         }

@@ -2,10 +2,9 @@
 // globals __config_json and __root are provided by Rust. Everything here is plain ES5-style JS.
 (function () {
   var cfg = JSON.parse(__config_json);
-  var EVENTS = ["before_turn", "event", "after_turn", "pre_tool", "transition"];
-  var RESERVED = ["agent", "command", "human"];
+  var EVENTS = ["before_turn", "event", "after_turn", "pre_tool"];
   var NAME = /^[A-Za-z0-9_-]+$/;
-  var tools = [], commands = [], steps = [], statuses = [], handlers = {};
+  var tools = [], commands = [], statuses = [], handlers = {};
   EVENTS.forEach(function (e) { handlers[e] = []; });
 
   function msg(e) { return e && e.message ? String(e.message) : String(e); }
@@ -53,12 +52,6 @@
       fn(d.run, "command run");
       commands.push({ name: n, description: String(d.description || ""), run: d.run, ext: ext, ctx: ctx });
     };
-    h.step = function (d) {
-      var k = name(d, "step", steps, "kind");
-      if (RESERVED.indexOf(k) >= 0) throw new Error("step kind " + k + " is built in");
-      fn(d.run, "step run");
-      steps.push({ kind: k, run: d.run, ext: ext, ctx: ctx });
-    };
     h.status = function (f) { statuses.push({ fn: fn(f, "status handler"), ext: ext, ctx: ctx }); };
     h.on = function (ev, f) {
       if (!handlers[ev]) throw new Error("unknown event " + ev + "; use one of " + EVENTS.join(", "));
@@ -68,7 +61,7 @@
   };
 
   globalThis.__rollback = function (ext) {
-    [tools, commands, steps, statuses].forEach(function (l) {
+    [tools, commands, statuses].forEach(function (l) {
       for (var i = l.length - 1; i >= 0; i--) if (l[i].ext === ext) l.splice(i, 1);
     });
     EVENTS.forEach(function (e) {
@@ -82,7 +75,6 @@
     return JSON.stringify({
       tools: tools.map(function (t) { return { name: t.name, description: t.description, schema: t.schema, ext: t.ext }; }),
       commands: commands.map(function (c) { return { name: c.name, description: c.description, ext: c.ext }; }),
-      steps: steps.map(function (s) { return { kind: s.kind, ext: s.ext }; }),
       status: statuses.map(function (s) { return s.ext; }),
       on: on
     });
@@ -110,9 +102,6 @@
       case "event": case "after_turn":
         each(handlers[kind], function (x) { settle(x.fn(arg)); });
         break;
-      case "transition":
-        each(handlers.transition, function (x) { settle(x.fn(arg[0], arg[1], arg[2])); });
-        break;
       case "pre_tool":
         out = { allow: true };
         for (var i = 0; i < handlers.pre_tool.length && out.allow; i++) {
@@ -129,7 +118,6 @@
         break;
       case "tool": { var t = find(tools, "name", arg.name); globalThis.__at = t.ext; out = text(t.run(arg.args || {}, t.ctx)); break; }
       case "command": { var c = find(commands, "name", arg.name); globalThis.__at = c.ext; out = text(c.run(arg.args || "", c.ctx)); break; }
-      case "step": { var s = find(steps, "kind", arg.kind); globalThis.__at = s.ext; out = text(s.run(arg.task, s.ctx)); break; }
       case "status":
         out = [];
         each(statuses, function (x) {

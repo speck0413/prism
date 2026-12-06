@@ -6,16 +6,11 @@
 //! while it is down fail at once with [`api::LinkDown`]; attached chat sessions keep what the
 //! person sent and attach again from the last event they saw, so nothing is lost or repeated.
 
-use crate::api::{
-    self, bad_reply, Action, Attached, CheckLog, LinkDown, LinkState, Outcome, PlanInput,
-    PlanOutcome, SessionRow, TaskRef,
-};
-use crate::board::Board;
+use crate::api::{self, bad_reply, Attached, LinkDown, LinkState, SessionRow};
 use crate::breakdown::Breakdown;
 use crate::client::{
     self, AutoTransport, CallError, Client, HelloOptions, Msg, OpenError, Transport,
 };
-use crate::conversation::Turn;
 use crate::dashboard::Summary;
 use crate::engine::DispatchRecord;
 use crate::events::WsEvent;
@@ -23,7 +18,6 @@ use crate::rpc::{ErrorKind, Hello};
 use crate::session::{self, Cmd};
 use crate::settings::{ContextItem, ReloadReport, Settings};
 use crate::stream::Event;
-use crate::thread;
 use anyhow::{anyhow, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -419,19 +413,6 @@ impl api::Workspace for RemoteWorkspace {
         self.shared.path.clone()
     }
 
-    fn board(&self) -> Result<Board> {
-        self.shared.rpc_as("board", json!({}), "")
-    }
-
-    fn thread(&self, id: u32) -> Result<Vec<thread::Entry>> {
-        self.shared.rpc_as("thread", json!({ "id": id }), "entries")
-    }
-
-    fn conversation(&self, id: u32) -> Result<Vec<Turn>> {
-        self.shared
-            .rpc_as("conversation", json!({ "id": id }), "turns")
-    }
-
     fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>> {
         self.shared
             .rpc_as("runs", json!({ "since": since }), "records")
@@ -440,26 +421,6 @@ impl api::Workspace for RemoteWorkspace {
     fn context(&self, session: Option<&str>, probe: bool) -> Result<Breakdown> {
         self.shared
             .rpc_as("context", json!({ "session": session, "probe": probe }), "")
-    }
-
-    fn workflow_names(&self) -> Result<Vec<String>> {
-        self.shared.rpc_as("workflows", json!({}), "names")
-    }
-
-    fn add_task(&self, title: &str, workflow: &str) -> Result<TaskRef> {
-        self.shared.rpc_as(
-            "tasks.add",
-            json!({ "title": title, "workflow": workflow }),
-            "",
-        )
-    }
-
-    fn act(&self, action: &Action) -> Result<Outcome> {
-        self.shared.rpc_as(action.method(), action.params(), "")
-    }
-
-    fn check_log(&self, id: u32) -> Result<Option<CheckLog>> {
-        self.shared.rpc_as("check_log", json!({ "id": id }), "log")
     }
 
     fn status(&self) -> Result<Summary> {
@@ -478,20 +439,6 @@ impl api::Workspace for RemoteWorkspace {
 
     fn sessions(&self) -> Result<Vec<SessionRow>> {
         self.shared.rpc_as("sessions", json!({}), "sessions")
-    }
-
-    fn plan(&self, input: &PlanInput, tier: Option<&str>) -> Result<PlanOutcome> {
-        let mut params = json!({ "tier": tier });
-        match input {
-            PlanInput::Request(r) => params["request"] = json!(r),
-            PlanInput::Chat(turns) => {
-                params["turns"] = turns
-                    .iter()
-                    .map(|(user, text)| json!({ "user": user, "text": text }))
-                    .collect();
-            }
-        }
-        self.shared.rpc_as("plan", params, "")
     }
 
     fn settings(&self) -> Result<Settings> {
@@ -542,7 +489,7 @@ impl api::Workspace for RemoteWorkspace {
     fn prepare_reload(&self) {
         // The host takes its snapshot of everything when it first reloads anything; a cheap item
         // does that, so a later reload says what changed since now.
-        let _ = self.shared.rpc("reload", json!({ "items": ["workflows"] }));
+        let _ = self.shared.rpc("reload", json!({ "items": ["agents"] }));
     }
 
     fn context_items(&self) -> Result<Vec<ContextItem>> {
@@ -556,19 +503,17 @@ impl api::Workspace for RemoteWorkspace {
 
     fn attach_active(&self) -> Result<Option<Attached>> {
         let rows = self.sessions()?;
-        Ok(rows.iter().find(|r| r.is_active()).map(|r| {
-            let mut a = self.attach(&r.id, r.model.clone(), 0);
-            a.mode = crate::modes::Mode::parse(&r.mode);
-            a
-        }))
+        Ok(rows
+            .iter()
+            .find(|r| r.is_active())
+            .map(|r| self.attach(&r.id, r.model.clone(), 0)))
     }
 
     fn chat(&self, model: Option<&str>) -> Result<Attached> {
         if let Some(a) = self.attach_active()? {
             return Ok(a);
         }
-        // The host routes this session's messages by the mode each one carries.
-        let mut params = json!({ "mode": crate::modes::Mode::default() });
+        let mut params = json!({ "routed": true });
         if let Some(m) = model {
             params["model"] = json!(m);
         }
@@ -649,7 +594,6 @@ impl RemoteWorkspace {
             control,
             events,
             model,
-            mode: None,
         }
     }
 }

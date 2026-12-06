@@ -1,4 +1,4 @@
-//! The Setup view: MCP servers, subagents, skills, extensions (with trust), workflows, models
+//! The Setup view: MCP servers, subagents, skills, extensions (with trust), models
 //! (latest or pinned) and memory, each a list with add and remove, plus reload of everything.
 
 use super::app::{App, Section};
@@ -9,7 +9,6 @@ use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::api;
 use harness_core::reload::Item;
 use harness_core::settings::Settings;
-use harness_core::words as plain;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -17,13 +16,12 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 /// The order of the ribbon and of the desktop app: Memory first.
-const SECTIONS: [(Section, &str); 8] = [
+const SECTIONS: [(Section, &str); 7] = [
     (Section::Memory, "Memory"),
     (Section::Mcp, "MCP servers"),
     (Section::Agents, "Subagents"),
     (Section::Skills, "Skills"),
     (Section::Extensions, "Extensions"),
-    (Section::Workflows, "Workflows"),
     (Section::Models, "Models"),
     (Section::Options, "Options"),
 ];
@@ -149,11 +147,6 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                     "show_models",
                 ),
                 row(
-                    &format!("Workflow: {}", plain::workflow(&st.flow_tier)),
-                    plain::workflow_hint(&st.flow_tier).to_string(),
-                    "flow.tier",
-                ),
-                row(
                     &format!(
                         "Sandbox commands (recommended): {}",
                         if st.safety.sandbox { "on" } else { "off" }
@@ -165,13 +158,13 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                 ),
             ];
             if st.show_models {
-                let auto = harness_core::auto::is_auto(&st.model);
+                let auto = st.model == "auto";
                 v.push(row(
                     &format!("Model: {}", if auto { "Auto" } else { &st.model }),
                     if auto {
-                        "The router picks a model for each message.".to_string()
+                        "Auto uses the small model of [route].".to_string()
                     } else {
-                        "One model for every message. Enter switches to Auto.".to_string()
+                        "One model for every call. Enter switches to Auto.".to_string()
                     },
                     "model",
                 ));
@@ -214,11 +207,6 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                 row(&e.file, detail, &stem)
             })
             .collect(),
-        Section::Workflows => st
-            .workflows
-            .iter()
-            .map(|w| row(&w.name, w.detail.clone(), &w.name))
-            .collect(),
         Section::Models => st
             .models
             .iter()
@@ -251,7 +239,6 @@ fn section_name(s: Section) -> &'static str {
         Section::Agents => "agents",
         Section::Skills => "skills",
         Section::Extensions => "extensions",
-        Section::Workflows => "workflows",
         Section::Memory => "memory",
         Section::Models => "models",
         Section::Options => "options",
@@ -265,7 +252,6 @@ fn add_hint(s: Section) -> Option<&'static str> {
         Section::Agents => "Add subagent: NAME | description",
         Section::Skills => "Add skill: NAME | description",
         Section::Extensions => "Add extension: NAME (it stays untrusted until you press t)",
-        Section::Workflows => "Add workflow: NAME | description",
         Section::Memory => "Remember: a one-line fact",
         Section::Models | Section::Options => return None,
     })
@@ -322,7 +308,6 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') if s.section == Section::Options => {
                 match s.selected().map(|r| r.key.clone()).as_deref() {
                     Some("theme") => self.run_cmd(super::app::Cmd::ToggleTheme),
-                    Some("flow.tier") => self.setup_cycle_tier(),
                     Some("sandbox") => self.setup_toggle_sandbox(),
                     Some("model") => self.setup_toggle_model_auto(),
                     _ => self.setup_toggle_models(),
@@ -370,21 +355,18 @@ impl App {
         }
     }
 
-    /// Workflow: Auto, Quick, Standard, Full, and round again.
-    fn setup_cycle_tier(&mut self) {
-        let next = plain::next_workflow(&self.flow_tier());
-        self.setup_set("flow.tier", next.into());
-    }
-
-    /// Model: Auto, or the one named in the config; Auto goes back to the router's own default.
+    /// Model: Auto (the small model of `[route]`), or the one named in the config.
     fn setup_toggle_model_auto(&mut self) {
         let Some(st) = self.setup.settings.clone() else {
             return;
         };
-        let next = if harness_core::auto::is_auto(&st.model) {
-            st.auto_planner
+        let next = if st.model == "auto" {
+            st.config["route"]["small"]
+                .as_str()
+                .unwrap_or("haiku")
+                .to_string()
         } else {
-            harness_core::auto::AUTO.to_string()
+            "auto".to_string()
         };
         self.setup_set("model", next.into());
     }
@@ -395,14 +377,6 @@ impl App {
             self.setup.show_models()
         } else {
             self.rl.setup.config.show_models()
-        }
-    }
-
-    /// The configured workflow tier of the workspace on screen.
-    pub(super) fn flow_tier(&self) -> String {
-        match (&self.setup.settings, self.api.is_remote()) {
-            (Some(s), true) => s.flow_tier.clone(),
-            _ => harness_core::planner::tier(&self.rl.setup.config, None),
         }
     }
 

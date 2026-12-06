@@ -10,13 +10,6 @@ crates/harness/src/tui/ :: *
 crates/harness-core/src/canary.rs :: Hard mode: the rules
 crates/harness-core/src/canary.rs :: Every reply starts with
 
-# Words a person reads in either front end (the chat's mode control and the planner's outcome);
-# the model never sees them.
-crates/harness-core/src/words.rs :: This looks like a change
-crates/harness-core/src/words.rs :: Auto picks Chat
-crates/harness-core/src/words.rs :: Chat answers questions
-crates/harness-core/src/words.rs :: Code turns each message
-crates/harness-core/src/words.rs :: Claude couldn't turn this
 
 # What a person reads when opening a workspace on another computer fails (the connect dialogs).
 crates/harness-core/src/remote.rs :: Harness on
@@ -29,5 +22,3 @@ crates/harness-core/src/settings.rs :: Added {name}. It is not trusted yet
 # What a person reads in `harness doctor` when the sandbox cannot run.
 crates/harness-core/src/sandbox.rs :: *
 
-# The one-line hints of the run-scope workflows in the Settings row; a person reads them.
-crates/harness-core/src/words.rs :: One session: one agent

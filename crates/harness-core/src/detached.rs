@@ -59,16 +59,9 @@ pub struct State {
     pub started: u64,
     pub updated: u64,
     pub heartbeat: u64,
-    /// The task this session works on (`session start --task`), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task: Option<u32>,
     /// How many attached viewers (rpc `session.attach` streams) look at the session now.
     #[serde(default)]
     pub viewers: u32,
-    /// The chat mode (`auto`, `chat`, `code`) of a session that routes its messages; empty for
-    /// one that does not.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mode: String,
 }
 
 impl State {
@@ -83,9 +76,7 @@ impl State {
             started: t,
             updated: t,
             heartbeat: t,
-            task: None,
             viewers: 0,
-            mode: String::new(),
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.

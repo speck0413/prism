@@ -85,7 +85,7 @@ enum Command {
     Doctor,
     /// Print what a role may run without asking: its tools and allow and deny rules (calls nothing)
     Tools {
-        /// An agent file's name, e.g. implementer; leave out for a call without a role
+        /// An agent file's name, e.g. run; leave out for a call without a role
         role: Option<String>,
     },
     /// Send one prompt to Claude and stream the answer
@@ -181,12 +181,6 @@ enum Command {
     /// Manage skills in .harness/skills
     #[command(subcommand)]
     Skill(SkillCommand),
-    /// Manage tasks in .harness/tasks
-    #[command(subcommand)]
-    Task(TaskCommand),
-    /// Run tasks through their workflow
-    #[command(subcommand)]
-    Flow(FlowCommand),
     /// Manage JavaScript extensions in .harness/extensions
     #[command(subcommand)]
     Ext(ExtCommand),
@@ -195,28 +189,11 @@ enum Command {
     /// Entry points Claude Code calls (not for hand use)
     #[command(subcommand)]
     Hook(HookCommand),
-    /// The kanban board: a column per workflow state, a card per task
-    Board {
-        /// One JSON document per snapshot
-        #[arg(long)]
-        json: bool,
-        /// Print a new snapshot on every change
-        #[arg(long)]
-        watch: bool,
-    },
     /// Every known workspace, local and remote, one line each: needs you first
     Dashboard {
         /// One JSON array of summaries
         #[arg(long)]
         json: bool,
-    },
-    /// Have the planner agent split a request into tasks
-    Plan {
-        request: String,
-        /// Force every task's workflow tier instead of letting the planner choose
-        /// (default: `[flow] tier` of harness.toml, itself `auto`)
-        #[arg(long, value_parser = ["auto", "quick", "standard", "full", "single"])]
-        flow: Option<String>,
     },
     /// Lint CSS, HTML and scripts against the UI guide's machine-checkable rules (UI-10, 11, 15, 17, 36, 72, 81)
     UiCheck {
@@ -286,7 +263,7 @@ enum Command {
         /// The session to show (default: the latest)
         #[arg(long)]
         session: Option<String>,
-        /// Measure the overhead of this call profile: ask, research or build (default: the one the session last used)
+        /// Measure the overhead of this call profile: ask or research (default: the one the session last used)
         #[arg(long, value_parser = parse_profile)]
         profile: Option<harness_core::modes::Kind>,
         /// Print JSON (stable keys) instead of text
@@ -315,13 +292,6 @@ enum SessionCommand {
     Start {
         #[arg(long)]
         model: Option<String>,
-        /// The task this session works on: its owner notes go to this session
-        #[arg(long)]
-        task: Option<String>,
-        /// Route each message like a chat does (auto, chat or code); the mode each message
-        /// carries wins
-        #[arg(long, hide = true)]
-        mode: Option<String>,
     },
     /// The holder itself (started by `session start`, not by hand)
     #[command(hide = true)]
@@ -329,10 +299,9 @@ enum SessionCommand {
         id: String,
         #[arg(long)]
         model: Option<String>,
+        /// Run each message on the profile it asks for (a chat turn, or `/web` research)
         #[arg(long)]
-        task: Option<u32>,
-        #[arg(long, hide = true)]
-        mode: Option<String>,
+        routed: bool,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -371,7 +340,7 @@ enum RemoteCommand {
     },
     /// Reattach to a session (default: the most recent one still running), replaying what was missed
     Attach { target: String, id: Option<String> },
-    /// Run a harness command detached on HOST:PATH: remote run HOST:PATH -- flow run --all
+    /// Run a harness command detached on HOST:PATH: remote run HOST:PATH -- run "your request"
     Run {
         target: String,
         #[arg(last = true, required = true)]
@@ -481,98 +450,6 @@ enum AgentCommand {
 }
 
 #[derive(Subcommand)]
-enum TaskCommand {
-    /// Add a task in state todo
-    Add {
-        title: String,
-        #[arg(long, default_value = "")]
-        body: String,
-        #[arg(long, default_value = "standard")]
-        workflow: String,
-        /// The slice of work this task belongs to (the default review group)
-        #[arg(long)]
-        milestone: Option<String>,
-        /// Tasks with the same name are reviewed together
-        #[arg(long)]
-        review_group: Option<String>,
-        /// none, light or full (default light)
-        #[arg(long)]
-        review: Option<String>,
-        /// The task changes something a user sees: it gets the UI card and the ui check
-        #[arg(long)]
-        ui: bool,
-        /// Model family for auto mode (haiku, sonnet, ...); used by roles whose model is `auto`
-        #[arg(long)]
-        model: Option<String>,
-        /// Tools the task needs, comma-separated (within the role's; fewest wins)
-        #[arg(long, value_delimiter = ',')]
-        tools: Vec<String>,
-        /// Skills inlined into the task's prompt, comma-separated
-        #[arg(long, value_delimiter = ',')]
-        skills: Vec<String>,
-        /// MCP servers attached from the start of the call, comma-separated
-        #[arg(long, value_delimiter = ',')]
-        mcp: Vec<String>,
-    },
-    /// List tasks
-    List {
-        #[arg(long)]
-        state: Option<String>,
-    },
-    /// Print a task file
-    Show { id: String },
-    /// Move a task to a state
-    Move {
-        id: String,
-        state: String,
-        #[arg(long, default_value = "")]
-        note: String,
-    },
-    /// Mark a task done
-    Done {
-        id: String,
-        #[arg(long, default_value = "")]
-        note: String,
-    },
-    /// Delete a task
-    Rm { id: String },
-    /// Print a task's thread (checks, signals, transitions, owner notes)
-    Thread {
-        id: String,
-        /// Keep printing new entries
-        #[arg(long)]
-        follow: bool,
-        /// Raw JSON lines
-        #[arg(long)]
-        json: bool,
-    },
-    /// Add an owner note to a task: sent to a session working on it, else put in its next dispatch
-    Note { id: String, text: String },
-    /// Approve a task waiting in a human state
-    Approve {
-        id: String,
-        #[arg(long, default_value = "")]
-        note: String,
-    },
-    /// Send a task waiting in a human state back
-    Reject {
-        id: String,
-        #[arg(long)]
-        note: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum FlowCommand {
-    /// Run one task, or every unfinished task with --all
-    Run {
-        id: Option<String>,
-        #[arg(long, conflicts_with = "id")]
-        all: bool,
-    },
-}
-
-#[derive(Subcommand)]
 enum SkillCommand {
     /// Write a stub skill
     New {
@@ -641,32 +518,11 @@ fn main() -> Result<()> {
             }
         }
         Some(Command::Session(c)) => match c {
-            SessionCommand::Start { model, task, mode } => {
-                let task = task
-                    .as_deref()
-                    .map(harness_core::tasks::parse_id)
-                    .transpose()?;
-                let mode = mode
-                    .as_deref()
-                    .map(|m| {
-                        harness_core::modes::Mode::parse(m)
-                            .ok_or_else(|| anyhow::anyhow!("--mode is auto, chat or code"))
-                    })
-                    .transpose()?;
-                println!("{}", sessions::start(model.as_deref(), task, mode)?);
+            SessionCommand::Start { model } => {
+                println!("{}", sessions::start(model.as_deref())?);
                 Ok(())
             }
-            SessionCommand::Serve {
-                id,
-                model,
-                task,
-                mode,
-            } => sessions::serve(
-                &id,
-                model,
-                task,
-                mode.as_deref().and_then(harness_core::modes::Mode::parse),
-            ),
+            SessionCommand::Serve { id, model, routed } => sessions::serve(&id, model, routed),
             SessionCommand::List => sessions::list(),
             SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
             SessionCommand::Stop { id } => sessions::stop(&id),
@@ -763,48 +619,7 @@ fn main() -> Result<()> {
             SkillCommand::New { name, description } => commands::skill_new(&name, &description),
             SkillCommand::List => commands::skill_list(),
         },
-        Some(Command::Task(c)) => match c {
-            TaskCommand::Add {
-                title,
-                body,
-                workflow,
-                milestone,
-                review_group,
-                review,
-                ui,
-                model,
-                tools,
-                skills,
-                mcp,
-            } => commands::task_add(
-                &title,
-                &body,
-                &workflow,
-                harness_core::tasks::Extras {
-                    milestone,
-                    review_group,
-                    review,
-                    ui,
-                    model,
-                    tools,
-                    skills,
-                    mcp,
-                },
-            ),
-            TaskCommand::List { state } => commands::task_list(state.as_deref()),
-            TaskCommand::Show { id } => commands::task_show(&id),
-            TaskCommand::Move { id, state, note } => commands::task_move(&id, &state, &note),
-            TaskCommand::Done { id, note } => commands::task_move(&id, "done", &note),
-            TaskCommand::Rm { id } => commands::task_rm(&id),
-            TaskCommand::Thread { id, follow, json } => commands::task_thread(&id, follow, json),
-            TaskCommand::Note { id, text } => commands::task_note(&id, &text),
-            TaskCommand::Approve { id, note } => commands::task_approve(&id, &note),
-            TaskCommand::Reject { id, note } => commands::task_reject(&id, &note),
-        },
-        Some(Command::Flow(FlowCommand::Run { id, all })) => commands::flow_run(id.as_deref(), all),
-        Some(Command::Board { json, watch }) => commands::board_show(json, watch),
         Some(Command::Dashboard { json }) => commands::dashboard(json),
-        Some(Command::Plan { request, flow }) => commands::plan(&request, flow.as_deref()),
         Some(Command::UiCheck {
             paths,
             theme,
@@ -834,7 +649,7 @@ impl From<By> for harness_core::stats::GroupBy {
     }
 }
 
-/// `ask`, `research` or `build` for `harness context --profile`.
+/// `ask` or `research` for `harness context --profile`.
 fn parse_profile(word: &str) -> Result<harness_core::modes::Kind, String> {
-    harness_core::modes::Kind::parse(word).ok_or_else(|| "use ask, research or build".to_string())
+    harness_core::modes::Kind::parse(word).ok_or_else(|| "use ask or research".to_string())
 }

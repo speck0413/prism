@@ -75,12 +75,6 @@ impl Workspace {
     pub fn brief_path(&self) -> PathBuf {
         self.dir().join("brief.md")
     }
-    pub fn tasks_dir(&self) -> PathBuf {
-        self.dir().join("tasks")
-    }
-    pub fn workflows_dir(&self) -> PathBuf {
-        self.dir().join("workflows")
-    }
     pub fn retros_dir(&self) -> PathBuf {
         self.dir().join("retros")
     }

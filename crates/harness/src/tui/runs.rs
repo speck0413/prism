@@ -3,7 +3,7 @@
 use super::app::App;
 use super::theme::Tok;
 use super::widgets::trunc;
-use super::words::{plain_state, task_ref_text, thousands};
+use super::words::thousands;
 use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::api;
 use harness_core::engine::DispatchRecord;
@@ -95,11 +95,10 @@ impl App {
         .split(area);
 
         // The plain columns; Agent, Model, Tokens and Marks only with Details.
-        let mut heads = vec!["Time", "Task", "Step", "Took", "Cost"];
+        let mut heads = vec!["Time", "Result", "Took", "Cost"];
         let mut widths = vec![
             Constraint::Length(7),
-            Constraint::Length(6),
-            Constraint::Length(24),
+            Constraint::Length(10),
             Constraint::Length(9),
             Constraint::Length(8),
         ];
@@ -111,8 +110,8 @@ impl App {
                 Constraint::Min(8),
             ]);
             if show_models {
-                heads.insert(5, "Model");
-                widths.insert(5, Constraint::Length(25));
+                heads.insert(4, "Model");
+                widths.insert(4, Constraint::Length(25));
             }
         }
         let header = Row::new(heads).style(th.dim());
@@ -124,15 +123,9 @@ impl App {
             .map(|x| {
                 let failed = x.is_error || x.guard_tripped.is_some();
                 let style = if failed { th.fg(Tok::Error) } else { th.text() };
-                let step = x.state.as_deref().map_or("-".into(), plain_state);
                 let mut cells = vec![
                     super::words::clock_iso(&x.ts),
-                    x.task.as_deref().map_or("-".into(), task_ref_text),
-                    if failed {
-                        format!("{step} · Failed")
-                    } else {
-                        step
-                    },
+                    if failed { "Failed" } else { "Done" }.to_string(),
                     super::words::took(x.duration_ms),
                     super::words::money(x.cost_usd),
                 ];
@@ -140,11 +133,7 @@ impl App {
                     if show_models {
                         cells.push(trunc(&x.model, 24));
                     }
-                    cells.push(
-                        x.agent
-                            .as_deref()
-                            .map_or("-".into(), |a| harness_core::words::actor(a).to_string()),
-                    );
+                    cells.push(x.agent.as_deref().unwrap_or("-").to_string());
                     cells.push(format!(
                         "{}/{}",
                         thousands(x.input_tokens + x.cache_read_tokens + x.cache_creation_tokens),

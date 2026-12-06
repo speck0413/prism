@@ -23,60 +23,17 @@ use std::collections::BTreeMap;
 /// The built-in templates: `(name, text)`; `name` is the path under `.harness/prompts/` without
 /// `.md`.
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("router", include_str!("defaults/prompts/router.md")),
     (
         "mode-research",
         include_str!("defaults/prompts/mode-research.md"),
     ),
-    (
-        "chat-handoff",
-        include_str!("defaults/prompts/chat-handoff.md"),
-    ),
-    (
-        "flow-rubric",
-        include_str!("defaults/prompts/flow-rubric.md"),
-    ),
     ("messages", include_str!("defaults/prompts/messages.md")),
     ("ui-check", include_str!("defaults/prompts/ui-check.md")),
-    ("state", include_str!("defaults/prompts/state.md")),
-    ("task", include_str!("defaults/prompts/task.md")),
-    (
-        "review-group",
-        include_str!("defaults/prompts/review-group.md"),
-    ),
-    (
-        "review-task",
-        include_str!("defaults/prompts/review-task.md"),
-    ),
     ("dispatch", include_str!("defaults/prompts/dispatch.md")),
-    (
-        "orchestrate",
-        include_str!("defaults/prompts/orchestrate.md"),
-    ),
-    (
-        "orchestrate-task",
-        include_str!("defaults/prompts/orchestrate-task.md"),
-    ),
-    (
-        "thread-hint",
-        include_str!("defaults/prompts/thread-hint.md"),
-    ),
-    (
-        "owner-feedback",
-        include_str!("defaults/prompts/owner-feedback.md"),
-    ),
-    (
-        "check-failed",
-        include_str!("defaults/prompts/check-failed.md"),
-    ),
     ("repin", include_str!("defaults/prompts/repin.md")),
     (
         "run-handoff",
         include_str!("defaults/prompts/run-handoff.md"),
-    ),
-    (
-        "frozen-tests",
-        include_str!("defaults/prompts/frozen-tests.md"),
     ),
     (
         "mcp-continue",
@@ -101,14 +58,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     (
         "council-table",
         include_str!("defaults/prompts/council-table.md"),
-    ),
-    (
-        "plan-request",
-        include_str!("defaults/prompts/plan-request.md"),
-    ),
-    (
-        "router-request",
-        include_str!("defaults/prompts/router-request.md"),
     ),
     ("flows/new", include_str!("defaults/prompts/flows/new.md")),
     (
@@ -409,15 +358,12 @@ mod tests {
     fn a_workspace_file_wins_and_keeps_the_defaults_settings() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
-        assert_eq!(
-            text(Some(&ws), "owner-feedback", &[("text", "x")]),
-            "Owner feedback: x"
-        );
+        assert_eq!(text(Some(&ws), "dispatch", &[("prompt", "x")]), "x");
         let dir = ws.dir().join("prompts");
         std::fs::create_dir_all(dir.join("canary")).unwrap();
-        std::fs::write(dir.join("owner-feedback.md"), "The owner says: {{text}}\n").unwrap();
+        std::fs::write(dir.join("dispatch.md"), "The owner says: {{prompt}}\n").unwrap();
         assert_eq!(
-            text(Some(&ws), "owner-feedback", &[("text", "x")]),
+            text(Some(&ws), "dispatch", &[("prompt", "x")]),
             "The owner says: x"
         );
         std::fs::write(
@@ -485,9 +431,7 @@ mod tests {
         for (name, _) in DEFAULTS {
             let base = name.rsplit('/').next().unwrap();
             // The prompts the harness writes for its own files are read by other paths.
-            if matches!(*name, "messages" | "ui-check" | "router" | "flow-rubric")
-                || name.starts_with("company/")
-            {
+            if matches!(*name, "messages" | "ui-check") || name.starts_with("company/") {
                 continue;
             }
             assert!(
@@ -512,29 +456,8 @@ mod tests {
     #[test]
     fn the_default_templates_end_exactly_as_the_old_prompts_did() {
         let t = |name: &str, vars: &[(&str, &str)]| text(None, name, vars);
-        assert_eq!(t("state", &[("task_block", "T")]), "T\n");
-        assert_eq!(
-            t(
-                "state",
-                &[("task_block", "T"), ("check", "c"), ("feedback", "f")]
-            ),
-            "T\nCheck: c\n\nFeedback from the last attempt:\nf\n"
-        );
-        assert_eq!(
-            t(
-                "dispatch",
-                &[("role", "R"), ("prompt", "P"), ("thread_hint", "H")]
-            ),
-            "R\n\nP\n\nH\n"
-        );
+        assert_eq!(t("dispatch", &[("role", "R"), ("prompt", "P")]), "R\n\nP");
         assert_eq!(t("dispatch", &[("prompt", "P")]), "P");
-        assert_eq!(
-            t(
-                "dispatch",
-                &[("prompt", "P"), ("skills", "S"), ("owner_notes", "O")]
-            ),
-            "P\n\nS\n\nO"
-        );
         assert_eq!(
             t("council-member", &[("evidence", "E")]),
             "Evidence file: E\n"
@@ -546,23 +469,6 @@ mod tests {
             ),
             "Evidence file: E\n\nR1\n\nR2\n"
         );
-        assert_eq!(t("plan-request", &[("request", "r")]), "Request: r\n");
-        assert_eq!(
-            t("plan-request", &[("request", "r"), ("flow", "quick")]),
-            "Request: r\nUse --workflow quick for every task.\n"
-        );
-        assert_eq!(
-            t(
-                "task",
-                &[
-                    ("id", "0001"),
-                    ("title", "A"),
-                    ("body", ""),
-                    ("state", "red")
-                ]
-            ),
-            "Task 0001: A\n\n\nState: red"
-        );
     }
 
     #[test]
@@ -571,7 +477,7 @@ mod tests {
         let ws = Workspace::at(tmp.path());
         let first = write_defaults(&ws).unwrap();
         assert_eq!(first.len(), DEFAULTS.len());
-        let path = ws.dir().join("prompts/state.md");
+        let path = ws.dir().join("prompts/dispatch.md");
         std::fs::write(&path, "mine").unwrap();
         assert!(write_defaults(&ws).unwrap().is_empty());
         assert_eq!(crate::text::read(&path).unwrap(), "mine");

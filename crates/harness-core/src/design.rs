@@ -113,23 +113,7 @@ pub fn set_ui(ws: &Workspace, kind: &str) -> Result<String> {
     Ok(old)
 }
 
-/// Record a change of `[design] ui` in the thread of task `id`.
-pub fn record_change(ws: &Workspace, id: u32, from: &str, to: &str, source: &str) {
-    crate::thread::record(
-        ws,
-        id,
-        crate::thread::Kind::Handoff,
-        "harness",
-        &crate::templates::message(
-            Some(ws),
-            "design_ui_set",
-            &[("from", from), ("to", to), ("source", source)],
-        ),
-        serde_json::json!({ "design_ui": to, "from": from, "source": source }),
-    );
-}
-
-/// At plan time: while `[design] ui` is `none` (or empty), look again. Writes what it finds and
+/// While `[design] ui` is `none` (or empty), look again. Writes what it finds and
 /// returns `(from, to)` when the value changed.
 pub fn redetect(ws: &Workspace, request: &str) -> Result<Option<(String, String)>> {
     let cur = crate::config::Config::load(ws)?.design.ui;

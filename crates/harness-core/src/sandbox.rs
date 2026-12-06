@@ -1097,8 +1097,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_gate_cannot_write_outside_the_workspace_but_can_inside() {
-        use crate::flow::{check_ok, run_check, CheckResult};
-        use crate::workflow::Expect;
+        use crate::gate::{run_check, CheckResult};
         use std::time::Duration;
         if !judge_gates(&SandboxConfig::default(), &probe()).eq(&GateMode::Bwrap) {
             eprintln!("skipped: bwrap cannot run on this machine");
@@ -1120,7 +1119,7 @@ mod tests {
         let run = |cmd: &str| run_check(&ws, &cfg, cmd, &log, t).unwrap();
         let inside = run("echo x > inside.txt && echo y > \"$TMPDIR/t.txt\"");
         assert!(
-            check_ok(Expect::Pass, inside),
+            inside == CheckResult::Exit(0),
             "{inside:?}: {}",
             std::fs::read_to_string(&log).unwrap()
         );
@@ -1133,7 +1132,7 @@ mod tests {
         assert!(!outside.join("evil.txt").exists());
         // no network: not even resolving a name or connecting out
         let net = run("(exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null");
-        assert!(!check_ok(Expect::Pass, net));
+        assert!(net != CheckResult::Exit(0));
     }
 
     /// Ctrl+C: the stop path signals every tracked group; a sandboxed gate (bwrap and its
@@ -1141,7 +1140,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_sandboxed_gate_that_sleeps_is_killed_by_the_stop_path() {
-        use crate::flow::{run_check, CheckResult};
+        use crate::gate::{run_check, CheckResult};
         use std::time::{Duration, Instant};
         if !judge_gates(&SandboxConfig::default(), &probe()).eq(&GateMode::Bwrap) {
             eprintln!("skipped: bwrap cannot run on this machine");

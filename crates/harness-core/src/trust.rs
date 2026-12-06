@@ -90,10 +90,9 @@ pub fn sha256(data: &[u8]) -> String {
 }
 
 /// Where the files of the trust boundary are, relative to `.harness/`.
-const GATE_PATHS: [&str; 6] = [
+const GATE_PATHS: [&str; 5] = [
     "harness.toml",
     "mcp.json",
-    "workflows",
     "agents",
     "prompts",
     "extensions",
@@ -326,12 +325,12 @@ mod tests {
     fn gates_notice_changed_added_and_removed_files() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
-        std::fs::create_dir_all(ws.workflows_dir()).unwrap();
+        std::fs::create_dir_all(ws.agents_dir()).unwrap();
         std::fs::write(ws.config_path(), "a").unwrap();
-        std::fs::write(ws.workflows_dir().join("w.toml"), "x").unwrap();
-        std::fs::create_dir_all(ws.tasks_dir()).unwrap();
+        std::fs::write(ws.agents_dir().join("w.md"), "x").unwrap();
+        std::fs::create_dir_all(ws.runs_dir()).unwrap();
         let g = Gates::take(&ws);
-        std::fs::write(ws.tasks_dir().join("0001.md"), "tasks are not gates").unwrap();
+        std::fs::write(ws.runs_dir().join("0001.md"), "runs are not gates").unwrap();
         assert!(g.verify(&ws).is_ok());
         std::fs::write(ws.config_path(), "b").unwrap();
         std::fs::write(ws.dir().join("mcp.json"), "{}").unwrap();
@@ -340,7 +339,7 @@ mod tests {
             err.contains("harness.toml") && err.contains("mcp.json"),
             "{err}"
         );
-        std::fs::remove_file(ws.workflows_dir().join("w.toml")).unwrap();
-        assert!(g.changed(&ws).contains(&"workflows/w.toml".to_string()));
+        std::fs::remove_file(ws.agents_dir().join("w.md")).unwrap();
+        assert!(g.changed(&ws).contains(&"agents/w.md".to_string()));
     }
 }

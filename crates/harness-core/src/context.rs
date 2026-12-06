@@ -305,14 +305,7 @@ pub fn section_inlining(ws: &Workspace, inline_max_chars: usize) -> Result<Strin
 
 /// What `harness ctx list` prints: the manifest (items kept out of the prompt's inline part).
 pub fn manifest(ws: &Workspace, config: &Config) -> Result<String> {
-    let mut all = entries(ws)?;
-    // A task's thread is offered only while the task is being dispatched.
-    for id in crate::thread::dispatching_now(ws) {
-        all.push(Entry::plain(
-            format!("thread:{id:04}"),
-            msg(ws, "ctx_thread_desc", &[("id", &format!("{id:04}"))]),
-        ));
-    }
+    let all = entries(ws)?;
     let lines = manifest_lines(&all, config.context.inline_max_chars);
     Ok(if lines.is_empty() {
         lines
@@ -357,17 +350,6 @@ pub fn load(ws: &Workspace, name: &str) -> Result<String> {
             .map(|s| crate::text::read(&s.path))
             .transpose()?,
         "design" => design(ws, rest).ok(),
-        "rubric" if rest == "flow" => Some(crate::templates::raw(Some(ws), "flow-rubric")),
-        "thread" => {
-            let id = crate::tasks::parse_id(rest)?;
-            crate::tasks::get(ws, id)?;
-            let entries = crate::thread::read(ws, id);
-            Some(if entries.is_empty() {
-                msg(ws, "ctx_thread_empty", &[])
-            } else {
-                crate::thread::render(&entries)
-            })
-        }
         _ => None,
     };
     match text {

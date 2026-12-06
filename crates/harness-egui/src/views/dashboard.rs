@@ -19,17 +19,15 @@ pub(crate) enum Filter {
     Failed,
     Running,
     Idle,
-    Done,
 }
 
 impl Filter {
-    const ALL: [Filter; 6] = [
+    const ALL: [Filter; 5] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
         Filter::Idle,
-        Filter::Done,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -38,7 +36,6 @@ impl Filter {
             Filter::Failed => "Failed",
             Filter::Running => "Running",
             Filter::Idle => "Idle",
-            Filter::Done => "Done",
         }
     }
     fn matches(self, s: &Summary) -> bool {
@@ -48,7 +45,6 @@ impl Filter {
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
             Filter::Idle => matches!(s.state, State::Idle | State::Unknown),
-            Filter::Done => s.state == State::Done,
         }
     }
 }
@@ -584,14 +580,8 @@ fn workspace_card(
     );
     y += 22.0;
     // Now line.
-    let now_text = match (&s.task, s.state) {
-        (Some(task), _) => format!(
-            "#{} {} · {}",
-            task.id,
-            task.title,
-            harness_core::words::step(&task.step).to_lowercase()
-        ),
-        (None, State::Unknown | State::NeedsYou) if s.detail.is_some() => {
+    let now_text = match s.state {
+        State::Unknown | State::NeedsYou if s.detail.is_some() => {
             crate::fmt::clip(s.detail.as_deref().unwrap_or(""), 80)
         }
         _ => "Nothing running".to_string(),
@@ -607,29 +597,6 @@ fn workspace_card(
     let nh = ng.size().y;
     ui.painter().galley(Pos2::new(left, y), ng, t.text_primary);
     y += 38.0f32.max(nh) + 2.0;
-    // Progress.
-    let prog = format!("{} of {} tasks done", s.tasks_done, s.tasks_total);
-    ui.painter().text(
-        Pos2::new(left, y),
-        Align2::LEFT_TOP,
-        prog,
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        t.text_secondary,
-    );
-    y += 17.0;
-    let frac = if s.tasks_total > 0 {
-        s.tasks_done as f32 / s.tasks_total as f32
-    } else {
-        0.0
-    };
-    bar_at(
-        ui,
-        Rect::from_min_size(Pos2::new(left, y), egui::vec2(right - left, 6.0)),
-        frac,
-        edge,
-        t,
-    );
-    y += 14.0;
     // Context, only once it has been measured.
     if let Some(p) = s.context_pct {
         ui.painter().text(

@@ -7,7 +7,7 @@ use crate::agents;
 use crate::config::Config;
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
-use crate::flow::{self, parse_signal, CheckResult, Signal};
+use crate::gate::{self as flow, parse_signal, CheckResult, Signal};
 use crate::ready;
 use crate::route::{self, Facts, Rung};
 use crate::runstate::{RunLock, RunState};
@@ -223,14 +223,14 @@ pub fn run(
             return Ok(Outcome::Done);
         };
         let logp = crate::sandbox::ensure_tmp(ws).join("gate.log");
-        let timeout = Duration::from_secs(cfg.flow.default_check_timeout_secs);
+        let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
         let result = flow::run_check(ws, &cfg.sandbox, cmd, &logp, timeout)?;
         if matches!(result, CheckResult::Exit(0)) {
             return Ok(Outcome::Done);
         }
         let tail = std::fs::read_to_string(&logp).unwrap_or_default();
         let lines: Vec<&str> = tail.lines().collect();
-        let tail = lines[lines.len().saturating_sub(cfg.flow.tail_lines)..].join("\n");
+        let tail = lines[lines.len().saturating_sub(cfg.run.tail_lines)..].join("\n");
         log(&say(
             "run_check_failed",
             &[("cmd", cmd), ("model", &rung.model)],

@@ -32,20 +32,11 @@ export default function (h) {
     }
   });
 
-  // A task moved between workflow states.
-  h.on("transition", (task, from, to) => {});
-
   // /{{name}} in `harness chat`; the returned text is printed.
   h.command({
     name: "{{name}}",
     description: "Example command",
     run: (args, ctx) => "args: " + args,
-  });
-
-  // A workflow state with `kind = "{{name}}-step"`; return "pass", "fail" or "blocked".
-  h.step({
-    kind: "{{name}}-step",
-    run: (task, ctx) => "pass",
   });
 
   // A status-line segment (empty text hides it).

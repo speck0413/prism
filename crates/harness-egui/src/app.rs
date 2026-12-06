@@ -4,9 +4,7 @@
 use crate::auth::{self, Login};
 use crate::persist::Settings;
 use crate::theme::{self, Look, Width};
-use crate::views::{
-    board::BoardState, chat::ChatState, context::ContextState, runs::RunsState, setup::SetupState,
-};
+use crate::views::{chat::ChatState, context::ContextState, runs::RunsState, setup::SetupState};
 use harness_core::breakdown::Breakdown;
 use harness_core::events::WsEvent;
 use harness_core::workspace::Workspace;
@@ -69,14 +67,9 @@ pub(crate) enum Msg {
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, harness_core::stream::Event),
     ChatEnded(u64),
-    Routed(Result<harness_core::auto::Decision, String>),
-    /// The planner finished: the titles of the tasks it added.
-    Planned(Result<Vec<(u32, String)>, String>),
     Breakdown(Result<Box<Breakdown>, String>),
     Hints(Vec<harness_core::advisor::Hint>),
     Reloaded(Result<harness_core::settings::ReloadReport, String>),
-    /// A background action finished: `Ok` is the toast, `Err` the plain-English problem.
-    Action(Result<String, Problem>),
     Dashboard(Vec<harness_core::dashboard::Summary>),
     /// The Connect dialog's answer: the workspace is open, or why it cannot be.
     Connected(
@@ -120,27 +113,21 @@ impl Bus {
     }
 }
 
-/// A main-area tab. Dashboard, Chat, Board and Runs are always there; a task's conversation and
-/// Settings open as closable tabs.
+/// A main-area tab. Dashboard, Chat and Runs are always there; Settings opens as a closable tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Main {
     Dashboard,
     Chat,
-    Board,
     Runs,
-    Task(u32),
     Settings,
 }
 
-/// The ribbon's tabs (the contextual Task tab is separate).
+/// The ribbon's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ribbon {
     Home,
-    Tasks,
     View,
     Settings,
-    /// The contextual tab of the selected card; it never steals the current tab.
-    Task,
 }
 
 /// The bottom panel's tabs.
@@ -148,7 +135,6 @@ pub(crate) enum Ribbon {
 pub(crate) enum Drawer {
     Context,
     Logs,
-    History,
 }
 
 /// The Ctrl+K command search.
@@ -203,14 +189,6 @@ impl Drop for WsState {
     }
 }
 
-/// What the board last painted for a card (the tests read it; the user sees it).
-#[derive(Clone, Debug, PartialEq)]
-pub struct PaintedCard {
-    pub column: String,
-    pub status_word: String,
-    pub border: egui::Color32,
-}
-
 pub struct App {
     pub(crate) cfg: AppConfig,
     pub(crate) bus: Bus,
@@ -232,10 +210,7 @@ pub struct App {
     pub(crate) ribbon_collapsed: bool,
     pub(crate) drawer: Option<Drawer>,
     pub(crate) palette: Option<Palette>,
-    pub(crate) sidebar_chats: bool,
     pub(crate) dash: crate::views::dashboard::DashState,
-    pub(crate) add_task: Option<String>,
-    pub(crate) requests_open: bool,
     pub(crate) sign_in_open: bool,
     pub(crate) log_times: Vec<String>,
     pub(crate) forget_confirm: Option<String>,
@@ -249,7 +224,6 @@ pub struct App {
     pub(crate) ignore_reload_until: Option<Instant>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
-    pub(crate) board: BoardState,
     pub(crate) runs: RunsState,
     pub(crate) context: ContextState,
     pub(crate) setup: SetupState,
@@ -301,10 +275,7 @@ impl App {
             ribbon_collapsed: false,
             drawer: None,
             palette: None,
-            sidebar_chats: false,
             dash: Default::default(),
-            add_task: None,
-            requests_open: false,
             sign_in_open: false,
             log_times: Vec::new(),
             forget_confirm: None,
@@ -316,7 +287,6 @@ impl App {
             ignore_reload_until: None,
             banner: None,
             chat: ChatState::default(),
-            board: BoardState::default(),
             runs: RunsState::default(),
             context: ContextState::default(),
             setup: SetupState::default(),
@@ -384,10 +354,6 @@ impl App {
         self.chat.is_ready()
     }
 
-    pub fn painted_card(&self, id: u32) -> Option<PaintedCard> {
-        self.board.painted.get(&id).cloned()
-    }
-
     /// The status bar as one line (model, context, session cost, tips).
     pub fn status_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -398,7 +364,6 @@ impl App {
             parts.push(format!("{n} viewing"));
         }
         parts.extend(self.chat.model_text(self.show_models));
-        parts.push(format!("Mode: {}", self.chat.mode_text()));
         // Sign-in is per computer: a remote workspace shows the host's.
         if let (Some(host), Some(ok)) = (
             self.api().and_then(|a| a.host()),
@@ -519,17 +484,6 @@ impl App {
         self.look.reduced_motion
     }
 
-    /// Run `f` on a thread; its result becomes a toast or a problem banner.
-    pub(crate) fn background(
-        &mut self,
-        what: &str,
-        f: impl FnOnce() -> Result<String, Problem> + Send + 'static,
-    ) {
-        self.log(format!("started: {what}"));
-        let bus = self.bus.clone();
-        std::thread::spawn(move || bus.send(Msg::Action(f())));
-    }
-
     // ---- auth ----
 
     pub(crate) fn check_auth(&mut self) {
@@ -618,10 +572,6 @@ impl App {
                 abs.display().to_string(),
             ));
         self.chat = ChatState::default();
-        self.chat.routing = harness_core::config::Config::load(&ws)
-            .is_ok_and(|c| harness_core::auto::is_auto(&c.model));
-        self.chat.set_auto_model(self.chat.routing);
-        self.board = BoardState::default();
         self.runs = RunsState::default();
         self.context = ContextState::default();
         self.setup = SetupState::default();
@@ -682,7 +632,6 @@ impl App {
                 api.path(),
             ));
         self.chat = ChatState::default();
-        self.board = BoardState::default();
         self.runs = RunsState::default();
         self.context = ContextState::default();
         self.setup = SetupState::default();
@@ -727,8 +676,6 @@ impl App {
         }
         if !down && api.take_reconnected() {
             self.toast("Reconnected");
-            self.board.dirty = true;
-            self.board.detail_dirty = true;
             self.runs.dirty = true;
             self.context.dirty = true;
             self.dash.dirty = true;
@@ -772,13 +719,9 @@ impl App {
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
-                Msg::Routed(r) => self.on_routed(r),
-                Msg::Planned(r) => self.on_planned(r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),
-                Msg::Action(Ok(text)) => self.toast(text),
-                Msg::Action(Err(p)) => self.problem(p),
                 Msg::Dashboard(list) => self.dash.on_list(list),
                 Msg::Connected(r) => self.on_connected(r),
                 Msg::ConnectProblem(d) => self.on_connect_problem(d),
@@ -805,7 +748,6 @@ impl App {
     }
 
     fn on_ws_event(&mut self, e: WsEvent) {
-        self.on_board_event(&e);
         match &e {
             WsEvent::DispatchRecorded { .. } => {
                 self.runs.dirty = true;
@@ -843,7 +785,7 @@ impl App {
 
     /// Show a main-area tab (opening it first when it is a closable one).
     pub(crate) fn show_main(&mut self, m: Main) {
-        if matches!(m, Main::Task(_)) && !self.open_tabs.contains(&m) {
+        if m == Main::Settings && !self.open_tabs.contains(&m) {
             self.open_tabs.push(m);
         }
         self.main = m;
@@ -876,7 +818,6 @@ impl App {
         match m {
             Main::Dashboard => self.dash.dirty = true,
             Main::Chat => self.ensure_chat(),
-            Main::Board | Main::Task(_) => self.board.dirty = true,
             Main::Runs => self.runs.dirty = true,
             Main::Settings => self.setup.dirty = true,
         }
@@ -1003,7 +944,6 @@ impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         self.chat_dialogs(ctx);
         self.connect_dialog(ctx);
-        self.board_dialogs(ctx);
         self.shell_dialogs(ctx);
     }
 }

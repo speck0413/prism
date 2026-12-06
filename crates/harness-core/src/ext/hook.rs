@@ -51,7 +51,7 @@ pub fn repin(ws: &crate::workspace::Workspace) -> String {
     let text = crate::templates::text(
         Some(ws),
         "repin",
-        &[("brief_path", &crate::orchestrate::brief_path(ws))],
+        &[("brief_path", &ws.brief_path().display().to_string())],
     );
     json!({"hookSpecificOutput": {
         "hookEventName": "SessionStart",

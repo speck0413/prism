@@ -1,4 +1,3 @@
-pub mod board;
 pub mod chat;
 pub mod connect;
 pub mod context;

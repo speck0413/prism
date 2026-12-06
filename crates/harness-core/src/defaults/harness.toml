@@ -1,5 +1,5 @@
 backend = "claude"              # which [backends.*] entry runs the calls
-model = "auto"                   # auto sizes the model per task (see [auto]); or a family (haiku|sonnet|opus|...) that floats to the newest model, or a full id (`harness models pin`)
+model = "auto"                   # auto = the small model of [route]; or a family (haiku|sonnet|opus|...) that floats to the newest model, or a full id (`harness models pin`)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
 allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
          "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)",
@@ -14,35 +14,17 @@ mcp_list_timeout_secs = 5     # `harness breakdown` waits this long for an MCP s
 # headroom_tokens = 20000     # `harness canary --max` is capped at the model's context limit minus this
 
 [checks]
-test = "cargo test"              # used by workflows as {{checks.test}}
-e2e = "npx playwright test"      # end-to-end check used by the default tdd workflow
+test = "cargo test"              # the check `harness run` gates on
+e2e = "npx playwright test"      # end-to-end check
 e2e_list = "npx playwright test --list"   # must exit 0 in red: the tests are found (a missing runner is not a red)
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; green and red-team may not change them
-ui = "harness ui-check"          # extra check on tasks marked ui: true (web projects); delete the line to turn the gate off
+ui = "harness ui-check"          # extra check for web projects; delete the line to turn the gate off
 
-[flow]                           # the workflow tier new tasks get, model overrides for two workflow roles, and the benchmark-only auto_approve
-tier = "auto"                    # auto = the planner picks per task | quick | standard | full (`harness plan --flow` wins)
-red_model = ""                   # the tdd-red role (writes the failing test)
-redteam_model = ""               # the red-team and milestone-red-team roles
-auto_approve = false             # UNSAFE, for unattended benchmark runs only: human states pass without a human
+[run]                            # `harness run`
 tail_lines = 40                  # how many last lines of a failed check's output the next attempt is shown
-default_max_attempts = 2         # a workflow state without its own max_attempts gets this many
-default_check_timeout_secs = 600 # a command state without its own timeout gets this many seconds
-escalation = "capability"       # capability: a stronger model only when a capability failure repeats after a same-model retry; any: every failure; never
+default_check_timeout_secs = 600 # a check without its own timeout gets this many seconds
 
-[auto]                           # for model = "auto" (here or in an agent's frontmatter); families are ordered by catalogue price
-floor = "haiku"                  # cheapest family; a task with no model: starts here
-ceiling = "sonnet"               # no call, role or escalation uses a family above this; raise it to opt in to opus
-planner = "sonnet"               # used where there is no task to size a model by
-review_floor = "sonnet"          # review roles run on max(task model, this)
-floor_min_review = "light"       # a task whose implementer runs on the floor model gets at least this review (none = off)
-ui_floor = "sonnet"              # a UI task never runs below this family, whoever made it ("" = off)
-floor_max_turns = 80             # a call on the floor model past this many turns is stopped and the task goes up a rung (0 = off); Haiku passed with up to 40
-floor_first_edit_calls = 0       # a floor-model call that makes this many tool calls without editing a file is stopped and the task goes up a rung (0 = off)
-floor_max_minutes = 0.0          # a floor-model call that runs longer than this is stopped and the task goes up a rung (0 = off)
-ladder = []                      # models in escalation order, cheapest first; replaces floor and ceiling. e.g. ["qwen4", "haiku", "sonnet"] (see [models.<name>] below)
-
-[modes]                          # what a chat message may use, by what the router says it is (Auto | Chat | Code)
+[modes]                          # what a chat message may use, (a plain chat turn, or `/web` research)
 ask_tools = []                   # an ask turn (a question): no tools, or ["Read"]; no subagents, rules not inlined
 research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
 research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
@@ -69,17 +51,17 @@ deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
 preview_chars = 200              # characters of a tool result shown in a conversation view
 
-[prompt]                         # the system prompt of workflow calls
+[prompt]                         # the system prompt of owned calls
 mode = "own"                     # own: the harness's minimal prompt and tools | claude-code: Claude Code's own prompt and default tools, the role text appended (gates, sandbox, deny list and isolation stay)
 
-[gates]                          # the harness's own checks after a run-scope session (single)
+[gates]                          # the harness's own checks after a run
 enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
 
 [budget]                         # what a whole run may spend, over all its rounds together
 run_usd = 10.0                   # stops the run as needs-you at this many dollars (0 = no cap); each round is capped at what is left. About 3x the dearest run measured, below 3 rounds at the per-call cap
 
 [ready]                          # optional: `harness ready` checks the task has what it needs and asks only for what is missing; no model is called
-enabled = false                  # true: `harness flow run` runs it first and sizes each task's model (see [route])
+enabled = false                  # true: `harness run` runs it first and sizes each task's model (see [route])
 ask = false                      # true: ask for what is missing (at most 3 plain questions, answers written into the repo); false: only say what is missing
 spec = ["spec.md", "SPEC.md", "docs/spec*", "docs/SPEC*", "docs/requirements*", "specs/*"]   # files that state what the code cannot show (a rules file counts too)
 rules_files = ["CLAUDE.md", "AGENTS.md"]   # answers about the project are added to the first that exists
@@ -123,7 +105,7 @@ chair = { model = "opus", agent = "council-chair" }
 catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; $HARNESS_CATALOGUE_URL overrides
 catalogue_ttl_hours = 24         # a cached catalogue is used this long before it is fetched again
 
-# Models of your own. haiku, sonnet and opus need no entry; name an entry in [auto] ladder or a task's `model:`.
+# Models of your own. haiku, sonnet and opus need no entry; name an entry in [route] or an agent's `model:`.
 # Qwen4-35B-A3B on a llama.cpp server, run by the pi agent inside the sandbox (settings from docs/research):
 # [models.qwen4]
 # backend = "pi"
@@ -131,13 +113,9 @@ catalogue_ttl_hours = 24         # a cached catalogue is used this long before i
 # model = "qwen4-35b-a3b"
 # thinking = "high"                        # thinking off or low makes agent work worse; keep high
 # thinking_format = "qwen-chat-template"   # how the server takes the thinking switch
-# max_tokens = 32768                       # thinking counts toward this; raise it for long tasks
+# max_tokens = 32768                       # thinking counts toward this; raise it for long work
 # context_window = 131072
 # sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0 }
-# [auto]
-# ladder = ["qwen4", "haiku", "sonnet"]
-# floor_first_edit_calls = 12              # no edit after 12 tool calls: hand the task up
-# floor_max_minutes = 25                   # a cap on wall time: hand the task up
 #
 # The same Claude Code CLI on a server that speaks Anthropic's /v1/messages (cost counts as 0 unless priced):
 # [models.local]
@@ -165,6 +143,3 @@ tool_output_max_chars = 20000
 delegate_min_tool_calls = 8      # hint "consider delegating": more tool calls than this, no subagent used,
 delegate_read_max_chars = 20000  # and a Read result larger than this
 fingerprint_drift_tokens = 100
-escalation_min_tasks = 2         # hint "role escalated in N of M tasks": at least this many tasks...
-escalation_ratio = 0.5           # ...and at least this share of the tasks the role ran in
-unlisted_load_min = 2            # hint "task N loaded M unlisted items": at least this many items outside the task's skills:/mcp:

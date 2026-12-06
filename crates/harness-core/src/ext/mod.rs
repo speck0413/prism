@@ -9,7 +9,6 @@ pub mod serve;
 
 use crate::engine::DispatchRecord;
 use crate::stream::Event;
-use crate::tasks::Task;
 use crate::workspace::Workspace;
 use anyhow::{anyhow, bail, Result};
 use runtime::Worker;
@@ -44,7 +43,7 @@ impl std::fmt::Display for LoadError {
 pub struct ExtInfo {
     pub file: String,
     pub error: Option<String>,
-    /// `tool:x`, `command:x`, `step:x`, `status`, `on:event`
+    /// `tool:x`, `command:x`, `status`, `on:event`
     pub registered: Vec<String>,
 }
 
@@ -79,21 +78,12 @@ pub enum PreTool {
     Deny(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum StepResult {
-    Pass,
-    Fail,
-    Blocked,
-}
-
 #[derive(Deserialize, Default)]
 struct Registry {
     #[serde(default)]
     tools: Vec<Owned<ToolDef>>,
     #[serde(default)]
     commands: Vec<Owned<CommandDef>>,
-    #[serde(default)]
-    steps: Vec<StepOwner>,
     #[serde(default)]
     status: Vec<String>,
     #[serde(default)]
@@ -104,12 +94,6 @@ struct Registry {
 struct Owned<T> {
     #[serde(flatten)]
     def: T,
-    ext: String,
-}
-
-#[derive(Deserialize)]
-struct StepOwner {
-    kind: String,
     ext: String,
 }
 
@@ -264,15 +248,6 @@ impl Extensions {
         }
     }
 
-    /// A workflow move. `task` is the task as it was before the move.
-    pub fn fire_transition(&self, task: &Task, from: &str, to: &str) {
-        if self.has_handlers("transition") {
-            let t =
-                json!({"id": task.id, "title": task.title, "workflow": task.workflow, "state": to});
-            self.warn_call("transition", &json!([t, from, to]));
-        }
-    }
-
     /// Ask the `pre_tool` handlers; the first denial wins. A handler that throws or times out
     /// denies (fail closed).
     pub fn pre_tool(&self, tool: &str, input: &Value) -> PreTool {
@@ -319,25 +294,6 @@ impl Extensions {
     pub fn run_command(&self, name: &str, args: &str) -> Result<String> {
         let out = self.call("command", &json!({"name": name, "args": args}))?;
         Ok(out.as_str().unwrap_or_default().to_string())
-    }
-
-    /// Workflow step kinds extensions registered.
-    pub fn step_kinds(&self) -> Vec<String> {
-        let cur = self.current();
-        cur.registry.steps.iter().map(|s| s.kind.clone()).collect()
-    }
-
-    /// Run a registered step kind for `task`. The handler answers `pass`, `fail` or `blocked`.
-    pub fn run_step(&self, kind: &str, task: &Task) -> Result<StepResult> {
-        let t = json!({"id": task.id, "title": task.title, "body": task.body,
-            "state": task.state, "workflow": task.workflow});
-        let out = self.call("step", &json!({"kind": kind, "task": t}))?;
-        match out.as_str().map(str::trim) {
-            Some("pass") => Ok(StepResult::Pass),
-            Some("fail") => Ok(StepResult::Fail),
-            Some("blocked") => Ok(StepResult::Blocked),
-            other => bail!("step {kind} must return pass, fail or blocked, got {other:?}"),
-        }
     }
 
     /// Text segments for a status line.
@@ -464,12 +420,6 @@ fn registered_by(r: &Registry, file: &str) -> Vec<String> {
             .iter()
             .filter(|c| c.ext == file)
             .map(|c| format!("command:{}", c.def.name)),
-    );
-    out.extend(
-        r.steps
-            .iter()
-            .filter(|s| s.ext == file)
-            .map(|s| format!("step:{}", s.kind)),
     );
     out.extend(
         r.status

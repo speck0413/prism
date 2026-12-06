@@ -2,7 +2,6 @@
 //! a frame comes out. The terminal loop (`mod.rs`) and the tests drive exactly the same methods.
 //! Everything that is not drawing goes through `harness-core`.
 
-use super::board::{Act, BoardState};
 use super::chat::Chat;
 use super::context_view::ContextState;
 use super::dashboard::DashState;
@@ -31,25 +30,17 @@ use std::time::Duration;
 pub enum View {
     Dashboard,
     Chat,
-    Board,
     Runs,
     Settings,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [
-        View::Dashboard,
-        View::Chat,
-        View::Board,
-        View::Runs,
-        View::Settings,
-    ];
+    pub const ALL: [View; 4] = [View::Dashboard, View::Chat, View::Runs, View::Settings];
 
     pub fn title(self) -> &'static str {
         match self {
             View::Dashboard => "Dashboard",
             View::Chat => "Chat",
-            View::Board => "Board",
             View::Runs => "Runs",
             View::Settings => "Settings",
         }
@@ -65,17 +56,15 @@ impl View {
 pub enum Panel {
     Context,
     Logs,
-    History,
 }
 
 impl Panel {
-    pub const ALL: [Panel; 3] = [Panel::Context, Panel::Logs, Panel::History];
+    pub const ALL: [Panel; 2] = [Panel::Context, Panel::Logs];
 
     pub fn title(self) -> &'static str {
         match self {
             Panel::Context => "Context use",
             Panel::Logs => "Logs",
-            Panel::History => "History",
         }
     }
 }
@@ -84,18 +73,16 @@ impl Panel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ribbon {
     Home,
-    Tasks,
     View,
     Settings,
 }
 
 impl Ribbon {
-    pub const ALL: [Ribbon; 4] = [Ribbon::Home, Ribbon::Tasks, Ribbon::View, Ribbon::Settings];
+    pub const ALL: [Ribbon; 3] = [Ribbon::Home, Ribbon::View, Ribbon::Settings];
 
     pub fn title(self) -> &'static str {
         match self {
             Ribbon::Home => "Home",
-            Ribbon::Tasks => "Tasks",
             Ribbon::View => "View",
             Ribbon::Settings => "Settings",
         }
@@ -108,26 +95,11 @@ pub enum Cmd {
     Go(View),
     ShowPanel(Panel),
     TogglePanel,
-    ToggleSidebar,
     ToggleTheme,
     ToggleModels,
     ToggleDetails,
-    /// Go to the first task that waits for the person.
-    Review,
     ReloadAll,
-    AddTask,
-    Task(Act),
     Section(Section),
-    /// Step the chat's mode: Auto, Chat, Code.
-    CycleMode,
-    /// Step the workflow the planner uses for the next Code-mode request only.
-    CycleTier,
-    /// Turn the chat so far into the planner's request.
-    MakeTask,
-    /// Answer an offered message as a question instead of planning it.
-    AnswerAnyway,
-    /// Ask the planner again with the request it had.
-    TryPlan,
     /// Open a workspace on another computer.
     OpenRemote,
     Quit,
@@ -140,7 +112,6 @@ pub(super) enum Hit {
     Cmd(Cmd),
     View(View),
     Panel(Panel),
-    Task(u32),
 }
 
 /// The Ctrl+K command search.
@@ -149,22 +120,19 @@ pub(super) struct Palette {
     pub sel: usize,
 }
 
-/// A line of the Ctrl+K search: a command or a task.
+/// A line of the Ctrl+K search.
 pub(super) enum PItem {
     Cmd(&'static super::commands::CmdDef),
-    Task(u32, String),
 }
 
 pub(super) enum Target {
     Cmd(Cmd),
-    Task(u32),
 }
 
 impl PItem {
     pub fn label(&self) -> &str {
         match self {
             PItem::Cmd(d) => d.label,
-            PItem::Task(_, l) => l,
         }
     }
 
@@ -172,21 +140,18 @@ impl PItem {
     pub fn group(&self) -> &'static str {
         match self {
             PItem::Cmd(d) => d.ribbon.title(),
-            PItem::Task(..) => "Task",
         }
     }
 
     pub fn key(&self) -> &'static str {
         match self {
             PItem::Cmd(d) => d.key,
-            PItem::Task(..) => "",
         }
     }
 
     fn target(&self) -> Target {
         match self {
             PItem::Cmd(d) => Target::Cmd(d.cmd),
-            PItem::Task(id, _) => Target::Task(*id),
         }
     }
 }
@@ -198,7 +163,6 @@ pub enum Section {
     Agents,
     Skills,
     Extensions,
-    Workflows,
     Models,
     Memory,
     /// Display options: the "show model choices" toggle.
@@ -241,10 +205,6 @@ pub enum Msg {
     Auth(Option<bool>),
     Context(u64, Result<Box<Breakdown>, String>),
     Hints(Vec<(String, String)>),
-    /// The router's answer for the message(s) that waited for it.
-    Routed(Result<harness_core::auto::Decision, String>),
-    /// The planner finished: the titles of the tasks it added.
-    Planned(Result<Vec<(u32, String)>, String>),
     /// The chat on a remote host attached (an empty error: no session is running there).
     Attached(u64, Result<Attached, String>),
 }
@@ -273,20 +233,17 @@ pub struct App {
     /// Reloadable items whose files changed since they were last loaded.
     pub(super) pending_reload: BTreeSet<String>,
     pub(super) chat: Chat,
-    pub(super) board: BoardState,
     pub(super) runs: RunsState,
     pub(super) context: ContextState,
     pub(super) setup: SetupState,
     pub(super) dash: DashState,
     pub(super) registry: Registry,
     pub(super) theme: Theme,
-    pub(super) sidebar: bool,
     pub(super) ribbon: Ribbon,
     pub(super) panel: Panel,
     pub(super) panel_open: bool,
     pub(super) panel_focus: bool,
     pub(super) logs_up: usize,
-    pub(super) history_up: usize,
     /// Raw details (ids, prompts, tokens, formulas) shown beside the plain words.
     pub(super) details: bool,
     pub(super) palette: Option<Palette>,
@@ -331,8 +288,7 @@ impl App {
         };
         let (tx, rx) = channel();
         let mut app = App {
-            chat: Chat::new(harness_core::auto::is_auto(&rl.setup.config.model)),
-            board: BoardState::default(),
+            chat: Chat::new(),
             runs: RunsState::default(),
             context: ContextState::default(),
             setup: SetupState::default(),
@@ -348,13 +304,11 @@ impl App {
             dash: DashState::default(),
             registry,
             theme: Theme::detect(),
-            sidebar: true,
             ribbon: Ribbon::Home,
             panel: Panel::Context,
             panel_open: false,
             panel_focus: false,
             logs_up: 0,
-            history_up: 0,
             details: false,
             palette: None,
             hits: Vec::new(),
@@ -367,7 +321,6 @@ impl App {
             quit: false,
         };
         app.refresh_model();
-        app.board.refresh(&*app.api);
         app.runs.refresh(&*app.api);
         app.setup.refresh(&*app.api);
         app.dash.refresh(&app.registry, &*app.api, app.signed_in);
@@ -422,12 +375,6 @@ impl App {
     #[cfg(all(test, unix))]
     pub fn chat_busy(&self) -> bool {
         self.chat.busy()
-    }
-
-    /// The state a card is in on the board as last loaded.
-    #[cfg(all(test, unix))]
-    pub fn card_state(&self, id: u32) -> Option<String> {
-        self.board.card_state(id)
     }
 
     pub fn flash_error(&mut self, text: &str) {
@@ -486,23 +433,12 @@ impl App {
             }
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
-            Msg::Routed(r) => self.chat_routed(r),
-            Msg::Planned(r) => self.chat_planned(r),
             Msg::Attached(gen, r) => self.on_attached(gen, r),
         }
     }
 
     fn on_ws(&mut self, e: WsEvent) {
         match e {
-            WsEvent::TaskChanged { .. } => {
-                self.board.refresh(&*self.api);
-                self.dash
-                    .refresh(&self.registry, &*self.api, self.signed_in);
-            }
-            WsEvent::ThreadAppended { id, entries } => {
-                self.board.refresh(&*self.api);
-                self.board.thread_appended(id, entries);
-            }
             WsEvent::DispatchRecorded { .. } => {
                 self.runs.refresh(&*self.api);
                 self.dash
@@ -650,24 +586,10 @@ impl App {
         if self.palette.is_some() {
             return self.palette_key(k);
         }
-        // Alt+M, not Ctrl+M: many terminals send Ctrl+M as Enter.
-        if k.modifiers.contains(KeyModifiers::ALT)
-            && matches!(k.code, KeyCode::Char('m' | 'M'))
-            && self.view == View::Chat
-        {
-            return self.run_cmd(Cmd::CycleMode);
-        }
-        if k.modifiers.contains(KeyModifiers::ALT)
-            && matches!(k.code, KeyCode::Char('w' | 'W'))
-            && self.view == View::Chat
-        {
-            return self.run_cmd(Cmd::CycleTier);
-        }
         // Chords that work everywhere, in any prompt.
         if ctrl {
             match k.code {
                 KeyCode::Char('k') => return self.open_palette(),
-                KeyCode::Char('b') => return self.run_cmd(Cmd::ToggleSidebar),
                 KeyCode::Char('t') => return self.run_cmd(Cmd::ToggleTheme),
                 KeyCode::Char('d') => return self.run_cmd(Cmd::ToggleDetails),
                 _ => {}
@@ -696,7 +618,6 @@ impl App {
         match self.view {
             View::Dashboard => self.dash_key(k),
             View::Chat => self.chat_key(k),
-            View::Board => self.board_key(k),
             View::Runs => self.runs_key(k),
             View::Settings => self.setup_key(k),
         }
@@ -734,7 +655,6 @@ impl App {
         }
         match self.view {
             View::Chat => self.chat.confirm_interrupt,
-            View::Board => self.board.modal(),
             View::Settings => self.setup.modal(),
             View::Dashboard => self.dash.searching,
             View::Runs => false,
@@ -750,7 +670,6 @@ impl App {
         self.view = v;
         self.panel_focus = false;
         self.ribbon = match v {
-            View::Board => Ribbon::Tasks,
             View::Settings => Ribbon::Settings,
             _ => Ribbon::Home,
         };
@@ -758,7 +677,6 @@ impl App {
             View::Dashboard => self
                 .dash
                 .refresh(&self.registry, &*self.api, self.signed_in),
-            View::Board => self.board.refresh(&*self.api),
             View::Runs => self.runs.refresh(&*self.api),
             View::Settings => self.setup.refresh(&*self.api),
             View::Chat => {}
@@ -783,35 +701,14 @@ impl App {
                 self.panel_open = !self.panel_open;
                 self.panel_focus = false;
             }
-            Cmd::ToggleSidebar => self.sidebar = !self.sidebar,
             Cmd::ToggleTheme => self.theme.toggle_mode(),
             Cmd::ToggleModels => self.setup_toggle_models(),
             Cmd::ToggleDetails => self.details = !self.details,
-            Cmd::Review => self.review_waiting(),
             Cmd::ReloadAll => self.reload(&Item::ALL),
-            Cmd::AddTask => {
-                self.switch(View::Board);
-                self.board_add_prompt();
-            }
-            Cmd::Task(act) => {
-                self.switch(View::Board);
-                match self.board_selected() {
-                    Some(id) => self.run_act(act, id),
-                    None => self.set_flash("Select a task first.", true),
-                }
-            }
             Cmd::Section(s) => {
                 self.switch(View::Settings);
                 self.select_section(s);
             }
-            Cmd::CycleMode => self.chat_cycle_mode(),
-            Cmd::CycleTier => self.chat_cycle_tier(),
-            Cmd::MakeTask => {
-                self.switch(View::Chat);
-                self.chat_make_task();
-            }
-            Cmd::AnswerAnyway => self.chat_answer_anyway(),
-            Cmd::TryPlan => self.chat_try_plan_again(),
             Cmd::OpenRemote => self.open_connect(),
             Cmd::Quit => self.quit = true,
         }
@@ -832,14 +729,6 @@ impl App {
                     KeyCode::End => self.logs_up = 0,
                     _ => {}
                 },
-                Panel::History => match k.code {
-                    KeyCode::Up => self.history_up += 1,
-                    KeyCode::Down => self.history_up = self.history_up.saturating_sub(1),
-                    KeyCode::PageUp => self.history_up += 5,
-                    KeyCode::PageDown => self.history_up = self.history_up.saturating_sub(5),
-                    KeyCode::End => self.history_up = 0,
-                    _ => {}
-                },
             },
         }
     }
@@ -854,11 +743,11 @@ impl App {
     }
 
     /// What the palette lists for `query`: every command of the registry whose label contains
-    /// it (models-only entries hidden while models are), then the tasks.
+    /// it (models-only entries hidden while models are).
     pub(super) fn palette_items(&self, query: &str) -> Vec<PItem> {
         let q = query.to_lowercase();
         let mut seen: Vec<Cmd> = Vec::new();
-        let mut out: Vec<PItem> = super::commands::CMDS
+        let out: Vec<PItem> = super::commands::CMDS
             .iter()
             .filter(|d| self.cmd_available(d.cmd))
             .filter(|d| q.is_empty() || d.label.to_lowercase().contains(&q))
@@ -869,32 +758,7 @@ impl App {
             })
             .map(PItem::Cmd)
             .collect();
-        if let Some(b) = self.board.snapshot() {
-            for c in &b.cards {
-                let label = format!("{} {}", super::words::task_ref(c.id), c.title);
-                if q.is_empty() || label.to_lowercase().contains(&q) {
-                    out.push(PItem::Task(c.id, label));
-                }
-            }
-        }
         out
-    }
-
-    /// Jump to the first task that waits for the person (F9, from every view).
-    pub(super) fn review_waiting(&mut self) {
-        let first = self.board.snapshot().and_then(|b| {
-            b.cards
-                .iter()
-                .find(|c| c.waiting_for_human && c.status != harness_core::board::Status::Done)
-                .map(|c| c.id)
-        });
-        match first {
-            Some(id) => {
-                self.switch(View::Board);
-                self.board_select(id);
-            }
-            None => self.set_flash("Nothing is waiting for you.", false),
-        }
     }
 
     pub(super) fn cmd_available(&self, c: Cmd) -> bool {
@@ -923,10 +787,6 @@ impl App {
                 self.palette = None;
                 match chosen {
                     Some(Target::Cmd(c)) => self.run_cmd(c),
-                    Some(Target::Task(id)) => {
-                        self.switch(View::Board);
-                        self.board_select(id);
-                    }
                     None => {}
                 }
             }
@@ -961,17 +821,12 @@ impl App {
                     Hit::Cmd(c) => self.run_cmd(c),
                     Hit::View(v) => self.switch(v),
                     Hit::Panel(p) => self.show_panel(p),
-                    Hit::Task(id) => {
-                        self.switch(View::Board);
-                        self.board_select(id);
-                    }
                 }
                 return;
             }
         }
         match self.view {
             View::Dashboard => self.dash_mouse(m),
-            View::Board => self.board_mouse(m),
             View::Chat => self.chat_mouse(m),
             _ => {}
         }
@@ -987,15 +842,15 @@ fn step_panel(p: Panel, d: i32) -> Panel {
 fn global_cmd(k: KeyEvent, bare_digits: bool) -> Option<Cmd> {
     let by_digit = |c: char| {
         c.to_digit(10)
-            .filter(|d| (1..=5).contains(d))
+            .filter(|d| (1..=View::ALL.len() as u32).contains(d))
             .map(|d| Cmd::Go(View::ALL[d as usize - 1]))
     };
     match k.code {
-        KeyCode::F(n) if (1..=5).contains(&n) => Some(Cmd::Go(View::ALL[n as usize - 1])),
+        KeyCode::F(n) if (1..=View::ALL.len() as u8).contains(&n) => {
+            Some(Cmd::Go(View::ALL[n as usize - 1]))
+        }
         KeyCode::F(6) => Some(Cmd::ShowPanel(Panel::Context)),
         KeyCode::F(7) => Some(Cmd::ShowPanel(Panel::Logs)),
-        KeyCode::F(8) => Some(Cmd::ShowPanel(Panel::History)),
-        KeyCode::F(9) => Some(Cmd::Review),
         KeyCode::F(12) => Some(Cmd::TogglePanel),
         KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::ALT) => by_digit(c),
         KeyCode::Char(c) if bare_digits && k.modifiers.is_empty() => by_digit(c),

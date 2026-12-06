@@ -10,7 +10,7 @@ use super::widgets::{centered, pad, trunc, Input};
 use crossterm::event::{KeyCode, KeyEvent};
 use harness_core::api::{Attached, LinkState};
 use harness_core::client;
-use harness_core::modes::{Kind, Mode, Route, SendOpts};
+use harness_core::modes::{Kind, SendOpts};
 use harness_core::remote::{Diagnosis, Fix, OWN};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -240,7 +240,6 @@ impl App {
         if !down && self.api.take_reconnected() && self.link.was_down {
             self.link.was_down = false;
             self.set_flash("Reconnected", false);
-            self.board.refresh(&*self.api);
             self.runs.refresh(&*self.api);
             self.dash
                 .refresh(&self.registry, &*self.api, self.signed_in);
@@ -289,25 +288,18 @@ impl App {
         }
     }
 
-    /// What this chat says about a message the host routes: the mode, a profile it already
-    /// knows, `/web`, the servers turned on, and the workflow of a Code-mode request.
+    /// What this chat says about a message the host runs: a profile it already knows, `/web`,
+    /// and the servers turned on.
     fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
-        let code = self.chat.mode == Mode::Code;
         SendOpts {
-            mode: Some(self.chat.mode),
             profile,
             web,
             mcp: self.chat.enabled.clone(),
-            tier: if code {
-                self.chat.tier.take().unwrap_or_default()
-            } else {
-                String::new()
-            },
         }
     }
 
     /// A message typed in a remote workspace: it goes to the session on the host, which is
-    /// started the first time, and the host routes it by the mode. Messages typed meanwhile are
+    /// started the first time. Messages typed meanwhile are
     /// kept and go out in order.
     pub(super) fn remote_send(&mut self, text: &str, web: bool, profile: Option<Kind>) {
         let opts = self.send_opts(web, profile);
@@ -320,7 +312,7 @@ impl App {
         }
         self.chat.items.push(super::chat::Entry::User {
             text: text.to_string(),
-            queued: self.chat.busy() || opts.mode == Some(Mode::Auto),
+            queued: self.chat.busy(),
             at: super::words::clock_now(),
         });
         match &self.chat.live {
@@ -419,9 +411,6 @@ impl App {
                 for (text, opts) in std::mem::take(&mut self.chat.held) {
                     let _ = a.control.send_routed(&text, opts);
                 }
-                if let Some(m) = a.mode {
-                    self.chat.mode = m;
-                }
                 self.chat.live = Some(a.control);
             }
             // No running session to look at: nothing to say until someone types.
@@ -455,25 +444,8 @@ impl App {
 }
 
 impl App {
-    /// What the host decided for a message: the status words, an offer to make a task, or that
-    /// the planner is at work (its result is a `Planned` event).
-    pub(super) fn remote_routed(&mut self, route: &str, text: String) {
-        use super::chat::Entry;
-        let Some(route) = Route::from_wire(route) else {
-            return;
-        };
-        self.chat.last_route = Some(route);
-        match route {
-            Route::Chat(_) => {}
-            Route::Plan => {
-                self.chat.clear_queued_pub();
-                self.chat_note("Planning: turning this into tasks…".into());
-            }
-            Route::Suggest => {
-                self.chat.clear_queued_pub();
-                self.chat.set_offer(text);
-                self.chat.items.push(Entry::Offer);
-            }
-        }
+    /// What the host decided for a message: the status words.
+    pub(super) fn remote_routed(&mut self, route: &str) {
+        self.chat.last_route = Kind::parse(route);
     }
 }

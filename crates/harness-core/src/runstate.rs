@@ -7,6 +7,27 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Whether a process with this id is running.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
+        return std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
+            });
+    }
+    if std::path::Path::new("/proc/self").exists() {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 fn lock_path(ws: &Workspace) -> PathBuf {
     ws.dir().join("run.lock")
 }
@@ -17,6 +38,14 @@ pub struct RunLock {
 }
 
 impl RunLock {
+    /// Whether a live process holds the lock now.
+    pub fn held(ws: &Workspace) -> bool {
+        crate::text::read(lock_path(ws))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .is_some_and(pid_alive)
+    }
+
     /// Take the lock, or fail at once naming the pid that holds it. A lock whose process is
     /// gone is taken over.
     pub fn take(ws: &Workspace) -> Result<Self> {
@@ -40,7 +69,7 @@ impl RunLock {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let held = crate::text::read(&path).unwrap_or_default();
                     let pid: Option<u32> = held.trim().parse().ok();
-                    if let Some(pid) = pid.filter(|p| *p == me || crate::thread::pid_alive(*p)) {
+                    if let Some(pid) = pid.filter(|p| *p == me || pid_alive(*p)) {
                         return Err(anyhow!(crate::templates::message(
                             Some(ws),
                             "run_locked",

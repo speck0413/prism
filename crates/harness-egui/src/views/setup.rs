@@ -9,7 +9,6 @@ use crate::widgets::*;
 use egui::{RichText, Ui};
 use harness_core::api;
 use harness_core::settings::{ExtRow, ModelRow, ReloadReport, Settings};
-use harness_core::words as plain;
 
 /// The sections of Settings, in the nav.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -20,7 +19,6 @@ pub enum Section {
     Subagents,
     Skills,
     Extensions,
-    Workflows,
     Models,
     Options,
 }
@@ -33,7 +31,6 @@ impl Section {
             Section::Subagents,
             Section::Skills,
             Section::Extensions,
-            Section::Workflows,
         ];
         if show_models {
             v.push(Section::Models);
@@ -48,7 +45,6 @@ impl Section {
             Section::Subagents => "Subagents",
             Section::Skills => "Skills",
             Section::Extensions => "Extensions",
-            Section::Workflows => "Workflows",
             Section::Models => "Models",
             Section::Options => "Options",
         }
@@ -60,7 +56,6 @@ impl Section {
             Section::Subagents => Icon::Robot,
             Section::Skills => Icon::Lightbulb,
             Section::Extensions => Icon::Extension,
-            Section::Workflows => Icon::Workflow,
             Section::Models => Icon::Memory,
             Section::Options => Icon::Settings,
         }
@@ -71,8 +66,7 @@ impl Section {
             Section::Mcp => "Extra tools Claude can use, such as files or databases. Each one is a program or a web address.",
             Section::Subagents => "Helpers with their own instructions and model, for jobs like reviewing or exploring.",
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
-            Section::Extensions => "Small programs that add commands or steps to Harness.",
-            Section::Workflows => "The steps a task goes through, for example write tests, then the code, then a review by you.",
+            Section::Extensions => "Small programs that add commands to Harness.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Options => "How Harness looks and what it shows.",
         }
@@ -129,8 +123,6 @@ pub struct SetupState {
     skill_name: String,
     skill_desc: String,
     ext_name: String,
-    wf_name: String,
-    wf_from: String,
 }
 
 impl App {
@@ -159,7 +151,7 @@ impl App {
 
     pub(crate) fn reload_everything(&mut self) {
         let Some(api) = self.api() else { return };
-        self.log("reloading everything: config, prompts, skills, agents, mcp, extensions, workflows, memory, design, models");
+        self.log("reloading everything: config, prompts, skills, agents, mcp, extensions, memory, design, models");
         let bus = self.bus.clone();
         std::thread::spawn(move || {
             bus.send(Msg::Reloaded(api.reload(&[]).map_err(|e| format!("{e:#}"))));
@@ -304,14 +296,13 @@ impl App {
             .iter()
             .map(|s| (s.name.clone(), s.detail.clone()))
             .collect();
-        let workflows: Vec<String> = d.workflows.iter().map(|w| w.name.clone()).collect();
         let exts = d.extensions.clone();
         let default_model = d.model.clone();
         // The search box filters categories and rows live (UX-08).
         let q = self.setup.query.trim().to_lowercase();
         let has = |s: &str| s.to_lowercase().contains(&q);
-        let (memory, mcp_list, agent_list, skill_list, workflows, exts) = if q.is_empty() {
-            (memory, mcp_list, agent_list, skill_list, workflows, exts)
+        let (memory, mcp_list, agent_list, skill_list, exts) = if q.is_empty() {
+            (memory, mcp_list, agent_list, skill_list, exts)
         } else {
             let all = |s: Section| has(s.name()) || has(s.about());
             let keep2 = |v: Vec<(String, String)>, s: Section| -> Vec<(String, String)> {
@@ -330,11 +321,6 @@ impl App {
                 keep2(mcp_list, Section::Mcp),
                 keep2(agent_list, Section::Subagents),
                 keep2(skill_list, Section::Skills),
-                if all(Section::Workflows) {
-                    workflows
-                } else {
-                    workflows.into_iter().filter(|w| has(w)).collect()
-                },
                 if all(Section::Extensions) {
                     exts
                 } else {
@@ -354,7 +340,6 @@ impl App {
                         Section::Subagents => !agent_list.is_empty(),
                         Section::Skills => !skill_list.is_empty(),
                         Section::Extensions => !exts.is_empty(),
-                        Section::Workflows => !workflows.is_empty(),
                         Section::Models => {
                             has("model") || has("haiku") || has("sonnet") || has("opus")
                         }
@@ -441,7 +426,6 @@ impl App {
                             Section::Subagents => self.agents_section(ui, &agent_list),
                             Section::Skills => self.skills_section(ui, &skill_list),
                             Section::Extensions => self.extensions_section(ui, &exts, &t),
-                            Section::Workflows => self.workflows_section(ui, &workflows),
                             Section::Models => self.models_section(ui, &default_model),
                             Section::Options => self.appearance_section(ui),
                         }
@@ -766,45 +750,6 @@ impl App {
         });
     }
 
-    fn workflows_section(&mut self, ui: &mut Ui, list: &[String]) {
-        section(ui, "Your workflows", |ui| {
-            for name in list {
-                if list_row(ui, name, "", "Remove", &format!("Remove workflow {name}")) {
-                    let n = name.clone();
-                    self.change(
-                        "Removed",
-                        |api| api.settings_remove("workflows", &n),
-                        "That workflow couldn't be removed.",
-                    );
-                }
-            }
-        });
-        section(ui, "Add a workflow", |ui| {
-            if self.setup.wf_from.is_empty() {
-                self.setup.wf_from = list.first().cloned().unwrap_or_default();
-            }
-            field(ui, "New workflow name", &mut self.setup.wf_name, "my-flow");
-            label_text(ui, "Start from a copy of");
-            egui::ComboBox::from_id_salt("wf_from")
-                .selected_text(self.setup.wf_from.clone())
-                .show_ui(ui, |ui| {
-                    for n in list {
-                        ui.selectable_value(&mut self.setup.wf_from, n.clone(), n);
-                    }
-                });
-            let ok = !self.setup.wf_name.trim().is_empty() && !list.is_empty();
-            if button_compact(ui, "Add workflow", ok).clicked() {
-                let (to, from) = (
-                    self.setup.wf_name.trim().to_string(),
-                    self.setup.wf_from.clone(),
-                );
-                if self.change("Added. Open the file in .harness/workflows to edit the steps.", |api| api.settings_add("workflows", &format!("{to} | | {from}")), "That workflow couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
-                    self.setup.wf_name.clear();
-                }
-            }
-        });
-    }
-
     fn models_section(&mut self, ui: &mut Ui, default_model: &str) {
         section(ui, "Models", |ui| {
             ui.label(
@@ -985,50 +930,32 @@ impl App {
                 ),
             );
         });
-        // The workflow is always here, not behind the model toggle: Auto lets the planner pick
-        // per task; the others force one for every new task.
-        let (tier, model, planner) = self
+        let (model, small) = self
             .setup
             .data
             .as_ref()
-            .map(|d| (d.flow_tier.clone(), d.model.clone(), d.auto_planner.clone()))
-            .unwrap_or_else(|| ("auto".into(), String::new(), String::new()));
-        section(ui, "Workflow for new tasks", |ui| {
-            let opts: Vec<(String, String)> = harness_core::planner::TIERS
-                .iter()
-                .map(|t| {
-                    (
-                        plain::workflow(t).to_string(),
-                        format!("Workflow: {}", plain::workflow(t)),
-                    )
-                })
-                .collect();
-            let cur = harness_core::planner::TIERS
-                .iter()
-                .position(|t| *t == tier)
-                .unwrap_or(0);
-            if let Some(i) = segmented(ui, &opts, cur) {
-                let chosen = harness_core::planner::TIERS[i];
-                self.change(
-                    "Workflow saved",
-                    |api| api.settings_set("flow.tier", &chosen.into()),
-                    "The workflow couldn't be saved.",
-                );
-            }
-            help(ui, plain::workflow_hint(&tier));
-        });
+            .map(|d| {
+                (
+                    d.model.clone(),
+                    d.config["route"]["small"]
+                        .as_str()
+                        .unwrap_or("haiku")
+                        .to_string(),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), "haiku".into()));
         if self.show_models {
             section(ui, "Model", |ui| {
-                let auto = harness_core::auto::is_auto(&model);
+                let auto = model == "auto";
                 let opts = vec![
                     ("Auto".to_string(), "Model: Auto".to_string()),
                     ("One model".to_string(), "Model: one model".to_string()),
                 ];
                 if let Some(i) = segmented(ui, &opts, usize::from(!auto)) {
                     let next = if i == 0 {
-                        harness_core::auto::AUTO.to_string()
+                        "auto".to_string()
                     } else {
-                        planner.clone()
+                        small.clone()
                     };
                     if next != model {
                         self.change(
@@ -1041,7 +968,7 @@ impl App {
                 help(
                     ui,
                     if auto {
-                        "Auto: the router picks a model for each message."
+                        "Auto: the small model of [route] answers."
                     } else {
                         "One model answers every message."
                     },

@@ -1,0 +1,166 @@
+//! The gates: a check command run in the OS sandbox (its exit code is the verdict) and the
+//! agent's final `SIGNAL:` line. Nothing here reads prose.
+
+use crate::workspace::Workspace;
+use anyhow::{Context, Result};
+use std::fs::File;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Signal {
+    /// "I finished my step."
+    Done,
+    /// A reviewer wants changes; the task goes to `on_fail` with the note.
+    ChangesNeeded,
+    Blocked,
+    /// The final message had no usable signal; the task blocks, with the reason as its note.
+    Malformed,
+}
+
+/// The signal of an agent's final message: its last `SIGNAL: done|changes_needed|blocked <note>`
+/// line. Markdown marks (`**`, backticks) and punctuation after the word are tolerated; the old
+/// words stay accepted (`pass` is done, `fail` is changes_needed). A final message with no
+/// signal, or a garbled one, is [`Signal::Malformed`] with the reason as its note; only an
+/// explicit `blocked` is a block.
+pub fn parse_signal(text: &str) -> (Signal, String) {
+    let mut garbled = None;
+    for line in text.lines().rev() {
+        let line: String = line.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("SIGNAL:") else {
+            if line.contains("SIGNAL:") && garbled.is_none() {
+                garbled = Some(line.to_string());
+            }
+            continue;
+        };
+        let rest = rest.trim();
+        let (word, note) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let word = word.trim_end_matches(['.', ',', ';', ':', '!']);
+        let signal = match word {
+            "done" | "pass" => Signal::Done,
+            "changes_needed" | "fail" => Signal::ChangesNeeded,
+            "blocked" => Signal::Blocked,
+            _ => {
+                return (
+                    Signal::Malformed,
+                    format!("malformed signal in the final message: {line}"),
+                )
+            }
+        };
+        return (signal, note.trim().to_string());
+    }
+    match garbled {
+        Some(line) => (
+            Signal::Malformed,
+            format!("malformed signal in the final message: {line}"),
+        ),
+        None => (
+            Signal::Malformed,
+            "no SIGNAL line in the final message".into(),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CheckResult {
+    Exit(i32),
+    TimedOut,
+}
+
+/// Run `sh -c cmd` in the workspace root, all output going to `log`, inside the OS sandbox
+/// (`[sandbox] gates`) with the same write rules as the agent's and the agent's environment.
+/// Where no sandbox is possible the check still runs bare and with `fail_if_unavailable` it does
+/// not run. The warning is never written into the log: the log's tail goes to the agent, and what
+/// the agent is told must not depend on this machine's sandbox. The warning is kept in the run
+/// record (`sandbox`, `sandbox_warning` on the check entry) and in doctor.
+pub fn run_check(
+    ws: &Workspace,
+    cfg: &crate::config::SandboxConfig,
+    cmd: &str,
+    log: &Path,
+    timeout: Duration,
+) -> Result<CheckResult> {
+    std::fs::create_dir_all(log.parent().context("log path")?)?;
+    run_check_in(ws, cfg, &crate::sandbox::gate_mode(cfg), cmd, log, timeout)
+}
+
+/// [`run_check`] with the gate sandbox mode given (tests simulate a machine without one).
+fn run_check_in(
+    ws: &Workspace,
+    cfg: &crate::config::SandboxConfig,
+    mode: &crate::sandbox::GateMode,
+    cmd: &str,
+    log: &Path,
+    timeout: Duration,
+) -> Result<CheckResult> {
+    let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    if let Some(w) = mode.warning() {
+        if cfg.fail_if_unavailable {
+            anyhow::bail!("{w} fail_if_unavailable is set, so the check was not run.");
+        }
+    }
+    let mut command = crate::sandbox::gate_command(cfg, ws, mode, cmd);
+    // Its own process group, so whatever the check started can be stopped with it.
+    crate::engine::own_group(&mut command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .spawn()
+        .context("starting the check")?;
+    crate::stop::track(child.id());
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // A server the check left running would hold its port against the next attempt.
+            crate::engine::kill_group(child.id());
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
+            return Ok(CheckResult::Exit(status.code().unwrap_or(-1)));
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            crate::engine::kill_group(child.id());
+            let _ = child.wait();
+            crate::stop::untrack(child.id());
+            crate::stop::checkpoint();
+            return Ok(CheckResult::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gate on a machine that cannot sandbox it (simulated with the mode, so it runs the same on
+    /// every OS): with `fail_if_unavailable` it is refused before it starts, without it it runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_is_refused_when_the_sandbox_cannot_start_and_fail_if_unavailable_is_set() {
+        use crate::sandbox::GateMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let log = tmp.path().join("gate.log");
+        let marker = tmp.path().join("gate-ran");
+        let cmd = format!("touch {}", marker.display());
+        let cfg = |strict: bool| crate::config::SandboxConfig {
+            fail_if_unavailable: strict,
+            ..Default::default()
+        };
+        let broken = GateMode::Bare("bubblewrap is not installed".into());
+        let t = Duration::from_secs(20);
+        let err = run_check_in(&ws, &cfg(true), &broken, &cmd, &log, t).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bubblewrap is not installed") && msg.contains("fail_if_unavailable"),
+            "{msg}"
+        );
+        assert!(!marker.exists(), "the gate ran without its sandbox");
+        let r = run_check_in(&ws, &cfg(false), &broken, &cmd, &log, t).unwrap();
+        assert!(matches!(r, CheckResult::Exit(0)) && marker.exists());
+    }
+}

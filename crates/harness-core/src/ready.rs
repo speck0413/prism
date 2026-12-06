@@ -8,7 +8,7 @@
 //! is kept anywhere else, and the agent always gets the user's request unchanged.
 
 use crate::config::Config;
-use crate::flow::{self, CheckResult};
+use crate::gate::{self as flow, CheckResult};
 use crate::templates::message;
 use crate::workspace::Workspace;
 use anyhow::Result;
@@ -172,7 +172,7 @@ pub fn inspect(ws: &Workspace, cfg: &Config, job: Job) -> Result<Report> {
     }
     if let (true, Some(cmd)) = (job.bug, &check) {
         let log = crate::sandbox::ensure_tmp(ws).join("ready-check.log");
-        let timeout = Duration::from_secs(cfg.flow.default_check_timeout_secs);
+        let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
         let result = flow::run_check(ws, &cfg.sandbox, cmd, &log, timeout)?;
         let failed = matches!(result, CheckResult::Exit(c) if c != 0);
         let t = tail(&log, 6);
@@ -355,7 +355,7 @@ fn run_on(ws: &Workspace, cfg: &Config, design: &str) -> Result<bool> {
     let cmd = cfg.checks.get("test").cloned().unwrap_or_default();
     let line = format!("DUT={}; export DUT; {cmd}", shell_quote(design));
     let log = crate::sandbox::ensure_tmp(ws).join("gate2.log");
-    let timeout = Duration::from_secs(cfg.flow.default_check_timeout_secs);
+    let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
     Ok(matches!(
         flow::run_check(ws, &cfg.sandbox, &line, &log, timeout)?,
         CheckResult::Exit(0)

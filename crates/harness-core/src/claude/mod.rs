@@ -35,7 +35,7 @@ const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
 /// What the harness keeps in `.harness/` besides the scratch folder `tmp`: the files that judge
 /// and permit the agent. Claude's rules have no "all but", so the deny rules are listed per entry.
-const GUARDED: [&str; 14] = [
+const GUARDED: [&str; 12] = [
     ".gitignore",
     "agents",
     "brief.md",
@@ -48,8 +48,6 @@ const GUARDED: [&str; 14] = [
     "retros",
     "runs",
     "skills",
-    "tasks",
-    "workflows",
 ];
 
 /// Permission rules that deny the built-in edit tools (and `rm`, `mv` and the like, which Claude

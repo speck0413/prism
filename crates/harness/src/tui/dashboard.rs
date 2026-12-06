@@ -5,7 +5,7 @@
 use super::app::{App, Effect, View};
 use super::theme::{Look, Theme, Tok};
 use super::widgets::{contains, pad, trunc, Input};
-use super::words::{age, plain_state};
+use super::words::age;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use harness_core::api::{self, LinkState};
 use harness_core::dashboard::{self, Reason, State, Summary};
@@ -24,17 +24,15 @@ pub enum Filter {
     Failed,
     Running,
     Idle,
-    Done,
 }
 
 impl Filter {
-    const ALL: [Filter; 6] = [
+    const ALL: [Filter; 5] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
         Filter::Idle,
-        Filter::Done,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,7 +42,6 @@ impl Filter {
             Filter::Failed => "Failed",
             Filter::Running => "Running",
             Filter::Idle => "Idle",
-            Filter::Done => "Done",
         }
     }
 
@@ -55,7 +52,6 @@ impl Filter {
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
             Filter::Idle => s.state == State::Idle,
-            Filter::Done => s.state == State::Done,
         }
     }
 
@@ -175,8 +171,7 @@ impl DashState {
                         s.name.as_str(),
                         s.host.as_deref().unwrap_or("local"),
                         s.path.as_str(),
-                        s.task.as_ref().map_or("", |t| t.title.as_str()),
-                        s.task.as_ref().map_or("", |t| t.step.as_str()),
+                        s.detail.as_deref().unwrap_or(""),
                     ]
                     .iter()
                     .any(|f| f.to_lowercase().contains(&q))
@@ -195,11 +190,8 @@ impl DashState {
 
 fn reason_word(r: Option<Reason>) -> &'static str {
     match r {
-        Some(Reason::Approval) => "Approval",
         Some(Reason::SignIn) => "Sign in",
         Some(Reason::ConnectionLost) => "Reconnect",
-        Some(Reason::Guard) => "Guard stopped it",
-        Some(Reason::BlockedQuestion) => "Answer",
         None => "Your turn",
     }
 }
@@ -209,7 +201,6 @@ fn look(s: &Summary) -> Look {
         State::NeedsYou => Look::NeedsYou,
         State::Failed => Look::Failed,
         State::Running => Look::Running,
-        State::Done => Look::Done,
         State::Idle | State::Unknown => Look::Idle,
     }
 }
@@ -217,11 +208,9 @@ fn look(s: &Summary) -> Look {
 fn state_word(s: &Summary) -> &'static str {
     match s.state {
         State::NeedsYou => "Needs you",
-        State::Failed if s.task.as_ref().is_some_and(|t| t.step == "Blocked") => "Blocked",
         State::Failed => "Failed",
         State::Running => "Running",
         State::Idle => "Idle",
-        State::Done => "Done",
         State::Unknown if s.host.is_some() => "No answer",
         State::Unknown => "Not set up",
     }
@@ -236,14 +225,13 @@ fn sentence(text: &str) -> String {
 }
 
 fn now_text(s: &Summary) -> String {
-    match (&s.task, &s.detail) {
-        (Some(t), _) => format!("#{} {} · {}", t.id, t.title, plain_state(&t.step)),
-        (None, Some(_)) if s.state == State::Unknown && s.host.is_some() => {
+    match &s.detail {
+        Some(_) if s.state == State::Unknown && s.host.is_some() => {
             format!("Can't reach {}", s.host.as_deref().unwrap_or("it"))
         }
-        (None, Some(d)) => sentence(d),
-        (None, None) if s.state == State::Done => "All tasks done".into(),
-        (None, None) => "Nothing running".into(),
+        Some(d) => sentence(d),
+        None if s.state == State::Running => "Working".into(),
+        None => "Nothing running".into(),
     }
 }
 
@@ -423,11 +411,11 @@ impl App {
         let show_ctx = w >= 104;
         let show_host = w >= 84;
         let (name_w, host_w, state_w) = (14usize, 8usize, 15usize);
-        let tail_w = 6 + 8 + 6 + if show_ctx { 15 } else { 0 };
+        let tail_w = 8 + 6 + if show_ctx { 15 } else { 0 };
         let fixed = 1 + state_w + name_w + if show_host { host_w + 1 } else { 0 } + tail_w + 3;
         let now_w = w.saturating_sub(fixed).max(8);
         let head = format!(
-            " {}{}{}{}{:>6}{:>8}{:>6}",
+            " {}{}{}{}{:>8}{:>6}",
             pad("State", state_w),
             pad("Workspace", name_w),
             if show_host {
@@ -436,7 +424,6 @@ impl App {
                 String::new()
             },
             pad("Now", now_w + 1),
-            "Done",
             "Today",
             "Last"
         );
@@ -524,14 +511,10 @@ impl App {
                     st(Tok::Secondary),
                 ));
             }
-            let idle = s.task.is_none();
+            let idle = s.state != State::Running;
             spans.push(Span::styled(
                 pad(&trunc(&now_text(s), now_w), now_w + 1),
                 st(if idle { Tok::Secondary } else { Tok::Text }),
-            ));
-            spans.push(Span::styled(
-                format!("{:>6}", format!("{}/{}", s.tasks_done, s.tasks_total)),
-                st(Tok::Text),
             ));
             spans.push(Span::styled(
                 format!("{:>8}", format!("${:.2}", s.cost_today_usd + 0.0)),

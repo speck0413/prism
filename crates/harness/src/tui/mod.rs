@@ -7,7 +7,6 @@
 //! This file owns the real terminal, the event loop and the sign-in suspend.
 
 mod app;
-mod board;
 mod chat;
 mod commands;
 mod context_view;
