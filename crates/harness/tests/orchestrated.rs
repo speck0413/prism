@@ -442,16 +442,34 @@ fn the_round_cap_stops_the_run_and_blocks_every_task() {
 }
 
 #[test]
-fn tests_written_in_a_round_are_kept_and_a_later_round_may_not_delete_them() {
-    let env = Env::new("test -f built");
-    env.run_ready("orchestrated");
-    env.hook(1, "mkdir -p e2e && echo t > e2e/a.spec.ts");
-    env.hook(2, "rm e2e/a.spec.ts; touch built");
-    env.hook(3, "echo t > e2e/a.spec.ts; touch built");
+fn tests_the_session_wrote_in_the_run_stay_editable_by_it() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.run_ready("single");
+    env.hook(1, "mkdir -p e2e && echo wrong-selector > e2e/a.spec.ts");
+    env.hook(2, "echo fixed > e2e/a.spec.ts; touch built");
     env.ok(&["flow", "run", "--all"]);
-    assert_eq!(env.calls(), 3);
-    let p = env.stdin(3);
-    assert!(p.contains("e2e/a.spec.ts"), "{p}");
+    assert_eq!(
+        env.calls(),
+        2,
+        "the fix of its own test must not cost a round"
+    );
+    assert_eq!(env.state("0001"), "done");
+    assert!(!env.stdin(2).contains("e2e/a.spec.ts"), "{}", env.stdin(2));
+}
+
+#[test]
+fn tests_that_existed_before_the_run_stay_frozen_with_a_message_that_says_so() {
+    let env = Env::new("test -f built || { echo boom-output; exit 3; }");
+    env.write("e2e/old.spec.ts", "orig\n");
+    env.run_ready("single");
+    env.hook(1, "echo weakened > e2e/old.spec.ts; touch built");
+    env.hook(2, "echo orig > e2e/old.spec.ts; touch built");
+    env.ok(&["flow", "run", "--all"]);
+    assert_eq!(env.calls(), 2);
+    let p = env.stdin(2);
+    assert!(p.contains("e2e/old.spec.ts"), "{p}");
+    assert!(p.contains("existed before this run"), "{p}");
+    assert!(!p.contains("red step"), "{p}");
     assert_eq!(env.state("0001"), "done");
 }
 

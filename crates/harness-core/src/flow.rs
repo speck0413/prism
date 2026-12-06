@@ -352,6 +352,12 @@ impl Run<'_> {
         // A run-scope flow that was stopped goes on with its rounds, session and spend.
         let first = self.wf.states[idx].clone();
         if first.scope == Scope::Run {
+            // The tests that exist before the session starts stay as they are; the ones it
+            // writes itself stay editable by it.
+            if let Some(patterns) = &first.freeze {
+                *self.frozen.borrow_mut() = trust::hash_matching(&self.ws.root, patterns);
+                *self.freeze_glob.borrow_mut() = patterns.clone();
+            }
             if let Some(saved) = RunState::load(self.ws, self.task.id, &first.id) {
                 attempts.insert(first.id.clone(), saved.attempts);
                 if !saved.session_id.is_empty() {
@@ -490,9 +496,6 @@ impl Run<'_> {
                             "attempt": attempt,
                         }),
                     );
-                    if st.scope == Scope::Run {
-                        self.keep_run_tests(&st);
-                    }
                     if self.budget_left().is_some_and(|left| left <= 0.0) {
                         let why = self.budget_spent();
                         return self.block(&st.id, why, log);
@@ -535,18 +538,6 @@ impl Run<'_> {
                 let _ = move_task(self.ws, &self.setup.ext, t.id, state, "");
             }
         }
-    }
-
-    /// The tests a run wrote in a round stay: new test files join the frozen set, so a later
-    /// round that deletes or edits one is sent back.
-    fn keep_run_tests(&self, st: &State) {
-        let Some(glob) = &st.freeze else { return };
-        let now = trust::hash_matching(&self.ws.root, glob);
-        let mut frozen = self.frozen.borrow_mut();
-        for (k, v) in now {
-            frozen.entry(k).or_insert(v);
-        }
-        *self.freeze_glob.borrow_mut() = glob.clone();
     }
 
     /// What is left of the run's budget; `None` when the cap is off.
@@ -876,7 +867,10 @@ impl Run<'_> {
                         crate::templates::text(
                             Some(self.ws),
                             "frozen-tests",
-                            &[("files", &changed.join(", "))],
+                            &[
+                                ("files", &changed.join(", ")),
+                                ("run", if st.scope == Scope::Run { "yes" } else { "" }),
+                            ],
                         ),
                         self.say("reason_frozen", &[]),
                         Cause::Mechanical("frozen tests"),
