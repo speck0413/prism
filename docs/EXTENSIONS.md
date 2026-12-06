@@ -35,17 +35,14 @@ export default function (h) {
       return { allow: false, reason: "rm -rf is not allowed here" };
   });
 
-  // Observe: every stream event, each finished call's dispatch record, workflow moves.
+  // Observe: every stream event, each finished call's dispatch record.
   h.on("event", (ev) => { if (ev.type === "done") h.log("cost " + ev.cost_usd); });
   h.on("after_turn", (rec) => h.write("last-call.json", JSON.stringify(rec)));
-  h.on("transition", (task, from, to) => h.log(`task ${task.id}: ${from} -> ${to}`));
 
   // `/branch` in `harness chat`; the returned text is printed.
   h.command({ name: "branch", description: "Show the git branch",
     run: (args, ctx) => ctx.exec("git", ["branch", "--show-current"]).stdout });
 
-  // A workflow state `kind = "lint"`; answer "pass", "fail" or "blocked".
-  h.step({ kind: "lint", run: (task, ctx) => (ctx.exec("npm", ["run", "lint"]).code === 0 ? "pass" : "fail") });
 
   // Status-line segment (`harness ext status`); empty text hides it.
   h.status((ctx) => "branch " + ctx.exec("git", ["branch", "--show-current"]).stdout.trim());
@@ -54,19 +51,17 @@ export default function (h) {
 
 ## API
 
-`h` has the host API below plus the registration functions. Tools, commands, steps and status
+`h` has the host API below plus the registration functions. Tools, commands and status
 handlers also receive `ctx`, which has only the host API.
 
 | Registration | Handler | Notes |
 |---|---|---|
 | `h.tool({name, description, schema, run})` | `run(args, ctx)` returns text (non-strings are JSON-encoded) | `schema` is JSON Schema for `args`; a throw becomes a tool error the model sees |
-| `h.on("before_turn", fn)` | `fn(turn)`, mutate `turn.prompt`, `turn.model`, `turn.tools` | `ask`, workflow dispatches, `chat` (chat can only change the prompt) |
+| `h.on("before_turn", fn)` | `fn(turn)`, mutate `turn.prompt`, `turn.model`, `turn.tools` | `ask`, `run`, `chat` (chat can only change the prompt) |
 | `h.on("event", fn)` | `fn(ev)`: the normalized event, e.g. `{type:"text", text}`, `{type:"tool_use", name, input}`, `{type:"done", cost_usd, ...}` | see docs/BACKENDS.md |
 | `h.on("after_turn", fn)` | `fn(record)`: the dispatch record (tokens, cost, `tool_counts`, `backend`, ...) | |
 | `h.on("pre_tool", fn)` | `fn({tool, input})`; return `{allow:false, reason}` or `false` to deny, anything else allows | first denial wins; a throw denies |
-| `h.on("transition", fn)` | `fn(task, from, to)` | task is `{id, title, workflow, state}`; fires for flow runs, `task move`, approve, reject |
 | `h.command({name, description, run})` | `run(args, ctx)` returns text to print | `/name args` in `harness chat` |
-| `h.step({kind, run})` | `run(task, ctx)` returns `"pass"`, `"fail"` or `"blocked"` | task is `{id, title, body, state, workflow}`; use `kind` in a workflow state (a state's `check` still runs afterwards); `agent`, `command`, `human` are reserved |
 | `h.status(fn)` | `fn(ctx)` returns a string | `harness ext status`; `Extensions::status_segments()` for UIs |
 
 Host API (`h.*` and `ctx.*`):

@@ -27,7 +27,7 @@ is sh, zsh, cmd or PowerShell.
     harness remote chat HOST:PATH [--model M]    start or reuse a detached session there, attach
     harness remote attach HOST:PATH [ID]         reattach; default: the newest session still running
     harness remote sessions HOST:PATH            list sessions
-    harness remote run HOST:PATH -- ARGS...      run a harness command detached, e.g. -- flow run --all
+    harness remote run HOST:PATH -- ARGS...      run a harness command detached, e.g. -- run
     harness remote logs HOST:PATH [--follow]     newest .harness/runs/remote-<ts>.log; --follow ends with the run
     harness remote stop HOST:PATH [ID]           stop a session (default: newest not stopped); prints its final status
 
@@ -93,31 +93,20 @@ The workspace is the nearest directory at or above it that has `.harness/`.
 | `session.start` | `path`, `model`?, `task`?, `mode`? (`auto`, `chat`, `code`) | `{id}` (a detached holder; needs claude installed and signed in). With a `mode` the holder routes every message like a chat on this machine does |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
-| `session.send` | `path`, `id`, `text`, `cid`?, `mode`?, `profile`? (`ask`, `research`, `build`), `web`?, `mcp`?, `tier`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
+| `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
 | `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached harness command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
-| `board` | `path` | the board snapshot (columns and cards) |
 | `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |
-| `thread` | `path`, `id` | `{entries}`: the task's thread |
-| `conversation` | `path`, `id` | `{turns}`: the task's dispatches as conversation turns |
 | `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
-| `workflows` | `path` | `{names}` |
-| `tasks.add` | `path`, `title`, `workflow`? (default `standard`) | `{id,title,state}` |
-| `actions.approve`, `actions.reject`, `actions.retry` | `path`, `id`, `note`? | `{state}`: the task's state afterwards |
-| `actions.move` | `path`, `id`, `to`, `note`? | `{state}` |
-| `actions.note` | `path`, `id`, `text` | `{delivery}`: `{delivery:"session",session}` (sent to the running agent) or `{delivery:"pending"}` (read at the next run) |
-| `actions.run` | `path`, `id` | `{log}`: starts `flow run <id>` detached |
-| `check_log` | `path`, `id` | `{log}`: `{path,text}` of the task's newest check log, or `null` |
-| `plan` | `path`, `request` or `turns` (`[{user, text}]`, framed by the host's template), `tier`? | `{added:[{id,title,state}], text}`: runs the planner on the host; the tasks also arrive through `ws.watch` |
-| `settings.get` | `path` | harness.toml as data (`config`), `show_models`, `model`, `flow_tier`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
-| `settings.set` | `path`, `key` (`show_models`, `flow.tier`, `model`), `value` | `{message}` |
-| `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `workflows`, `memory`), `text` / `key` | `{message}` |
+| `settings.get` | `path` | harness.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
+| `settings.set` | `path`, `key` (`show_models`, `model`), `value` | `{message}` |
+| `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `memory`), `text` / `key` | `{message}` |
 | `settings.trust` | `path`, `seen`? (file name to hash) | `{message}`: trusts the extensions, refused if the code is not what `seen` says was shown |
 | `settings.pin` | `path`, `family` (or `role:NAME`), `pin` | `{message}` |
 | `reload` | `path`, `items`? (none: all) | `{changes:[[item,what]], unchanged, restart, reasons, warnings}` against what this connection last saw; sessions that must restart are told to |
 | `context.items`, `context.item` | `path`, `name` | `{items:[{name,description}]}`; `{text}` (wrapped for a message) |
-| `ws.watch` | `path` | streams `ws.event` notifications (`{stream, event}`, the same events the local UIs get from `events::watch`: `task_changed`, `thread_appended`, `dispatch_recorded`, `reload_needed`, `context_changed`); ends when the connection closes |
+| `ws.watch` | `path` | streams `ws.event` notifications (`{stream, event}`, the same events the local UIs get from `events::watch`: `dispatch_recorded`, `reload_needed`, `context_changed`); ends when the connection closes |
 
 `hello` runs `claude --version` to resolve claude and, unless `signin` is false, `claude auth
 status` for `loggedIn`: `true`, `false`, or `null` when it could not be asked. Only that flag is read
@@ -176,7 +165,7 @@ A failed request has `error: {code, message, data:{type}}`; `type` is one of:
 ## Using it from a UI
 The terminal UI and the desktop app open `host:path` through one trait, `harness_core::api::Workspace`,
 that a folder on this machine (`LocalWorkspace`) and one over rpc (`remote::RemoteWorkspace`) both
-implement: board, thread, conversation, runs, context, workflows, add task, actions, check log,
+implement: runs, context,
 status, live `watch`, sessions, chat, stop session, logs. View code never asks where the folder is.
 
 How the bytes travel is one more seam, `harness_core::client::Transport` (`launch(host, command)`
@@ -184,7 +173,7 @@ returns a `Link`: a writer, a reader, and a handle on the far end). `SshTranspor
 `ssh`; `harness_core::tls::TlsTransport` is the direct TLS connection (see below); another transport
 only has to give back a `Link`. `AutoTransport` picks by address: `tls://host:port` is TLS, anything
 else is ssh, and it is what both UIs and the `remote` commands use, so reconnect, several viewers and
-the live board work the same over either. A `tls://` address that was never paired is not an error to
+live events work the same over either. A `tls://` address that was never paired is not an error to
 retry: the connect dialog (egui) and Open remote (TUI) say to pair first and show
 `harness remote pair HOST:PORT` to copy; pairing itself is only ever done in a terminal. One connection is shared by all
 callers; a reader thread routes each answer to the request waiting for it and each notification to

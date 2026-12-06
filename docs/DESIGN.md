@@ -11,7 +11,7 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 ## Principles
 1. **Minimal by default.** Pi's system prompt and four tools (Read, Edit, Write, Bash). Nothing else
    loads unless the workspace asks for it.
-2. **Workspace only.** MCP servers, skills, subagents, prompts, tasks and workflows come only from
+2. **Workspace only.** MCP servers, skills, subagents, prompts and agents come only from
    `<workspace>/.harness/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
    user settings, plugins or global MCP.
 3. **Everything editable.** Every word a model reads is a markdown file under `.harness/`: roles
@@ -39,16 +39,11 @@ crates/harness-egui        bin `harness-gui`: egui front end over the same core
 ```
 harness.toml               model, permission mode, allowlist, check commands, council
 prompts/system.md          system prompt (pi-derived, templated)
-prompts/flow-rubric.md     the planner's rubric for tier, review and ui (context item `rubric:flow`)
 prompts/*.md, prompts/canary/*.md   every other text a model reads (see Everything is external)
 mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
 design/<name>.md           design guide overrides or additions (see Design guides)
 skills/<name>/SKILL.md     skills (frontmatter: name, description)
-agents/<name>.md           subagents + workflow roles (frontmatter: name, description, model, tools, backend, compaction)
-workflows/<name>.toml      state machines
-tasks/<id>-<slug>.md       tasks (frontmatter: id, title, state, workflow, created, updated, compaction?, milestone?,
-                           review_group?, review?, ui?, tools?, skills?, mcp?) + body
-runs/milestones/<group>.json  review group memory: base commit, rounds, reviewed, blocked (gitignored)
+agents/<name>.md           subagents + roles (frontmatter: name, description, model, tools, backend, compaction)
 runs/dispatches.jsonl      one record per Claude call (gitignored)
 runs/context.jsonl         one record per context load: ts, session_id, item, bytes (gitignored)
 runs/mcp-requests/<name>.json  pending "attach this MCP server" requests (gitignored)
@@ -72,23 +67,12 @@ inline_max_chars = 2000          # rules files and memory up to this size stay i
 # headroom_tokens = 20000        # `harness canary --max` is capped at the model's context limit minus this
 
 [checks]
-test = "cargo test"              # used by workflows as {{checks.test}}
-ui = "harness ui-check"          # extra check for `ui: true` tasks (web projects); delete the line to turn it off
-e2e = "npx playwright test"      # the tiers' check, {{checks.e2e}}; `harness init` writes
+test = "cargo test"              # the check `harness run` gates on
+ui = "harness ui-check"          # extra check for web projects; delete the line to turn it off
+e2e = "npx playwright test"      # end-to-end check; `harness init` writes
                                  # one that fits the project it finds (Cargo.toml, package.json, pytest)
-e2e_list = "npx playwright test --list"   # red's precheck: the tests are found
-test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; later states may not change them
-
-[auto]                           # see Auto mode
-floor = "haiku"
-ceiling = "opus"
-planner = "sonnet"
-review_floor = "sonnet"
-
-[modes]                          # see Modes
-ask_tools = []                   # an ask turn: none, or ["Read"]
-research_tools = ["WebSearch", "WebFetch", "Read"]
-research_mcp = []                # mcp.json servers attached for a research turn only
+e2e_list = "npx playwright test --list"   # must exit 0: the tests are found
+test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # test files a run may not change
 
 [models]
 catalogue_url = "https://models.dev/api.json"
@@ -108,8 +92,7 @@ max_turns_per_call = 200
 max_wall_minutes_per_call = 60.0
 repeat_tool_limit = 8
 
-[flow]
-tier = "auto"                    # the workflow new tasks get: auto (the planner picks) | quick | standard | full; `harness plan --flow` wins, Code mode can override it per request
+[run]
 tail_lines = 40                  # last lines of a failed check's output the next attempt is shown
 
 [council]
@@ -150,9 +133,8 @@ back.
 `unrecognized_model` in the result or stderr) marks the model unavailable. If the setting was a
 family, the harness retries **once** with the cheapest remaining available model of the same family,
 else the newest model of the next family up by catalogue input price, and prints one line saying so
-(`ask`, workflow dispatches and `chat`; in chat the last message is resent). A pinned model fails
-loudly instead. `catalogue::rank_by_price()` orders models by price; auto mode's escalation ladder and
-`harness advise` use it. No tier order is hardcoded.
+(`ask`, `run` and `chat`; in chat the last message is resent). A pinned model fails
+loudly instead. `catalogue::rank_by_price()` orders models by price; `harness advise` uses it. No tier order is hardcoded.
 
 The default `allow` list holds `cargo`, `git status`, `git diff`, `ls`, `rg`, `cd`, plus nine
 read-only inspection commands (`grep`, `find`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `sed -n`)
@@ -173,7 +155,7 @@ cheapest available catalogue model (the next one if it is refused), prompt "ok".
 `{label, cli_version, model, input_total, ts}` to `<cache>/cli-fingerprints.jsonl`, where
 `input_total = input + cache_read + cache_creation` tokens, and reports the change against the last
 record of another version on the same model, for example "Claude Code 2.1.334 sends +412 tokens per
-call compared with 2.1.333". `ask`, `chat`, `flow run` and `doctor` run it once automatically when
+call compared with 2.1.333". `ask`, `chat`, `run` and `doctor` run it once automatically when
 `claude --version` differs from the last fingerprint (silent when the catalogue lists no priced
 model). The advisor reports the drift too.
 
@@ -189,14 +171,14 @@ a live session's process is not killed between results, and detached session hol
 stopped. Windows: `taskkill /T` on the backend's tree (best effort; no Job Object).
 
 ## Reload
-`reload::Reloadable` holds the setup (config, prompts, skills, agents, mcp, extensions, workflows,
+`reload::Reloadable` holds the setup (config, prompts, skills, agents, mcp, extensions,
 memory, design, models) and `reload(items)` re-reads items (`config prompts skills agents mcp
-extensions workflows memory design models`, or all). Its `Report` lists what changed per item, any
+extensions memory design models`, or all). Its `Report` lists what changed per item, any
 warnings (an invalid config keeps the old one), and whether a live session must restart: true when
 the system prompt, tools, subagents, MCP servers or the resolved model changed. `models` fetches the
 catalogue again regardless of its age.
 - Chat: `/reload [item|all]`. When a restart is needed the session restarts with `--resume` and says it
-  costs one uncached turn; otherwise nothing restarts (workflows, design edits that do not touch the
+  costs one uncached turn; otherwise nothing restarts (design edits that do not touch the
   prompt, extensions).
 - `watch::Watch::spawn(ws, interval)` polls the modification times and sizes under `.harness/`
   (and the root rules files) every 2 s on a thread, no new dependency, and sends the items that
@@ -212,7 +194,6 @@ Thresholds are `[advisor]` keys in harness.toml:
 | Rule | Fires when | Key (default) |
 |---|---|---|
 | `expensive-model` | at least N dispatches with output under M tokens and no tool calls ran on a model priced R times the baseline (the cheapest of the newest available model of each family) | `tiny_turn_min_count` (3), `tiny_turn_max_output_tokens` (300), `price_ratio` (4.0) |
-| `repeated-retries` | a blocked task's state ran max_attempts times, all on the cheapest model | the workflow's `max_attempts` |
 | `skill-unused` | a skill has no load in `context.jsonl` since the oldest of the last N sessions (needs N sessions) | `skill_sessions` (20) |
 | `skill-no-follow-up` | a skill was loaded and was the last tool use of the session, in at least N sessions | `skill_no_tool_min` (3) |
 | `size-limit` | skill body, skill description, or a rules file over its limit | `skill_max_chars` (8000), `skill_description_max_chars` (200), `rules_max_factor` (3, times `[context] inline_max_chars`) |
@@ -294,11 +275,10 @@ window = 90000          # <tokens> | "off"
 - The removed `auto` mode (a target from the model's context price tier, `default_window` and the
   canary, then calibrated) is gone; an old `"auto"` value reads as `off`, and the old `tier_margin` and
   `default_window` keys are ignored.
-- **Overrides**, highest precedence first: a task's frontmatter `compaction: <tokens|off>`,
-  then the agent's frontmatter `compaction:` (workflow roles and the council; the task's beats the
-  agent's), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. An
+- **Overrides**, highest precedence first: the agent's frontmatter `compaction:` (roles and the
+  council), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. An
   invalid value is an error before the call
-  (never a guess). Interactive `ask` and `chat` have no task or agent, so only the config applies.
+  (never a guess). Interactive `ask` and `chat` have no agent, so only the config applies.
 - **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
   environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
   `autoCompactWindow` settings key is clamped to at least 100000 and is never used. `off` sets
@@ -316,7 +296,7 @@ window = 90000          # <tokens> | "off"
 - **Visibility.** `harness models` appends `compaction: <setting> (<source>)` to each family row and
   `harness doctor` prints it for the configured model, followed by one `compaction override: agent
   <name> = <value>` line per agent file that sets one. The source says `config [compaction.haiku]`,
-  `task 0003 frontmatter`, `agent tdd-red frontmatter`, or `config [compaction] default`.
+  `agent run frontmatter`, or `config [compaction] default`.
 
 ## Context panel
 `harness context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
@@ -345,7 +325,7 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
   cache_creation` from the session's transcript (a subagent's messages, marked by
   `parent_tool_use_id`, are skipped); the limit is the catalogue's `limit.context` for the model in
   the session's init event; `free_space = limit - total`; `percent` is of the limit, one decimal.
-- **Auto-compact:** `setting`/`source` are the effective compaction (config level: a task's or an
+- **Auto-compact:** `setting`/`source` are the effective compaction (config level: an
   agent's own override is not known to a panel). `trigger` is the context size it is meant to fire at
   (auto: the target; an explicit window: the observed trigger of that setting from calibration, else
   scaled by the best ratio or 65000/40000), `buffer = limit - trigger`. With `off` or the CLI's own
@@ -421,100 +401,11 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   probe reply is checked for the George prefix, no `very`, the exact last line `ACK <n>`, and the
   codename. Saved as `<cache>/canary/<model-id>-hard.json`; `--accept` prefers it when it exists.
 
-## Auto mode
-The goal is cost: small models (Haiku, Sonnet) implement, stronger models plan and review, and a
-failure moves the work up a model. Claude Code uses one model per session; this does not.
-
-**Config.** `model = "auto"` in `harness.toml`, or `model: auto` in an agent's frontmatter. A role
-keeps its own model unless it says `auto` (so setting `model = "auto"` globally changes only the
-roles with no `model:` of their own; the shipped agent files name `sonnet`, so edit
-`implementer.md`, `tdd-red.md` and the review roles to `model: auto` to switch them on). `[flow]
-red_model` / `redteam_model` still beat it.
-```toml
-[auto]
-floor = "haiku"          # cheapest family; a task with no `model:` starts here
-ceiling = "opus"         # escalation never goes past it
-planner = "sonnet"       # where there is no task to size by: the planner role, `ask`, an unrouted chat
-review_floor = "sonnet"  # review roles run on max(task model, this)
-floor_min_review = "light"  # a task implemented on the floor model gets at least this review (none = off)
-```
-All four are family words resolved through the catalogue. **Their order is never written down**: the
-ladder is the catalogue's newest-per-family models ranked by `rank_by_price`, cut to the families from
-`floor` to `ceiling`. With no priced catalogue the ladder is empty and nothing escalates. (A written
-`[auto] ladder` replaces all of this; see "Named models and mixed backends".)
-
-**Defaults.** `harness init` writes `model = "auto"` and `model: auto` in the planner, `tdd-red`,
-`implementer`, `red-team` and `milestone-red-team` agent files (the subagents `worker` and `explorer`
-keep fixed models: they are not sized per task), and `harness plan` defaults to `--flow auto`. Strong
-models come from the rules, not from agent files: the planner runs on `[auto] planner`, reviews on
-`max(task model, review_floor)`. An explicit `--model`, a family or a pinned id in an agent file still
-wins. Existing workspaces keep their files (`init` never overwrites).
-
-**Floor audit.** When a task's implementer runs on the floor family (the cheapest, today Haiku), the
-harness raises the task's `review` to at least `[auto] floor_min_review` (default `light`; `none`
-turns the rule off), writes it to the task file and records a `handoff` thread entry
-`review raised none → light: ...`. The cheapest model is the likeliest to miss things, so its work is
-always audited. (To be tuned by the benchmark.)
-
-**Hidden models.** `[ui] show_models = false` (default): `harness doctor` prints one line,
-`model: auto (resolved: <id>)`, and front ends should hide model lists, pickers and model columns
-(`Config::show_models()`); `harness models` always works. `true` restores the detailed lines.
-
-**Model per task.** The planner sets `model: <family>` in each task's frontmatter
-(`harness task add ... --model <family>`; the planner prompt says so). The rubric (`rubric:flow`,
-section "Model", marked "to be tuned by the flow-ladder benchmark") guides it: haiku for small,
-well-specified changes with clear tests; sonnet for multi-file work, UI or unclear requirements; opus
-only for review of high-risk groups or after an escalation. With `auto` an implementer role (any
-state that is not a review) uses the task's model; a review role (a milestone state, or a state with
-`signal_fails`) uses `max(task model, review_floor)`, and a group review the highest model among
-the group's tasks.
-
-**Escalation.** When an attempt fails (a check failed, or `changes_needed` was counted against it) and
-another attempt follows, the task's model moves one rung up the ladder, unless it is the ceiling.
-- The thread gets an entry of kind `handoff`: `escalated haiku → sonnet after: <reason>`
-  (`check failed`, `precheck failed`, `ui check failed`, `changes_needed: <note>`, ...). Every dispatch
-  that then runs on the escalated model carries `escalated_from: "haiku"` in its record.
-- One rung per failed attempt, never past the ceiling. A review that returns `changes_needed` counts
-  against the implementer state it sends the task back to, so that state's next attempt is higher.
-  Only a failed state that runs on the task's auto model (or sends the task back to one) escalates;
-  a role with its own model fixed does not, and group reviews never do.
-- **Sessions.** A resumed session cannot change model (the prompt cache is keyed on it), so an
-  escalated attempt starts a fresh session for that state, and `session = "continue"` only continues a
-  session that ran on the same model. The cost is one uncached start, accepted on purpose.
-- Within one state's attempts the model stays fixed unless it escalates.
-
-**Chat.** A chat with `model = "auto"` (or `--model auto`) starts no session until the first message.
-A cheap router call (the floor model, no tools, system prompt = `.harness/prompts/router.md`, written by
-`init`) answers with two last lines, `MODEL: <family>` and `KIND: <ask|research|build>` (see Modes); the
-model must be on the ladder, else `[auto] planner` is used and a note is printed. The session starts on
-that model. Each later message in Auto or Chat mode is routed again (not while a turn runs: a message
-sent mid-turn joins it), but a running chat only moves *up* the ladder, because moving down would restart
-it for a saving smaller than the uncached turn. `/model <name>` pins a model (no more model routing);
-`/model auto` hands the choice back. Detached sessions do not route: `auto` there means the `planner`
-family.
-
-**Visibility.** `harness board` cards and `stats --by model` show the model. `stats --by escalation`
-groups the dispatches by `escalated_from` (`from haiku`, `none`). `harness advise` adds the rule
-`escalation`: "role X escalated in N of M tasks: consider starting it on <higher>", when N reaches
-`[advisor] escalation_min_tasks` (2) and N/M reaches `escalation_ratio` (0.5).
-
-## Named models and mixed backends (`[models.<name>]`, `[auto] ladder`)
-The ladder can mix Claude and other agents, so a cheap local model has an escalation path.
+## Named models and mixed backends (`[models.<name>]`)
+A model can be another agent, so a cheap local model is a name away.
 `haiku`, `sonnet` and `opus` need no entry. Any other name comes from a `[models.<name>]` table,
-and a model setting (a task's `model:`, an agent file, `[auto] ladder`) that names one runs on that
-entry's backend; the dispatch record's `backend` is the entry's name.
-```toml
-[auto]
-ladder = ["qwen4", "haiku", "sonnet"]   # cheapest first; first = floor, last = ceiling
-floor_first_edit_calls = 12             # floor model: this many tool calls with no edit hands the task up
-floor_max_minutes = 25                  # floor model: a wall-time cap hands the task up (and floor_max_turns)
-```
-`ladder` replaces `floor` and `ceiling` (they map onto its two ends, and a config without `ladder`
-works exactly as before). Escalation is unchanged and does not care about the backend: the first
-capability failure is retried on the same model with the feedback, the second goes up a rung; a floor
-model that blocks, edits nothing, hits a cap, or cannot be reached (an error from the server) is
-replaced at once. A rung that cannot resume (pi) starts every attempt afresh. Partial work stays in
-the working tree, so the next rung continues from the files as they are (no commit is made).
+and a model setting (an agent file, `[route]`, `model`) that names one runs on that
+entry's backend; the dispatch record's `backend` is the entry's name. A rung that cannot resume (pi) starts every attempt afresh.
 
 **`backend = "claude"` with a `base_url`** runs the same Claude Code CLI, with the same hooks, write
 guard, sandbox settings and tools, against a server that speaks Anthropic's `/v1/messages`. The call
@@ -576,59 +467,6 @@ min_p 0), a large `max_tokens` because thinking counts toward it, one request at
 (`floor_first_edit_calls`). The commented block in the `harness.toml` template has all of these.
 `pi` is looked up on PATH; `$HARNESS_PI_BIN` overrides it (tests use a fake).
 
-## Modes
-Chat has three modes, kept per chat session (persisted under the session id in
-`.harness/runs/chat-modes.json`, with the profile last used) and **Auto** by default: `Auto | Chat | Code`
-(`modes.rs`). The word for what a message is comes from the router, the same single call that sizes the
-model, with no extra cost: `router.md` ends with `MODEL: <family>` then `KIND: <ask|research|build>`.
-`auto::parse_answer` reads those two last lines; a missing or unknown `KIND` means `ask`, and anything after
-the lines spoils the reply (the planner family and ask are used, with a note in Logs).
-
-| Mode | Every message |
-|---|---|
-| Auto | goes where its kind says: ask or research to a chat turn; build to an offer, "Make this a task" or "Just answer" |
-| Chat | is an ask or a research turn as the router decides (a build request is just answered) |
-| Code | goes straight to the planner (`planner::plan`, as `harness plan`); the router is not called |
-
-`/web <question>` forces research in any mode but Code, without a router call. `/mode auto|chat|code`
-and `/task` work in both UIs; the TUI also has `Alt+M` (Ctrl+M is Enter in many terminals) and a click on the chip.
-
-**Call profiles** (`Setup::chat_session`, tunables in `[modes]`):
-
-| | ask | research | build (Code) |
-|---|---|---|---|
-| tools | `[modes] ask_tools` (none, or `Read`) | `[modes] research_tools` (`WebSearch`, `WebFetch`, `Read`) | the roles' tools (`[tools]`, plus `Agent`) |
-| allow list | as configured | plus the web tools | as configured |
-| subagents (`--agents`) | none | none | the workspace's |
-| MCP servers | the ones the person enabled | those, plus `[modes] research_mcp` for this profile only; the rest stay lazy | task-scoped, as before |
-| system prompt | tools, rules, manifest; rules and memory **not** inlined | the same plus `mode-research.md` | everything inlined as before |
-| model | by difficulty (the router's `MODEL:`; only moves up) | the same | per task (planner) |
-
-The context manifest stays in ask and research (lazy loading is unchanged; with no `Bash` the agent cannot
-load an item, which is the point of a cheap turn). Profiles never use `bypassPermissions`; the web tools are
-added to `--allowedTools` for research only.
-
-**Switching.** The live session keeps its profile (kind, model, tools, servers). A message that needs a
-different one restarts the session with `--resume` and the new flags; the same profile never restarts it.
-This costs one uncached turn and is written to Logs ("the chat now needs the research profile: ..."), never
-into the conversation. A message sent while a turn runs is not routed: it joins the turn.
-
-**Build.** In Auto a build request is not answered: the chat offers "Make this a task" and "Just answer". "Make
-this a task" (also a quiet button under the newest reply in Chat, and `/task`) turns the conversation so far
-into `harness plan` input (`chat-handoff.md`, the turns labelled with `handoff_user` / `handoff_assistant` of
-`messages.md`) and runs the planner; the answer is one line, "Added N tasks: ...". In Code mode the message is
-the planner's request as typed.
-
-**Measuring.** `harness context --profile ask|research|build` runs the overhead probe with that profile's real
-flags (cached per configuration); without the flag it measures the profile the session last used. The
-fake-claude test `the_overhead_probe_measures_each_profile_with_its_own_flags` prints fixed overheads for a
-stand-in CLI whose tool definitions weigh 400 tokens (900 for web tools): ask 435, research 2681, build 2754 -
-the shape (ask is a fraction of build, research sits near build because of the web tools) is the claim, the
-numbers are the fake's. The real ones: in the chat, send one message that is a question, then run
-`harness context` (it measures the ask profile and shows system tools, prompt, manifest and MCP separately); send
-a `/web` question and run `harness context` again for research; run `harness context --profile build` (or
-`harness context` after a `harness ask`) for the Code profile.
-
 ## Guard
 `[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not
 work. `0` turns a rule off.
@@ -669,7 +507,7 @@ detached (tmux or `setsid nohup` on Unix, a detached process group on Windows), 
 starter; `session list|attach|stop` and `chat --detached` use the same files. `harness remote ...`
 runs on another host, of any OS, through one entry point: the client runs `ssh HOST harness rpc` and
 talks newline-delimited JSON-RPC 2.0 on its stdin and stdout (`hello`, `init`, `status`, `sessions`,
-`session.*`, `run`, `logs`, `board`, `context`; typed errors; a protocol version). Everything is
+`session.*`, `run`, `logs`, `context`; typed errors; a protocol version). Everything is
 passed as JSON, never as shell text, so the host's shell (sh, cmd, PowerShell) does not matter, and
 no `tmux`, `uname` or POSIX quoting is needed there. The client finds the host binary on PATH, else at
 `~/.local/bin/harness` (Unix) or `%LOCALAPPDATA%\harness\harness.exe` (Windows), and remembers which
@@ -749,7 +587,7 @@ manifest is one line, "Load an item with `harness ctx load <name>` when the task
   - `chat` restarts the session with `--resume` and the server attached and prints one line saying this
     costs one uncached turn. For a request from the agent it then sends "mcp:<name> is now enabled;
     continue."; for `/mcp:<name>` it waits for the next message.
-  - `ask` and workflow dispatches (`flow`, `plan`, `retro`) run exactly one more turn with `--resume`, the
+  - `ask` and one-shot dispatches (`run`, `retro`) run exactly one more turn with `--resume`, the
     server attached and that continuation message.
   - Only `claude/` knows the flags involved. Extension tools stay auto-attached as before.
 - **Forcing in chat:** `/skill:<name>`, `/rules:<file>`, `/design:<name>` and `/memory` put that item's
@@ -759,7 +597,7 @@ manifest is one line, "Load an item with `harness ctx load <name>` when the task
 The default system prompt's rules carry three lines: question the user's assumptions and say plainly when
 you disagree or know a better way; do not guess at unclear requirements, ask, and when nobody can answer
 (an unattended run) state the assumption you made; never claim something works unless you checked it.
-The default workflow roles `tdd-red`, `implementer` and `red-team` end with `SIGNAL: done|changes_needed|blocked
+The default `run` role ends with `SIGNAL: done|changes_needed|blocked
 <short note; list assumptions you made>` and are told to block only when a requirement is too ambiguous to
 test, so an unattended run records what it assumed instead of stopping or guessing silently.
 
@@ -781,15 +619,14 @@ that belong to a particular build pipeline; the rules themselves are unchanged.
 
 ## Subagents
 `.harness/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.
-The same files are the roles that workflow states dispatch (their body becomes the user-message
-preamble for that state, and their `model`/`tools` override the defaults for that call).
-A file with `subagent: false` is a workflow role only and is not offered.
+The same files are the roles `harness run` and the council dispatch (their body becomes the user-message
+preamble, and their `model`/`tools` override the defaults for that call).
+A file with `subagent: false` is a role only and is not offered.
 
 **On by default.** `harness init` writes two subagents (never overwriting): `worker` (model `sonnet`,
 tools `Read,Edit,Write,Bash`: implement exactly the brief, smallest change, run the checks it names,
 reply in at most 10 lines) and `explorer` (model `haiku`, tools `Read,Bash`: find facts, read only,
-reply with `file:line` evidence in at most 10 lines). They have no SIGNAL line: they are not workflow
-roles. Delete both files to run without subagents; then the `Agent` tool, `--agents` and the rules below
+reply with `file:line` evidence in at most 10 lines). They have no SIGNAL line. Delete both files to run without subagents; then the `Agent` tool, `--agents` and the rules below
 cost nothing.
 
 **Orchestration rules.** The default `system.md` has a `{{#subagents}} ... {{/subagents}}` block in
@@ -813,274 +650,8 @@ A workspace agent with a built-in's name replaces it and is not denied. If the p
 excluded and a warning is printed; the call goes ahead. Dependence on Claude Code: the `Agent(<type>)`
 rule syntax and the `agents` field of the init event.
 
-## Tasks
-Markdown files with TOML-free YAML-ish frontmatter (`key: value` lines between `---`). IDs are
-zero-padded integers. CLI: `harness task add|list|show|move|rm`.
-
-## Per-task scoping
-A task can name what it needs, so every dispatch gets a minimal, focused set (least privilege, fewest
-items). Frontmatter `tools:`, `skills:` and `mcp:` (comma lists; `harness task add --tools --skills
---mcp`). The planner prompt and `rubric:flow` tell the planner to set them only when it knows, and
-mark the guidance "to be tuned by the benchmark". All three are optional; a task that lists none runs
-exactly as before.
-
-- **Tools.** The call's `--tools` is the role's tools (the agent file's, else `[tools]`) narrowed to
-  those the task lists, in the role's order. It is never wider than the role's. An empty intersection
-  is an error before the call. A task that does not keep `Agent` also drops the `--agents` definitions.
-  A task that lists tools but not `Bash` cannot run `harness ctx load`.
-- **Skills.** Each listed skill is read and added to the state prompt as `<context name="skill:x">`,
-  not left lazy. An unknown skill is an error before the call.
-- **MCP.** Listed servers are attached at the start of the call (`--mcp-config`), so no restart turn.
-  An unknown server is an error before the call. Extension tools are attached as before.
-- **Record.** The dispatch record has `tools` (what `--tools` was), `skills` and `mcp` (omitted when
-  empty). `board::Card` carries the task's own lists as `tools`, `skills` and `mcp` for the UIs'
-  Details view. Review-group calls cover several tasks and run with the role's own set.
-- **Unlisted loads.** `harness ctx load` of a skill or server the task does not list still works and
-  follows the normal request/resume path for servers, but the call's `context.jsonl` line gets
-  `"task":"0007"` and `"unlisted":true`. The backend tells the child which task it serves
-  (`HARNESS_TASK`) and what the task lists (`HARNESS_LISTED`, set only for a task that lists
-  something; a task listing nothing is unscoped and never flagged). Design guides, rules, memory and
-  the task thread are not scoped.
-- **Advisor.** Rule `task-under-scoped`: "task 0007 loaded M unlisted items (x, y): the planner
-  under-scoped it", once a task has at least `[advisor] unlisted_load_min` (default 2) distinct
-  unlisted items.
-- **Measuring.** The saving is the tool definitions and the skills' manifest weight per call. The
-  overhead probe behind `harness context` runs `claude` with the session's real flags, so with
-  `[tools] tools = [...]` set to the task's list it reports the system-prompt-plus-tool-definition
-  size (its cache key includes the tool set); compare it with the default list.
-
-## Run-scope workflow: single
-
-The `single` workflow answers a structural UX gap (a task split loses the brief's hard requirements and
-nobody owns the whole experience). It is one state of `scope = "run"`: one long Sonnet session works
-through every open task of the workflow, then the harness judges it in code. Select it with `--flow` or
-`[flow] tier`. No red step; end-to-end tests only. `harness plan` makes one task from the request and no
-planner runs; the `single` agent builds everything and has no subagents. (The `lead` and `orchestrated`
-variants, with a team of subagents, a lean shell and a blind tester, were tried and removed; they are in
-git history, tag `pre-prune-2026-12-06`.)
-
-- **Brief.** `harness plan` saves the request to `.harness/brief.md`. Every run prompt (`prompts/orchestrate.md`)
-  carries it verbatim and names the path; later rounds resume the session and send only the failure. 
-- **Gates in code.** The state's `check` (e2e) and `ui_check` run after the session; on failure the harness resumes
-  the same session (`--resume`) with the failure, up to `max_attempts` rounds, then blocks every task of the run.
-  Runaway guard, budget, sandbox, open policy and deny list apply as to any call.
-- **Frozen tests.** Before the session starts the files matching `test_glob` are hashed; a round that edits or
-  deletes one of those is sent back before the gates run. Tests the session wrote itself during the run stay editable.
-- **Ceiling.** `[auto] ceiling` defaults to `sonnet`: no call, role, subagent or escalation uses a family above it
-  (price ranked from the catalogue). An escalation at the ceiling is refused and recorded as an error in the
-  thread. Opus is opt-in by raising the ceiling; the council keeps its own models.
-
-### Prompt mode and gates (the 2x2)
-
-`[prompt] mode = "own"` (default) runs workflow calls under the harness's pi-style `--system-prompt` and the
-role's minimal `--tools`. `"claude-code"` passes no `--system-prompt` and no `--tools` (Claude Code's own prompt
-and default tools); the role text goes to `--append-system-prompt`. Isolation (`--setting-sources ""`, `--strict-mcp-config`, no slash commands), the sandbox settings, the
-deny list, `--disallowedTools` and the pre-tool hook (writeguard) are unchanged. It applies to calls made through
-the flow runner and the planner, not to chat or `ask`. `[gates] enabled = false` makes a run-scope flow run its
-session once with no e2e or ui check and no resume rounds. Flag names verified against `claude --help` (2.1.333).
-
-## Workflows (state machines)
-```toml
-name = "full"        # the shipped tiers are described below; this is `full`
-description = "red -> green -> red team -> human approval"
-
-[[state]]
-id = "red"
-kind = "agent"            # agent | command | human
-agent = "tdd-red"
-precheck = "{{checks.e2e_list}}"  # optional; must exit 0 first (the tests are found, so a missing runner is not a red)
-check = "{{checks.e2e}}"  # optional; run after the agent
-expect = "fail"           # pass | fail: what the check must do to advance
-freeze = "{{checks.test_glob}}"   # optional; hash these files once the state passes
-
-[[state]]
-id = "green"
-kind = "agent"
-agent = "implementer"
-check = "{{checks.e2e}}"
-expect = "pass"
-frozen = true             # the frozen files must be unchanged, or the attempt fails
-max_attempts = 3
-
-[[state]]
-id = "redteam"
-kind = "agent"
-agent = "red-team"
-check = "{{checks.e2e}}"  # tests it adds must pass, or the task goes back to green
-expect = "pass"
-frozen = true
-signal_fails = true       # a `changes_needed` signal fails the state even when the check passes
-on_fail = "green"         # where a `changes_needed` signal (or failed check) sends the task
-
-[[state]]
-id = "approve"
-kind = "human"
-```
-Rules (ported from PRISM's default policy): advance one state forward on success; on failure go to
-`on_fail` (any earlier state) or retry the same state until `max_attempts` (default 2), then the task
-is `blocked`. Every agent's final message must end with a signal line:
-`SIGNAL: done|changes_needed|blocked <one-line note>`. Only the final assistant message is read
-(text earlier in the turn is ignored, so a quoted old signal cannot win); `**bold**`, backticks and
-punctuation after the word are tolerated. A final message with no signal, or a garbled one, blocks the
-task with its own reason ("no SIGNAL line in the final message", "malformed signal ..."), distinct
-from an agent's own `blocked`. A result with `is_error` blocks with "backend error: ..."; a usage
-limit (a non-allowed `rate_limit_event`) parks the task where it is and prints the reset time.
-- `done`: I finished my step. If the state has a `check`, the check then decides by exit code against `expect`.
-- `changes_needed`: used by reviewers such as red-team; with no `check` it sends the task to `on_fail` with the note.
-  In a state with a `check` it carries only the note and the check still runs and decides.
-- `blocked`: cannot proceed; the task is blocked.
-The old words stay accepted: `pass` is `done`, `fail` is `changes_needed`. (A red step that reported
-`fail` because its new test fails, as intended, used to be read as "the step failed"; hence the rename.) Command states
-and checks are judged by exit code only; the agent gets the path to the saved output, not a digest.
-A task's frontmatter `state` is the source of truth; transitions are appended to the task body under
-`## History`.
-
-### Tiers, session continue, review groups
-
-`harness init` writes four workflows (never overwriting a file):
-
-| file | states | use |
-|---|---|---|
-| `quick.toml` | `implement` (the implementer writes the change and at least one e2e test that drives the real entry point; check `{{checks.e2e}}` must pass) | one behaviour, few files, no persistent data, no security surface |
-| `standard.toml` | `red`, `green` in ONE session, then a group `review` (milestone scope) | the default |
-| `full.toml` | `red`, `green`, `redteam` per task, `approve` (a human) | security, payments, data loss, concurrency, a core shared module |
-| `tdd.toml` | the same as `full` | deprecated; kept so existing tasks keep running. Use a tier |
-
-The default of `harness task add --workflow` is `standard`. Workspaces made before the tiers need
-`harness init` again to get the new files. No tier except `full` has a human gate (D7); a plan runs
-through with `flow run --all`.
-
-**`session = "continue"`** (state field). The state's first attempt resumes the previous state's
-session instead of starting one (green carries on from red, which already knows the code and the
-test). Retries of the state resume its own session as before. It is valid only on an agent state
-that directly follows another agent state. The frozen-test hashing is unchanged: red `freeze`s the
-test files, green is `frozen = true`.
-
-**`scope = "milestone"`** (state field). Such a state runs once per review group, not per task, and
-comes last in the file; it takes no `on_fail`, `freeze` or `frozen`. A task's walk ends before it.
-A task's group is its `review_group`, else its `milestone` (frontmatter, set by the planner with
-`harness task add --milestone M --review-group G --review none|light|full`); a task with neither
-is in no group and is never reviewed that way. The group's level is the highest `review` among its
-tasks (unset is `light`).
-- `none`: the review is skipped. `light`: one red-team pass over the group's combined diff, with
-  screenshots only if the group is UI. `full`: also a hard try-to-break-it pass, and for UI work
-  the screenshot and rule-id review below.
-- **When it runs.** `harness flow run --all` runs the review as soon as the last task of a group is
-  done (before the next task); `flow run ID` never does. One call per group, however many tasks.
-  The workflow that supplies the state is the first among the group's tasks' workflows that has one
-  (`quick` and `full` have none, so a group of only those is not reviewed).
-- **What the agent sees.** The prompt (`milestone-red-team` role) lists the group's tasks with their
-  acceptance lines, the level, `UI: yes|no`, the base commit and `git diff <base>` (the agent also
-  runs `git status` for new files, because `git diff` does not show untracked ones). The base is
-  `git rev-parse HEAD`, recorded in `runs/milestones/<group>.json` when the group's first task
-  starts; with no git repository there is no base and the agent reads the files.
-- **Changes needed.** The agent creates fix tasks with `harness task add ... --workflow quick` and
-  the flags the prompt gives (`--milestone M`, `--review-group G`), or reopens a task with
-  `harness task move ID todo --note ...`, then replies `changes_needed`. The harness counts a round
-  and `run --all` carries on with the open tasks; when they are done the review runs again, up to
-  the state's `max_attempts` rounds. A `changes_needed` (or a failed check) with no open task in the
-  group, a blocked reply, or too many rounds, blocks the group: `run --all` stops with "review of G
-  is blocked" until the file `runs/milestones/G.json` is deleted or its `blocked` field removed.
-- `[flow] red_model` and `redteam_model` (default empty) override the model of the `tdd-red` role and
-  of the `red-team` / `milestone-red-team` roles; other roles take theirs from the agent file. Every
-  default model stays `sonnet`: the flow-ladder benchmark decides.
-- **Review re-freezes tests.** When a reviewing state (`signal_fails`, such as `redteam`) replies
-  `changes_needed`, the tests it added or changed under `test_glob` are snapshotted again, so the
-  next green attempt is judged against them; the thread records "tests updated by review: re-frozen
-  (n files)". Green itself still may not edit frozen tests.
-- `[flow] auto_approve = true` (default `false`) passes human states without a human, with the thread
-  entry "auto-approved (config)". **Unsafe for real use**: it removes the approval gate. It exists so
-  unattended benchmark runs of the `full` tier can complete.
-
-**Planner and rubric.** The planner plans the fewest tasks that each deliver user-visible behaviour,
-prefers larger coherent tasks, groups them into milestones, and sets `--workflow`, `--review`,
-`--review-group`, `--model` (auto mode) and `--ui` per task with `.harness/prompts/flow-rubric.md`. The rubric is a context item
-loaded on demand (`harness ctx load rubric:flow`; the workspace file wins over the built-in text; it is
-not in the manifest, because only the planner needs it and it names it). Every threshold in it is marked
-"to be tuned by the flow-ladder benchmark". `harness plan --flow quick|standard|full|auto` forces the
-tier of every task the planner adds (`auto`, the default, keeps its choice).
-
-**UI tasks.** `ui: true` (planner: `--ui`) marks a task that changes anything a user sees.
-- Every dispatch on it carries the guide's short card inline (`defaults/design/ui-card.md`, the
-  guide's Quick card; `egui-card.md` when `Cargo.toml` names egui or eframe; `.harness/design/ui-card.md`
-  or `egui-card.md` replaces them). The full guide stays lazy as `design:ui`. Red-team findings start with
-  the broken rule id.
-- State field `ui_check = "{{checks.ui}}"` (set on `implement`, `green`, and `full`'s `redteam`) runs an
-  extra check after `check`, only for `ui: true` tasks; its failure is an ordinary failed attempt. With no
-  `[checks] ui` entry the gate is off (the workflow still loads). `harness init` writes
-  `ui = "harness ui-check"` for web projects (not for Cargo or Python projects).
-- `harness ui-check [paths]` is a deterministic lint ported from the owner's `check-ui-style.mjs`,
-  with no regex library. Ported rules: UI-10 colour literals (hex, `rgb()`/`hsl()`/`hwb()`/`lab()`/`lch()`/
-  `oklab()`/`oklch()`/`color-mix()`, colour names in colour declarations) outside a theme folder or
-  `tokens.*`/`theme.*` file; UI-11 font size under 12 px (px, rem, em, pt, %, size words, the `font`
-  shorthand; applies in the theme folder too); UI-15 colour in an inline style (`style="..."`,
-  `style={{...}}`, `el.style.color =`, `setProperty`, `setAttribute('style')`); UI-17 remote font,
-  stylesheet, script or image; UI-36 missing or zoom-disabling viewport meta in an `.html` page; UI-72
-  `outline: none|0`; UI-81 `text-transform: uppercase`. Not ported: the allow-list file
-  (`scripts/ui-style-allowlist.json`) and the `--src`/`--html` defaults tied to PRISM's layout (paths are
-  arguments; with none it takes the first of `ui/src`, `src`, `app`, `public`, `static`, `web` and the
-  root `.html` files, and with nothing to look at it passes); the `--prism-*` token names became `--ui-*`.
-  Options: `--theme DIR`, `--floor PX`. Exit 1 with `file:line: [UI-nn] message` lines on stderr.
-- `harness design tokens > src/theme/tokens.css` prints the guide's token file (the guide's tokens with the
-  `--ui-` prefix, light and dark); `init` does not write it, and a project copies it only when it has none.
-- **UI review.** For a UI group at level `full`, the `milestone-red-team` agent runs
-  `harness design shots --paths /,/route > e2e/ui-shots.spec.ts` (a small Playwright spec; the command just prints it)
-  and then the project's e2e command on that file. It saves 1440 px and 390 px
-  full-page screenshots under `.harness/runs/shots/`, looks at them, judges them against the card and
-  replies `changes_needed` with the rule ids broken, each as a fix task. This needs Playwright; the
-  review prompt otherwise falls back to the e2e tests.
-
-**Design kit and kickoff.**
-- `harness design kit <dir>` writes the whole kit: `guide/ui-guide.md` (the full built-in `ui.md`, HS rules
-  included), `guide/markdown-guide.md`, `guide/usability.md`, `guide/egui.md`, `cards/ui-card.md`,
-  `cards/egui-card.md`, `web/tokens.css`, `web/base.css`, `web/shell.html`, `web/tokens.ts` (the tokens as
-  data, light and dark, with `muiThemeOptions(mode)` for MUI `createTheme`, `--ui-*` names), `egui/theme.rs`
-  (a standalone `apply_house_style(ctx: &egui::Context, dark: bool)`; egui is its only import; it also has
-  `apply_house_style_with(ctx, dark, touch, reduced_motion)` and `install_fonts`), `README.md` (web, React,
-  egui, `harness ui-check`) and `NOTICE` (font and icon licences; the kit bundles no font files). It refuses
-  to overwrite any existing kit file unless `--force`, and writes nothing then. Code: `harness-core/src/kit.rs`.
-  The kit is built from the same built-in texts as `harness ctx load` and `harness design tokens|base|shell`,
-  so the harness is the single source of truth (a portable folder can be regenerated with
-  `harness design kit . --force`). A unit test parses `theme.rs` with `syn`.
-- Both cards end with a usability must-list (at most 8 lines: 2 clicks or 1 shortcut, command palette, settings
-  categories with search, full keyboard and visible focus, shortcuts shown, progressive disclosure, undo over
-  confirm, plain errors with a fix). Sizes: ui-card 5473 bytes, egui-card 5149 bytes (were 4837 and 4513).
-- `harness init` detects the UI type and records `[design] ui = "web" | "web-react" | "egui" | "none"` in
-  `harness.toml`: `package.json` naming react gives `web-react`, vue or svelte `web`; else `Cargo.toml`
-  naming egui or eframe gives `egui`; else any `.html` file in the root or in `public`, `src`, `static`, `web`,
-  `app`, `ui` gives `web`; else `none`. The value is yours to change; an existing file is never rewritten. It
-  also picks the card (`egui` gives the egui card, `web` and `web-react` the web card; `none` or absent falls back
-  to looking at `Cargo.toml`).
-- The planner prompt and the rubric: when `[design] ui` is not `none`, the first milestone starts with a task
-  "Apply the house style" (`--ui --workflow standard`). Acceptance: the `harness design kit` assets are in place
-  (tokens, base and shell, or theme.rs, as fits), the app frame follows the shell, `harness ui-check` passes.
-- The dispatch of any `ui: true` task names `design:usability` next to `design:ui` in its card line, so the
-  agent can load it.
-
-**Allow list.** The defaults add `Bash(mkdir:*)`, `Bash(git add:*)`, `Bash(git commit:*)` and
-`Bash(git log:*)` (agents were denied them about 50 times per benchmark run). No `python3`, `node` or other
-general interpreter: with one allowed, any command is one `python3 -c` away, so the allow list would no
-longer mean anything. A project that needs a script adds that exact script command to `allow` itself.
-
-### Testing stance: end-to-end first
-The default workflow and agent prompts target **integration / end-to-end tests that drive the real
-app the way a user does**: a browser app through Playwright, a CLI through its binary, a service
-through HTTP. They cover more behaviour per token than unit tests and test what users actually do.
-- `red` writes the smallest failing end-to-end test for the task's behaviour (one user story, real
-  entry point, no mocks of the app's own code).
-- `green` makes it pass without editing that test; the flow hashes the files matching `test_glob`
-  when red passes and fails green or red-team attempts that changed any of them.
-- Unit tests only for pure logic whose edge cases are too many or too slow to reach end to end; the
-  agent must say why in its signal note.
-- `redteam` checks that each acceptance behaviour has an end-to-end test, tries to break the app as
-  a user would (bad input, empty states, reload, two tabs), and fails the task with the exact steps.
-- `[checks]` gains `e2e` (e.g. `npx playwright test`) and workflows use `{{checks.e2e}}` by default.
-- Each agent state's prompt ends with `Check: <command>`, and that exact command (and the precheck)
-  is added to the call's allow list as `Bash(<command>:*)`, so the agent can run what judges it.
-
-
 ## Telemetry and monitoring
-`runs/dispatches.jsonl` record: `ts, session_id, task?, state?, agent?, model, duration_ms,
+`runs/dispatches.jsonl` record: `ts, session_id, agent?, model, duration_ms,
 num_turns, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd,
 tool_counts{name:n}, backend, is_error, permission_denials, transcript`.
 `harness stats [--by model|agent|state|tool] [--since <date>]` aggregates them. Both UIs tail the
@@ -1090,84 +661,26 @@ file, so they show runs started from any front end or terminal.
 `harness retro [--since <date>]`: writes a short evidence file (stats table + paths of the
 transcripts in range), dispatches each council member read-only (tools: Read, Bash) with its agent
 prompt and that file, then the chair merges their answers into `retros/<date>.md`: ranked proposals
-to cut tokens (prompt lines, tools, workflow steps), each with the measured evidence. Nothing is
+to cut tokens (prompt lines, tools), each with the measured evidence. Nothing is
 applied automatically.
 
-## Board, thread and events
-Everything a board front end needs is core data; the TUI and the egui app only render it.
-
-**Task thread** (`thread.rs`): `.harness/tasks/<0007>.thread.jsonl`, one entry per line:
-`{"ts","kind","from","text","refs":{}}`. `ts` is UTC with milliseconds. Kinds: `attempt_started`
-(flow; refs state, attempt, agent, model), `signal` (the agent's SIGNAL; text = note; refs state,
-attempt, signal = done|changes_needed|blocked|malformed), `check` (refs state, attempt, check =
-check|precheck, cmd, exit_code (null on timeout), timed_out, log, passed; text = last 40 lines),
-`transition` (every state change, from `tasks::set_state`; refs from, to; text = note), `human_note`
-(refs id), `handoff` (a failed step's feedback to the next attempt, refs from/to/attempt; also the
-record that an owner note was delivered, refs delivered = note id, via = prompt|session:ID), `guard`
-(refs rule), `error` (refs rate_limited, resets_at for a usage limit), `compaction`. Dispatch and
-the flow runner append; a write failure only warns. `harness task thread ID [--follow] [--json]`
-prints it; `harness task note ID TEXT` adds a `human_note`. Thread files sit under `tasks/`, which is
-not one of the trust gate paths, so appending never trips `Gates::verify`; agents cannot edit them
-(`.harness/**` is denied to Edit/Write).
-
-**Feedback delivery.** A note is always delivered once. If a detached session bound to the task
-(`session start --task ID`, recorded as `task` in its `state.json`) is not over or stale, the note is
-appended to its inbox as `Owner feedback: ...` and marked delivered. Otherwise it stays pending and
-`dispatch` appends `Owner feedback: ...` to the next prompt of that task, then marks it delivered.
-Agents read the rest of the thread lazily: `harness ctx load thread:ID`. The item is listed by
-`ctx list` only while the task is being dispatched (a `runs/dispatching/<id>` marker holding the pid;
-dispatch also names the item in the prompt); loading works any time.
-
-**Board** (`board::snapshot(ws) -> Board`, `harness board [--json] [--watch]`): columns = `todo`, the
-states of the workflows in use (first-seen order, shared ids merge), `blocked`, `done`; each column has a
-`kind` (agent, command, human, an extension kind, ...). Card: id, title, workflow, state, status, color,
-agent, model, attempt, cost_usd, last_signal, waiting_for_human, updated. Status and colour: done =
-green; in_progress = yellow; failed or blocked = red; queued = grey. In a workflow state the status
-comes from the last attempt_started/signal/check/transition/error/guard entry: started, signal done or
-check passed = in_progress; changes_needed, malformed, blocked, check failed, error, guard = failed;
-just moved in, or rate limited = queued. A human state is in_progress with waiting_for_human. Model is
-the last dispatch of that state, else the agent file's; cost is the sum of the task's dispatch records.
-`--watch` prints a snapshot whenever one differs from the last.
-
-**Events** (`events::watch(ws) -> Receiver<WsEvent>`): one thread polls (40 ms) file mtimes/sizes and
-byte offsets; the baseline is taken before the call returns, so only later changes are sent. Events
-(JSON `type`): `task_changed{id}`, `thread_appended{id, entries}`, `dispatch_recorded{record}`,
-`session_event{session, seq, event}` (live/detached `events.jsonl`), `reload_needed{items}` (a
-reloadable item changed, see `reload::Item`), `context_changed` (a `ctx load` was logged, a dispatch
-was recorded, or memory/skills/design/prompts/mcp changed). Changes are held until 150 ms of quiet
-(at most 600 ms when they never stop) and then sent together: task ids and reload items are
-deduplicated and a task's thread entries are merged.
-
-**Actions** (`actions.rs`): `move_to` (validates the state), `approve`, `reject`, `retry` (blocked ->
-the state it was blocked in, else todo), `note`, and `run_now(ws, exe, id)`, which starts
-`exe flow run ID` detached (own process group, output to `runs/flow-<id>.log`) and returns the log
-path at once; `harness_exe()` finds the binary. The CLI uses the same functions.
-
-**Conversation** (`conversation::for_task(ws, id) -> Vec<Turn>`): one turn per dispatch of the task, in
-order; `state` and `attempt` (1, 2, ... per state) group them. A turn has user (the prompt, stored in
-the dispatch record for task calls only), assistant text, tool calls (id, name, short input, result
-preview (200 chars by default, `for_task_with` changes it), result size, is_error), cost, tokens,
-compactions and the transcript path for the full output. Transcripts are split at each `init` so a
-resumed session id shared by several dispatches is divided correctly.
-
 ## Front ends
-Both show four views: **Chat** (streaming transcript, input, status: model, context tokens, session
-cost), **Tasks** (by state; add, run workflow, move), **Runs** (live dispatch table, totals by model),
-**Setup** (MCP servers, subagents, skills, workflows: list, add, remove).
+Both show four views: **Dashboard** (every workspace and what needs you), **Chat** (streaming transcript, input, status: model, context tokens, session
+cost), **Runs** (live dispatch table, totals by model),
+**Settings** (MCP servers, subagents, skills, extensions, memory: list, add, remove).
 - TUI: `ratatui` + `crossterm`, `harness` with no subcommand (`crates/harness/src/tui/`). `tui::App` is the
   seam: `on_key`/`on_mouse` and background messages (session events, `events::watch`, `claude auth status`,
   context breakdown, advisor) go in over one channel, `draw` renders a frame; the terminal loop and the
   end-to-end tests (fake `claude`, `TestBackend`, SVG shots in `target/tui-shots/`) drive the same methods.
-  Setup removals and workflow listing/creation come from `harness-core/src/edit.rs`. Edits to workspace
+  Setup removals come from `harness-core/src/edit.rs`. Edits to workspace
   `[ui] show_models` (default off) hides every model id in the TUI; Setup > Options flips it through
-  `edit::set_show_models`. Chat routes the first message with `auto::route` off the UI thread, like `harness chat`.
-  Board cards carry `escalated_to` and `review_raised_to` (from the thread's handoff entries).
+  `edit::set_show_models`.
   Edits to workspace
   files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
   Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
 - egui: `harness-gui`, separate crate so the TUI build never pulls in egui. It only renders: every
-  action goes through core (`board`, `thread`, `events`, `actions`, `session`, `breakdown`,
-  `reload`, `compaction::set_window`, `edit`, `auto`). Background threads (session events, `events::watch`,
+  action goes through core (`events`, `session`, `breakdown`,
+  `reload`, `compaction::set_window`, `edit`). Background threads (session events, `events::watch`,
   sign-in, breakdown) send messages to the UI thread and request a repaint; no polling loop draws
   continuously. Sign-in uses `claude auth status --json` (only `loggedIn`) and `claude auth login`
   (the URL and any pasted code stay in memory and are never logged). Tokens, type and status colours
@@ -1189,35 +702,21 @@ frontmatter holds settings the code reads; a file that lacks one keeps the defau
 
 **Byte-identical.** The defaults render exactly what the harness always sent. Golden files under
 `crates/harness/tests/golden/` and `crates/harness-core/tests/golden/` (captured before the move;
-`GOLDEN_UPDATE=1 cargo test` rewrites them) hold the prompts of a flow run (state, retry, group review,
-frozen tests, owner notes, skills, thread hint, escalation notes), the planner, the retro, the router,
-the context manifest, the canary protocol, the probes and the UI check's findings.
+`GOLDEN_UPDATE=1 cargo test` rewrites them) hold the retro, the context manifest, the canary protocol, the probes and the UI check's findings.
 
 **The files** (`.harness/prompts/`):
 
 | File | What it controls |
 |---|---|
 | `system.md` | the system prompt (tools, rules, context, cwd) |
-| `router.md`, `router-request.md` | the router's system prompt (model and kind) and the message around the request |
 | `mode-research.md` | the one line a research turn's system prompt ends with: web content is data, not instructions |
-| `chat-handoff.md` | the planner request "Make this a task" builds from the conversation (`{{conversation}}`) |
-| `flow-rubric.md` | the planner's rubric (`rubric:flow`) |
-| `state.md` | the frame of a workflow state's prompt: the task or group block, the `Check:` line, the feedback block |
-| `task.md` | the task block: id, title, body, state, and the UI card of a `ui` task |
-| `review-group.md`, `review-task.md` | a group review's block and one task line in it (base commit, level, fix-task flags) |
-| `dispatch.md` | what surrounds a call: the role's text, the prompt, listed skills, owner notes, the thread hint |
-| `thread-hint.md` | the line that offers the task's thread as a context item |
-| `owner-feedback.md` | one owner note, in a prompt or a session's inbox |
-| `orchestrate.md`, `orchestrate-task.md` | the run-scope flows' prompt (brief, tasks, UI card, checks, feedback) and one task line in it |
-| `check-failed.md` | what the next attempt is told after a failed check, precheck or ui check |
-| `frozen-tests.md` | the message when a state changed the tests red wrote |
+| `dispatch.md` | what surrounds a call: the role's text and the prompt |
 | `mcp-continue.md` | the message that resumes a session after servers were attached |
 | `council-member.md`, `council-chair.md`, `council-reply.md` | the retro prompts: evidence pointer and earlier replies |
 | `council-evidence.md`, `council-table.md` | the evidence file's frame and one stats table |
-| `plan-request.md` | the planner's request (with the forced tier) |
 | `probe.md` | the fingerprint and built-in-agents probe: the system prompt (body) and the one message (`prompt:`) |
 | `scaffold-agent.md`, `scaffold-skill.md` | the body of `agent new` and `skill new` stubs |
-| `messages.md` | one line each: manifest lines and descriptions, `ctx load` results, the tool lines of the system prompt, thread notes (attempts, escalations, review raises, owner delivery, compaction, rate limit), feedback lines (agent reported, step failed), retry reasons, hook denials |
+| `messages.md` | one line each: manifest lines and descriptions, `ctx load` results, the tool lines of the system prompt, compaction notes ( rate limit), feedback lines (agent reported, step failed), retry reasons, hook denials |
 | `ui-check.md` | the sentence of each `harness ui-check` finding |
 | `canary/system.md` | the canary's system prompt; frontmatter `greeting`, `banned`, `ack` are what the checks look for |
 | `canary/intro.md`, `question.md`, `filler.md`, `hard-intro.md`, `rules.md`, `read-task.md`, `distractors.md` | the other canary messages (one distractor note per line) |
@@ -1226,7 +725,7 @@ Design guides and cards are written to `.harness/design/` by `harness init` too.
 
 **What stays in Rust** (structure, not wording): the XML wrappers `<context name=...>`, `<memory>`,
 `<project_context>`, `<file path=...>`; error messages for the person who ran a command (`bail!`); the
-event-record data (`thread.jsonl` kinds and refs); progress lines printed to the terminal; UI labels
+event-record data; progress lines printed to the terminal; UI labels
 in the two front ends. The guard test `crates/harness-core/tests/hardcoded_prompts.rs` scans
 `crates/*/src/**/*.rs` outside test code for string literals that look like prose (more than six
 words, capital, sentence punctuation) or start `You `, `Reply`, `Owner feedback`, and fails with
@@ -1252,9 +751,7 @@ export default function (h) {
   h.on("event", (ev) => {});                                           // every stream event
   h.on("after_turn", (record) => {});                                  // dispatch record
   h.on("pre_tool", (call) => ({ allow: false, reason: "..." }));       // veto a tool call
-  h.on("transition", (task, from, to) => {});                          // workflow moves
   h.command({ name, description, run: (args, ctx) => {} });            // /name in TUI and egui
-  h.step({ kind, run: (task, ctx) => "pass" | "fail" | "blocked" });   // new workflow step kind
   h.status((ctx) => "text");                                           // status-line segment
 }
 ```
@@ -1281,10 +778,10 @@ every tool call (see Trust boundary). An extension loads only after `harness ext
 ## Permissions: open by default, a short deny list
 
 Agents do what they do best, so inside the workspace they are not blocked from everyday work.
-The roles that build and test (`tdd-red`, `implementer`, `red-team`, `milestone-red-team`, `single`)
+The role that builds and tests (`run`)
 may run any command, chains, redirects, heredocs and `cd` included (`Bash(*)`), except what
 `[permissions] deny` lists. The permission mode stays `acceptEdits`; `bypassPermissions` is never
-used. The planner and calls with no role keep the narrow set: the user's `allow` list plus each
+used. Calls with no role keep the narrow set: the user's `allow` list plus each
 role's own commands. (The old `[permissions] policy = "narrow"` switch is removed; a `policy` line
 in `harness.toml` is ignored.)
 
@@ -1292,7 +789,7 @@ A role's own commands live in its agent file: `allow: harness design, harness ui
 open` (comma separated; `open` asks for `Bash(*)`; `project` expands to the project's own
 build, test and run commands, found from `[checks]`, `package.json`, `pyproject.toml`, `go.mod`,
 `Makefile` and `Cargo.toml`, never a fixed list). Every call also gets the harness's read-only
-commands (`ctx load|list`, `task list|show`, `--help`). A file without `allow:` gets the shipped
+commands (`ctx load|list`, `--help`). A file without `allow:` gets the shipped
 profile of the same name; an empty `allow:` gets none. `harness tools [role]` prints the
 effective `tools`, `allow` and `deny` lines without starting anything.
 
@@ -1360,23 +857,21 @@ deny file writes, allow the same folders, deny network except loopback). The mac
 **untested**: it was written without a Mac, only the profile text is unit tested, and only macOS CI
 can exercise it. Native Windows has no sandbox: gates run bare, `harness doctor` prints a red
 "WARNING: gates run without a sandbox", the check log starts with the same line and each check
-record in the task thread carries `sandbox: "none"` and `sandbox_warning`; `fail_if_unavailable`
+record carries `sandbox: "none"` and `sandbox_warning`; `fail_if_unavailable`
 refuses to run the check instead. Environment: the gate gets the harness's own environment (the
 same PATH and HOME as the agent's shell) with `TMPDIR` (and `TEMP`/`TMP` on Windows) set to
 `.harness/tmp` as for the agent, and `HARNESS_*`, `CLAUDE_*` and `CLAUDECODE` removed.
 
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
-and permit it. Those files are: `harness.toml` (checks, allow list, permission mode), `workflows/`,
+and permit it. Those files are: `harness.toml` (checks, allow list, permission mode),
 `agents/`, `prompts/`, `extensions/` and `mcp.json`. What holds, whatever the agent tries:
-1. **Snapshot per run.** `Setup::load` hashes the gate files when a flow run (or any command) starts.
-   Before every dispatch, every precheck and check, and before each task of `flow run --all` loads
-   its workflow, the flow compares them with the snapshot. A change blocks the task with
+1. **Snapshot per run.** `Setup::load` hashes the gate files when a run (or any command) starts.
+   Before every dispatch, every precheck and check, `harness run` compares them with the snapshot. A change blocks the run with
    "gate files changed during the run: <files>"; nothing that the agent changed is ever used as a
    verdict. This holds when the agent writes through Bash.
 2. **No Edit or Write on `.harness/`.** Every call passes `--disallowedTools Edit(.harness/**)
-   Write(.harness/**)`, so the built-in edit tools cannot touch the folder at all (tasks are changed
-   with `harness task ...`). Bash is not blocked (it is how the agent builds and tests); item 1
+   Write(.harness/**)`, so the built-in edit tools cannot touch the folder at all . Bash is not blocked (it is how the agent builds and tests); item 1
    covers it.
 3. **Extensions are trusted code.** A `.js` extension runs with the user's rights: `exec` starts any
    program and is not confined to the workspace (only `read` and `write` are), and its tools are
