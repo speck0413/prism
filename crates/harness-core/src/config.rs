@@ -30,6 +30,7 @@ pub struct Config {
     pub modes: ModesConfig,
     pub ui: UiConfig,
     pub permissions: PermissionsConfig,
+    pub sandbox: SandboxConfig,
     pub design: DesignConfig,
     pub detached: DetachedConfig,
 }
@@ -174,6 +175,37 @@ impl Default for PermissionsConfig {
 impl PermissionsConfig {
     pub fn is_open(&self) -> bool {
         self.policy != "narrow"
+    }
+}
+
+/// `[sandbox]`: Claude Code's built-in sandbox around every command of an owned call.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// On by default: commands write only in the workspace (and `allow_write`) and reach only
+    /// the listed network domains.
+    pub enabled: bool,
+    /// Stop a call when the sandbox cannot start (default: warn and run without).
+    pub fail_if_unavailable: bool,
+    /// Network domains besides the registries of the project's own tooling.
+    pub allow_network: Vec<String>,
+    /// Folders outside the workspace commands may write to (tool caches).
+    pub allow_write: Vec<String>,
+    /// Paths under `allow_write` that stay read-only.
+    pub deny_write: Vec<String>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fail_if_unavailable: false,
+            allow_network: Vec::new(),
+            allow_write: ["~/.cargo", "~/.npm", "~/.cache"]
+                .map(String::from)
+                .to_vec(),
+            deny_write: vec!["~/.cargo/bin".into()],
+        }
     }
 }
 
@@ -401,6 +433,7 @@ impl Default for Config {
             modes: ModesConfig::default(),
             ui: UiConfig::default(),
             permissions: PermissionsConfig::default(),
+            sandbox: SandboxConfig::default(),
             design: DesignConfig::default(),
             detached: DetachedConfig::default(),
         }

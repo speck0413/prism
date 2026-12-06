@@ -2223,6 +2223,7 @@ fn extension_tools_alone_create_the_mcp_config_and_no_tools_means_no_config() {
     let env = Env::new();
     env.init_plain();
     set_policy(&env, "narrow"); // the open default carries the workspace hook
+    set_sandbox(&env, false); // and the sandbox default carries its own settings
     env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--mcp-config".to_string()));
     assert!(!env.argv().contains(&"--settings".to_string()));
@@ -8147,6 +8148,16 @@ fn an_explicit_deny_beats_a_roles_core_and_reaches_claude() {
     );
 }
 
+fn set_sandbox(env: &Env, on: bool) {
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("enabled = true", &format!("enabled = {on}"), 1),
+    )
+    .unwrap();
+}
+
 fn set_policy(env: &Env, policy: &str) {
     let cfg = env.workspace().join(".harness/harness.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -8255,7 +8266,34 @@ fn the_pre_tool_hook_keeps_shell_writes_inside_the_workspace() {
     assert!(env.argv().contains(&"--settings".to_string()));
     set_policy(&env, "narrow");
     env.ok(&["ask", "hi"]);
+    let argv = env.argv();
+    let settings: serde_json::Value =
+        serde_json::from_str(&argv[argv.iter().position(|a| a == "--settings").unwrap() + 1])
+            .unwrap();
+    assert!(
+        settings.get("hooks").is_none(),
+        "narrow carries no hook: {settings}"
+    );
+    assert_eq!(
+        settings["sandbox"]["enabled"], true,
+        "the sandbox is the default: {settings}"
+    );
+    set_sandbox(&env, false);
+    env.ok(&["ask", "hi"]);
     assert!(!env.argv().contains(&"--settings".to_string()));
+}
+
+#[test]
+fn owned_calls_run_with_a_scratch_folder_inside_the_workspace() {
+    let env = Env::new();
+    env.init_plain();
+    env.ok(&["ask", "hi"]);
+    let tmp = env.workspace().join(".harness/tmp");
+    assert!(tmp.is_dir(), "created on demand");
+    assert_eq!(
+        std::fs::read_to_string(tmp.join(".gitignore")).unwrap(),
+        "*\n"
+    );
 }
 
 #[test]
@@ -8463,4 +8501,30 @@ fn a_quick_ui_task_runs_the_ui_check() {
     env.ok(&["flow", "run", "1"]);
     assert_eq!(env.task_state("0001"), "done");
     assert_eq!(env.ws_file("ui.log").lines().count(), 1);
+}
+
+#[test]
+fn doctor_reports_the_sandbox_and_warns_when_commands_run_freely_without_one() {
+    let env = Env::new();
+    env.init_plain();
+    let line = |out: &str| {
+        out.lines()
+            .find(|l| l.starts_with("sandbox:"))
+            .unwrap_or_else(|| panic!("no sandbox line: {out}"))
+            .to_string()
+    };
+    // On by default: active or not available here, never silent.
+    let on = line(&env.ok(&["doctor"]));
+    assert!(
+        on.starts_with("sandbox: active") || on.starts_with("sandbox: not available."),
+        "{on}"
+    );
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text.replacen("enabled = true", "enabled = false", 1)).unwrap();
+    let off = line(&env.ok(&["doctor"]));
+    assert!(off.contains("Commands run without a sandbox"), "{off}");
+    set_policy(&env, "narrow");
+    let narrow = line(&env.ok(&["doctor"]));
+    assert!(narrow.contains("narrow"), "{narrow}");
 }

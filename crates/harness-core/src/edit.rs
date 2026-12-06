@@ -132,6 +132,19 @@ pub fn set_flow_tier(ws: &Workspace, tier: &str) -> Result<()> {
     set_toml_value(ws, "flow", "tier", &format!("\"{tier}\""))
 }
 
+/// Set `[sandbox] enabled`.
+pub fn set_sandbox(ws: &Workspace, on: bool) -> Result<()> {
+    set_toml_value(ws, "sandbox", "enabled", if on { "true" } else { "false" })
+}
+
+/// Set `[permissions] policy` (`open` or `narrow`).
+pub fn set_policy(ws: &Workspace, policy: &str) -> Result<()> {
+    if !matches!(policy, "open" | "narrow") {
+        bail!("the command policy is open or narrow, not {policy:?}");
+    }
+    set_toml_value(ws, "permissions", "policy", &format!("\"{policy}\""))
+}
+
 /// Set the top-level `model` (`auto`, a family or an id).
 pub fn set_model(ws: &Workspace, model: &str) -> Result<()> {
     if model.trim().is_empty() || model.contains(['"', '\n', '\\']) {
@@ -195,6 +208,20 @@ mod tests {
         crate::init::init(d.path()).unwrap();
         let ws = Workspace::find(d.path()).unwrap();
         (d, ws)
+    }
+
+    #[test]
+    fn the_sandbox_and_the_policy_are_set_in_place() {
+        let (_d, ws) = ws();
+        set_sandbox(&ws, false).unwrap();
+        set_policy(&ws, "narrow").unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert!(!c.sandbox.enabled);
+        assert_eq!(c.permissions.policy, "narrow");
+        assert!(c.permissions.deny.len() > 5, "the deny list is kept");
+        assert!(set_policy(&ws, "wide").is_err());
+        set_sandbox(&ws, true).unwrap();
+        assert!(crate::config::Config::load(&ws).unwrap().sandbox.enabled);
     }
 
     #[test]

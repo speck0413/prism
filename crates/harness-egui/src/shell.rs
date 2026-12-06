@@ -1331,6 +1331,16 @@ impl App {
                 let _ = bar_item(ui, ic, if ok { "" } else { "Not signed in" }, col, t, false)
                     .on_hover_text(txt);
             }
+            if let Some(w) = self
+                .setup
+                .data
+                .as_ref()
+                .and_then(|d| d.safety.warning.clone())
+            {
+                bar_item(ui, Icon::Warning, &w, t.error.fg, t, false).on_hover_text(
+                    "Commands run without a sandbox. Turn it on in Settings, under Options.",
+                );
+            }
             if !self.hints.is_empty() {
                 let n = self.hints.len();
                 if bar_item(

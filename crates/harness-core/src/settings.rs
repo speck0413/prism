@@ -82,6 +82,43 @@ pub struct Settings {
     /// in (sign-in is per host), `None` here.
     #[serde(default)]
     pub host_signed_in: Option<bool>,
+    /// The Safety group: the sandbox and the command policy.
+    #[serde(default)]
+    pub safety: Safety,
+}
+
+/// What the Safety group of Settings shows, computed on the machine that holds the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Safety {
+    /// `[sandbox] enabled`.
+    pub sandbox: bool,
+    /// The sandbox can run on that machine.
+    pub sandbox_available: bool,
+    /// `open` or `narrow`.
+    pub policy: String,
+    /// The warning chip ("No sandbox"), when commands run freely without a working sandbox.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// One plain sentence when the sandbox cannot run.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Safety {
+    pub fn of(config: &Config) -> Self {
+        let avail = crate::sandbox::detect();
+        let open = config.permissions.is_open();
+        Safety {
+            sandbox: config.sandbox.enabled,
+            sandbox_available: avail.is_active(),
+            policy: if open { "open" } else { "narrow" }.into(),
+            warning: crate::sandbox::warning(&config.sandbox, &avail, open),
+            note: match &avail {
+                crate::sandbox::Availability::Unavailable(why) => Some(why.clone()),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// The list sections `add` and `remove` take.
@@ -108,6 +145,7 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
         model: config.model.clone(),
         flow_tier: crate::planner::tier(&config, None),
         auto_planner: config.auto.planner.clone(),
+        safety: Safety::of(&config),
         ..Settings::default()
     };
     s.mcp = mcp::list(ws)?
@@ -189,7 +227,7 @@ fn model_rows(ws: &Workspace, config: &Config) -> Result<Vec<ModelRow>> {
         .collect())
 }
 
-/// Change one setting: `show_models` (bool), `flow.tier` (a tier) or `model` (a setting). The
+/// Change one setting: `show_models` (bool), `sandbox` (bool), `permissions.policy` (open or narrow), `flow.tier` (a tier) or `model` (a setting). The
 /// answer is a short sentence for the person.
 pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
     let text = |v: &Value| {
@@ -214,6 +252,28 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
             Ok(format!(
                 "New tasks use the {} workflow.",
                 crate::words::workflow(&t)
+            ))
+        }
+        "sandbox" => {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| anyhow!("sandbox is true or false"))?;
+            edit::set_sandbox(ws, on)?;
+            Ok(format!(
+                "Commands now run {}.",
+                if on {
+                    "in a sandbox"
+                } else {
+                    "without a sandbox"
+                }
+            ))
+        }
+        "permissions.policy" => {
+            let p = text(value)?;
+            edit::set_policy(ws, &p)?;
+            Ok(format!(
+                "Commands now follow the {} policy.",
+                if p == "open" { "open" } else { "narrow" }
             ))
         }
         "model" => {

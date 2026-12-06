@@ -7,7 +7,7 @@
 //! starts with `/` or `~`, or climbs out with `..`, must lie inside the workspace. A path built
 //! from a variable is not resolved and passes. It is a guard against mistakes, not a sandbox.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// The first path a command would write outside `root`, if any.
 pub fn outside_write(command: &str, root: &Path, home: Option<&Path>) -> Option<String> {
@@ -113,40 +113,94 @@ fn redirect_target(w: &str) -> Option<String> {
     Some(after.to_string())
 }
 
+/// A path as text, resolved without touching the disk: its drive (Windows only), its components
+/// with `.` and `..` applied, and how to show it.
+struct Lexical {
+    drive: String,
+    parts: Vec<String>,
+    shown: String,
+}
+
+/// Resolve `path` lexically. Both separators count. With `windows`, a drive (`C:\x`, `C:/x`) and
+/// Git Bash's `/c/x` name the same place, and names compare without case.
+fn lexical(path: &str, windows: bool) -> Lexical {
+    let p = path.replace('\\', "/");
+    let b = p.as_bytes();
+    let (mut drive, mut rest, mut prefix) = (String::new(), p.as_str(), String::new());
+    if windows && b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        drive = p[..1].to_lowercase();
+        prefix = p[..2].to_string();
+        rest = &p[2..];
+    } else if windows
+        && b.len() >= 2
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b.len() == 2 || b[2] == b'/')
+    {
+        drive = p[1..2].to_lowercase();
+        prefix = format!("/{}", &p[1..2]);
+        rest = &p[2..];
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for c in rest.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c.to_string()),
+        }
+    }
+    let shown = format!("{prefix}/{}", parts.join("/"));
+    if windows {
+        parts = parts.into_iter().map(|c| c.to_lowercase()).collect();
+    }
+    Lexical {
+        drive,
+        parts,
+        shown,
+    }
+}
+
+/// Whether `path` is absolute in any shell the agent may use: `/x`, `\x`, `C:\x`, `C:/x`.
+fn is_rooted(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
 /// The path when it resolves outside `root`; `None` when it is inside, a device, or unresolvable.
+/// On Windows commands run in Git Bash, so `/tmp/x`, `/c/x`, `C:\x` and `~` all count, and a
+/// path that is not the workspace's is outside.
 fn escapes(path: &str, root: &Path, home: Option<&Path>) -> Option<String> {
+    escapes_on(path, root, home, cfg!(windows))
+}
+
+fn escapes_on(path: &str, root: &Path, home: Option<&Path>, windows: bool) -> Option<String> {
     if path.is_empty() || path.contains('$') || path.contains('`') {
         return None;
     }
     if path.starts_with("/dev/") {
         return None;
     }
-    let full: PathBuf = if let Some(rest) = path.strip_prefix('~') {
-        home?.join(rest.trim_start_matches('/'))
-    } else if Path::new(path).is_absolute() {
-        PathBuf::from(path)
-    } else if path.split('/').any(|c| c == "..") {
-        root.join(path)
+    let root_s = root.display().to_string();
+    let full: String = if let Some(rest) = path.strip_prefix('~') {
+        format!(
+            "{}/{}",
+            home?.display(),
+            rest.trim_start_matches(['/', '\\'])
+        )
+    } else if is_rooted(path) {
+        path.to_string()
+    } else if path.replace('\\', "/").split('/').any(|c| c == "..") {
+        format!("{root_s}/{path}")
     } else {
         return None;
     };
-    let norm = normalise(&full);
-    let root = normalise(root);
-    (!norm.starts_with(&root)).then(|| norm.display().to_string())
-}
-
-fn normalise(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
+    let (norm, base) = (lexical(&full, windows), lexical(&root_s, windows));
+    let inside = norm.drive == base.drive && norm.parts.starts_with(&base.parts);
+    (!inside).then_some(norm.shown)
 }
 
 /// Split on whitespace, drop quotes, and make `;`, `&&`, `|` and the like words of their own.
@@ -241,6 +295,35 @@ mod tests {
             ("echo x &> /tmp/z", "/tmp/z"),
         ] {
             assert_eq!(bad(c).as_deref(), Some(path), "{c}");
+        }
+    }
+
+    #[test]
+    fn git_bash_and_windows_paths_are_outside_unless_they_resolve_inside() {
+        let root = Path::new("C:\\Users\\u\\proj");
+        let home = Some(Path::new("C:\\Users\\u"));
+        let out = |p: &str| escapes_on(p, root, home, true).is_some();
+        for p in [
+            "/tmp/x",
+            "/c/Windows/x",
+            "C:\\Windows\\x",
+            "d:/x",
+            "~/notes",
+            "\\tmp\\x",
+            "../other",
+            "/c/Users/u/proj/../x",
+            "/d/Users/u/proj/x",
+        ] {
+            assert!(out(p), "{p}");
+        }
+        for p in [
+            "/c/Users/u/proj/a.txt",
+            "C:\\Users\\u\\proj\\sub\\a",
+            "c:/users/U/PROJ/a",
+            "sub/a.txt",
+            "/dev/null",
+        ] {
+            assert!(!out(p), "{p}");
         }
     }
 }

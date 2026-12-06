@@ -410,6 +410,14 @@ impl App {
                 format!("Not signed in on {host}")
             });
         }
+        if let Some(w) = self
+            .setup
+            .data
+            .as_ref()
+            .and_then(|d| d.safety.warning.clone())
+        {
+            parts.push(w);
+        }
         parts.push(match self.context_percent() {
             Some(p) => format!("Context {}", crate::fmt::percent(p)),
             None => "Context: –".to_string(),

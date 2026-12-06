@@ -160,11 +160,16 @@ impl Setup {
             meta: o.meta,
             ext: self.ext.clone(),
             hook_exe: None,
+            sandbox: None,
             compaction: Default::default(),
             compaction_over: o.compaction,
             guard: self.config.guard.clone(),
         };
         spec.compaction = self.compaction_of(&spec).compaction;
+        if backend::kind_of(&self.config, &spec.backend) == "claude-cli" {
+            spec.sandbox =
+                crate::sandbox::Plan::resolve(&self.config.sandbox, ws, &crate::sandbox::detect());
+        }
         self.attach_mcp(ws, &mut spec, o.enabled_mcp);
         spec
     }

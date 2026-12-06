@@ -190,6 +190,14 @@ pub fn doctor() -> Result<()> {
         catalogue::url(&setup.config.models.catalogue_url)
     );
     println!("allow: {}", req.spec.allow.join(" "));
+    println!(
+        "{}",
+        harness_core::sandbox::doctor_line(
+            &setup.config.sandbox,
+            &harness_core::sandbox::detect(),
+            setup.config.permissions.is_open()
+        )
+    );
     for line in backend.doctor(&req) {
         println!("{line}");
     }

@@ -542,6 +542,32 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
 }
 
 #[test]
+fn the_safety_group_toggles_the_sandbox_and_the_policy_and_the_status_bar_warns() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    wait_until(&mut h, "settings", |h| {
+        has(h, "Sandbox commands (recommended)")
+    });
+    click(&mut h, "Sandbox commands (recommended)");
+    wait_until(&mut h, "chip", |h| {
+        h.state().status_text().contains("No sandbox")
+    });
+    let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
+    assert!(
+        toml.contains("[sandbox]") && toml.contains("enabled = false"),
+        "{toml}"
+    );
+    click(&mut h, "Commands: ask for most");
+    wait_until(&mut h, "no chip when narrow", |h| {
+        !h.state().status_text().contains("No sandbox")
+    });
+    let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
+    assert!(toml.contains("policy = \"narrow\""), "{toml}");
+}
+
+#[test]
 fn enter_sends_and_shift_enter_or_ctrl_j_add_a_line() {
     let env = Env::new();
     let mut h = open_main(&env);

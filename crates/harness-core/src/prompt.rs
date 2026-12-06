@@ -27,8 +27,6 @@ pub fn render(template: &str, ctx: &PromptParts) -> String {
     let mut filled = conditional(template, "subagents", ctx.subagents);
     filled = conditional(&filled, "tools", !ctx.tools.is_empty());
     filled = conditional(&filled, "bash", has(&["Bash"]));
-    // The file-writing rule names Write and Edit, so it needs one of them in the call.
-    filled = conditional(&filled, "writing", has(&["Write", "Edit"]));
     filled = filled
         .replace("{{tools}}", &tools_block(ctx.tools, ctx.tool_notes))
         .replace("{{cwd}}", &ctx.cwd.display().to_string());
@@ -183,10 +181,7 @@ mod tests {
             !out.contains("<tools>") && !out.contains("</tools>"),
             "{out}"
         );
-        assert!(
-            !out.contains("bash") && !out.contains("Write and Edit"),
-            "{out}"
-        );
+        assert!(!out.contains("bash") && !out.contains("$TMPDIR"), "{out}");
         assert!(out.contains("- Be concise"), "{out}");
         assert!(!out.contains("{{") && !out.contains("\n\n\n"), "{out}");
         let read = tools(&["Read"]);
@@ -195,16 +190,15 @@ mod tests {
     }
 
     #[test]
-    fn the_write_and_edit_rule_needs_write_or_edit_among_the_tools() {
-        let line = "Create and change files with the Write and Edit tools";
-        for (names, want) in [
-            (vec!["Read", "Bash"], false),
-            (vec!["Read", "Write"], true),
-            (vec!["Edit"], true),
-        ] {
-            let t = tools(&names);
-            assert_eq!(render(TEMPLATE, &parts(&t, "")).contains(line), want);
+    fn the_rules_name_the_scratch_dir_and_do_not_forbid_shell_redirects() {
+        let t = tools(&["Read", "Bash"]);
+        let out = render(TEMPLATE, &parts(&t, ""));
+        assert!(out.contains("$TMPDIR"), "{out}");
+        for word in ["heredoc", "redirect", "echo $?"] {
+            assert!(!out.contains(word), "{word}: {out}");
         }
+        let read = tools(&["Read"]);
+        assert!(!render(TEMPLATE, &parts(&read, "")).contains("$TMPDIR"));
     }
 
     #[test]

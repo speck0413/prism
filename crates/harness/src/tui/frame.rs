@@ -508,6 +508,10 @@ impl App {
         } else {
             Span::styled("Nothing needs you", bar)
         });
+        if let Some(w) = self.safety().warning {
+            left.push(sep());
+            left.push(Span::styled(format!("! {w}"), on(th.bold(Tok::Error))));
+        }
         if !self.pending_reload.is_empty() {
             left.push(sep());
             left.push(Span::styled(

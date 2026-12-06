@@ -1220,6 +1220,30 @@ command text, so a path built from a variable is not resolved: it guards against
 a hostile agent. The harness's own gates are unchanged and independent of the policy: the
 frozen-test hashes, the gate files, the runaway guard and the budget limit.
 
+### Sandbox: what makes `open` safe
+
+`[sandbox] enabled = true` (default) passes Claude Code's own sandbox (bubblewrap and socat on
+Linux and WSL2, Seatbelt on macOS) to every owned call in `--settings`. Setting names, checked
+against claude 2.1.333: `sandbox.enabled`, `sandbox.failIfUnavailable`,
+`sandbox.autoAllowBashIfSandboxed` (sent as false: the policy alone says what may run, so
+`narrow` stays narrow), `sandbox.allowUnsandboxedCommands` (sent as false: a command cannot ask to
+leave), `sandbox.filesystem.allowWrite|denyWrite` (absolute or `~/` paths; deny beats allow),
+`sandbox.network.allowedDomains` (an unlisted domain is refused with no prompt, headless too) and
+`sandbox.network.allowAllUnixSockets`.
+
+Writes: the workspace, `.harness/tmp` and `[sandbox] allow_write` (tool caches; `deny_write`
+keeps `~/.cargo/bin` read-only). Network: the registries of the project's own tooling (npm, crates,
+PyPI, Go, found from its files) plus `allow_network`. Every owned call gets `TMPDIR` (and `TEMP`,
+`TMP` on Windows) set to `<workspace>/.harness/tmp`, created on demand with its own `.gitignore`.
+
+Availability is probed once per process (`sandbox::detect`): not on native Windows, not without
+bwrap and socat, not when the system blocks bwrap. Where the system forbids the nested user
+namespace Claude's socket filter needs (Ubuntu's AppArmor), every command fails with an
+`apply-seccomp` error, so the harness sets `allowAllUnixSockets`; files and network stay isolated.
+`harness doctor` says which case applies; while the policy is open and there is no working
+sandbox, both front ends show a "No sandbox" chip. Settings has a Safety group for the sandbox and
+the policy (`sandbox` and `permissions.policy` over `settings.set`, so remote works too).
+
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
 and permit it. Those files are: `harness.toml` (checks, allow list, permission mode), `workflows/`,

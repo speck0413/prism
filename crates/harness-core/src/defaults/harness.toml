@@ -52,6 +52,13 @@ deny = [                         # refused whatever else is allowed; the first r
   "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
 ]
 
+[sandbox]                        # Claude Code's sandbox around every command: what makes the open policy safe (Linux, WSL2 and macOS)
+enabled = true                   # commands write only in the project and its .harness/tmp, and reach only the sites listed here and the registries your tooling needs
+fail_if_unavailable = false      # true: stop when the sandbox cannot start; false: warn and run without it
+allow_network = []               # more sites commands may reach, e.g. ["github.com", "*.example.org"]
+allow_write = ["~/.cargo", "~/.npm", "~/.cache"]   # folders outside the project commands may write to (tool caches)
+deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write
+
 [ui]
 show_models = false              # front ends hide model lists and pickers; `harness models` always works
 preview_chars = 200              # characters of a tool result shown in a conversation view

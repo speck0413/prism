@@ -953,6 +953,35 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
         json!({"path": p, "key": "model", "value": "sonnet"}),
     );
     assert!(host_file(&t, "harness.toml").contains("model = \"sonnet\""));
+    // The Safety group: the sandbox and the command policy, over the same call.
+    let safety = r.call("settings.get", json!({"path": p}))["safety"].clone();
+    assert_eq!(safety["sandbox"], true);
+    assert_eq!(safety["policy"], "open");
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "sandbox", "value": false}),
+    );
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "permissions.policy", "value": "narrow"}),
+    );
+    let text = host_file(&t, "harness.toml");
+    assert!(text.contains("enabled = false") && text.contains("policy = \"narrow\""));
+    let safety = r.call("settings.get", json!({"path": p}))["safety"].clone();
+    assert_eq!(
+        (safety["sandbox"].clone(), safety["warning"].clone()),
+        (json!(false), json!(null))
+    );
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "permissions.policy", "value": "open"}),
+    );
+    let safety = r.call("settings.get", json!({"path": p}))["safety"].clone();
+    assert_eq!(safety["warning"], "No sandbox", "off while open warns");
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "sandbox", "value": true}),
+    );
     // Wrong values and unknown keys are refused, and change nothing.
     let (kind, msg) = r.fail(
         "settings.set",

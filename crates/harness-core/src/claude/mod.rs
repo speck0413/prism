@@ -42,6 +42,14 @@ const ELIDED: &str = "<elided>";
 /// `harness ctx load` can tell which session asked.
 fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
     let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
+    // Scratch files go inside the workspace, where the sandbox and the write guard allow them.
+    let tmp = crate::sandbox::tmp_dir(&spec.ws).display().to_string();
+    let names: &[&str] = if cfg!(windows) {
+        &["TMPDIR", "TEMP", "TMP"]
+    } else {
+        &["TMPDIR"]
+    };
+    env.extend(names.iter().map(|n| (n.to_string(), tmp.clone())));
     if let Some(id) = spec.resume.as_ref().or(spec.session_id.as_ref()) {
         env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
     }
@@ -97,6 +105,7 @@ impl ClaudeCli {
     }
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
+        crate::sandbox::ensure_tmp(&spec.ws);
         ProcessSpec {
             stdin: None,
             ws: spec.ws.clone(),
@@ -321,8 +330,11 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     a.extend(DENY_EDIT.iter().map(|d| s(d)));
     a.extend(spec.deny.iter().cloned());
     a.extend(deny.iter().cloned());
-    if let Some(exe) = &spec.hook_exe {
-        a.extend([s("--settings"), settings_json(exe)]);
+    if spec.hook_exe.is_some() || spec.sandbox.is_some() {
+        a.extend([
+            s("--settings"),
+            settings_json(spec.hook_exe.as_deref(), spec.sandbox.as_ref()),
+        ]);
     }
     if !spec.agents.is_empty() {
         a.extend([s("--agents"), agents::agents_json(&spec.agents).to_string()]);
@@ -342,18 +354,22 @@ fn argv_with(spec: &CallSpec, live: bool, deny: &[String]) -> Vec<String> {
     a
 }
 
-/// The `--settings` value that runs `<exe> hook pre_tool` before every tool call (Claude Code's
-/// PreToolUse hook; `matcher: "*"` matches all tools). Auto memory stays off.
-fn settings_json(exe: &std::path::Path) -> String {
-    let quoted = format!("'{}'", exe.display().to_string().replace('\'', "'\\''"));
-    serde_json::json!({
-        "autoMemoryEnabled": false,
-        "hooks": {"PreToolUse": [{
+/// The `--settings` value: the sandbox, and the hook that runs `<exe> hook pre_tool` before every
+/// tool call (Claude Code's PreToolUse hook; `matcher: "*"` matches all tools). Auto memory stays
+/// off.
+fn settings_json(exe: Option<&std::path::Path>, sandbox: Option<&crate::sandbox::Plan>) -> String {
+    let mut v = serde_json::json!({"autoMemoryEnabled": false});
+    if let Some(exe) = exe {
+        let quoted = format!("'{}'", exe.display().to_string().replace('\'', "'\\''"));
+        v["hooks"] = serde_json::json!({"PreToolUse": [{
             "matcher": "*",
             "hooks": [{"type": "command", "command": format!("{quoted} hook pre_tool")}],
-        }]},
-    })
-    .to_string()
+        }]});
+    }
+    if let Some(plan) = sandbox {
+        v["sandbox"] = plan.settings();
+    }
+    v.to_string()
 }
 
 /// Replace the user prompt and system prompt values so the argv stays readable.
@@ -404,6 +420,7 @@ mod tests {
             meta: Meta::default(),
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
+            sandbox: None,
             compaction: Default::default(),
             compaction_over: None,
             guard: Default::default(),
@@ -517,6 +534,41 @@ mod tests {
             "'/opt/my dir/harness' hook pre_tool"
         );
         assert!(!super::argv(&spec(), false).contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn the_sandbox_goes_into_the_settings_with_or_without_the_hook() {
+        let mut s = spec();
+        s.sandbox = crate::sandbox::Plan::resolve(
+            &crate::config::SandboxConfig::default(),
+            &s.ws,
+            &crate::sandbox::Availability::Active {
+                all_unix_sockets: false,
+            },
+        );
+        let a = argv(&s, false);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], false);
+        assert!(v.get("hooks").is_none());
+        s.hook_exe = Some(PathBuf::from("/x/harness"));
+        let a = argv(&s, true);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
+        s.sandbox = None;
+        let a = argv(&s, false);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert!(v.get("sandbox").is_none());
+    }
+
+    #[test]
+    fn scratch_files_go_to_a_folder_in_the_workspace() {
+        let env = process_env(&spec());
+        assert!(
+            env.contains(&("TMPDIR".into(), "/w/.harness/tmp".into())),
+            "{env:?}"
+        );
     }
 
     #[test]

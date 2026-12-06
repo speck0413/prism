@@ -93,6 +93,8 @@ pub struct CallSpec {
     /// Set when extensions have `pre_tool` handlers and the backend supports pre-tool hooks:
     /// the backend arranges for `<this binary> hook pre_tool` to be run before each tool call.
     pub hook_exe: Option<PathBuf>,
+    /// Set when the call's commands run in the backend's sandbox.
+    pub sandbox: Option<crate::sandbox::Plan>,
     /// Auto-compaction asked of the backend (only set when it has `compaction_window`).
     pub compaction: crate::compaction::Compaction,
     /// The task's or agent's own compaction setting, kept so a model fallback resolves it again.
