@@ -25,6 +25,12 @@ pub(crate) fn track(pgid: u32) {
     held(&GROUPS).push(pgid);
 }
 
+/// The groups being tracked now (for tests of the stop path).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn tracked() -> Vec<u32> {
+    held(&GROUPS).clone()
+}
+
 /// The group has ended (and been cleaned up): it must never be signalled afterwards.
 pub(crate) fn untrack(pgid: u32) {
     held(&GROUPS).retain(|g| *g != pgid);

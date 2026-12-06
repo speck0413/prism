@@ -43,6 +43,8 @@ pub struct Facts {
     pub bwrap_runs: bool,
     /// A user namespace can be made inside `bwrap`'s.
     pub nested_userns: bool,
+    /// `/usr/bin/sandbox-exec` exists (macOS).
+    pub sandbox_exec: bool,
 }
 
 /// The one sentence a person is given when commands run without a sandbox, with what to do.
@@ -102,6 +104,9 @@ pub fn probe() -> Facts {
         macos: cfg!(target_os = "macos"),
         ..Facts::default()
     };
+    if f.macos {
+        f.sandbox_exec = Path::new(SANDBOX_EXEC).is_file();
+    }
     if f.windows || f.macos {
         return f;
     }
@@ -144,6 +149,271 @@ pub fn doctor_line(cfg: &SandboxConfig, avail: &Availability) -> String {
             }
         ),
     }
+}
+
+/// The sandbox the harness's own gate commands run in (see [`gate_mode`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateMode {
+    /// Opted out (`[sandbox] gates = false` or `enabled = false`): by the owner's choice.
+    Off,
+    /// bubblewrap (Linux, WSL2).
+    Bwrap,
+    /// `sandbox-exec` with a generated profile (macOS). Not exercised on the machine this was
+    /// written on; only CI on macOS runs it.
+    Seatbelt,
+    /// Wanted but impossible here; the text says why. Gates run bare, which is a warning.
+    Bare(String),
+}
+
+impl GateMode {
+    /// One word for the run record.
+    pub fn label(&self) -> &'static str {
+        match self {
+            GateMode::Off => "off",
+            GateMode::Bwrap => "bwrap",
+            GateMode::Seatbelt => "seatbelt",
+            GateMode::Bare(_) => "none",
+        }
+    }
+
+    /// The red warning, when gates were meant to be sandboxed and cannot be.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            GateMode::Bare(why) => Some(format!("Gates run without a sandbox ({why}).")),
+            _ => None,
+        }
+    }
+}
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Decide from the config and the facts. Gates need only bwrap (or sandbox-exec), not socat.
+pub fn judge_gates(cfg: &SandboxConfig, f: &Facts) -> GateMode {
+    if !cfg.enabled || !cfg.gates {
+        return GateMode::Off;
+    }
+    let bare = |why: &str| GateMode::Bare(why.to_string());
+    if f.windows {
+        return bare("native Windows has no sandbox");
+    }
+    if f.macos {
+        return if f.sandbox_exec {
+            GateMode::Seatbelt
+        } else {
+            bare("sandbox-exec was not found")
+        };
+    }
+    if !f.bwrap {
+        return bare("bubblewrap is not installed");
+    }
+    if !f.bwrap_runs {
+        return bare("the system blocks bubblewrap, often AppArmor");
+    }
+    GateMode::Bwrap
+}
+
+/// [`judge_gates`] of the once-per-process [`probe`].
+pub fn gate_mode(cfg: &SandboxConfig) -> GateMode {
+    static F: OnceLock<Facts> = OnceLock::new();
+    judge_gates(cfg, F.get_or_init(probe))
+}
+
+/// What `harness doctor` prints about gates; the second value is true when it is a red warning.
+pub fn gates_doctor_line(cfg: &SandboxConfig, mode: &GateMode) -> (String, bool) {
+    match mode {
+        GateMode::Off if !cfg.enabled => ("gates: not sandboxed (the sandbox is off)".into(), false),
+        GateMode::Off => ("gates: not sandboxed ([sandbox] gates = false)".into(), false),
+        GateMode::Bwrap | GateMode::Seatbelt => (
+            format!(
+                "gates: sandboxed ({}; writes only in the project, .harness/tmp and allow_write; {})",
+                mode.label(),
+                if cfg.gates_network {
+                    "network allowed by gates_network"
+                } else {
+                    "no network"
+                }
+            ),
+            false,
+        ),
+        GateMode::Bare(why) => (
+            format!(
+                "WARNING: gates run without a sandbox ({why}). Test and build commands the harness runs have your full rights and network.{}",
+                if cfg.fail_if_unavailable {
+                    " Gates will stop, as fail_if_unavailable asks."
+                } else {
+                    ""
+                }
+            ),
+            true,
+        ),
+    }
+}
+
+/// What a gate command may touch: the same rules the agent's sandbox gets, resolved to real
+/// folders (`~` expanded, links followed, missing folders left out).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GateRules {
+    pub root: PathBuf,
+    pub writable: Vec<PathBuf>,
+    pub read_only: Vec<PathBuf>,
+    pub network: bool,
+}
+
+fn expand_home(p: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match p.strip_prefix("~/") {
+        Some(rest) => home.map(|h| h.join(rest)),
+        None if p == "~" => home.map(Path::to_path_buf),
+        None => Some(PathBuf::from(p)),
+    }
+}
+
+fn existing(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if let Ok(c) = p.canonicalize() {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+impl GateRules {
+    pub fn resolve(cfg: &SandboxConfig, ws: &Workspace) -> GateRules {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let paths =
+            |l: &[String]| existing(l.iter().filter_map(|p| expand_home(p, home.as_deref())));
+        let tmp = ensure_tmp(ws);
+        let mut writable = vec![ws.root.clone(), tmp];
+        writable.extend(
+            cfg.allow_write
+                .iter()
+                .filter_map(|p| expand_home(p, home.as_deref())),
+        );
+        GateRules {
+            root: ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone()),
+            writable: existing(writable),
+            read_only: paths(&cfg.deny_write),
+            network: cfg.gates_network,
+        }
+    }
+}
+
+/// The `bwrap` arguments (everything after `bwrap`) that run `sh -c cmd` under [`GateRules`]:
+/// the whole machine read-only, writes only in the writable folders (read-only folders on top of
+/// them again: deny beats allow), no network unless asked, gone with its parent. Pure.
+pub fn bwrap_args(r: &GateRules, cmd: &str) -> Vec<String> {
+    let s = |p: &Path| p.display().to_string();
+    let mut a: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        .map(String::from)
+        .to_vec();
+    for w in &r.writable {
+        a.extend(["--bind".into(), s(w), s(w)]);
+    }
+    for d in &r.read_only {
+        a.extend(["--ro-bind".into(), s(d), s(d)]);
+    }
+    a.extend(
+        [
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--new-session",
+            "--die-with-parent",
+        ]
+        .map(String::from),
+    );
+    if !r.network {
+        a.push("--unshare-net".into());
+    }
+    a.extend([
+        "--chdir".into(),
+        s(&r.root),
+        "sh".into(),
+        "-c".into(),
+        cmd.into(),
+    ]);
+    a
+}
+
+fn sb_quote(p: &Path) -> String {
+    format!(
+        "\"{}\"",
+        p.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
+/// The Seatbelt profile (for `sandbox-exec -p`) with the same rules. Later rules win in Seatbelt,
+/// so the read-only folders come after the writable ones. Pure. Untested on a real Mac.
+pub fn seatbelt_profile(r: &GateRules) -> String {
+    let mut p = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/tty\") (regex #\"^/dev/fd/\"))\n");
+    for w in &r.writable {
+        p.push_str(&format!("(allow file-write* (subpath {}))\n", sb_quote(w)));
+    }
+    for d in &r.read_only {
+        p.push_str(&format!("(deny file-write* (subpath {}))\n", sb_quote(d)));
+    }
+    if !r.network {
+        p.push_str("(deny network*)\n");
+        p.push_str("(allow network* (local ip \"localhost:*\") (remote ip \"localhost:*\") (remote unix-socket))\n");
+    }
+    p
+}
+
+/// The environment a gate command gets: the harness's own, like the agent's shell, with
+/// `TMPDIR` as the agent has it and the harness's and Claude's own variables removed (the agent's
+/// shell does not see them). Returns (variables to set, names to remove).
+pub fn gate_env(ws: &Workspace) -> (Vec<(String, String)>, Vec<String>) {
+    let tmp = tmp_dir(ws).display().to_string();
+    let names: &[&str] = if cfg!(windows) {
+        &["TMPDIR", "TEMP", "TMP"]
+    } else {
+        &["TMPDIR"]
+    };
+    let set = names.iter().map(|n| (n.to_string(), tmp.clone())).collect();
+    let remove = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| k.starts_with("HARNESS_") || k.starts_with("CLAUDE_") || k == "CLAUDECODE")
+        .collect();
+    (set, remove)
+}
+
+/// The command that runs `cmd` as a gate: wrapped for `mode`, in the workspace root, with
+/// [`gate_env`]. For [`GateMode::Off`] and [`GateMode::Bare`] it is plain `sh -c`.
+pub fn gate_command(cfg: &SandboxConfig, ws: &Workspace, mode: &GateMode, cmd: &str) -> Command {
+    let mut c = match mode {
+        GateMode::Bwrap => {
+            let mut c = Command::new("bwrap");
+            c.args(bwrap_args(&GateRules::resolve(cfg, ws), cmd));
+            c
+        }
+        GateMode::Seatbelt => {
+            let r = GateRules::resolve(cfg, ws);
+            let mut c = Command::new(SANDBOX_EXEC);
+            c.args(["-p", &seatbelt_profile(&r), "sh", "-c", cmd]);
+            c.current_dir(&r.root);
+            c
+        }
+        GateMode::Off | GateMode::Bare(_) => {
+            let mut c = Command::new("sh");
+            c.args(["-c", cmd]);
+            c
+        }
+    };
+    let (set, remove) = gate_env(ws);
+    for k in remove {
+        c.env_remove(k);
+    }
+    c.envs(set);
+    if *mode != GateMode::Bwrap {
+        c.current_dir(&ws.root);
+    }
+    c
 }
 
 /// The folder commands may use for scratch files, inside the workspace.
@@ -485,5 +755,279 @@ mod tests {
             std::fs::read_to_string(t.join(".gitignore")).unwrap(),
             "*\n"
         );
+    }
+    fn rules(net: bool) -> GateRules {
+        GateRules {
+            root: "/w".into(),
+            writable: vec!["/w".into(), "/w/.harness/tmp".into(), "/h/.cache".into()],
+            read_only: vec!["/h/.cargo/bin".into()],
+            network: net,
+        }
+    }
+
+    #[test]
+    fn bwrap_args_are_read_only_root_with_writable_holes_and_no_network() {
+        let a = bwrap_args(&rules(false), "echo hi");
+        let j = a.join(" ");
+        assert!(
+            j.starts_with("--ro-bind / / --dev /dev --proc /proc "),
+            "{j}"
+        );
+        assert!(
+            j.contains(
+                "--bind /w /w --bind /w/.harness/tmp /w/.harness/tmp --bind /h/.cache /h/.cache"
+            ),
+            "{j}"
+        );
+        // deny beats allow: the read-only bind comes after the writable ones
+        assert!(
+            j.find("--bind /h/.cache").unwrap() < j.find("--ro-bind /h/.cargo/bin").unwrap(),
+            "{j}"
+        );
+        for f in [
+            "--unshare-net",
+            "--die-with-parent",
+            "--unshare-pid",
+            "--new-session",
+        ] {
+            assert!(a.iter().any(|x| x == f), "{f} in {j}");
+        }
+        assert!(j.ends_with("--chdir /w sh -c echo hi"), "{j}");
+        assert_eq!(a.last().unwrap(), "echo hi");
+        assert!(!bwrap_args(&rules(true), "x")
+            .iter()
+            .any(|x| x == "--unshare-net"));
+    }
+
+    #[test]
+    fn seatbelt_profile_denies_writes_then_allows_the_same_folders() {
+        let p = seatbelt_profile(&rules(false));
+        assert!(
+            p.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"),
+            "{p}"
+        );
+        assert!(p.contains("(allow file-write* (subpath \"/w\"))"), "{p}");
+        assert!(
+            p.contains("(allow file-write* (subpath \"/h/.cache\"))"),
+            "{p}"
+        );
+        assert!(
+            p.find("subpath \"/h/.cache\"").unwrap()
+                < p.find("(deny file-write* (subpath \"/h/.cargo/bin\"))")
+                    .unwrap(),
+            "{p}"
+        );
+        assert!(p.contains("(deny network*)"), "{p}");
+        assert!(!seatbelt_profile(&rules(true)).contains("network"));
+        let q = seatbelt_profile(&GateRules {
+            writable: vec!["/a\"b".into()],
+            ..rules(true)
+        });
+        assert!(q.contains("\"/a\\\"b\""), "{q}");
+    }
+
+    #[test]
+    fn gate_mode_follows_config_and_facts() {
+        let cfg = SandboxConfig::default();
+        let linux = Facts {
+            bwrap: true,
+            bwrap_runs: true,
+            ..Facts::default()
+        };
+        assert_eq!(judge_gates(&cfg, &linux), GateMode::Bwrap);
+        // socat is not needed for gates
+        assert_eq!(
+            judge_gates(
+                &cfg,
+                &Facts {
+                    socat: false,
+                    ..linux.clone()
+                }
+            ),
+            GateMode::Bwrap
+        );
+        assert!(matches!(
+            judge_gates(
+                &cfg,
+                &Facts {
+                    bwrap_runs: false,
+                    ..linux.clone()
+                }
+            ),
+            GateMode::Bare(_)
+        ));
+        assert!(matches!(
+            judge_gates(
+                &cfg,
+                &Facts {
+                    bwrap: false,
+                    ..linux.clone()
+                }
+            ),
+            GateMode::Bare(_)
+        ));
+        let win = Facts {
+            windows: true,
+            ..Facts::default()
+        };
+        let m = judge_gates(&cfg, &win);
+        assert!(m.warning().unwrap().contains("without a sandbox"));
+        let (line, red) = gates_doctor_line(&cfg, &m);
+        assert!(
+            red && line.starts_with("WARNING: gates run without a sandbox"),
+            "{line}"
+        );
+        let mac = Facts {
+            macos: true,
+            sandbox_exec: true,
+            ..Facts::default()
+        };
+        assert_eq!(judge_gates(&cfg, &mac), GateMode::Seatbelt);
+        let off = SandboxConfig {
+            gates: false,
+            ..cfg.clone()
+        };
+        assert_eq!(judge_gates(&off, &linux), GateMode::Off);
+        assert_eq!(
+            judge_gates(
+                &SandboxConfig {
+                    enabled: false,
+                    ..cfg
+                },
+                &win
+            ),
+            GateMode::Off
+        );
+    }
+
+    #[test]
+    fn gate_env_drops_harness_and_claude_variables_and_sets_tmpdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::env::set_var("HARNESS_GATE_TEST_X", "1");
+        std::env::set_var("CLAUDE_GATE_TEST_X", "1");
+        let (set, remove) = gate_env(&ws);
+        assert!(remove.contains(&"HARNESS_GATE_TEST_X".to_string()));
+        assert!(remove.contains(&"CLAUDE_GATE_TEST_X".to_string()));
+        assert!(!remove.contains(&"PATH".to_string()));
+        assert!(set.iter().any(|(k, v)| k == "TMPDIR" && v.ends_with("tmp")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gate_cannot_write_outside_the_workspace_but_can_inside() {
+        use crate::flow::{check_ok, run_check, CheckResult};
+        use crate::workflow::Expect;
+        use std::time::Duration;
+        if !judge_gates(&SandboxConfig::default(), &probe()).eq(&GateMode::Bwrap) {
+            eprintln!("skipped: bwrap cannot run on this machine");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws = Workspace::at(&ws_dir);
+        let cfg = SandboxConfig {
+            allow_write: vec![],
+            deny_write: vec![],
+            ..SandboxConfig::default()
+        };
+        let log = ws_dir.join("log.txt");
+        let t = Duration::from_secs(20);
+        let run = |cmd: &str| run_check(&ws, &cfg, cmd, &log, t).unwrap();
+        let inside = run("echo x > inside.txt && echo y > \"$TMPDIR/t.txt\"");
+        assert!(
+            check_ok(Expect::Pass, inside),
+            "{inside:?}: {}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        assert!(
+            ws_dir.join("inside.txt").exists() && ws_dir.join(".harness/tmp/t.txt").exists()
+                || ws.dir().join("tmp/t.txt").exists()
+        );
+        let bad = run(&format!("echo x > {}/evil.txt", outside.display()));
+        assert_ne!(bad, CheckResult::Exit(0));
+        assert!(!outside.join("evil.txt").exists());
+        // no network: not even resolving a name or connecting out
+        let net = run("(exec 3<>/dev/tcp/1.1.1.1/53) 2>/dev/null");
+        assert!(!check_ok(Expect::Pass, net));
+    }
+
+    /// Ctrl+C: the stop path signals every tracked group; a sandboxed gate (bwrap and its
+    /// child) must die with it, leaving nothing behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_gate_that_sleeps_is_killed_by_the_stop_path() {
+        use crate::flow::{run_check, CheckResult};
+        use std::time::{Duration, Instant};
+        if !judge_gates(&SandboxConfig::default(), &probe()).eq(&GateMode::Bwrap) {
+            eprintln!("skipped: bwrap cannot run on this machine");
+            return;
+        }
+        let marker = "sleep 987.654";
+        let alive = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+                .any(|c| String::from_utf8_lossy(&c).contains(marker))
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let log = ws_dir.join("log.txt");
+        let runner = {
+            let ws_dir = ws_dir.clone();
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let ws = Workspace::at(&ws_dir);
+                run_check(
+                    &ws,
+                    &SandboxConfig::default(),
+                    &format!("{marker} & wait"),
+                    &log,
+                    Duration::from_secs(120),
+                )
+                .unwrap()
+            })
+        };
+        let start = Instant::now();
+        while !alive() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "gate never started"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // What stop_now does, for this gate's group only (other tests may track their own).
+        let find = || -> Vec<u32> {
+            crate::stop::tracked()
+                .into_iter()
+                .filter(|g| {
+                    std::fs::read(format!("/proc/{g}/cmdline"))
+                        .map(|c| String::from_utf8_lossy(&c).contains(marker))
+                        .unwrap_or(false)
+                })
+                .collect()
+        };
+        let mut mine = find();
+        while mine.is_empty() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+            mine = find();
+        }
+        assert_eq!(mine.len(), 1, "the sandboxed gate is tracked: {mine:?}");
+        crate::engine::kill_group(mine[0]);
+        let result = runner.join().unwrap();
+        assert_ne!(result, CheckResult::Exit(0));
+        let start = Instant::now();
+        while alive() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the sleeper outlived the stop"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

@@ -1259,6 +1259,28 @@ namespace Claude's socket filter needs (Ubuntu's AppArmor), every command fails 
 sandbox, both front ends show a "No sandbox" chip. Settings has a Safety group for the sandbox
 (`sandbox` over `settings.set`, so remote works too).
 
+Gate commands (the harness's own `sh -c` checks, precheck and ui check in `flow::run_check`) run
+inside the same kind of sandbox, so agent-written tests cannot write outside the project or reach
+the network with the owner's rights. `[sandbox] gates = true` (default; only while `enabled`) turns
+it on, `false` opts out; `gates_network = false` (default) means no network at all for gates:
+loopback works (a dev server and its e2e test can talk), but there is no per-domain filter, since
+that needs Claude's proxy, which the harness does not run. Rules: the same as the agent's (writes
+only in the workspace, `.harness/tmp` and `allow_write`; `deny_write` stays read-only). Linux and
+WSL2: `bwrap --ro-bind / /` with `--bind` for the writable folders, `--unshare-user --unshare-pid
+--unshare-ipc --unshare-net --new-session --die-with-parent` (`sandbox::bwrap_args`, pure, unit
+tested); gates need only bwrap, not socat, and not the nested user namespace Claude's socket
+filter needs, so Ubuntu's AppArmor restriction does not stop them (verified on this machine, where
+`kernel.apparmor_restrict_unprivileged_userns=1`; if `bwrap` itself is blocked the gate runs bare
+with a warning). macOS: `sandbox-exec -p` with a generated profile (`sandbox::seatbelt_profile`:
+deny file writes, allow the same folders, deny network except loopback). The macOS path is
+**untested**: it was written without a Mac, only the profile text is unit tested, and only macOS CI
+can exercise it. Native Windows has no sandbox: gates run bare, `harness doctor` prints a red
+"WARNING: gates run without a sandbox", the check log starts with the same line and each check
+record in the task thread carries `sandbox: "none"` and `sandbox_warning`; `fail_if_unavailable`
+refuses to run the check instead. Environment: the gate gets the harness's own environment (the
+same PATH and HOME as the agent's shell) with `TMPDIR` (and `TEMP`/`TMP` on Windows) set to
+`.harness/tmp` as for the agent, and `HARNESS_*`, `CLAUDE_*` and `CLAUDECODE` removed.
+
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
 and permit it. Those files are: `harness.toml` (checks, allow list, permission mode), `workflows/`,
