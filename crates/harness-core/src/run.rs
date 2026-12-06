@@ -8,8 +8,6 @@ use crate::config::Config;
 use crate::dispatch::{dispatch, Call};
 use crate::engine::Meta;
 use crate::gate::{self as flow, parse_signal, CheckResult, Signal};
-use crate::ready;
-use crate::route::{self, Facts, Rung};
 use crate::runstate::{RunLock, RunState};
 use crate::setup::Setup;
 use crate::templates;
@@ -18,6 +16,72 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use std::time::Duration;
 
+/// One step of the model ladder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rung {
+    /// The model setting: a family word or a `[models.<name>]` entry.
+    pub model: String,
+    pub effort: String,
+}
+
+/// The ladder: small at low effort, then medium, then large when `[route] large` names one.
+pub fn ladder(cfg: &Config) -> Vec<Rung> {
+    let r = &cfg.route;
+    let mut v = vec![
+        Rung {
+            model: r.small.clone(),
+            effort: r.effort_small.clone(),
+        },
+        Rung {
+            model: r.medium.clone(),
+            effort: r.effort_medium.clone(),
+        },
+    ];
+    if !r.large.is_empty() {
+        v.push(Rung {
+            model: r.large.clone(),
+            effort: r.effort_large.clone(),
+        });
+    }
+    v
+}
+
+/// The command that checks the work and that the agent did not write: `[checks] test` when the
+/// owner changed it, else what the project's own files say.
+pub fn check_command(root: &std::path::Path, cfg: &Config) -> Option<String> {
+    // `harness init` writes `cargo test` as a placeholder: only a changed one is the owner's.
+    if let Some(t) = cfg
+        .checks
+        .get("test")
+        .filter(|t| !t.is_empty() && *t != "cargo test")
+    {
+        return Some(t.clone());
+    }
+    let has = |f: &str| root.join(f).exists();
+    if has("Cargo.toml") {
+        return Some("cargo test".into());
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let t = v["scripts"]["test"].as_str().unwrap_or_default();
+        if !t.is_empty() && !t.contains("no test specified") {
+            return Some("npm test".into());
+        }
+    }
+    if has("go.mod") {
+        return Some("go test ./...".into());
+    }
+    if has("pytest.ini") || has("conftest.py") || has("tox.ini") {
+        return Some("pytest".into());
+    }
+    if std::fs::read_to_string(root.join("Makefile"))
+        .is_ok_and(|m| m.lines().any(|l| l.starts_with("test:")))
+    {
+        return Some("make test".into());
+    }
+    None
+}
+
 /// What the caller asks of a run.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -25,10 +89,8 @@ pub struct Opts {
     pub request: String,
     /// A model setting (or `[models.<name>]`) that beats the routing.
     pub model: Option<String>,
-    /// Testbench authoring: the agent cannot read `[ready] blind`, and the check is the two-sided gate.
+    /// Testbench authoring: the agent cannot read the `[testbench] blind` folders.
     pub blind: bool,
-    pub audit: bool,
-    pub large: bool,
     /// Carry on the last run's session (related follow-up) instead of a fresh one.
     pub cont: bool,
     /// Tests may change (test authoring): the frozen-test check is off.
@@ -53,7 +115,7 @@ pub fn gate_command(root: &std::path::Path, cfg: &Config) -> Option<String> {
         .filter(|e| !e.is_empty() && *e != "npx playwright test")
     {
         Some(e) => Some(e.clone()),
-        None => ready::check_command(root, cfg),
+        None => check_command(root, cfg),
     }
 }
 
@@ -78,13 +140,6 @@ pub fn run(
     let cfg = &setup.config;
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
     let gate = gate_command(&ws.root, cfg);
-    let facts = Facts {
-        has_check: gate.is_some(),
-        has_spec: ready::spec_file(&ws.root, cfg).is_some(),
-        testbench: opts.blind,
-        audit: opts.audit,
-        large: opts.large,
-    };
     let rungs: Vec<Rung> = match opts
         .model
         .as_deref()
@@ -95,12 +150,8 @@ pub fn run(
             effort: String::new(),
         }],
         None => {
-            let d = route::decide(ws, cfg, facts);
-            log(&say(
-                "route_decision",
-                &[("what", &describe(&d.rungs)), ("why", &d.why)],
-            ));
-            d.rungs
+            log(&say("route_start", &[]));
+            ladder(cfg)
         }
     };
     let agent = agents::list(ws)?
@@ -114,7 +165,7 @@ pub fn run(
         trust::hash_matching(&ws.root, &freeze)
     };
     let hide = if opts.blind {
-        cfg.ready.blind.clone()
+        cfg.testbench.blind.clone()
     } else {
         Vec::new()
     };
@@ -242,16 +293,6 @@ pub fn run(
     }
     Ok(Outcome::NeedsYou {
         why: say("run_gave_up", &[("cmd", gate.as_deref().unwrap_or(""))]),
-    })
-}
-
-fn describe(rungs: &[Rung]) -> String {
-    rungs.first().map_or(String::new(), |r| {
-        if r.effort.is_empty() {
-            r.model.clone()
-        } else {
-            format!("{} / {} effort", r.model, r.effort)
-        }
     })
 }
 

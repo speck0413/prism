@@ -59,29 +59,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "council-table",
         include_str!("defaults/prompts/council-table.md"),
     ),
-    ("flows/new", include_str!("defaults/prompts/flows/new.md")),
-    (
-        "flows/change",
-        include_str!("defaults/prompts/flows/change.md"),
-    ),
-    ("flows/bug", include_str!("defaults/prompts/flows/bug.md")),
-    (
-        "flows/tests",
-        include_str!("defaults/prompts/flows/tests.md"),
-    ),
-    (
-        "flows/review",
-        include_str!("defaults/prompts/flows/review.md"),
-    ),
-    (
-        "flows/refactor",
-        include_str!("defaults/prompts/flows/refactor.md"),
-    ),
-    ("flows/pair", include_str!("defaults/prompts/flows/pair.md")),
-    (
-        "flows/audit",
-        include_str!("defaults/prompts/flows/audit.md"),
-    ),
     (
         "company/README",
         include_str!("defaults/prompts/company/README.md"),

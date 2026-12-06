@@ -11,7 +11,7 @@ attached only when enabled for a session. Built-in design guides (`design:ui`, `
 `design:egui`, `design:usability`) can be overridden per workspace in `.harness/design/`. `harness init` records the project's UI type (`[design] ui`), and for a UI project the agent starts from the house-style kit (`harness design kit DIR`).
 
 Everything a model reads is an editable markdown file under `.harness/` (the system prompt, the
-run, ready and council prompts, every canary question); `harness init`
+run and council prompts, every canary question); `harness init`
 writes the defaults and never overwrites them, `/reload` picks up edits, and a test fails if prose is
 hardcoded in Rust. See `docs/DESIGN.md` ("Everything is external").
 
@@ -39,8 +39,8 @@ shows what fills a session's window, as a panel the TUI and egui can render from
 `docs/DESIGN.md` (Compaction, Context panel).
 
 The core library is `crates/harness-core`, the CLI and terminal UI `crates/harness`, the desktop app
-`crates/harness-egui`. `harness run` is the one run: ready check, route, owned call, gates (see
-`docs/DESIGN.md`, "Run, ready, route").
+`crates/harness-egui`. `harness run` is the one run: owned call, gates (see
+`docs/DESIGN.md`, "Run").
 
 ## Terminal UI
 
@@ -178,8 +178,7 @@ environment: `HARNESS_CATALOGUE_URL` (catalogue URL or `file://` path), `HARNESS
     harness ui-check [PATHS] [--theme DIR] [--floor PX]      UI style lint (UI-10/11/15/17/36/72/81); exit 1 on findings
     harness design tokens | base | shell | shots  print the UI guide's tokens.css / base.css / starter page / the Playwright screenshot spec
     harness design kit DIR [--force]              write the whole house-style kit (guides, cards, web, MUI and egui themes, README, NOTICE)
-    harness run REQUEST [--model M] [--blind] [--audit] [--large]   do the work in one session; the check judges the result
-    harness ready [--bug] [--testbench] [--ask]   check the repo has what the work needs (facts, a check, a known-good design)
+    harness run REQUEST [--model M] [--blind] [--continue] [--unfrozen]   do the work in one session; the check judges the result
     harness retro [--since YYYY-MM-DD]            council retrospective -> .harness/retros/<date>.md
     harness models                                families: newest model, context, prices, pins, availability
     harness models pin FAMILY [--role AGENT]      write the resolved id into harness.toml (or the agent's file)

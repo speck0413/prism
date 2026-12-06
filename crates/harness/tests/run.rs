@@ -1,4 +1,4 @@
-//! `harness run`, `ready`, `route`, `gate2`, `debrief`, `new` against a fake `claude`.
+//! `harness run` against a fake `claude`.
 #![cfg(unix)]
 
 use std::io::Write;
@@ -67,7 +67,7 @@ impl Env {
             .unwrap()
             .replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
         if let Some(t) = test {
-            text = harness_core::ready::set_toml(&text, "checks", "test", &format!("{t:?}"));
+            text = set_toml(&text, "checks", "test", &format!("{t:?}"));
         }
         std::fs::write(&cfg, text).unwrap();
         env
@@ -133,10 +133,6 @@ impl Env {
         std::fs::write(p, text).unwrap();
     }
 
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.workspace().join(rel)).unwrap_or_default()
-    }
-
     fn hook(&self, n: u32, script: &str) {
         std::fs::write(self.path(&format!("t/hook.{n}")), script).unwrap();
     }
@@ -174,133 +170,6 @@ fn flag<'a>(argv: &'a [String], f: &str) -> &'a str {
 }
 
 const GOOD_RULES: &str = "# Rules\nThe parser rejects ids over 255. Keep the public API stable.\n";
-
-#[test]
-fn ready_is_silent_when_the_repo_has_what_the_work_needs() {
-    let env = Env::new(Some("true"));
-    env.write("CLAUDE.md", GOOD_RULES);
-    let out = env.with(&["ready"], "");
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(text(&out), "", "a good repo is passed in silence");
-    assert_eq!(env.calls(), 0, "no model is called");
-}
-
-#[test]
-fn ready_only_says_what_is_missing_unless_asked_and_asks_nothing_else() {
-    let env = Env::new(None);
-    env.write("CLAUDE.md", GOOD_RULES);
-    // No check anywhere: it is the one missing fact; the facts file is there.
-    let out = env.with(&["ready"], "");
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    let t = text(&out);
-    assert!(t.contains("Missing: What command checks the work"), "{t}");
-    assert!(!t.contains("What must the work do"), "{t}");
-    assert!(!env.read(".harness/harness.toml").contains("make-it-pass"));
-    // Asked: one question, the answer goes into harness.toml.
-    let out = env.with(&["ready", "--ask"], "sh check.sh\n");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(env
-        .read(".harness/harness.toml")
-        .contains("test = \"sh check.sh\""));
-    assert_eq!(
-        text(&out).matches("What command").count(),
-        1,
-        "one question only"
-    );
-}
-
-#[test]
-fn ready_asks_for_facts_and_writes_them_into_the_repo_files() {
-    let env = Env::new(Some("true"));
-    let out = env.with(&["ready", "--ask"], "ids are 1-based\n");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(env.read("docs/spec.md").contains("- ids are 1-based"));
-    assert!(env
-        .read("docs/spec.md")
-        .contains("Facts the code does not show"));
-    // Now it is silent.
-    assert_eq!(text(&env.with(&["ready"], "")), "");
-}
-
-#[test]
-fn a_bug_check_is_run_and_shown_failing_before_any_agent_starts() {
-    let env = Env::new(Some("echo PARSER-REJECTS-300; exit 1"));
-    env.write("CLAUDE.md", GOOD_RULES);
-    let out = env.with(&["ready", "--bug"], "");
-    let t = text(&out);
-    assert!(out.status.success(), "{t}");
-    assert!(
-        t.contains("fails now, as it should") && t.contains("PARSER-REJECTS-300"),
-        "{t}"
-    );
-    assert_eq!(env.calls(), 0);
-    // A check that passes cannot show the bug: it becomes the missing fact.
-    let green = Env::new(Some("true"));
-    green.write("CLAUDE.md", GOOD_RULES);
-    let out = green.with(&["ready", "--bug"], "");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out).contains("does not fail now"), "{}", text(&out));
-}
-
-fn testbench(neg_body: &str) -> Env {
-    let env = Env::new(Some("grep -q GOOD \"$DUT\""));
-    env.write("CLAUDE.md", GOOD_RULES);
-    env.write("ref/good.sv", "GOOD design\n");
-    env.write("bad/stub.sv", neg_body);
-    let cfg = env.workspace().join(".harness/harness.toml");
-    let mut t = std::fs::read_to_string(&cfg).unwrap();
-    t = harness_core::ready::set_toml(&t, "ready", "reference", "\"ref/good.sv\"");
-    t = harness_core::ready::set_toml(&t, "ready", "negative", "[\"bad\"]");
-    std::fs::write(&cfg, t).unwrap();
-    env
-}
-
-#[test]
-fn the_two_sided_gate_passes_the_reference_and_fails_the_designs_it_must_reject() {
-    let env = testbench("empty stub\n");
-    let out = env.with(&["gate2"], "");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(
-        text(&out).contains("fails bad/stub.sv, as it should"),
-        "{}",
-        text(&out)
-    );
-    // A testbench that accepts the stub proves nothing.
-    let lax = testbench("GOOD enough\n");
-    let out = lax.with(&["gate2"], "");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        text(&out).contains("accept a broken design"),
-        "{}",
-        text(&out)
-    );
-}
-
-#[test]
-fn a_testbench_with_no_known_good_design_is_unfrozen_and_never_passes() {
-    let env = Env::new(Some("true"));
-    let out = env.with(&["ready", "--testbench", "--ask"], "\n\n\n");
-    let _ = out;
-    assert!(env.read("docs/assumptions.md").contains("UNFROZEN"));
-    let out = env.with(&["gate2"], "");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out).contains("UNFROZEN"), "{}", text(&out));
-}
-
-#[test]
-fn routing_is_small_with_a_check_medium_without_and_hides_model_names() {
-    let env = Env::new(Some("true"));
-    let out = env.ok(&["route"]);
-    assert!(out.contains("small model"), "{out}");
-    assert!(
-        !out.contains("haiku"),
-        "models are hidden by default: {out}"
-    );
-    let bare = Env::new(None);
-    assert!(bare.ok(&["route"]).contains("medium"));
-    assert!(env.ok(&["route", "--blind"]).contains("testbench"));
-    assert_eq!(env.calls(), 0, "routing calls no model");
-}
 
 #[test]
 fn the_users_words_reach_the_agent_unchanged_with_the_search_line_and_the_run_is_judged_by_the_check(
@@ -383,47 +252,29 @@ fn a_blind_run_hides_the_folders_from_every_command_and_from_read() {
         argv.iter().any(|a| a.contains("Read(./rtl/**)")),
         "{argv:?}"
     );
-    // Blind work starts on the medium model.
-    assert!(flag(&argv, "--model").contains("sonnet"));
 }
 
 #[test]
-fn a_follow_up_continues_the_session_and_a_debrief_line_goes_to_the_rules_file() {
+fn a_follow_up_continues_the_session() {
     let env = Env::new(None);
     env.write("CLAUDE.md", GOOD_RULES);
     env.ok(&["run", "first"]);
     env.ok(&["run", "--continue", "second"]);
     assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
-    let out = env.with(&["debrief"], "bump REGMAP_VERSION on every map change\n");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(env
-        .read("CLAUDE.md")
-        .ends_with("- bump REGMAP_VERSION on every map change\n"));
 }
 
-#[test]
-fn the_wizard_shows_the_prompt_it_sends_counts_its_use_and_gates_nothing() {
-    let env = Env::new(Some("echo RED; exit 1"));
-    env.write("CLAUDE.md", GOOD_RULES);
-    let out = env.with(&["new"], "3\nthe parser rejects 300\nn\n");
-    let t = text(&out);
-    assert!(
-        t.contains("What are you doing today?") && t.contains("Fix a bug"),
-        "{t}"
-    );
-    assert!(
-        t.contains("the parser rejects 300") && t.contains("Reproduce it first"),
-        "{t}"
-    );
-    assert_eq!(env.calls(), 0, "n stopped it before any call");
-    assert!(env.read(".harness/flows-used.json").contains("\"used\": 1"));
-    // Typing freely is allowed and counted as a skip.
-    let env = Env::new(Some("true"));
-    env.write("CLAUDE.md", GOOD_RULES);
-    let out = env.with(&["new"], "0\njust do it\n\n");
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(env.stdin(1).contains("just do it"), "{}", env.stdin(1));
-    assert!(env
-        .read(".harness/flows-used.json")
-        .contains("\"skipped\": 1"));
+/// Put `key = value` under `[section]` of a TOML text (the section must exist).
+fn set_toml(text: &str, section: &str, key: &str, value: &str) -> String {
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let start = lines.iter().position(|l| l.trim_end() == header).unwrap();
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.starts_with('['))
+        .map_or(lines.len(), |i| start + 1 + i);
+    match (start + 1..end).find(|&i| lines[i].trim_start().starts_with(&format!("{key} "))) {
+        Some(i) => lines[i] = format!("{key} = {value}"),
+        None => lines.insert(start + 1, format!("{key} = {value}")),
+    }
+    lines.join("\n") + "\n"
 }

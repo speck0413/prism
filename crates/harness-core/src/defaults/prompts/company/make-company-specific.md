@@ -9,7 +9,7 @@ You have N retros from our engineers. Propose the smallest set of changes that w
 Propose, in these groups:
 
 1. **Rules file template.** Facts the repo cannot show, that appear in two or more retros. One line each. Drop anything the code or tests already say.
-2. **Job flows** (`prompts/flows/*.md`). Edits to the prompt a flow sends: a missing fact to ask for, a placeholder to add, a sentence to cut. Show old and new text.
+2. **Prompt edits.** Changes to the run role prompt: a sentence to add or cut. Show old and new text.
 3. **Routing defaults.** For each job and domain: small, medium, large or local by default, and when to move up. Base it on outcomes by size in the records. If the records do not separate the sizes, keep the cheaper one and say so.
 4. **Checks (gates).** Which command must pass and who must have written it. Name any case where only an assistant-written check existed.
 5. **Delete.** Flows, rules, gates or prompt text that no retro touched and no record used.

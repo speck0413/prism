@@ -35,7 +35,7 @@ pub struct Config {
     pub prompt: PromptConfig,
     pub gates: GatesConfig,
     pub budget: BudgetConfig,
-    pub ready: ReadyConfig,
+    pub testbench: TestbenchConfig,
     pub route: RouteConfig,
 }
 
@@ -82,21 +82,35 @@ impl Default for ModesConfig {
 }
 
 /// Sections of old versions of `harness.toml` that nothing reads any more.
-const OLD_SECTIONS: [&str; 2] = ["auto", "flow"];
+const OLD_SECTIONS: [&str; 3] = ["auto", "flow", "ready"];
 
-/// Say once per process which old sections a `harness.toml` still has.
+/// Keys that were removed from sections that still exist.
+const OLD_KEYS: [(&str, &str); 1] = [("route", "private")];
+
+/// Say once per process which old settings a `harness.toml` still has.
 fn warn_ignored(text: &str) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Ok(toml::Value::Table(t)) = text.parse::<toml::Value>() else {
         return;
     };
-    let old: Vec<String> = OLD_SECTIONS
+    let mut old: Vec<String> = OLD_SECTIONS
         .iter()
         .filter(|s| t.contains_key(**s))
         .map(|s| format!("[{s}]"))
         .collect();
+    for (section, key) in OLD_KEYS {
+        if t.get(section).and_then(|v| v.get(key)).is_some() {
+            old.push(format!("[{section}] {key}"));
+        }
+    }
     if !old.is_empty() {
-        ONCE.call_once(|| eprintln!("ignored old settings: {}", old.join(", ")));
+        // `[ready]` once held the folders and designs of the testbench gate: they moved.
+        let moved = if t.contains_key("ready") {
+            " (blind, reference and negative are now under [testbench])"
+        } else {
+            ""
+        };
+        ONCE.call_once(|| eprintln!("ignored old settings: {}{moved}", old.join(", ")));
     }
 }
 
@@ -232,64 +246,33 @@ impl Default for BudgetConfig {
     }
 }
 
-/// `[ready]`: the optional check that a task has the facts it needs, and the two-sided gate for
-/// testbench work. Deterministic: no model is called.
+/// `[testbench]`: the folders a blind run (`harness run --blind`, a testbench author) cannot
+/// read; the sandbox hides them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct ReadyConfig {
-    /// `harness flow run` runs the readiness check first (and `route` sizes the model).
-    pub enabled: bool,
-    /// With `enabled`, ask for what is missing (off: only say what is missing). Measured: a small
-    /// model told to ask asks nothing, and a person rarely gains from being asked; see DESIGN.md.
-    pub ask: bool,
-    /// Files that hold the facts the code does not show; `*` stands for any text in the last part.
-    pub spec: Vec<String>,
-    /// The rules files; answers about the project are written to the first one that exists.
-    pub rules_files: Vec<String>,
-    /// Folders a blind task (testbench author) cannot read.
+pub struct TestbenchConfig {
     pub blind: Vec<String>,
-    /// A design known to be right, for the positive side of the testbench gate.
-    pub reference: String,
-    /// Designs a good testbench must fail: a stub and planted bugs (a folder is every file in it).
-    pub negative: Vec<String>,
 }
 
-impl Default for ReadyConfig {
+impl Default for TestbenchConfig {
     fn default() -> Self {
-        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Self {
-            enabled: false,
-            ask: false,
-            spec: strings(&[
-                "spec.md",
-                "SPEC.md",
-                "docs/spec*",
-                "docs/SPEC*",
-                "docs/requirements*",
-                "specs/*",
-            ]),
-            rules_files: strings(&["CLAUDE.md", "AGENTS.md"]),
-            blind: strings(&["rtl", "src"]),
-            reference: String::new(),
-            negative: Vec::new(),
+            blind: ["rtl", "src"].iter().map(|s| s.to_string()).collect(),
         }
     }
 }
 
-/// `[route]`: which model a task starts on when `[ready] enabled`; rules in code, no model call.
+/// `[route]`: the models a run climbs through. It starts on `small` at low effort; a failed check
+/// (one the agent did not write) goes up one step, in a new session with a handoff.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct RouteConfig {
-    /// The everyday model.
+    /// Where every run starts.
     pub small: String,
-    /// For work with nothing to check it against, and testbench authoring; where a failed check
-    /// sends the run.
+    /// Where a failed check sends the run.
     pub medium: String,
-    /// Only when asked for, and for the audit before an expensive run; empty means never.
+    /// Where a failed check on `medium` sends the run; empty means the ladder stops at `medium`.
     pub large: String,
-    /// A model of your own (a `[models.<name>]` entry): when set, every task runs on it, because
-    /// the project's data must not leave the machine. Empty means not needed.
-    pub private: String,
     pub effort_small: String,
     pub effort_medium: String,
     pub effort_large: String,
@@ -301,7 +284,6 @@ impl Default for RouteConfig {
             small: "haiku".into(),
             medium: "sonnet".into(),
             large: String::new(),
-            private: String::new(),
             effort_small: "low".into(),
             effort_medium: "medium".into(),
             effort_large: "high".into(),
@@ -574,7 +556,7 @@ impl Default for Config {
             prompt: PromptConfig::default(),
             gates: GatesConfig::default(),
             budget: BudgetConfig::default(),
-            ready: ReadyConfig::default(),
+            testbench: TestbenchConfig::default(),
             route: RouteConfig::default(),
         }
     }
@@ -713,7 +695,7 @@ mod tests {
             ("prompt", format!("{:?}", d.prompt)),
             ("gates", format!("{:?}", d.gates)),
             ("budget", format!("{:?}", d.budget)),
-            ("ready", format!("{:?}", d.ready)),
+            ("testbench", format!("{:?}", d.testbench)),
             ("route", format!("{:?}", d.route)),
         ];
         for (section, debug) in sections {
@@ -776,6 +758,11 @@ mod tests {
         .unwrap();
         assert_eq!(c.run.tail_lines, 9);
         assert_eq!(c.route, Config::default().route);
+        // The removed readiness settings parse and change nothing.
+        let c =
+            Config::parse("[ready]\nenabled = true\nblind = [\"x\"]\n[route]\nprivate = \"q\"\n")
+                .unwrap();
+        assert_eq!(c.testbench, Config::default().testbench);
     }
 
     #[test]
