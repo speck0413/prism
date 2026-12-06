@@ -155,39 +155,22 @@ enum Step {
 
 /// Why an attempt failed, for the escalation policy. A capability failure means the model could
 /// not do the work; a mechanical one is a lint finding, a frozen-test edit, a permission denial,
-/// a timeout or a port clash, which the same model fixes when it is told the exact error.
+/// or a timeout, which the same model fixes when it is told the exact error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     Capability,
     /// The floor model could not carry the task (it ran out of turns, gave up, or edited
     /// nothing): the task goes up a rung at once, without a same-model retry.
     Stalled,
-    /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`,
-    /// `port clash`).
+    /// The word names the kind (`ui check`, `frozen tests`, `permission denial`, `timeout`).
     Mechanical(&'static str),
 }
 
-/// Words in a check's output that mean two processes wanted one port.
-const PORT_CLASH: [&str; 4] = [
-    "eaddrinuse",
-    "address already in use",
-    "address in use",
-    "port is already in use",
-];
-
-/// The cause of a failed check: a timeout, a port clash in its last lines, a permission denial
-/// during the attempt, or else the model's own work.
-fn cause_of_check(result: CheckResult, log: &Path, tail_lines: usize, denied: bool) -> Cause {
+/// The cause of a failed check, from facts only: a timeout, a permission denial during the
+/// attempt, or else the model's own work. The check's output is never read.
+fn cause_of_check(result: CheckResult, denied: bool) -> Cause {
     if result == CheckResult::TimedOut {
         return Cause::Mechanical("timeout");
-    }
-    let text = crate::text::read(log).unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    let tail = lines[lines.len().saturating_sub(tail_lines)..]
-        .join("\n")
-        .to_lowercase();
-    if PORT_CLASH.iter().any(|m| tail.contains(m)) {
-        return Cause::Mechanical("port clash");
     }
     if denied {
         return Cause::Mechanical("permission denial");
@@ -922,7 +905,7 @@ impl Run<'_> {
                 return Ok(Step::Fail(
                     self.feedback("precheck", pre, Expect::Pass, result, &plog, &note),
                     self.say("reason_precheck_failed", &[]),
-                    self.cause_of(result, &plog, denied),
+                    self.cause_of(result, denied),
                 ));
             }
         }
@@ -952,9 +935,7 @@ impl Run<'_> {
             text = format!("{text}\n\n{ui_text}");
         }
         // The floor model that edited nothing and still fails the check hands the task up.
-        if let (Some((model, tried)), Cause::Capability) =
-            (idle, self.cause_of(result, &log, denied))
-        {
+        if let (Some((model, tried)), Cause::Capability) = (idle, self.cause_of(result, denied)) {
             let idle_note = self.say("stalled_noedits", &[("model", &model), ("tried", &tried)]);
             return Ok(Step::Fail(
                 format!("{idle_note}\n\n{text}"),
@@ -965,12 +946,12 @@ impl Run<'_> {
         Ok(Step::Fail(
             text,
             self.say("reason_check_failed", &[]),
-            self.cause_of(result, &log, denied),
+            self.cause_of(result, denied),
         ))
     }
 
-    fn cause_of(&self, result: CheckResult, log: &Path, denied: bool) -> Cause {
-        cause_of_check(result, log, self.setup.config.flow.tail_lines, denied)
+    fn cause_of(&self, result: CheckResult, denied: bool) -> Cause {
+        cause_of_check(result, denied)
     }
 
     fn agent_of(&self, st: &State) -> Option<&Agent> {
@@ -1902,27 +1883,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_mechanical_for_timeouts_port_clashes_and_denials_else_capability() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("c.log");
-        std::fs::write(
-            &log,
-            "1 failing\nError: listen EADDRINUSE: address already in use :::4319\n",
-        )
-        .unwrap();
+    fn a_failure_is_mechanical_for_timeouts_and_denials_else_capability() {
         let fail = CheckResult::Exit(1);
         assert_eq!(
-            cause_of_check(fail, &log, 40, false),
-            Cause::Mechanical("port clash")
-        );
-        assert_eq!(
-            cause_of_check(CheckResult::TimedOut, &log, 40, false),
+            cause_of_check(CheckResult::TimedOut, false),
             Cause::Mechanical("timeout")
         );
-        std::fs::write(&log, "expected 3, got 4\n").unwrap();
-        assert_eq!(cause_of_check(fail, &log, 40, false), Cause::Capability);
+        assert_eq!(cause_of_check(fail, false), Cause::Capability);
         assert_eq!(
-            cause_of_check(fail, &log, 40, true),
+            cause_of_check(fail, true),
             Cause::Mechanical("permission denial")
         );
     }
