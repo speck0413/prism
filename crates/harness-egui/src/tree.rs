@@ -481,8 +481,14 @@ impl App {
         match a {
             Act::Toggle(chat, open) => self.set_tree_open(&chat, open),
             Act::OpenChat(chat) => {
-                if current.as_deref() == Some(chat.as_str()) {
+                let here = current.as_deref() == Some(chat.as_str());
+                // The chat on screen, opened on one topic (chosen): a click on the chat goes back
+                // to Auto, as on any other chat; without a chosen topic it only shows the chat.
+                let chosen = self.chat.topics.as_ref().and_then(|t| t.pinned()).is_some();
+                if here && !chosen {
                     self.show_main(crate::app::Main::Chat);
+                } else if here && self.chat.is_busy() {
+                    self.toast("Wait until the answer is finished, then switch topics.");
                 } else {
                     self.open_saved_chat(&chat);
                 }

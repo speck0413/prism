@@ -793,6 +793,12 @@ fn the_sidebar_shows_topics_under_a_chat_and_a_topic_opens_on_its_own() {
     wait_until(&mut h, "menu", |h| has(h, "Extract to new chat"));
     h.key_press(egui::Key::Escape);
     h.run_ok();
+    // A click on the chat itself, while it is open on that topic, goes back to Auto (found by
+    // the demo video: it only showed the chat, still on the topic).
+    wait_until(&mut h, "answered", |h| !h.state().chat_busy());
+    assert!(has(&h, "Back to Auto"));
+    click(&mut h, "Open chat let us plan the garden");
+    wait_until(&mut h, "on Auto", |h| !has(h, "Back to Auto"));
     click(&mut h, "Collapse let us plan the garden");
     wait_until(&mut h, "closed", |h| !has(h, "Open topic Mixers"));
 }
