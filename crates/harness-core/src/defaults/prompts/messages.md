@@ -87,7 +87,6 @@ topic_card_hint: Keeping it carries {{tokens}}k of context (about ${{carry}}); a
 topic_card_hint_move: Moving resumes "{{label}}" (about ${{carry}}); a new topic starts at about ${{fresh}}.
 topic_cache_warm: cache warm
 topic_cache_cold: cache cold
-topic_widened: Carrying on. The topic is now "{{label}}".
 topic_started: New topic "{{label}}". /back returns to "{{parent}}".
 topic_started_bare: New topic. Your next message names it.
 topic_back: Back on "{{label}}".

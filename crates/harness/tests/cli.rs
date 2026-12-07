@@ -4612,7 +4612,7 @@ fn topics_same_subject_carries_on_and_the_index_records_the_thread() {
 }
 
 #[test]
-fn topics_changed_subject_offers_once_with_dollars_and_enter_widens_the_label() {
+fn topics_changed_subject_offers_once_with_dollars_and_enter_keeps_the_label() {
     let env = Env::topics(true);
     let mut chat = env.chat(&[]);
     turn(&mut chat, FIRST, "live-1");
@@ -4627,18 +4627,17 @@ fn topics_changed_subject_offers_once_with_dollars_and_enter_widens_the_label() 
         "{offer}"
     );
     chat.send("");
-    chat.wait_for("The topic is now");
     chat.wait_for("echo write the quarterly");
-    // The offer comes once per session: a second change just widens the label.
+    // The offer comes once per session; the label stays as it was named (T-01).
     turn(&mut chat, "plan the holiday itinerary booking", "live-1");
     let out = chat.finish();
     assert_eq!(out.matches("Enter = carry on").count(), 1, "{out}");
     let idx = env.chat_indexes();
     assert_eq!(idx[0]["threads"].as_array().unwrap().len(), 1);
-    assert!(idx[0]["threads"][0]["label"]
-        .as_str()
-        .unwrap()
-        .contains("quarterly"));
+    assert_eq!(
+        idx[0]["threads"][0]["label"],
+        "edit src/auth.rs fix the login validation"
+    );
     assert_eq!(env.read("t/starts").trim(), "1");
 }
 

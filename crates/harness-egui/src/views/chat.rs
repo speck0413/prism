@@ -40,6 +40,8 @@ pub(crate) enum Item {
         text: String,
         error: bool,
     },
+    /// A thin centred line where the topic changes (C-03: no "[topic: ...]" boxes).
+    Divider(String),
 }
 
 pub(crate) struct Started {
@@ -107,6 +109,8 @@ pub struct ChatState {
     card: Option<harness_core::topics::CardForm>,
     /// The chosen line of the command popup.
     slash_sel: usize,
+    /// The topic the conversation shows now (a divider marks a change).
+    shown_topic: Option<String>,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
@@ -596,8 +600,19 @@ impl App {
     /// new readable folders, text for the next message, and the message itself.
     fn topics_apply(&mut self, reply: harness_core::topics::Reply) {
         use harness_core::topics::Switch;
-        for l in &reply.say {
-            self.chat.notice(l.clone(), false);
+        // C-03: one block for what topics says; the topic itself as a divider when it changes.
+        if !reply.say.is_empty() {
+            self.chat.notice(reply.say.join("\n"), false);
+        }
+        if let Some(label) = &reply.topic {
+            if self.chat.shown_topic.as_ref() != Some(label) {
+                if self.chat.shown_topic.is_some() {
+                    self.chat
+                        .items
+                        .push(Item::Divider(format!("Topic: {label}")));
+                }
+                self.chat.shown_topic = Some(label.clone());
+            }
         }
         if let Some(sw) = &reply.switch {
             if let Conn::Ready(c) = &self.chat.conn {
@@ -2029,6 +2044,18 @@ fn chat_item(
                     });
             }
             r.clicked().then(|| id.clone())
+        }
+        Item::Divider(text) => {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(text.as_str())
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            });
+            ui.add_space(6.0);
+            None
         }
         Item::Notice { text, error } => {
             ui.add_space(4.0);

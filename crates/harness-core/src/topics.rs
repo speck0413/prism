@@ -215,30 +215,43 @@ impl Index {
         let extra = t.messages.len().saturating_sub(MAX_MESSAGES);
         t.messages.drain(..extra);
     }
-
-    /// Add the new message's subject words to the label (the topic grew, it did not branch).
-    /// Returns whether the label changed.
-    fn widen(&mut self, text: &str) -> bool {
-        let t = self.current_mut();
-        let have = words(&t.label);
-        let fresh: Vec<String> = ordered_words(text)
-            .into_iter()
-            .filter(|w| !have.contains(w))
-            .take(2)
-            .collect();
-        if fresh.is_empty() || t.label.chars().count() >= LABEL_CHARS {
-            return false;
-        }
-        t.label = format!("{}, {}", t.label, fresh.join(" "));
-        true
-    }
 }
 
-/// A label with no model: the first line of the message, a few words long.
+/// A label with no model: the first sentence of the message, a few words long, never ending on
+/// a filler word or a half-number ("Recommend an audio mixer for a" -> "Recommend an audio mixer").
 pub fn label_from(message: &str) -> String {
     let line = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let label: Vec<&str> = line.split_whitespace().take(LABEL_WORDS).collect();
-    let label = label.join(" ");
+    // A sentence ends at . ? ! before a space or the end ("src/auth.rs" is not an end).
+    let chars: Vec<char> = line.chars().collect();
+    let end = (0..chars.len())
+        .find(|&i| {
+            matches!(chars[i], '.' | '?' | '!')
+                && chars.get(i + 1).is_none_or(|c| c.is_whitespace())
+        })
+        .unwrap_or(chars.len());
+    let sentence: String = chars[..end].iter().collect();
+    let sentence = sentence.trim_end_matches([',', ':', ';']).trim();
+    let mut label: Vec<&str> = sentence.split_whitespace().take(LABEL_WORDS).collect();
+    let cut = sentence.split_whitespace().count() > label.len();
+    if cut {
+        while let Some(w) = label.last() {
+            let bare = w
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            let filler = bare.len() <= 1
+                || STOP.contains(&bare.as_str())
+                || bare.chars().all(|c| c.is_ascii_digit());
+            if filler && label.len() > 2 {
+                label.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    let label = label
+        .join(" ")
+        .trim_end_matches([',', ':', ';', '-'])
+        .to_string();
     label.chars().take(LABEL_CHARS).collect()
 }
 
@@ -616,6 +629,11 @@ pub struct Reply {
     /// The offer as one line of text, for a front end without a card (`harness chat`); a window
     /// shows [`Topics::card`] instead.
     pub ask: Option<String>,
+    /// Lines a line-mode chat prints and a window leaves out ("[topic: ...]", "This chat is
+    /// called ..."): the window shows the topic in its selector and its chat list (C-03).
+    pub quiet: Vec<String>,
+    /// The topic the message went to, when one was sent (a window draws a divider on a change).
+    pub topic: Option<String>,
 }
 
 /// The offer as a small multiple-choice card: what the windows show while a message waits.
@@ -1135,18 +1153,18 @@ impl Topics {
     }
 
     fn with_notes(&mut self, mut r: Reply) -> Reply {
-        let mut say: Vec<String> = std::mem::take(&mut self.notes);
-        say.append(&mut r.say);
-        // Every message shows which topic it goes to.
+        r.quiet.append(&mut self.notes);
+        // Every message says which topic it goes to.
         if r.send.is_some() {
             let key = if self.pinned.is_some() {
                 "topic_now_chosen"
             } else {
                 "topic_now"
             };
-            say.push(self.msg(key, &[("label", &self.index.current().label)]));
+            let label = self.index.current().label.clone();
+            r.quiet.push(self.msg(key, &[("label", &label)]));
+            r.topic = Some(label);
         }
-        r.say = say;
         r
     }
 
@@ -1284,15 +1302,10 @@ impl Topics {
 
     /// Stay on the thread: record the message and widen the label with its subject.
     fn carry_on(&mut self, text: &str) -> Vec<String> {
+        // T-01: the label stays as it was named (it used to grow with keywords).
         self.record(text);
-        let mut say = Vec::new();
-        if self.index.widen(text) {
-            let t = self.index.current().clone();
-            write_turn(&self.ws, &self.index.chat, &t, "user", "");
-            say.push(self.msg("topic_widened", &[("label", &t.label)]));
-        }
         self.save();
-        say
+        Vec::new()
     }
 
     /// Branch to a new thread whose first message is `text`.
@@ -2099,17 +2112,21 @@ mod tests {
     }
 
     #[test]
-    fn the_label_is_the_first_words_and_widens_with_new_subject_words() {
+    fn the_label_is_a_short_first_sentence_that_never_ends_on_a_filler() {
         assert_eq!(
             label_from("\n  fix the login validation in src/auth.rs please"),
             "fix the login validation in src/auth.rs"
         );
-        let mut i = Index::fresh("c", "claude", "");
-        i.record_message("fix login validation", || {
-            label_from("fix login validation")
-        });
-        assert!(i.widen("write quarterly billing report"));
-        assert_eq!(i.current().label, "fix login validation, write quarterly");
+        // T-01: these read as broken before.
+        assert_eq!(
+            label_from("Recommend an audio mixer for a home recording studio."),
+            "Recommend an audio mixer"
+        );
+        assert_eq!(
+            label_from("Which TV size suits a 3 metre viewing distance? One sentence."),
+            "Which TV size suits"
+        );
+        assert_eq!(label_from("Say hello. Then more."), "Say hello");
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub(super) struct Chat {
     pub(super) card_naming: bool,
     /// The chosen line of the command popup.
     pub(super) slash_sel: usize,
+    /// The topic the conversation shows now (a divider marks a change).
+    pub(super) shown_topic: Option<String>,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence.
@@ -143,6 +145,7 @@ impl Chat {
             card: None,
             card_naming: false,
             slash_sel: 0,
+            shown_topic: None,
         }
     }
 
@@ -343,6 +346,15 @@ impl App {
     fn topics_apply(&mut self, reply: topics::Reply) {
         for l in &reply.say {
             self.chat_note(l.clone());
+        }
+        // The topic shows on the message line; a change gets one divider line.
+        if let Some(label) = &reply.topic {
+            if self.chat.shown_topic.as_ref() != Some(label) {
+                if self.chat.shown_topic.is_some() {
+                    self.chat_note(format!("── Topic: {label} ──"));
+                }
+                self.chat.shown_topic = Some(label.clone());
+            }
         }
         let switch = match reply.switch {
             Some(topics::Switch::Fresh) => Some(None),

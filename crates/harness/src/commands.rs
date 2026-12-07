@@ -553,7 +553,7 @@ impl Chat {
 
     /// Do what topics asked: show its lines, change thread, keep text for the next message, send.
     fn apply(&mut self, reply: topics::Reply, forced: &mut Vec<String>) -> Result<()> {
-        for l in reply.say.iter().chain(&reply.ask) {
+        for l in reply.quiet.iter().chain(&reply.say).chain(&reply.ask) {
             println!("{l}");
         }
         match reply.switch {
