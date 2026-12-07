@@ -13,7 +13,28 @@ use crate::prompt;
 use crate::trust::Gates;
 use crate::workspace::Workspace;
 use anyhow::Result;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// The `harness` command-line binary that hooks and the extension tools server run as
+/// (`harness hook pre_tool`, `harness mcp-serve`, the re-pin hook). In the desktop window this
+/// process is `harness-gui`, which takes no such arguments and would open another window for every
+/// tool call: there it is the `harness` beside the window (as `cargo build`, the packages and
+/// Harness.app place it), or none, and the call runs without the hook. Elsewhere this process.
+pub fn cli_exe() -> Option<PathBuf> {
+    cli_exe_for(&std::env::current_exe().ok()?)
+}
+
+fn cli_exe_for(me: &Path) -> Option<PathBuf> {
+    let stem = me.file_stem()?.to_string_lossy();
+    if !stem.starts_with("harness-gui") {
+        return Some(me.to_path_buf());
+    }
+    let cli = me
+        .parent()?
+        .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+    cli.is_file().then_some(cli)
+}
 
 /// Workspace state needed to build a call.
 pub struct Setup {
@@ -193,7 +214,7 @@ impl Setup {
         if backend::kind_of(&self.config, &spec.backend) == "claude-cli" {
             spec.sandbox =
                 crate::sandbox::Plan::resolve(&self.config.sandbox, ws, &crate::sandbox::detect());
-            spec.repin_exe = std::env::current_exe().ok();
+            spec.repin_exe = cli_exe();
         }
         self.attach_mcp(ws, &mut spec, o.enabled_mcp);
         spec
@@ -250,7 +271,7 @@ impl Setup {
             .backend(Some(&spec.backend))
             .map(|b| b.capabilities())
             .unwrap_or_default();
-        let exe = std::env::current_exe().ok();
+        let exe = cli_exe();
         let enabled = spec.enabled_mcp.clone();
         spec.allow.retain(|a| a != "mcp__harness");
         spec.mcp_config = match mcp::enabled_config(ws, &enabled) {
@@ -323,5 +344,27 @@ impl Setup {
         SessionRequest {
             spec: self.spec(ws, o),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_exe_for;
+
+    #[test]
+    fn the_window_hands_hooks_to_the_harness_beside_it_never_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::consts::EXE_SUFFIX;
+        let gui = dir.path().join(format!("harness-gui{exe}"));
+        let cli = dir.path().join(format!("harness{exe}"));
+        std::fs::write(&gui, "").unwrap();
+        // no `harness` beside the window: no hook, rather than a second window per tool call
+        assert_eq!(cli_exe_for(&gui), None);
+        std::fs::write(&cli, "").unwrap();
+        assert_eq!(cli_exe_for(&gui), Some(cli.clone()));
+        // the command line itself (and any other binary, such as a test) stays as it is
+        assert_eq!(cli_exe_for(&cli), Some(cli));
+        let other = dir.path().join("setup-1234");
+        assert_eq!(cli_exe_for(&other), Some(other.clone()));
     }
 }
