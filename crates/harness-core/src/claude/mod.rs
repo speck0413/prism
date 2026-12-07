@@ -79,10 +79,10 @@ const ELIDED: &str = "<elided>";
 
 /// Environment for the process: no auto memory, and the session id when the call resumes one, so
 /// `harness ctx load` can tell which session asked.
-fn process_env(spec: &CallSpec) -> Vec<(String, String)> {
+fn process_env(spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
     let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
     // Scratch files go inside the workspace, where the sandbox and the write guard allow them.
-    let tmp = crate::sandbox::tmp_env(&spec.ws).display().to_string();
+    let tmp = tmp.display().to_string();
     let names: &[&str] = if cfg!(windows) {
         &["TMPDIR", "TEMP", "TMP"]
     } else {
@@ -182,8 +182,8 @@ impl ClaudeCli {
     }
 
     /// The environment of one call: the harness's variables, then the endpoint's.
-    fn call_env(&self, spec: &CallSpec) -> Vec<(String, String)> {
-        let mut env = process_env(spec);
+    fn call_env(&self, spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
+        let mut env = process_env(spec, tmp);
         if let Some(e) = &self.endpoint {
             env.extend(e.env());
         }
@@ -200,7 +200,7 @@ impl ClaudeCli {
     }
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
-        crate::sandbox::ensure_tmp(&spec.ws);
+        let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         if spec.sandbox.is_some() {
             crate::sandbox::hide_placeholders(&spec.ws);
         }
@@ -210,9 +210,10 @@ impl ClaudeCli {
             backend: self.name.clone(),
             binary: self.binary.clone(),
             argv,
-            env: self.call_env(spec),
+            env: self.call_env(spec, tmp.env_path()),
             model: spec.model.clone(),
             price: self.endpoint.as_ref().map(|e| e.price),
+            tmp: Some(tmp),
             meta: spec.meta.clone(),
             ext: spec.ext.clone(),
             parse: parse::parse_line,
@@ -336,10 +337,11 @@ impl Backend for ClaudeCli {
         let prompt = crate::templates::load(Some(&spec.ws), "probe")
             .setting("prompt")
             .to_string();
+        let tmp = crate::tmp::CallTmp::new(&spec.ws);
         probe::run_argv(
             &self.binary,
             &argv,
-            &self.call_env(&spec),
+            &self.call_env(&spec, tmp.env_path()),
             &prompt,
             &spec.ws.root,
         )
@@ -745,12 +747,9 @@ mod tests {
 
     #[test]
     fn scratch_files_go_to_a_folder_in_the_workspace() {
-        let env = process_env(&spec());
-        let want = std::path::Path::new("/w")
-            .join(".harness")
-            .join("tmp")
-            .display()
-            .to_string();
+        let tmp = std::path::Path::new("/w/.harness/tmp/abc");
+        let env = process_env(&spec(), tmp);
+        let want = tmp.display().to_string();
         assert!(env.contains(&("TMPDIR".into(), want)), "{env:?}");
     }
 
@@ -775,12 +774,18 @@ mod tests {
     #[test]
     fn compaction_is_applied_by_environment_variable_only() {
         let mut s = spec();
-        let has = |s: &CallSpec, k: &str| process_env(s).iter().any(|(n, _)| n == k);
+        let has = |s: &CallSpec, k: &str| {
+            process_env(s, std::path::Path::new("/t"))
+                .iter()
+                .any(|(n, _)| n == k)
+        };
         assert!(!has(&s, COMPACT_WINDOW_ENV) && !has(&s, COMPACT_OFF_ENV));
         s.compaction = Compaction::Window(90_000);
-        assert!(process_env(&s).contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
+        assert!(process_env(&s, std::path::Path::new("/t"))
+            .contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
         s.compaction = Compaction::Off;
-        assert!(process_env(&s).contains(&(COMPACT_OFF_ENV.into(), "1".into())));
+        assert!(process_env(&s, std::path::Path::new("/t"))
+            .contains(&(COMPACT_OFF_ENV.into(), "1".into())));
         assert!(!has(&s, COMPACT_WINDOW_ENV));
         assert!(!argv(&s, false).iter().any(|a| a.contains("autoCompact")));
     }

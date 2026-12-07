@@ -24,7 +24,8 @@ fn the_sandbox_starts_in_a_deep_workspace_and_refuses_writes_outside() {
         .join("workspace-z");
     std::fs::create_dir_all(&root).unwrap();
     let ws = Workspace::at(&root);
-    let tmp = sandbox::tmp_env(&ws);
+    let call = harness_core::tmp::CallTmp::new(&ws);
+    let tmp = call.env_path().to_path_buf();
     assert!(tmp.as_os_str().len() < 60, "{tmp:?}");
     let plan = Plan::resolve(&SandboxConfig::default(), &ws, &avail).unwrap();
     assert!(plan.settings()["failIfUnavailable"] == true);

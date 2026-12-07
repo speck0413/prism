@@ -9,14 +9,28 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+/// The folder of the shared registry state and short links, removed when the test process exits.
+fn shared_dir() -> &'static PathBuf {
+    static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    extern "C" fn remove_shared() {
+        if let Some(d) = STATE.get() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+    STATE.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("harness-test-state-{}", std::process::id()));
+        // SAFETY: registers a plain function that only removes a folder.
+        unsafe { libc::atexit(remove_shared) };
+        d
+    })
+}
+
 /// The harness binary, with the per-user registry of opened workspaces kept out of the real one.
 fn harness_cmd() -> Command {
-    static STATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    let dir = STATE.get_or_init(|| {
-        std::env::temp_dir().join(format!("harness-test-state-{}", std::process::id()))
-    });
+    let dir = shared_dir();
     let mut c = Command::new(env!("CARGO_BIN_EXE_harness"));
-    c.env("HARNESS_STATE_DIR", dir);
+    c.env("HARNESS_STATE_DIR", dir)
+        .env("HARNESS_LINK_DIR", dir.join("links"));
     c
 }
 
@@ -428,6 +442,7 @@ impl Env {
         .env("XDG_CACHE_HOME", self.path("cache"))
         // The registry of opened workspaces is per user: keep tests out of the real one.
         .env("HARNESS_STATE_DIR", self.path("state"))
+        .env("HARNESS_LINK_DIR", self.path("links"))
         .env("HARNESS_CLAUDE_VERSIONS", self.path("versions"));
     }
 
@@ -3985,6 +4000,7 @@ fn design_prints_the_prism_kit_and_the_shell_passes_ui_check() {
         .arg("ui-check")
         .current_dir(&dir)
         .env("HARNESS_STATE_DIR", env.path("state"))
+        .env("HARNESS_LINK_DIR", env.path("links"))
         .output()
         .unwrap();
     assert!(
@@ -4104,6 +4120,7 @@ fn the_kit_tokens_ts_and_theme_rs_carry_the_same_colours_as_tokens_css() {
         .arg("ui-check")
         .current_dir(&web)
         .env("HARNESS_STATE_DIR", env.path("state"))
+        .env("HARNESS_LINK_DIR", env.path("links"))
         .output()
         .unwrap();
     assert!(

@@ -40,6 +40,7 @@ impl FakeHost {
             .arg("init")
             .current_dir(h.proj())
             .env("HARNESS_STATE_DIR", h.p("state"))
+            .env("HARNESS_LINK_DIR", h.p("links"))
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -69,6 +70,7 @@ impl FakeHost {
         std::env::set_var("FAKE_REMOTE_HOME", self.p("rhome"));
         std::env::set_var("FAKE_REMOTE_BIN", self.p("rbin"));
         std::env::set_var("HARNESS_STATE_DIR", self.p("state"));
+        std::env::set_var("HARNESS_LINK_DIR", self.p("links"));
         std::env::set_var("HARNESS_NO_TMUX", "1");
         std::env::remove_var("HARNESS_REMOTE_BIN");
     }
@@ -79,6 +81,7 @@ impl FakeHost {
             .args(args)
             .current_dir(self.proj())
             .env("HARNESS_STATE_DIR", self.p("state"))
+            .env("HARNESS_LINK_DIR", self.p("links"))
             .stdin(Stdio::null())
             .output()
             .unwrap();

@@ -22,3 +22,6 @@ crates/harness-core/src/settings.rs :: Added {name}. It is not trusted yet
 # What a person reads in `harness doctor` when the sandbox cannot run.
 crates/harness-core/src/sandbox.rs :: *
 
+
+# What `harness clean` tells a person.
+crates/harness/src/commands.rs :: Nothing to clean: the harness has no leftover

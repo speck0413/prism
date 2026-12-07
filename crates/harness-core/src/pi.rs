@@ -167,7 +167,8 @@ impl Backend for PiCli {
         let sandbox =
             AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide).map_err(|e| anyhow!(e))?;
         let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
-        let tmp = crate::sandbox::tmp_env(&spec.ws).display().to_string();
+        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        let tmp = call_tmp.env_path().display().to_string();
         let mut env: Vec<(String, String)> = [
             ("PI_OFFLINE", "1"),
             ("PI_SKIP_VERSION_CHECK", "1"),
@@ -198,6 +199,7 @@ impl Backend for PiCli {
             parse: parse_line,
             guard: spec.guard.clone(),
             window: None,
+            tmp: Some(call_tmp),
             price: Some(Price {
                 input: self.entry.price_in,
                 output: self.entry.price_out,

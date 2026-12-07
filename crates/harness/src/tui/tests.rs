@@ -139,6 +139,7 @@ impl T {
         );
         std::env::set_var("XDG_CACHE_HOME", p("cache"));
         std::env::set_var("HARNESS_STATE_DIR", p("state"));
+        std::env::set_var("HARNESS_LINK_DIR", p("links"));
         std::env::set_var("HARNESS_CLAUDE_VERSIONS", p("versions"));
         std::env::set_var("HARNESS_TRUST_DIR", p("trust"));
         if logged_in {
@@ -743,6 +744,7 @@ fn remote_t() -> (T, host::FakeHost) {
     let app_state = t.path("state");
     h.set_env();
     std::env::set_var("HARNESS_STATE_DIR", &app_state);
+    std::env::set_var("HARNESS_LINK_DIR", t.path("links"));
     t.app.remote = fast();
     super::reopen_remote(
         &mut t.app,

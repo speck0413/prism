@@ -32,6 +32,7 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     pub design: DesignConfig,
     pub detached: DetachedConfig,
+    pub temp: TempConfig,
     pub prompt: PromptConfig,
     pub gates: GatesConfig,
     pub budget: BudgetConfig,
@@ -332,6 +333,28 @@ impl PromptConfig {
     }
 }
 
+/// `[temp]`: where the harness keeps the temp files of calls and gates, and when it clears them.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TempConfig {
+    /// A folder for them; empty means `.harness/tmp` in the workspace.
+    pub dir: String,
+    /// Leftovers of a stopped harness are cleared at start once they are this old (hours).
+    pub max_age_hours: u64,
+    /// `harness doctor` warns when the system's temp folder is in memory and holds more (MB).
+    pub warn_mb: u64,
+}
+
+impl Default for TempConfig {
+    fn default() -> Self {
+        Self {
+            dir: String::new(),
+            max_age_hours: 24,
+            warn_mb: 5120,
+        }
+    }
+}
+
 /// `[detached]`: how background sessions show they are alive.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -573,6 +596,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             design: DesignConfig::default(),
             detached: DetachedConfig::default(),
+            temp: TempConfig::default(),
             prompt: PromptConfig::default(),
             gates: GatesConfig::default(),
             budget: BudgetConfig::default(),
@@ -689,6 +713,7 @@ mod tests {
         assert_eq!(parsed.ui, d.ui);
         assert_eq!(parsed.models, d.models);
         assert_eq!(parsed.detached, d.detached);
+        assert_eq!(parsed.temp, d.temp);
         assert_eq!(parsed.prompt, d.prompt);
         assert_eq!(parsed.gates, d.gates);
         assert_eq!(parsed.budget, d.budget);
@@ -713,6 +738,7 @@ mod tests {
             ("ui", format!("{:?}", d.ui)),
             ("models", format!("{:?}", d.models)),
             ("detached", format!("{:?}", d.detached)),
+            ("temp", format!("{:?}", d.temp)),
             ("prompt", format!("{:?}", d.prompt)),
             ("gates", format!("{:?}", d.gates)),
             ("budget", format!("{:?}", d.budget)),

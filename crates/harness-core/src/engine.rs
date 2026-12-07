@@ -142,6 +142,8 @@ pub struct ProcessSpec {
     /// Set for a model that is not Anthropic's: the cost of a call is worked out from this, never
     /// taken from what the process reports.
     pub price: Option<Price>,
+    /// The call's temp folder: removed when the process spec is dropped, at the end of the call.
+    pub tmp: Option<std::sync::Arc<crate::tmp::CallTmp>>,
 }
 
 /// The collected result of a blocking turn.
@@ -1016,6 +1018,7 @@ mod tests {
             guard: GuardConfig::default(),
             window: None,
             price: None,
+            tmp: None,
         }
     }
 
