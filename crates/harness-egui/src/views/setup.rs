@@ -13,6 +13,8 @@ use harness_core::settings::{ExtRow, ModelRow, ReloadReport, Settings};
 /// The sections of Settings, in the nav.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Section {
+    /// "Check setup": what works, what does not, one action each.
+    Checkup,
     #[default]
     Memory,
     Mcp,
@@ -26,6 +28,7 @@ pub enum Section {
 impl Section {
     pub fn all(show_models: bool) -> Vec<Section> {
         let mut v = vec![
+            Section::Checkup,
             Section::Memory,
             Section::Mcp,
             Section::Subagents,
@@ -40,6 +43,7 @@ impl Section {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Section::Checkup => "Check setup",
             Section::Memory => "Memory",
             Section::Mcp => "MCP servers",
             Section::Subagents => "Subagents",
@@ -51,6 +55,7 @@ impl Section {
     }
     pub fn icon(self) -> Icon {
         match self {
+            Section::Checkup => Icon::CheckCircle,
             Section::Memory => Icon::File,
             Section::Mcp => Icon::Dns,
             Section::Subagents => Icon::Robot,
@@ -62,6 +67,7 @@ impl Section {
     }
     fn about(self) -> &'static str {
         match self {
+            Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
             Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
             Section::Mcp => "Extra tools Claude can use, such as files or databases. Each one is a program or a web address.",
             Section::Subagents => "Helpers with their own instructions and model, for jobs like reviewing or exploring.",
@@ -111,6 +117,8 @@ pub struct SetupState {
     /// The Settings search box (UX-08).
     pub(crate) query: String,
     pub(crate) saved_at: Option<std::time::Instant>,
+    /// The check command typed on Check setup.
+    pub(crate) check_new: String,
     /// What the workspace (here or on the host) said last, through the one trait.
     pub(crate) data: Option<Settings>,
     preloading: bool,
@@ -225,6 +233,77 @@ impl App {
         }
     }
 
+    /// Check setup: the lines of `harness_core::checkup`, problems first, one button each.
+    fn checkup_section(&mut self, ui: &mut Ui, t: &Tokens) {
+        use harness_core::checkup::{Fix, Level};
+        let Some(ws) = self.ws().cloned() else {
+            help(ui, "Check setup looks at a folder on this computer.");
+            return;
+        };
+        let installed = !matches!(self.auth, Some(crate::auth::Status::NotInstalled));
+        let mut lines = harness_core::checkup::run(&ws, installed, self.signed_in());
+        lines.sort_by_key(|l| match l.level {
+            Level::Problem => 0,
+            Level::Warn => 1,
+            Level::Ok => 2,
+        });
+        let mut fix: Option<Fix> = None;
+        section(ui, "Check setup", |ui| {
+            for l in &lines {
+                let (c, word, icon) = match l.level {
+                    Level::Problem => (t.error, "Needs you", Icon::Error),
+                    Level::Warn => (t.running, "Note", Icon::Bell),
+                    Level::Ok => (t.ok, "OK", Icon::CheckCircle),
+                };
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(icon), word, &c);
+                    ui.label(RichText::new(&l.text).color(t.text_primary));
+                    if let Some((f, label)) = &l.fix {
+                        if button_compact(ui, label, true).clicked() {
+                            fix = Some(*f);
+                        }
+                    }
+                });
+                if l.fix.as_ref().is_some_and(|f| f.0 == Fix::SetCheck) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        let r = text_field(ui, &mut self.setup.check_new, "For example: npm test");
+                        accessible_name(ui.ctx(), &r, "Check command");
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && !self.setup.check_new.trim().is_empty() {
+                            fix = Some(Fix::SetCheck);
+                        }
+                    });
+                }
+            }
+        });
+        match fix {
+            Some(Fix::InstallClaude) => (self.cfg.open_url)(harness_core::checkup::INSTALL_URL),
+            Some(Fix::SignIn) => self.sign_in_open = true,
+            Some(Fix::SetUpFolder) => self.set_up_folder(),
+            Some(Fix::TurnSandboxOn) => {
+                self.change(
+                    "Commands now run in a sandbox",
+                    |api| api.settings_set("sandbox", &true.into()),
+                    "The sandbox setting couldn't be saved.",
+                );
+            }
+            Some(Fix::SetCheck) => {
+                let cmd = self.setup.check_new.trim().to_string();
+                if cmd.is_empty() {
+                    self.toast("Type the command that checks your project, then Set a check.");
+                } else if self.change(
+                    "Check saved",
+                    |api| api.settings_set("check", &cmd.clone().into()),
+                    "That check couldn't be saved.",
+                ) {
+                    self.setup.check_new.clear();
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Settings: a section nav on the left and the section's cards on the right.
     pub(crate) fn settings_view(&mut self, ui: &mut Ui) {
         if self.setup.dirty || self.setup.data.is_none() {
@@ -334,6 +413,7 @@ impl App {
                     || has(s.name())
                     || has(s.about())
                     || match s {
+                        Section::Checkup => has("check") || has("setup") || has("doctor"),
                         Section::Memory => !memory.is_empty(),
                         Section::Mcp => !mcp_list.is_empty(),
                         Section::Subagents => !agent_list.is_empty(),
@@ -406,6 +486,7 @@ impl App {
                         );
                         ui.add_space(4.0);
                         match cur {
+                            Section::Checkup => self.checkup_section(ui, &t),
                             Section::Memory => self.memory_section(ui, &memory),
                             Section::Mcp => self.mcp_section(ui, &mcp_list),
                             Section::Subagents => self.agents_section(ui, &agent_list),

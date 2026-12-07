@@ -237,6 +237,11 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 }
             ))
         }
+        "check" => {
+            let c = text(value)?;
+            edit::set_check(ws, &c)?;
+            Ok(format!("Runs are now checked with: {}", c.trim()))
+        }
         "model" => {
             let m = text(value)?;
             edit::set_model(ws, &m)?;

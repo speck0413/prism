@@ -87,6 +87,7 @@ pub fn run(a: Args) -> Result<()> {
         cont: a.cont,
         unfrozen: a.unfrozen,
         choice,
+        check: None,
     };
     if pending {
         let rec = harness_core::runstate::RunState::load(&ws, 0, "run").and_then(|s| s.needs_you);

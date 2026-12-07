@@ -99,6 +99,8 @@ pub struct Opts {
     pub unfrozen: bool,
     /// The user's pick for a run that stopped and asked (`harness run --continue`).
     pub choice: Option<Choice>,
+    /// A check command for this run only (the window's run box); `None`: the project's.
+    pub check: Option<String>,
 }
 
 /// What the user picked when a run stopped after two failed checks.
@@ -126,6 +128,23 @@ impl Choice {
             _ => None,
         }
     }
+}
+
+/// Start a run of `request` (with `check`, or the project's check) as `harness run` does; for the
+/// windows of the app, which run it on a worker thread.
+pub fn start(
+    ws: &Workspace,
+    request: &str,
+    check: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    let setup = Setup::load(ws)?;
+    let opts = Opts {
+        request: request.to_string(),
+        check: check.map(str::to_string),
+        ..Opts::default()
+    };
+    run(ws, &setup, &opts, log)
 }
 
 /// The run that stopped for the user, with the options to answer it; `None` when nothing waits.
@@ -243,7 +262,11 @@ pub fn run(
     let _lock = RunLock::take(ws)?;
     let cfg = &setup.config;
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
-    let gate = gate_command(&ws.root, cfg);
+    let gate = opts
+        .check
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| gate_command(&ws.root, cfg));
     let rungs: Vec<Rung> = match opts
         .model
         .as_deref()

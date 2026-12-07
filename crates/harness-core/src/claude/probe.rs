@@ -120,7 +120,14 @@ pub(crate) mod golden_tests {
     fn golden_fingerprint_probe_call() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = recorder(tmp.path());
-        let _ = run(&bin, "m1", &["Read".to_string()], &tmp.path().join("cwd"));
+        // A script just written can fail to start (ETXTBSY while another test forks): retry.
+        for _ in 0..5 {
+            let _ = run(&bin, "m1", &["Read".to_string()], &tmp.path().join("cwd"));
+            if std::path::Path::new(&format!("{bin}.argv")).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let argv = std::fs::read_to_string(format!("{bin}.argv")).unwrap();
         let stdin = std::fs::read_to_string(format!("{bin}.stdin")).unwrap();
         crate::golden::check("probe", &format!("{argv}=== stdin ===\n{stdin}\n"));

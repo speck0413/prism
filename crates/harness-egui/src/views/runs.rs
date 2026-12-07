@@ -34,6 +34,14 @@ pub struct RunsState {
     pub(crate) answer_text: String,
     /// An answer is running (the run goes on in the background).
     pub(crate) answering: bool,
+    /// The run box: what to do, the check (empty: the project's), and the run going on.
+    pub(crate) request: String,
+    pub(crate) check: String,
+    pub(crate) started: Option<std::time::Instant>,
+    pub(crate) started_spent: f64,
+    pub(crate) progress: Vec<String>,
+    /// How the last run ended: (it worked, the sentence).
+    pub(crate) result: Option<(bool, String)>,
 }
 
 impl RunsState {
@@ -130,18 +138,50 @@ impl App {
         self.runs.picked = None;
         self.runs.answer_text.clear();
         self.log(format!("answering the stopped run: {id}"));
+        self.run_begins();
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            let mut lines = Vec::new();
             let r = harness_core::run::answer(&ws, &id, text.as_deref(), &mut |l| {
-                lines.push(l.to_string())
-            });
-            let r = match r {
-                Ok(o) => Ok((o, lines)),
-                Err(e) => Err(format!("{e:#}")),
-            };
+                bus.send(crate::app::Msg::RunLine(l.to_string()))
+            })
+            .map(|o| (o, Vec::new()))
+            .map_err(|e| format!("{e:#}"));
             bus.send(crate::app::Msg::RunAnswered(r));
         });
+    }
+
+    /// The run box: start `harness run` with the request and the check (empty: the project's).
+    fn start_run(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let request = self.runs.request.trim().to_string();
+        if request.is_empty() || self.runs.started.is_some() {
+            return;
+        }
+        let check = Some(self.runs.check.trim().to_string()).filter(|c| !c.is_empty());
+        self.log(format!("starting a run: {request}"));
+        self.run_begins();
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let r = harness_core::run::start(&ws, &request, check.as_deref(), &mut |l| {
+                bus.send(crate::app::Msg::RunLine(l.to_string()))
+            })
+            .map(|o| (o, Vec::new()))
+            .map_err(|e| format!("{e:#}"));
+            bus.send(crate::app::Msg::RunAnswered(r));
+        });
+    }
+
+    fn run_begins(&mut self) {
+        self.runs.started = Some(std::time::Instant::now());
+        self.runs.started_spent = self.runs.total.cost_usd;
+        self.runs.progress.clear();
+        self.runs.result = None;
+    }
+
+    pub(crate) fn on_run_line(&mut self, line: String) {
+        self.log(format!("run: {line}"));
+        self.runs.progress.push(line);
+        self.runs.dirty = true;
     }
 
     pub(crate) fn on_run_answered(
@@ -150,23 +190,134 @@ impl App {
     ) {
         use harness_core::run::Outcome;
         self.runs.answering = false;
-        self.runs.dirty = true;
+        self.runs.started = None;
+        self.refresh_runs_quietly(false);
         self.dash.dirty = true;
+        let spent = (self.runs.total.cost_usd - self.runs.started_spent).max(0.0);
+        let cost = fmt::usd(spent);
         match r {
             Ok((o, lines)) => {
                 for l in lines {
                     self.log(l);
                 }
-                match o {
-                    Outcome::Done => self.toast("The run finished and its check passed"),
-                    Outcome::Left => self.toast("Stopped. Your files stay as they are"),
-                    Outcome::NeedsYou { why } => {
-                        self.toast(format!("The run needs you again: {why}"))
-                    }
-                    Outcome::Choose(_) => self.toast("The run needs you again"),
-                }
+                self.runs.result = Some(match o {
+                    Outcome::Done => (true, format!("Done: the check passed. Cost {cost}.")),
+                    Outcome::Left => (
+                        true,
+                        format!("Stopped. Your files stay as they are. Cost {cost}."),
+                    ),
+                    Outcome::NeedsYou { why } => (false, format!("Needs you: {why} Cost {cost}.")),
+                    Outcome::Choose(_) => (
+                        false,
+                        format!("Needs you: pick the next step above. Cost {cost}."),
+                    ),
+                });
             }
-            Err(e) => self.problem(Problem::new("The answer could not be used.", e)),
+            Err(e) => {
+                self.runs.result = Some((false, "The run could not start or go on.".into()));
+                self.problem(Problem::new("The run could not start or go on.", e));
+            }
+        }
+    }
+
+    /// The run box: what the run should do, an optional check, Start (Enter starts); then its
+    /// progress in yellow, and how it ended with its cost.
+    fn run_box(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.ws().is_none() {
+            return;
+        }
+        let found = self
+            .ws()
+            .and_then(|ws| {
+                let cfg = harness_core::config::Config::load(ws).ok()?;
+                harness_core::run::gate_command(&ws.root, &cfg)
+            })
+            .unwrap_or_default();
+        let running = self.runs.started.is_some() || self.runs.answering;
+        let mut go = false;
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            label_text(ui, "Start a run");
+            ui.horizontal(|ui| {
+                let r = ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut self.runs.request)
+                        .hint_text("What should it do? For example: fix the failing price test")
+                        .font(theme::input())
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .desired_width((ui.available_width() - 300.0).max(200.0)),
+                );
+                accessible_name(ui.ctx(), &r, "What the run should do");
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                let hint = if found.is_empty() {
+                    "Check command (none found)".to_string()
+                } else {
+                    format!("Check: {found}")
+                };
+                let c = ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut self.runs.check)
+                        .hint_text(hint)
+                        .font(theme::input())
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .desired_width(200.0),
+                );
+                accessible_name(ui.ctx(), &c, "Check command for this run");
+                if c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                if primary_button_enabled(
+                    ui,
+                    "Start",
+                    !running && !self.runs.request.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    go = true;
+                }
+            });
+            if let Some(at) = self.runs.started {
+                let last = self
+                    .runs
+                    .progress
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "Starting".into());
+                ui.horizontal(|ui| {
+                    chip_icon(
+                        ui,
+                        Some(crate::icons::Icon::Hourglass),
+                        "Running",
+                        &t.running,
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} s",
+                            crate::fmt::clip(&last, 100),
+                            at.elapsed().as_secs()
+                        ))
+                        .color(t.running.fg),
+                    );
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            } else if let Some((ok, text)) = &self.runs.result {
+                let (c, word, icon) = if *ok {
+                    (t.ok, "Done", crate::icons::Icon::CheckCircle)
+                } else {
+                    (t.error, "Needs you", crate::icons::Icon::Person)
+                };
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(icon), word, &c);
+                    ui.label(RichText::new(text).color(t.text_primary));
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if go && !running && !self.runs.request.trim().is_empty() {
+            self.start_run();
         }
     }
 
@@ -274,7 +425,9 @@ impl App {
             self.refresh_runs();
         }
         let t = *theme::current(ui.ctx());
+        // Needs you first, then the run box.
         self.needs_you_card(ui, &t);
+        self.run_box(ui, &t);
         if self.runs.records.is_empty() {
             ui.add_space(ui.available_height() * 0.25);
             empty_state(

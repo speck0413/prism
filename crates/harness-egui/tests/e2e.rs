@@ -547,3 +547,53 @@ fn other_topic_on_the_card_sends_the_message_to_any_topic() {
         env.t("starts").trim() == "4" && env.t("argv.live.4").contains("--resume\0live-2")
     });
 }
+
+#[test]
+fn a_run_starts_from_the_run_box_and_says_how_it_ended() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "run box", |h| has(h, "Start a run"));
+    // The agent's call makes the check pass.
+    std::fs::write(env.path("t/hook.1"), "touch built").unwrap();
+    type_into(&mut h, "Check command for this run", "test -f built");
+    type_into(&mut h, "What the run should do", "make it build");
+    shot(&mut h, "63-run-box");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "done", |h| {
+        h.query_by_label_contains("Done: the check passed.")
+            .is_some()
+    });
+    shot(&mut h, "64-run-box-done");
+    assert!(
+        env.t("prompt.1").contains("make it build"),
+        "{}",
+        env.t("prompt.1")
+    );
+}
+
+#[test]
+fn check_setup_lists_problems_with_one_action_each() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    click(&mut h, "Check setup section");
+    wait_until(&mut h, "lines", |h| {
+        has(h, "This folder is set up for Harness.")
+    });
+    assert!(has(&h, "You are signed in to Claude."));
+    assert!(has(
+        &h,
+        "No check is set, so a run can't tell whether it worked."
+    ));
+    shot(&mut h, "74-check-setup");
+    type_into(&mut h, "Check command", "npm test");
+    click(&mut h, "Set a check");
+    wait_until(&mut h, "saved", |h| {
+        h.query_by_label_contains("Runs are checked with: npm test")
+            .is_some()
+    });
+    let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
+    assert!(toml.contains("test = \"npm test\""), "{toml}");
+}

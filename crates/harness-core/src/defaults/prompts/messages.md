@@ -61,6 +61,22 @@ run_tests_changed: The agent changed tests that existed before the run ({{files}
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+check_claude_ok: Claude Code is installed.
+check_claude_missing: Claude Code is not installed on this computer, so nothing can run yet.
+check_fix_install: How to install
+check_signed_in: You are signed in to Claude.
+check_signed_out: You are not signed in to Claude.
+check_fix_sign_in: Sign in
+check_folder_ok: This folder is set up for Harness.
+check_folder_missing: This folder is not set up yet.
+check_fix_set_up: Set up this folder
+check_sandbox_ok: Commands run in the sandbox: files stay in this folder.
+check_sandbox_off: Commands run without a sandbox: they can change files outside this folder.
+check_fix_sandbox: Turn the sandbox on
+check_sandbox_unavailable: The sandbox can't start on this computer ({{why}}).
+check_check_ok: Runs are checked with: {{cmd}}
+check_check_missing: No check is set, so a run can't tell whether it worked.
+check_fix_check: Set a check
 topic_surgery_removed: That command was removed. /topics lists the topics, /topic chooses one, /new-topic starts one.
 topic_card_why: This looks like a different subject from "{{label}}".
 topic_card_why_match: This looks like your earlier topic "{{label}}".

@@ -53,6 +53,14 @@ pub fn set_sandbox(ws: &Workspace, on: bool) -> Result<()> {
     set_toml_value(ws, "sandbox", "enabled", if on { "true" } else { "false" })
 }
 
+/// Set the check runs are judged by (`[checks] test`).
+pub fn set_check(ws: &Workspace, cmd: &str) -> Result<()> {
+    if cmd.trim().is_empty() || cmd.contains(['"', '\n', '\\']) {
+        bail!("{cmd:?} is not a check command");
+    }
+    set_toml_value(ws, "checks", "test", &format!("\"{}\"", cmd.trim()))
+}
+
 /// Set the top-level `model` (`auto`, a family or an id).
 pub fn set_model(ws: &Workspace, model: &str) -> Result<()> {
     if model.trim().is_empty() || model.contains(['"', '\n', '\\']) {

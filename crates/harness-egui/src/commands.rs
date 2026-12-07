@@ -143,7 +143,10 @@ impl App {
             ],
             // One entry point to Settings (the app-bar tab); its own nav lives on the page.
             Ribbon::Settings => vec![Group {
-                cmds: vec![spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first)],
+                cmds: vec![
+                    spec(Cmd::Go(Section::Checkup), "Check setup", Icon::CheckCircle),
+                    spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first),
+                ],
             }],
         }
     }
