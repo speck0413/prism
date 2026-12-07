@@ -102,6 +102,8 @@ pub(super) struct Chat {
     pub(super) slash_sel: usize,
     /// The topic the conversation shows now (a divider marks a change).
     pub(super) shown_topic: Option<String>,
+    /// The chat list (Ctrl+L) while it is open.
+    pub(super) list: Option<super::chats::ChatList>,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence.
@@ -146,7 +148,17 @@ impl Chat {
             card_naming: false,
             slash_sel: 0,
             shown_topic: None,
+            list: None,
         }
+    }
+
+    /// A reopened chat: the next message resumes `session` (empty: a fresh session).
+    pub(super) fn resume_with(&mut self, session: String) {
+        self.succeeded = !session.is_empty();
+        self.sid = session;
+        self.ctx_tokens = None;
+        self.scroll = 0;
+        self.selected_tool = None;
     }
 
     pub fn busy(&self) -> bool {
@@ -319,9 +331,9 @@ impl App {
         } else if t.waiting() {
             "Enter = suggested · n = new topic · p = bring topics".to_string()
         } else if auto {
-            format!("Topic: Auto ({label}) · Ctrl+O")
+            format!("Topic: Auto ({label}) · Ctrl+O · Ctrl+L chats")
         } else {
-            format!("Topic: {label} (chosen) · Ctrl+O")
+            format!("Topic: {label} (chosen) · Ctrl+O · Ctrl+L chats")
         })
     }
 
@@ -668,6 +680,16 @@ impl App {
         }
         if k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('o') {
             self.topic_cycle();
+            return;
+        }
+        if self.chat_list_key(k) {
+            return;
+        }
+        if k.modifiers == KeyModifiers::CONTROL
+            && k.code == KeyCode::Char('l')
+            && !self.api.is_remote()
+        {
+            self.chat_list_open();
             return;
         }
         if self.slash_key(k) || self.topic_card_key(k) {
@@ -1041,6 +1063,10 @@ impl App {
 
     /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
     fn chat_submit_topics(&mut self, line: &str) -> bool {
+        if topics::is_edit_command(line) && self.chat.busy() {
+            self.chat_note("Wait until the answer is finished, then try again.".into());
+            return true;
+        }
         let Some(t) = self.chat.topics.as_mut() else {
             return false;
         };
@@ -1408,7 +1434,10 @@ impl App {
         let text_w = width.saturating_sub(2).max(1);
         let (rows_all, (crow, ccol)) = input_rows(&self.chat.input, text_w);
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
-        let mut card = self.slash_lines(width);
+        let mut card = self.chat_list_lines(width);
+        if card.is_empty() {
+            card = self.slash_lines(width);
+        }
         if card.is_empty() {
             card = self.card_lines(width);
         }

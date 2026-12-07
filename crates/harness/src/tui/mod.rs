@@ -8,6 +8,7 @@
 
 mod app;
 mod chat;
+mod chats;
 mod commands;
 mod context_view;
 mod dashboard;

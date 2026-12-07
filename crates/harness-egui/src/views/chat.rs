@@ -590,6 +590,11 @@ impl App {
 
     /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
     fn topics_line(&mut self, line: &str) -> bool {
+        if harness_core::topics::is_edit_command(line) && self.chat.busy {
+            self.chat
+                .notice("Wait until the answer is finished, then try again.", false);
+            return true;
+        }
         let Some(t) = self.chat.topics.as_mut() else {
             return false;
         };
@@ -602,7 +607,14 @@ impl App {
         };
         match reply {
             Some(r) => {
+                let edited = harness_core::topics::is_edit_command(line);
                 self.topics_apply(r);
+                if edited {
+                    // Moved and deleted messages show as their one-line notes.
+                    let said = self.chat.items.pop();
+                    self.chat_after_edit();
+                    self.chat.items.extend(said);
+                }
                 true
             }
             None => false,

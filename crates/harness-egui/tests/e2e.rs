@@ -718,7 +718,9 @@ fn the_sidebar_shows_topics_under_a_chat_and_a_topic_opens_on_its_own() {
     let chat = two_topic_chat(&env);
     env.sign_in();
     let mut h = env.harness(env.config(true));
-    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
     // Closed by default (it is not the chat on screen).
     assert!(!has(&h, "Open topic Mixers"));
     click(&mut h, "Expand let us plan the garden");
@@ -750,7 +752,9 @@ fn right_click_on_a_topic_merges_it_into_another() {
     let chat = two_topic_chat(&env);
     env.sign_in();
     let mut h = env.harness(env.config(true));
-    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
     click(&mut h, "Expand let us plan the garden");
     wait_until(&mut h, "topics", |h| has(h, "Open topic Mixers"));
     click_secondary(&mut h, "Open topic Mixers");
@@ -758,7 +762,9 @@ fn right_click_on_a_topic_merges_it_into_another() {
     assert!(has(&h, "Extract to new chat") && has(&h, "Delete topic"));
     shot(&mut h, "09b-topic-menu");
     click(&mut h, "Merge into…");
-    wait_until(&mut h, "picker", |h| has(h, "Merge into let us plan the garden"));
+    wait_until(&mut h, "picker", |h| {
+        has(h, "Merge into let us plan the garden")
+    });
     click(&mut h, "Merge into let us plan the garden");
     wait_until(&mut h, "merged", |h| !has(h, "Open topic Mixers"));
     let idx = index_of(&env, &chat);
@@ -770,7 +776,9 @@ fn right_click_on_a_topic_merges_it_into_another() {
     wait_until(&mut h, "asks", |h| has(h, "Delete chat"));
     assert!(harness_core::topics::Index::load(&env.ws(), &chat).is_some());
     click(&mut h, "Delete chat");
-    wait_until(&mut h, "gone", |h| !has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "gone", |h| {
+        !has(h, "Open chat let us plan the garden")
+    });
     assert!(harness_core::topics::Index::load(&env.ws(), &chat).is_none());
 }
 
@@ -780,7 +788,9 @@ fn selected_messages_move_to_another_topic_and_leave_a_note() {
     let chat = two_topic_chat(&env);
     env.sign_in();
     let mut h = env.harness(env.config(true));
-    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
     click(&mut h, "Expand let us plan the garden");
     click(&mut h, "Open topic let us plan the garden");
     wait_until(&mut h, "conversation", |h| {

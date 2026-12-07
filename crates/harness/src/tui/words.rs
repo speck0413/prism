@@ -73,6 +73,16 @@ pub fn unix_from_iso(iso: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s).ok()
 }
 
+/// "now", "5m", "3h", "2d" for `secs` ago.
+pub fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
 /// "now", "5m", "3h", "2d" since `iso`; `-` when unknown.
 pub fn age(iso: Option<&str>, now: u64) -> String {
     let Some(then) = iso.and_then(unix_from_iso) else {

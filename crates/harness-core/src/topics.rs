@@ -2230,6 +2230,22 @@ enum Scope {
     Chat(String),
 }
 
+/// A line that edits topics or messages on disk (`/topic:rename`, `/msg:move`, ...): a front end
+/// holds it while an answer runs.
+pub fn is_edit_command(line: &str) -> bool {
+    let word = line.split_whitespace().next().unwrap_or("");
+    matches!(
+        word,
+        "/topic:rename"
+            | "/topic:merge"
+            | "/topic:move"
+            | "/topic:extract"
+            | "/topic:delete"
+            | "/msg:move"
+            | "/msg:delete"
+    )
+}
+
 /// The message has an `@word` in it.
 fn has_at_ref(text: &str) -> bool {
     text.split_whitespace()

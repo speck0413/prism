@@ -1086,3 +1086,46 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     send(&mut t, "/help");
     t.wait_frame("/msg:list  Number this topic's messages");
 }
+
+#[test]
+fn the_chat_list_is_a_tree_of_topics_and_a_topic_opens_on_its_own() {
+    let mut t = T::new();
+    // A saved chat with two topics.
+    let cfg = harness_core::config::Config::load(&t.ws).unwrap();
+    let mut tp = harness_core::topics::Topics::open(&t.ws, &cfg.topics, "claude", None).unwrap();
+    let now = harness_core::topics::now();
+    let cur = tp.index.current.clone();
+    tp.pin(Some(&cur));
+    tp.message("let us plan the garden", now - 60);
+    tp.turn_done("live-old", 500, &[], "Plant tulips in autumn.", now - 59);
+    tp.command("/new-topic Mixers").unwrap();
+    let cur = tp.index.current.clone();
+    tp.pin(Some(&cur));
+    tp.message("mixers with eight channels", now - 40);
+    tp.turn_done("live-mix", 500, &[], "Eight is plenty.", now - 39);
+    let chat = tp.index.chat.clone();
+    drop(tp);
+    t.ctrl('l');
+    let frame = t.assert_frame("▸ let us plan the garden");
+    assert!(!frame.contains("Mixers  (1)"), "{frame}");
+    t.key(KeyCode::Right);
+    t.assert_frame("Mixers  (1)");
+    t.shot("chat-list-tree");
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("Eight is plenty.");
+    assert!(!frame.contains("Plant tulips"), "{frame}");
+    assert!(frame.contains("Topic: Mixers (chosen)"), "{frame}");
+    // ← on a topic goes up to its chat; ← again closes it.
+    t.ctrl('l');
+    t.key(KeyCode::Left);
+    t.key(KeyCode::Left);
+    t.assert_frame("▸ let us plan the garden");
+    t.key(KeyCode::Esc);
+    // The edits are commands.
+    send(&mut t, "/topic:merge 2 into 1");
+    t.wait_frame("\"Mixers\" is now part of \"let us plan the garden\".");
+    let idx = harness_core::topics::Index::load(&t.ws, &chat).unwrap();
+    assert_eq!(idx.threads.len(), 1);
+}
