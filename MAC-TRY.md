@@ -16,6 +16,14 @@ Claude Code (`claude`) must be installed and signed in. In the window, Settings 
 says what works and offers one button per problem (install, sign in, set up the folder, sandbox,
 set a check).
 
+## The window at a glance
+- The sidebar lists this project's chats (newest first); a click reopens one with its
+  conversation, and the next message carries on its session.
+- One status row over the page: Needs you (red: sign in, or a run that waits, with its button),
+  Working (yellow, with Stop) or Idle. The status bar says the same in words.
+- Keys: Ctrl+K command search, F1 Dashboard, F2 Chat, F3 Runs, F4 Settings, F6 Context use,
+  F7 Logs, F12 bottom panel, Ctrl+N new chat, Ctrl+L message box. Tab shows a focus ring.
+
 ## Chat
 - Plain chat turns have read-only tools (Read, Grep, Glob): the agent can look through the project
   and this chat's topics, never edit or run anything. A folder set up before this change keeps
@@ -64,6 +72,7 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
 ## Known limits
 - Built and tested on Linux, and on Windows for the unit and CLI tests; macOS paths and the
   `sandbox-exec` sandbox are untried here.
+- Clock times are this machine's on Linux and macOS; on Windows they are still UTC.
 - Not benchmarked: whether topics beat one long thread. The topic-surgery commands (rename, move,
   split, merge, remove) were removed and answer with one line.
 - The wall between chats needs `[sandbox] enabled = true`; with it off only the Read tool is stopped.
