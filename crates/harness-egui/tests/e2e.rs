@@ -34,7 +34,14 @@ fn stop_asks_before_it_interrupts() {
     assert!(!has(&h, "Send"));
     click(&mut h, "Stop Claude");
     wait_until(&mut h, "dialog", |h| has(h, "Stop Claude?"));
-    click(&mut h, "Keep going");
+    // X-05: the dialog starts on the safe answer, so Enter keeps going.
+    h.run_ok();
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "dialog closed by Enter", |h| {
+        !has(h, "Stop Claude?")
+    });
+    assert!(has(&h, "Stop Claude"), "still working");
     // With text it sends again (the message is queued).
     type_into(&mut h, "Message", "more");
     assert!(has(&h, "Send") && !has(&h, "Stop Claude"));
@@ -64,7 +71,7 @@ fn the_context_panel_shows_the_session_numbers() {
     h.key_press(egui::Key::F6);
     h.run_ok();
     wait_until(&mut h, "numbers", |h| {
-        h.query_by_label_contains("6,000 / 200,000 tokens (3%)")
+        h.query_by_label_contains("Space used: 6,000 of 200,000 (3%)")
             .is_some()
     });
     // One bar by default; the table and the rule are behind a closed "Details".
@@ -86,7 +93,7 @@ fn the_context_panel_shows_the_session_numbers() {
 
     // The per-model override writes harness.toml through the core.
     click(&mut h, "Change auto-compact");
-    click(&mut h, "100,000 tokens");
+    click(&mut h, "100,000");
     let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
     assert!(
         toml.contains("[compaction.claude-haiku-9-1]") && toml.contains("window = 100000"),
@@ -142,28 +149,30 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
             .contains("we use tabs")
     );
     // MCP server.
-    click(&mut h, "MCP servers section");
-    type_into(&mut h, "MCP server name", "files");
-    type_into(&mut h, "MCP server command", "npx -y some-server");
-    click(&mut h, "Add MCP server");
-    wait_until(&mut h, "mcp listed", |h| has(h, "Remove MCP server files"));
+    click(&mut h, "Extra tools section");
+    type_into(&mut h, "Name", "files");
+    type_into(&mut h, "Command or web address", "npx -y some-server");
+    click(&mut h, "Add tool");
+    wait_until(&mut h, "mcp listed", |h| has(h, "Remove tool files"));
+    // S-05: the confirmation names what was added.
+    assert!(has(&h, "Tool files added"));
     assert!(
         std::fs::read_to_string(env.ws_root().join(".harness/mcp.json"))
             .unwrap()
             .contains("some-server")
     );
-    click(&mut h, "Remove MCP server files");
-    wait_until(&mut h, "mcp gone", |h| !has(h, "Remove MCP server files"));
-    click(&mut h, "Extensions section");
+    click(&mut h, "Remove tool files");
+    wait_until(&mut h, "mcp gone", |h| !has(h, "Remove tool files"));
+    click(&mut h, "Add-ons section");
     // An extension is code: it loads only after the trust click, and the page warns about that.
     harness_core::ext::new_extension(&env.ws(), "hello").unwrap();
-    click(&mut h, "Extensions section");
+    click(&mut h, "Add-ons section");
     click(&mut h, "Reload everything");
     wait_until(&mut h, "warning", |h| {
         h.query_by_label_contains("runs with your rights").is_some()
     });
-    click(&mut h, "Trust extensions");
-    wait_until(&mut h, "trusted", |h| has(h, "Extensions are trusted"));
+    click(&mut h, "Trust add-ons");
+    wait_until(&mut h, "trusted", |h| has(h, "Add-ons are trusted"));
     shot(&mut h, "71-setup-extensions");
 }
 
@@ -238,11 +247,11 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         "{toml}"
     );
     // S-01: the helpers Harness needs cannot be removed from the window.
-    click(&mut h, "Subagents section");
+    click(&mut h, "Helpers section");
     wait_until(&mut h, "helpers", |h| {
         h.query_all_by_label_contains("Built in").next().is_some()
     });
-    assert!(!has(&h, "Remove subagent run"));
+    assert!(!has(&h, "Remove helper run"));
 }
 
 #[test]
@@ -294,7 +303,7 @@ fn settings_search_filters_the_categories_live() {
     wait_until(&mut h, "settings", |h| has(h, "Memory section"));
     type_into(&mut h, "Search settings", "mcp");
     wait_until(&mut h, "filtered", |h| !has(h, "Memory section"));
-    assert!(has(&h, "MCP servers section"));
+    assert!(has(&h, "Extra tools section"));
     shot(&mut h, "74-setup-search");
     type_into(&mut h, "Search settings", "zzzz");
     wait_until(&mut h, "none", |h| has(h, "No setting matches."));
@@ -456,6 +465,9 @@ fn a_stopped_run_is_a_needs_you_card_with_its_options_on_runs() {
         has(h, "The agent gave up: need the discount rates.")
     });
     assert!(has(&h, "Needs you"));
+    // N-03: the badge names what to do, the card names the run, and no empty state under it.
+    assert!(has(&h, "Choose next step") && has(&h, "Task: price the basket"));
+    assert!(!has(&h, "Nothing has run yet"));
     shot(&mut h, "62-runs-needs-you");
     click(&mut h, "Add the missing fact (suggested)");
     wait_until(&mut h, "fact field", |h| {
@@ -882,16 +894,28 @@ fn a_tour_of_every_page_leaves_a_picture_of_each() {
     wait_until(&mut h, "idle", |h| !h.state().chat_busy());
     click(&mut h, "Runs");
     wait_until(&mut h, "runs", |h| has(h, "Start a run"));
+    // R-03: a click on a row opens what is known about that call.
+    h.query_all_by_label_contains("Details of the call at")
+        .next()
+        .unwrap()
+        .click();
+    h.run_ok();
+    wait_until(&mut h, "details", |h| {
+        h.query_by_label_contains("What it did: Ran a command (1)")
+            .is_some()
+    });
     shot_both(&mut h, "tour-06-runs");
+    // R-04: one unit down the column.
+    assert!(has(&h, "0.8 s") && has(&h, "1 min 35 s") && !has(&h, "771 ms"));
     h.key_press(egui::Key::F4);
     h.run_ok();
     for s in [
         "Check setup",
         "Memory",
-        "MCP servers",
-        "Subagents",
+        "Extra tools",
+        "Helpers",
         "Skills",
-        "Extensions",
+        "Add-ons",
         "Options",
     ] {
         let label = format!("{s} section");
@@ -917,6 +941,7 @@ fn a_tour_of_every_page_leaves_a_picture_of_each() {
     h.run_ok();
     h.key_press(egui::Key::F7);
     h.run_ok();
+    assert!(has(&h, "Copy all"));
     shot(&mut h, "tour-09-logs");
     h.key_press(egui::Key::F6);
     h.run_ok();

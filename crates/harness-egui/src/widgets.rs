@@ -67,6 +67,20 @@ pub fn primary_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Respons
     )
 }
 
+/// The primary action of a row or a form (28 high, like the controls beside it).
+pub fn primary_compact(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let t = theme::current(ui.ctx());
+    solid_button(
+        ui,
+        text,
+        t.primary,
+        t.primary_hover,
+        t.primary_contrast,
+        28.0,
+        enabled,
+    )
+}
+
 /// A destructive action: error colour, only on the button that confirms it.
 pub fn danger_button(ui: &mut Ui, text: &str) -> Response {
     let t = theme::current(ui.ctx());
@@ -202,11 +216,6 @@ pub fn section<R>(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui) -> R) -> 
         .inner
 }
 
-/// A small pill with a status word: colour is never the only cue. 22 high.
-pub fn chip(ui: &mut Ui, text: &str, c: &StatusColors) {
-    chip_icon(ui, None, text, c);
-}
-
 pub fn chip_icon(ui: &mut Ui, icon: Option<Icon>, text: &str, c: &StatusColors) {
     let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, c.fg);
@@ -238,6 +247,36 @@ pub fn chip_icon(ui: &mut Ui, icon: Option<Icon>, text: &str, c: &StatusColors) 
             egui::pos2(x, rect.center().y - galley.size().y / 2.0),
             galley,
             c.fg,
+        );
+    }
+    let name = text.to_string();
+    r.widget_info(move || WidgetInfo::labeled(WidgetType::Label, true, name.clone()));
+}
+
+/// A solid badge (HS: "needs you" is a solid badge that names the reason): icon and words on
+/// the status colour.
+pub fn badge(ui: &mut Ui, icon: Icon, text: &str, c: &StatusColors) {
+    let font = egui::FontId::new(12.0, crate::fonts::semibold());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, c.on_solid);
+    let size = egui::vec2(8.0 + 14.0 + 4.0 + galley.size().x + 8.0, 22.0);
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, 255, c.solid);
+        icons::paint(
+            ui,
+            icon,
+            egui::Rect::from_center_size(
+                egui::pos2(rect.min.x + 15.0, rect.center().y),
+                Vec2::splat(14.0),
+            ),
+            c.on_solid,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.min.x + 26.0, rect.center().y - galley.size().y / 2.0),
+            galley,
+            c.on_solid,
         );
     }
     let name = text.to_string();
@@ -276,7 +315,7 @@ pub fn context_colour(t: &theme::Tokens, pct: f64) -> Color32 {
 /// Each option is `(text, accessible name)`.
 pub fn segmented(ui: &mut Ui, options: &[(String, String)], selected: usize) -> Option<usize> {
     let t = *theme::current(ui.ctx());
-    let h = height(ui, 26.0);
+    let h = height(ui, 28.0);
     let mut clicked = None;
     Frame::new()
         .fill(t.surface_sunken)
@@ -388,7 +427,11 @@ pub fn dropdown(ui: &mut Ui, icon: Option<Icon>, text: &str, name: &str, pinned:
         } else {
             t.surface_paper
         };
-        let edge = if pinned { t.accent_fg } else { t.border_strong };
+        let edge = if pinned {
+            t.accent_fg
+        } else {
+            t.border_control
+        };
         ui.painter().rect(
             rect,
             4,
@@ -480,6 +523,16 @@ pub fn dialog(
 pub enum Part {
     Body,
     Footer,
+}
+
+/// The button a dialog starts on (X-05): it takes the keyboard when nothing in the dialog has
+/// it, so Enter and Space press it. For a question that loses something this is the safe
+/// answer, never the red one. Esc closes every dialog the same way.
+pub fn dialog_default(r: Response) -> Response {
+    if r.ctx.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    r
 }
 
 /// A dialog whose body and footer share state: one closure told which part to draw.

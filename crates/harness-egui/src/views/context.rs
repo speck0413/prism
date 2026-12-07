@@ -29,9 +29,23 @@ impl ContextState {
 
 fn tokens_text(c: &Category) -> String {
     match c.tokens {
-        None => "unknown".into(),
+        None => "not measured yet".into(),
         Some(t) if c.exact => fmt::thousands(t),
         Some(t) => format!("≈{}", fmt::thousands(t)),
+    }
+}
+
+/// A category in plain words (V-01); the core's labels are the machine's.
+fn category_name(c: &Category) -> &str {
+    match c.key.as_str() {
+        "messages" => "Your conversation",
+        "system_tools" => "Built-in tools",
+        "mcp_tools" => "Extra tools",
+        "system_prompt" => "Instructions",
+        "skills" => "List of skills and context",
+        "memory" => "Remembered facts",
+        "loaded_context" => "Things you added",
+        _ => &c.label,
     }
 }
 
@@ -135,7 +149,7 @@ impl App {
                     .color(t.text_secondary),
             );
             let pct = b.total.percent;
-            let limit = b.limit.map_or("unknown".to_string(), fmt::thousands);
+            let limit = b.limit.map_or("an unknown size".to_string(), fmt::thousands);
             let who = if self.show_models {
                 let fam = harness_core::catalogue::family_of(&b.model).unwrap_or_else(|| b.model.clone());
                 format!("This chat ({fam})")
@@ -147,7 +161,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{} / {limit} tokens ({})",
+                            "Space used: {} of {limit} ({})",
                             fmt::thousands(b.total.tokens),
                             pct.map_or("–".to_string(), |p| format!("{p:.0}%"))
                         ))
@@ -176,7 +190,7 @@ impl App {
                 estimated |= !c.exact && c.tokens.is_some();
                 row(
                     ui,
-                    &c.label,
+                    category_name(c),
                     &tokens_text(c),
                     &percent_text(c),
                     if c.key == "free_space" { t.border_strong } else { t.categories[i.min(7)] },
@@ -188,7 +202,7 @@ impl App {
             }
             ui.add_space(4.0);
             let at = match (b.auto_compact.trigger, b.auto_compact.setting.as_str()) {
-                (Some(tr), _) => format!("{} tokens", fmt::thousands(tr)),
+                (Some(tr), _) => fmt::thousands(tr),
                 (None, "off") => "off".to_string(),
                 _ => "Claude's own default".to_string(),
             };
@@ -201,7 +215,7 @@ impl App {
                 egui::Popup::menu(&r).show(|ui| {
                     ui.label(RichText::new(format!("For {}", if self.show_models { model.clone() } else { "this chat".into() })).size(12.0).color(t.text_secondary));
                     for p in PRESETS {
-                        if menu_item(ui, None, &format!("{} tokens", fmt::thousands(p)), true).clicked() {
+                        if menu_item(ui, None, &fmt::thousands(p), true).clicked() {
                             chosen = Some(p);
                             ui.close();
                         }
@@ -214,7 +228,7 @@ impl App {
             if !b.overhead.measured {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("The fixed part (system prompt and tools) is estimated.")
+                        RichText::new("The built-in part (instructions and tools) is estimated.")
                             .size(12.0)
                             .color(t.text_secondary),
                     );
@@ -228,25 +242,25 @@ impl App {
                 egui::CollapsingHeader::new(RichText::new(title).size(12.0).family(crate::fonts::semibold()))
                     .show(ui, |ui| body(ui));
             };
-            group(ui, format!("Loaded items ({})", b.loaded_context.len()), &mut |ui| {
+            group(ui, format!("Things you added ({})", b.loaded_context.len()), &mut |ui| {
                 if b.loaded_context.is_empty() {
-                    help(ui, "Nothing has been loaded on request in this session.");
+                    help(ui, "Nothing was added to this chat.");
                 }
                 for l in &b.loaded_context {
                     row(ui, &l.item, &format!("≈{}", fmt::thousands(l.tokens)), "", Color32::TRANSPARENT, &t);
                 }
             });
-            group(ui, format!("MCP servers ({})", b.mcp_servers.len()), &mut |ui| {
+            group(ui, format!("Extra tools ({})", b.mcp_servers.len()), &mut |ui| {
                 if b.mcp_servers.is_empty() {
-                    help(ui, "No MCP servers are connected in this session.");
+                    help(ui, "No extra tools are connected in this chat.");
                 }
                 for s in &b.mcp_servers {
-                    let tools = s.tools.map_or("tools unknown".to_string(), |n| format!("{n} tools"));
-                    let tk = s.tokens.map_or("unknown".to_string(), |n| format!("≈{}", fmt::thousands(n)));
+                    let tools = s.tools.map_or("not counted".to_string(), |n| format!("{n} tools"));
+                    let tk = s.tokens.map_or("not measured yet".to_string(), |n| format!("≈{}", fmt::thousands(n)));
                     row(ui, &format!("{} ({tools})", s.name), &tk, "", Color32::TRANSPARENT, &t);
                 }
             });
-            group(ui, format!("Memory ({} lines)", b.memory_lines), &mut |ui| {
+            group(ui, format!("Remembered facts ({})", b.memory_lines), &mut |ui| {
                 help(ui, "Remembered facts are added to every new conversation. Edit them in Settings.");
             });
                 });
@@ -267,7 +281,10 @@ impl App {
         }
         match std::fs::write(&path, new) {
             Ok(()) => {
-                self.toast(format!("Auto-compact for {model} is now {} tokens. It applies to the next conversation.", fmt::thousands(tokens)));
+                self.toast(format!(
+                    "Auto-compact is now at {}. It applies to the next chat.",
+                    fmt::thousands(tokens)
+                ));
                 self.context.dirty = true;
             }
             Err(e) => self.problem(Problem::new(

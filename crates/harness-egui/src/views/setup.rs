@@ -45,10 +45,10 @@ impl Section {
         match self {
             Section::Checkup => "Check setup",
             Section::Memory => "Memory",
-            Section::Mcp => "MCP servers",
-            Section::Subagents => "Subagents",
+            Section::Mcp => "Extra tools",
+            Section::Subagents => "Helpers",
             Section::Skills => "Skills",
-            Section::Extensions => "Extensions",
+            Section::Extensions => "Add-ons",
             Section::Models => "Models",
             Section::Options => "Options",
         }
@@ -69,10 +69,10 @@ impl Section {
         match self {
             Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
             Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
-            Section::Mcp => "Extra tools Claude can use, such as files or databases. Each one is a program or a web address.",
-            Section::Subagents => "Helpers with their own instructions and model, for jobs like reviewing or exploring.",
+            Section::Mcp => "Extra tools Claude can use, such as files or databases (MCP servers). Each one is a program or a web address.",
+            Section::Subagents => "Helpers (subagents) with their own instructions, for jobs like reviewing or exploring.",
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
-            Section::Extensions => "Small programs that add commands to Harness.",
+            Section::Extensions => "Small programs (extensions) that add commands to Harness.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Options => "How Harness looks and what it shows.",
         }
@@ -83,8 +83,10 @@ impl Section {
 fn list_row(ui: &mut Ui, name: &str, detail: &str, action: &str, action_name: &str) -> bool {
     let t = *theme::current(ui.ctx());
     let mut clicked = false;
+    // Rows touch: 31 px and a hairline (S-07: they were 51 px apart).
+    ui.add_space(-ui.spacing().item_spacing.y);
     ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), 34.0),
+        egui::vec2(ui.available_width(), 31.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -106,6 +108,7 @@ fn list_row(ui: &mut Ui, name: &str, detail: &str, action: &str, action_name: &s
             });
         },
     );
+    ui.add_space(-ui.spacing().item_spacing.y);
     hairline(ui);
     clicked
 }
@@ -254,7 +257,8 @@ impl App {
             for l in &lines {
                 let (c, word, icon) = match l.level {
                     Level::Problem => (t.error, "Needs you", Icon::Error),
-                    Level::Warn => (t.running, "Note", Icon::Bell),
+                    // A note is not "running": neutral, with its icon and word (S-08).
+                    Level::Warn => (t.waiting, "Note", Icon::Info),
                     Level::Ok => (t.ok, "OK", Icon::CheckCircle),
                 };
                 ui.horizontal(|ui| {
@@ -327,7 +331,7 @@ impl App {
                 if danger_button(ui, "Turn off").clicked() {
                     answer = Some(true);
                 }
-                if button(ui, "Keep it on").clicked() {
+                if dialog_default(button(ui, "Keep it on")).clicked() {
                     answer = Some(false);
                 }
             },
@@ -528,7 +532,7 @@ impl App {
                 &mut self.setup.memory_new,
                 "For example: we use tabs, not spaces",
             );
-            if button_compact(
+            if primary_compact(
                 ui,
                 "Remember this",
                 !self.setup.memory_new.trim().is_empty(),
@@ -547,9 +551,9 @@ impl App {
     }
 
     fn mcp_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
-        section(ui, "Connected servers", |ui| {
+        section(ui, "Connected tools", |ui| {
             if list.is_empty() {
-                help(ui, "No servers yet.");
+                help(ui, "No extra tools yet.");
             }
             for (name, summary) in list {
                 if list_row(
@@ -557,36 +561,36 @@ impl App {
                     name,
                     &fmt::clip(summary, 60),
                     "Remove",
-                    &format!("Remove MCP server {name}"),
+                    &format!("Remove tool {name}"),
                 ) {
                     let n = name.clone();
                     self.change(
-                        "Removed",
+                        &format!("Tool {n} removed"),
                         |api| api.settings_remove("mcp", &n),
-                        "That server couldn't be removed.",
+                        "That tool couldn't be removed.",
                     );
                 }
             }
         });
-        section(ui, "Add a server", |ui| {
-            field(ui, "MCP server name", &mut self.setup.mcp_name, "files");
+        section(ui, "Add a tool", |ui| {
+            field(ui, "Name", &mut self.setup.mcp_name, "files");
             field(
                 ui,
-                "MCP server command",
+                "Command or web address",
                 &mut self.setup.mcp_cmd,
                 "A command to run, or a web address starting with https://",
             );
             let ok =
                 !self.setup.mcp_name.trim().is_empty() && !self.setup.mcp_cmd.trim().is_empty();
-            if button_compact(ui, "Add MCP server", ok).clicked() {
+            if primary_compact(ui, "Add tool", ok).clicked() {
                 let (name, cmd) = (
                     self.setup.mcp_name.trim().to_string(),
                     self.setup.mcp_cmd.trim().to_string(),
                 );
                 let added = self.change(
-                    "Added",
+                    &format!("Tool {name} added"),
                     |api| api.settings_add("mcp", &format!("{name} {cmd}")),
-                    "That server couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.",
+                    "That tool couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.",
                 );
                 if added {
                     self.setup.mcp_name.clear();
@@ -597,9 +601,9 @@ impl App {
     }
 
     fn agents_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
-        section(ui, "Your subagents", |ui| {
+        section(ui, "Your helpers", |ui| {
             if list.is_empty() {
-                help(ui, "No subagents yet.");
+                help(ui, "No helpers yet.");
             }
             for (name, desc) in list {
                 // S-01: the helpers Harness itself needs carry a tag and no Remove.
@@ -614,19 +618,19 @@ impl App {
                     name,
                     &detail,
                     if builtin { "" } else { "Remove" },
-                    &format!("Remove subagent {name}"),
+                    &format!("Remove helper {name}"),
                 ) {
                     let n = name.clone();
                     self.change(
-                        "Removed",
+                        &format!("Helper {n} removed"),
                         |api| api.settings_remove("agents", &n),
-                        "That subagent couldn't be removed.",
+                        "That helper couldn't be removed.",
                     );
                 }
             }
         });
-        section(ui, "Add a subagent", |ui| {
-            field(ui, "Subagent name", &mut self.setup.agent_name, "reviewer");
+        section(ui, "Add a helper", |ui| {
+            field(ui, "Name", &mut self.setup.agent_name, "reviewer");
             field(
                 ui,
                 "What it is for",
@@ -665,13 +669,13 @@ impl App {
             }
             let ok = !self.setup.agent_name.trim().is_empty()
                 && !self.setup.agent_desc.trim().is_empty();
-            if button_compact(ui, "Add subagent", ok).clicked() {
+            if primary_compact(ui, "Add helper", ok).clicked() {
                 let (n, d, m) = (
                     self.setup.agent_name.trim().to_string(),
                     self.setup.agent_desc.trim().to_string(),
                     self.setup.agent_model.clone(),
                 );
-                let added = self.change("Added", |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That subagent couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
+                let added = self.change(&format!("Helper {n} added"), |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That helper couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
                 if added {
                     self.setup.agent_name.clear();
                     self.setup.agent_desc.clear();
@@ -695,7 +699,7 @@ impl App {
                 ) {
                     let n = name.clone();
                     self.change(
-                        "Removed",
+                        &format!("Skill {n} removed"),
                         |api| api.settings_remove("skills", &n),
                         "That skill couldn't be removed.",
                     );
@@ -703,12 +707,7 @@ impl App {
             }
         });
         section(ui, "Add a skill", |ui| {
-            field(
-                ui,
-                "Skill name",
-                &mut self.setup.skill_name,
-                "release-checklist",
-            );
+            field(ui, "Name", &mut self.setup.skill_name, "release-checklist");
             field(
                 ui,
                 "When to use it",
@@ -717,12 +716,12 @@ impl App {
             );
             let ok = !self.setup.skill_name.trim().is_empty()
                 && !self.setup.skill_desc.trim().is_empty();
-            if button_compact(ui, "Add skill", ok).clicked() {
+            if primary_compact(ui, "Add skill", ok).clicked() {
                 let (n, d) = (
                     self.setup.skill_name.trim().to_string(),
                     self.setup.skill_desc.trim().to_string(),
                 );
-                if self.change("Added", |api| api.settings_add("skills", &format!("{n} | {d}")), "That skill couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change(&format!("Skill {n} added"), |api| api.settings_add("skills", &format!("{n} | {d}")), "That skill couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.skill_name.clear();
                     self.setup.skill_desc.clear();
                 }
@@ -731,17 +730,22 @@ impl App {
     }
 
     fn extensions_section(&mut self, ui: &mut Ui, exts: &[ExtRow], t: &Tokens) {
-        section(ui, "Your extensions", |ui| {
+        section(ui, "Your add-ons", |ui| {
             if !exts.is_empty() {
                 let where_ = self
                     .api()
                     .and_then(|a| a.host())
                     .unwrap_or_else(|| "this computer".to_string());
-                crate::app::theme_frame(&t.running).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(format!("Extensions are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.running.fg)).wrap());
+                // S-08: a caution, not a status: neutral with a warning sign (yellow is "running").
+                crate::app::theme_frame(&t.waiting).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        crate::icons::icon_colored(ui, Icon::Warning, 16.0, t.text_secondary);
+                        ui.add(egui::Label::new(RichText::new(format!("Add-ons are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.text_primary)).wrap());
+                    });
                 });
             } else {
-                help(ui, "No extensions yet.");
+                help(ui, "No add-ons yet.");
             }
             for e in exts {
                 let (file, trusted) = (&e.file, e.state == "trusted");
@@ -750,28 +754,26 @@ impl App {
                     egui::vec2(ui.available_width(), 34.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new(file).text_style(theme::label()));
-                        if trusted {
-                            chip(ui, "Trusted", &t.ok);
-                        } else if e.state == "failed" {
-                            chip(ui, "Failed to load", &t.error);
-                        } else {
-                            chip(ui, "Not trusted yet", &t.running);
-                        }
-                        // What is trusted is this exact code: its hash is shown, and sent back.
-                        let code: String = e.hash.chars().take(12).collect();
+                        // What is trusted is this exact code: its fingerprint is sent back with
+                        // the trust click, and shown on hover (S-04: not a code in the row).
                         ui.label(
-                            RichText::new(format!("code {code}"))
-                                .text_style(theme::dense())
-                                .color(t.text_secondary),
+                            RichText::new(file.trim_end_matches(".js")).text_style(theme::label()),
                         )
-                        .on_hover_text(format!("sha-256 of the code: {}", e.hash));
+                        .on_hover_text(format!(
+                            "{file} · fingerprint of the code (sha-256): {}",
+                            e.hash
+                        ));
+                        if trusted {
+                            chip_icon(ui, Some(Icon::CheckCircle), "Trusted", &t.ok);
+                        } else if e.state == "failed" {
+                            chip_icon(ui, Some(Icon::Error), "Failed to load", &t.error);
+                        } else {
+                            chip_icon(ui, Some(Icon::Lock), "Not trusted yet", &t.waiting);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            remove = named(
-                                quiet_button(ui, "Remove"),
-                                &format!("Remove extension {file}"),
-                            )
-                            .clicked();
+                            remove =
+                                named(quiet_button(ui, "Remove"), &format!("Remove add-on {file}"))
+                                    .clicked();
                         });
                     },
                 );
@@ -779,15 +781,15 @@ impl App {
                 if remove {
                     let n = file.trim_end_matches(".js").to_string();
                     self.change(
-                        "Removed",
+                        &format!("Add-on {n} removed"),
                         |api| api.settings_remove("extensions", &n),
-                        "That extension couldn't be removed.",
+                        "That add-on couldn't be removed.",
                     );
                 }
             }
             if exts.iter().any(|e| e.state != "trusted") {
-                if button_compact(ui, "Trust extensions", true)
-                    .on_hover_text("Trusts the extension code shown here, exactly as it is now")
+                if primary_compact(ui, "Trust add-ons", true)
+                    .on_hover_text("Trusts the add-on code listed here, exactly as it is now")
                     .clicked()
                 {
                     let seen: std::collections::BTreeMap<String, String> = exts
@@ -795,30 +797,26 @@ impl App {
                         .map(|e| (e.file.clone(), e.hash.clone()))
                         .collect();
                     self.change(
-                        "Extensions are now trusted. Reload to use them.",
+                        "Add-ons are now trusted. Reload to use them.",
                         |api| api.settings_trust(Some(&seen)),
-                        "The extensions couldn't be trusted.",
+                        "The add-ons couldn't be trusted.",
                     );
                 }
             } else if !exts.is_empty() {
                 ui.label(
-                    RichText::new("Extensions are trusted")
+                    RichText::new("Add-ons are trusted")
                         .text_style(theme::label())
                         .color(t.ok.fg),
                 );
             }
         });
-        section(ui, "Add an extension", |ui| {
-            field(
-                ui,
-                "Extension name",
-                &mut self.setup.ext_name,
-                "my-extension",
-            );
-            if button_compact(ui, "Add extension", !self.setup.ext_name.trim().is_empty()).clicked()
+        section(ui, "New add-on", |ui| {
+            field(ui, "Name", &mut self.setup.ext_name, "my-add-on");
+            if primary_compact(ui, "Create add-on", !self.setup.ext_name.trim().is_empty())
+                .clicked()
             {
                 let n = self.setup.ext_name.trim().to_string();
-                if self.change("Added a starter extension. Read it, then trust it.", |api| api.settings_add("extensions", &n), "That extension couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change(&format!("Starter add-on {n} created. Read it, then trust it."), |api| api.settings_add("extensions", &n), "That add-on couldn't be created. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.ext_name.clear();
                 }
             }
@@ -931,32 +929,38 @@ impl App {
             ui.add_space(4.0);
             label_text(ui, "Text size");
             let z = self.settings.zoom;
-            let cur = if (z - 1.0).abs() < 0.05 {
-                1
-            } else if z < 1.0 {
-                0
-            } else {
-                2
-            };
-            let opts: Vec<(String, String)> = [
-                ("Smaller", "Make everything smaller"),
-                (&*format!("{:.0}%", z * 100.0), "Text size now"),
-                ("Larger", "Make everything larger"),
-            ]
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
-            if let Some(i) = segmented(ui, &opts, cur) {
-                let nz = match i {
-                    0 => (z - 0.1).max(0.7),
-                    2 => (z + 0.1).min(2.0),
-                    _ => 1.0,
-                };
-                if (nz - z).abs() > f32::EPSILON {
-                    self.settings.zoom = nz;
-                    ctx.set_zoom_factor(nz);
-                    self.settings.save(&self.cfg.config_dir);
+            // "- 100% +": two actions and the value between them (S-06).
+            let mut step = 0.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if crate::icons::icon_button(ui, Icon::Minus, "Make everything smaller").clicked() {
+                    step = -0.1;
                 }
+                let (rect, r) =
+                    ui.allocate_exact_size(egui::vec2(44.0, 28.0), egui::Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", z * 100.0),
+                    theme::dense().resolve(ui.style()),
+                    ui.visuals().text_color(),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Label,
+                        true,
+                        format!("Text size {:.0}%", z * 100.0),
+                    )
+                });
+                if crate::icons::icon_button(ui, Icon::Add, "Make everything larger").clicked() {
+                    step = 0.1;
+                }
+                if (z - 1.0).abs() > 0.05 && quiet_button(ui, "Back to 100%").clicked() {
+                    step = 1.0 - z;
+                }
+            });
+            if step != 0.0 {
+                self.set_zoom(step);
             }
             ui.add_space(4.0);
             let mut reduce = self.reduced_motion();

@@ -763,7 +763,7 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
             open_rect,
             4,
             Color32::TRANSPARENT,
-            Stroke::new(1.0, t.border_strong),
+            Stroke::new(1.0, t.border_control),
             egui::StrokeKind::Inside,
         );
     }

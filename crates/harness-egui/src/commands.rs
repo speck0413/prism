@@ -224,7 +224,7 @@ impl App {
         }
     }
 
-    fn set_zoom(&mut self, delta: f32) {
+    pub(crate) fn set_zoom(&mut self, delta: f32) {
         let z = (self.settings.zoom + delta).clamp(0.7, 2.0);
         if (z - self.settings.zoom).abs() > f32::EPSILON {
             self.settings.zoom = z;

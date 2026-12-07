@@ -36,6 +36,9 @@ pub struct Tokens {
     pub text_disabled: Color32,
     pub border_hairline: Color32,
     pub border_strong: Color32,
+    /// The edge of a control (fields, outlined buttons): 3:1 against the surfaces (A-02). The
+    /// kit's strong border (1.5:1) stays for lines that only decorate.
+    pub border_control: Color32,
     pub primary: Color32,
     pub primary_hover: Color32,
     pub primary_contrast: Color32,
@@ -64,9 +67,12 @@ const LIGHT: Tokens = Tokens {
     action_selected: rgb(0xDCE6FB),
     text_primary: rgb(0x1B1F27),
     text_secondary: rgb(0x586172),
-    text_disabled: rgb(0x8D95A3),
+    // Dimmer than secondary, still 4.5:1 on the surfaces (the kit's 8D95A3 is 2.7:1): it is
+    // read (placeholders, zero counts), not only seen (A-02).
+    text_disabled: rgb(0x636B78),
     border_hairline: rgb(0xE1E4EA),
     border_strong: rgb(0xC5CAD3),
+    border_control: rgb(0x828A97),
     primary: rgb(0x2458D3),
     primary_hover: rgb(0x1D49B3),
     primary_contrast: rgb(0xFFFFFF),
@@ -118,9 +124,10 @@ const DARK: Tokens = Tokens {
     action_selected: rgb(0x26365C),
     text_primary: rgb(0xE6E9EF),
     text_secondary: rgb(0xA3ACBA),
-    text_disabled: rgb(0x6B7482),
+    text_disabled: rgb(0x8A93A1),
     border_hairline: rgb(0x2E333D),
     border_strong: rgb(0x434A57),
+    border_control: rgb(0x6F7786),
     primary: rgb(0x3564DB),
     primary_hover: rgb(0x3F6DE3),
     primary_contrast: rgb(0xFFFFFF),
@@ -280,7 +287,8 @@ fn visuals(theme: Theme) -> egui::Visuals {
     v.faint_bg_color = t.surface_sunken;
     v.code_bg_color = t.surface_sunken;
     v.override_text_color = None;
-    v.weak_text_color = Some(t.text_secondary);
+    // Placeholders: dimmer than typed text in both themes, so an empty form looks empty (S-07).
+    v.weak_text_color = Some(t.text_disabled);
     v.hyperlink_color = t.accent_fg;
     v.warn_fg_color = t.running.fg;
     v.error_fg_color = t.error.fg;
@@ -300,13 +308,13 @@ fn visuals(theme: Theme) -> egui::Visuals {
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.border_hairline);
     w.inactive.bg_fill = t.surface_paper;
     w.inactive.weak_bg_fill = t.surface_paper;
-    w.inactive.bg_stroke = Stroke::new(1.0, t.border_strong);
+    w.inactive.bg_stroke = Stroke::new(1.0, t.border_control);
     w.hovered.bg_fill = t.action_hover;
     w.hovered.weak_bg_fill = t.action_hover;
     w.hovered.bg_stroke = Stroke::new(1.0, t.text_secondary);
     w.active.bg_fill = t.action_selected;
     w.active.weak_bg_fill = t.action_selected;
-    w.active.bg_stroke = Stroke::new(1.0, t.border_strong);
+    w.active.bg_stroke = Stroke::new(1.0, t.border_control);
     w.open.bg_fill = t.action_hover;
     w.open.weak_bg_fill = t.action_hover;
     for ws in [

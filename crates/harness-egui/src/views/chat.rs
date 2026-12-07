@@ -1954,7 +1954,7 @@ impl App {
                 btn,
                 4,
                 fill,
-                egui::Stroke::new(1.0, t.border_strong),
+                egui::Stroke::new(1.0, t.border_control),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2125,7 +2125,7 @@ impl App {
                         if danger_button(ui, "Stop").clicked() {
                             choice = Some(true);
                         }
-                        if button(ui, "Keep going").clicked() {
+                        if dialog_default(button(ui, "Keep going")).clicked() {
                             choice = Some(false);
                         }
                     },
@@ -2594,7 +2594,7 @@ fn chat_item(
 }
 
 /// What a tool call is called for people ("Bash" is a machine word).
-fn tool_label(name: &str) -> &str {
+pub(crate) fn tool_label(name: &str) -> &str {
     match name {
         "Bash" => "Ran a command",
         "Read" => "Read a file",

@@ -255,7 +255,7 @@ impl App {
                             if hover {
                                 t.text_secondary
                             } else {
-                                t.border_strong
+                                t.border_control
                             },
                         ),
                         egui::StrokeKind::Inside,
@@ -557,7 +557,7 @@ impl App {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if signed_out || waiting_run {
-                chip_icon(ui, Some(icon), word, &sc);
+                badge(ui, icon, word, &sc);
             } else {
                 icons::icon_colored(ui, icon, 16.0, sc.fg);
                 ui.label(
@@ -586,10 +586,11 @@ impl App {
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if signed_out && primary_button(ui, "Sign in").clicked() {
-                    sign_in = true;
-                } else if waiting_run && !signed_out && primary_button(ui, "Choose").clicked() {
-                    choose = true;
+                if signed_out {
+                    sign_in = primary_compact(ui, "Sign in", true).clicked();
+                } else if waiting_run && self.main != Main::Runs {
+                    // On Runs the card with the choices is right below.
+                    choose = primary_compact(ui, "Choose", true).clicked();
                 }
                 if busy && button_compact(ui, "Stop", true).clicked() {
                     stop = true;
@@ -612,6 +613,7 @@ impl App {
     fn drawer_ui(&mut self, ui: &mut Ui, t: &Tokens) {
         let mut close = false;
         let mut refresh = false;
+        let mut copied = false;
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         let (tabs_rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), theme::DRAWER_TABS),
@@ -688,14 +690,32 @@ impl App {
                 if icons::icon_button(ui, Icon::Close, "Close the panel").clicked() {
                     close = true;
                 }
-                if icons::icon_button(ui, Icon::Refresh, "Refresh the panel").clicked() {
+                if self.drawer == Some(Drawer::Context)
+                    && icons::icon_button(ui, Icon::Refresh, "Refresh the panel").clicked()
+                {
                     refresh = true;
+                }
+                // V-02: reporting a problem means copying the log.
+                if self.drawer == Some(Drawer::Logs)
+                    && button_compact(ui, "Copy all", !self.log.is_empty()).clicked()
+                {
+                    let text: Vec<String> = self
+                        .log_times
+                        .iter()
+                        .zip(&self.log)
+                        .map(|(time, line)| format!("{time} {line}"))
+                        .collect();
+                    ui.ctx().copy_text(text.join("\n"));
+                    copied = true;
                 }
             });
         }
         hairline(ui);
         if refresh {
             self.context.dirty = true;
+        }
+        if copied {
+            self.toast("Logs copied");
         }
         let d = self.drawer;
         let body = ui.available_rect_before_wrap();
@@ -892,8 +912,8 @@ impl App {
                 // What the last message was treated as: an icon and the word.
                 if let Some(k) = self.chat.last_route {
                     let word = harness_core::words::kind(k);
-                    ui.label(RichText::new(word).size(12.0).color(t.text_secondary));
-                    icons::icon_colored(ui, mode_icon(word), 14.0, t.text_secondary);
+                    bar_item(ui, mode_icon(word), word, t.text_secondary, t, false)
+                        .on_hover_text("What your last message was treated as");
                 }
             });
         });
@@ -1020,7 +1040,7 @@ impl App {
                     if danger_button(ui, "Forget").clicked() {
                         result = Some(true);
                     }
-                    if button(ui, "Cancel").clicked() {
+                    if dialog_default(button(ui, "Cancel")).clicked() {
                         result = Some(false);
                     }
                 },

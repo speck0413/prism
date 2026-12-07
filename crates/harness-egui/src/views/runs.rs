@@ -29,6 +29,10 @@ pub struct RunsState {
     ascending: bool,
     /// The run that stopped for the person, with its options (a folder on this machine only).
     pub(crate) pending: Option<harness_core::runstate::Recommendation>,
+    /// What that run was asked to do, in the person's words.
+    pending_request: String,
+    /// The row whose details are open (its time and session).
+    open_row: Option<(String, String)>,
     /// The option picked that needs a line of text, and that line.
     pub(crate) picked: Option<String>,
     pub(crate) answer_text: String,
@@ -109,12 +113,24 @@ impl App {
             .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
         {
             self.runs.pending_checked = Some(std::time::Instant::now());
-            self.runs.pending = self.ws().and_then(harness_core::run::pending);
+            self.load_pending();
         }
         if (self.runs.dirty || !self.runs.loaded) && self.ws.as_ref().is_some_and(|w| w.initialised)
         {
             self.refresh_runs_quietly(false);
         }
+    }
+
+    /// The run that waits for the person, and what it was asked to do.
+    fn load_pending(&mut self) {
+        let state = self
+            .ws()
+            .and_then(|ws| harness_core::runstate::RunState::load(ws, 0, "run"));
+        self.runs.pending_request = state
+            .as_ref()
+            .map(|s| s.request.clone())
+            .unwrap_or_default();
+        self.runs.pending = state.and_then(|s| s.needs_you);
     }
 
     fn refresh_runs(&mut self) {
@@ -139,7 +155,7 @@ impl App {
             )),
             Err(e) => self.log(format!("runs could not be read just now: {e:#}")),
         }
-        self.runs.pending = self.ws().and_then(harness_core::run::pending);
+        self.load_pending();
         self.runs.loaded = true;
         self.runs.dirty = false;
     }
@@ -257,8 +273,9 @@ impl App {
                     egui::TextEdit::singleline(&mut self.runs.request)
                         .hint_text("What should it do? For example: fix the failing price test")
                         .font(theme::input())
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width((ui.available_width() - 300.0).max(200.0)),
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .min_size(egui::vec2(0.0, 28.0))
+                        .desired_width((ui.available_width() - 340.0).max(200.0)),
                 );
                 accessible_name(ui.ctx(), &r, "What the run should do");
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -274,14 +291,15 @@ impl App {
                     egui::TextEdit::singleline(&mut self.runs.check)
                         .hint_text(hint)
                         .font(theme::input())
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .desired_width(200.0),
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .min_size(egui::vec2(0.0, 28.0))
+                        .desired_width(240.0),
                 );
                 accessible_name(ui.ctx(), &c, "Check command for this run");
                 if c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
-                if primary_button_enabled(
+                if primary_compact(
                     ui,
                     "Start",
                     !running && !self.runs.request.trim().is_empty(),
@@ -349,13 +367,15 @@ impl App {
             .inner_margin(theme::S3 as i8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // N-03: a solid badge that names what to do, then which run this is.
                 ui.horizontal(|ui| {
-                    chip_icon(ui, Some(crate::icons::Icon::Person), "Needs you", &c);
-                    ui.label(
-                        RichText::new("A run stopped and waits for your choice")
-                            .text_style(theme::label())
-                            .color(c.fg),
-                    );
+                    badge(ui, crate::icons::Icon::Person, "Choose next step", &c);
+                    let which = if self.runs.pending_request.is_empty() {
+                        "A run stopped and waits for your choice".to_string()
+                    } else {
+                        format!("Task: {}", fmt::clip(&self.runs.pending_request, 160))
+                    };
+                    ui.label(RichText::new(which).text_style(theme::label()).color(c.fg));
                 });
                 ui.label(RichText::new(&rec.why).color(t.text_primary));
                 if !rec.tried.is_empty() {
@@ -442,6 +462,10 @@ impl App {
         self.needs_you_card(ui, &t);
         self.run_box(ui, &t);
         if self.runs.records.is_empty() {
+            // No "nothing has run" under a run that waits (N-03).
+            if self.runs.pending.is_some() {
+                return;
+            }
             ui.add_space(ui.available_height() * 0.25);
             empty_state(
                 ui,
@@ -476,7 +500,7 @@ impl App {
         if show_models {
             cols.push(("Model", 150.0, Some(SortBy::Model), false));
         }
-        cols.push(("Took", 80.0, Some(SortBy::Duration), true));
+        cols.push(("Took", 96.0, Some(SortBy::Duration), true));
         if show_models {
             // Token counts are machinery: only with model choices shown (HS-21).
             cols.push(("Tokens in / out", 130.0, None, true));
@@ -490,6 +514,8 @@ impl App {
             .map(|c| if c.1 == 0.0 { rest } else { c.1 })
             .collect();
         let mut sort = None;
+        let mut toggle: Option<(String, String)> = None;
+        let mut open_record: Option<std::path::PathBuf> = None;
         // Header.
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(full, 30.0), Sense::hover());
         let mut x = hrect.min.x;
@@ -544,10 +570,16 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r in &rows {
+                    // R-03: a click opens the row's details under it.
                     let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(full, 34.0), Sense::hover());
-                    if resp.hovered() {
+                        ui.allocate_exact_size(egui::vec2(full, 32.0), Sense::click());
+                    let key = (r.ts.clone(), r.session_id.clone());
+                    let is_open = self.runs.open_row.as_ref() == Some(&key);
+                    if resp.hovered() || is_open {
                         ui.painter().rect_filled(rect, 0, t.action_hover);
+                    }
+                    if resp.clicked() {
+                        toggle = Some(key);
                     }
                     ui.painter().hline(
                         rect.x_range(),
@@ -587,7 +619,7 @@ impl App {
                     let mut x = rect.min.x;
                     for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
                         let cell =
-                            Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(*w, 34.0))
+                            Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(*w, 32.0))
                                 .shrink2(egui::vec2(10.0, 0.0));
                         let layout = if *right {
                             Layout::right_to_left(Align::Center)
@@ -602,6 +634,20 @@ impl App {
                         );
                         x += w;
                     }
+                    let name = format!("Details of the call at {}", cells[0]);
+                    resp.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            true,
+                            is_open,
+                            name.clone(),
+                        )
+                    });
+                    if is_open {
+                        if let Some(p) = row_details(ui, r, show_models, &t) {
+                            open_record = Some(p);
+                        }
+                    }
                 }
                 if show_models && !self.runs.by_model.is_empty() {
                     ui.add_space(16.0);
@@ -610,6 +656,12 @@ impl App {
                     totals_table(ui, &self.runs.by_model, &t, full);
                 }
             });
+        if let Some(key) = toggle {
+            self.runs.open_row = (self.runs.open_row.as_ref() != Some(&key)).then_some(key);
+        }
+        if let Some(p) = open_record {
+            (self.cfg.open_path)(&p);
+        }
         if let Some(by) = sort {
             if self.runs.sort == by {
                 self.runs.ascending = !self.runs.ascending;
@@ -619,6 +671,84 @@ impl App {
             }
         }
     }
+}
+
+/// What is known about one call, under its row: what stopped it, what it did, how many steps
+/// it took, and a way to its full record. Machine numbers only with model choices shown.
+/// Returns the record's path when "Open the full record" was clicked.
+fn row_details(
+    ui: &mut Ui,
+    r: &DispatchRecord,
+    show_models: bool,
+    t: &Tokens,
+) -> Option<std::path::PathBuf> {
+    let mut open = None;
+    egui::Frame::new()
+        .fill(t.surface_sunken)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let line = |ui: &mut Ui, text: String| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.0).color(t.text_primary)).wrap(),
+                );
+            };
+            if let Some(task) = r.label.as_deref().filter(|l| !l.is_empty()) {
+                line(ui, format!("Task: {task}"));
+            }
+            if let Some(g) = &r.guard_tripped {
+                line(ui, format!("A guard stopped it: {g}"));
+            } else if r.is_error {
+                line(ui, "It ended with an error.".into());
+            }
+            let did: Vec<String> = r
+                .tool_counts
+                .iter()
+                .map(|(name, n)| format!("{} ({n})", crate::views::chat::tool_label(name)))
+                .collect();
+            line(
+                ui,
+                if did.is_empty() {
+                    "It answered without using a tool.".into()
+                } else {
+                    format!("What it did: {}", did.join(", "))
+                },
+            );
+            if r.num_turns > 1 {
+                line(ui, format!("{} steps", r.num_turns));
+            }
+            if !r.permission_denials.is_empty() {
+                line(
+                    ui,
+                    format!(
+                        "{} things it was not allowed to do",
+                        r.permission_denials.len()
+                    ),
+                );
+            }
+            if show_models {
+                line(
+                    ui,
+                    format!(
+                        "{} · {} in, {} out, {} read from cache · session {}",
+                        r.model,
+                        fmt::thousands(r.input_tokens),
+                        fmt::thousands(r.output_tokens),
+                        fmt::thousands(r.cache_read_tokens),
+                        r.session_id
+                    ),
+                );
+            }
+            let path = std::path::PathBuf::from(&r.transcript);
+            if !r.transcript.is_empty()
+                && path.is_file()
+                && button_compact(ui, "Open the full record", true).clicked()
+            {
+                open = Some(path);
+            }
+        });
+    open
 }
 
 /// The step in plain words: a chat answer, a run, or the helper's name.
