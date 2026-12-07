@@ -63,6 +63,9 @@ pub(crate) enum Msg {
     Auth(auth::Status),
     Wake,
     Picked(Option<PathBuf>),
+    /// The folder dialog came back at once with nothing: no dialog could be shown (no desktop
+    /// portal), so the person types the path instead.
+    PickerMissing,
     Ws(u64, WsEvent),
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, harness_core::stream::Event),
@@ -216,6 +219,8 @@ pub struct App {
     pub(crate) sign_in_open: bool,
     pub(crate) log_times: Vec<String>,
     pub(crate) forget_confirm: Option<String>,
+    /// The "Open a folder" path box: the typed path, and whether the folder dialog failed.
+    pub(crate) path_dialog: Option<(String, bool)>,
     pub(crate) log: Vec<String>,
     pub(crate) show_models: bool,
     pub(crate) toasts: Vec<Toast>,
@@ -284,6 +289,7 @@ impl App {
             sign_in_open: false,
             log_times: Vec::new(),
             forget_confirm: None,
+            path_dialog: None,
             log: Vec::new(),
             show_models: false,
             toasts: Vec::new(),
@@ -563,7 +569,79 @@ impl App {
     pub(crate) fn pick_folder(&mut self) {
         self.log("opening the folder dialog");
         let (pick, bus) = (self.cfg.pick_folder.clone(), self.bus.clone());
-        std::thread::spawn(move || bus.send(Msg::Picked(pick())));
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let picked = pick();
+            // Nobody closes a real dialog this fast: it never showed (B-02).
+            if picked.is_none() && started.elapsed() < Duration::from_millis(700) {
+                bus.send(Msg::PickerMissing)
+            } else {
+                bus.send(Msg::Picked(picked))
+            }
+        });
+    }
+
+    /// The plain way to open a folder: type its path (also when no folder dialog can be shown).
+    pub(crate) fn type_folder_path(&mut self) {
+        self.path_dialog = Some((String::new(), false));
+    }
+
+    pub(crate) fn path_dialog_ui(&mut self, ctx: &egui::Context) {
+        use crate::widgets::*;
+        let Some((text, missing)) = self.path_dialog.as_mut() else {
+            return;
+        };
+        let mut choice = None;
+        let mut problem = None;
+        let out = dialog_with(ctx, "path_dialog", 480.0, "Open a folder", |ui, part| {
+            if part == Part::Body {
+                if *missing {
+                    help(
+                        ui,
+                        "I could not open the folder picker. Type the folder's path instead.",
+                    );
+                }
+                let r = field(
+                    ui,
+                    "Folder path",
+                    text,
+                    "For example: /home/me/projects/shop",
+                );
+                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && (r.lost_focus() || r.has_focus())
+                    && !text.trim().is_empty()
+                {
+                    choice = Some(true);
+                }
+                r.request_focus();
+            } else {
+                if primary_button_enabled(ui, "Open", !text.trim().is_empty()).clicked() {
+                    choice = Some(true);
+                }
+                if button(ui, "Cancel").clicked() {
+                    choice = Some(false);
+                }
+            }
+        });
+        if out.closed && choice.is_none() {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                let p = PathBuf::from(text.trim());
+                if p.is_dir() {
+                    self.path_dialog = None;
+                    self.open_workspace(&p);
+                } else {
+                    problem = Some("That folder wasn't found. Check the path and try again.");
+                }
+            }
+            Some(false) => self.path_dialog = None,
+            None => {}
+        }
+        if let Some(p) = problem {
+            self.toast(p);
+        }
     }
 
     pub(crate) fn open_workspace(&mut self, root: &Path) {
@@ -723,6 +801,10 @@ impl App {
                 Msg::Auth(s) => self.on_auth(s),
                 Msg::Picked(Some(p)) => self.open_workspace(&p),
                 Msg::Picked(None) => self.log("the folder dialog was closed without a choice"),
+                Msg::PickerMissing => {
+                    self.log("no folder dialog could be shown; asking for the path");
+                    self.path_dialog = Some((String::new(), true));
+                }
                 Msg::Ws(gen, e) if self.ws.as_ref().is_some_and(|w| w.gen == gen) => {
                     self.on_ws_event(e)
                 }
@@ -967,6 +1049,7 @@ impl App {
         self.chat_dialogs(ctx);
         self.connect_dialog(ctx);
         self.shell_dialogs(ctx);
+        self.path_dialog_ui(ctx);
     }
 }
 

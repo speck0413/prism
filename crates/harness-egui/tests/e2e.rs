@@ -411,3 +411,26 @@ fn remember_saves_on_enter_and_is_not_a_change_made_outside() {
     let items = h.state().reload_hint().unwrap();
     assert!(!items.contains(&"memory".to_string()), "{items:?}");
 }
+
+#[test]
+fn without_a_folder_dialog_the_path_can_be_typed() {
+    // B-02: with no desktop portal the folder dialog returns at once with nothing; the app
+    // says so in plain words and asks for the path.
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let mut h = env.harness(env.config(false));
+    wait_until(&mut h, "welcome", |h| has(h, "Open a project folder"));
+    click(&mut h, "Open folder…");
+    wait_until(&mut h, "path box", |h| {
+        has(
+            h,
+            "I could not open the folder picker. Type the folder's path instead.",
+        )
+    });
+    shot(&mut h, "06-type-folder-path");
+    type_into(&mut h, "Folder path", &env.ws_root().display().to_string());
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "opened", |h| h.state().workspace_title().is_some());
+}

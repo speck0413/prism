@@ -540,6 +540,10 @@ impl App {
                     run = Some(Cmd::OpenFolder);
                     ui.close();
                 }
+                if menu_item(ui, Some(Icon::FolderOpen), "Type a folder path…", true).clicked() {
+                    self.type_folder_path();
+                    ui.close();
+                }
                 for p in &recent {
                     let name = crate::fmt::folder_name(p);
                     if menu_item(
