@@ -190,7 +190,7 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
                 v.push(row(
                     &format!("Model: {}", if auto { "Auto" } else { &st.model }),
                     if auto {
-                        "Auto uses the small model of [route].".to_string()
+                        "Auto: Harness picks the model for each step.".to_string()
                     } else {
                         "One model for every call. Enter switches to Auto.".to_string()
                     },

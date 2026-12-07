@@ -114,7 +114,7 @@ topic_btn_bring: Bring topics of other chats
 topic_here: " (you are here)"
 topic_row_other: {{n}}. {{label}} (chat "{{chat}}", {{messages}} messages, {{files}} files)
 topic_pick: Pick the topics to make searchable: numbers (1,3), all or none. Enter adds none.
-topic_searchable: {{count}} topic(s) are searchable now; the agent is told with your next message.
+topic_searchable: {{count}} topic(s) from other chats can now be searched here.
 topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
 topic_import_empty: No other topics to bring from.

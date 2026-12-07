@@ -1216,7 +1216,7 @@ impl App {
             "model" if args == "auto" => {
                 self.chat.model_override = None;
                 self.refresh_model();
-                self.chat_note("Auto: the small model of [route].".into());
+                self.chat_note("Back to Auto: Harness picks the model.".into());
                 self.chat_restart_when_idle();
             }
             "model" => {

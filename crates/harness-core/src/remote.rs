@@ -112,7 +112,10 @@ pub enum Fix {
 /// A problem opening `host`, in plain words, with what can be done about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnosis {
+    /// One plain sentence.
     pub text: String,
+    /// What the connection said, for a closed "Details" (X-01).
+    pub details: String,
     pub fix: Fix,
     /// The workspace can still be opened (Board, Runs and Context work); only chat needs it fixed.
     pub can_open: bool,
@@ -123,6 +126,7 @@ pub fn diagnose(host: &str, r: &Result<Hello, OpenError>) -> Option<Diagnosis> {
     let d = |text: String, fix: Fix, can_open: bool| {
         Some(Diagnosis {
             text,
+            details: String::new(),
             fix,
             can_open,
         })
@@ -137,10 +141,14 @@ pub fn diagnose(host: &str, r: &Result<Hello, OpenError>) -> Option<Diagnosis> {
             )
         }
         Err(OpenError::Unreachable(e)) => d(
-            format!("Can't reach {host}. {}", client::first_line(e)),
+            format!("I can't reach {host}."),
             Fix::Retry,
             false,
-        ),
+        )
+        .map(|mut x| {
+            x.details = client::first_line(e).to_string();
+            x
+        }),
         Err(OpenError::NotInstalled(_)) => d(
             format!("Harness isn't installed on {host}."),
             Fix::Install {

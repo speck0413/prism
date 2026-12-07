@@ -364,7 +364,7 @@ fn slash_commands_remember_model_reload_and_unknown() {
     t.wait_frame("model: Haiku");
     t.type_text("/model auto");
     t.key(KeyCode::Enter);
-    t.wait_frame("Auto: the small model of [route].");
+    t.wait_frame("Back to Auto: Harness picks the model.");
     t.type_text("/reload");
     t.key(KeyCode::Enter);
     // The reload summary is a message in the status bar; the details are in Logs, not the chat.

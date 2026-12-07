@@ -891,14 +891,14 @@ impl App {
             "model" if arg.trim() == "auto" => {
                 self.chat.model_override = None;
                 self.chat
-                    .notice("The next message uses the small model of [route].", false);
+                    .notice("Back to Auto: Harness picks the model.", false);
             }
             "memory" => self.add_context("memory"),
             n if n.starts_with("skill:") || n.starts_with("rules:") || n.starts_with("design:") => {
                 self.add_context(n)
             }
             _ => self.chat.notice(
-                "I don't know that command. The Commands menu lists what is available.",
+                format!("I don't know /{name}. Type / to see the commands."),
                 false,
             ),
         }
@@ -925,7 +925,10 @@ impl App {
         match api.context_item(item) {
             Ok(wrapped) => {
                 self.chat.forced.push((item.to_string(), wrapped));
-                self.toast(format!("{item} will be added to your next message"));
+                self.toast(format!(
+                    "Claude will also read {} with your next message",
+                    context_name(item)
+                ));
             }
             Err(e) => self.problem(Problem::new("That couldn't be added.", format!("{e:#}"))),
         }
@@ -1436,7 +1439,14 @@ impl App {
             let names: Vec<&str> = self.chat.forced.iter().map(|(n, _)| n.as_str()).collect();
             help(
                 ui,
-                &format!("Will be added to your next message: {}", names.join(", ")),
+                &format!(
+                    "Claude will also read: {}",
+                    names
+                        .iter()
+                        .map(|n| context_name(n))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             );
         }
         let id = ui.id().with("chat_input_field");
@@ -1752,9 +1762,12 @@ impl App {
                                 .max_height(260.0)
                                 .show(ui, |ui| {
                                     for (name, desc) in list.iter() {
-                                        if quiet_button(ui, name.as_str())
-                                            .on_hover_text(desc.as_str())
-                                            .clicked()
+                                        if named(
+                                            quiet_button(ui, &context_name(name)),
+                                            name.as_str(),
+                                        )
+                                        .on_hover_text(desc.as_str())
+                                        .clicked()
                                         {
                                             pick = Some(Some(name.clone()));
                                         }
@@ -1781,6 +1794,20 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// A context item in words (X-02): "memory" is "Remembered facts", "design:ui" is "Design guide:
+/// ui", and so on; the slug never shows.
+pub(crate) fn context_name(item: &str) -> String {
+    match item.split_once(':') {
+        None if item == "memory" => "Remembered facts".into(),
+        None if item == "topics" => "Topics of other chats".into(),
+        Some(("design", n)) => format!("Design guide: {n}"),
+        Some(("skill", n)) => format!("Skill: {n}"),
+        Some(("rules", n)) => format!("Project rules ({n})"),
+        Some(("mcp", n)) => format!("Extra tool: {n}"),
+        _ => item.to_string(),
     }
 }
 

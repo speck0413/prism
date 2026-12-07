@@ -116,7 +116,7 @@ impl App {
                 if part == Part::Body {
                     help(
                     ui,
-                    "Open a project that lives on another computer. It works here like any other project: chat, board, runs and context.",
+                    "Open a project that lives on another computer. It works here like any other project: chat, runs and context.",
                 );
                     ui.add_space(8.0);
                     let r = field(
@@ -157,6 +157,14 @@ impl App {
                     if let Some(p) = &c.problem {
                         ui.add_space(8.0);
                         ui.label(RichText::new(&p.text).color(t.error.fg));
+                        if !p.details.is_empty() {
+                            egui::CollapsingHeader::new("Details")
+                                .id_salt("connect_details")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&p.details).monospace().size(12.0));
+                                });
+                        }
                         if let Fix::Install { command } | Fix::Pair { command } = &p.fix {
                             ui.add_space(4.0);
                             help(ui, "Run this in a terminal on this computer:");

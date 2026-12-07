@@ -1093,7 +1093,7 @@ impl App {
                 help(
                     ui,
                     if auto {
-                        "Auto: the small model of [route] answers."
+                        "Auto: Harness picks the model for each step."
                     } else {
                         "One model answers every message."
                     },
