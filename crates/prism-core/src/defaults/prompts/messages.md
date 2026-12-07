@@ -143,6 +143,11 @@ topic_note_moved_out: {{count}} {{what}} moved to "{{place}}"
 topic_note_moved_in: {{count}} {{what}} moved here from "{{place}}"
 topic_note_deleted: {{count}} {{what}} deleted
 topic_access_self: {{label}} (this topic: messages moved in from elsewhere)
+plan_no_tickets: The interview said it was done, but its ticket list could not be read. Send a message to ask for it again.
+plan_empty: The model sent back nothing. Send your message again.
+plan_no_task_list: Prism has no task list yet, so the tickets are saved as files in the plan folder.
+plan_cli_help: Answer lines by number (4: ok, 7: your wording, 9: your call), or type text. `all` confirms the open lines. A blank line sends; /leave saves and quits.
+plan_cli_saved: Saved. Resume with: prism plan --resume {{id}}
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the prism fills in. A key you delete or leave

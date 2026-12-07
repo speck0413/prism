@@ -1,0 +1,822 @@
+//! "Plan it with me": an interview that turns a one-line idea into a spec and a ticket list.
+//!
+//! The wording the model reads is the template `plan-interviewer` (and its helpers); this module
+//! holds the structure. The agent signals with a small explicit format (see that template):
+//! a `Stage:` line, `## Area n of m: Name` headers, numbered spec lines `[N] text` that end in
+//! `(assumed)` when the agent filled them in, and at the end `DONE`, `Reason:` and a ```json
+//! ticket list. Nothing else is read out of the agent's prose; a message without the markers
+//! is shown as plain text.
+//!
+//! A plan is saved after every message in `.prism/plans/<id>/plan.json`, so it can be stopped
+//! and resumed; backends that cannot resume a session get the whole conversation each turn.
+
+use crate::templates;
+use crate::workspace::Workspace;
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// One piece of an agent message, as the format marks it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Stage(String),
+    Area {
+        n: u32,
+        of: u32,
+        name: String,
+    },
+    Line {
+        id: u32,
+        text: String,
+        assumed: bool,
+    },
+    Prose(String),
+    Done {
+        reason: String,
+        tickets: Option<Vec<Ticket>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Ticket {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub acceptance: String,
+    #[serde(default)]
+    pub spec: String,
+    /// The spec lines this ticket builds.
+    #[serde(default)]
+    pub lines: Vec<u32>,
+    #[serde(default)]
+    pub est_lines: u64,
+}
+
+/// Read the agent's message by the format. Lines in a ```json block after `DONE` are not read as
+/// spec lines.
+pub fn parse(text: &str) -> Vec<Block> {
+    let text = crate::text::lf(text);
+    let mut out: Vec<Block> = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+    let flush = |prose: &mut Vec<&str>, out: &mut Vec<Block>| {
+        let p = prose.join("\n");
+        if !p.trim().is_empty() {
+            out.push(Block::Prose(p.trim_matches('\n').to_string()));
+        }
+        prose.clear();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.trim();
+        if t == "DONE" || t == "**DONE**" {
+            flush(&mut prose, &mut out);
+            let rest = lines[i + 1..].join("\n");
+            let reason = rest
+                .lines()
+                .find_map(|x| x.trim().strip_prefix("Reason:"))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            out.push(Block::Done {
+                reason,
+                tickets: tickets_in(&rest),
+            });
+            return out;
+        }
+        if let Some(rest) = t.strip_prefix("Stage:") {
+            flush(&mut prose, &mut out);
+            out.push(Block::Stage(rest.trim().to_string()));
+        } else if let Some((n, of, name)) = area_header(t) {
+            flush(&mut prose, &mut out);
+            out.push(Block::Area { n, of, name });
+        } else if let Some((id, body)) = numbered(t) {
+            flush(&mut prose, &mut out);
+            let (text, assumed) = match body.strip_suffix("(assumed)") {
+                Some(b) => (b.trim_end().to_string(), true),
+                None => (body.to_string(), false),
+            };
+            out.push(Block::Line { id, text, assumed });
+        } else {
+            prose.push(l);
+        }
+        i += 1;
+    }
+    flush(&mut prose, &mut out);
+    out
+}
+
+/// `[12] text` -> (12, "text").
+fn numbered(t: &str) -> Option<(u32, &str)> {
+    let rest = t.strip_prefix('[')?;
+    let (n, body) = rest.split_once(']')?;
+    let id: u32 = n.trim().parse().ok()?;
+    Some((id, body.trim()))
+}
+
+/// `## Area 4 of 11: Name`.
+fn area_header(t: &str) -> Option<(u32, u32, String)> {
+    let t = t.trim_start_matches('#').trim().trim_matches('*').trim();
+    let rest = t.strip_prefix("Area ")?;
+    let (n, rest) = rest.split_once(" of ")?;
+    let (of, name) = rest.split_once(':')?;
+    Some((
+        n.trim().parse().ok()?,
+        of.trim().parse().ok()?,
+        name.trim().trim_matches('*').trim().to_string(),
+    ))
+}
+
+/// The ticket list in the first ```json block of `rest`.
+fn tickets_in(rest: &str) -> Option<Vec<Ticket>> {
+    let start = rest.find("```json")?;
+    let body = &rest[start + 7..];
+    let end = body.find("```")?;
+    let v: Vec<Ticket> = serde_json::from_str(body[..end].trim()).ok()?;
+    (!v.is_empty()).then_some(v)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Shown, not answered.
+    #[default]
+    Open,
+    Confirmed,
+    Changed,
+    YourCall,
+}
+
+/// One numbered spec line. Its number never changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub id: u32,
+    pub area: u32,
+    pub area_name: String,
+    pub text: String,
+    /// The agent filled this line in itself.
+    pub assumed: bool,
+    pub state: State,
+    /// What the person said when they changed it.
+    #[serde(default)]
+    pub answer: String,
+    /// The answer is not yet in a message to the agent.
+    #[serde(default)]
+    pub unsent: bool,
+}
+
+impl Line {
+    /// Settled lines are in the spec as the person's; the rest become "Your call.".
+    pub fn settled(&self) -> bool {
+        matches!(self.state, State::Confirmed | State::Changed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Msg {
+    pub agent: bool,
+    pub text: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Finished {
+    pub reason: String,
+    pub tickets: usize,
+    pub files: Vec<String>,
+    /// Plain words for where the tickets went.
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Plan {
+    pub id: String,
+    pub idea: String,
+    pub created: u64,
+    pub updated: u64,
+    #[serde(default)]
+    pub session: String,
+    pub messages: Vec<Msg>,
+    pub lines: BTreeMap<u32, Line>,
+    /// (n, of, name) of the area the agent spoke of last.
+    #[serde(default)]
+    pub area: Option<(u32, u32, String)>,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub finished: Option<Finished>,
+    #[serde(default)]
+    pub tickets: Vec<Ticket>,
+    #[serde(default)]
+    pub cost: f64,
+}
+
+/// What the header of the page says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub area: Option<(u32, u32)>,
+    pub confirmed: usize,
+    pub lines: usize,
+    pub unsettled_assumed: usize,
+    pub stage: String,
+}
+
+impl Progress {
+    /// "Area 4 of 11 · 62 lines confirmed".
+    pub fn text(&self) -> String {
+        let n = if self.confirmed == 1 { "line" } else { "lines" };
+        match self.area {
+            Some((a, of)) => format!("Area {a} of {of} · {} {n} confirmed", self.confirmed),
+            None => format!("{} {n} confirmed", self.confirmed),
+        }
+    }
+}
+
+/// The stage word the agent gave, in plain words.
+pub fn stage_label(stage: &str) -> &'static str {
+    match stage.trim().to_ascii_lowercase().as_str() {
+        "areas" => "Finding areas",
+        "drafts" => "Drafting",
+        "read-back" | "readback" => "Read-back",
+        "area-check" => "Area check",
+        "assumptions" => "Assumptions",
+        _ => "",
+    }
+}
+
+pub fn plans_dir(ws: &Workspace) -> PathBuf {
+    ws.dir().join("plans")
+}
+
+impl Plan {
+    pub fn new(idea: &str) -> Self {
+        let at = crate::topics::now();
+        Self {
+            id: format!("plan-{at}"),
+            idea: idea.trim().to_string(),
+            created: at,
+            updated: at,
+            ..Self::default()
+        }
+    }
+
+    pub fn path(ws: &Workspace, id: &str) -> PathBuf {
+        plans_dir(ws).join(id).join("plan.json")
+    }
+
+    pub fn save(&self, ws: &Workspace) -> Result<()> {
+        let p = Self::path(ws, &self.id);
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("saving {}", p.display()))
+    }
+
+    pub fn load(ws: &Workspace, id: &str) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(Self::path(ws, id)).ok()?).ok()
+    }
+
+    /// Saved plans, newest first.
+    pub fn all(ws: &Workspace) -> Vec<Self> {
+        let mut v: Vec<Self> = std::fs::read_dir(plans_dir(ws))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Self::load(ws, e.file_name().to_str()?))
+            .collect();
+        v.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+        v
+    }
+
+    pub fn progress(&self) -> Progress {
+        Progress {
+            area: self.area.as_ref().map(|(n, of, _)| (*n, *of)),
+            confirmed: self.lines.values().filter(|l| l.settled()).count(),
+            lines: self.lines.len(),
+            unsettled_assumed: self
+                .lines
+                .values()
+                .filter(|l| l.assumed && !l.settled())
+                .count(),
+            stage: self.stage.clone(),
+        }
+    }
+
+    /// The agent's message: kept, and its lines and area taken into the line store.
+    pub fn agent_said(&mut self, text: &str) -> Vec<Block> {
+        let blocks = parse(text);
+        let mut area = self.area.clone();
+        for b in &blocks {
+            match b {
+                Block::Stage(s) => self.stage = s.clone(),
+                Block::Area { n, of, name } => area = Some((*n, *of, name.clone())),
+                Block::Line { id, text, assumed } => {
+                    let (an, aname) = area
+                        .as_ref()
+                        .map_or((0, String::new()), |(n, _, s)| (*n, s.clone()));
+                    match self.lines.get_mut(id) {
+                        // The same line again keeps what the person said about it.
+                        Some(l) if l.text == *text => {
+                            l.assumed = *assumed;
+                            if an != 0 {
+                                l.area = an;
+                                l.area_name = aname;
+                            }
+                        }
+                        Some(l) => {
+                            l.text = text.clone();
+                            l.assumed = *assumed;
+                            l.state = State::Open;
+                            l.answer.clear();
+                            l.unsent = false;
+                            if an != 0 {
+                                l.area = an;
+                                l.area_name = aname;
+                            }
+                        }
+                        None => {
+                            self.lines.insert(
+                                *id,
+                                Line {
+                                    id: *id,
+                                    area: an,
+                                    area_name: aname,
+                                    text: text.clone(),
+                                    assumed: *assumed,
+                                    state: State::Open,
+                                    answer: String::new(),
+                                    unsent: false,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.area = area;
+        self.messages.push(Msg {
+            agent: true,
+            text: text.to_string(),
+            at: crate::topics::now(),
+        });
+        self.updated = crate::topics::now();
+        blocks
+    }
+
+    /// A click or a typed answer on one line.
+    pub fn answer_line(&mut self, id: u32, state: State, text: &str) -> bool {
+        let Some(l) = self.lines.get_mut(&id) else {
+            return false;
+        };
+        l.state = state;
+        l.answer = if state == State::Changed {
+            text.trim().to_string()
+        } else {
+            String::new()
+        };
+        l.unsent = true;
+        true
+    }
+
+    /// Confirm every open line of the last agent message.
+    pub fn confirm_open_in_last(&mut self) {
+        let ids = self.last_message_lines();
+        for id in ids {
+            if self.lines.get(&id).is_some_and(|l| l.state == State::Open) {
+                self.answer_line(id, State::Confirmed, "");
+            }
+        }
+    }
+
+    /// The numbers of the lines in the last agent message.
+    pub fn last_message_lines(&self) -> Vec<u32> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.agent)
+            .map(|m| {
+                parse(&m.text)
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        Block::Line { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The message to send: the clicked answers as `N: ...` lines, then what was typed. Typed
+    /// `N: ...` lines also set their line's state. Marks every answer as sent.
+    pub fn compose(&mut self, typed: &str) -> String {
+        self.apply_typed(typed);
+        for l in typed.lines() {
+            if let Some((id, _)) = typed_answer(l) {
+                if let Some(l) = self.lines.get_mut(&id) {
+                    l.unsent = false;
+                }
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for l in self.lines.values_mut().filter(|l| l.unsent) {
+            parts.push(match l.state {
+                State::Confirmed => format!("{}: ok", l.id),
+                State::YourCall => format!("{}: your call", l.id),
+                State::Changed => format!("{}: change: {}", l.id, l.answer),
+                State::Open => continue,
+            });
+            l.unsent = false;
+        }
+        let typed = typed.trim();
+        if !typed.is_empty() {
+            parts.push(typed.to_string());
+        }
+        parts.join("\n")
+    }
+
+    /// Take the typed `N: ...` lines into the line states without sending anything yet.
+    pub fn apply_typed(&mut self, typed: &str) {
+        for l in typed.lines() {
+            if let Some((id, rest)) = typed_answer(l) {
+                let (state, text) = interpret(rest);
+                self.answer_line(id, state, &text);
+            }
+        }
+    }
+
+    pub fn has_unsent(&self) -> bool {
+        self.lines
+            .values()
+            .any(|l| l.unsent && l.state != State::Open)
+    }
+
+    /// The person's message, kept.
+    pub fn user_said(&mut self, text: &str) {
+        self.messages.push(Msg {
+            agent: false,
+            text: text.to_string(),
+            at: crate::topics::now(),
+        });
+        self.updated = crate::topics::now();
+    }
+
+    /// The conversation as the prompt of a backend that cannot resume a session.
+    fn history(&self) -> String {
+        self.messages
+            .iter()
+            .map(|m| format!("{}\n{}", if m.agent { "You:" } else { "Person:" }, m.text))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
+/// `4: text` at the start of a line: the line's number and what follows.
+pub fn typed_answer(line: &str) -> Option<(u32, &str)> {
+    let t = line.trim_start().trim_start_matches('[');
+    let (n, rest) = t.split_once(':')?;
+    let n = n.trim().trim_end_matches(']');
+    Some((n.parse().ok()?, rest.trim()))
+}
+
+/// What a typed `N: rest` means: ok and its plain synonyms confirm, "your call" leaves it to
+/// the agent's default, anything else is the person's own wording.
+pub fn interpret(rest: &str) -> (State, String) {
+    let low = rest.trim().trim_end_matches('.').to_ascii_lowercase();
+    match low.as_str() {
+        "ok" | "yes" | "confirm" | "confirmed" | "right" | "correct" | "keep" => {
+            (State::Confirmed, String::new())
+        }
+        "your call" | "your call!" => (State::YourCall, String::new()),
+        _ => {
+            let r = rest
+                .trim()
+                .strip_prefix("change:")
+                .or_else(|| rest.trim().strip_prefix("change"))
+                .map_or(rest.trim(), str::trim);
+            (State::Changed, r.to_string())
+        }
+    }
+}
+
+// ---- the turn ---------------------------------------------------------------------------
+
+/// What one turn gave back.
+pub struct Turn {
+    pub blocks: Vec<Block>,
+    pub error: Option<String>,
+}
+
+/// Send `message` (the first one is the idea) and take in the answer. A DONE without a readable
+/// ticket list gets one repair turn. The plan is saved after each step.
+pub fn turn(
+    ws: &Workspace,
+    plan: &mut Plan,
+    message: &str,
+    model: Option<&str>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Turn> {
+    plan.user_said(message);
+    plan.save(ws)?;
+    let mut text = ask(ws, plan, message, model, on_text)?;
+    let mut blocks = plan.agent_said(&text);
+    plan.save(ws)?;
+    let said_done = |b: &[Block]| b.iter().any(|x| matches!(x, Block::Done { .. }));
+    let has_tickets = |b: &[Block]| {
+        b.iter().any(|x| {
+            matches!(
+                x,
+                Block::Done {
+                    tickets: Some(_),
+                    ..
+                }
+            )
+        })
+    };
+    if said_done(&blocks) && !has_tickets(&blocks) {
+        let repair = templates::text(Some(ws), "plan-repair", &[]);
+        plan.user_said(&repair);
+        text = ask(ws, plan, &repair, model, on_text)?;
+        blocks = plan.agent_said(&text);
+    }
+    let mut error = None;
+    for b in &blocks {
+        if let Block::Done { reason, tickets } = b {
+            match tickets {
+                Some(t) => finish(ws, plan, reason, t.clone())?,
+                None => {
+                    error = Some(templates::message(Some(ws), "plan_no_tickets", &[]));
+                }
+            }
+        }
+    }
+    plan.save(ws)?;
+    Ok(Turn { blocks, error })
+}
+
+fn ask(
+    ws: &Workspace,
+    plan: &mut Plan,
+    message: &str,
+    model: Option<&str>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let setup = crate::setup::Setup::load(ws)?;
+    let backend = setup.backend(None)?;
+    let resume = backend.capabilities().resume && !plan.session.is_empty();
+    let (_, mut req) = setup.chat_session(
+        ws,
+        crate::modes::Kind::Ask,
+        model,
+        resume.then_some(plan.session.as_str()),
+        &[],
+    )?;
+    req.spec.system_prompt = templates::text(Some(ws), "plan-interviewer", &[]);
+    req.spec.tools.clear();
+    // The backend a model of your own brings (a local model on pi) is the one that runs it.
+    let backend = setup.backend(Some(&req.spec.backend)).unwrap_or(backend);
+    let resume = resume && backend.capabilities().resume;
+    let prompt = if resume || plan.messages.len() <= 1 {
+        message.to_string()
+    } else {
+        // The whole conversation but the message just sent, which comes last.
+        let mut past = plan.clone();
+        past.messages.pop();
+        templates::text(
+            Some(ws),
+            "plan-history",
+            &[("history", &past.history()), ("message", message)],
+        )
+    };
+    let out = crate::engine::run_turn(
+        backend.as_ref(),
+        &crate::backend::TurnRequest {
+            spec: req.spec,
+            prompt,
+        },
+        |e| {
+            if let crate::stream::Event::TextDelta { text } = e {
+                on_text(text);
+            }
+        },
+    )?;
+    if let Some(e) = out.error {
+        return Err(anyhow!(e));
+    }
+    if let Some(d) = &out.done {
+        plan.cost += d.cost_usd;
+    }
+    if !out.session_id.is_empty() {
+        plan.session = out.session_id;
+    }
+    let text = if out.last_text.trim().is_empty() {
+        out.text
+    } else {
+        out.last_text
+    };
+    if text.trim().is_empty() {
+        return Err(anyhow!(templates::message(Some(ws), "plan_empty", &[])));
+    }
+    Ok(text)
+}
+
+// ---- the output -------------------------------------------------------------------------
+
+/// "Your call." for a ticket whose every line is still unsettled.
+fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
+    let mut t = t.clone();
+    let known: Vec<&Line> = t.lines.iter().filter_map(|n| plan.lines.get(n)).collect();
+    if !known.is_empty() && known.iter().all(|l| !l.settled()) {
+        t.spec = "Your call.".to_string();
+    }
+    t
+}
+
+/// The spec as a file: the lines by area, the person's wording where they changed it, and
+/// "Your call." where nothing was settled.
+pub fn spec_markdown(plan: &Plan) -> String {
+    let mut s = format!("# Spec\n\n{}\n", plan.idea);
+    let mut area: Option<(u32, String)> = None;
+    for l in plan.lines.values() {
+        if area.as_ref() != Some(&(l.area, l.area_name.clone())) {
+            area = Some((l.area, l.area_name.clone()));
+            s.push_str(&format!(
+                "\n## {}\n\n",
+                if l.area_name.is_empty() {
+                    "Other"
+                } else {
+                    &l.area_name
+                }
+            ));
+        }
+        let body = match l.state {
+            State::Changed => format!("{} (you changed it to: {})", l.text, l.answer),
+            State::Confirmed => l.text.clone(),
+            State::Open | State::YourCall => "Your call.".to_string(),
+        };
+        s.push_str(&format!("{}. {}\n", l.id, body));
+    }
+    s
+}
+
+pub fn tickets_markdown(tickets: &[Ticket]) -> String {
+    let mut s = String::from("# Tickets\n");
+    for t in tickets {
+        s.push_str(&format!(
+            "\n## {} {}\n\n- Acceptance: {}\n- Spec: {}\n- Lines: {}\n- Estimated lines of code: {}\n",
+            t.id,
+            t.title,
+            t.acceptance,
+            t.spec,
+            t.lines.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+            t.est_lines
+        ));
+    }
+    s
+}
+
+/// Save the spec and the tickets in the project, and say where the tickets went.
+fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -> Result<()> {
+    let tickets: Vec<Ticket> = tickets.iter().map(|t| ticket_with_calls(t, plan)).collect();
+    let dir = ws.root.join("plan");
+    std::fs::create_dir_all(&dir)?;
+    let files = [
+        ("spec.md", spec_markdown(plan)),
+        ("tickets.json", serde_json::to_string_pretty(&tickets)?),
+        ("tickets.md", tickets_markdown(&tickets)),
+    ];
+    let mut names = Vec::new();
+    for (n, body) in files {
+        std::fs::write(dir.join(n), body)?;
+        names.push(format!("plan/{n}"));
+    }
+    // Prism keeps no task list of its own: the files are the list.
+    let note = templates::message(Some(ws), "plan_no_task_list", &[]);
+    plan.finished = Some(Finished {
+        reason: reason.to_string(),
+        tickets: tickets.len(),
+        files: names,
+        note,
+    });
+    plan.tickets = tickets;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MSG: &str = "Stage: drafts\n## Area 2 of 9: Tags\nIntro words.\n[5] A tag is `#word`.\n[6] Tags list in the sidebar. (assumed)\nWhich lines are wrong?";
+
+    #[test]
+    fn the_format_is_read_and_prose_is_kept() {
+        let b = parse(MSG);
+        assert_eq!(b[0], Block::Stage("drafts".into()));
+        assert_eq!(
+            b[1],
+            Block::Area {
+                n: 2,
+                of: 9,
+                name: "Tags".into()
+            }
+        );
+        assert_eq!(b[2], Block::Prose("Intro words.".into()));
+        assert_eq!(
+            b[3],
+            Block::Line {
+                id: 5,
+                text: "A tag is `#word`.".into(),
+                assumed: false
+            }
+        );
+        assert!(
+            matches!(&b[4], Block::Line { id: 6, assumed: true, text } if text == "Tags list in the sidebar.")
+        );
+        assert_eq!(b[5], Block::Prose("Which lines are wrong?".into()));
+    }
+
+    #[test]
+    fn a_message_without_the_format_is_plain_text() {
+        let b = parse("Do you want tags?\nQ1. Templates?");
+        assert_eq!(b.len(), 1);
+        assert!(matches!(&b[0], Block::Prose(p) if p.contains("Q1.")));
+    }
+
+    #[test]
+    fn done_carries_the_reason_and_the_tickets() {
+        let b = parse("DONE\nReason: all areas covered\n```json\n[{\"id\":\"T01\",\"title\":\"x\",\"acceptance\":\"a\",\"spec\":\"s\",\"lines\":[5],\"est_lines\":30}]\n```");
+        let Block::Done { reason, tickets } = &b[0] else {
+            panic!()
+        };
+        assert_eq!(reason, "all areas covered");
+        assert_eq!(tickets.as_ref().unwrap()[0].lines, vec![5]);
+        let b = parse("DONE\nReason: x\n```json\nnot json\n```");
+        assert!(matches!(&b[0], Block::Done { tickets: None, .. }));
+    }
+
+    #[test]
+    fn numbers_stay_and_answers_are_kept_unless_the_line_changes() {
+        let mut p = Plan::new("a notes app");
+        p.agent_said(MSG);
+        p.answer_line(5, State::Confirmed, "");
+        p.answer_line(6, State::Changed, "Tags list under Tags");
+        // The read-back says line 5 again, the same; line 6 as the agent now words it.
+        p.agent_said("Stage: read-back\n## Area 2 of 9: Tags\n[5] A tag is `#word`.\n[6] Tags list under Tags in the sidebar.");
+        assert_eq!(p.lines[&5].state, State::Confirmed);
+        assert_eq!(p.lines[&6].state, State::Open);
+        assert_eq!(p.lines.len(), 2);
+        assert_eq!(p.progress().text(), "Area 2 of 9 · 1 line confirmed");
+        assert_eq!(p.progress().unsettled_assumed, 0);
+    }
+
+    #[test]
+    fn clicks_and_typed_answers_make_one_message() {
+        let mut p = Plan::new("x");
+        p.agent_said(MSG);
+        p.answer_line(5, State::Confirmed, "");
+        let m = p.compose("6: the sidebar says Tags\nAlso add pinning.");
+        assert_eq!(m, "5: ok\n6: the sidebar says Tags\nAlso add pinning.");
+        assert_eq!(p.lines[&6].state, State::Changed);
+        assert_eq!(p.lines[&6].answer, "the sidebar says Tags");
+        assert!(!p.has_unsent());
+        assert_eq!(interpret("your call").0, State::YourCall);
+        assert_eq!(interpret("Ok.").0, State::Confirmed);
+    }
+
+    #[test]
+    fn unsettled_lines_are_your_call_in_the_output() {
+        let mut p = Plan::new("a notes app");
+        p.agent_said(MSG);
+        p.answer_line(5, State::Confirmed, "");
+        let md = spec_markdown(&p);
+        assert!(md.contains("5. A tag is `#word`."), "{md}");
+        assert!(md.contains("6. Your call."), "{md}");
+        let t = Ticket {
+            spec: "tags".into(),
+            lines: vec![6],
+            ..Ticket::default()
+        };
+        assert_eq!(ticket_with_calls(&t, &p).spec, "Your call.");
+        let t = Ticket {
+            spec: "tags".into(),
+            lines: vec![5, 6],
+            ..Ticket::default()
+        };
+        assert_eq!(ticket_with_calls(&t, &p).spec, "tags");
+    }
+
+    #[test]
+    fn a_plan_is_saved_and_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let mut p = Plan::new("idea");
+        p.agent_said(MSG);
+        p.save(&ws).unwrap();
+        assert_eq!(Plan::all(&ws).len(), 1);
+        assert_eq!(Plan::load(&ws, &p.id).unwrap(), p);
+    }
+}
