@@ -1041,11 +1041,29 @@ impl App {
                 } else {
                     (Icon::Person, t.error.fg, "Not signed in")
                 };
-                let r = bar_item(ui, ic, if ok { "" } else { "Sign in" }, col, t, false);
+                // F-07: a word with the icon.
+                let r = bar_item(
+                    ui,
+                    ic,
+                    if ok { "Signed in" } else { "Sign in" },
+                    col,
+                    t,
+                    false,
+                );
                 if !ok && r.clicked() {
                     self.sign_in_open = true;
                 }
                 let _ = r.on_hover_text(txt);
+            }
+            // Needs you or working, from every page.
+            if self.runs.pending.is_some() {
+                let r = bar_item(ui, Icon::Person, "Needs you 1", t.error.fg, t, false);
+                if r.clicked() {
+                    self.show_main(Main::Runs);
+                }
+                let _ = r.on_hover_text("A run stopped and waits for your choice");
+            } else if self.chat.is_busy() {
+                bar_item(ui, Icon::Running, "Working", t.running.fg, t, false);
             }
             // Sign-in is per computer: a remote workspace shows the host's state, and asks for
             // nothing here.
