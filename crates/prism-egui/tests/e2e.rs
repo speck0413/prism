@@ -323,6 +323,17 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         toml.contains("[sandbox]") && toml.contains("enabled = false"),
         "{toml}"
     );
+    // R5: Prism's own settings write raises no "changed outside Prism" notice.
+    for _ in 0..16 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        h.run_ok();
+    }
+    assert_eq!(h.state().reload_hint(), None, "own settings change was reported as outside");
+    // A hand edit of prism.toml still does.
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    std::fs::write(&cfg, toml + "\n# edited by hand\n").unwrap();
+    wait_until(&mut h, "outside change", |h| h.state().reload_hint().is_some());
+    assert!(h.state().reload_hint().unwrap().contains(&"config".to_string()));
     // S-01: the helpers Prism needs cannot be removed from the window.
     click(&mut h, "Helpers section");
     wait_until(&mut h, "helpers", |h| {
@@ -1204,4 +1215,31 @@ fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
     // The palette runs what is chosen, and the tab follows the page.
     click(&mut h, "Run command Settings: Options");
     wait_until(&mut h, "options", |h| has(h, "Reduce motion"));
+}
+
+const LOCAL: &str = "\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen4-35b\"\ncontext_window = 131072\n";
+
+#[test]
+fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
+    // R3 and R4: signed out on Claude, the red banner shows; on a local model it does not, and the
+    // chat names the model that answers.
+    let env = Env::new();
+    env.init_workspace();
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    let claude_toml = std::fs::read_to_string(&cfg).unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "sign-in", |h| has(h, "Not now"));
+    click(&mut h, "Not now");
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    wait_until(&mut h, "banner", |h| has(h, "Claude needs you to sign in"));
+    assert!(has(&h, "Ask Claude about this project"));
+    drop(h);
+    // The same folder with a local model answering: nothing to sign in to.
+    let text = claude_toml.lines().filter(|l| !l.trim_start().starts_with("model =")).collect::<Vec<_>>().join("\n");
+    std::fs::write(&cfg, format!("model = \"qwen4\"\n{text}{LOCAL}")).unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main (local)", |h| h.state().stage_name() == "main");
+    wait_until(&mut h, "named", |h| has(h, "Ask Qwen about this project"));
+    assert!(!has(&h, "Claude needs you to sign in"));
+    assert!(!has(&h, "Ask Claude about this project"));
 }
