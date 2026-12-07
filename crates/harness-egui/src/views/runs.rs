@@ -628,8 +628,11 @@ impl App {
                         };
                         let mut child =
                             ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+                        // Not selectable: a selectable label takes the click, and a click on
+                        // the row's text must open the row like a click on its empty parts.
                         child.add(
                             egui::Label::new(RichText::new(text).text_style(theme::dense()))
+                                .selectable(false)
                                 .truncate(),
                         );
                         x += w;
@@ -721,10 +724,10 @@ fn row_details(
             if !r.permission_denials.is_empty() {
                 line(
                     ui,
-                    format!(
-                        "{} things it was not allowed to do",
-                        r.permission_denials.len()
-                    ),
+                    match r.permission_denials.len() {
+                        1 => "1 thing it was not allowed to do".to_string(),
+                        n => format!("{n} things it was not allowed to do"),
+                    },
                 );
             }
             if show_models {

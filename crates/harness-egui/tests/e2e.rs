@@ -132,6 +132,28 @@ fn runs_lists_dispatches_and_totals() {
 }
 
 #[test]
+fn a_click_on_the_words_of_a_run_row_opens_its_details() {
+    // Found by the demo video: the row's text took the click (selectable labels), so only a
+    // click on the row's empty parts opened it. This clicks on the words themselves.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    std::fs::create_dir_all(env.ws_root().join(".harness/runs")).unwrap();
+    std::fs::write(
+        env.ws_root().join(".harness/runs/dispatches.jsonl"),
+        dispatch_line("claude-haiku-9-1", 0.10, None),
+    )
+    .unwrap();
+    click(&mut h, "Runs");
+    wait_until(&mut h, "row", |h| has(h, "Chat answer"));
+    assert!(!has(&h, "It answered without using a tool."));
+    h.get_by_label("Chat answer").click();
+    h.run_ok();
+    wait_until(&mut h, "details", |h| {
+        has(h, "It answered without using a tool.")
+    });
+}
+
+#[test]
 fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     let env = Env::new();
     let mut h = open_main(&env);
