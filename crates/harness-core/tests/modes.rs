@@ -149,7 +149,7 @@ fn mcp_names(path: &str) -> Vec<String> {
 }
 
 #[test]
-fn an_ask_call_has_no_tools_no_subagents_and_does_not_inline_the_rules() {
+fn an_ask_call_has_read_only_tools_no_subagents_and_does_not_inline_the_rules() {
     let env = Env::new();
     let setup = Setup::load(&env.ws).unwrap();
     let (profile, req) = setup
@@ -177,7 +177,7 @@ fn an_ask_call_has_no_tools_no_subagents_and_does_not_inline_the_rules() {
         "{allow:?}"
     );
     assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
-    assert_eq!(profile.tools, Vec::<String>::new());
+    assert_eq!(profile.tools, ["Read", "Grep", "Glob"]);
     assert_eq!(profile.kind, Kind::Ask);
 }
 
