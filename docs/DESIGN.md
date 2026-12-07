@@ -827,8 +827,30 @@ an existing one, or a new one.
 - Commands: `/topics` (list, with links; `/topics N` goes to topic N), `/topic` (the selector),
   `/new-topic [label]`, `/import-topic [other|<chat>]`, `/back` (resume the parent's session). A
   switch ends the live session and resumes or starts another; the old one stays resumable. The
-  topic-surgery commands (rename, move, remove, split, merge) were removed (owner, 2026-12-07; the
-  council found nothing asked for them); typed, they answer with one plain line.
+  old topic-surgery commands (`/rename-topic`, `/move-topic`, ...) answer with one plain line; the
+  edits below replace them.
+- *Edits* (owner, 2026-12-07: topics as a tree in the sidebar, right-click menus, message
+  selection; `harness-core/src/topic_edit.rs`). A backend session cannot be edited, so every edit
+  works on the harness's own files. A message is one turn (what the person wrote and its answer).
+  Moving messages leaves a one-line note in the source file ("3 messages moved to Chat / Topic";
+  delete: "3 messages deleted", the text gone from the file) and appends them to the target after
+  a "moved here from" note. The target topic gets `moved_in`, so the access line names its own
+  file: its session finds them by search, never by replay. Briefs are written again after every
+  edit (the `[topics] brief` command or keywords). Merge A into B moves all of A to B and removes
+  A (links, parent and imports follow to B). Move to chat makes a new topic there with the same
+  name and a fresh session. Extract makes a new chat with only that topic (no imports, so the
+  wall between chats holds). A chat whose last topic left keeps one empty topic and drops out of
+  the list. Edits wait while an answer runs. Window: an arrow per chat lists its topics (open
+  state kept per folder in the settings file; closed by default except the chat on screen); a
+  topic click opens the chat on that topic, chosen; right-click menus on chats (Rename, New topic,
+  Import topic from another chat…, Delete chat) and topics (Rename, Merge into…, Move to chat…,
+  Extract to new chat, Delete topic) open their pickers and confirmations inline; Select (or
+  "Select from here") puts checkboxes on the topic's messages with a bar: Move to topic…, Move to
+  chat…, New topic from these, New chat from these, Delete. Commands for every front end:
+  `/topic:rename|merge|move|extract|delete`, `/msg:list|move|delete` (deletes ask first).
+  Terminal app: Ctrl+L lists the chats as a tree (→ ← open and close, Enter opens). Known edge:
+  a source session that already read a moved message still remembers it, and an answer that
+  built on a moved message stays where it was unless it is moved too.
 - *Selector:* `/topic` shows Auto first (the router decides, the default) and then every topic with
   its brief; `/topic N` sends every message against topic N until `/topic auto`. Every message shows
   `[topic: ...]` (with `, chosen` when pinned). `Topics::selector()` and `Topics::pin()` are the API a

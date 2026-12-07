@@ -51,6 +51,32 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
 - The classifier: rules, plus one cheap Haiku call (about $0.0002) only when the rules are unsure
   and the chat is big; `[topics] judge = "off"` turns it off.
 
+## Topics in the sidebar
+- Each chat in the sidebar has an arrow: click it to list the chat's topics under it (name and
+  message count; the topic you are on is highlighted). The chat on screen starts open, others
+  closed; what you open stays open for this folder.
+- Click a topic to open the chat on that topic: its own conversation, and the next message
+  resumes its session (the topic is chosen, as if picked in the Topic dropdown). Click the chat
+  itself to open it on Auto, as before.
+- Right-click a chat: Rename, New topic, Import topic from another chat…, Delete chat.
+  Right-click a topic: Rename, Merge into…, Move to chat…, Extract to new chat, Delete topic.
+  Names, pickers and "Delete?" open in place under the row (Enter saves a name, Esc or Cancel
+  backs out); nothing blocks the window.
+- Selecting messages: **Select** (next to the Topic dropdown), or right-click a message and
+  "Select from here". Tick messages (Shift+click ticks a range); a bar offers Move to topic…,
+  Move to chat…, New topic from these, New chat from these, Delete (asks first). Esc ends.
+- What a move does: Claude's own session history cannot be edited, so moves work on harness's
+  topic files. The messages leave a one-line note ("2 messages moved to ...") and arrive after a
+  "moved here from ..." note; the topic that got them tells its agent where they are (it finds
+  them by search; they are not replayed). Briefs are written again. Extract makes a new chat that
+  sees only that topic. A session that already read a message still remembers it.
+- Edits wait while an answer is running.
+- Terminal app: Ctrl+L in Chat lists the chats as a tree (→ ← open and close, Enter opens a chat
+  or topic, Esc closes). The edits are commands: `/topic:rename`, `/topic:merge 2 into 1`,
+  `/topic:move [N] to <chat name>`, `/topic:extract [N]`, `/topic:delete [N]` (asks first),
+  `/msg:list`, `/msg:move 2-3 to 1` (or `to new <name>`, `to newchat <name>`, `to chat <name>`),
+  `/msg:delete <which>` (asks first). They work in the window and `harness chat` too.
+
 ## Runs
 - Window: Runs > "Start a run": what it should do, an optional check command, Enter. A yellow line
   shows its progress; then Done or Needs you, with the cost. Terminal app: `n` on Runs (Tab to the
@@ -73,8 +99,9 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
 - Built and tested on Linux, and on Windows for the unit and CLI tests; macOS paths and the
   `sandbox-exec` sandbox are untried here.
 - Clock times are this machine's on Linux and macOS; on Windows they are still UTC.
-- Not benchmarked: whether topics beat one long thread. The topic-surgery commands (rename, move,
-  split, merge, remove) were removed and answer with one line.
+- Not benchmarked: whether topics beat one long thread. The old topic-surgery commands
+  (`/rename-topic`, `/move-topic`, ...) answer with one line; the sidebar and `/topic:*`, `/msg:*`
+  replace them.
 - The wall between chats needs `[sandbox] enabled = true`; with it off only the Read tool is stopped.
 - With no desktop folder dialog (no xdg portal), "Open folder…" asks for the path in a box;
   "Type a folder path…" in the Open folder menu does the same. On Linux with no session bus at all
