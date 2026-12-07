@@ -103,6 +103,8 @@ pub struct ChatState {
     shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
     last_event: Option<std::time::Instant>,
+    /// The topic card's own state (which line is chosen, the new name, what to bring).
+    card: Option<harness_core::topics::CardForm>,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
@@ -982,13 +984,270 @@ impl App {
             });
     }
 
-    /// The topic selector (Auto first, then each topic) and, while an offer waits, its buttons.
+    /// Apply the card's answer.
+    fn card_choose(&mut self, c: harness_core::topics::CardChoice) {
+        self.chat.card = None;
+        if let Some(r) = self.chat.topics.as_mut().and_then(|t| t.choose(c)) {
+            self.topics_apply(r);
+        }
+    }
+
+    /// The topic card: a small framed multiple choice above the message box while an offer
+    /// waits. Numbers or arrows pick a line, Space ticks, Enter goes on, Esc keeps it here; the
+    /// keys are the card's only while the message box is empty (typing is never blocked, and a
+    /// new message keeps the waiting one in the current topic).
+    fn topic_card(&mut self, ui: &mut Ui) {
+        use harness_core::topics::{CardChoice, CardForm, CardRow};
+        let Some(card) = self.chat.topics.as_ref().and_then(|t| t.card()) else {
+            self.chat.card = None;
+            return;
+        };
+        let t = *theme::current(ui.ctx());
+        let key = format!("{}|{}", card.why, card.suggested);
+        if self.chat.card.as_ref().is_none_or(|c| c.key != key) {
+            self.chat.card = Some(CardForm::new(&card));
+        }
+        let name_id = egui::Id::new("topic_card_name");
+        let name_focus = ui.memory(|m| m.has_focus(name_id));
+        let mut go: Option<CardChoice> = None;
+        {
+            let ui_state = self.chat.card.as_mut().unwrap();
+            let rows = ui_state.rows(&card);
+            ui_state.sel = ui_state.sel.min(rows.len() - 1);
+            if self.chat.input.trim().is_empty() && !name_focus {
+                let numbered: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !matches!(r, CardRow::Bring(..) | CardRow::BringAll))
+                    .map(|(i, _)| i)
+                    .collect();
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        ui_state.sel = (ui_state.sel + 1).min(rows.len() - 1);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        ui_state.sel = ui_state.sel.saturating_sub(1);
+                    }
+                    let digits = [
+                        egui::Key::Num1,
+                        egui::Key::Num2,
+                        egui::Key::Num3,
+                        egui::Key::Num4,
+                        egui::Key::Num5,
+                    ];
+                    for (n, k) in digits.iter().enumerate() {
+                        if i.consume_key(egui::Modifiers::NONE, *k) {
+                            if let Some(at) = numbered.get(n) {
+                                ui_state.sel = *at;
+                            }
+                        }
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+                        match &rows[ui_state.sel] {
+                            CardRow::Bring(id, ..) => {
+                                if !ui_state.bring.remove(id) {
+                                    ui_state.bring.insert(id.clone());
+                                }
+                            }
+                            CardRow::BringAll => {
+                                if ui_state.bring.len() == card.topics.len() {
+                                    ui_state.bring.clear();
+                                } else {
+                                    ui_state.bring =
+                                        card.topics.iter().map(|t| t.id.clone()).collect();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                        go = Some(CardChoice::Keep);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                        go = ui_state.choice(&rows[ui_state.sel]);
+                    }
+                });
+                // The input must not see the digits or the space just taken.
+                ui.input_mut(|i| {
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Text(t) if t == " " || (t.len() == 1 && t.chars().all(|c| ('1'..='5').contains(&c))))
+                    })
+                });
+            }
+        }
+        let ui_state = self.chat.card.as_mut().unwrap();
+        let rows = ui_state.rows(&card);
+        let resp = egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(egui::Stroke::new(1.0, t.border_strong))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(&card.why).text_style(theme::label()));
+                let mut n = 0;
+                for (i, row) in rows.iter().enumerate() {
+                    let on = ui_state.sel == i;
+                    let numbered = !matches!(row, CardRow::Bring(..) | CardRow::BringAll);
+                    if numbered {
+                        n += 1;
+                    }
+                    let r = match row {
+                        CardRow::Keep => ui.selectable_label(
+                            on,
+                            format!("{n}. Keep it in \"{}\"", card.current),
+                        ),
+                        CardRow::Move(_, label) => ui.selectable_label(
+                            on,
+                            format!("{n}. Move it to \"{label}\""),
+                        ),
+                        CardRow::New => {
+                            ui.horizontal(|ui| {
+                                let r = ui.selectable_label(
+                                    on,
+                                    format!("{n}. Start a new topic:"),
+                                );
+                                let f = ui.add(
+                                    egui::TextEdit::singleline(&mut ui_state.name)
+                                        .id(name_id)
+                                        .desired_width(260.0)
+                                        .hint_text("Topic name"),
+                                );
+                                accessible_name(ui.ctx(), &f, "New topic name");
+                                if f.gained_focus() || f.changed() {
+                                    ui_state.sel = i;
+                                }
+                                if f.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    go = ui_state.choice(&CardRow::New);
+                                }
+                                r
+                            })
+                            .inner
+                        }
+                        CardRow::BringAll => {
+                            let all = ui_state.bring.len() == card.topics.len();
+                            let mut v = all;
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    let r = ui.checkbox(&mut v, "Bring along (with the new topic): all / none");
+                                    if on {
+                                        ui.label(RichText::new("(Space ticks)").size(12.0).color(t.accent_fg));
+                                    }
+                                    r
+                                })
+                                .inner;
+                            if r.changed() {
+                                if v {
+                                    ui_state.bring =
+                                        card.topics.iter().map(|t| t.id.clone()).collect();
+                                } else {
+                                    ui_state.bring.clear();
+                                }
+                                ui_state.sel = i;
+                            }
+                            r
+                        }
+                        CardRow::Bring(id, label, brief) => {
+                            let mut v = ui_state.bring.contains(id);
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(40.0);
+                                    let r = ui.checkbox(&mut v, label.as_str());
+                                    if !brief.is_empty() {
+                                        ui.label(
+                                            RichText::new(crate::fmt::clip(brief, 70))
+                                                .size(12.0)
+                                                .color(t.text_secondary),
+                                        );
+                                    }
+                                    if on {
+                                        ui.label(RichText::new("(Space ticks)").size(12.0).color(t.accent_fg));
+                                    }
+                                    r
+                                })
+                                .inner;
+                            if r.changed() {
+                                if v {
+                                    ui_state.bring.insert(id.clone());
+                                } else {
+                                    ui_state.bring.remove(id);
+                                }
+                                ui_state.sel = i;
+                            }
+                            r
+                        }
+                        CardRow::Other => {
+                            ui.horizontal(|ui| {
+                                let r = ui.selectable_label(on, format!("{n}. Other topic:"));
+                                let shown = ui_state
+                                    .other
+                                    .as_ref()
+                                    .and_then(|id| card.topics.iter().find(|t| &t.id == id))
+                                    .map_or("Choose…".to_string(), |t| t.label.clone());
+                                let cb = egui::ComboBox::from_id_salt("topic_card_other")
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        for o in CardForm::others(&card) {
+                                            let is = ui_state.other.as_deref() == Some(&o.id);
+                                            let r = ui.selectable_label(is, &o.label);
+                                            accessible_name(
+                                                ui.ctx(),
+                                                &r,
+                                                &format!("Pick topic {}", o.label),
+                                            );
+                                            if r.clicked() {
+                                                ui_state.other = Some(o.id.clone());
+                                                ui_state.sel = i;
+                                            }
+                                        }
+                                    });
+                                accessible_name(ui.ctx(), &cb.response, "Other topic");
+                                r
+                            })
+                            .inner
+                        }
+                    };
+                    if r.clicked() {
+                        ui_state.sel = i;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ok = ui_state.choice(&rows[ui_state.sel.min(rows.len() - 1)]);
+                    if primary_button_enabled(ui, "Go on", ok.is_some()).clicked() {
+                        go = ok;
+                    }
+                    if quiet_button(ui, "Keep it here").clicked() {
+                        go = Some(CardChoice::Keep);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "1-{} or the arrow keys choose · Space ticks · Enter goes on · Esc keeps it here",
+                            rows.iter()
+                                .filter(|r| !matches!(r, CardRow::Bring(..) | CardRow::BringAll))
+                                .count()
+                        ))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                    );
+                });
+                ui.label(RichText::new(&card.hint).size(12.0).color(t.text_secondary));
+            });
+        accessible_name(ui.ctx(), &resp.response, "Topic card");
+        if let Some(c) = go {
+            self.card_choose(c);
+        }
+    }
+
+    /// The topic selector (Auto first, then each topic).
     fn topic_bar(&mut self, ui: &mut Ui) {
         let Some(t) = self.chat.topics.as_ref() else {
             return;
         };
         let rows = t.selector();
-        let choices = t.offer_choices();
+        let choices = t.offer_choices().filter(|_| t.card().is_none());
         let now = t.index.current().label.clone();
         let mut line: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
@@ -1050,6 +1309,7 @@ impl App {
 
     fn chat_input(&mut self, ui: &mut Ui, class: Width) {
         let t = *theme::current(ui.ctx());
+        self.topic_card(ui);
         self.topic_bar(ui);
         if !self.chat.forced.is_empty() {
             let names: Vec<&str> = self.chat.forced.iter().map(|(n, _)| n.as_str()).collect();

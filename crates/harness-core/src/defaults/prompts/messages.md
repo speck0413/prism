@@ -61,6 +61,10 @@ run_tests_changed: The agent changed tests that existed before the run ({{files}
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+topic_card_why: This looks like a different subject from "{{label}}".
+topic_card_why_match: This looks like your earlier topic "{{label}}".
+topic_card_hint: Keeping it carries {{tokens}}k of context (about ${{carry}}); a new topic starts at about ${{fresh}}.
+topic_card_hint_move: Moving resumes "{{label}}" (about ${{carry}}); a new topic starts at about ${{fresh}}.
 topic_cache_warm: cache warm
 topic_cache_cold: cache cold
 topic_widened: Carrying on. The topic is now "{{label}}".

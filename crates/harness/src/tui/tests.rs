@@ -854,36 +854,71 @@ fn the_message_line_shows_the_topic_and_the_selector_lists_auto_first() {
     t.shot("chat-topic-selector");
 }
 
-#[test]
-fn a_big_chat_offers_a_new_topic_and_enter_alone_answers() {
+/// A big chat about TVs, then another subject: the topic card waits.
+fn card_t() -> T {
     let mut t = T::new();
     std::fs::write(t.path("t/tokens"), "50000").unwrap();
     send(&mut t, "let us research TVs");
     t.wait_frame("echo let us research TVs");
+    t.wait("the first turn's end", |a| !a.chat_busy());
     send(&mut t, "which audio mixer works with surround sound");
-    t.wait_frame("Enter = carry on | n = new topic");
-    t.wait_frame("Enter = suggested");
-    // n then Enter: a new topic, linked to the first, with its own session.
-    send(&mut t, "n");
-    t.wait_frame("New topic \"which audio mixer works with surround\"");
-    // A plain chat turn has no reading tool: the agent is told the topics cannot be opened.
-    t.wait_frame("Topics of this chat");
+    t.wait_frame("This looks like a different subject from \"let us research TVs\"");
+    t
+}
+
+#[test]
+fn the_topic_card_is_numbered_and_esc_keeps_the_message_here() {
+    let mut t = card_t();
+    let frame = t.assert_frame("› 1. Keep it in \"let us research TVs\"");
+    assert!(
+        frame.contains("2. Start a new topic: [which audio mixer works with surround]"),
+        "{frame}"
+    );
+    assert!(frame.contains("[x] let us research TVs"), "{frame}");
+    t.shot("chat-topic-card");
+    t.key(KeyCode::Esc);
+    t.wait_frame("echo which audio mixer works with surround sound");
+    t.assert_not_frame("This looks like");
+    assert_eq!(
+        std::fs::read_to_string(t.path("t/starts")).unwrap().trim(),
+        "1"
+    );
+}
+
+#[test]
+fn the_topic_card_names_a_new_topic_and_then_moves_back() {
+    let mut t = card_t();
+    // 2 = new topic; Right types its name; Enter starts it, bringing the ticked topic.
+    t.key(KeyCode::Char('2'));
+    t.key(KeyCode::Right);
+    for _ in 0..8 {
+        t.key(KeyCode::Backspace);
+    }
+    t.type_text("gear");
+    t.key(KeyCode::Enter);
+    t.wait_frame("New topic \"which audio mixer works with gear\"");
+    t.wait_frame("Brought along from earlier topics");
+    t.wait("the turn's end", |a| !a.chat_busy());
+    // About the TVs again: the card suggests moving there; Enter takes it.
     send(&mut t, "I bought TV X");
-    t.wait_frame("This looks like \"let us research TVs\"");
-    // Enter on an empty line takes the suggestion: back to the first topic's session.
+    t.wait_frame("This looks like your earlier topic \"let us research TVs\"");
+    t.assert_frame("› 2. Move it to \"let us research TVs\"");
     t.key(KeyCode::Enter);
     t.wait_frame("Now on \"let us research TVs\"");
-    // The reply echoes the message after the topics line (the topics changed for this session).
-    t.wait_frame("\n  I bought TV X");
     let args = std::fs::read_to_string(t.path("t/argv.live.3")).unwrap();
     assert!(args.contains("--resume\0live-1"), "{args:?}");
-    let idx = std::fs::read_dir(t.ws.dir().join("chats"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    let json = std::fs::read_to_string(idx.path().join("index.json")).unwrap();
-    assert!(json.contains("\"current\": \"t1\""), "{json}");
+}
+
+#[test]
+fn a_message_typed_while_the_card_waits_keeps_the_first_here() {
+    let mut t = card_t();
+    // Typing goes to the message line (letters are never the card's keys).
+    t.type_text("and soundbars too");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo and soundbars too");
+    t.assert_not_frame("This looks like");
+    let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(log.contains("recv:which audio mixer"), "{log}");
 }
 
 #[test]

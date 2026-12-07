@@ -1083,6 +1083,11 @@ impl App {
         self.chat.input_text()
     }
 
+    /// A chat turn is running (tests wait for its end).
+    pub fn chat_busy(&self) -> bool {
+        self.chat.is_busy()
+    }
+
     /// The items the "changed outside Harness" banner is about, when it shows (tests read it).
     pub fn reload_hint(&self) -> Option<Vec<String>> {
         self.chat.reload_hint.clone()

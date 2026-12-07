@@ -311,8 +311,8 @@ fn send_msg(h: &mut egui_kittest::Harness<'static, harness_egui::App>, text: &st
     click(h, "Send");
 }
 
-#[test]
-fn the_topic_selector_shows_the_topic_and_the_offer_has_buttons() {
+/// A big chat about TVs, then a message on another subject: the topic card waits.
+fn card_env() -> (Env, egui_kittest::Harness<'static, harness_egui::App>) {
     let env = Env::new();
     let mut h = open_main(&env);
     std::fs::write(env.path("t/tokens"), "50000").unwrap();
@@ -322,22 +322,87 @@ fn the_topic_selector_shows_the_topic_and_the_offer_has_buttons() {
             .is_some()
     });
     wait_until(&mut h, "selector", |h| has(h, "Topic selector"));
-    shot(&mut h, "30-chat-topic-selector");
-
-    // A different subject in a big chat: the offer is buttons; "New topic" starts a second session.
+    wait_until(&mut h, "the first turn's end", |h| !h.state().chat_busy());
     send_msg(&mut h, "which audio mixer works with surround sound");
-    wait_until(&mut h, "offer", |h| has(h, "New topic"));
-    shot(&mut h, "31-chat-topic-offer");
-    click(&mut h, "New topic");
+    wait_until(&mut h, "card", |h| {
+        h.query_by_label_contains("This looks like a different subject from")
+            .is_some()
+    });
+    (env, h)
+}
+
+#[test]
+fn the_topic_card_starts_a_named_topic_and_brings_the_ticked_ones() {
+    let (env, mut h) = card_env();
+    assert!(h
+        .query_by_label_contains("1. Keep it in \"let us research TVs\"")
+        .is_some());
+    assert!(h.query_by_label_contains("2. Start a new topic:").is_some());
+    shot(&mut h, "31-chat-topic-card");
+    // A name of one's own; the related topic is ticked already.
+    click(&mut h, "New topic name");
+    h.key_press(egui::Key::End);
+    h.run_ok();
+    type_into_focused(&mut h, " gear");
+    click(&mut h, "Go on");
     wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
     wait_until(&mut h, "reply", |h| {
-        h.query_by_label_contains("Topics of this chat").is_some()
+        h.query_by_label_contains("Brought along from earlier topics")
+            .is_some()
     });
+    assert!(h
+        .query_by_label_contains("New topic \"which audio mixer works with surround gear\"")
+        .is_some());
+}
 
-    // About the first topic again: the suggestion goes back to its session.
+#[test]
+fn enter_on_the_topic_card_keeps_the_message_and_esc_does_too() {
+    let (env, mut h) = card_env();
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "kept", |h| {
+        h.query_by_label_contains("echo which audio mixer")
+            .is_some()
+    });
+    assert_eq!(env.t("starts").trim(), "1", "same session");
+    assert!(!has(&h, "Topic card"));
+}
+
+#[test]
+fn a_new_message_while_the_card_waits_keeps_the_first_in_this_topic() {
+    let (env, mut h) = card_env();
+    send_msg(&mut h, "and a soundbar");
+    wait_until(&mut h, "both sent", |_h| {
+        let log = env.t("order.log");
+        log.contains("recv:which audio mixer") && log.contains("and a soundbar")
+    });
+    assert_eq!(env.t("starts").trim(), "1");
+}
+
+#[test]
+fn the_topic_card_moves_a_message_to_the_topic_it_matches() {
+    let (env, mut h) = card_env();
+    // Keyboard: 2 is the new topic, Enter goes on.
+    h.key_press(egui::Key::Num2);
+    h.run_ok();
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
+    wait_until(&mut h, "its turn's end", |h| {
+        h.query_by_label_contains("Topics of this chat").is_some() && !h.state().chat_busy()
+    });
     send_msg(&mut h, "I bought TV X");
-    wait_until(&mut h, "route offer", |h| has(h, "Go to that topic"));
-    click(&mut h, "Go to that topic");
+    wait_until(&mut h, "move card", |h| {
+        h.query_by_label_contains("This looks like your earlier topic \"let us research TVs\"")
+            .is_some()
+    });
+    assert!(h
+        .query_by_label_contains("2. Move it to \"let us research TVs\"")
+        .is_some());
+    shot(&mut h, "32-chat-topic-card-move");
+    // Moving is the suggestion: Enter takes it.
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
     wait_until(&mut h, "third start resumes the first", |_h| {
         env.t("starts").trim() == "3" && env.t("argv.live.3").contains("--resume\0live-1")
     });
@@ -458,4 +523,27 @@ fn the_models_page_opens_after_model_choices_are_turned_on() {
         "the app's own setting is not a change made outside: {:?}",
         h.state().reload_hint()
     );
+}
+
+#[test]
+fn other_topic_on_the_card_sends_the_message_to_any_topic() {
+    let (env, mut h) = card_env();
+    h.key_press(egui::Key::Num2);
+    h.run_ok();
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
+    send_msg(&mut h, "/new-topic cooking");
+    send_msg(&mut h, "pasta recipe");
+    wait_until(&mut h, "third session", |_h| env.t("starts").trim() == "3");
+    wait_until(&mut h, "its turn's end", |h| !h.state().chat_busy());
+    send_msg(&mut h, "I bought TV X");
+    wait_until(&mut h, "move card", |h| has(h, "Other topic"));
+    click(&mut h, "Other topic");
+    click(&mut h, "Pick topic which audio mixer works with surround");
+    shot(&mut h, "33-chat-topic-card-other");
+    click(&mut h, "Go on");
+    wait_until(&mut h, "resumes the mixer topic", |_h| {
+        env.t("starts").trim() == "4" && env.t("argv.live.4").contains("--resume\0live-2")
+    });
 }

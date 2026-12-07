@@ -663,6 +663,176 @@ pub struct Reply {
     pub shown: Option<String>,
     /// The live session must restart (resuming) so its sandbox sees the new set of readable chats.
     pub restart: bool,
+    /// The offer as one line of text, for a front end without a card (`harness chat`); a window
+    /// shows [`Topics::card`] instead.
+    pub ask: Option<String>,
+}
+
+/// The offer as a small multiple-choice card: what the windows show while a message waits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    /// One plain line of why ("This looks like a different subject from ...").
+    pub why: String,
+    /// The current topic's label.
+    pub current: String,
+    /// The existing topic the message seems to belong to: `(id, label)`.
+    pub matched: Option<(String, String)>,
+    /// A name for a new topic, from the message.
+    pub suggested: String,
+    /// This chat's topics a new one can bring along, related ones ticked; also the "Other
+    /// topic..." list.
+    pub topics: Vec<CardTopic>,
+    /// The cost difference, as a small hint.
+    pub hint: String,
+    /// The suggestion Enter takes: move to `matched` when there is one, else keep.
+    pub default_move: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardTopic {
+    pub id: String,
+    pub label: String,
+    pub brief: String,
+    pub related: bool,
+}
+
+/// What the person picked on the card.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardChoice {
+    /// Keep the message in the current topic.
+    Keep,
+    /// Send it to this existing topic (by id).
+    Move(String),
+    /// Start a topic with this name, bringing these topics' briefs along (ids).
+    New { name: String, bring: Vec<String> },
+}
+
+/// The card as a form: which line is chosen, the new name, what to bring. Front ends keep one
+/// while the card waits and draw [`CardForm::rows`].
+#[derive(Debug, Clone)]
+pub struct CardForm {
+    /// Which card this is (a new offer starts afresh).
+    pub key: String,
+    pub sel: usize,
+    pub name: String,
+    pub bring: std::collections::BTreeSet<String>,
+    /// The "Other topic..." pick (a topic id).
+    pub other: Option<String>,
+}
+
+/// One line of the card, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardRow {
+    Keep,
+    Move(String, String),
+    New,
+    BringAll,
+    Bring(String, String, String),
+    Other,
+}
+
+impl CardForm {
+    pub fn new(c: &Card) -> Self {
+        Self {
+            key: format!("{}|{}", c.why, c.suggested),
+            sel: if c.default_move { 1 } else { 0 },
+            name: c.suggested.clone(),
+            bring: c
+                .topics
+                .iter()
+                .filter(|t| t.related)
+                .map(|t| t.id.clone())
+                .collect(),
+            other: None,
+        }
+    }
+
+    /// The lines: keep, move (when a topic matched), new with its bring-along checklist, other
+    /// topic.
+    pub fn rows(&self, c: &Card) -> Vec<CardRow> {
+        let mut v = vec![CardRow::Keep];
+        if let Some((id, label)) = &c.matched {
+            v.push(CardRow::Move(id.clone(), label.clone()));
+        }
+        v.push(CardRow::New);
+        // The checklist goes with the new topic: ticking a line chooses it.
+        if !c.topics.is_empty() {
+            v.push(CardRow::BringAll);
+            for t in &c.topics {
+                v.push(CardRow::Bring(
+                    t.id.clone(),
+                    t.label.clone(),
+                    t.brief.clone(),
+                ));
+            }
+        }
+        if Self::others(c).next().is_some() {
+            v.push(CardRow::Other);
+        }
+        v
+    }
+
+    /// Topics "Other topic..." offers: not the current one, not the matched one.
+    pub fn others(c: &Card) -> impl Iterator<Item = &CardTopic> {
+        c.topics.iter().filter(move |t| {
+            t.label != c.current && c.matched.as_ref().is_none_or(|(id, _)| *id != t.id)
+        })
+    }
+
+    /// The choice the chosen line means.
+    pub fn choice(&self, row: &CardRow) -> Option<CardChoice> {
+        Some(match row {
+            CardRow::Keep => CardChoice::Keep,
+            CardRow::Move(id, _) => CardChoice::Move(id.clone()),
+            CardRow::New | CardRow::BringAll | CardRow::Bring(..) => CardChoice::New {
+                name: self.name.trim().to_string(),
+                bring: self.bring.iter().cloned().collect(),
+            },
+            CardRow::Other => CardChoice::Move(self.other.clone()?),
+        })
+    }
+}
+
+impl CardForm {
+    /// The card's key: a new offer starts a new form.
+    pub fn key_of(c: &Card) -> String {
+        format!("{}|{}", c.why, c.suggested)
+    }
+
+    /// Row positions of the numbered lines (keep, move, new, other), in order.
+    pub fn numbered(rows: &[CardRow]) -> Vec<usize> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| !matches!(r, CardRow::Bring(..) | CardRow::BringAll))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Space on the chosen line: tick a topic, or all / none.
+    pub fn toggle(&mut self, c: &Card) {
+        let rows = self.rows(c);
+        match rows.get(self.sel) {
+            Some(CardRow::Bring(id, ..)) => {
+                if !self.bring.remove(id) {
+                    self.bring.insert(id.clone());
+                }
+            }
+            Some(CardRow::BringAll) => {
+                if self.bring.len() == c.topics.len() {
+                    self.bring.clear();
+                } else {
+                    self.bring = c.topics.iter().map(|t| t.id.clone()).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The choice of the chosen line.
+    pub fn chosen(&self, c: &Card) -> Option<CardChoice> {
+        let rows = self.rows(c);
+        self.choice(rows.get(self.sel.min(rows.len().saturating_sub(1)))?)
+    }
 }
 
 /// A topic that can be made searchable: `<chat>/<thread>`.
@@ -1044,7 +1214,7 @@ impl Topics {
                 },
                 &[],
             );
-            reply.say.push(self.msg(
+            reply.ask = Some(self.msg(
                 "topic_route",
                 &[
                     ("label", &target.label),
@@ -1072,7 +1242,7 @@ impl Topics {
                     },
                     &[],
                 );
-                reply.say.push(self.msg(
+                reply.ask = Some(self.msg(
                     "topic_offer",
                     &[
                         ("tokens", &k(thread.tokens)),
@@ -1628,6 +1798,137 @@ impl Topics {
         rows
     }
 
+    /// The offer waiting for an answer, as a card; `None` when nothing is asked.
+    pub fn card(&self) -> Option<Card> {
+        let (text, target) = match self.pending.as_ref()? {
+            Pending::Offer(t) => (t.clone(), None),
+            Pending::Route { text, target } => (text.clone(), Some(target.clone())),
+            Pending::Pick { .. } => return None,
+        };
+        let cur = self.index.current();
+        let matched = target
+            .as_deref()
+            .and_then(|id| self.index.thread(id))
+            .map(|t| (t.id.clone(), t.label.clone()));
+        let want = words(&text);
+        let topics = self
+            .index
+            .threads
+            .iter()
+            .filter(|t| !t.label.is_empty() && !t.messages.is_empty())
+            .map(|t| {
+                let mut known = words(&t.label);
+                for m in &t.messages {
+                    known.extend(words(m));
+                }
+                // A keyword brief starts with the label; the card shows the label already.
+                let brief = t
+                    .brief
+                    .strip_prefix(&format!("{}: ", t.label))
+                    .unwrap_or(&t.brief)
+                    .to_string();
+                CardTopic {
+                    id: t.id.clone(),
+                    label: t.label.clone(),
+                    brief,
+                    related: t.id == cur.id || !known.is_disjoint(&want),
+                }
+            })
+            .collect();
+        let now = now();
+        let warm =
+            |t: &Thread| t.cache_warm && now.saturating_sub(t.last_used) < self.cfg.warm_secs;
+        let hint = match &matched {
+            Some((id, label)) => {
+                let t = self.index.thread(id).cloned().unwrap_or_default();
+                self.msg(
+                    "topic_card_hint_move",
+                    &[
+                        ("label", label),
+                        ("carry", &usd(carry_cost(&self.cfg, t.tokens, warm(&t)))),
+                        ("fresh", &usd(fresh_cost(&self.cfg))),
+                    ],
+                )
+            }
+            None => self.msg(
+                "topic_card_hint",
+                &[
+                    ("tokens", &k(cur.tokens)),
+                    ("carry", &usd(carry_cost(&self.cfg, cur.tokens, warm(cur)))),
+                    ("fresh", &usd(fresh_cost(&self.cfg))),
+                ],
+            ),
+        };
+        let why = match &matched {
+            Some((_, label)) => self.msg("topic_card_why_match", &[("label", label)]),
+            None => self.msg("topic_card_why", &[("label", &cur.label)]),
+        };
+        Some(Card {
+            why,
+            current: cur.label.clone(),
+            default_move: matched.is_some(),
+            matched,
+            suggested: label_from(&text),
+            topics,
+            hint,
+        })
+    }
+
+    /// Answer the card. `None` when nothing is asked.
+    pub fn choose(&mut self, c: CardChoice) -> Option<Reply> {
+        let text = match self.pending.take()? {
+            Pending::Offer(t) | Pending::Route { text: t, .. } => t,
+            p @ Pending::Pick { .. } => {
+                self.pending = Some(p);
+                return None;
+            }
+        };
+        let mut r = match c {
+            CardChoice::Keep => self.carry_reply(text.clone(), None),
+            CardChoice::Move(id) if self.index.thread(&id).is_some() => self.go_to(&id, &text),
+            CardChoice::Move(_) => self.carry_reply(text.clone(), None),
+            CardChoice::New { name, bring } => self.branch_named(&name, &bring, &text),
+        };
+        r.shown = r.send.as_ref().map(|_| text.clone());
+        Some(self.with_notes(r))
+    }
+
+    /// A new thread named `name` (the message names it when empty) whose first message is
+    /// `text`, with the briefs of `bring` (thread ids of this chat) in front for the agent.
+    fn branch_named(&mut self, name: &str, bring: &[String], text: &str) -> Reply {
+        let brought: Vec<String> = bring
+            .iter()
+            .filter_map(|id| self.index.thread(id))
+            .map(|t| {
+                let brief = if t.brief.is_empty() {
+                    keyword_brief(t)
+                } else {
+                    t.brief.clone()
+                };
+                format!("- {}: {}", t.label, brief.replace('\n', " / "))
+            })
+            .collect();
+        let parent = self.index.current().label.clone();
+        self.index.branch(name.trim(), &self.backend);
+        self.record(text);
+        let label = self.index.current().label.clone();
+        let mut send = self.with_access(text, true);
+        if !brought.is_empty() {
+            let head = templates::text(
+                Some(&self.ws),
+                "topic-bring",
+                &[("topics", &brought.join("\n"))],
+            );
+            send = format!("{}\n\n{send}", head.trim_end());
+        }
+        Reply {
+            say: vec![self.msg("topic_started", &[("label", &label), ("parent", &parent)])],
+            switch: Some(Switch::Fresh),
+            send: Some(send),
+            ..Reply::default()
+        }
+    }
+
     /// The choices of the offer being asked, as `(answer, label)`; `None` when nothing is asked.
     /// For front ends with buttons: the answer is what to pass to [`Self::answer`].
     pub fn offer_choices(&self) -> Option<Vec<(String, String)>> {
@@ -2068,6 +2369,88 @@ mod tests {
         // "we talked about" needs no @: the line is in the session; an @ brings it again.
         let at = t.message("@mixer what did we say?", 16).send.unwrap();
         assert!(at.contains("which audio mixer"), "{at}");
+    }
+
+    /// A chat with a big TV topic and a mixer topic; now on the mixer topic.
+    fn two_topics(tmp: &std::path::Path) -> Topics {
+        let ws = Workspace::at(tmp);
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let cfg = TopicsConfig {
+            judge: "off".into(),
+            ..TopicsConfig::default()
+        };
+        let mut t = Topics::open(&ws, &cfg, "claude", None).unwrap();
+        t.message("let us research TVs", 10);
+        t.turn_done("s1", 60_000, &[], "ok", 11);
+        t.command("/new-topic");
+        t.message("which audio mixer for surround", 12);
+        t.turn_done("s2", 60_000, &[], "ok", 13);
+        t
+    }
+
+    #[test]
+    fn the_card_names_the_topics_and_ticks_the_related_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = two_topics(tmp.path());
+        let r = t.message("I bought the TV", 14);
+        assert!(r.send.is_none() && r.ask.is_some(), "{r:?}");
+        let c = t.card().unwrap();
+        assert_eq!(
+            c.why,
+            "This looks like your earlier topic \"let us research TVs\"."
+        );
+        assert_eq!(c.current, "which audio mixer for surround");
+        assert_eq!(c.matched.as_ref().unwrap().1, "let us research TVs");
+        assert!(c.default_move);
+        let ticked: Vec<&str> = c
+            .topics
+            .iter()
+            .filter(|x| x.related)
+            .map(|x| x.label.as_str())
+            .collect();
+        // The TV topic shares "tv"; the current topic is always offered ticked.
+        assert_eq!(
+            ticked,
+            ["let us research TVs", "which audio mixer for surround"]
+        );
+        assert!(c.hint.contains("Moving resumes"), "{}", c.hint);
+        let r = t.choose(CardChoice::Move(c.matched.unwrap().0)).unwrap();
+        assert_eq!(r.switch, Some(Switch::Resume("s1".into())));
+        assert_eq!(r.shown.as_deref(), Some("I bought the TV"));
+        assert!(t.card().is_none());
+    }
+
+    #[test]
+    fn keep_and_new_on_the_card() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = two_topics(tmp.path());
+        t.message("I bought the TV", 14);
+        let r = t.choose(CardChoice::Keep).unwrap();
+        assert!(r.switch.is_none());
+        assert!(r.send.unwrap().ends_with("I bought the TV"));
+        assert!(t
+            .index
+            .current()
+            .label
+            .starts_with("which audio mixer for surround"));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = two_topics(tmp.path());
+        t.message("I bought the TV", 16);
+        let tv = t.index.threads[0].id.clone();
+        let r = t
+            .choose(CardChoice::New {
+                name: "purchases".into(),
+                bring: vec![tv],
+            })
+            .unwrap();
+        assert_eq!(r.switch, Some(Switch::Fresh));
+        let send = r.send.unwrap();
+        assert!(
+            send.starts_with("Brought along from earlier topics"),
+            "{send}"
+        );
+        assert!(send.contains("- let us research TVs: "), "{send}");
+        assert_eq!(t.index.current().label, "purchases");
     }
 
     #[test]

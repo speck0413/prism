@@ -95,6 +95,9 @@ pub(super) struct Chat {
     shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
     pub(super) last_event: Option<std::time::Instant>,
+    /// The topic card's form while an offer waits, and whether its name is being typed.
+    pub(super) card: Option<topics::CardForm>,
+    pub(super) card_naming: bool,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence.
@@ -135,6 +138,8 @@ impl Chat {
             turn_files: Vec::new(),
             shown: None,
             last_event: None,
+            card: None,
+            card_naming: false,
         }
     }
 
@@ -303,7 +308,9 @@ impl App {
         } else {
             label
         };
-        Some(if t.waiting() {
+        Some(if t.card().is_some() {
+            "Topic card: Enter goes on · Esc keeps it here".to_string()
+        } else if t.waiting() {
             "Enter = suggested · n = new topic · p = bring topics".to_string()
         } else if auto {
             format!("Topic: Auto ({label}) · Ctrl+O")
@@ -648,6 +655,9 @@ impl App {
             self.topic_cycle();
             return;
         }
+        if self.topic_card_key(k) {
+            return;
+        }
         let empty = self.chat.input.is_empty();
         let offered = self.chat.topics.as_ref().is_some_and(|t| t.waiting());
         if empty && offered && k.code == KeyCode::Enter && k.modifiers.is_empty() {
@@ -722,6 +732,195 @@ impl App {
     }
 
     // ------------------------------------------------------------ sending and commands
+
+    /// The card's form for the waiting offer (a new offer starts a new form).
+    fn card_form(&mut self) -> Option<topics::Card> {
+        let card = self.chat.topics.as_ref().and_then(|t| t.card());
+        match &card {
+            Some(c) => {
+                let key = topics::CardForm::key_of(c);
+                if self.chat.card.as_ref().is_none_or(|f| f.key != key) {
+                    self.chat.card = Some(topics::CardForm::new(c));
+                    self.chat.card_naming = false;
+                }
+            }
+            None => {
+                self.chat.card = None;
+                self.chat.card_naming = false;
+            }
+        }
+        card
+    }
+
+    /// Keys of the topic card. They are the card's only while the message line is empty (typing is
+    /// never blocked; a new message keeps the waiting one here). Numbers or arrows choose, Space
+    /// ticks, Right names a new topic or changes the other topic, Enter goes on, Esc keeps it here.
+    fn topic_card_key(&mut self, k: KeyEvent) -> bool {
+        use topics::{CardChoice, CardRow};
+        let Some(card) = self.card_form() else {
+            return false;
+        };
+        let plain = k.modifiers.is_empty() || k.modifiers == KeyModifiers::SHIFT;
+        let mut go: Option<CardChoice> = None;
+        {
+            let form = self.chat.card.as_mut().unwrap();
+            if self.chat.card_naming {
+                match k.code {
+                    KeyCode::Enter => {
+                        self.chat.card_naming = false;
+                        go = form.choice(&CardRow::New);
+                    }
+                    KeyCode::Esc => self.chat.card_naming = false,
+                    KeyCode::Backspace => {
+                        form.name.pop();
+                    }
+                    KeyCode::Char(c) if plain => form.name.push(c),
+                    _ => {}
+                }
+            } else {
+                if !self.chat.input.is_empty() || !plain {
+                    return false;
+                }
+                let rows = form.rows(&card);
+                let numbered = topics::CardForm::numbered(&rows);
+                match k.code {
+                    KeyCode::Up => form.sel = form.sel.saturating_sub(1),
+                    KeyCode::Down => form.sel = (form.sel + 1).min(rows.len() - 1),
+                    KeyCode::Char(c @ '1'..='9') => {
+                        if let Some(at) = numbered.get(c as usize - '1' as usize) {
+                            form.sel = *at;
+                        }
+                    }
+                    KeyCode::Char(' ') => form.toggle(&card),
+                    KeyCode::Right | KeyCode::Left => match rows.get(form.sel) {
+                        Some(CardRow::New) => self.chat.card_naming = true,
+                        Some(CardRow::Other) => {
+                            let others: Vec<String> = topics::CardForm::others(&card)
+                                .map(|t| t.id.clone())
+                                .collect();
+                            let at = form
+                                .other
+                                .as_ref()
+                                .and_then(|o| others.iter().position(|x| x == o));
+                            let n = others.len();
+                            let next = match (at, k.code == KeyCode::Right) {
+                                (None, _) => 0,
+                                (Some(i), true) => (i + 1) % n,
+                                (Some(i), false) => (i + n - 1) % n,
+                            };
+                            form.other = others.get(next).cloned();
+                        }
+                        _ => return true,
+                    },
+                    KeyCode::Enter => go = form.chosen(&card),
+                    KeyCode::Esc => go = Some(CardChoice::Keep),
+                    _ => return false,
+                }
+            }
+        }
+        if let Some(c) = go {
+            self.chat.card = None;
+            if let Some(r) = self.chat.topics.as_mut().and_then(|t| t.choose(c)) {
+                self.topics_apply(r);
+            }
+        }
+        true
+    }
+
+    /// The topic card, boxed, for the lines above the message line.
+    fn card_lines(&mut self, width: usize) -> Vec<Line<'static>> {
+        use topics::CardRow;
+        let th = self.theme;
+        let Some(card) = self.card_form() else {
+            return Vec::new();
+        };
+        let form = self.chat.card.clone().unwrap();
+        let w = width.saturating_sub(4).max(20);
+        let fit = |s: String| super::widgets::trunc(&s, w);
+        let mut out = Vec::new();
+        let top = format!("┌ {} ", fit(card.why.clone()));
+        let pad = width.saturating_sub(top.chars().count() + 1);
+        out.push(Line::styled(
+            format!("{top}{}┐", "─".repeat(pad)),
+            th.fg(Tok::Accent),
+        ));
+        let rows = form.rows(&card);
+        let mut n = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let on = form.sel == i;
+            let pointer = if on { "›" } else { " " };
+            let text = match row {
+                CardRow::Keep => {
+                    n += 1;
+                    format!("{pointer} {n}. Keep it in \"{}\"", card.current)
+                }
+                CardRow::Move(_, label) => {
+                    n += 1;
+                    format!("{pointer} {n}. Move it to \"{label}\"")
+                }
+                CardRow::New => {
+                    n += 1;
+                    let caret = if self.chat.card_naming { "▏" } else { "" };
+                    let how = if self.chat.card_naming {
+                        "Enter starts it"
+                    } else {
+                        "→ to rename"
+                    };
+                    format!(
+                        "{pointer} {n}. Start a new topic: [{}{caret}]  ({how})",
+                        form.name
+                    )
+                }
+                CardRow::BringAll => {
+                    let all = form.bring.len() == card.topics.len();
+                    format!(
+                        "{pointer}      [{}] Bring along (with the new topic): all / none",
+                        if all { "x" } else { " " }
+                    )
+                }
+                CardRow::Bring(id, label, brief) => {
+                    let x = if form.bring.contains(id) { "x" } else { " " };
+                    if brief.is_empty() {
+                        format!("{pointer}        [{x}] {label}")
+                    } else {
+                        format!("{pointer}        [{x}] {label} — {brief}")
+                    }
+                }
+                CardRow::Other => {
+                    n += 1;
+                    let name = form
+                        .other
+                        .as_ref()
+                        .and_then(|o| card.topics.iter().find(|t| &t.id == o))
+                        .map_or("choose with ← →".to_string(), |t| t.label.clone());
+                    format!("{pointer} {n}. Other topic: < {name} >")
+                }
+            };
+            let style = if on { th.bold(Tok::Accent) } else { th.text() };
+            out.push(Line::from(vec![
+                Span::styled("│ ", th.fg(Tok::Accent)),
+                Span::styled(fit(text), style),
+            ]));
+        }
+        out.push(Line::from(vec![
+            Span::styled("│ ", th.fg(Tok::Accent)),
+            Span::styled(
+                fit(
+                    "Number or ↑↓ chooses · Space ticks · Enter goes on · Esc keeps it here".into(),
+                ),
+                th.dim(),
+            ),
+        ]));
+        out.push(Line::from(vec![
+            Span::styled("│ ", th.fg(Tok::Accent)),
+            Span::styled(fit(card.hint.clone()), th.dim()),
+        ]));
+        out.push(Line::styled(
+            format!("└{}┘", "─".repeat(width.saturating_sub(2))),
+            th.fg(Tok::Accent),
+        ));
+        out
+    }
 
     /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
     fn chat_submit_topics(&mut self, line: &str) -> bool {
@@ -1080,6 +1279,16 @@ impl App {
         let text_w = width.saturating_sub(2).max(1);
         let (rows_all, (crow, ccol)) = input_rows(&self.chat.input, text_w);
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
+        let card = self.card_lines(width);
+        let card_h = (card.len() as u16).min(area.height / 2);
+        let split = Layout::vertical([Constraint::Min(2), Constraint::Length(card_h)]).split(area);
+        if card_h > 0 {
+            f.render_widget(Paragraph::new(card), split[1]);
+        }
+        let area = Rect {
+            height: split[0].height + if card_h > 0 { 0 } else { split[1].height },
+            ..area
+        };
         let rows = Layout::vertical([
             Constraint::Min(2),
             Constraint::Length(1),
