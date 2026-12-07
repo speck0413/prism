@@ -79,6 +79,17 @@ enum Act {
 }
 
 /// The topics a chat shows under it: those with a name or a message.
+/// When a chat was last used, for sorting it into recent or "Earlier". The chat on screen is in
+/// use now, even before its first answer has ended (the demo video showed a new chat as
+/// "Earlier (1)" during its first answer).
+fn used(i: &Index, current: &Option<String>, now: u64) -> u64 {
+    if current.as_deref() == Some(i.chat.as_str()) {
+        now
+    } else {
+        i.last_used()
+    }
+}
+
 fn shown_topics(i: &Index) -> Vec<&Thread> {
     i.threads
         .iter()
@@ -131,7 +142,7 @@ impl App {
         let week = 7 * 24 * 3600;
         let (recent, earlier): (Vec<&Index>, Vec<&Index>) = saved
             .iter()
-            .partition(|i| now.saturating_sub(i.last_used()) < week);
+            .partition(|i| now.saturating_sub(used(i, &current, now)) < week);
         for i in recent {
             self.tree_chat(ui, t, i, saved, now, &current, &current_topic, &mut acts);
         }
@@ -180,7 +191,14 @@ impl App {
                 t,
                 &RowLook {
                     title: &name,
-                    when: &crate::fmt::ago(now, i.last_used()),
+                    when: &crate::fmt::ago(
+                        now,
+                        if on_screen && i.last_used() == 0 {
+                            now
+                        } else {
+                            i.last_used()
+                        },
+                    ),
                     on,
                     indent: 0.0,
                     arrow: several.then_some(open),
@@ -195,7 +213,7 @@ impl App {
                 acts.push(Act::OpenChat(i.chat.clone()));
             }
             let mut menu = |ui: &mut Ui| {
-                if menu_item(ui, None, "Rename", true).clicked() {
+                if menu_item(ui, Some(Icon::Edit), "Rename", true).clicked() {
                     acts.push(Act::Inline(Inline::Rename {
                         chat: i.chat.clone(),
                         topic: None,
@@ -266,7 +284,7 @@ impl App {
                 acts.push(Act::OpenTopic(i.chat.clone(), th.id.clone()));
             }
             let mut menu = |ui: &mut Ui| {
-                if menu_item(ui, None, "Rename", true).clicked() {
+                if menu_item(ui, Some(Icon::Edit), "Rename", true).clicked() {
                     acts.push(Act::Inline(Inline::Rename {
                         chat: i.chat.clone(),
                         topic: Some(th.id.clone()),

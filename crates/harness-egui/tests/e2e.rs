@@ -746,6 +746,10 @@ fn a_reopened_chat_shows_its_tool_rows_and_costs() {
     let mut h = open_main(&env);
     send_msg(&mut h, "slow");
     wait_until(&mut h, "tool row", |h| has(h, "Ran a command: ls"));
+    // While its first answer runs, the new chat is listed as itself, not under "Earlier".
+    wait_until(&mut h, "listed", |h| has(h, "Open chat slow"));
+    assert!(h.state().chat_busy(), "listed while the first answer runs");
+    assert!(h.query_by_label_contains("Earlier (").is_none());
     send_msg(&mut h, "more");
     wait_until(&mut h, "answered", |h| {
         h.query_by_label_contains("handled slow and more").is_some() && !h.state().chat_busy()
