@@ -36,12 +36,13 @@ pub fn state_icon(s: State) -> Icon {
     }
 }
 
-/// What the badge says for a Needs-you reason.
+/// What the badge says for a Needs-you reason: what happened. The card's button says what to do
+/// ("Sign in", "Reconnect", "Choose next step"), so the two never repeat each other.
 pub fn reason_word(r: Reason) -> &'static str {
     match r {
-        Reason::SignIn => "Sign in",
-        Reason::ConnectionLost => "Reconnect",
-        Reason::Choose => "Choose next step",
+        Reason::SignIn => "Signed out",
+        Reason::ConnectionLost => "Connection lost",
+        Reason::Choose => "Run stopped",
     }
 }
 

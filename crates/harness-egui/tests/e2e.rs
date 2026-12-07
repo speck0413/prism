@@ -496,6 +496,13 @@ fn a_stopped_run_is_a_needs_you_card_with_its_options_on_runs() {
         has(h, "The fact the agent was missing")
     });
     click(&mut h, "Cancel");
+    // On the Dashboard the badge says what happened and the button what to do (the demo video
+    // showed "Choose next step" twice on one card).
+    click(&mut h, "Dashboard");
+    wait_until(&mut h, "the card's badge", |h| {
+        h.query_by_label_contains(", Needs you, Run stopped").is_some()
+    });
+    click(&mut h, "Runs");
     click(&mut h, "Stop here");
     wait_until(&mut h, "stopped", |h| {
         !has(h, "The agent gave up: need the discount rates.")

@@ -827,7 +827,10 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
     };
     egui::Popup::menu(&mr).show(&mut menu);
     egui::Popup::context_menu(&resp).show(&mut menu);
-    let cname = format!("Open project {}, {}", s.name, word);
+    let cname = match s.needs_you_reason.filter(|_| needs) {
+        Some(r) => format!("Open project {}, {}, {}", s.name, word, status::reason_word(r)),
+        None => format!("Open project {}, {}", s.name, word),
+    };
     resp.widget_info(move || {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cname.clone())
     });
