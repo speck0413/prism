@@ -1,0 +1,1555 @@
+//! Subcommand implementations.
+
+use anyhow::{bail, Context, Result};
+use prism_core::backend::{self, TurnRequest};
+use prism_core::config::Config;
+use prism_core::dispatch;
+use prism_core::ext::{self, Extensions, Turn};
+use prism_core::reload::{Item, Reloadable};
+use prism_core::setup::{Overrides, Setup};
+use prism_core::stats::{self, GroupBy, Row};
+use prism_core::stream::{Done, Event};
+use prism_core::topics::{self, Topics};
+use prism_core::workspace::Workspace;
+use prism_core::{
+    advisor, agents, catalogue, context, council, fingerprint, init as core_init, mcp, memory,
+    models, session, skills,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+const ELIDED: &str = "<elided>";
+const NOTICE_CHARS: usize = 100;
+
+/// Load extensions, warning on stderr about any that failed.
+fn load_extensions(ws: &Workspace) -> Extensions {
+    let (ext, errors) = Extensions::load(ws);
+    for e in errors {
+        eprintln!("warning: {e}; skipped");
+    }
+    ext
+}
+
+/// Load the workspace setup, with `prism` resolving to this binary for the agent's Bash calls
+/// (`prism ctx load`).
+fn load_setup(ws: &Workspace) -> Result<Setup> {
+    context::expose_binary_on_path()?;
+    Setup::load(ws)
+}
+
+/// The tools the fingerprint probe gives the model: the ones agents get.
+fn probe_tools(setup: &Setup) -> Vec<String> {
+    setup.config.effective_tools(!setup.agents.is_empty())
+}
+
+/// Run the fingerprint probe once per CLI version (silent when there is nothing to probe).
+fn auto_fingerprint(setup: &Setup) {
+    if let Ok(backend) = setup.backend(None) {
+        fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(setup));
+    }
+}
+
+/// The workspace of the current directory; it is remembered for the dashboard.
+pub(crate) fn workspace() -> Result<Workspace> {
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    prism_core::registry::record_local(&ws.root);
+    Ok(ws)
+}
+
+pub fn init() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let created = core_init::init(&cwd)?;
+    prism_core::registry::record_local(&cwd);
+    if created.is_empty() {
+        println!("already initialised");
+    }
+    for path in &created {
+        println!("created {}", path.display());
+    }
+    if !created.is_empty() {
+        let ws = Workspace::at(&cwd);
+        let say = |k: &str, v: &[(&str, &str)]| prism_core::templates::message(Some(&ws), k, v);
+        match prism_core::check::detect(&cwd) {
+            Some(f) => println!(
+                "{}",
+                say(
+                    "init_check_found",
+                    &[("cmd", &f.cmd), ("from", &f.from), ("kind", f.kind.word())]
+                )
+            ),
+            None => println!("{}", say("init_check_none", &[])),
+        }
+    }
+    Ok(())
+}
+
+/// `which-claude`: the executable the claude backend resolves to (same rules as the backend) and
+/// its version, as `claude.path=` / `claude.version=` lines; non-zero with the reason when none.
+pub fn which_claude(workspace: Option<&str>) -> Result<()> {
+    let dir = match workspace {
+        Some(w) => PathBuf::from(w),
+        None => std::env::current_dir()?,
+    };
+    let ws = Workspace::find(&dir).ok();
+    if let Some(ws) = &ws {
+        prism_core::config::Config::load(ws)?;
+    }
+    let info = crate::rpc::claude_info(ws.as_ref());
+    if let Some(path) = &info.path {
+        println!("claude.path={path}");
+    }
+    if let Some(error) = info.error {
+        anyhow::bail!("{error}");
+    }
+    println!("claude.version={}", info.version.unwrap_or_default());
+    Ok(())
+}
+
+/// `prism tools [ROLE]`: the tools and permission rules a call of that role gets, one per line
+/// (`tools ...`, `allow RULE`, `deny RULE`). Starts nothing, so it costs nothing.
+pub fn tools(role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let agent = match role {
+        None => None,
+        Some(name) => Some(
+            prism_core::agents::list(&ws)?
+                .into_iter()
+                .find(|a| a.name == name)
+                .with_context(|| format!("no agent {name} in .prism/agents"))?,
+        ),
+    };
+    let tools = agent
+        .as_ref()
+        .and_then(|a| a.tools.clone())
+        .unwrap_or_else(|| setup.config.effective_tools(!setup.agents.is_empty()));
+    println!("tools {}", tools.join(","));
+    let extra = Vec::new();
+    for rule in prism_core::profile::effective_allow(&ws, &setup.config, agent.as_ref(), &extra) {
+        println!("allow {rule}");
+    }
+    for rule in prism_core::claude::deny_edit(&ws)
+        .into_iter()
+        .chain(setup.config.permissions.deny.iter().cloned())
+    {
+        println!("deny {rule}");
+    }
+    Ok(())
+}
+
+/// `prism clean`: remove the temp the prism made and left behind (marker files decide what
+/// is its own; a call that is still running is never touched).
+pub fn clean(dry_run: bool, all_workspaces: bool) -> Result<()> {
+    use prism_core::tmp;
+    let ws = workspace()?;
+    if let Ok(setup) = load_setup(&ws) {
+        tmp::configure(&setup.config.temp);
+    }
+    let mut bases = vec![tmp::base_dir(&ws)];
+    if all_workspaces {
+        for b in tmp::known_bases() {
+            if !bases.contains(&b) {
+                bases.push(b);
+            }
+        }
+    }
+    let links = tmp::link_root();
+    let found = tmp::find_stale(&bases, links.as_deref(), std::time::Duration::ZERO);
+    if found.is_empty() {
+        println!("Nothing to clean: the prism has no leftover temp files.");
+        return Ok(());
+    }
+    let total: u64 = found.iter().map(|s| s.bytes).sum();
+    for s in &found {
+        let what = if s.is_link {
+            "short link"
+        } else {
+            "call folder"
+        };
+        println!(
+            "{} {what} {} ({})",
+            if dry_run { "would remove" } else { "removing" },
+            s.path.display(),
+            tmp::size_text(s.bytes)
+        );
+        if !dry_run {
+            tmp::remove(s);
+        }
+    }
+    if dry_run {
+        println!(
+            "{} leftover, {} in all. Run `prism clean` to remove them.",
+            prism_core::text::plural(found.len(), "item", "items"),
+            tmp::size_text(total)
+        );
+    } else {
+        println!(
+            "Removed {}, freeing {}.",
+            prism_core::text::plural(found.len(), "item", "items"),
+            tmp::size_text(total)
+        );
+    }
+    Ok(())
+}
+
+/// The system temp folder's used bytes and the machine's memory, where they can be read.
+#[cfg(unix)]
+fn temp_usage(dir: &std::path::Path) -> Option<(String, u64, u64)> {
+    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    let out = std::process::Command::new("df")
+        .args(["-Pk"])
+        .arg(dir)
+        .output()
+        .ok()?;
+    let used_kb: u64 = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()?;
+    let ram_kb: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some((mounts, used_kb * 1024, ram_kb * 1024))
+}
+
+fn temp_warning(warn_mb: u64) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir();
+        let (mounts, used, ram) = temp_usage(&dir)?;
+        prism_core::tmp::ram_warning(&mounts, &dir, used, ram, warn_mb)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = warn_mb;
+        None
+    }
+}
+
+pub fn doctor() -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    let name = backend.name();
+    println!(
+        "backend: {name} ({})",
+        backend::kind_of(&setup.config, name)
+    );
+    let provider = backend.provider();
+    for site in models::sites(&ws, &setup.config)? {
+        let Some(p) = provider else { break };
+        let r = setup.models.resolve(p, &site.setting);
+        if let Some(w) = setup.models.pin_warning(&r) {
+            println!("warning: {w}");
+        }
+    }
+    let req = TurnRequest {
+        spec: setup.spec(&ws, Overrides::default()),
+        prompt: ELIDED.into(),
+    };
+    if setup.config.model == "auto" && !setup.config.show_models() {
+        println!("model: auto (resolved: {})", req.spec.model);
+    } else {
+        println!(
+            "model: {} -> {}{}",
+            setup.config.model,
+            req.spec.model,
+            if req.spec.family.is_some() {
+                " (family, floats to the newest)"
+            } else {
+                " (pinned)"
+            }
+        );
+    }
+    println!(
+        "{} [{}]",
+        setup
+            .compaction_for(&req.spec.backend, &req.spec.model)
+            .describe(),
+        req.spec.model
+    );
+    for agent in agents::list(&ws)? {
+        if let Some(c) = &agent.compaction {
+            println!(
+                "compaction override: agent {} = {c} (agent frontmatter)",
+                agent.name
+            );
+        }
+    }
+    let g = &setup.config.guard;
+    println!(
+        "guard: budget ${} turns {} wall {} min repeat {} (0 = off)",
+        g.max_budget_usd_per_call,
+        g.max_turns_per_call,
+        g.max_wall_minutes_per_call,
+        g.repeat_tool_limit
+    );
+    println!(
+        "catalogue: {}",
+        catalogue::url(&setup.config.models.catalogue_url)
+    );
+    println!("allow: {}", req.spec.allow.join(" "));
+    println!(
+        "{}",
+        prism_core::sandbox::doctor_line(&setup.config.sandbox, &prism_core::sandbox::detect(),)
+    );
+    {
+        let mode = prism_core::sandbox::gate_mode(&setup.config.sandbox);
+        let (line, red) = prism_core::sandbox::gates_doctor_line(&setup.config.sandbox, &mode);
+        if red && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            println!("\x1b[31m{line}\x1b[0m");
+        } else {
+            println!("{line}");
+        }
+    }
+    for line in backend.doctor(&req) {
+        println!("{line}");
+    }
+    auto_fingerprint(&setup);
+    if let Some(r) = fingerprint::read().last() {
+        println!(
+            "fingerprint: {} input tokens per probe call on {} ({} {})",
+            r.input_total, r.model, r.label, r.cli_version
+        );
+    }
+    if let Some(w) = temp_warning(setup.config.temp.warn_mb) {
+        println!("{w}");
+    }
+    println!("workspace: {}", ws.root.display());
+    println!(
+        "system prompt: {} chars",
+        setup.system_prompt.chars().count()
+    );
+    for w in backend::capability_warnings(&req.spec, name, &backend.capabilities()) {
+        println!("warning: {w}");
+    }
+    print_list(
+        "mcp servers",
+        mcp::list(&ws)?
+            .into_iter()
+            .map(|(n, s)| format!("{n}: {s}")),
+    );
+    print_list("skills", skills::list(&ws)?.into_iter().map(|s| s.name));
+    print_list("agents", setup.agents.iter().map(|a| a.name.clone()));
+    print_list(
+        "extensions",
+        setup.ext.list().into_iter().map(|e| match e.error {
+            Some(err) => format!("{} (FAILED: {err})", e.file),
+            None => e.file,
+        }),
+    );
+    if !setup.ext.tools().is_empty() && !backend.capabilities().mcp {
+        println!("warning: extensions define tools but backend {name} has no MCP support; they will not be offered");
+    }
+    if setup.ext.has_pre_tool() && !backend.capabilities().pre_tool_hooks {
+        println!("warning: extensions have pre_tool handlers but backend {name} has no pre-tool hooks; they will not run");
+    }
+    Ok(())
+}
+
+fn print_list(title: &str, items: impl Iterator<Item = String>) {
+    let items: Vec<String> = items.collect();
+    if items.is_empty() {
+        println!("{title}: none");
+    } else {
+        println!("{title}: {}", items.join(", "));
+    }
+}
+
+pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Result<()> {
+    // Ctrl+C or a termination signal stops the call and removes its temp folder.
+    prism_core::stop::install();
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    auto_fingerprint(&setup);
+    let req = setup.turn(
+        &ws,
+        prompt,
+        Overrides {
+            model: model.as_deref(),
+            resume: resume.as_deref(),
+            ..Overrides::default()
+        },
+    );
+    backend::preflight(backend.as_ref(), &req.spec)?;
+    let outcome = dispatch::run_with_mcp(&ws, &setup, backend.as_ref(), &req, print_event)?;
+    if let Some(done) = &outcome.done {
+        println!("{}", summary(done));
+    }
+    if let Some(rule) = outcome.guard_tripped {
+        bail!("guard tripped: {rule}");
+    }
+    match outcome.error {
+        Some(e) => bail!(e),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn summary(done: &Done) -> String {
+    let u = &done.usage;
+    format!(
+        "session {} | tokens in {} out {} cache read {} cache write {} | cost ${:.6}",
+        done.session_id,
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_read_tokens,
+        u.cache_creation_tokens,
+        done.cost_usd
+    )
+}
+
+/// The line a text or tool-use event shows.
+pub(crate) fn render_event(event: &Event) -> Option<String> {
+    match event {
+        Event::Text { text } => Some(text.clone()),
+        Event::ToolUse { name, input, .. } => {
+            let args: String = input.to_string().chars().take(NOTICE_CHARS).collect();
+            Some(format!("[{name}] {args}"))
+        }
+        Event::GuardTripped { message, .. } => Some(format!("guard tripped: {message}")),
+        Event::Compacted {
+            pre_tokens,
+            post_tokens,
+            duration_ms,
+            ..
+        } => Some(format!(
+            "[compacted] {pre_tokens} -> {post_tokens} tokens in {duration_ms} ms"
+        )),
+        _ => None,
+    }
+}
+
+fn print_event(event: &Event) {
+    if let Some(line) = render_event(event) {
+        println!("{line}");
+    }
+}
+
+/// What the chat's threads tell its main loop.
+enum Msg {
+    Line(String),
+    Eof,
+    /// The agent asked for these MCP servers and ended its turn.
+    Mcp(Vec<String>),
+    /// The backend refused this model for free (unknown or unavailable).
+    Rejected(String),
+    /// These workspace items changed on disk (`--watch`).
+    Watch(Vec<Item>),
+    /// A turn finished (topics only): its session, the context it ended with and the files it
+    /// touched, and what the agent said in text.
+    Turn(String, u64, Vec<String>, String),
+}
+
+/// A running session plus the thread printing its events.
+struct Live {
+    control: session::SessionControl,
+    printer: std::thread::JoinHandle<()>,
+}
+
+/// The id of the session so far, shared with the printer thread.
+type SessionId = Arc<Mutex<String>>;
+
+/// The chat session and everything needed to restart it with new settings.
+struct Chat {
+    ws: Workspace,
+    rl: Reloadable,
+    tx: Sender<Msg>,
+    sid: SessionId,
+    live: Option<Live>,
+    enabled: Vec<String>,
+    /// `--model`, or the model a fallback chose.
+    model_override: Option<String>,
+    /// The session id given with `--resume`.
+    resume: Option<String>,
+    /// A turn of this session has completed (so `--resume` has something to resume).
+    succeeded: Arc<AtomicBool>,
+    model: String,
+    family: Option<String>,
+    tools: Vec<String>,
+    last_prompt: String,
+    /// A fallback model was already tried for the last message.
+    retried: bool,
+    hints_seen: Arc<Mutex<HashSet<String>>>,
+    /// `[topics] enabled`: the chat's index and the offer in front of it.
+    topics: Option<Topics>,
+}
+
+impl Chat {
+    /// Start (or restart) the session with the current settings.
+    fn start(&mut self) -> Result<()> {
+        let setup = &self.rl.setup;
+        let backend = setup.backend(None)?;
+        let id = self.sid.lock().unwrap().clone();
+        let resume = if self.succeeded.load(Ordering::SeqCst) && !id.is_empty() {
+            Some(id)
+        } else {
+            self.resume.clone()
+        };
+        let mut req = setup.session(
+            &self.ws,
+            Overrides {
+                model: self.model_override.as_deref(),
+                resume: resume.as_deref(),
+                enabled_mcp: &self.enabled,
+                ..Overrides::default()
+            },
+        );
+        // The wall between chats is the sandbox's: other chats' topic folders are hidden from the
+        // agent (and from its Read tool) unless imported.
+        if let Some(t) = &self.topics {
+            hide_other_chats(&mut req.spec, &self.ws, t, setup.config.sandbox.enabled);
+        }
+        backend::preflight(backend.as_ref(), &req.spec)?;
+        self.model = req.spec.model.clone();
+        self.family = req.spec.family.clone();
+        self.tools = req.spec.tools.clone();
+        let (control, events) = session::start(&backend, &req)?.into_parts();
+        let printer = Printer {
+            ws: self.ws.clone(),
+            config: setup.config.clone(),
+            model: self.model.clone(),
+            tx: self.tx.clone(),
+            sid: self.sid.clone(),
+            succeeded: self.succeeded.clone(),
+            hints_seen: self.hints_seen.clone(),
+            topics: self.topics.is_some(),
+        };
+        let printer = std::thread::spawn(move || printer.run(events));
+        self.live = Some(Live { control, printer });
+        Ok(())
+    }
+
+    /// Send one message: the extensions may edit it, and what the user forced (`/skill:` ...)
+    /// goes in front. Model and tools of a running session cannot change; only the prompt is.
+    fn send_message(&mut self, line: &str, forced: &mut Vec<String>) -> Result<()> {
+        let mut turn = Turn {
+            prompt: line.to_string(),
+            model: self.model.clone(),
+            tools: self.tools.clone(),
+        };
+        self.rl.setup.ext.fire_before_turn(&mut turn);
+        if !forced.is_empty() {
+            forced.push(std::mem::take(&mut turn.prompt));
+            turn.prompt = std::mem::take(forced).join("\n\n");
+        }
+        self.retried = false;
+        self.last_prompt = turn.prompt.clone();
+        if self.control()?.send(&turn.prompt)? == session::Delivery::Queued {
+            println!("[queued]");
+        }
+        Ok(())
+    }
+
+    /// Do what topics asked: show its lines, change thread, keep text for the next message, send.
+    fn apply(&mut self, reply: topics::Reply, forced: &mut Vec<String>) -> Result<()> {
+        for l in reply.quiet.iter().chain(&reply.say).chain(&reply.ask) {
+            println!("{l}");
+        }
+        match reply.switch {
+            Some(topics::Switch::Fresh) => self.switch_to(None)?,
+            Some(topics::Switch::Resume(s)) => self.switch_to(Some(s))?,
+            None => {}
+        }
+        if reply.restart {
+            println!("restarting the session so the agent can read the topics you imported: it resumes, which costs one uncached turn");
+            self.restart()?;
+        }
+        if let Some(text) = reply.attach {
+            forced.push(text);
+        }
+        if let Some(text) = reply.send {
+            self.send_message(&text, forced)?;
+        }
+        Ok(())
+    }
+
+    /// End this thread's session and start another: a new one, or `session` resumed.
+    fn switch_to(&mut self, session: Option<String>) -> Result<()> {
+        if let Some(live) = self.live.take() {
+            live.control.close();
+            let _ = live.printer.join();
+        }
+        self.succeeded.store(false, Ordering::SeqCst);
+        *self.sid.lock().unwrap() = String::new();
+        self.resume = session;
+        self.start()
+    }
+
+    /// End the running session and start a new one that resumes it.
+    fn restart(&mut self) -> Result<()> {
+        if let Some(live) = self.live.take() {
+            live.control.close();
+            let _ = live.printer.join();
+        }
+        self.start()
+    }
+
+    fn control(&self) -> Result<&session::SessionControl> {
+        Ok(&self.live.as_ref().context("no session")?.control)
+    }
+
+    /// Re-read `items`, say what changed, and restart the session when it must.
+    fn reload(&mut self, items: &[Item], watched: bool) -> Result<()> {
+        let report = self.rl.reload(items)?;
+        let how = if watched { "files changed: " } else { "" };
+        if items.contains(&Item::Extensions) {
+            println!(
+                "{how}reloaded {}",
+                prism_core::text::plural(
+                    self.rl.setup.ext.list().len(),
+                    "extension file",
+                    "extension files"
+                )
+            );
+        }
+        for c in &report.changes {
+            println!("{how}reloaded {}: {}", c.item.name(), c.summary);
+        }
+        for w in &report.warnings {
+            println!("warning: {w}");
+        }
+        if report.changes.is_empty() {
+            println!("{how}nothing changed");
+        }
+        if report.restart {
+            println!(
+                "restarting the session ({} changed): it resumes with the new settings, which costs one uncached turn",
+                report.reasons.join(", ")
+            );
+            self.restart()?;
+        }
+        Ok(())
+    }
+
+    /// The backend refused `model`: mark it, then retry once with the fallback when the setting
+    /// was a family.
+    fn rejected(&mut self, model: &str) -> Result<()> {
+        catalogue::mark(model, false);
+        let provider = self.rl.setup.backend(None)?.provider().map(str::to_string);
+        let next = match (&self.family, &provider, self.retried) {
+            (Some(family), Some(p), false) => self.rl.setup.models.fallback(p, model, family),
+            _ => None,
+        };
+        let Some(next) = next else {
+            println!(
+                "error: model {model} was refused and no substitute is chosen (it is pinned, or no other model is available); change it in prism.toml"
+            );
+            return Ok(());
+        };
+        println!(
+            "model {model} is not available to this account; retrying once with {}",
+            next.id
+        );
+        self.retried = true;
+        self.model_override = Some(next.id);
+        self.restart()?;
+        let prompt = self.last_prompt.clone();
+        self.control()?.send(&prompt)?;
+        Ok(())
+    }
+}
+
+/// Hide `t.hide_paths()` from the session being started: the sandbox mounts them empty (bwrap,
+/// seatbelt, Claude's `denyRead`) and the Read tool is denied by rule.
+fn hide_other_chats(
+    spec: &mut prism_core::backend::CallSpec,
+    ws: &Workspace,
+    t: &Topics,
+    sandbox_on: bool,
+) {
+    for p in t.hide_paths() {
+        let rel = p.strip_prefix(&ws.root).unwrap_or(&p).display().to_string();
+        let rel = rel.replace('\\', "/");
+        spec.hide.push(p.display().to_string());
+        spec.deny.push(format!("Read(./{rel})"));
+        spec.deny.push(format!("Read(./{rel}/**)"));
+    }
+    if !spec.hide.is_empty() && !sandbox_on {
+        println!("warning: [sandbox] is off, so the wall between chats only stops the Read tool");
+    }
+}
+
+/// Prints a session's events, learns model availability and shows advisor hints.
+struct Printer {
+    ws: Workspace,
+    config: Config,
+    model: String,
+    tx: Sender<Msg>,
+    sid: SessionId,
+    succeeded: Arc<AtomicBool>,
+    hints_seen: Arc<Mutex<HashSet<String>>>,
+    topics: bool,
+}
+
+impl Printer {
+    fn run(self, events: std::sync::mpsc::Receiver<Event>) {
+        let models = prism_core::models::Models::new(&self.config);
+        let mut files: Vec<String> = Vec::new();
+        let mut context = 0;
+        let mut said = String::new();
+        for event in events {
+            if self.topics {
+                match &event {
+                    Event::ToolUse { input, .. } => files.extend(
+                        ["file_path", "path"]
+                            .iter()
+                            .filter_map(|k| input.get(*k)?.as_str().map(String::from)),
+                    ),
+                    Event::Text { text } => {
+                        said.push_str(text);
+                        said.push('\n');
+                    }
+                    Event::Usage(u) => {
+                        context = u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                    }
+                    Event::Done(d) => {
+                        let u = &d.usage;
+                        let total = u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens;
+                        let _ = self.tx.send(Msg::Turn(
+                            d.session_id.clone(),
+                            if context > 0 { context } else { total },
+                            std::mem::take(&mut files),
+                            std::mem::take(&mut said),
+                        ));
+                        context = 0;
+                    }
+                    _ => {}
+                }
+            }
+            match &event {
+                Event::Init { session_id, .. } => *self.sid.lock().unwrap() = session_id.clone(),
+                Event::Done(d) if d.model_rejected => {
+                    *self.sid.lock().unwrap() = d.session_id.clone();
+                    let _ = self.tx.send(Msg::Rejected(self.model.clone()));
+                }
+                Event::Done(d) => {
+                    *self.sid.lock().unwrap() = d.session_id.clone();
+                    self.succeeded.store(true, Ordering::SeqCst);
+                    if catalogue::availability(&self.model) != Some(true) {
+                        catalogue::mark(&self.model, true);
+                    }
+                    println!("{}", summary(d));
+                    self.hints(&models);
+                    let asked = context::take_mcp_requests(&self.ws, &d.session_id);
+                    if !asked.is_empty() {
+                        let _ = self.tx.send(Msg::Mcp(asked));
+                    }
+                }
+                Event::Error { message } => println!("error: {message}"),
+                other => print_event(other),
+            }
+        }
+    }
+
+    /// Show each advisor hint once per chat session.
+    fn hints(&self, models: &prism_core::models::Models) {
+        let Ok(hints) = advisor::advise(&self.ws, &self.config, models, None) else {
+            return;
+        };
+        let mut seen = self.hints_seen.lock().unwrap();
+        for h in hints {
+            if seen.insert(h.key()) {
+                println!("{}", h.line());
+            }
+        }
+    }
+}
+
+/// A line-mode chat: type while the agent works; lines sent mid-turn are queued.
+/// `/remember <fact>` saves a memory without sending it, `/interrupt` aborts the running turn,
+/// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` put that item into the next message,
+/// `/mcp:NAME` attaches an MCP server (the session restarts and resumes),
+/// `/reload [item|all]` re-reads workspace files (restarting with resume when the session must),
+/// `--watch` does the same when files change, `/quit` (or end of input) finishes and exits.
+pub fn chat_detached(model: Option<String>) -> Result<()> {
+    let id = crate::sessions::start(model.as_deref())?;
+    eprintln!("session {id} (the holder keeps running when you detach; `prism session stop {id}` ends it)");
+    crate::sessions::attach(&id, 0, false)
+}
+
+pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Result<()> {
+    let ws = workspace()?;
+    context::expose_binary_on_path()?;
+    let rl = Reloadable::load(&ws)?;
+    auto_fingerprint(&rl.setup);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut chat = Chat {
+        ws: ws.clone(),
+        rl,
+        tx: tx.clone(),
+        sid: Arc::new(Mutex::new(resume.clone().unwrap_or_default())),
+        live: None,
+        enabled: Vec::new(),
+        model_override: model,
+        resume,
+        succeeded: Arc::new(AtomicBool::new(false)),
+        model: String::new(),
+        family: None,
+        tools: Vec::new(),
+        last_prompt: String::new(),
+        retried: false,
+        hints_seen: Arc::new(Mutex::new(HashSet::new())),
+        topics: None,
+    };
+    if chat.rl.setup.config.topics.enabled {
+        chat.topics = Some(Topics::open(
+            &ws,
+            &chat.rl.setup.config.topics,
+            &chat.rl.setup.config.backend,
+            chat.resume.as_deref(),
+        )?);
+    }
+    chat.start()?;
+    let lines = tx.clone();
+    // On a terminal, the line editor (Enter sends, Shift+Enter or Ctrl+J adds a line); otherwise
+    // plain lines from stdin.
+    let on_terminal = crate::chatinput::interactive();
+    let _restore = on_terminal.then_some(crate::chatinput::RestoreOnExit);
+    std::thread::spawn(move || {
+        if on_terminal {
+            let mut reader = crate::chatinput::Reader::new();
+            while let Some(text) = reader.read() {
+                if lines.send(Msg::Line(text)).is_err() {
+                    return;
+                }
+            }
+            let _ = lines.send(Msg::Eof);
+            return;
+        }
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if lines.send(Msg::Line(line)).is_err() {
+                return;
+            }
+        }
+        let _ = lines.send(Msg::Eof);
+    });
+    if watch {
+        let w = prism_core::watch::Watch::spawn(&ws, prism_core::watch::interval());
+        let changes = tx.clone();
+        std::thread::spawn(move || {
+            // The whole watcher moves in: dropping it would stop the polling thread.
+            let w = w;
+            for items in w.events {
+                if changes.send(Msg::Watch(items)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    // Items the user forced with /skill:, /rules:, /design:, /memory, for the next message.
+    let mut forced: Vec<String> = Vec::new();
+    for msg in rx {
+        let line = match msg {
+            Msg::Eof => break,
+            Msg::Mcp(names) => {
+                add_all(&mut chat.enabled, &names);
+                attach_notice(&chat.enabled);
+                chat.restart()?;
+                chat.control()?
+                    .send(&context::mcp_continuation(&chat.ws, &names))?;
+                continue;
+            }
+            Msg::Rejected(model) => {
+                chat.rejected(&model)?;
+                continue;
+            }
+            Msg::Watch(items) => {
+                chat.reload(&items, true)?;
+                continue;
+            }
+            Msg::Turn(session, tokens, files, said) => {
+                if let Some(t) = chat.topics.as_mut() {
+                    t.turn_done(&session, tokens, &files, &said, topics::now());
+                }
+                continue;
+            }
+            Msg::Line(line) => line,
+        };
+        let mut line = line.trim().to_string();
+        // Topics: an answer to the offer or the picker, then the topic commands.
+        let mut handled = false;
+        while let Some(t) = chat.topics.as_mut() {
+            let reply = if t.waiting() {
+                t.answer(&line)
+            } else if line.starts_with('/') {
+                t.command(&line)
+            } else {
+                None
+            };
+            let Some(reply) = reply else { break };
+            let again = reply.again.clone();
+            chat.apply(reply, &mut forced)?;
+            match again {
+                Some(next) => line = next.trim().to_string(),
+                None => {
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            continue;
+        }
+        let line = line.as_str();
+        if line == "/quit" {
+            break;
+        } else if line == "/interrupt" {
+            if let Ok(c) = chat.control() {
+                c.interrupt();
+                println!("[interrupted]");
+            }
+        } else if let Some(fact) = line.strip_prefix("/remember ") {
+            match memory::add(&ws, fact) {
+                Ok(()) => println!("remembered"),
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if line == "/reload" || line.starts_with("/reload ") {
+            let arg = line.strip_prefix("/reload").unwrap_or_default();
+            match Item::parse_list(arg) {
+                Some(items) => chat.reload(&items, false)?,
+                None => println!(
+                    "error: unknown item {:?}; use all or one of: {}",
+                    arg.trim(),
+                    Item::ALL.map(Item::name).join(", ")
+                ),
+            }
+        } else if let Some(name) = line.strip_prefix("/mcp:") {
+            match context::server_exists(&ws, name) {
+                Ok(()) => {
+                    add_all(&mut chat.enabled, &[name.to_string()]);
+                    attach_notice(&chat.enabled);
+                    chat.restart()?;
+                }
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if let Some(item) = forced_item(line) {
+            match context::load(&ws, &item) {
+                Ok(text) => {
+                    let _ = context::record_load(&ws, &item, text.len());
+                    println!("{item} will be added to your next message");
+                    forced.push(context::wrap(&item, &text));
+                }
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if let Some((name, args)) = extension_command(&chat.rl.setup.ext, line) {
+            match chat.rl.setup.ext.run_command(name, args) {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => println!("{text}"),
+                Err(e) => println!("error: {e:#}"),
+            }
+        } else if !line.is_empty() {
+            match chat.topics.as_mut() {
+                Some(t) if !line.starts_with('/') => {
+                    let reply = t.message(line, topics::now());
+                    chat.apply(reply, &mut forced)?;
+                }
+                _ => chat.send_message(line, &mut forced)?,
+            }
+        }
+    }
+    if let Some(live) = chat.live.take() {
+        live.control.close();
+        let _ = live.printer.join();
+    }
+    Ok(())
+}
+
+fn attach_notice(enabled: &[String]) {
+    println!(
+        "attaching {}: the session restarts, which costs one uncached turn",
+        enabled.join(", ")
+    );
+}
+
+/// `/skill:NAME`, `/rules:FILE`, `/design:NAME` and `/memory` name the item to force.
+fn forced_item(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('/')?;
+    let forced = rest == "memory"
+        || ["skill:", "rules:", "design:"]
+            .iter()
+            .any(|p| rest.starts_with(p));
+    forced.then(|| rest.to_string())
+}
+
+fn add_all(enabled: &mut Vec<String>, names: &[String]) {
+    for n in names {
+        if !enabled.contains(n) {
+            enabled.push(n.clone());
+        }
+    }
+}
+
+/// `/name args` where `name` is a command an extension registered.
+fn extension_command<'a>(ext: &Extensions, line: &'a str) -> Option<(&'a str, &'a str)> {
+    let rest = line.strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    ext.has_command(name).then_some((name, args.trim()))
+}
+
+pub fn ctx_list() -> Result<()> {
+    let ws = workspace()?;
+    let text = context::manifest(&ws, &Config::load(&ws)?)?;
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+pub fn ctx_load(name: &str) -> Result<()> {
+    let ws = workspace()?;
+    let text = match name.strip_prefix("mcp:") {
+        Some(server) => context::request_mcp(&ws, server)? + "\n",
+        None => context::load(&ws, name)?,
+    };
+    context::record_load(&ws, name, text.len())?;
+    print!("{text}");
+    Ok(())
+}
+
+pub fn remember(fact: &str) -> Result<()> {
+    memory::add(&workspace()?, fact)?;
+    println!("remembered");
+    Ok(())
+}
+
+pub fn memory_show(numbered: bool) -> Result<()> {
+    let text = memory::read(&workspace()?)?;
+    if numbered {
+        for (i, l) in text.lines().enumerate() {
+            println!("{}: {l}", i + 1);
+        }
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+pub fn forget(n: usize) -> Result<()> {
+    let removed = memory::forget(&workspace()?, n)?;
+    println!("forgot {removed}");
+    Ok(())
+}
+
+pub fn mcp_add(name: &str, env: &[String], command: &[String]) -> Result<()> {
+    let env = env
+        .iter()
+        .map(|e| parse_env(e))
+        .collect::<Result<Vec<_>>>()?;
+    let (cmd, args) = command.split_first().context("missing command")?;
+    mcp::add_stdio(&workspace()?, name, cmd, args, &env)?;
+    println!("added {name}");
+    Ok(())
+}
+
+fn parse_env(pair: &str) -> Result<(String, String)> {
+    match pair.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+        _ => bail!("--env expects K=V, got {pair:?}"),
+    }
+}
+
+pub fn mcp_add_http(name: &str, url: &str) -> Result<()> {
+    mcp::add_http(&workspace()?, name, url)?;
+    println!("added {name}");
+    Ok(())
+}
+
+pub fn mcp_list() -> Result<()> {
+    for (name, summary) in mcp::list(&workspace()?)? {
+        println!("{name}\t{summary}");
+    }
+    Ok(())
+}
+
+pub fn mcp_rm(name: &str) -> Result<()> {
+    mcp::remove(&workspace()?, name)?;
+    println!("removed {name}");
+    Ok(())
+}
+
+pub fn ext_new(name: &str) -> Result<()> {
+    let path = ext::new_extension(&workspace()?, name)?;
+    println!("created {}", path.display());
+    println!("it loads once you have read it and run `prism ext trust`");
+    Ok(())
+}
+
+/// Trust the extension files as they are now; only trusted extensions load.
+pub fn ext_trust() -> Result<()> {
+    let names = prism_core::trust::trust_extensions(&workspace()?)?;
+    if names.is_empty() {
+        println!("no extensions to trust");
+    }
+    for n in names {
+        println!("trusted {n}");
+    }
+    Ok(())
+}
+
+pub fn ext_list() -> Result<()> {
+    // Failures are part of the list, so the errors are not printed twice.
+    let (ext, _) = Extensions::load(&workspace()?);
+    for e in ext.list() {
+        match e.error {
+            Some(err) => println!("{}\tFAILED\t{err}", e.file),
+            None => println!("{}\tok\t{}", e.file, e.registered.join(" ")),
+        }
+    }
+    Ok(())
+}
+
+pub fn ext_status() -> Result<()> {
+    for segment in load_extensions(&workspace()?).status_segments() {
+        println!("{segment}");
+    }
+    Ok(())
+}
+
+/// MCP stdio server for extension tools; started by Claude from the merged MCP config.
+pub fn mcp_serve() -> Result<()> {
+    let ws = Workspace::locate(&std::env::current_dir()?)?;
+    let ext = load_extensions(&ws);
+    ext::serve::serve(&ext, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// PreToolUse hook command: hook JSON on stdin, deny decision (if any) on stdout.
+/// The guard fails closed: any error, an extension that did not load, or an unreadable input
+/// denies the call. Claude Code treats a hook that exits non-zero without a decision as allow.
+pub fn hook_pre_tool() -> Result<()> {
+    let out = pre_tool_answer()
+        .unwrap_or_else(|e| ext::hook::deny(&format!("prism: pre_tool hook failed: {e:#}")));
+    print!("{out}");
+    Ok(())
+}
+
+/// SessionStart (compact) hook command: the re-pin context on stdout. Never blocks anything.
+pub fn hook_repin() -> Result<()> {
+    if let Ok(ws) = Workspace::locate(&std::env::current_dir()?) {
+        print!("{}", ext::hook::repin(&ws));
+    }
+    Ok(())
+}
+
+fn pre_tool_answer() -> Result<String> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let ws = Workspace::locate(&std::env::current_dir()?)?;
+    let (ext, errors) = Extensions::load(&ws);
+    if let Some(e) = errors.first() {
+        return Ok(ext::hook::deny(&format!(
+            "prism: {e}; every tool call is denied until it is fixed or removed"
+        )));
+    }
+    Ok(ext::hook::pre_tool(&ext, &input))
+}
+
+pub fn agent_new(
+    name: &str,
+    description: &str,
+    model: Option<&str>,
+    tools: &[String],
+) -> Result<()> {
+    let path = agents::new_agent(&workspace()?, name, description, model, tools)?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+pub fn agent_list() -> Result<()> {
+    for a in agents::list(&workspace()?)? {
+        println!("{}\t{}", a.name, a.description);
+    }
+    Ok(())
+}
+
+pub fn skill_new(name: &str, description: &str) -> Result<()> {
+    let path = skills::new_skill(&workspace()?, name, description)?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+pub fn skill_list() -> Result<()> {
+    for s in skills::list(&workspace()?)? {
+        println!("{}\t{}", s.name, s.description);
+    }
+    Ok(())
+}
+
+pub fn retro(since: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let path = council::retro(&ws, &setup, since, &mut |l| println!("{l}"))?;
+    println!("wrote {}", path.display());
+    Ok(())
+}
+
+/// The catalogue provider of the configured backend.
+fn provider(setup: &Setup) -> Result<&'static str> {
+    backend::provider_of(&setup.config, &setup.config.backend).with_context(|| {
+        format!(
+            "backend {} has no model catalogue provider",
+            setup.config.backend
+        )
+    })
+}
+
+pub fn models_list() -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let provider = provider(&setup)?;
+    let sites = models::sites(&ws, &setup.config)?;
+    let mut families: Vec<(String, Option<catalogue::Model>)> = setup
+        .models
+        .families(provider)
+        .into_iter()
+        .map(|(f, m)| (f, Some(m)))
+        .collect();
+    // Family words used in the config that the catalogue does not know pass through as written.
+    for s in &sites {
+        let r = setup.models.resolve(provider, &s.setting);
+        if let (Some(f), false) = (r.family, r.known) {
+            if !families.iter().any(|(n, _)| *n == f) {
+                families.push((f, None));
+            }
+        }
+    }
+    println!(
+        "catalogue: {}",
+        catalogue::url(&setup.config.models.catalogue_url)
+    );
+    for (family, model) in families {
+        let Some(m) = model else {
+            println!("{family}\t(not in the catalogue; passed to the CLI as written)");
+            continue;
+        };
+        let pinned: Vec<&str> = sites
+            .iter()
+            .filter(|s| {
+                s.setting == m.id
+                    || catalogue::family_of(&s.setting).as_deref() == Some(&family)
+                        && setup.models.resolve(provider, &s.setting).pinned
+            })
+            .map(|s| s.place.as_str())
+            .collect();
+        let price = |p: Option<f64>| p.map_or("-".to_string(), |v| format!("{v}"));
+        println!(
+            "{family}\t{}\tcontext {}\t$/M in {} out {} cache read {} write {}\tpinned: {}\t{}\t{}",
+            m.id,
+            m.context,
+            price(m.input),
+            price(m.output),
+            price(m.cache_read),
+            price(m.cache_write),
+            if pinned.is_empty() {
+                "no".to_string()
+            } else {
+                pinned.join(", ")
+            },
+            match catalogue::availability(&m.id) {
+                Some(true) => "available",
+                Some(false) => "unavailable",
+                None => "availability unknown",
+            },
+            setup
+                .compaction_for(&setup.config.backend, &m.id)
+                .describe()
+        );
+    }
+    let bad = catalogue::unavailable();
+    if !bad.is_empty() {
+        println!("unavailable: {}", bad.join(", "));
+    }
+    Ok(())
+}
+
+pub fn models_pin(family: &str, role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let id = models::pin(&ws, &setup.models, provider(&setup)?, family, role)?;
+    match role {
+        Some(r) => println!("pinned agent {r} to {id}"),
+        None => println!("pinned {family} to {id} in prism.toml"),
+    }
+    Ok(())
+}
+
+pub fn models_unpin(family: Option<&str>, role: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let done = models::unpin(&ws, &setup.models, provider(&setup)?, family, role)?;
+    if done.is_empty() {
+        println!("nothing to unpin");
+    }
+    for d in done {
+        println!("unpinned {d}");
+    }
+    Ok(())
+}
+
+pub fn fingerprint_run() -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    let (r, drift) = fingerprint::run(backend.as_ref(), &setup.models, &probe_tools(&setup))?;
+    println!(
+        "fingerprint: {} {} sends {} input tokens per call on {}",
+        r.label, r.cli_version, r.input_total, r.model
+    );
+    match drift {
+        Some(d) => println!("{}", d.message()),
+        None => println!("no earlier version to compare with"),
+    }
+    Ok(())
+}
+
+/// `context`: the breakdown of a session's context window.
+pub fn context(
+    session: Option<String>,
+    profile: Option<prism_core::modes::Kind>,
+    json: bool,
+) -> Result<()> {
+    let ws = workspace()?;
+    let setup = load_setup(&ws)?;
+    let backend = setup.backend(None)?;
+    let b = prism_core::context::breakdown(
+        &ws,
+        &setup,
+        backend.as_ref(),
+        &prism_core::context::BreakdownOptions {
+            session,
+            probe: true,
+            profile,
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&b)?);
+    } else {
+        print!("{}", prism_core::breakdown::render(&b));
+    }
+    Ok(())
+}
+
+/// `canary <model>`: find where instructions start to slip as context grows, or with `--accept`
+/// write the saved recommendation to prism.toml.
+pub fn canary(
+    model: &str,
+    accept: bool,
+    hard: bool,
+    budget: f64,
+    max: u64,
+    tries: usize,
+    step: u64,
+) -> Result<()> {
+    use prism_core::canary as cn;
+    let cwd = std::env::current_dir()?;
+    let ws = Workspace::find(&cwd).ok();
+    let config = match &ws {
+        Some(w) => Config::load(w)?,
+        None => Config::default(),
+    };
+    let protocol = cn::Protocol::load(ws.as_ref());
+    let models = models::Models::new(&config);
+    let setup = Setup {
+        system_prompt: protocol.system_prompt(),
+        agents: vec![],
+        ext: Extensions::none(),
+        models,
+        config,
+        gates: Default::default(),
+    };
+    let backend_name = setup.config.backend.clone();
+    let id = setup.resolve_model(&backend_name, model).id;
+    let entry = prism_core::backend::provider_of(&setup.config, &backend_name)
+        .and_then(|p| setup.models.catalogue().find(p, &id));
+    let (max, note) = cn::cap_max(max, entry, setup.config.canary.headroom_tokens);
+    if let (Some(note), false) = (note, accept) {
+        println!("{note}");
+    }
+    if accept {
+        let report = cn::load(&id)?;
+        let Some(window) = report.recommended else {
+            bail!("the canary result for {id} has no recommended window; nothing to accept");
+        };
+        let ws = ws.context("--accept writes prism.toml; run it inside a workspace")?;
+        let path = ws.config_path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let new = prism_core::compaction::set_window(&text, model, window);
+        Config::parse(&new).context("the edited prism.toml would not parse; nothing written")?;
+        std::fs::write(&path, new)?;
+        println!(
+            "wrote [compaction.{model}] window = {window} to {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    let backend = setup.backend(None)?;
+    if !backend.capabilities().compaction_window {
+        bail!("backend {backend_name} cannot turn auto-compaction off, so a canary run would not be clean");
+    }
+    let scratch = Workspace::at(catalogue::cache_dir().join("canary").join("ws"));
+    std::fs::create_dir_all(&scratch.root)?;
+    let mut request = setup.session(
+        &scratch,
+        Overrides {
+            model: Some(&id),
+            tools: Some(&[]),
+            ..Overrides::default()
+        },
+    );
+    request.spec.compaction = prism_core::compaction::Compaction::Off;
+    request.spec.allow.clear();
+    if hard {
+        request.spec.system_prompt = cn::hard_system_prompt(&scratch.root);
+        request.spec.tools = cn::HARD_TOOLS.iter().map(|t| t.to_string()).collect();
+        request.spec.allow = cn::HARD_ALLOW.iter().map(|t| t.to_string()).collect();
+    }
+    let root = ws.as_ref().map_or(cwd.clone(), |w| w.root.clone());
+    let corpus = cn::corpus(&[root]);
+    println!(
+        "filler corpus: {}",
+        if corpus == cn::builtin_corpus() {
+            "built in"
+        } else {
+            "the workspace's own files"
+        }
+    );
+    let codename = cn::random_codename();
+    let mut prober = cn::SessionProber::new(backend, request, codename, corpus, budget)
+        .protocol(protocol.clone());
+    if hard {
+        // A file adds at most about a quarter of a step.
+        let chars = (step as f64 * 3.2 / 4.0).clamp(500.0, 12_000.0);
+        prober = prober.hard(chars as usize);
+    }
+    let params = cn::Params {
+        model: id.clone(),
+        hard,
+        step,
+        tries,
+        max,
+        budget_usd: budget,
+    };
+    let report = cn::search(&mut prober, &params, &mut |l| eprintln!("{l}"))?;
+    print!("{}", cn::summary(&report));
+    let saved = cn::save(&report)?;
+    println!("saved {}", saved.display());
+    if let Some(w) = &ws {
+        let mode = if hard { "-hard" } else { "" };
+        let name = format!("canary-{id}{mode}-{}.md", report.ts.replace(':', "-"));
+        let path = w.runs_dir().join(name);
+        std::fs::create_dir_all(w.runs_dir())?;
+        std::fs::write(&path, cn::markdown(&report, &protocol))?;
+        println!("saved {}", path.display());
+    }
+    if report.recommended.is_some() {
+        println!("to use it: prism canary --accept {model}");
+    }
+    Ok(())
+}
+
+pub fn advise(since: Option<&str>) -> Result<()> {
+    let ws = workspace()?;
+    let setup = Setup::load(&ws)?;
+    let hints = advisor::advise(&ws, &setup.config, &setup.models, since)?;
+    if hints.is_empty() {
+        println!("no recommendations");
+    }
+    for h in hints {
+        println!("{}", h.line());
+    }
+    Ok(())
+}
+
+pub fn stats(by: GroupBy, since: Option<&str>) -> Result<()> {
+    let records = stats::load(&workspace()?, since)?;
+    let (rows, total) = stats::aggregate(&records, by);
+    println!(
+        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10} {:>11}",
+        "key", "calls", "input", "output", "cache read", "cache write", "cost usd", "compactions"
+    );
+    for row in rows.iter().chain([&total]) {
+        print_row(row);
+    }
+    Ok(())
+}
+
+fn print_row(r: &Row) {
+    println!(
+        "{:<24} {:>6} {:>10} {:>10} {:>11} {:>11} {:>10.4} {:>11}",
+        r.key,
+        r.calls,
+        r.input_tokens,
+        r.output_tokens,
+        r.cache_read_tokens,
+        r.cache_creation_tokens,
+        r.cost_usd,
+        r.compactions
+    );
+}
+
+/// `prism dashboard [--json]`: a summary of every workspace in the user's registry.
+pub fn dashboard(json: bool) -> Result<()> {
+    use prism_core::dashboard::{self, Context, State};
+    let entries = prism_core::registry::Registry::user().list();
+    let probe = crate::remote::SshProbe;
+    let cx = Context {
+        remote: Some(&probe),
+        ..Context::default()
+    };
+    let list = dashboard::list_with(&entries, &cx);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!("no workspaces yet: run `prism init` in a folder, or open one");
+        return Ok(());
+    }
+    for s in &list {
+        let word = match (s.state, s.needs_you_reason) {
+            (State::NeedsYou, Some(r)) => format!(
+                "needs you ({})",
+                serde_json::to_value(r)?.as_str().unwrap_or("")
+            ),
+            (st, _) => serde_json::to_value(st)?
+                .as_str()
+                .unwrap_or("")
+                .replace('_', " "),
+        };
+        let place = s.host.as_deref().map_or("local".to_string(), |h| {
+            prism_core::registry::spec(h, &s.path)
+        });
+        let detail = s.detail.clone().unwrap_or_default();
+        println!(
+            "{word:<24} {:<18} {place:<24} {} today  {}  {detail}",
+            s.name,
+            prism_core::text::usd(s.cost_today_usd),
+            s.context_pct
+                .map_or("ctx -".to_string(), |p| format!("ctx {p}%")),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_pairs_parse() {
+        assert_eq!(parse_env("A=b=c").unwrap(), ("A".into(), "b=c".into()));
+        assert!(parse_env("nope").is_err());
+        assert!(parse_env("=x").is_err());
+    }
+}

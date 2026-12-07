@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/harness-core", "crates/harness", "crates/harness-egui"]
+members = ["crates/prism-core", "crates/prism", "crates/prism-egui"]
 resolver = "2"
 
 [workspace.package]

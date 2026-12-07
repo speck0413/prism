@@ -8,7 +8,7 @@ root=$(cd "$here/.." && pwd)
 name=$(basename "$out" .tar.gz)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/$name"
-install -m 0755 "$bin/harness" "$bin/harness-gui" "$tmp/$name/"
+install -m 0755 "$bin/prism" "$bin/prism-gui" "$tmp/$name/"
 if [ -f "$root/LICENSE" ]; then cp "$root/LICENSE" "$tmp/$name/LICENSE"; else cp "$here/LICENSE" "$tmp/$name/LICENSE"; fi
 # Linux archives carry the per-user installer so the extracted folder can install itself.
 if [ -f "$here/linux/install-user.sh" ] && [ "$(uname -s)" = Linux ]; then

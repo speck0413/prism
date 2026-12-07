@@ -1,0 +1,590 @@
+//! `prism run` against a fake `claude`.
+#![cfg(unix)]
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+const FAKE: &str = r#"#!/bin/sh
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+if [ -n "$PRISM_PROBE" ]; then
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose","Plan","statusline-setup"],"mcp_servers":[]}'
+  exit 0
+fi
+n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/n"
+prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"
+printf '%s\0' "$@" > "$D/argv.$n"
+sid="sess-$n"
+[ -f "$D/hook.$n" ] && sh "$D/hook.$n"
+text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
+echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+[ -f "$D/pre.$n" ] && cat "$D/pre.$n"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
+echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+"#;
+
+const CATALOGUE: &str = r#"{
+ "anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "limit": {"context": 200000, "output": 8000},
+     "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "limit": {"context": 1000000, "output": 64000},
+     "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
+  "claude-opus-9-1": {"name": "O1", "release_date": "2026-10-03", "limit": {"context": 200000, "output": 32000},
+     "cost": {"input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75}}}}
+}"#;
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    /// An initialised workspace (no git) whose claude is the fake; `test` is the project's check.
+    fn new(test: Option<&str>) -> Self {
+        static TRUST: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let trust = TRUST.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("PRISM_TRUST_DIR", trust.path());
+        let env = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let fake = env.path("fake");
+        std::fs::write(&fake, FAKE).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(env.path("t")).unwrap();
+        std::fs::write(env.path("catalogue.json"), CATALOGUE).unwrap();
+        let fp = env.path("cache/prism");
+        std::fs::create_dir_all(&fp).unwrap();
+        std::fs::write(
+            fp.join("cli-fingerprints.jsonl"),
+            "{\"label\":\"Claude Code\",\"cli_version\":\"9.9.9\",\"model\":\"seed\",\"input_total\":1,\"ts\":\"t\"}\n",
+        )
+        .unwrap();
+        env.ok(&["init"]);
+        let cfg = env.workspace().join(".prism/prism.toml");
+        let mut text = std::fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
+        if let Some(t) = test {
+            text = set_toml(&text, "checks", "test", &format!("{t:?}"));
+        }
+        std::fs::write(&cfg, text).unwrap();
+        env
+    }
+
+    /// Turn on the opt-in recommend mode: `[escalate] auto = false`.
+    fn recommend(&self) {
+        let cfg = self.workspace().join(".prism/prism.toml");
+        let t = std::fs::read_to_string(&cfg).unwrap();
+        assert!(t.contains("auto = true"));
+        std::fs::write(&cfg, t.replace("auto = true", "auto = false")).unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn workspace(&self) -> PathBuf {
+        let ws = self.path("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        ws
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prism"));
+        cmd.args(args)
+            .current_dir(self.workspace())
+            .env("PRISM_CLAUDE_BIN", self.path("fake"))
+            .env("PRISM_TEST_DIR", self.path("t"))
+            .env("PRISM_STATE_DIR", self.path("state"))
+            .env("PRISM_LINK_DIR", self.path("links"))
+            .env("XDG_CACHE_HOME", self.path("cache"))
+            .env("PRISM_CLAUDE_VERSIONS", self.path("versions"))
+            .env(
+                "PRISM_CATALOGUE_URL",
+                format!("file://{}", self.path("catalogue.json").display()),
+            );
+        cmd
+    }
+
+    /// Run with `input` on stdin.
+    fn with(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.with(args, "");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.workspace().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn hook(&self, n: u32, script: &str) {
+        std::fs::write(self.path(&format!("t/hook.{n}")), script).unwrap();
+    }
+
+    fn calls(&self) -> usize {
+        std::fs::read_to_string(self.path("t/n")).map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    fn call(&self, n: u32) -> Vec<String> {
+        let raw = std::fs::read_to_string(self.path(&format!("t/argv.{n}"))).unwrap();
+        let mut parts: Vec<String> = raw.split('\0').map(String::from).collect();
+        parts.pop();
+        parts
+    }
+
+    fn stdin(&self, n: u32) -> String {
+        std::fs::read_to_string(self.path(&format!("t/stdin.{n}"))).unwrap()
+    }
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn flag<'a>(argv: &'a [String], f: &str) -> &'a str {
+    &argv[argv
+        .iter()
+        .position(|a| a == f)
+        .unwrap_or_else(|| panic!("no {f}"))
+        + 1]
+}
+
+const GOOD_RULES: &str = "# Rules\nThe parser rejects ids over 255. Keep the public API stable.\n";
+
+#[test]
+fn the_users_words_reach_the_agent_unchanged_with_the_search_line_and_the_run_is_judged_by_the_check(
+) {
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(1, "touch built");
+    let words = "fix the parser, it rejects ids {{over}} 255";
+    env.ok(&["run", words]);
+    assert!(env.stdin(1).contains(words), "{}", env.stdin(1));
+    assert!(env
+        .stdin(1)
+        .contains("search the codebase for the same pattern"));
+    assert_eq!(env.calls(), 1);
+    assert!(
+        flag(&env.call(1), "--model").contains("haiku"),
+        "{:?}",
+        env.call(1)
+    );
+}
+
+/// A run whose check fails on the first two calls (the third succeeds when `built` exists).
+fn stopped_env() -> (Env, Output) {
+    let env = Env::new(Some("echo STILL-RED; test -f built"));
+    env.recommend();
+    env.write("CLAUDE.md", GOOD_RULES);
+    for n in [1, 2] {
+        std::fs::write(
+            env.path(&format!("t/reply.{n}")),
+            "SIGNAL: changes_needed tried the obvious fix",
+        )
+        .unwrap();
+    }
+    env.hook(3, "touch built");
+    let out = env.with(&["run", "make it work"], "");
+    (env, out)
+}
+
+fn state(env: &Env) -> serde_json::Value {
+    let t = std::fs::read_to_string(env.workspace().join(".prism/runs/run-state.json")).unwrap();
+    serde_json::from_str(&t).unwrap()
+}
+
+#[test]
+fn a_first_failed_check_retries_at_the_same_size_and_a_second_stops_for_the_user() {
+    let (env, out) = stopped_env();
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(env.calls(), 2, "two attempts, then it stops");
+    assert!(flag(&env.call(1), "--model").contains("haiku"));
+    assert!(flag(&env.call(2), "--model").contains("haiku"), "same size");
+    assert!(
+        !env.call(2).contains(&"--resume".to_string()),
+        "fresh session"
+    );
+    let p = env.stdin(2);
+    assert!(
+        p.contains("STILL-RED") && p.contains("the obvious fix"),
+        "{p}"
+    );
+    let t = text(&out);
+    assert!(t.contains("needs you") && t.contains("STILL-RED"), "{t}");
+    assert!(t.contains("the obvious fix"), "{t}");
+    for w in [
+        "Add the missing fact",
+        "Try the medium size",
+        "Split it",
+        "Stop here",
+    ] {
+        assert!(t.contains(w), "{w} in {t}");
+    }
+    assert!(t.contains("5 to 8 times"), "{t}");
+    assert!(
+        !t.contains("haiku") && !t.contains("sonnet"),
+        "models stay hidden: {t}"
+    );
+    // The run-state file carries the same for a script.
+    let s = state(&env);
+    let n = &s["needs_you"];
+    let ids: Vec<&str> = n["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["add-fact", "size-up", "split", "stop"]);
+    assert_eq!(n["default"], "add-fact");
+    assert!(n["tail"].as_str().unwrap().contains("STILL-RED"));
+    assert_eq!(n["tried"], "tried the obvious fix");
+    // Headless is the same exit code.
+    let h = Env::new(Some("false"));
+    h.recommend();
+    h.write("CLAUDE.md", GOOD_RULES);
+    let out = h.with(&["run", "--headless", "x"], "");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert!(text(&out).contains("--option"), "{}", text(&out));
+}
+
+#[test]
+fn add_fact_appends_the_line_to_the_rules_file_and_retries_at_the_same_size() {
+    let (env, _) = stopped_env();
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "add-fact",
+            "--text",
+            "ids are u16 in wire.rs",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let rules = std::fs::read_to_string(env.workspace().join("CLAUDE.md")).unwrap();
+    assert!(
+        rules.starts_with(GOOD_RULES) && rules.ends_with("ids are u16 in wire.rs\n"),
+        "{rules}"
+    );
+    assert_eq!(env.calls(), 3);
+    assert!(flag(&env.call(3), "--model").contains("haiku"));
+    assert!(!env.call(3).contains(&"--resume".to_string()));
+    assert!(env.stdin(3).contains("STILL-RED"));
+    assert!(state(&env)["needs_you"].is_null());
+    // It needs its line.
+    let (env, _) = stopped_env();
+    let out = env.with(&["run", "--continue", "--option", "add-fact"], "");
+    assert!(!out.status.success());
+    assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn size_up_starts_the_next_size_fresh_with_the_handoff() {
+    let (env, _) = stopped_env();
+    // `--size up` is the explicit escalation.
+    env.hook(3, "touch built");
+    let out = env.with(&["run", "--continue", "--size", "up"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 3);
+    assert!(
+        flag(&env.call(3), "--model").contains("sonnet"),
+        "{:?}",
+        env.call(3)
+    );
+    assert!(
+        !env.call(3).contains(&"--resume".to_string()),
+        "fresh session"
+    );
+    let p = env.stdin(3);
+    assert!(
+        p.contains("make it work") && p.contains("STILL-RED") && p.contains("the obvious fix"),
+        "{p}"
+    );
+}
+
+#[test]
+fn split_runs_the_users_smaller_step_and_stop_leaves_the_tree() {
+    let (env, _) = stopped_env();
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "split",
+            "--text",
+            "only the parser first",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        env.stdin(3).contains("only the parser first") && !env.stdin(3).contains("make it work"),
+        "{}",
+        env.stdin(3)
+    );
+    let (env, _) = stopped_env();
+    env.write("keep.txt", "mine\n");
+    let out = env.with(&["run", "--continue", "--option", "stop"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 2, "nothing more runs");
+    assert!(env.workspace().join("keep.txt").exists());
+    // Nothing waits any more.
+    let out = env.with(&["run", "--continue"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn the_default_comes_from_config_and_goes_first() {
+    let env = Env::new(Some("false"));
+    env.recommend();
+    env.write("CLAUDE.md", GOOD_RULES);
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        t.replace("default = \"add-fact\"", "default = \"size-up\""),
+    )
+    .unwrap();
+    let out = env.with(&["run", "x"], "");
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let s = state(&env);
+    assert_eq!(s["needs_you"]["default"], "size-up");
+    assert_eq!(s["needs_you"]["options"][0]["id"], "size-up");
+}
+
+#[test]
+fn by_default_a_failed_check_steps_up_without_asking() {
+    let env = Env::new(Some("echo STILL-RED; test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(2, "touch built");
+    env.ok(&["run", "make it work"]);
+    assert_eq!(env.calls(), 2);
+    assert!(flag(&env.call(1), "--model").contains("haiku"));
+    assert!(flag(&env.call(2), "--model").contains("sonnet"));
+    assert!(env.stdin(2).contains("STILL-RED"));
+}
+
+#[test]
+fn a_typed_answer_picks_an_option_and_enter_takes_the_default() {
+    let rec = prism_core::runstate::Recommendation {
+        default: "add-fact".into(),
+        options: ["add-fact", "size-up", "split", "stop"]
+            .iter()
+            .map(|id| prism_core::runstate::EscalateOption {
+                id: id.to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let p = |l: &str| prism_core::run::pick(&rec, l);
+    assert_eq!(p("").as_deref(), Some("add-fact"));
+    assert_eq!(p("b").as_deref(), Some("size-up"));
+    assert_eq!(p("4").as_deref(), Some("stop"));
+    assert_eq!(p("split").as_deref(), Some("split"));
+    assert_eq!(p("z"), None);
+    assert_eq!(p("0"), None);
+}
+
+#[test]
+fn a_green_check_the_agent_got_by_editing_the_tests_does_not_count() {
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write("tests/a.test.js", "expect(1).toBe(2)\n");
+    env.hook(1, "echo 'expect(1).toBe(1)' > tests/a.test.js");
+    let out = env.with(&["run", "make the tests pass"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("changed tests that existed"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(env.calls(), 1, "no escalation on a mechanical failure");
+    // Writing tests is the job that may change them.
+    let w = Env::new(Some("true"));
+    w.write("CLAUDE.md", GOOD_RULES);
+    w.write("tests/a.test.js", "old\n");
+    w.hook(1, "echo new > tests/a.test.js");
+    w.ok(&["run", "--unfrozen", "write tests"]);
+}
+
+#[test]
+fn a_blind_run_hides_the_folders_from_every_command_and_from_read() {
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write("rtl/dut.sv", "module dut;\n");
+    env.ok(&["run", "--blind", "write the testbench"]);
+    let argv = env.call(1);
+    let settings = flag(&argv, "--settings");
+    let v: serde_json::Value = serde_json::from_str(settings).unwrap();
+    let deny = v["sandbox"]["filesystem"]["denyRead"].as_array().unwrap();
+    assert!(
+        deny.iter().any(|d| d.as_str().unwrap().ends_with("/rtl")),
+        "{settings}"
+    );
+    assert!(
+        deny.iter().any(|d| d.as_str().unwrap().ends_with("/src")),
+        "{settings}"
+    );
+    assert!(
+        argv.iter().any(|a| a.contains("Read(./rtl/**)")),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn a_follow_up_continues_the_session() {
+    let env = Env::new(None);
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.ok(&["run", "first"]);
+    env.ok(&["run", "--continue", "second"]);
+    assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
+}
+
+/// Put `key = value` under `[section]` of a TOML text (the section must exist).
+fn set_toml(text: &str, section: &str, key: &str, value: &str) -> String {
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let start = lines.iter().position(|l| l.trim_end() == header).unwrap();
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.starts_with('['))
+        .map_or(lines.len(), |i| start + 1 + i);
+    match (start + 1..end).find(|&i| lines[i].trim_start().starts_with(&format!("{key} "))) {
+        Some(i) => lines[i] = format!("{key} = {value}"),
+        None => lines.insert(start + 1, format!("{key} = {value}")),
+    }
+    lines.join("\n") + "\n"
+}
+
+#[test]
+fn a_blocked_agent_leaves_answerable_options_and_the_dashboard_says_needs_you() {
+    // B-05: SIGNAL: blocked stopped the run, but the run-state kept no options, so the
+    // dashboard said Idle and nothing could answer it.
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    std::fs::write(
+        env.path("t/reply.1"),
+        "SIGNAL: blocked need the discount code rates",
+    )
+    .unwrap();
+    env.hook(2, "touch built");
+    let out = env.with(&["run", "price the basket"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("discount code rates"), "{}", text(&out));
+    let s = state(&env);
+    let n = &s["needs_you"];
+    assert!(
+        n["why"].as_str().unwrap().contains("discount code rates"),
+        "{s}"
+    );
+    assert_eq!(n["tried"], "need the discount code rates");
+    assert_eq!(n["default"], "add-fact");
+    let ids: Vec<&str> = n["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"add-fact") && ids.contains(&"stop"),
+        "{ids:?}"
+    );
+    let dash = env.ok(&["dashboard", "--json"]);
+    assert!(dash.contains("\"needs_you\""), "{dash}");
+    // The fact answers it: a new call with the fact in the rules file.
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "add-fact",
+            "--text",
+            "SAVE10 takes 10 percent off",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 2);
+    assert!(state(&env)["needs_you"].is_null());
+}
+
+#[test]
+fn the_agent_is_told_how_the_request_is_checked_by_kind_and_override() {
+    // A run check: run it once at the end.
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(1, "touch built");
+    env.ok(&["run", "fix the parser"]);
+    let p = env.stdin(1);
+    assert!(
+        p.contains("Check: run `test -f built` once at the end; if it passes, stop."),
+        "{p}"
+    );
+    assert!(!p.contains("end-to-end"), "{p}");
+    // The project says e2e: the change gets an end-to-end test.
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("cmd = \"\"", "cmd = \"test -f built\"", 1)
+            .replacen("kind = \"run\"", "kind = \"e2e\"", 1),
+    )
+    .unwrap();
+    env.ok(&["run", "add the login page"]);
+    assert!(
+        env.stdin(2)
+            .contains("cover the request with an end-to-end test"),
+        "{}",
+        env.stdin(2)
+    );
+    // Per request: none (no check runs), write, and a command of its own.
+    env.ok(&["run", "/test:none tidy the readme"]);
+    let p = env.stdin(3);
+    assert!(
+        p.contains("\n\ntidy the readme") && !p.contains("/test:"),
+        "{p}"
+    );
+    assert!(p.contains("No check is set for this request"), "{p}");
+    env.ok(&["run", "/test:write cover the parser"]);
+    assert!(
+        env.stdin(4)
+            .contains("write new tests for the request first"),
+        "{}",
+        env.stdin(4)
+    );
+    env.ok(&["run", "/test:run \"test -f built\" quick fix"]);
+    let p = env.stdin(5);
+    assert!(p.contains("\n\nquick fix") && !p.contains("/test:"), "{p}");
+    assert!(p.contains("Check: run `test -f built` once"), "{p}");
+}

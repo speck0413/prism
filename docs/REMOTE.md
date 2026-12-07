@@ -4,75 +4,75 @@ Run a workspace on another machine over SSH and talk to a live session from here
 on the remote, so closing the laptop, losing Wi-Fi or quitting the terminal does not stop it.
 
 When ssh is not available there is a second transport, an encrypted direct connection (see "Direct
-TLS transport" below). It carries the same `harness rpc` messages; every `remote` command accepts
+TLS transport" below). It carries the same `prism rpc` messages; every `remote` command accepts
 `HOST:PATH` (ssh) or `tls://HOST:PORT/PATH` (TLS), and the dashboard lists both.
 
 Any OS can be the host (Linux, macOS or Windows) and any OS can be the client. The transport is the
-system OpenSSH client, and the client runs exactly one thing on the host: `harness rpc`. Everything
+system OpenSSH client, and the client runs exactly one thing on the host: `prism rpc`. Everything
 else is JSON sent to that process, never shell text, so it does not matter whether the host's shell
 is sh, zsh, cmd or PowerShell.
 
 ## Requirements on the host
 - An SSH server (see "Setting up a host" below), key-based login. Every ssh call uses
-  `BatchMode=yes`: a host that needs a password fails with a message instead of hanging. Harness
+  `BatchMode=yes`: a host that needs a password fails with a message instead of hanging. Prism
   never reads, stores or sends passwords. Host names, keys and jump hosts come from `~/.ssh/config`.
-- `harness` for that host's OS and architecture (`harness remote install HOST` copies this binary
+- `prism` for that host's OS and architecture (`prism remote install HOST` copies this binary
   when the platform matches).
-- `claude` installed and already signed in on the host. Harness never signs in for you.
+- `claude` installed and already signed in on the host. Prism never signs in for you.
 
 ## Commands
-    harness remote check HOST[:PATH]             harness path and version, OS and architecture, claude (path and version), signed in
-    harness remote install HOST [--yes]          scp this binary to the host's per-OS install path (asks y/N)
-    harness remote init HOST:PATH                harness init in PATH (the directory must exist)
-    harness remote chat HOST:PATH [--model M]    start or reuse a detached session there, attach
-    harness remote attach HOST:PATH [ID]         reattach; default: the newest session still running
-    harness remote sessions HOST:PATH            list sessions
-    harness remote run HOST:PATH -- ARGS...      run a harness command detached, e.g. -- run
-    harness remote logs HOST:PATH [--follow]     newest .harness/runs/remote-<ts>.log; --follow ends with the run
-    harness remote stop HOST:PATH [ID]           stop a session (default: newest not stopped); prints its final status
+    prism remote check HOST[:PATH]             prism path and version, OS and architecture, claude (path and version), signed in
+    prism remote install HOST [--yes]          scp this binary to the host's per-OS install path (asks y/N)
+    prism remote init HOST:PATH                prism init in PATH (the directory must exist)
+    prism remote chat HOST:PATH [--model M]    start or reuse a detached session there, attach
+    prism remote attach HOST:PATH [ID]         reattach; default: the newest session still running
+    prism remote sessions HOST:PATH            list sessions
+    prism remote run HOST:PATH -- ARGS...      run a prism command detached, e.g. -- run
+    prism remote logs HOST:PATH [--follow]     newest .prism/runs/remote-<ts>.log; --follow ends with the run
+    prism remote stop HOST:PATH [ID]           stop a session (default: newest not stopped); prints its final status
 
 `PATH` is absolute on the host (`/srv/app`, `C:\work\app`) or starts with `~/`. `remote check
 HOST:PATH` also uses that workspace's `[backends.claude] cli` to resolve claude. Claude is resolved
-by the backend's own rules: `$HARNESS_CLAUDE_BIN`, the workspace `cli`, `claude` on PATH, then
+by the backend's own rules: `$PRISM_CLAUDE_BIN`, the workspace `cli`, `claude` on PATH, then
 `~/.local/bin/claude` (`claude.exe` on Windows), then the newest file in
 `~/.local/share/claude/versions` (a non-interactive ssh PATH lacks `~/.local/bin`). The hidden
-`harness which-claude` prints the same resolution locally.
+`prism which-claude` prints the same resolution locally.
 
-`remote run` starts the command detached with `.harness/runs/remote-<ts>.exit` holding its exit code
+`remote run` starts the command detached with `.prism/runs/remote-<ts>.exit` holding its exit code
 when it ends. `remote logs --follow` prints new text until that file appears, then prints
 `exit code: N` and exits with N.
 
-Locally the same sessions exist without ssh: `harness session start|list|attach|stop` and
-`harness chat --detached`. In an attached session type a line to send it; `/interrupt` aborts the
+Locally the same sessions exist without ssh: `prism session start|list|attach|stop` and
+`prism chat --detached`. In an attached session type a line to send it; `/interrupt` aborts the
 running turn, `/stop` ends the session, `/detach` (or end of input) leaves it running.
 
-A host with a harness older than this protocol prints one message: `harness on HOST is too old for
-remote use ... Upgrade it with: harness remote install HOST`. A remote command that finds no harness
-prints `harness remote install HOST`. `remote install` is never run implicitly, and a platform
-mismatch is refused: harness never cross-compiles, so build or download the matching one.
+A host with a prism older than this protocol prints one message: `prism on HOST is too old for
+remote use ... Upgrade it with: prism remote install HOST`. A remote command that finds no prism
+prints `prism remote install HOST`. `remote install` is never run implicitly, and a platform
+mismatch is refused: prism never cross-compiles, so build or download the matching one.
 
-## Finding harness on the host
+## Finding prism on the host
 The client tries these ssh commands in order, each a plain string with nothing to quote:
 
-1. `harness rpc` (harness is on the host's PATH)
-2. `~/.local/bin/harness rpc` (the Unix install path: Linux, macOS)
-3. `%LOCALAPPDATA%\harness\harness.exe rpc` (the Windows install path)
+1. `prism rpc` (prism is on the host's PATH)
+2. `~/.local/bin/prism rpc` (the Unix install path: Linux, macOS)
+3. `%LOCALAPPDATA%\prism\prism.exe rpc` (the Windows install path)
 
 The first that answers `hello` wins. A connection failure (ssh exit 255: no route, refused, no key)
 stops the search with that error. The first successful `hello` records the host's OS, architecture
 and which command worked in `remote-hosts.json` in the per-user state directory (see below); later
 calls go straight to that command, and a known OS never tries the other OS's install path. Set
-`HARNESS_REMOTE_BIN` to the harness path on the host (no spaces) to have it tried first.
+`PRISM_REMOTE_BIN` to the prism path on the host (no spaces) to have it tried first.
 
-`remote install` has to ask a host without harness what it runs, once, with fixed commands:
+`remote install` has to ask a host without prism what it runs, once, with fixed commands:
 `uname -sm` (Linux, macOS), else `cmd /c echo %PROCESSOR_ARCHITECTURE%` (Windows; works in cmd and
-PowerShell). It then copies the binary with `scp` to `.local/bin/harness.new` (Unix) or
-`AppData/Local/harness/harness.exe.new` (Windows; relative to the login directory, which is the
+PowerShell). It then copies the binary with `scp` to `.local/bin/prism.new` (Unix) or
+`AppData/Local/prism/prism.exe.new` (Windows; relative to the login directory, which is the
 home) and moves it into place, so a running copy is never overwritten in place. The install paths
 assume the default `%LOCALAPPDATA%` (`C:\Users\NAME\AppData\Local`).
 
 ## The protocol
-`harness rpc` reads requests from stdin and writes responses and notifications to stdout, one JSON
+`prism rpc` reads requests from stdin and writes responses and notifications to stdout, one JSON
 object per line, JSON-RPC 2.0. Nothing else is written to stdout. Each request is answered on its own
 thread, so a streaming call does not block the next request; match responses by `id`. When stdin
 closes, streams end and the process exits (detached sessions keep running). Lines the client reads
@@ -82,11 +82,11 @@ that are not JSON objects (a login banner) are ignored.
     <- {"jsonrpc":"2.0","id":1,"result":{"protocol":1,"version":"0.1.0","os":"linux",...}}
 
 All methods except `hello` take `path`: the workspace directory on the host (absolute, or `~/...`).
-The workspace is the nearest directory at or above it that has `.harness/`.
+The workspace is the nearest directory at or above it that has `.prism/`.
 
 | method | params | result |
 |---|---|---|
-| `hello` | `protocol`?, `path`?, `signin`? (default true) | `{protocol, version, os, arch, harness_path, claude:{path,version,error}, loggedIn}` |
+| `hello` | `protocol`?, `path`?, `signin`? (default true) | `{protocol, version, os, arch, prism_path, claude:{path,version,error}, loggedIn}` |
 | `init` | `path` | `{created:[...], already_initialised}` |
 | `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...) |
 | `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers}]}`, newest first; `viewers` is how many attach streams look at the session now |
@@ -95,11 +95,11 @@ The workspace is the nearest directory at or above it that has `.harness/`.
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
 | `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
 | `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
-| `run` | `path`, `args`: [string] | `{log_id, log}`: a detached harness command |
+| `run` | `path`, `args`: [string] | `{log_id, log}`: a detached prism command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
 | `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |
 | `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
-| `settings.get` | `path` | harness.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
+| `settings.get` | `path` | prism.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
 | `settings.set` | `path`, `key` (`show_models`, `model`), `value` | `{message}` |
 | `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `memory`), `text` / `key` | `{message}` |
 | `settings.trust` | `path`, `seen`? (file name to hash) | `{message}`: trusts the extensions, refused if the code is not what `seen` says was shown |
@@ -134,7 +134,7 @@ response when the stream ends.
 
 `session.attach` sends every event with `seq` greater than `from_seq`, then follows. It also sends
 `session.viewers` whenever the number of people attached changes (at least 1: the stream itself).
-Every attached stream is a viewer: it touches a file under `.harness/runs/live/<id>/viewers/` every
+Every attached stream is a viewer: it touches a file under `.prism/runs/live/<id>/viewers/` every
 2 s, the holder counts the files touched in the last 6 s once a second and writes `viewers` into
 `state.json`. When the holder takes a line from the inbox it logs a `user` event
 (`{"type":"user","text":...,"cid":...}`), so every viewer sees every sender's messages in order,
@@ -149,7 +149,7 @@ A failed request has `error: {code, message, data:{type}}`; `type` is one of:
 
 | type | meaning |
 |---|---|
-| `not_initialised` | the folder has no `.harness/` (use `init`) |
+| `not_initialised` | the folder has no `.prism/` (use `init`) |
 | `claude_missing` | claude was not found or does not run on the host |
 | `not_signed_in` | claude is not signed in; sign in on the host yourself |
 | `bad_path` | the path is empty, relative, or not a directory on the host |
@@ -163,19 +163,19 @@ A failed request has `error: {code, message, data:{type}}`; `type` is one of:
 `code` is -32602 for `bad_params`, -32601 for `unknown_method` and -32000 for the rest.
 
 ## Using it from a UI
-The terminal UI and the desktop app open `host:path` through one trait, `harness_core::api::Workspace`,
+The terminal UI and the desktop app open `host:path` through one trait, `prism_core::api::Workspace`,
 that a folder on this machine (`LocalWorkspace`) and one over rpc (`remote::RemoteWorkspace`) both
 implement: runs, context,
 status, live `watch`, sessions, chat, stop session, logs. View code never asks where the folder is.
 
-How the bytes travel is one more seam, `harness_core::client::Transport` (`launch(host, command)`
+How the bytes travel is one more seam, `prism_core::client::Transport` (`launch(host, command)`
 returns a `Link`: a writer, a reader, and a handle on the far end). `SshTransport` is the system
-`ssh`; `harness_core::tls::TlsTransport` is the direct TLS connection (see below); another transport
+`ssh`; `prism_core::tls::TlsTransport` is the direct TLS connection (see below); another transport
 only has to give back a `Link`. `AutoTransport` picks by address: `tls://host:port` is TLS, anything
 else is ssh, and it is what both UIs and the `remote` commands use, so reconnect, several viewers and
 live events work the same over either. A `tls://` address that was never paired is not an error to
 retry: the connect dialog (egui) and Open remote (TUI) say to pair first and show
-`harness remote pair HOST:PORT` to copy; pairing itself is only ever done in a terminal. One connection is shared by all
+`prism remote pair HOST:PORT` to copy; pairing itself is only ever done in a terminal. One connection is shared by all
 callers; a reader thread routes each answer to the request waiting for it and each notification to
 the stream named in `stream`.
 
@@ -187,7 +187,7 @@ it shows. An attached chat session is attached again from the last `seq` it saw;
 typed meanwhile is held in the client, sent with a `cid` once the inbox is reachable, and never sent
 twice.
 
-## Files (all under `.harness/runs/live/<id>/` on the machine that runs the session)
+## Files (all under `.prism/runs/live/<id>/` on the machine that runs the session)
 | file | written by | content |
 |---|---|---|
 | `inbox.jsonl` | anyone | one user message per line: `{"text":"...","cid":"..."}` (`cid` is optional; a bare line is taken as text); the holder tails it by byte offset, logs a `user` event and sends each line, queued mid-turn |
@@ -197,21 +197,21 @@ twice.
 | `control` | anyone | `interrupt` or `stop`, one per line, tailed by offset |
 | `holder.log` | holder | the holder's stderr |
 
-The holder (`harness session serve ID`) refreshes the heartbeat every 2 s; a session is `stale` after
+The holder (`prism session serve ID`) refreshes the heartbeat every 2 s; a session is `stale` after
 10 s without one (the holder died or the machine slept). One-shot runs (`run`) log to
-`.harness/runs/remote-<ts>.log`.
+`.prism/runs/remote-<ts>.log`.
 
 ## How reconnection works
 `remote chat` and `remote attach` open one rpc connection and send `session.attach` with the last
 sequence number they saved. Every event carries its `seq`; the last one shown is saved per user in
-`$HARNESS_STATE_DIR`, else `$XDG_STATE_HOME/harness`, `%LOCALAPPDATA%\harness` or
-`~/.local/state/harness` (file `remote-seq.json`, keyed by host, path and id). A reattach replays
+`$PRISM_STATE_DIR`, else `$XDG_STATE_HOME/prism`, `%LOCALAPPDATA%\prism` or
+`~/.local/state/prism` (file `remote-seq.json`, keyed by host, path and id). A reattach replays
 exactly what was missed, then follows. The seq is written (temp file, then rename) at most once a
 second while events arrive, and on exit, so even a killed client loses at most the last second. When
-the connection drops, harness prints
-`connection lost; the remote session keeps running. Reattach with: harness remote attach HOST:PATH ID`
+the connection drops, prism prints
+`connection lost; the remote session keeps running. Reattach with: prism remote attach HOST:PATH ID`
 and exits non-zero; it never stops the remote session. If `session.start` fails with `claude_missing`
-or `not_signed_in`, or the first event of a session is an error, harness reports it, tells you to
+or `not_signed_in`, or the first event of a session is an error, prism reports it, tells you to
 log in on the host yourself, and stops. Lines you type while attached are sent with `session.send`.
 
 The same state directory holds `workspaces.json` (the dashboard's list) and `remote-hosts.json`
@@ -220,22 +220,22 @@ The same state directory holds `workspaces.json` (the dashboard's list) and `rem
 ## Dashboard
 A remote workspace's card is the `status` summary the host computed from its own files, so it shows
 real tasks, cost and state. If the connection cannot be made (no route, no key, timeout) the card is
-`needs_you` with reason `connection_lost`: the person must reconnect. A host with no harness, an old
+`needs_you` with reason `connection_lost`: the person must reconnect. A host with no prism, an old
 one, a folder that is not set up, or a folder that does not exist is `unknown` with the reason in
 `detail`.
 
 ## Detaching, per OS
 The holder is started by `session start`, which returns once `state.json` exists, and survives the
 starter exiting.
-- Linux and macOS: in tmux session `harness-<id>` when `tmux` is on PATH (the holder's environment
+- Linux and macOS: in tmux session `prism-<id>` when `tmux` is on PATH (the holder's environment
   goes through a private file that is deleted, never a command line), else `setsid nohup`, else a
-  separate process group. `HARNESS_NO_TMUX=1` skips tmux.
+  separate process group. `PRISM_NO_TMUX=1` skips tmux.
 - Windows: a spawn with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`. No tmux, no shell.
 
 One-shot runs (`run`) never use tmux.
 
 ## Setting up a host
-The host needs an SSH server that accepts your key, then `harness` (see `remote install`) and a
+The host needs an SSH server that accepts your key, then `prism` (see `remote install`) and a
 signed-in `claude`. Connect once by hand (`ssh HOST`) to accept the host key.
 
 - **Linux**: install `openssh-server` (`sudo apt install openssh-server`, or `sudo dnf install
@@ -249,13 +249,13 @@ signed-in `claude`. Connect once by hand (`ssh HOST`) to accept the host key.
   `C:\Users\NAME\.ssh\authorized_keys`; for an administrator account it goes in
   `C:\ProgramData\ssh\administrators_authorized_keys` instead, and that file must be owned by
   Administrators and SYSTEM only. The default shell (cmd) is fine; PowerShell works too, since
-  harness sends it only the launch commands above. Install claude there too and sign in once
+  prism sends it only the launch commands above. Install claude there too and sign in once
   at its own console.
 
 ## Windows notes
-- The client side works on Windows with the built-in OpenSSH (`ssh`, `scp`); `HARNESS_SSH_BIN` and
-  `HARNESS_SCP_BIN` select other executables. Arguments are passed as a vector, never through a shell.
-- The Windows install path is `%LOCALAPPDATA%\harness\harness.exe`; the host's own `%LOCALAPPDATA%`
+- The client side works on Windows with the built-in OpenSSH (`ssh`, `scp`); `PRISM_SSH_BIN` and
+  `PRISM_SCP_BIN` select other executables. Arguments are passed as a vector, never through a shell.
+- The Windows install path is `%LOCALAPPDATA%\prism\prism.exe`; the host's own `%LOCALAPPDATA%`
   expands it, so a user name with spaces needs no quoting.
 - Paths in `HOST:PATH` may carry a drive letter (`win:C:\work\app`); only the first colon splits.
 - `remote install` is refused when the host's OS or architecture differs from this build; copy a
@@ -263,7 +263,7 @@ signed-in `claude`. Connect once by hand (`ssh HOST`) to accept the host key.
 
 ## What is never copied
 Passwords, keys, tokens, `~/.claude` or any Claude credentials, and environment secrets. The only
-file `harness` sends to a host is its own binary, only after you confirm (or pass `--yes`). The
+file `prism` sends to a host is its own binary, only after you confirm (or pass `--yes`). The
 tmux launch forwards no `ANTHROPIC_*` or other credential variables.
 
 ## Direct TLS transport
@@ -272,20 +272,20 @@ home LAN), not on the open internet: it is meant to be reachable only by machine
 with the pairing code and certificate pin as a second lock. Example on a tailnet:
 
     # on the host
-    harness serve --listen 100.64.1.2:7443
+    prism serve --listen 100.64.1.2:7443
     # on the client, once
-    harness remote pair 100.64.1.2:7443        # type the code the server printed
+    prism remote pair 100.64.1.2:7443        # type the code the server printed
     # afterwards, as with ssh but with a tls:// address
-    harness remote chat tls://100.64.1.2:7443/srv/app
-    harness remote sessions tls://100.64.1.2:7443/~/app    # ~/ paths: tls://HOST:PORT/~/app
+    prism remote chat tls://100.64.1.2:7443/srv/app
+    prism remote sessions tls://100.64.1.2:7443/~/app    # ~/ paths: tls://HOST:PORT/~/app
 
-`harness serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. The
+`prism serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. The
 address is canonicalised first (so `[::ffff:0.0.0.0]` is the wildcard it is), and only private
 addresses are accepted: loopback, RFC 1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64.0.0/10
 (tailnets), link-local, and IPv6 unique-local `fc00::/7`. The wildcard (`0.0.0.0`, `::`) and any
 public address are refused unless `--allow-public` is also given. It prints the
 certificate's SHA-256 fingerprint and, when no client is paired yet (or with `--pair`; or Enter on a
-terminal), a pairing code. `harness serve --list-clients` shows the paired clients; `harness serve
+terminal), a pairing code. `prism serve --list-clients` shows the paired clients; `prism serve
 --revoke NAME` removes one (new connections are refused at once and open ones end within a few
 seconds; there is no need to restart the server). `remote check`, `init`, `chat`, `attach`,
 `sessions`, `run`, `logs` and `stop` work over either transport; `remote install` is ssh only.
@@ -326,7 +326,7 @@ seconds; there is no need to restart the server). `remote check`, `init`, `chat`
   client that merely goes quiet mid-exchange does not. One 10 s deadline covers the TLS handshake and
   authentication together, lines before authentication are limited to 4 KiB, and at most 64
   authenticated connections are open. Connections that have not authenticated are budgeted apart:
-  4 per address and 16 in total. `harness remote pair` asks for the code before it connects, so a
+  4 per address and 16 in total. `prism remote pair` asks for the code before it connects, so a
   slow typist never runs into that deadline.
 - **Pairing messages are checked before they cost anything**: the SPAKE2 message must be 33 bytes of
   hex and a valid point before an attempt is used, so junk from a stranger cannot burn the code.
@@ -335,7 +335,7 @@ seconds; there is no need to restart the server). `remote check`, `init`, `chat`
   temporary file, so `--revoke` and concurrent pairings never undo each other. If the file exists
   but cannot be parsed, `serve`, pairing and `--revoke` refuse to run (and never overwrite it)
   until you fix or move it; connections fail closed meanwhile. The same applies to `remote-tls.json`
-  on the client: `harness remote pair` reads it before it connects or asks for the code, so a damaged
+  on the client: `prism remote pair` reads it before it connects or asks for the code, so a damaged
   file stops it with a message and no server code is spent, and other commands report the damage
   instead of saying "not paired".
 - The key exchange is classical (X25519, P-256); the `ring` provider has no post-quantum groups.
@@ -355,7 +355,7 @@ What it protects against, assuming the pairing code was typed from the server's 
 
 What it does **not** protect against:
 - **A compromised host.** The server runs as the user who started it, and a paired client can start
-  claude sessions and run harness commands as that user (exactly like ssh).
+  claude sessions and run prism commands as that user (exactly like ssh).
 - **A stolen client credential file** (`remote-tls.json`): whoever holds it is that client until you
   `--revoke` it. Keep the file private, keep the disk encrypted, and revoke a lost laptop at once.
 - **Someone who sees the pairing code on your screen** (or shoulder-surfs it) within its 10 minutes
@@ -366,7 +366,7 @@ What it does **not** protect against:
   Addresses behind one NAT, proxy or `ssh -L` share one lockout bucket.
 - **Revocation does not reach into what already runs**: requests in flight finish, and detached
   sessions and `run` jobs that a revoked client started keep running; stop them with
-  `harness remote stop` or locally.
+  `prism remote stop` or locally.
 - **Traffic recorded today and decrypted by a future quantum computer** (classical key exchange),
   which would reveal a token that stays valid until revoked; rotate by revoking and pairing again.
   The `spake2` crate has not been independently audited.
@@ -375,15 +375,15 @@ What it does **not** protect against:
   denial-of-service from many addresses is not prevented. Do not publish the port.
 - **A server whose state directory is stolen**: the private key lets an impostor pose as that
   server to clients that pinned it (delete `serve-cert.pem` and `serve-key.pem` and re-pair).
-- **A trojaned harness binary or a compromised client machine.**
+- **A trojaned prism binary or a compromised client machine.**
 - Windows: files are created in the user's profile, but 0600 is a Unix mode; rely on the profile's
   permissions there.
 
-`HARNESS_PAIR_TTL_SECS` can only shorten the 10 minutes (it exists for tests).
+`PRISM_PAIR_TTL_SECS` can only shorten the 10 minutes (it exists for tests).
 
 ### Where the code lives
-`harness_core::tls` (feature `tls`, which `harness` and `harness-egui` turn on) holds the server, the
+`prism_core::tls` (feature `tls`, which `prism` and `prism-egui` turn on) holds the server, the
 pairing, the pinning verifier and `TlsTransport`, so the egui app can dial `tls://` without depending
-on the `harness` crate and with one copy of the security-reviewed code. The rpc loop is the only
-thing it does not own: `harness serve` hands it in (`ServeOptions::serve_rpc`). Build `harness-core`
+on the `prism` crate and with one copy of the security-reviewed code. The rpc loop is the only
+thing it does not own: `prism serve` hands it in (`ServeOptions::serve_rpc`). Build `prism-core`
 without the feature and `tls://` addresses fail with a message; no crypto crates are compiled.

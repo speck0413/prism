@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build Harness.app and a .dmg (macOS only: needs hdiutil and codesign).
+# Build Prism.app and a .dmg (macOS only: needs hdiutil and codesign).
 # usage: packaging/macos/build-app.sh VERSION BIN_DIR OUT_FILE.dmg
-# The app's main executable is harness-gui; the harness CLI sits next to it in Contents/MacOS.
+# The app's main executable is prism-gui; the prism CLI sits next to it in Contents/MacOS.
 # Not signed with a Developer ID and not notarised (see README, "Install"). An ad-hoc signature
 # ("-") is applied only so Apple Silicon will launch the edited bundle.
 set -euo pipefail
@@ -11,15 +11,15 @@ root=$(cd "$here/../.." && pwd)
 # CFBundleVersion wants dotted numbers only: 0.1.0-rc.1 -> 0.1.0
 short=${version%%-*}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-app=$tmp/dmg/Harness.app
+app=$tmp/dmg/Prism.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 0755 "$bin/harness-gui" "$app/Contents/MacOS/harness-gui"
-install -m 0755 "$bin/harness" "$app/Contents/MacOS/harness"
+install -m 0755 "$bin/prism-gui" "$app/Contents/MacOS/prism-gui"
+install -m 0755 "$bin/prism" "$app/Contents/MacOS/prism"
 
 icon_key=""
-if [ -f "$here/Harness.icns" ]; then
-  cp "$here/Harness.icns" "$app/Contents/Resources/Harness.icns"
-  icon_key="<key>CFBundleIconFile</key><string>Harness</string>"
+if [ -f "$here/Prism.icns" ]; then
+  cp "$here/Prism.icns" "$app/Contents/Resources/Prism.icns"
+  icon_key="<key>CFBundleIconFile</key><string>Prism</string>"
 fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -27,10 +27,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Harness</string>
-  <key>CFBundleDisplayName</key><string>Harness</string>
-  <key>CFBundleIdentifier</key><string>io.github.speck0413.harness</string>
-  <key>CFBundleExecutable</key><string>harness-gui</string>
+  <key>CFBundleName</key><string>Prism</string>
+  <key>CFBundleDisplayName</key><string>Prism</string>
+  <key>CFBundleIdentifier</key><string>io.github.speck0413.prism</string>
+  <key>CFBundleExecutable</key><string>prism-gui</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$short</string>
   <key>CFBundleVersion</key><string>$short</string>
@@ -49,5 +49,5 @@ ln -s /Applications "$tmp/dmg/Applications"
 
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
-hdiutil create -volname "Harness $version" -srcfolder "$tmp/dmg" -ov -format UDZO "$out"
+hdiutil create -volname "Prism $version" -srcfolder "$tmp/dmg" -ov -format UDZO "$out"
 echo "wrote $out"

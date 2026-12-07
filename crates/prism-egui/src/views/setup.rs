@@ -1,0 +1,1101 @@
+//! Settings: friendly forms to add and remove MCP servers, subagents, skills, extensions,
+//! workflows and memory, choose latest or pinned models, reload everything, and the look.
+
+use crate::app::{App, Msg, Problem};
+use crate::fmt;
+use crate::icons::Icon;
+use crate::theme::{self, Tokens};
+use crate::widgets::*;
+use egui::{RichText, Ui};
+use prism_core::api;
+use prism_core::settings::{ExtRow, ModelRow, ReloadReport, Settings};
+
+/// The sections of Settings, in the nav.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Section {
+    /// "Check setup": what works, what does not, one action each.
+    Checkup,
+    #[default]
+    Memory,
+    Mcp,
+    Subagents,
+    Skills,
+    Extensions,
+    Models,
+    Options,
+}
+
+impl Section {
+    pub fn all(show_models: bool) -> Vec<Section> {
+        let mut v = vec![
+            Section::Checkup,
+            Section::Memory,
+            Section::Mcp,
+            Section::Subagents,
+            Section::Skills,
+            Section::Extensions,
+        ];
+        if show_models {
+            v.push(Section::Models);
+        }
+        v.push(Section::Options);
+        v
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Section::Checkup => "Check setup",
+            Section::Memory => "Memory",
+            Section::Mcp => "Extra tools",
+            Section::Subagents => "Helpers",
+            Section::Skills => "Skills",
+            Section::Extensions => "Add-ons",
+            Section::Models => "Models",
+            Section::Options => "Options",
+        }
+    }
+    pub fn icon(self) -> Icon {
+        match self {
+            Section::Checkup => Icon::CheckCircle,
+            Section::Memory => Icon::File,
+            Section::Mcp => Icon::Dns,
+            Section::Subagents => Icon::Robot,
+            Section::Skills => Icon::Lightbulb,
+            Section::Extensions => Icon::Extension,
+            Section::Models => Icon::Memory,
+            Section::Options => Icon::Settings,
+        }
+    }
+    fn about(self) -> &'static str {
+        match self {
+            Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
+            Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
+            Section::Mcp => "Extra tools Claude can use, such as files or databases (MCP servers). Each one is a program or a web address.",
+            Section::Subagents => "Helpers (subagents) with their own instructions, for jobs like reviewing or exploring.",
+            Section::Skills => "Written know-how Claude loads only when a task needs it.",
+            Section::Extensions => "Small programs (extensions) that add commands to Prism.",
+            Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
+            Section::Options => "How Prism looks and what it shows.",
+        }
+    }
+}
+
+/// A table row inside a card: a name, a short detail and one quiet action at the end.
+fn list_row(ui: &mut Ui, name: &str, detail: &str, action: &str, action_name: &str) -> bool {
+    let t = *theme::current(ui.ctx());
+    let mut clicked = false;
+    // Rows touch: 31 px and a hairline (S-07: they were 51 px apart).
+    ui.add_space(-ui.spacing().item_spacing.y);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 31.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add(egui::Label::new(RichText::new(name).text_style(theme::label())).truncate());
+            if !detail.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !action.is_empty() {
+                    clicked = named(quiet_button(ui, action), action_name).clicked();
+                }
+            });
+        },
+    );
+    ui.add_space(-ui.spacing().item_spacing.y);
+    hairline(ui);
+    clicked
+}
+
+#[derive(Default)]
+pub struct SetupState {
+    pub(crate) dirty: bool,
+    pub(crate) section: Section,
+    /// The Settings search box (UX-08).
+    pub(crate) query: String,
+    /// The sections the search leaves, for the side panel.
+    pub(crate) shown: Vec<Section>,
+    /// The check command typed on Check setup.
+    pub(crate) check_new: String,
+    /// "Turn the sandbox off?" is asked.
+    pub(crate) confirm_sandbox_off: bool,
+    /// What the workspace (here or on the host) said last, through the one trait.
+    pub(crate) data: Option<Settings>,
+    preloading: bool,
+    memory_new: String,
+    mcp_name: String,
+    mcp_cmd: String,
+    agent_name: String,
+    agent_desc: String,
+    agent_model: String,
+    skill_name: String,
+    skill_desc: String,
+    ext_name: String,
+}
+
+impl App {
+    pub(crate) fn refresh_setup(&mut self) {
+        let Some(api) = self.api() else { return };
+        self.setup.dirty = false;
+        match api.settings() {
+            Ok(st) => {
+                self.show_models = st.show_models;
+                self.setup.data = Some(st);
+            }
+            Err(e) if api::is_link_down(&e) => self.setup.dirty = true,
+            Err(e) => self.log(format!("settings: {e:#}")),
+        }
+    }
+
+    /// Take what a later reload compares against, in the background.
+    pub(crate) fn preload_reloadable(&mut self) {
+        if self.setup.preloading {
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        self.setup.preloading = true;
+        std::thread::spawn(move || api.prepare_reload());
+    }
+
+    pub(crate) fn reload_everything(&mut self) {
+        let Some(api) = self.api() else { return };
+        self.log("reloading everything: config, prompts, skills, agents, mcp, extensions, memory, design, models");
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            bus.send(Msg::Reloaded(api.reload(&[]).map_err(|e| format!("{e:#}"))));
+        });
+        self.setup.dirty = true;
+    }
+
+    pub(crate) fn on_reloaded(&mut self, r: Result<ReloadReport, String>) {
+        match r {
+            Ok(rep) => {
+                for (item, summary) in &rep.changes {
+                    self.log(format!("reloaded {item}: {summary}"));
+                }
+                for w in &rep.warnings {
+                    self.log(format!("warning: {w}"));
+                }
+                if let Some(w) = rep.warnings.first() {
+                    self.problem(Problem::new(
+                        "Some settings couldn't be reloaded. The old ones are still in use.",
+                        w,
+                    ));
+                }
+                let n = rep.changes.len();
+                // Never a success toast beside an error for the same action (UX-30).
+                if rep.warnings.is_empty() {
+                    self.toast(match n {
+                        0 => "Everything is up to date".to_string(),
+                        1 => "Reloaded: 1 thing changed".to_string(),
+                        n => format!("Reloaded: {n} things changed"),
+                    });
+                }
+                if rep.restart {
+                    self.log(format!(
+                        "restarting the assistant: {} changed",
+                        rep.reasons.join(", ")
+                    ));
+                    self.toast("Restarting the assistant with the new settings. The next reply may be a little slower.");
+                    // A chat on a host restarts there, at its next message.
+                    if !self.is_remote() {
+                        self.restart_chat();
+                    }
+                }
+                self.setup.dirty = true;
+            }
+            Err(e) => self.problem(Problem::new("Reloading didn't work.", e)),
+        }
+    }
+
+    /// Run a change to the workspace (here or on the host); on success refresh, on failure show
+    /// the plain message.
+    fn change(
+        &mut self,
+        ok: &str,
+        f: impl FnOnce(&dyn api::Workspace) -> anyhow::Result<String>,
+        problem: &str,
+    ) -> bool {
+        let Some(api) = self.api() else {
+            return false;
+        };
+        match f(&*api) {
+            Ok(_) => {
+                self.toast(ok.to_string());
+                self.setup.dirty = true;
+                true
+            }
+            Err(e) => {
+                self.problem(Problem::new(problem, format!("{e:#}")));
+                false
+            }
+        }
+    }
+
+    /// Check setup: the lines of `prism_core::checkup`, problems first, one button each.
+    fn checkup_section(&mut self, ui: &mut Ui, t: &Tokens) {
+        use prism_core::checkup::{Fix, Level};
+        let Some(ws) = self.ws().cloned() else {
+            help(ui, "Check setup looks at a folder on this computer.");
+            return;
+        };
+        let installed = !matches!(self.auth, Some(crate::auth::Status::NotInstalled));
+        let mut lines = prism_core::checkup::run(&ws, installed, self.signed_in());
+        lines.sort_by_key(|l| match l.level {
+            Level::Problem => 0,
+            Level::Warn => 1,
+            Level::Ok => 2,
+        });
+        let mut fix: Option<Fix> = None;
+        section(ui, "Check setup", |ui| {
+            for l in &lines {
+                let (c, word, icon) = match l.level {
+                    Level::Problem => (t.error, "Needs you", Icon::Error),
+                    // A note is not "running": neutral, with its icon and word (S-08).
+                    Level::Warn => (t.waiting, "Note", Icon::Info),
+                    Level::Ok => (t.ok, "OK", Icon::CheckCircle),
+                };
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(icon), word, &c);
+                    ui.label(RichText::new(&l.text).color(t.text_primary));
+                    if let Some((f, label)) = &l.fix {
+                        if button_compact(ui, label, true).clicked() {
+                            fix = Some(*f);
+                        }
+                    }
+                });
+                if l.fix.as_ref().is_some_and(|f| f.0 == Fix::SetCheck) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        let r = text_field(ui, &mut self.setup.check_new, "For example: npm test");
+                        accessible_name(ui.ctx(), &r, "Check command");
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && !self.setup.check_new.trim().is_empty() {
+                            fix = Some(Fix::SetCheck);
+                        }
+                    });
+                }
+            }
+        });
+        match fix {
+            Some(Fix::InstallClaude) => (self.cfg.open_url)(prism_core::checkup::INSTALL_URL),
+            Some(Fix::SignIn) => self.sign_in_open = true,
+            Some(Fix::SetUpFolder) => self.set_up_folder(),
+            Some(Fix::TurnSandboxOn) => {
+                self.change(
+                    "Commands now run in a sandbox",
+                    |api| api.settings_set("sandbox", &true.into()),
+                    "The sandbox setting couldn't be saved.",
+                );
+            }
+            Some(Fix::SetCheck) => {
+                let cmd = self.setup.check_new.trim().to_string();
+                if cmd.is_empty() {
+                    self.toast("Type the command that checks your project, then Set a check.");
+                } else if self.change(
+                    "Check saved",
+                    |api| api.settings_set("check", &cmd.clone().into()),
+                    "That check couldn't be saved.",
+                ) {
+                    self.setup.check_new.clear();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// "Turn the sandbox off?": one sentence, a red Turn off, and Keep it on.
+    fn sandbox_off_dialog(&mut self, ctx: &egui::Context) {
+        if !self.setup.confirm_sandbox_off {
+            return;
+        }
+        let mut answer: Option<bool> = None;
+        let out = dialog(
+            ctx,
+            "sandbox_off_dialog",
+            420.0,
+            "Turn the sandbox off?",
+            |ui| {
+                help(
+                    ui,
+                    "Commands could then change files outside this project and reach any site.",
+                );
+            },
+            |ui| {
+                if danger_button(ui, "Turn off").clicked() {
+                    answer = Some(true);
+                }
+                if dialog_default(button(ui, "Keep it on")).clicked() {
+                    answer = Some(false);
+                }
+            },
+        );
+        if out.closed && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(off) = answer {
+            self.setup.confirm_sandbox_off = false;
+            if off {
+                self.change(
+                    "Sandbox turned off",
+                    |api| api.settings_set("sandbox", &false.into()),
+                    "The sandbox setting couldn't be saved.",
+                );
+            }
+        }
+    }
+
+    /// The side panel while Settings shows (S-03): the search box and the sections, in the
+    /// place of the chat list.
+    pub(crate) fn settings_nav(&mut self, ui: &mut Ui, t: &Tokens) {
+        let r = text_field(ui, &mut self.setup.query, "Search settings");
+        accessible_name(ui.ctx(), &r, "Search settings");
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if self.setup.shown.is_empty() {
+            help(ui, "No setting matches.");
+        }
+        for s in self.setup.shown.clone() {
+            if nav_row(ui, s, self.setup.section == s, t).clicked() {
+                self.setup.section = s;
+            }
+        }
+    }
+
+    /// Settings: the section's cards. The sections are in the side panel (`settings_nav`).
+    pub(crate) fn settings_view(&mut self, ui: &mut Ui) {
+        if self.setup.dirty || self.setup.data.is_none() {
+            self.refresh_setup();
+        }
+        let ctx = ui.ctx().clone();
+        self.sandbox_off_dialog(&ctx);
+        let t = *theme::current(ui.ctx());
+        let sections = Section::all(self.show_models);
+        self.setup.shown.clone_from(&sections);
+        if !Section::all(self.show_models).contains(&self.setup.section) {
+            self.setup.section = Section::Options;
+        }
+        let Some(d) = self.setup.data.as_ref() else {
+            return;
+        };
+        // Copy what the forms need so the forms can borrow `self` mutably.
+        let memory = d.memory.clone();
+        let mcp_list: Vec<(String, String)> = d
+            .mcp
+            .iter()
+            .map(|m| (m.name.clone(), m.detail.clone()))
+            .collect();
+        let agent_list: Vec<(String, String)> = d
+            .agents
+            .iter()
+            .map(|a| (a.name.clone(), a.description.clone()))
+            .collect();
+        let skill_list: Vec<(String, String)> = d
+            .skills
+            .iter()
+            .map(|s| (s.name.clone(), s.detail.clone()))
+            .collect();
+        let exts = d.extensions.clone();
+        let default_model = d.model.clone();
+        // The search box filters categories and rows live (UX-08).
+        let q = self.setup.query.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        let (memory, mcp_list, agent_list, skill_list, exts) = if q.is_empty() {
+            (memory, mcp_list, agent_list, skill_list, exts)
+        } else {
+            let all = |s: Section| has(s.name()) || has(s.about());
+            let keep2 = |v: Vec<(String, String)>, s: Section| -> Vec<(String, String)> {
+                if all(s) {
+                    v
+                } else {
+                    v.into_iter().filter(|(a, b)| has(a) || has(b)).collect()
+                }
+            };
+            (
+                if all(Section::Memory) {
+                    memory
+                } else {
+                    memory.into_iter().filter(|m| has(m)).collect()
+                },
+                keep2(mcp_list, Section::Mcp),
+                keep2(agent_list, Section::Subagents),
+                keep2(skill_list, Section::Skills),
+                if all(Section::Extensions) {
+                    exts
+                } else {
+                    exts.into_iter().filter(|e| has(&e.file)).collect()
+                },
+            )
+        };
+        let sections: Vec<Section> = sections
+            .into_iter()
+            .filter(|s| {
+                q.is_empty()
+                    || has(s.name())
+                    || has(s.about())
+                    || match s {
+                        Section::Checkup => has("check") || has("setup") || has("doctor"),
+                        Section::Memory => !memory.is_empty(),
+                        Section::Mcp => !mcp_list.is_empty(),
+                        Section::Subagents => !agent_list.is_empty(),
+                        Section::Skills => !skill_list.is_empty(),
+                        Section::Extensions => !exts.is_empty(),
+                        Section::Models => {
+                            has("model") || has("haiku") || has("sonnet") || has("opus")
+                        }
+                        Section::Options => [
+                            "theme",
+                            "dark",
+                            "light",
+                            "text size",
+                            "zoom",
+                            "motion",
+                            "advanced",
+                            "safety",
+                            "sandbox",
+                            "commands",
+                        ]
+                        .iter()
+                        .any(|k| k.contains(q.as_str())),
+                    }
+            })
+            .collect();
+        if !sections.is_empty() && !sections.contains(&self.setup.section) {
+            self.setup.section = sections[0];
+        }
+        self.setup.shown = sections;
+        let cur = self.setup.section;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_max_width(720.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        self.banner_ui(ui);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(cur.about())
+                                    .text_style(theme::dense())
+                                    .color(t.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        match cur {
+                            Section::Checkup => self.checkup_section(ui, &t),
+                            Section::Memory => self.memory_section(ui, &memory),
+                            Section::Mcp => self.mcp_section(ui, &mcp_list),
+                            Section::Subagents => self.agents_section(ui, &agent_list),
+                            Section::Skills => self.skills_section(ui, &skill_list),
+                            Section::Extensions => self.extensions_section(ui, &exts, &t),
+                            Section::Models => self.models_section(ui, &default_model),
+                            Section::Options => self.appearance_section(ui),
+                        }
+                    });
+            });
+    }
+
+    fn memory_section(&mut self, ui: &mut Ui, memory: &[String]) {
+        section(ui, "What Claude remembers", |ui| {
+            if memory.is_empty() {
+                help(ui, "Nothing is remembered yet.");
+            }
+            for (i, line) in memory.iter().enumerate() {
+                if list_row(
+                    ui,
+                    line.trim_start_matches("- "),
+                    "",
+                    "Forget",
+                    &format!("Forget memory {}", i + 1),
+                ) {
+                    self.writing_memory();
+                    self.change(
+                        "Forgotten",
+                        |api| api.settings_remove("memory", &(i + 1).to_string()),
+                        "That memory couldn't be removed.",
+                    );
+                }
+            }
+        });
+        section(ui, "Add a memory", |ui| {
+            field(
+                ui,
+                "New memory",
+                &mut self.setup.memory_new,
+                "For example: we use tabs, not spaces",
+            );
+            if primary_compact(
+                ui,
+                "Remember this",
+                !self.setup.memory_new.trim().is_empty(),
+            )
+            .clicked()
+            {
+                let fact = std::mem::take(&mut self.setup.memory_new);
+                self.writing_memory();
+                self.change(
+                    "Remembered",
+                    |api| api.settings_add("memory", &fact),
+                    "That couldn't be saved as a memory. A memory is one line of text.",
+                );
+            }
+        });
+    }
+
+    fn mcp_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
+        section(ui, "Connected tools", |ui| {
+            if list.is_empty() {
+                help(ui, "No extra tools yet.");
+            }
+            for (name, summary) in list {
+                if list_row(
+                    ui,
+                    name,
+                    &fmt::clip(summary, 60),
+                    "Remove",
+                    &format!("Remove tool {name}"),
+                ) {
+                    let n = name.clone();
+                    self.change(
+                        &format!("Tool {n} removed"),
+                        |api| api.settings_remove("mcp", &n),
+                        "That tool couldn't be removed.",
+                    );
+                }
+            }
+        });
+        section(ui, "Add a tool", |ui| {
+            field(ui, "Name", &mut self.setup.mcp_name, "files");
+            field(
+                ui,
+                "Command or web address",
+                &mut self.setup.mcp_cmd,
+                "A command to run, or a web address starting with https://",
+            );
+            let ok =
+                !self.setup.mcp_name.trim().is_empty() && !self.setup.mcp_cmd.trim().is_empty();
+            if primary_compact(ui, "Add tool", ok).clicked() {
+                let (name, cmd) = (
+                    self.setup.mcp_name.trim().to_string(),
+                    self.setup.mcp_cmd.trim().to_string(),
+                );
+                let added = self.change(
+                    &format!("Tool {name} added"),
+                    |api| api.settings_add("mcp", &format!("{name} {cmd}")),
+                    "That tool couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.",
+                );
+                if added {
+                    self.setup.mcp_name.clear();
+                    self.setup.mcp_cmd.clear();
+                }
+            }
+        });
+    }
+
+    fn agents_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
+        section(ui, "Your helpers", |ui| {
+            if list.is_empty() {
+                help(ui, "No helpers yet.");
+            }
+            for (name, desc) in list {
+                // S-01: the helpers Prism itself needs carry a tag and no Remove.
+                let builtin = prism_core::init::is_builtin_agent(name);
+                let detail = if builtin {
+                    format!("Built in · {}", fmt::clip(desc, 52))
+                } else {
+                    fmt::clip(desc, 60)
+                };
+                if list_row(
+                    ui,
+                    name,
+                    &detail,
+                    if builtin { "" } else { "Remove" },
+                    &format!("Remove helper {name}"),
+                ) {
+                    let n = name.clone();
+                    self.change(
+                        &format!("Helper {n} removed"),
+                        |api| api.settings_remove("agents", &n),
+                        "That helper couldn't be removed.",
+                    );
+                }
+            }
+        });
+        section(ui, "Add a helper", |ui| {
+            field(ui, "Name", &mut self.setup.agent_name, "reviewer");
+            field(
+                ui,
+                "What it is for",
+                &mut self.setup.agent_desc,
+                "Reviews changes for mistakes",
+            );
+            if self.show_models {
+                label_text(ui, "Model");
+                let current = if self.setup.agent_model.is_empty() {
+                    "Same as the default".to_string()
+                } else {
+                    self.setup.agent_model.clone()
+                };
+                egui::ComboBox::from_id_salt("agent_model")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.setup.agent_model,
+                            String::new(),
+                            "Same as the default",
+                        );
+                        for f in self
+                            .setup
+                            .data
+                            .as_ref()
+                            .map(|d| d.models.as_slice())
+                            .unwrap_or_default()
+                        {
+                            ui.selectable_value(
+                                &mut self.setup.agent_model,
+                                f.family.clone(),
+                                format!("{} (latest: {})", f.family, f.name),
+                            );
+                        }
+                    });
+            }
+            let ok = !self.setup.agent_name.trim().is_empty()
+                && !self.setup.agent_desc.trim().is_empty();
+            if primary_compact(ui, "Add helper", ok).clicked() {
+                let (n, d, m) = (
+                    self.setup.agent_name.trim().to_string(),
+                    self.setup.agent_desc.trim().to_string(),
+                    self.setup.agent_model.clone(),
+                );
+                let added = self.change(&format!("Helper {n} added"), |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That helper couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
+                if added {
+                    self.setup.agent_name.clear();
+                    self.setup.agent_desc.clear();
+                }
+            }
+        });
+    }
+
+    fn skills_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
+        section(ui, "Your skills", |ui| {
+            if list.is_empty() {
+                help(ui, "No skills yet.");
+            }
+            for (name, desc) in list {
+                if list_row(
+                    ui,
+                    name,
+                    &fmt::clip(desc, 60),
+                    "Remove",
+                    &format!("Remove skill {name}"),
+                ) {
+                    let n = name.clone();
+                    self.change(
+                        &format!("Skill {n} removed"),
+                        |api| api.settings_remove("skills", &n),
+                        "That skill couldn't be removed.",
+                    );
+                }
+            }
+        });
+        section(ui, "Add a skill", |ui| {
+            field(ui, "Name", &mut self.setup.skill_name, "release-checklist");
+            field(
+                ui,
+                "When to use it",
+                &mut self.setup.skill_desc,
+                "Use when preparing a release",
+            );
+            let ok = !self.setup.skill_name.trim().is_empty()
+                && !self.setup.skill_desc.trim().is_empty();
+            if primary_compact(ui, "Add skill", ok).clicked() {
+                let (n, d) = (
+                    self.setup.skill_name.trim().to_string(),
+                    self.setup.skill_desc.trim().to_string(),
+                );
+                if self.change(&format!("Skill {n} added"), |api| api.settings_add("skills", &format!("{n} | {d}")), "That skill couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                    self.setup.skill_name.clear();
+                    self.setup.skill_desc.clear();
+                }
+            }
+        });
+    }
+
+    fn extensions_section(&mut self, ui: &mut Ui, exts: &[ExtRow], t: &Tokens) {
+        section(ui, "Your add-ons", |ui| {
+            if !exts.is_empty() {
+                let where_ = self
+                    .api()
+                    .and_then(|a| a.host())
+                    .unwrap_or_else(|| "this computer".to_string());
+                // S-08: a caution, not a status: neutral with a warning sign (yellow is "running").
+                crate::app::theme_frame(&t.waiting).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        crate::icons::icon_colored(ui, Icon::Warning, 16.0, t.text_secondary);
+                        ui.add(egui::Label::new(RichText::new(format!("Add-ons are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.text_primary)).wrap());
+                    });
+                });
+            } else {
+                help(ui, "No add-ons yet.");
+            }
+            for e in exts {
+                let (file, trusted) = (&e.file, e.state == "trusted");
+                let mut remove = false;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        // What is trusted is this exact code: its fingerprint is sent back with
+                        // the trust click, and shown on hover (S-04: not a code in the row).
+                        ui.label(
+                            RichText::new(file.trim_end_matches(".js")).text_style(theme::label()),
+                        )
+                        .on_hover_text(format!(
+                            "{file} · fingerprint of the code (sha-256): {}",
+                            e.hash
+                        ));
+                        if trusted {
+                            chip_icon(ui, Some(Icon::CheckCircle), "Trusted", &t.ok);
+                        } else if e.state == "failed" {
+                            chip_icon(ui, Some(Icon::Error), "Failed to load", &t.error);
+                        } else {
+                            chip_icon(ui, Some(Icon::Lock), "Not trusted yet", &t.waiting);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            remove =
+                                named(quiet_button(ui, "Remove"), &format!("Remove add-on {file}"))
+                                    .clicked();
+                        });
+                    },
+                );
+                hairline(ui);
+                if remove {
+                    let n = file.trim_end_matches(".js").to_string();
+                    self.change(
+                        &format!("Add-on {n} removed"),
+                        |api| api.settings_remove("extensions", &n),
+                        "That add-on couldn't be removed.",
+                    );
+                }
+            }
+            if exts.iter().any(|e| e.state != "trusted") {
+                if primary_compact(ui, "Trust add-ons", true)
+                    .on_hover_text("Trusts the add-on code listed here, exactly as it is now")
+                    .clicked()
+                {
+                    let seen: std::collections::BTreeMap<String, String> = exts
+                        .iter()
+                        .map(|e| (e.file.clone(), e.hash.clone()))
+                        .collect();
+                    self.change(
+                        "Add-ons are now trusted. Reload to use them.",
+                        |api| api.settings_trust(Some(&seen)),
+                        "The add-ons couldn't be trusted.",
+                    );
+                }
+            } else if !exts.is_empty() {
+                ui.label(
+                    RichText::new("Add-ons are trusted")
+                        .text_style(theme::label())
+                        .color(t.ok.fg),
+                );
+            }
+        });
+        section(ui, "New add-on", |ui| {
+            field(ui, "Name", &mut self.setup.ext_name, "my-add-on");
+            if primary_compact(ui, "Create add-on", !self.setup.ext_name.trim().is_empty())
+                .clicked()
+            {
+                let n = self.setup.ext_name.trim().to_string();
+                if self.change(&format!("Starter add-on {n} created. Read it, then trust it."), |api| api.settings_add("extensions", &n), "That add-on couldn't be created. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                    self.setup.ext_name.clear();
+                }
+            }
+        });
+    }
+
+    fn models_section(&mut self, ui: &mut Ui, default_model: &str) {
+        section(ui, "Models", |ui| {
+            ui.label(
+                RichText::new(format!("Default model: {default_model}")).text_style(theme::dense()),
+            );
+            let (rows, error): (Vec<ModelRow>, Option<String>) = self
+                .setup
+                .data
+                .as_ref()
+                .map(|d| (d.models.clone(), d.models_error.clone()))
+                .unwrap_or_default();
+            if let Some(e) = &error {
+                error_text(ui, "The list of models couldn't be read.");
+                self.log(format!("models: {e}"));
+            }
+            if rows.is_empty() && error.is_none() {
+                help(ui, "No model list is available right now.");
+            }
+            let roles: Vec<(String, String)> = self
+                .setup
+                .data
+                .as_ref()
+                .map(|d| {
+                    d.agents
+                        .iter()
+                        .filter_map(|a| Some((a.name.clone(), a.model.clone()?)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (role, setting) in roles {
+                let pinned = rows.iter().any(|r| r.id == setting)
+                    || setting.chars().any(|c| c.is_ascii_digit());
+                let detail = if pinned {
+                    format!("pinned: {setting}")
+                } else {
+                    format!("{setting} (latest)")
+                };
+                let label = if pinned {
+                    format!("Use newest for {role}")
+                } else {
+                    format!("Pin {role}")
+                };
+                if list_row(ui, &format!("Role {role}"), &detail, &label, &label) {
+                    self.models_change("Updated".to_string(), format!("role:{role}"), !pinned);
+                }
+            }
+            for r in rows {
+                let detail = format!("newest: {}", r.name);
+                if r.pinned {
+                    let l = format!("Use newest {}", r.family);
+                    if list_row(ui, &r.family, &detail, &l, &l) {
+                        self.models_change(
+                            format!("{} follows the newest model again", r.family),
+                            r.family.clone(),
+                            false,
+                        );
+                    }
+                } else if r.follows_latest {
+                    let l = format!("Pin {}", r.family);
+                    if list_row(ui, &r.family, &detail, &l, &l) {
+                        self.models_change(
+                            format!("{} is pinned to {}", r.family, r.id),
+                            r.family.clone(),
+                            true,
+                        );
+                    }
+                } else {
+                    list_row(ui, &r.family, &detail, "", "");
+                }
+            }
+        });
+    }
+
+    fn models_change(&mut self, ok: String, target: String, pin: bool) {
+        self.change(
+            &ok,
+            |api| api.settings_pin(&target, pin),
+            "That model setting couldn't be changed.",
+        );
+    }
+
+    fn appearance_section(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        section(ui, "Look", |ui| {
+            label_text(ui, "Theme");
+            let pref = self.theme_preference();
+            let opts: Vec<(String, String)> = [
+                ("Light", "Light theme"),
+                ("Dark", "Dark theme"),
+                ("Match my computer", "System theme"),
+            ]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+            let values = [
+                egui::ThemePreference::Light,
+                egui::ThemePreference::Dark,
+                egui::ThemePreference::System,
+            ];
+            let sel = values.iter().position(|v| *v == pref).unwrap_or(2);
+            if let Some(i) = segmented(ui, &opts, sel) {
+                self.set_look(&ctx, |l| l.preference = values[i]);
+            }
+            ui.add_space(4.0);
+            label_text(ui, "Text size");
+            let z = self.settings.zoom;
+            // "- 100% +": two actions and the value between them (S-06).
+            let mut step = 0.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if crate::icons::icon_button(ui, Icon::Minus, "Make everything smaller").clicked() {
+                    step = -0.1;
+                }
+                let (rect, r) =
+                    ui.allocate_exact_size(egui::vec2(44.0, 28.0), egui::Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}%", z * 100.0),
+                    theme::dense().resolve(ui.style()),
+                    ui.visuals().text_color(),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Label,
+                        true,
+                        format!("Text size {:.0}%", z * 100.0),
+                    )
+                });
+                if crate::icons::icon_button(ui, Icon::Add, "Make everything larger").clicked() {
+                    step = 0.1;
+                }
+                if (z - 1.0).abs() > 0.05 && quiet_button(ui, "Back to 100%").clicked() {
+                    step = 1.0 - z;
+                }
+            });
+            if step != 0.0 {
+                self.set_zoom(step);
+            }
+            ui.add_space(4.0);
+            let mut reduce = self.reduced_motion();
+            if ui.checkbox(&mut reduce, "Reduce motion").changed() {
+                self.set_look(&ctx, |l| l.reduced_motion = reduce);
+            }
+        });
+        section(ui, "What is shown", |ui| {
+            let mut on = self.show_models;
+            if ui
+                .checkbox(&mut on, "Show model choices (advanced)")
+                .on_hover_text("Prism picks models for you. Turn this on to see and change them.")
+                .changed()
+            {
+                self.toggle_show_models(on);
+                self.setup.dirty = true;
+            }
+            help(
+                ui,
+                "Off by default: Prism picks the model for each step, and the app says Auto.",
+            );
+        });
+        let safety = self
+            .setup
+            .data
+            .as_ref()
+            .map(|d| d.safety.clone())
+            .unwrap_or_default();
+        section(ui, "Safety", |ui| {
+            let mut on = safety.sandbox;
+            if ui
+                .checkbox(&mut on, "Sandbox commands (recommended)")
+                .on_hover_text("Commands can only change files in this project and reach only the sites it needs.")
+                .changed()
+            {
+                if on {
+                    self.change(
+                        "Commands now run in a sandbox",
+                        |api| api.settings_set("sandbox", &true.into()),
+                        "The sandbox setting couldn't be saved.",
+                    );
+                } else {
+                    // S-02: a safety switch asks first.
+                    self.setup.confirm_sandbox_off = true;
+                }
+            }
+            help(
+                ui,
+                safety.note.as_deref().unwrap_or(
+                    "Commands can only change files in this project. Turn it off only if a command needs more.",
+                ),
+            );
+        });
+        let (model, small) = self
+            .setup
+            .data
+            .as_ref()
+            .map(|d| {
+                (
+                    d.model.clone(),
+                    d.config["route"]["small"]
+                        .as_str()
+                        .unwrap_or("haiku")
+                        .to_string(),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), "haiku".into()));
+        if self.show_models {
+            section(ui, "Model", |ui| {
+                let auto = model == "auto";
+                let opts = vec![
+                    ("Auto".to_string(), "Model: Auto".to_string()),
+                    ("One model".to_string(), "Model: one model".to_string()),
+                ];
+                if let Some(i) = segmented(ui, &opts, usize::from(!auto)) {
+                    let next = if i == 0 {
+                        "auto".to_string()
+                    } else {
+                        small.clone()
+                    };
+                    if next != model {
+                        self.change(
+                            "Model saved",
+                            |api| api.settings_set("model", &next.clone().into()),
+                            "The model couldn't be saved.",
+                        );
+                    }
+                }
+                help(
+                    ui,
+                    if auto {
+                        "Auto: Prism picks the model for each step."
+                    } else {
+                        "One model answers every message."
+                    },
+                );
+            });
+        }
+    }
+}
+
+fn nav_row(ui: &mut Ui, s: Section, on: bool, t: &Tokens) -> egui::Response {
+    let (rect, r) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
+    if on {
+        selected_row(ui, rect, t);
+    } else if r.hovered() {
+        ui.painter().rect_filled(rect, 4, t.action_hover);
+    }
+    crate::icons::paint(
+        ui,
+        s.icon(),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 20.0, rect.center().y),
+            egui::Vec2::splat(16.0),
+        ),
+        if on { t.text_primary } else { t.text_secondary },
+    );
+    ui.painter().text(
+        egui::pos2(rect.min.x + 36.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        s.name(),
+        egui::FontId::new(
+            13.0,
+            if on {
+                crate::fonts::semibold()
+            } else {
+                egui::FontFamily::Proportional
+            },
+        ),
+        t.text_primary,
+    );
+    let name = format!("{} section", s.name());
+    r.widget_info(move || {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name.clone())
+    });
+    r
+}

@@ -1,0 +1,809 @@
+//! Runs: every model call the prism made for this folder, newest first, as a dense table
+//! (13 px cells, 34 px rows, hairlines), with totals by model when model choices are shown.
+
+use crate::app::{App, Problem};
+use crate::fmt;
+use crate::theme::{self, Tokens};
+use crate::widgets::*;
+use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui};
+use prism_core::engine::DispatchRecord;
+use prism_core::stats::{self, GroupBy, Row};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SortBy {
+    #[default]
+    When,
+    Model,
+    Duration,
+    Cost,
+}
+
+#[derive(Default)]
+pub struct RunsState {
+    records: Vec<DispatchRecord>,
+    by_model: Vec<Row>,
+    total: Row,
+    pub(crate) dirty: bool,
+    loaded: bool,
+    sort: SortBy,
+    ascending: bool,
+    /// The run that stopped for the person, with its options (a folder on this machine only).
+    pub(crate) pending: Option<prism_core::runstate::Recommendation>,
+    /// What that run was asked to do, in the person's words.
+    pending_request: String,
+    /// The row whose details are open (its time and session).
+    open_row: Option<(String, String)>,
+    /// The option picked that needs a line of text, and that line.
+    pub(crate) picked: Option<String>,
+    pub(crate) answer_text: String,
+    /// An answer is running (the run goes on in the background).
+    pub(crate) answering: bool,
+    /// The run box: what to do, the check (empty: the project's), and the run going on.
+    pub(crate) request: String,
+    pub(crate) check: String,
+    pub(crate) started: Option<std::time::Instant>,
+    pub(crate) started_spent: f64,
+    pub(crate) progress: Vec<String>,
+    /// How the last run ended: (it worked, the sentence).
+    pub(crate) result: Option<(bool, String)>,
+    pub(crate) pending_checked: Option<std::time::Instant>,
+    /// A chat answer's topic name, by session id: its Task cell (no request is on record).
+    pub(crate) chat_topics: std::collections::HashMap<String, String>,
+}
+
+impl RunsState {
+    fn sorted(&self) -> Vec<&DispatchRecord> {
+        let mut v: Vec<&DispatchRecord> = self.records.iter().collect();
+        match self.sort {
+            SortBy::When => v.sort_by(|a, b| a.ts.cmp(&b.ts)),
+            SortBy::Model => v.sort_by(|a, b| a.model.cmp(&b.model)),
+            SortBy::Duration => v.sort_by_key(|r| r.duration_ms),
+            SortBy::Cost => v.sort_by(|a, b| {
+                a.cost_usd
+                    .partial_cmp(&b.cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        }
+        if !self.ascending {
+            v.reverse();
+        }
+        v
+    }
+}
+
+/// `4:33 PM`-style time of a record on this machine's clock: the time today, the date and time
+/// otherwise.
+fn when(ts: &str, today: &str) -> String {
+    let local = crate::fmt::unix_from_iso(ts).map(prism_core::text::local_iso);
+    let ts = local.as_deref().unwrap_or(ts);
+    let (date, time) = (ts.get(..10).unwrap_or(ts), ts.get(11..16).unwrap_or(""));
+    if date.len() < 10 || time.is_empty() {
+        return "—".to_string();
+    }
+    if date == today {
+        return format!("Today {time}");
+    }
+    let month = date
+        .get(5..7)
+        .and_then(|m| m.parse::<usize>().ok())
+        .and_then(|m| {
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            .get(m.wrapping_sub(1))
+            .copied()
+        });
+    let day = date.get(8..10).and_then(|d| d.parse::<u32>().ok());
+    match (day, month) {
+        (Some(d), Some(m)) => format!("{d} {m} {time}"),
+        _ => "—".to_string(),
+    }
+}
+
+impl App {
+    /// Everything spent in this project, as the Runs list totals it.
+    pub(crate) fn spent(&self) -> f64 {
+        self.runs.total.cost_usd
+    }
+
+    /// Keep the runs fresh for the status bar and header even when Runs is not shown.
+    pub(crate) fn ensure_runs(&mut self) {
+        // A run started in a terminal can stop for the person at any time: look every 2 s.
+        if self
+            .runs
+            .pending_checked
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
+        {
+            self.runs.pending_checked = Some(std::time::Instant::now());
+            self.load_pending();
+        }
+        if (self.runs.dirty || !self.runs.loaded) && self.ws.as_ref().is_some_and(|w| w.initialised)
+        {
+            self.refresh_runs_quietly(false);
+        }
+    }
+
+    /// The run that waits for the person, and what it was asked to do.
+    fn load_pending(&mut self) {
+        let state = self
+            .ws()
+            .and_then(|ws| prism_core::runstate::RunState::load(ws, 0, "run"));
+        self.runs.pending_request = state
+            .as_ref()
+            .map(|s| s.request.clone())
+            .unwrap_or_default();
+        self.runs.pending = state.and_then(|s| s.needs_you);
+    }
+
+    fn refresh_runs(&mut self) {
+        self.refresh_runs_quietly(true);
+    }
+
+    /// Read the runs. A read that fails while the file is being written keeps what was shown;
+    /// only the Runs page complains.
+    fn refresh_runs_quietly(&mut self, complain: bool) {
+        let Some(api) = self.api() else { return };
+        match api.runs(None) {
+            Ok(records) => {
+                let (rows, total) = stats::aggregate(&records, GroupBy::Model);
+                self.runs.chat_topics = self
+                    .ws()
+                    .map(prism_core::topics::Index::all)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flat_map(|i| {
+                        let name = i.name();
+                        i.threads.into_iter().map(move |t| {
+                            let label = if t.label.is_empty() {
+                                name.clone()
+                            } else {
+                                t.label
+                            };
+                            (t.session, label)
+                        })
+                    })
+                    .filter(|(s, l)| !s.is_empty() && !l.is_empty())
+                    .collect();
+                self.runs.records = records;
+                self.runs.by_model = rows;
+                self.runs.total = total;
+            }
+            Err(e) if prism_core::api::is_link_down(&e) => {}
+            Err(e) if complain => self.problem(Problem::new(
+                "The list of runs couldn't be read.",
+                format!("{e:#}"),
+            )),
+            Err(e) => self.log(format!("runs could not be read just now: {e:#}")),
+        }
+        self.load_pending();
+        self.runs.loaded = true;
+        self.runs.dirty = false;
+    }
+
+    /// Answer the stopped run with option `id` on a worker thread; the run goes on there.
+    fn answer_run(&mut self, id: String, text: Option<String>) {
+        let Some(ws) = self.ws().cloned() else { return };
+        self.runs.answering = true;
+        self.runs.picked = None;
+        self.runs.answer_text.clear();
+        self.log(format!("answering the stopped run: {id}"));
+        self.run_begins();
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let r = prism_core::run::answer(&ws, &id, text.as_deref(), &mut |l| {
+                bus.send(crate::app::Msg::RunLine(l.to_string()))
+            })
+            .map(|o| (o, Vec::new()))
+            .map_err(|e| format!("{e:#}"));
+            bus.send(crate::app::Msg::RunAnswered(r));
+        });
+    }
+
+    /// The run box: start `prism run` with the request and the check (empty: the project's).
+    pub(crate) fn start_run(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let request = self.runs.request.trim().to_string();
+        if request.is_empty() || self.runs.started.is_some() {
+            return;
+        }
+        let check = Some(self.runs.check.trim().to_string()).filter(|c| !c.is_empty());
+        self.log(format!("starting a run: {request}"));
+        self.run_begins();
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let r = prism_core::run::start(&ws, &request, check.as_deref(), &mut |l| {
+                bus.send(crate::app::Msg::RunLine(l.to_string()))
+            })
+            .map(|o| (o, Vec::new()))
+            .map_err(|e| format!("{e:#}"));
+            bus.send(crate::app::Msg::RunAnswered(r));
+        });
+    }
+
+    fn run_begins(&mut self) {
+        self.runs.started = Some(std::time::Instant::now());
+        self.runs.started_spent = self.runs.total.cost_usd;
+        self.runs.progress.clear();
+        self.runs.result = None;
+    }
+
+    pub(crate) fn on_run_line(&mut self, line: String) {
+        self.log(format!("run: {line}"));
+        self.runs.progress.push(line);
+        self.runs.dirty = true;
+    }
+
+    pub(crate) fn on_run_answered(
+        &mut self,
+        r: Result<(prism_core::run::Outcome, Vec<String>), String>,
+    ) {
+        use prism_core::run::Outcome;
+        self.runs.answering = false;
+        self.runs.started = None;
+        self.refresh_runs_quietly(false);
+        self.dash.dirty = true;
+        let spent = (self.runs.total.cost_usd - self.runs.started_spent).max(0.0);
+        let cost = fmt::usd(spent);
+        match r {
+            Ok((o, lines)) => {
+                // The run is over: an empty box, so Start can't run it again by accident.
+                self.runs.request.clear();
+                for l in lines {
+                    self.log(l);
+                }
+                self.runs.result = Some(match o {
+                    Outcome::Done => (true, format!("Done: the check passed. Cost {cost}.")),
+                    Outcome::Left => (
+                        true,
+                        format!("Stopped. Your files stay as they are. Cost {cost}."),
+                    ),
+                    Outcome::NeedsYou { why } => (false, format!("Needs you: {why} Cost {cost}.")),
+                    Outcome::Choose(_) => (
+                        false,
+                        format!("Needs you: pick the next step above. Cost {cost}."),
+                    ),
+                });
+            }
+            Err(e) => {
+                self.runs.result = Some((false, "The run could not start or go on.".into()));
+                self.problem(Problem::new("The run could not start or go on.", e));
+            }
+        }
+    }
+
+    /// The run box: what the run should do, an optional check, Start (Enter starts); then its
+    /// progress in yellow, and how it ended with its cost.
+    fn run_box(&mut self, ui: &mut Ui, t: &Tokens) {
+        if self.ws().is_none() {
+            return;
+        }
+        let found = self
+            .ws()
+            .and_then(|ws| {
+                let cfg = prism_core::config::Config::load(ws).ok()?;
+                prism_core::run::gate_command(&ws.root, &cfg)
+            })
+            .unwrap_or_default();
+        let running = self.runs.started.is_some() || self.runs.answering;
+        let mut go = false;
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            label_text(ui, "Start a run");
+            ui.horizontal(|ui| {
+                let r = ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut self.runs.request)
+                        .hint_text("What should it do? For example: fix the failing price test")
+                        .font(theme::input())
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .min_size(egui::vec2(0.0, 28.0))
+                        .desired_width((ui.available_width() - 340.0).max(200.0)),
+                );
+                accessible_name(ui.ctx(), &r, "What the run should do");
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                let hint = if found.is_empty() {
+                    "Check command (none found)".to_string()
+                } else {
+                    format!("Check: {found}")
+                };
+                let c = ui.add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut self.runs.check)
+                        .hint_text(hint)
+                        .font(theme::input())
+                        .margin(egui::Margin::symmetric(8, 4))
+                        .min_size(egui::vec2(0.0, 28.0))
+                        .desired_width(240.0),
+                );
+                accessible_name(ui.ctx(), &c, "Check command for this run");
+                if c.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                if primary_compact(
+                    ui,
+                    "Start",
+                    !running && !self.runs.request.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    go = true;
+                }
+            });
+            if let Some(at) = self.runs.started {
+                let last = self
+                    .runs
+                    .progress
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "Starting".into());
+                ui.horizontal(|ui| {
+                    chip_icon(
+                        ui,
+                        Some(crate::icons::Icon::Hourglass),
+                        "Running",
+                        &t.running,
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} s",
+                            crate::fmt::clip(&last, 100),
+                            at.elapsed().as_secs()
+                        ))
+                        .color(t.running.fg),
+                    );
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            } else if let Some((ok, text)) = &self.runs.result {
+                let (c, word, icon) = if *ok {
+                    (t.ok, "Done", crate::icons::Icon::CheckCircle)
+                } else {
+                    (t.error, "Needs you", crate::icons::Icon::Person)
+                };
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(icon), word, &c);
+                    ui.label(RichText::new(text).color(t.text_primary));
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if go && !running && !self.runs.request.trim().is_empty() {
+            self.start_run();
+        }
+    }
+
+    /// The red card of a run that waits for the person: what happened and one button per option
+    /// (add-fact and split ask for a line first).
+    fn needs_you_card(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some(rec) = self.runs.pending.clone() else {
+            return;
+        };
+        let c = t.error;
+        let mut picked = None;
+        let card = egui::Frame::new()
+            .fill(c.bg)
+            .stroke(egui::Stroke::new(1.0, c.border))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(theme::S3 as i8)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // N-03: a solid badge that names what to do, then which run this is.
+                ui.horizontal(|ui| {
+                    badge(ui, crate::icons::Icon::Person, "Choose next step", &c);
+                    let which = if self.runs.pending_request.is_empty() {
+                        "A run stopped and waits for your choice".to_string()
+                    } else {
+                        format!("Task: {}", fmt::clip(&self.runs.pending_request, 160))
+                    };
+                    ui.label(RichText::new(which).text_style(theme::label()).color(c.fg));
+                });
+                ui.label(RichText::new(&rec.why).color(t.text_primary));
+                if !rec.tried.is_empty() {
+                    ui.label(
+                        RichText::new(format!("The agent said: {}", rec.tried))
+                            .color(t.text_secondary),
+                    );
+                }
+                if !rec.tail.trim().is_empty() {
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt("needs-you-details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&rec.tail).monospace().size(12.0));
+                        });
+                }
+                ui.add_space(4.0);
+                let busy = self.runs.answering;
+                if let Some(id) = self.runs.picked.clone() {
+                    let hint = if id == "split" {
+                        "The smaller first step, in your words"
+                    } else {
+                        "The fact the agent was missing"
+                    };
+                    let field = named(text_field(ui, &mut self.runs.answer_text, hint), hint);
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        let ok = !self.runs.answer_text.trim().is_empty() && !busy;
+                        if primary_button_enabled(ui, "Go on", ok).clicked() || (enter && ok) {
+                            picked = Some((id.clone(), Some(self.runs.answer_text.clone())));
+                        }
+                        if quiet_button(ui, "Cancel").clicked() {
+                            self.runs.picked = None;
+                        }
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for o in &rec.options {
+                            let label = if o.id == rec.default {
+                                format!("{} (suggested)", o.title)
+                            } else {
+                                o.title.clone()
+                            };
+                            let b = if o.id == rec.default {
+                                primary_button_enabled(ui, &label, !busy)
+                            } else {
+                                button_enabled(ui, &label, !busy)
+                            };
+                            let b = b.on_hover_text(format!("{} Cost: {}.", o.reason, o.cost));
+                            if b.clicked() {
+                                if o.needs_text {
+                                    self.runs.picked = Some(o.id.clone());
+                                } else {
+                                    picked = Some((o.id.clone(), None));
+                                }
+                            }
+                        }
+                    });
+                }
+                if busy {
+                    ui.label(RichText::new("Working on your answer…").color(t.running.fg));
+                }
+            })
+            .response
+            .rect;
+        // A 4 px left edge, an icon and a word: colour is never the only cue.
+        ui.painter().rect_filled(
+            Rect::from_min_max(card.min, Pos2::new(card.min.x + 4.0, card.max.y)),
+            0.0,
+            c.solid,
+        );
+        ui.add_space(8.0);
+        if let Some((id, text)) = picked {
+            self.answer_run(id, text);
+        }
+    }
+
+    pub(crate) fn runs_view(&mut self, ui: &mut Ui) {
+        if self.runs.dirty || !self.runs.loaded {
+            self.refresh_runs();
+        }
+        let t = *theme::current(ui.ctx());
+        // Needs you first, then the run box.
+        self.needs_you_card(ui, &t);
+        self.run_box(ui, &t);
+        if self.runs.records.is_empty() {
+            // No "nothing has run" under a run that waits (N-03).
+            if self.runs.pending.is_some() {
+                return;
+            }
+            ui.add_space(ui.available_height() * 0.25);
+            empty_state(
+                ui,
+                crate::icons::Icon::Runs,
+                "Nothing has run yet",
+                "Every call to Claude shows up here with what it cost.",
+                None,
+            );
+            return;
+        }
+        let n = self.runs.records.len();
+        ui.label(
+            RichText::new(format!(
+                "Total {} · {n} call{}",
+                fmt::usd(self.runs.total.cost_usd),
+                if n == 1 { "" } else { "s" }
+            ))
+            .size(12.0)
+            .family(crate::fonts::semibold()),
+        );
+        ui.add_space(4.0);
+        let today = prism_core::text::local_iso(prism_core::detached::now())[..10].to_string();
+        let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
+        let show_models = self.show_models;
+        // Columns: (name, width or 0 = the rest, sort key, right aligned)
+        let mut cols: Vec<(&str, f32, Option<SortBy>, bool)> = vec![
+            ("When", 92.0, Some(SortBy::When), false),
+            ("Task", 0.0, None, false),
+            ("Step", 130.0, None, false),
+            ("Result", 80.0, None, false),
+        ];
+        if show_models {
+            cols.push(("Model", 150.0, Some(SortBy::Model), false));
+        }
+        cols.push(("Took", 96.0, Some(SortBy::Duration), true));
+        if show_models {
+            // Token counts are machinery: only with model choices shown (HS-21).
+            cols.push(("Tokens in / out", 130.0, None, true));
+        }
+        cols.push(("Cost", 80.0, Some(SortBy::Cost), true));
+        let full = ui.available_width();
+        let fixed: f32 = cols.iter().map(|c| c.1).sum();
+        let rest = (full - fixed).max(140.0);
+        let widths: Vec<f32> = cols
+            .iter()
+            .map(|c| if c.1 == 0.0 { rest } else { c.1 })
+            .collect();
+        let mut sort = None;
+        let mut toggle: Option<(String, String)> = None;
+        let mut open_record: Option<std::path::PathBuf> = None;
+        // Header.
+        let (hrect, _) = ui.allocate_exact_size(egui::vec2(full, 30.0), Sense::hover());
+        let mut x = hrect.min.x;
+        for ((name, _, by, right), w) in cols.iter().zip(&widths) {
+            let cell = Rect::from_min_size(Pos2::new(x, hrect.min.y), egui::vec2(*w, 30.0))
+                .shrink2(egui::vec2(10.0, 0.0));
+            let sorted = by.is_some_and(|b| b == self.runs.sort);
+            let text = RichText::new(*name)
+                .size(12.0)
+                .family(crate::fonts::semibold())
+                .color(t.text_secondary);
+            let layout = if *right {
+                Layout::right_to_left(Align::Center)
+            } else {
+                Layout::left_to_right(Align::Center)
+            };
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+            if by.is_some() {
+                let r = child.add(egui::Label::new(text).sense(Sense::click()));
+                if sorted {
+                    crate::icons::icon_colored(
+                        &mut child,
+                        if self.runs.ascending {
+                            crate::icons::Icon::ArrowUp
+                        } else {
+                            crate::icons::Icon::ArrowDown
+                        },
+                        12.0,
+                        t.text_secondary,
+                    );
+                }
+                let r = r.on_hover_text("Sort by this column");
+                let nm = format!("Sort by {name}");
+                r.widget_info(move || {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, nm.clone())
+                });
+                if r.clicked() {
+                    sort = *by;
+                }
+            } else {
+                child.label(text);
+            }
+            x += w;
+        }
+        ui.painter().hline(
+            hrect.x_range(),
+            hrect.max.y - 0.5,
+            egui::Stroke::new(1.0, t.border_strong),
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for r in &rows {
+                    // R-03: a click opens the row's details under it.
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(full, 32.0), Sense::click());
+                    let key = (r.ts.clone(), r.session_id.clone());
+                    let is_open = self.runs.open_row.as_ref() == Some(&key);
+                    if resp.hovered() || is_open {
+                        ui.painter().rect_filled(rect, 0, t.action_hover);
+                    }
+                    if resp.clicked() {
+                        toggle = Some(key);
+                    }
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.max.y - 0.5,
+                        egui::Stroke::new(1.0, t.border_hairline),
+                    );
+                    // R-01: what the call was for, in the person's words. A chat answer has no
+                    // request on record: its topic's name says what the chat was about.
+                    let task = r.label.clone().unwrap_or_else(|| {
+                        r.task
+                            .as_deref()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .map(|id| format!("#{id}"))
+                            .or_else(|| self.runs.chat_topics.get(&r.session_id).cloned())
+                            .unwrap_or_default()
+                    });
+                    let failed = r.is_error || r.guard_tripped.is_some();
+                    // R-02: a result column with colour, edge and word.
+                    let edge = if failed { t.error.solid } else { t.ok.solid };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                        0,
+                        edge,
+                    );
+                    let result = if failed { "Failed" } else { "Done" }.to_string();
+                    let mut cells: Vec<String> =
+                        vec![when(&r.ts, &today), task, step_of(r), result];
+                    if show_models {
+                        cells.push(r.model.clone());
+                    }
+                    cells.push(fmt::duration_ms(r.duration_ms));
+                    if show_models {
+                        cells.push(format!(
+                            "{} / {}",
+                            fmt::thousands(r.input_tokens),
+                            fmt::thousands(r.output_tokens)
+                        ));
+                    }
+                    cells.push(fmt::usd(r.cost_usd));
+                    let mut x = rect.min.x;
+                    for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
+                        let cell =
+                            Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(*w, 32.0))
+                                .shrink2(egui::vec2(10.0, 0.0));
+                        let layout = if *right {
+                            Layout::right_to_left(Align::Center)
+                        } else {
+                            Layout::left_to_right(Align::Center)
+                        };
+                        let mut child =
+                            ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+                        // Not selectable: a selectable label takes the click, and a click on
+                        // the row's text must open the row like a click on its empty parts.
+                        child.add(
+                            egui::Label::new(RichText::new(text).text_style(theme::dense()))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        x += w;
+                    }
+                    let name = format!("Details of the call at {}", cells[0]);
+                    resp.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            true,
+                            is_open,
+                            name.clone(),
+                        )
+                    });
+                    if is_open {
+                        if let Some(p) = row_details(ui, r, show_models, &t) {
+                            open_record = Some(p);
+                        }
+                    }
+                }
+                if show_models && !self.runs.by_model.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Totals by model").text_style(theme::label()));
+                    ui.add_space(4.0);
+                    totals_table(ui, &self.runs.by_model, &t, full);
+                }
+            });
+        if let Some(key) = toggle {
+            self.runs.open_row = (self.runs.open_row.as_ref() != Some(&key)).then_some(key);
+        }
+        if let Some(p) = open_record {
+            (self.cfg.open_path)(&p);
+        }
+        if let Some(by) = sort {
+            if self.runs.sort == by {
+                self.runs.ascending = !self.runs.ascending;
+            } else {
+                self.runs.sort = by;
+                self.runs.ascending = false;
+            }
+        }
+    }
+}
+
+/// What is known about one call, under its row: what stopped it, what it did, how many steps
+/// it took, and a way to its full record. Machine numbers only with model choices shown.
+/// Returns the record's path when "Open the full record" was clicked.
+fn row_details(
+    ui: &mut Ui,
+    r: &DispatchRecord,
+    show_models: bool,
+    t: &Tokens,
+) -> Option<std::path::PathBuf> {
+    let mut open = None;
+    egui::Frame::new()
+        .fill(t.surface_sunken)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let line = |ui: &mut Ui, text: String| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.0).color(t.text_primary)).wrap(),
+                );
+            };
+            if let Some(task) = r.label.as_deref().filter(|l| !l.is_empty()) {
+                line(ui, format!("Task: {task}"));
+            }
+            if let Some(g) = &r.guard_tripped {
+                line(ui, format!("A guard stopped it: {g}"));
+            } else if r.is_error {
+                line(ui, "It ended with an error.".into());
+            }
+            let did: Vec<String> = r
+                .tool_counts
+                .iter()
+                .map(|(name, n)| format!("{} ({n})", crate::views::chat::tool_label(name)))
+                .collect();
+            line(
+                ui,
+                if did.is_empty() {
+                    "It answered without using a tool.".into()
+                } else {
+                    format!("What it did: {}", did.join(", "))
+                },
+            );
+            if r.num_turns > 1 {
+                line(ui, format!("{} steps", r.num_turns));
+            }
+            if !r.permission_denials.is_empty() {
+                line(
+                    ui,
+                    match r.permission_denials.len() {
+                        1 => "1 thing it was not allowed to do".to_string(),
+                        n => format!("{n} things it was not allowed to do"),
+                    },
+                );
+            }
+            if show_models {
+                line(
+                    ui,
+                    format!(
+                        "{} · {} in, {} out, {} read from cache · session {}",
+                        r.model,
+                        fmt::thousands(r.input_tokens),
+                        fmt::thousands(r.output_tokens),
+                        fmt::thousands(r.cache_read_tokens),
+                        r.session_id
+                    ),
+                );
+            }
+            let path = std::path::PathBuf::from(&r.transcript);
+            if !r.transcript.is_empty()
+                && path.is_file()
+                && button_compact(ui, "Open the full record", true).clicked()
+            {
+                open = Some(path);
+            }
+        });
+    open
+}
+
+/// The step in plain words: a chat answer, a run, or the helper's name.
+fn step_of(r: &DispatchRecord) -> String {
+    match r.agent.as_deref() {
+        None => "Chat answer".into(),
+        Some("run") => "Run".into(),
+        Some(a) => a.to_string(),
+    }
+}
+
+fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
+    for r in rows {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(full, 34.0), Sense::hover());
+        ui.painter().hline(
+            rect.x_range(),
+            rect.max.y - 0.5,
+            egui::Stroke::new(1.0, t.border_hairline),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(egui::vec2(10.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.label(
+            RichText::new(format!("Total for {}: {}", r.key, fmt::usd(r.cost_usd)))
+                .text_style(theme::dense()),
+        );
+    }
+}

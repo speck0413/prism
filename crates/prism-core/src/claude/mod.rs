@@ -1,0 +1,832 @@
+//! The Claude Code CLI backend: builds the `claude` command line, parses its stream-json output
+//! and runs live sessions. The only module that knows Claude's flags and wire format.
+
+mod builtin;
+pub mod cli;
+mod live;
+pub mod parse;
+mod probe;
+
+use crate::agents;
+use crate::backend::{
+    Backend, CallSpec, Capabilities, Probe, Runtime, SessionRequest, TranscriptParser, TurnHandle,
+    TurnRequest,
+};
+use crate::compaction::Compaction;
+use crate::engine::{self, ProcessSpec, TurnOutcome};
+use crate::session::SessionHandle;
+use anyhow::Result;
+use std::process::Command;
+
+/// Environment variable that overrides the `claude` binary (tests point it at a fake).
+pub const BIN_ENV: &str = "PRISM_CLAUDE_BIN";
+
+/// The model catalogue provider of Claude's model ids.
+pub const PROVIDER: &str = "anthropic";
+
+/// Nothing is remembered unless the user asks (`prism remember`).
+const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+
+/// Verified (claude 2.1.333): sets the context size at which auto-compaction fires, roughly. The
+/// `autoCompactWindow` settings key is clamped to at least 100000, so it is never used.
+const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+/// Unverified: found in the binary, not yet seen to work.
+const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
+
+/// What the prism keeps in `.prism/` besides the scratch folder `tmp`: the files that judge
+/// and permit the agent. Claude's rules have no "all but", so the deny rules are listed per entry.
+const GUARDED: [&str; 13] = [
+    ".gitignore",
+    "agents",
+    "brief.md",
+    "chats",
+    "design",
+    "extensions",
+    "prism.toml",
+    "mcp.json",
+    "memory.md",
+    "prompts",
+    "retros",
+    "runs",
+    "skills",
+];
+
+/// Permission rules that deny the built-in edit tools (and `rm`, `mv` and the like, which Claude
+/// checks against the same rules) on everything the prism keeps in `.prism/` except its
+/// scratch folder `.prism/tmp`, where the agent works: the entries named in [`GUARDED`] plus
+/// whatever else the folder holds now.
+pub fn deny_edit(ws: &crate::workspace::Workspace) -> Vec<String> {
+    let mut names: Vec<String> = GUARDED.iter().map(|n| n.to_string()).collect();
+    if let Ok(rd) = std::fs::read_dir(ws.dir()) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n != "tmp" && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names.sort();
+    let mut rules = Vec::new();
+    for tool in ["Edit", "Write"] {
+        for n in &names {
+            rules.push(format!("{tool}(.prism/{n})"));
+            rules.push(format!("{tool}(.prism/{n}/**)"));
+        }
+    }
+    rules
+}
+
+const ELIDED: &str = "<elided>";
+
+/// Environment for the process: no auto memory, and the session id when the call resumes one, so
+/// `prism ctx load` can tell which session asked.
+fn process_env(spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
+    let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
+    // Scratch files go inside the workspace, where the sandbox and the write guard allow them.
+    let tmp = tmp.display().to_string();
+    let names: &[&str] = if cfg!(windows) {
+        &["TMPDIR", "TEMP", "TMP"]
+    } else {
+        &["TMPDIR"]
+    };
+    env.extend(names.iter().map(|n| (n.to_string(), tmp.clone())));
+    if let Some(id) = spec.resume.as_ref().or(spec.session_id.as_ref()) {
+        env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
+    }
+    // A task's call tells `prism ctx load` which task it serves and what the task lists, so a
+    // load outside the lists is logged as unlisted.
+    if let Some(task) = &spec.meta.task {
+        env.push((crate::context::TASK_ENV.to_string(), task.clone()));
+        if spec.meta.scoped {
+            let listed: Vec<String> = spec
+                .meta
+                .skills
+                .iter()
+                .map(|s| format!("skill:{s}"))
+                .chain(spec.meta.mcp.iter().map(|m| format!("mcp:{m}")))
+                .collect();
+            env.push((crate::context::LISTED_ENV.to_string(), listed.join(",")));
+        }
+    }
+    match spec.compaction {
+        Compaction::Default => {}
+        Compaction::Window(n) => env.push((COMPACT_WINDOW_ENV.to_string(), n.to_string())),
+        // Present in the claude binary but not verified against a real run (see DESIGN.md).
+        Compaction::Off => env.push((COMPACT_OFF_ENV.to_string(), "1".to_string())),
+    }
+    env
+}
+
+/// The `claude` binary to run: `$PRISM_CLAUDE_BIN` or `claude` on PATH.
+pub fn binary() -> String {
+    std::env::var(BIN_ENV).unwrap_or_else(|_| "claude".to_string())
+}
+
+/// `kind = "claude-cli"`: one `claude -p` process per turn, or one long-lived process per session.
+pub struct ClaudeCli {
+    pub(crate) name: String,
+    pub(crate) binary: String,
+    /// Set for a `[models.<name>]` entry with a `base_url`: the same CLI, another server.
+    pub(crate) endpoint: Option<Endpoint>,
+}
+
+/// A server that speaks Anthropic's /v1/messages other than Anthropic's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub base_url: String,
+    /// The model name the server knows.
+    pub model: String,
+    pub effort: String,
+    /// What a call costs (nothing unless the entry sets prices): the CLI's own figure is for
+    /// Anthropic's models and means nothing here.
+    pub price: crate::engine::Price,
+    /// More variables, which beat the ones set here (a real auth token, say).
+    pub env: Vec<(String, String)>,
+}
+
+impl Endpoint {
+    /// What turns Claude Code to this server: its address and model (for the big and the small
+    /// fast model alike), a placeholder login, and nothing sent to Anthropic.
+    fn env(&self) -> Vec<(String, String)> {
+        let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let mut env = vec![
+            kv("ANTHROPIC_BASE_URL", &self.base_url),
+            kv("ANTHROPIC_MODEL", &self.model),
+            kv("ANTHROPIC_SMALL_FAST_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_HAIKU_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_SONNET_MODEL", &self.model),
+            kv("ANTHROPIC_DEFAULT_OPUS_MODEL", &self.model),
+            kv("ANTHROPIC_AUTH_TOKEN", "prism-endpoint"),
+            kv("ANTHROPIC_API_KEY", ""),
+            kv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ];
+        env.extend(self.env.iter().cloned());
+        env
+    }
+}
+
+impl ClaudeCli {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            binary: cli::resolve("latest").unwrap_or_else(|_| binary()),
+            endpoint: None,
+        }
+    }
+
+    /// The backend of a `[models.<name>]` entry with a `base_url`; `cli` is the claude backend's.
+    pub fn at_endpoint(name: &str, cli: Option<&str>, endpoint: Endpoint) -> Result<Self> {
+        Ok(Self {
+            endpoint: Some(endpoint),
+            ..Self::configured(name, cli)?
+        })
+    }
+
+    /// The environment of one call: the prism's variables, then the endpoint's.
+    fn call_env(&self, spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
+        let mut env = process_env(spec, tmp);
+        if let Some(e) = &self.endpoint {
+            env.extend(e.env());
+        }
+        env
+    }
+
+    /// The backend for `[backends.<name>] cli = ...`: `latest` (default), a version or a path.
+    pub fn configured(name: &str, cli: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            name: name.to_string(),
+            binary: cli::resolve(cli.unwrap_or("latest"))?,
+            endpoint: None,
+        })
+    }
+
+    pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
+        let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        if spec.sandbox.is_some() {
+            crate::sandbox::hide_placeholders(&spec.ws);
+        }
+        ProcessSpec {
+            stdin: None,
+            ws: spec.ws.clone(),
+            backend: self.name.clone(),
+            binary: self.binary.clone(),
+            argv,
+            env: self.call_env(spec, tmp.env_path()),
+            model: spec.model.clone(),
+            price: self.endpoint.as_ref().map(|e| e.price),
+            tmp: Some(tmp),
+            meta: spec.meta.clone(),
+            ext: spec.ext.clone(),
+            parse: parse::parse_line,
+            guard: spec.guard.clone(),
+            window: match spec.compaction {
+                Compaction::Window(n) => Some(n),
+                _ => None,
+            },
+        }
+    }
+
+    fn version(&self) -> String {
+        match Command::new(&self.binary).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            Ok(_) => "version check failed".into(),
+            Err(e) => format!("not runnable: {e}"),
+        }
+    }
+
+    /// The argument list for `spec`, with the built-in subagent types denied when the workspace
+    /// offers subagents (the types come from a probe per CLI version, see `builtin`).
+    pub(crate) fn argv(&self, spec: &CallSpec, live: bool) -> Vec<String> {
+        let mut deny = Vec::new();
+        if !spec.agents.is_empty() {
+            let defined: Vec<String> = spec.agents.iter().map(|a| a.name.clone()).collect();
+            let found = self
+                .version_number()
+                .and_then(|v| builtin::builtins(&self.binary, &v, &spec.model));
+            match found {
+                Some(b) => deny = builtin::deny_rules(&b, &defined),
+                None => eprintln!(
+                    "warning: could not list Claude Code's built-in subagent types; they stay available"
+                ),
+            }
+        }
+        argv_with(spec, live, &deny, self.endpoint.as_ref())
+    }
+
+    /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
+    fn version_number(&self) -> Option<String> {
+        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        out.status
+            .success()
+            .then(|| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .next()
+                    .map(String::from)
+            })
+            .flatten()
+    }
+}
+
+impl Backend for ClaudeCli {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            mcp: true,
+            pre_tool_hooks: true,
+            resume: true,
+            subagents: true,
+            cost: true,
+            live_input: true,
+            compaction_window: true,
+        }
+    }
+
+    fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
+        let spec = with_session_id(&req.spec);
+        let argv = self.argv(&spec, false);
+        let mut process = self.process(&spec, argv);
+        // On stdin, so a prompt that starts with `--` is never read as a flag and its size is
+        // not limited by the argument list.
+        process.stdin = Some(req.prompt.clone());
+        engine::spawn_turn(process)
+    }
+
+    fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle> {
+        live::start(self, req)
+    }
+
+    fn provider(&self) -> Option<&str> {
+        Some(PROVIDER)
+    }
+
+    fn model_rejected(&self, outcome: &TurnOutcome) -> bool {
+        outcome.done.as_ref().is_some_and(|d| d.model_rejected)
+            || outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(parse::UNRECOGNIZED_MODEL))
+    }
+
+    fn runtime(&self) -> Option<Runtime> {
+        Some(Runtime {
+            label: "Claude Code".into(),
+            version: self.version_number()?,
+        })
+    }
+
+    fn probe(&self, model: &str, tools: &[String]) -> Probe {
+        probe::run(
+            &self.binary,
+            model,
+            tools,
+            &crate::catalogue::cache_dir().join("probe"),
+        )
+    }
+
+    fn overhead_probe(&self, spec: &CallSpec) -> Probe {
+        let mut spec = with_session_id(spec);
+        spec.resume = None;
+        spec.compaction = Compaction::Default;
+        // One call, so the budget flag stays; the prompt is the probe's one word and nothing else.
+        let argv = self.argv(&spec, false);
+        let prompt = crate::templates::load(Some(&spec.ws), "probe")
+            .setting("prompt")
+            .to_string();
+        let tmp = crate::tmp::CallTmp::new(&spec.ws);
+        probe::run_argv(
+            &self.binary,
+            &argv,
+            &self.call_env(&spec, tmp.env_path()),
+            &prompt,
+            &spec.ws.root,
+        )
+    }
+
+    fn transcript_parser(&self) -> Option<TranscriptParser> {
+        Some(parse::parse_line)
+    }
+
+    fn doctor(&self, req: &TurnRequest) -> Vec<String> {
+        let mut lines = vec![
+            format!("claude: {} ({})", self.binary, self.version()),
+            format!("argv: {}", elide(self.argv(&req.spec, false)).join(" ")),
+        ];
+        lines.extend(cli::fallback_note(&self.binary));
+        let installed = cli::installed();
+        if !installed.is_empty() {
+            let using = self.version_number().unwrap_or_default();
+            let shown: Vec<String> = installed
+                .iter()
+                .map(|v| {
+                    if *v == using {
+                        format!("{v} (in use)")
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            lines.push(format!("claude versions installed: {}", shown.join(", ")));
+        }
+        lines
+    }
+}
+
+/// The spec with a fresh session id when the call starts a new session (a resumed one has its
+/// id already). Claude creates the session under that id, so it is known from the first turn.
+pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
+    let mut spec = spec.clone();
+    if spec.resume.is_none() {
+        spec.session_id = Some(crate::context::new_session_id());
+    }
+    spec
+}
+
+/// Arguments for `claude` (without the binary itself); the prompt is never among them.
+#[cfg(test)]
+fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
+    argv_with(spec, live, &[], None)
+}
+
+/// `argv` with extra `--disallowedTools` rules.
+fn argv_with(
+    spec: &CallSpec,
+    live: bool,
+    deny: &[String],
+    endpoint: Option<&Endpoint>,
+) -> Vec<String> {
+    let s = |v: &str| v.to_string();
+    // `-p` alone: a one-shot call's prompt is sent on stdin (see `start_turn`), a live
+    // session's messages follow on stdin too.
+    let mut a = vec![s("-p")];
+    a.extend([s("--output-format"), s("stream-json")]);
+    if live {
+        a.extend([s("--input-format"), s("stream-json")]);
+        if spec.meta.partial_text {
+            a.push(s("--include-partial-messages"));
+        }
+    }
+    a.extend([s("--verbose"), s("--model"), spec.model.clone()]);
+    match &spec.meta.append_system {
+        // Claude Code's own prompt, the role text added to it.
+        Some(role) => {
+            if !role.is_empty() {
+                a.extend([s("--append-system-prompt"), role.clone()]);
+            }
+            if spec.meta.own_tools {
+                a.extend([s("--tools"), spec.tools.join(",")]);
+            }
+        }
+        None => a.extend([
+            s("--system-prompt"),
+            spec.system_prompt.clone(),
+            s("--tools"),
+            spec.tools.join(","),
+        ]),
+    }
+    a.extend([s("--setting-sources"), s(""), s("--strict-mcp-config")]);
+    if let Some(path) = &spec.mcp_config {
+        a.extend([s("--mcp-config"), path.display().to_string()]);
+    }
+    a.extend([
+        s("--disable-slash-commands"),
+        s("--permission-mode"),
+        spec.permission_mode.clone(),
+    ]);
+    if !spec.allow.is_empty() {
+        a.push(s("--allowedTools"));
+        a.extend(spec.allow.iter().cloned());
+    }
+    // The agent never edits the files that judge and permit it (see DESIGN.md, Trust boundary).
+    a.push(s("--disallowedTools"));
+    a.extend(deny_edit(&spec.ws));
+    a.extend(spec.deny.iter().cloned());
+    a.extend(deny.iter().cloned());
+    if spec.hook_exe.is_some() || spec.repin_exe.is_some() || spec.sandbox.is_some() {
+        a.extend([
+            s("--settings"),
+            settings_json(
+                spec.hook_exe.as_deref(),
+                spec.repin_exe.as_deref(),
+                spec.sandbox.as_ref(),
+                &spec.hide,
+            ),
+        ]);
+    }
+    if !spec.agents.is_empty() {
+        a.extend([s("--agents"), agents::agents_json(&spec.agents).to_string()]);
+    }
+    if let Some(id) = &spec.resume {
+        a.extend([s("--resume"), s(id)]);
+    } else if let Some(id) = &spec.session_id {
+        a.extend([s("--session-id"), s(id)]);
+    }
+    // The routed effort, unless the model's own entry fixes one.
+    let own = endpoint
+        .map(|e| e.effort.as_str())
+        .filter(|e| !e.is_empty());
+    if let Some(e) = own.or(Some(spec.effort.as_str()).filter(|e| !e.is_empty())) {
+        a.extend([s("--effort"), e.to_string()]);
+    }
+    // A live session's cost accumulates over many turns, so only one-shot calls carry the limit;
+    // a server of another maker has no Anthropic prices for the CLI to count against it.
+    if !live && endpoint.is_none() && spec.guard.max_budget_usd_per_call > 0.0 {
+        a.extend([
+            s("--max-budget-usd"),
+            spec.guard.max_budget_usd_per_call.to_string(),
+        ]);
+    }
+    a
+}
+
+/// The `--settings` value: the sandbox, and the hook that runs `<exe> hook pre_tool` before every
+/// tool call (Claude Code's PreToolUse hook; `matcher: "*"` matches all tools). Auto memory stays
+/// off. A SessionStart hook with the `compact` matcher runs `<exe> hook repin` after a
+/// compaction and adds the brief's path to the context (Claude Code's `additionalContext`).
+fn settings_json(
+    exe: Option<&std::path::Path>,
+    repin: Option<&std::path::Path>,
+    sandbox: Option<&crate::sandbox::Plan>,
+    hide: &[String],
+) -> String {
+    let mut v = serde_json::json!({"autoMemoryEnabled": false});
+    let quote =
+        |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    if let Some(exe) = exe {
+        v["hooks"] = serde_json::json!({"PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": format!("{} hook pre_tool", quote(exe))}],
+        }]});
+    }
+    if let Some(exe) = repin {
+        v["hooks"]["SessionStart"] = serde_json::json!([{
+            "matcher": "compact",
+            "hooks": [{"type": "command", "command": format!("{} hook repin", quote(exe))}],
+        }]);
+    }
+    if let Some(plan) = sandbox {
+        v["sandbox"] = plan.settings();
+        if !hide.is_empty() {
+            v["sandbox"]["filesystem"]["denyRead"] = serde_json::json!(hide);
+        }
+    }
+    v.to_string()
+}
+
+/// Replace the user prompt and system prompt values so the argv stays readable.
+fn elide(mut argv: Vec<String>) -> Vec<String> {
+    if let Some(i) = argv.iter().position(|a| a == "-p") {
+        argv.insert(i + 1, "<prompt on stdin>".into());
+    }
+    for flag in ["--system-prompt", "--append-system-prompt"] {
+        if let Some(i) = argv.iter().position(|a| a == flag) {
+            argv[i + 1] = ELIDED.into();
+        }
+    }
+    argv.into_iter()
+        .map(|a| if a.is_empty() { "\"\"".into() } else { a })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::Agent;
+    use crate::engine::Meta;
+    use crate::workspace::Workspace;
+    use std::path::PathBuf;
+
+    fn spec() -> CallSpec {
+        CallSpec {
+            ws: Workspace::at("/w"),
+            backend: "claude".into(),
+            model: "sonnet".into(),
+            family: None,
+            system_prompt: "SYS".into(),
+            tools: ["Read", "Edit", "Write", "Bash"].map(String::from).to_vec(),
+            allow: [
+                "Bash(cargo:*)",
+                "Bash(git status:*)",
+                "Bash(git diff:*)",
+                "Bash(ls:*)",
+                "Bash(rg:*)",
+            ]
+            .map(String::from)
+            .to_vec(),
+            deny: vec![],
+            permission_mode: "acceptEdits".into(),
+            mcp_config: None,
+            enabled_mcp: vec![],
+            agents: vec![],
+            resume: None,
+            session_id: None,
+            meta: Meta::default(),
+            ext: crate::ext::Extensions::none(),
+            hook_exe: None,
+            repin_exe: None,
+            sandbox: None,
+            compaction: Default::default(),
+            compaction_over: None,
+            guard: Default::default(),
+            hide: vec![],
+            effort: String::new(),
+        }
+    }
+
+    fn pos(argv: &[String], flag: &str) -> usize {
+        argv.iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("missing {flag}"))
+    }
+
+    #[test]
+    fn the_scratch_folder_is_the_one_prism_entry_the_edit_tools_may_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        std::fs::create_dir_all(ws.dir().join("tmp/r")).unwrap();
+        std::fs::create_dir_all(ws.dir().join("newthing")).unwrap();
+        let rules = deny_edit(&ws);
+        for want in [
+            "Edit(.prism/prism.toml)",
+            "Write(.prism/agents/**)",
+            "Edit(.prism/newthing/**)",
+            // The topic files of a chat: read by the agent, never written (even before they exist).
+            "Write(.prism/chats/**)",
+            "Edit(.prism/chats)",
+        ] {
+            assert!(rules.contains(&want.to_string()), "{want} in {rules:?}");
+        }
+        assert!(!rules
+            .iter()
+            .any(|r| r.contains("tmp") || r.contains(".prism/**")));
+    }
+
+    #[test]
+    fn default_argv_is_exact() {
+        let argv = argv(&spec(), false);
+        let expected = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--model",
+            "sonnet",
+            "--system-prompt",
+            "SYS",
+            "--tools",
+            "Read,Edit,Write,Bash",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Bash(cargo:*)",
+            "Bash(git status:*)",
+            "Bash(git diff:*)",
+            "Bash(ls:*)",
+            "Bash(rg:*)",
+            "--disallowedTools",
+        ];
+        let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        expected.extend(deny_edit(&Workspace::at("/w")));
+        expected.extend(["--max-budget-usd".to_string(), "5".to_string()]);
+        assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn never_bypasses_permissions_or_uses_bare() {
+        let argv = argv(&spec(), false);
+        assert!(!argv.iter().any(|a| a == "--bare" || a.contains("bypass")));
+    }
+
+    #[test]
+    fn model_override_and_resume() {
+        let mut sp = spec();
+        sp.resume = Some("abc".into());
+        sp.model = "opus".into();
+        let argv = argv(&sp, false);
+        assert_eq!(argv[pos(&argv, "--model") + 1], "opus");
+        assert_eq!(argv[pos(&argv, "--resume") + 1], "abc");
+    }
+
+    #[test]
+    fn mcp_config_only_with_servers() {
+        let mut s = spec();
+        s.mcp_config = Some(PathBuf::from("/w/.prism/mcp.json"));
+        let argv = argv(&s, false);
+        assert_eq!(argv[pos(&argv, "--mcp-config") + 1], "/w/.prism/mcp.json");
+        assert!(argv.contains(&"--strict-mcp-config".to_string()));
+    }
+
+    #[test]
+    fn agents_add_tool_and_json() {
+        let mut s = spec();
+        s.agents = vec![Agent {
+            name: "r".into(),
+            description: "d".into(),
+            model: None,
+            tools: None,
+            subagent: true,
+            backend: None,
+            compaction: None,
+            allow: None,
+            max_turns: None,
+            prompt: "p".into(),
+        }];
+        let argv = argv(&s, false);
+        assert!(argv[pos(&argv, "--agents") + 1].contains("\"r\""));
+    }
+
+    #[test]
+    fn empty_allowlist_omits_flag() {
+        let mut s = spec();
+        s.allow.clear();
+        assert!(!argv(&s, false).contains(&"--allowedTools".to_string()));
+    }
+
+    #[test]
+    fn pre_tool_hook_adds_settings_with_the_hook_command() {
+        let mut s = spec();
+        s.hook_exe = Some(PathBuf::from("/opt/my dir/prism"));
+        let argv = argv(&s, false);
+        let v: serde_json::Value =
+            serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
+        assert_eq!(v["autoMemoryEnabled"], false);
+        let hook = &v["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "*");
+        assert_eq!(hook["hooks"][0]["type"], "command");
+        assert_eq!(
+            hook["hooks"][0]["command"],
+            "'/opt/my dir/prism' hook pre_tool"
+        );
+        assert!(!super::argv(&spec(), false).contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn the_repin_hook_runs_after_compaction() {
+        let mut s = spec();
+        s.repin_exe = Some(PathBuf::from("/opt/my dir/prism"));
+        let argv = argv(&s, false);
+        let v: serde_json::Value =
+            serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
+        let hook = &v["hooks"]["SessionStart"][0];
+        assert_eq!(hook["matcher"], "compact");
+        assert_eq!(hook["hooks"][0]["type"], "command");
+        assert_eq!(
+            hook["hooks"][0]["command"],
+            "'/opt/my dir/prism' hook repin"
+        );
+        assert!(v["hooks"].get("PreToolUse").is_none());
+    }
+
+    #[test]
+    fn the_sandbox_goes_into_the_settings_with_or_without_the_hook() {
+        let mut s = spec();
+        s.sandbox = crate::sandbox::Plan::resolve(
+            &crate::config::SandboxConfig::default(),
+            &s.ws,
+            &crate::sandbox::Availability::Active {
+                all_unix_sockets: false,
+            },
+        );
+        let a = argv(&s, false);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["sandbox"]["allowUnsandboxedCommands"], false);
+        assert!(v.get("hooks").is_none());
+        s.hook_exe = Some(PathBuf::from("/x/prism"));
+        let a = argv(&s, true);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert_eq!(v["sandbox"]["enabled"], true);
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
+        s.sandbox = None;
+        let a = argv(&s, false);
+        let v: serde_json::Value = serde_json::from_str(&a[pos(&a, "--settings") + 1]).unwrap();
+        assert!(v.get("sandbox").is_none());
+    }
+
+    #[test]
+    fn scratch_files_go_to_a_folder_in_the_workspace() {
+        let tmp = std::path::Path::new("/w/.prism/tmp/abc");
+        let env = process_env(&spec(), tmp);
+        let want = tmp.display().to_string();
+        assert!(env.contains(&("TMPDIR".into(), want)), "{env:?}");
+    }
+
+    #[test]
+    fn binary_defaults_to_claude() {
+        if std::env::var(BIN_ENV).is_err() {
+            assert_eq!(binary(), "claude");
+        }
+    }
+
+    #[test]
+    fn budget_flag_follows_the_guard_and_is_left_off_live_sessions() {
+        let mut s = spec();
+        s.guard.max_budget_usd_per_call = 0.25;
+        let a = argv(&s, false);
+        assert_eq!(a[pos(&a, "--max-budget-usd") + 1], "0.25");
+        assert!(!argv(&s, true).contains(&"--max-budget-usd".to_string()));
+        s.guard.max_budget_usd_per_call = 0.0;
+        assert!(!argv(&s, false).contains(&"--max-budget-usd".to_string()));
+    }
+
+    #[test]
+    fn compaction_is_applied_by_environment_variable_only() {
+        let mut s = spec();
+        let has = |s: &CallSpec, k: &str| {
+            process_env(s, std::path::Path::new("/t"))
+                .iter()
+                .any(|(n, _)| n == k)
+        };
+        assert!(!has(&s, COMPACT_WINDOW_ENV) && !has(&s, COMPACT_OFF_ENV));
+        s.compaction = Compaction::Window(90_000);
+        assert!(process_env(&s, std::path::Path::new("/t"))
+            .contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
+        s.compaction = Compaction::Off;
+        assert!(process_env(&s, std::path::Path::new("/t"))
+            .contains(&(COMPACT_OFF_ENV.into(), "1".into())));
+        assert!(!has(&s, COMPACT_WINDOW_ENV));
+        assert!(!argv(&s, false).iter().any(|a| a.contains("autoCompact")));
+    }
+
+    #[test]
+    fn live_argv_has_stream_json_input_and_no_prompt() {
+        let argv = argv(&spec(), true);
+        assert_eq!(
+            &argv[..5],
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json"
+            ]
+        );
+        assert!(!argv.contains(&"hi".to_string()));
+        assert!(!argv.contains(&"--include-partial-messages".to_string()));
+        // The window asks for the answer's pieces as they are written; a one-shot call can't.
+        let mut s = spec();
+        s.meta.partial_text = true;
+        assert!(super::argv(&s, true).contains(&"--include-partial-messages".to_string()));
+        assert!(!super::argv(&s, false).contains(&"--include-partial-messages".to_string()));
+    }
+
+    #[test]
+    fn elide_hides_prompts_and_quotes_empty_values() {
+        let argv = ["-p", "--system-prompt", "long", "--setting-sources", ""]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            elide(argv).join(" "),
+            "-p <prompt on stdin> --system-prompt <elided> --setting-sources \"\""
+        );
+    }
+}

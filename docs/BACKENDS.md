@@ -2,7 +2,7 @@
 
 A backend runs one coding-agent runtime. The core (engine, dispatch, flow, council, stats, CLI)
 knows only the `Backend` trait and the normalized `Event`s. Claude Code (`claude-cli`) is the one
-implemented backend; its flags and stream-json parsing live in `crates/harness-core/src/claude/`.
+implemented backend; its flags and stream-json parsing live in `crates/prism-core/src/claude/`.
 
 ## Configuration
 ```toml
@@ -23,7 +23,7 @@ pub trait Backend: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle>;      // events over mpsc
     fn start_session(&self, req: &SessionRequest) -> Result<SessionHandle>; // only if live_input
-    fn doctor(&self, req: &TurnRequest) -> Vec<String>;                 // lines for `harness doctor`
+    fn doctor(&self, req: &TurnRequest) -> Vec<String>;                 // lines for `prism doctor`
     // optional, default to "none":
     fn provider(&self) -> Option<&str>;             // model catalogue provider id (claude-cli: "anthropic")
     fn model_rejected(&self, o: &TurnOutcome) -> bool; // refused for free: unknown/unavailable model
@@ -43,7 +43,7 @@ points `mcp_config` at the merged file. `start_turn` streams
 `ProcessSpec { binary, argv, env, parse }` for process-based backends). The channel closes after the
 record is written.
 
-Capabilities drive explicit behaviour: `harness doctor` and every dispatch warn when MCP servers or
+Capabilities drive explicit behaviour: `prism doctor` and every dispatch warn when MCP servers or
 subagents are configured and the backend lacks them; resuming on a backend without `resume` is an
 error. `session::start` uses `start_session` when `live_input` is true, otherwise the core's queued
 fallback (mid-turn messages become the next turn).
@@ -70,14 +70,14 @@ only when the caller sets `Meta::partial_text` (the desktop window's chat does).
 
 ## jsonl-adapter (reserved, not implemented yet)
 `kind = "jsonl-adapter"` resolves but every call fails with "not implemented yet". The planned
-protocol: the harness starts `command` once per turn, writes the `TurnRequest` as one JSON object on
+protocol: the prism starts `command` once per turn, writes the `TurnRequest` as one JSON object on
 stdin (the `CallSpec` fields plus `prompt`) and closes stdin; the adapter prints `Event`s as JSON
 lines on stdout, ending with `done`; a non-zero exit is an `error`. Capabilities will be declared in
 the config entry; until then they are all false, so the warnings above apply.
 
 ## Adding a backend
-1. Add `crates/harness-core/src/<name>/` with a struct implementing `Backend`.
+1. Add `crates/prism-core/src/<name>/` with a struct implementing `Backend`.
 2. Build the process with `engine::ProcessSpec` and a `parse(&str) -> Vec<Event>`; set
    `CLAUDE_CODE_DISABLE_AUTO_MEMORY`-style env as needed. Never leak the wire format outside the module.
 3. Register the kind in `backend::resolve` and `SUPPORTED_KINDS`.
-4. Declare honest `Capabilities`; add a fake-binary integration test in `crates/harness/tests/cli.rs`.
+4. Declare honest `Capabilities`; add a fake-binary integration test in `crates/prism/tests/cli.rs`.

@@ -1,0 +1,2786 @@
+//! Chat: a live session. Messages stream in, tool calls are collapsible cards, a message typed
+//! while the agent works says it is queued, Stop asks first.
+
+use crate::app::{App, Bus, Msg, Problem};
+use crate::fmt;
+use crate::icons::{self, Icon};
+use crate::theme::{self, Tokens};
+use crate::widgets::*;
+use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use prism_core::modes::{self, Kind, SendOpts};
+use prism_core::session::{Delivery, SessionControl};
+use prism_core::setup::Setup;
+use prism_core::stream::Event;
+use prism_core::words;
+use prism_core::workspace::Workspace;
+use std::collections::HashSet;
+
+pub(crate) enum Item {
+    User {
+        text: String,
+        queued: bool,
+        when: String,
+    },
+    Assistant {
+        text: String,
+        when: String,
+    },
+    /// After an answer: the cost, and the token counts for its tooltip.
+    Cost {
+        cost: String,
+        detail: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        input: String,
+        result: Option<(bool, String, usize)>,
+    },
+    Notice {
+        text: String,
+        error: bool,
+    },
+    /// A thin centred line where the topic changes (C-03: no "[topic: ...]" boxes).
+    Divider(String),
+}
+
+pub(crate) struct Started {
+    control: SessionControl,
+    model: String,
+    limits: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+enum Conn {
+    #[default]
+    None,
+    Starting,
+    Ready(SessionControl),
+    Failed,
+}
+
+#[derive(Default)]
+pub(crate) enum ChatDialog {
+    #[default]
+    None,
+    Stop,
+    Remember(String),
+    AddContext(Vec<(String, String)>),
+}
+
+#[derive(Default)]
+pub struct ChatState {
+    items: Vec<Item>,
+    input: String,
+    gen: u64,
+    conn: Conn,
+    pending: Vec<(String, SendOpts)>,
+    busy: bool,
+    model: String,
+    limit: Option<u64>,
+    limits: std::collections::BTreeMap<String, u64>,
+    context_tokens: Option<u64>,
+    cost: f64,
+    session_id: String,
+    forced: Vec<(String, String)>,
+    pub(crate) dialog: ChatDialog,
+    pub(crate) reload_hint: Option<Vec<String>>,
+    hints_seen: HashSet<String>,
+    focus_input: bool,
+    /// Tool calls shown open (by tool id).
+    open_tools: HashSet<String>,
+    started_once: bool,
+    model_override: Option<String>,
+    /// What the last message was treated as (the status words).
+    pub(crate) last_route: Option<Kind>,
+    /// The kind of call the live session was started for, and the model it was given: a message
+    /// that needs another restarts the session (and nothing else does).
+    profile: Option<(Kind, Option<String>)>,
+    /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
+    pub(crate) topics: Option<prism_core::topics::Topics>,
+    /// What the agent said and the files it touched in the running turn (for the topic file).
+    turn_text: String,
+    /// The answer so far while it is written (C-13): shown under the conversation, replaced by
+    /// the whole answer when it comes.
+    partial: String,
+    turn_files: Vec<String>,
+    /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
+    turn_asked: u64,
+    turn_tools: Vec<(String, String)>,
+    /// What to show for the next message (what was typed, without the access line).
+    shown: Option<String>,
+    /// When the running turn last showed a sign of life (a send or any event).
+    last_event: Option<std::time::Instant>,
+    /// When the work that is running now began (the status row counts from here).
+    busy_from: Option<std::time::Instant>,
+    /// The topic card's own state (which line is chosen, the new name, what to bring).
+    card: Option<prism_core::topics::CardForm>,
+    /// The chosen line of the command popup.
+    slash_sel: usize,
+    /// The text the command popup was closed on with Esc; it stays closed until the text changes.
+    slash_closed: Option<String>,
+    /// The topic the conversation shows now (a divider marks a change).
+    shown_topic: Option<String>,
+    /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
+    /// messages and an action bar.
+    pub(crate) select: Option<Selection>,
+}
+
+/// Picked messages, by position among the topic's messages (from 0).
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) picked: std::collections::BTreeSet<usize>,
+    /// Where the last plain click was (Shift+click selects up to here).
+    anchor: Option<usize>,
+    /// Delete was pressed once: the bar asks before it deletes.
+    confirm_delete: bool,
+}
+
+/// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
+/// Working for 100 s with nothing shown).
+pub(crate) const QUIET_SECS: u64 = 45;
+
+impl ChatState {
+    pub fn is_ready(&self) -> bool {
+        matches!(self.conn, Conn::Ready(_))
+    }
+
+    /// The model part of the status line: only while models are shown.
+    pub fn model_text(&self, show_models: bool) -> Option<String> {
+        show_models.then(|| format!("Model: {}", self.model_label()))
+    }
+
+    /// Since when Claude has been working, while it is.
+    pub(crate) fn busy_since(&self) -> Option<std::time::Instant> {
+        self.busy_from.filter(|_| self.busy)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// The kind of call the live session runs now (ask when there is none).
+    fn kind(&self) -> Kind {
+        self.profile.as_ref().map_or(Kind::Ask, |p| p.0)
+    }
+
+    /// How full the context is, in percent, when both numbers are known.
+    pub fn context_percent(&self) -> Option<f64> {
+        match (self.context_tokens, self.limit) {
+            (Some(t), Some(l)) if l > 0 => Some(t as f64 / l as f64 * 100.0),
+            _ => None,
+        }
+    }
+
+    /// The model slot's words: its real family name.
+    pub fn model_label(&self) -> String {
+        if self.model.is_empty() {
+            String::new()
+        } else {
+            words::model_name(&self.model)
+        }
+    }
+
+    /// The first thing the person said, as the chat's name.
+    pub fn first_message(&self) -> Option<String> {
+        self.items.iter().find_map(|i| match i {
+            Item::User { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    fn notice(&mut self, text: impl Into<String>, error: bool) {
+        self.items.push(Item::Notice {
+            text: text.into(),
+            error,
+        });
+    }
+}
+
+impl App {
+    /// Start the live session once, when the chat is first needed.
+    pub(crate) fn ensure_chat(&mut self) {
+        if self.is_remote() {
+            // Join the session already running on the other computer, if there is one: its
+            // history and what others say show up without anyone typing first.
+            if matches!(self.chat.conn, Conn::None) && !self.chat.started_once {
+                self.chat.started_once = true;
+                self.start_remote_chat(true);
+            }
+            return;
+        }
+        if matches!(self.chat.conn, Conn::None) && !self.chat.started_once && self.ws().is_some() {
+            self.chat.started_once = true;
+            self.preload_reloadable();
+            self.start_chat(None, Kind::Ask);
+        }
+    }
+
+    /// Attach to the chat session on the other computer (`existing_only`: only one that is
+    /// already running; otherwise one is started there).
+    fn start_remote_chat(&mut self, existing_only: bool) {
+        self.start_remote_chat_as(existing_only, false);
+    }
+
+    /// `fresh`: a session of its own, the running ones stopped.
+    fn start_remote_chat_as(&mut self, existing_only: bool, fresh: bool) {
+        let Some(api) = self.api() else { return };
+        self.chat.gen += 1;
+        self.chat.conn = Conn::Starting;
+        let (gen, bus) = (self.chat.gen, self.bus.clone());
+        self.log("joining the chat on the other computer");
+        std::thread::spawn(move || {
+            let attached = if existing_only {
+                api.attach_active().map(|a| a.ok_or_else(String::new))
+            } else if fresh {
+                api.chat_fresh(None).map(Ok)
+            } else {
+                api.chat(None).map(Ok)
+            };
+            match attached {
+                Ok(Ok(a)) => {
+                    bus.send(Msg::ChatStarted(
+                        gen,
+                        Ok(Started {
+                            control: a.control,
+                            model: a.model,
+                            limits: Default::default(),
+                        }),
+                    ));
+                    for e in a.events {
+                        bus.send(Msg::Chat(gen, e));
+                    }
+                    bus.send(Msg::ChatEnded(gen));
+                }
+                // No session is running there: nothing to join until someone types.
+                Ok(Err(none)) => bus.send(Msg::ChatStarted(gen, Err(none))),
+                Err(e) if prism_core::api::is_link_down(&e) => {
+                    bus.send(Msg::ChatStarted(gen, Err(String::new())))
+                }
+                Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
+            }
+        });
+    }
+
+    /// The connection came back: join the session again if the chat is not attached.
+    pub(crate) fn chat_link_back(&mut self) {
+        if self.is_remote() && matches!(self.chat.conn, Conn::None | Conn::Failed) {
+            self.chat.started_once = true;
+            self.start_remote_chat(true);
+        }
+    }
+
+    pub(crate) fn restart_chat(&mut self) {
+        let kind = self.chat.kind();
+        self.restart_chat_as(kind);
+    }
+
+    fn restart_chat_as(&mut self, kind: Kind) {
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.close();
+        }
+        let resume = (!self.chat.session_id.is_empty()).then(|| self.chat.session_id.clone());
+        self.chat.conn = Conn::None;
+        self.chat.busy = false;
+        self.start_chat(resume, kind);
+    }
+
+    /// Make sure the live session runs the profile of `kind`: start one, or restart it with
+    /// `--resume` when (and only when) the profile differs. The restart is in the Logs only.
+    fn ensure_profile(&mut self, kind: Kind) {
+        let wanted = (kind, self.chat.model_override.clone());
+        match self.chat.conn {
+            Conn::None | Conn::Failed => self.restart_chat_as(kind),
+            _ if self.chat.profile.as_ref() != Some(&wanted) => {
+                self.log(format!(
+                    "the chat now needs the {} profile: the session restarts with --resume, which costs one uncached turn",
+                    kind.word()
+                ));
+                self.restart_chat_as(kind);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_chat(&mut self, resume: Option<String>, kind: Kind) {
+        if self.is_remote() {
+            return self.start_remote_chat(false);
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        self.chat.gen += 1;
+        self.chat.conn = Conn::Starting;
+        self.chat.profile = Some((kind, self.chat.model_override.clone()));
+        let (gen, bus) = (self.chat.gen, self.bus.clone());
+        self.log("starting the assistant (live session)");
+        let model = self.chat.model_override.clone();
+        let hide = self
+            .chat
+            .topics
+            .as_ref()
+            .map(|t| t.hide_paths())
+            .unwrap_or_default();
+        std::thread::spawn(move || {
+            match open(&ws, resume.as_deref(), model.as_deref(), kind, &hide) {
+                Ok((started, events)) => {
+                    bus.send(Msg::ChatStarted(gen, Ok(started)));
+                    for e in events {
+                        bus.send(Msg::Chat(gen, e));
+                    }
+                    bus.send(Msg::ChatEnded(gen));
+                }
+                Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
+            }
+        });
+    }
+
+    pub(crate) fn on_chat_started(&mut self, gen: u64, r: Result<Started, String>) {
+        if gen != self.chat.gen {
+            if let Ok(s) = r {
+                s.control.close();
+            }
+            return;
+        }
+        match r {
+            Ok(s) => {
+                self.chat.limit = s.limits.get(&s.model).copied();
+                self.chat.model = s.model;
+                self.chat.limits = s.limits;
+                self.chat.conn = Conn::Ready(s.control);
+                self.log("the assistant is ready");
+                for (text, opts) in std::mem::take(&mut self.chat.pending) {
+                    self.send_now_with(&text, opts);
+                }
+            }
+            // Nothing to join on the other computer: the chat starts there with the first message.
+            Err(e) if e.is_empty() => {
+                self.chat.conn = Conn::None;
+                if !self.chat.pending.is_empty() {
+                    self.start_remote_chat(false);
+                }
+            }
+            Err(e) if self.is_remote() => {
+                self.chat.conn = Conn::Failed;
+                self.log(format!("could not start the assistant: {e}"));
+                let host = self.api().and_then(|a| a.host()).unwrap_or_default();
+                self.chat.notice(
+                    format!(
+                        "The chat on {host} couldn't start. {e} Send your message again to retry."
+                    ),
+                    true,
+                );
+            }
+            Err(e) => {
+                self.chat.conn = Conn::Failed;
+                self.log(format!("could not start the assistant: {e}"));
+                self.chat.notice("The assistant couldn't start. Check that you're signed in (Settings shows the details), then send your message again.", true);
+            }
+        }
+    }
+
+    pub(crate) fn on_chat_ended(&mut self, gen: u64) {
+        if gen == self.chat.gen && matches!(self.chat.conn, Conn::Ready(_)) {
+            self.chat.conn = Conn::None;
+            self.chat.busy = false;
+            self.log("the assistant session ended");
+        }
+    }
+
+    pub(crate) fn on_chat_event(&mut self, gen: u64, e: Event) {
+        if gen != self.chat.gen {
+            return;
+        }
+        let c = &mut self.chat;
+        c.last_event = Some(std::time::Instant::now());
+        match e {
+            Event::Init {
+                session_id, model, ..
+            } => {
+                c.session_id = session_id;
+                if !model.is_empty() {
+                    c.limit = c.limits.get(&model).copied();
+                    c.model = model;
+                }
+                if !self.is_remote() {
+                    self.save_profile();
+                }
+            }
+            Event::User { text, cid } => {
+                // What this window sent is on screen already; what others send is added.
+                if cid.as_deref() != Some(prism_core::remote::OWN) {
+                    c.items.push(Item::User {
+                        text,
+                        queued: false,
+                        when: clock(),
+                    });
+                }
+                if !c.busy {
+                    c.busy_from = Some(std::time::Instant::now());
+                    c.turn_asked = prism_core::topics::now();
+                }
+                c.busy = true;
+            }
+            Event::TextDelta { text } => c.partial.push_str(&text),
+            Event::Text { text } => {
+                c.partial.clear();
+                c.turn_text.push_str(&text);
+                c.turn_text.push('\n');
+                c.items.push(Item::Assistant {
+                    text,
+                    when: clock(),
+                })
+            }
+            Event::ToolUse { id, name, input } => {
+                for k in ["file_path", "path"] {
+                    if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
+                        c.turn_files.push(p.to_string());
+                    }
+                }
+                let input = match &input {
+                    serde_json::Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                c.turn_tools
+                    .push((name.clone(), tool_summary(&name, &input)));
+                c.items.push(Item::Tool {
+                    id,
+                    name,
+                    input,
+                    result: None,
+                });
+            }
+            Event::ToolResult {
+                id,
+                is_error,
+                preview,
+                chars,
+            } => {
+                for it in c.items.iter_mut().rev() {
+                    if let Item::Tool {
+                        id: tid, result, ..
+                    } = it
+                    {
+                        if *tid == id {
+                            *result = Some((is_error, preview, chars));
+                            // A finished tool row closes.
+                            c.open_tools.remove(&id);
+                            break;
+                        }
+                    }
+                }
+            }
+            Event::Usage(u) => {
+                c.context_tokens =
+                    Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
+            }
+            Event::Done(d) => {
+                c.busy = false;
+                c.partial.clear();
+                // A tool call still open when the turn ends is finished.
+                for it in &mut c.items {
+                    if let Item::Tool { result, .. } = it {
+                        result.get_or_insert((false, String::new(), 0));
+                    }
+                }
+                c.open_tools.clear();
+                if d.usage.input_tokens + d.usage.output_tokens > 0 {
+                    c.items.push(Item::Cost {
+                        cost: fmt::usd(d.cost_usd),
+                        detail: format!(
+                            "{} in · {} out tokens",
+                            fmt::thousands(d.usage.input_tokens),
+                            fmt::thousands(d.usage.output_tokens)
+                        ),
+                    });
+                }
+                for it in &mut c.items {
+                    if let Item::User { queued, .. } = it {
+                        *queued = false;
+                    }
+                }
+                // Each Done carries its own turn's cost (a live session's running total is split).
+                c.cost += d.cost_usd;
+                if !d.session_id.is_empty() {
+                    c.session_id = d.session_id.clone();
+                }
+                let tools = std::mem::take(&mut c.turn_tools);
+                if let Some(t) = c.topics.as_mut() {
+                    let u = &d.usage;
+                    let ctx = c
+                        .context_tokens
+                        .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+                    let (text, files) = (
+                        std::mem::take(&mut c.turn_text),
+                        std::mem::take(&mut c.turn_files),
+                    );
+                    let at = prism_core::topics::now();
+                    let meta = prism_core::topic_edit::TurnMeta {
+                        asked: if c.turn_asked > 0 { c.turn_asked } else { at },
+                        at,
+                        cost_usd: d.cost_usd,
+                        input_tokens: d.usage.input_tokens,
+                        output_tokens: d.usage.output_tokens,
+                        tools,
+                    };
+                    t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+                }
+                if d.model_rejected {
+                    c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
+                } else if d.is_error {
+                    c.notice("That didn't work. Try sending it again.", true);
+                    self.log(format!("turn failed: {}", fmt::clip(&d.result, 300)));
+                }
+                self.refresh_hints();
+                self.context.dirty = true;
+            }
+            Event::RateLimit { status, .. }
+                if status != "allowed" && status != "allowed_warning" =>
+            {
+                c.notice(
+                    "You've reached a usage limit for now. Try again a little later.",
+                    true,
+                );
+            }
+            Event::RateLimit { .. } | Event::Status { .. } => {}
+            Event::Compacted {
+                pre_tokens,
+                post_tokens,
+                ..
+            } => {
+                c.notice(
+                    format!(
+                        "The conversation was shortened to keep going ({} to {} tokens).",
+                        fmt::thousands(pre_tokens),
+                        fmt::thousands(post_tokens)
+                    ),
+                    false,
+                );
+            }
+            Event::Routed { route } => {
+                // What the host decided for the message it just took.
+                c.last_route = Kind::parse(&route);
+                for it in &mut c.items {
+                    if let Item::User { queued, .. } = it {
+                        *queued = false;
+                    }
+                }
+            }
+            Event::GuardTripped { message, .. } => {
+                c.notice(format!("Stopped to be safe: {message}"), true)
+            }
+            Event::Error { message } => {
+                c.busy = false;
+                c.partial.clear();
+                c.notice(
+                    "Something went wrong while talking to Claude. It may help to try again.",
+                    true,
+                );
+                self.log(format!("assistant error: {}", fmt::clip(&message, 300)));
+            }
+        }
+    }
+
+    fn refresh_hints(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let Ok(config) = prism_core::config::Config::load(&ws) else {
+                return;
+            };
+            let models = prism_core::models::Models::new(&config);
+            if let Ok(h) = prism_core::advisor::advise(&ws, &config, &models, None) {
+                bus.send(Msg::Hints(h));
+            }
+        });
+    }
+
+    pub(crate) fn on_hints(&mut self, hints: Vec<prism_core::advisor::Hint>) {
+        for h in hints {
+            if self.chat.hints_seen.insert(h.key()) {
+                self.hints.push(h);
+            }
+        }
+    }
+
+    // ---- sending ----
+
+    /// Open this chat's topic index the first time it is needed (`[topics] enabled`, local only).
+    fn open_topics(&mut self) {
+        if self.chat.topics.is_some() || self.is_remote() {
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        if let Ok(cfg) = prism_core::config::Config::load(&ws) {
+            if cfg.topics.enabled {
+                self.chat.topics =
+                    prism_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None).ok();
+            }
+        }
+    }
+
+    /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
+    fn topics_line(&mut self, line: &str) -> bool {
+        if prism_core::topics::is_edit_command(line) && self.chat.busy {
+            self.chat
+                .notice("Wait until the answer is finished, then try again.", false);
+            return true;
+        }
+        let Some(t) = self.chat.topics.as_mut() else {
+            return false;
+        };
+        let reply = if t.waiting() {
+            t.answer(line)
+        } else if line.starts_with('/') {
+            t.command(line)
+        } else {
+            None
+        };
+        match reply {
+            Some(r) => {
+                let edited = prism_core::topics::is_edit_command(line);
+                self.topics_apply(r);
+                if edited {
+                    // Moved and deleted messages show as their one-line notes.
+                    let said = self.chat.items.pop();
+                    self.chat_after_edit();
+                    self.chat.items.extend(said);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Do what topics asked for: its lines as notices, the switch of thread, a restart that takes
+    /// new readable folders, text for the next message, and the message itself.
+    fn topics_apply(&mut self, reply: prism_core::topics::Reply) {
+        use prism_core::topics::Switch;
+        // C-03: one block for what topics says; the topic itself as a divider when it changes.
+        if !reply.say.is_empty() {
+            self.chat.notice(reply.say.join("\n"), false);
+        }
+        if let Some(label) = &reply.topic {
+            if self.chat.shown_topic.as_ref() != Some(label) {
+                if self.chat.shown_topic.is_some() {
+                    self.chat
+                        .items
+                        .push(Item::Divider(format!("Topic: {label}")));
+                }
+                self.chat.shown_topic = Some(label.clone());
+            }
+        }
+        if let Some(sw) = &reply.switch {
+            if let Conn::Ready(c) = &self.chat.conn {
+                c.close();
+            }
+            self.chat.conn = Conn::None;
+            self.chat.busy = false;
+            self.chat.session_id = match sw {
+                Switch::Resume(s) => s.clone(),
+                Switch::Fresh => String::new(),
+            };
+        }
+        if reply.restart {
+            self.restart_chat();
+        }
+        if let Some(text) = reply.attach {
+            self.chat.forced.push(("topics".into(), text));
+        }
+        if let Some(text) = reply.send {
+            self.chat.shown = reply.shown;
+            self.message(text, false);
+        }
+        if let Some(again) = reply.again {
+            self.chat.input = again;
+            self.submit_chat();
+        }
+    }
+
+    pub(crate) fn submit_chat(&mut self) {
+        self.open_topics();
+        let text = self.chat.input.trim().to_string();
+        let asked = self.chat.topics.as_ref().is_some_and(|t| t.waiting());
+        if text.is_empty() && !asked {
+            return;
+        }
+        self.chat.input.clear();
+        self.chat.focus_input = true;
+        // `category:command` names run as the old lines; an old name says its new one.
+        let r = prism_core::slash::resolve(self.ws(), &text);
+        if let Some(h) = &r.hint {
+            self.chat.notice(h.clone(), false);
+        }
+        let text = r.line;
+        if self.front_end_command(&text) {
+            return;
+        }
+        if let Some(q) = modes::web_question(&text) {
+            if q.is_empty() {
+                self.chat.notice("Type your question after /web.", false);
+            } else {
+                let q = q.to_string();
+                self.message(q, true);
+            }
+            return;
+        }
+        if self.topics_line(&text) {
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.slash(cmd);
+            return;
+        }
+        if let Some(r) = self
+            .chat
+            .topics
+            .as_mut()
+            .map(|t| t.message(&text, prism_core::topics::now()))
+        {
+            self.topics_apply(r);
+            return;
+        }
+        self.message(text, false);
+    }
+
+    /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
+    /// turn runs joins it, on the profile it has).
+    fn message(&mut self, text: String, web: bool) {
+        let mut prompt = text.clone();
+        if !self.chat.forced.is_empty() {
+            let mut parts: Vec<String> = std::mem::take(&mut self.chat.forced)
+                .into_iter()
+                .map(|(_, w)| w)
+                .collect();
+            parts.push(text);
+            prompt = parts.join("\n\n");
+        }
+        if self.is_remote() {
+            // The host runs it: its catalogue, its auth, its profiles.
+            return self.remote_message(&text_for_router(&prompt), prompt, web, None);
+        }
+        let kind = if web {
+            Kind::Research
+        } else if self.chat.busy {
+            self.chat.kind()
+        } else {
+            Kind::Ask
+        };
+        self.chat.last_route = Some(kind);
+        self.send_as(kind, &prompt);
+        self.save_profile();
+    }
+
+    /// What this chat says about a message the host runs: a profile it already knows and `/web`.
+    fn send_opts(&mut self, web: bool, profile: Option<Kind>) -> SendOpts {
+        SendOpts {
+            profile,
+            web,
+            mcp: Vec::new(),
+        }
+    }
+
+    /// A message for a chat on another computer: shown, then sent for the host to run; kept
+    /// and sent in order while the session there is attached.
+    fn remote_message(&mut self, shown: &str, prompt: String, web: bool, profile: Option<Kind>) {
+        let opts = self.send_opts(web, profile);
+        self.chat.last_route = None;
+        self.chat.items.push(Item::User {
+            text: shown.to_string(),
+            queued: false,
+            when: clock(),
+        });
+        match self.chat.conn {
+            Conn::Ready(_) => self.send_now_with(&prompt, opts),
+            Conn::Starting => self.chat.pending.push((prompt, opts)),
+            Conn::None | Conn::Failed => {
+                self.chat.pending.push((prompt, opts));
+                self.start_remote_chat(false);
+            }
+        }
+    }
+
+    /// Keep the profile in use with the chat's session id.
+    fn save_profile(&self) {
+        // A chat on another computer keeps its profile there.
+        if self.is_remote() {
+            return;
+        }
+        if let Some(ws) = self.ws() {
+            modes::save(
+                ws,
+                &self.chat.session_id,
+                &modes::Saved {
+                    profile: self.chat.profile.as_ref().map(|p| p.0),
+                },
+            );
+        }
+    }
+
+    /// Send `prompt` on the profile of `kind`, restarting the session first only when it differs.
+    fn send_as(&mut self, kind: Kind, prompt: &str) {
+        self.ensure_profile(kind);
+        self.send_text(prompt);
+    }
+
+    fn send_text(&mut self, prompt: &str) {
+        let shown = self.chat.shown.take().unwrap_or_else(|| {
+            prompt
+                .rsplit("</context>\n\n")
+                .next()
+                .unwrap_or(prompt)
+                .to_string()
+        });
+        match &self.chat.conn {
+            Conn::Ready(_) => {
+                self.chat.items.push(Item::User {
+                    text: shown,
+                    queued: false,
+                    when: clock(),
+                });
+                self.send_now(prompt);
+            }
+            Conn::Starting => {
+                self.chat.items.push(Item::User {
+                    text: shown,
+                    queued: false,
+                    when: clock(),
+                });
+                self.chat
+                    .pending
+                    .push((prompt.to_string(), SendOpts::default()));
+            }
+            Conn::None | Conn::Failed => {
+                self.chat.items.push(Item::User {
+                    text: shown,
+                    queued: false,
+                    when: clock(),
+                });
+                self.chat
+                    .pending
+                    .push((prompt.to_string(), SendOpts::default()));
+                self.restart_chat();
+            }
+        }
+    }
+
+    fn send_now(&mut self, prompt: &str) {
+        self.send_now_with(prompt, SendOpts::default());
+    }
+
+    fn send_now_with(&mut self, prompt: &str, opts: SendOpts) {
+        let Conn::Ready(c) = &self.chat.conn else {
+            return;
+        };
+        let sent = if opts.routed() {
+            c.send_routed(prompt, opts.clone())
+        } else {
+            c.send(prompt)
+        };
+        match sent {
+            Ok(d) => {
+                if !self.chat.busy {
+                    self.chat.busy_from = Some(std::time::Instant::now());
+                }
+                self.chat.busy = true;
+                self.chat.last_event = Some(std::time::Instant::now());
+                if d == Delivery::Queued {
+                    if let Some(Item::User { queued, .. }) = self
+                        .chat
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, Item::User { .. }))
+                    {
+                        *queued = true;
+                    }
+                }
+            }
+            Err(e) => {
+                self.chat.conn = Conn::None;
+                self.log(format!("send failed: {e:#}"));
+                self.chat.pending.push((prompt.to_string(), opts));
+                self.restart_chat();
+            }
+        }
+    }
+
+    /// The commands the window runs itself: runs, help, test prefixes alone. False: not one.
+    fn front_end_command(&mut self, text: &str) -> bool {
+        let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        match name {
+            "/run:start" => {
+                if arg.trim().is_empty() {
+                    self.chat
+                        .notice("Type what the run should do after /run:start.", false);
+                } else {
+                    self.runs.request = arg.trim().to_string();
+                    self.show_main(crate::app::Main::Runs);
+                    self.start_run();
+                }
+            }
+            "/run:answer" => self.show_main(crate::app::Main::Runs),
+            "/help" => {
+                let lines = prism_core::slash::help_lines(self.ws());
+                self.chat.notice(lines.join("\n"), false);
+            }
+            n if n.starts_with("/test:") => self.chat.notice(
+                "Put it in front of a run: /run:start /test:none tidy the readme",
+                false,
+            ),
+            _ => return false,
+        }
+        true
+    }
+
+    fn slash(&mut self, cmd: &str) {
+        let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+        match name {
+            "interrupt" => self.stop_chat(),
+            "model" if arg.trim().is_empty() => {
+                let m = if self.show_models {
+                    self.chat.model_label()
+                } else {
+                    "Auto".to_string()
+                };
+                self.chat.notice(format!("Model: {m}"), false);
+            }
+            "remember" => self.remember(arg),
+            "reload" => self.reload_everything(),
+            "model" if arg.trim() == "auto" => {
+                self.chat.model_override = None;
+                self.chat
+                    .notice("Back to Auto: Prism picks the model.", false);
+            }
+            "memory" => self.add_context("memory"),
+            n if n.starts_with("skill:") || n.starts_with("rules:") || n.starts_with("design:") => {
+                self.add_context(n)
+            }
+            _ => self.chat.notice(
+                format!("I don't know /{name}. Type / to see the commands."),
+                false,
+            ),
+        }
+    }
+
+    pub(crate) fn remember(&mut self, fact: &str) {
+        let Some(api) = self.api() else { return };
+        self.writing_memory();
+        match api.settings_add("memory", fact) {
+            Ok(_) => {
+                self.toast("Remembered");
+                self.setup.dirty = true;
+            }
+            Err(e) => self.problem(Problem::new(
+                "That couldn't be saved as a memory. A memory is one line of text.",
+                format!("{e:#}"),
+            )),
+        }
+    }
+
+    pub(crate) fn add_context(&mut self, item: &str) {
+        let Some(api) = self.api() else { return };
+        // The item comes from the workspace's own machine, wrapped for a message.
+        match api.context_item(item) {
+            Ok(wrapped) => {
+                self.chat.forced.push((item.to_string(), wrapped));
+                self.toast(format!(
+                    "Claude will also read {} with your next message",
+                    context_name(item)
+                ));
+            }
+            Err(e) => self.problem(Problem::new("That couldn't be added.", format!("{e:#}"))),
+        }
+    }
+
+    pub(crate) fn stop_chat(&mut self) {
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.interrupt();
+        }
+        self.chat.busy = false;
+        for it in &mut self.chat.items {
+            if let Item::User { queued, .. } = it {
+                *queued = false;
+            }
+        }
+        self.chat
+            .notice("Stopped. You can send a new message.", false);
+        self.log("interrupted the running turn");
+    }
+
+    pub(crate) fn new_chat(&mut self) {
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.close();
+        }
+        self.chat.gen += 1;
+        self.chat = ChatState {
+            gen: self.chat.gen,
+            ..ChatState::default()
+        };
+        if self.is_remote() {
+            // A session of its own there, not the one already running.
+            self.chat.started_once = true;
+            self.start_remote_chat_as(false, true);
+            return;
+        }
+        self.ensure_chat();
+    }
+
+    /// Reopen a saved chat (C-01): its topics, its conversation so far from the topic file, and
+    /// its session, resumed with the next message.
+    pub(crate) fn open_saved_chat(&mut self, chat: &str) {
+        self.open_saved_chat_at(chat, None);
+    }
+
+    /// Reopen a saved chat on one topic (`None`: as it was, on Auto). A topic is chosen for the
+    /// next messages, and the conversation shown is that topic's.
+    pub(crate) fn open_saved_chat_at(&mut self, chat: &str, topic: Option<&str>) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let Ok(cfg) = prism_core::config::Config::load(&ws) else {
+            return;
+        };
+        let Some(mut topics) =
+            prism_core::topics::Topics::open_chat(&ws, &cfg.topics, &cfg.backend, chat)
+        else {
+            self.toast("That chat could not be opened.");
+            return;
+        };
+        if let Some(id) = topic.filter(|id| topics.index.thread(id).is_some()) {
+            topics.index.current = id.to_string();
+            topics.pin(Some(id));
+            let _ = topics.index.save(&ws);
+        }
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.close();
+        }
+        self.chat.gen += 1;
+        self.chat = ChatState {
+            gen: self.chat.gen,
+            ..ChatState::default()
+        };
+        self.chat.items = items_from_blocks(topics.blocks());
+        self.chat.session_id = topics.index.current().session.clone();
+        self.chat.shown_topic = Some(topics.index.current().label.clone());
+        self.chat.topics = Some(topics);
+        // The session resumes with the next message.
+        self.chat.started_once = true;
+        self.log(format!("reopened chat {chat}"));
+        self.show_main(crate::app::Main::Chat);
+    }
+
+    /// After a topic edit on disk: the open chat reads its index again; when its topic is
+    /// another one now the session switches; the conversation is shown again from the file.
+    /// A deleted open chat becomes a new chat.
+    pub(crate) fn chat_after_edit(&mut self) {
+        let Some(t) = self.chat.topics.as_mut() else {
+            return;
+        };
+        let before = (t.index.current.clone(), t.index.current().session.clone());
+        if !t.reload() {
+            self.new_chat();
+            return;
+        }
+        let now_on = (t.index.current.clone(), t.index.current().session.clone());
+        let blocks = t.blocks();
+        let label = t.index.current().label.clone();
+        if before != now_on {
+            if let Conn::Ready(c) = &self.chat.conn {
+                c.close();
+            }
+            self.chat.conn = Conn::None;
+            self.chat.busy = false;
+            self.chat.session_id = now_on.1;
+        }
+        self.chat.items = items_from_blocks(blocks);
+        self.chat.shown_topic = Some(label);
+        self.chat.select = None;
+    }
+
+    /// The chat on screen, as the chat list knows it (`None`: not saved yet).
+    pub(crate) fn current_chat_id(&self) -> Option<String> {
+        self.chat.topics.as_ref().map(|t| t.index.chat.clone())
+    }
+
+    /// Put the keyboard in the message box.
+    pub(crate) fn chat_focus(&mut self) {
+        self.chat.focus_input = true;
+    }
+
+    pub(crate) fn open_add_context(&mut self) {
+        if let Some(api) = self.api() {
+            let list = api
+                .context_items()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| !e.name.starts_with("mcp:"))
+                .map(|e| (e.name, e.description))
+                .collect();
+            self.chat.dialog = ChatDialog::AddContext(list);
+        }
+    }
+
+    // ---- drawing ----
+
+    pub(crate) fn chat_view(&mut self, ui: &mut Ui) {
+        self.ensure_chat();
+        if self.chat.select.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.chat.select = None;
+        }
+        let t = *theme::current(ui.ctx());
+        let composer = egui::Panel::bottom("chat_input")
+            .frame(
+                egui::Frame::new()
+                    .fill(t.surface_paper)
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| self.chat_input(ui));
+        self.toast_lift = composer.response.rect.height();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ui, |ui| {
+                self.banner_ui(ui);
+                if self.chat.reload_hint.is_some() {
+                    theme_banner(ui, &t, "Your settings were changed outside Prism.", |ui| {
+                        if button_compact(ui, "Reload everything", true).clicked() {
+                            self.chat.reload_hint = None;
+                            self.reload_everything();
+                        }
+                        if button_compact(ui, "Dismiss", true).clicked() {
+                            self.chat.reload_hint = None;
+                        }
+                    });
+                }
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // C-06: the conversation spans the view; only running text wraps at
+                        // the reading width (in `chat_item` and `markdown`).
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if self.chat.items.is_empty() {
+                            ui.add_space(ui.available_height() * 0.25);
+                            empty_state(
+                                ui,
+                                Icon::Chat,
+                                "Ask Claude about this project",
+                                "Type below and press Enter.",
+                                None,
+                            );
+                        }
+                        if self.chat.select.is_some() {
+                            self.select_view(ui, &t);
+                            return;
+                        }
+                        let mut toggle: Option<String> = None;
+                        let mut link: Option<String> = None;
+                        let mut select_from: Option<(bool, String)> = None;
+                        let selectable = self.chat.topics.is_some() && !self.chat.busy;
+                        for (n, item) in self.chat.items.iter().enumerate() {
+                            let top = ui.cursor().min.y;
+                            if let Some(id) =
+                                chat_item(ui, item, &t, &self.chat.open_tools, &mut link)
+                            {
+                                toggle = Some(id);
+                            }
+                            // Right-click on a message: "Select from here". The area sits on the
+                            // person's message (no links there) and on an answer's header line.
+                            let (mine, text) = match item {
+                                Item::User { text, .. } => (true, text),
+                                Item::Assistant { text, .. } => (false, text),
+                                _ => continue,
+                            };
+                            if !selectable {
+                                continue;
+                            }
+                            let x = ui.min_rect().x_range();
+                            let bottom = if mine { ui.cursor().min.y } else { top + 30.0 };
+                            let rect = Rect::from_x_y_ranges(x, top..=bottom);
+                            let r = ui.interact(rect, ui.id().with(("msg", n)), Sense::click());
+                            r.context_menu(|ui| {
+                                if menu_item(ui, Some(Icon::Check), "Select from here", true)
+                                    .clicked()
+                                {
+                                    select_from = Some((mine, text.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if !self.chat.partial.is_empty() {
+                            let item = Item::Assistant {
+                                text: self.chat.partial.clone(),
+                                when: clock(),
+                            };
+                            chat_item(ui, &item, &t, &self.chat.open_tools, &mut link);
+                        }
+                        if let Some((mine, text)) = select_from {
+                            self.select_from(mine, &text);
+                        }
+                        if let Some(url) = link {
+                            (self.cfg.open_url)(&url);
+                        }
+                        if let Some(id) = toggle {
+                            if !self.chat.open_tools.remove(&id) {
+                                self.chat.open_tools.insert(id);
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// Start selecting at the message whose text this is (the last one that matches), through
+    /// the end of the topic.
+    fn select_from(&mut self, mine: bool, text: &str) {
+        use prism_core::topic_edit::Block;
+        let Some(t) = self.chat.topics.as_ref() else {
+            return;
+        };
+        let turns: Vec<Block> = t
+            .blocks()
+            .into_iter()
+            .filter(|b| matches!(b, Block::Turn { .. }))
+            .collect();
+        let at = turns.iter().rposition(|b| match b {
+            Block::Turn { user, answer, .. } => {
+                if mine {
+                    user.trim() == text.trim()
+                } else {
+                    answer.contains(text.trim())
+                }
+            }
+            Block::Note(_) => false,
+        });
+        let mut sel = Selection::default();
+        if let Some(at) = at {
+            sel.picked = (at..turns.len()).collect();
+            sel.anchor = Some(at);
+        }
+        self.chat.select = Some(sel);
+    }
+
+    /// The topic's messages with a checkbox each (Shift+click ticks a range).
+    fn select_view(&mut self, ui: &mut Ui, t: &Tokens) {
+        use prism_core::topic_edit::Block;
+        let Some(blocks) = self.chat.topics.as_ref().map(|tp| tp.blocks()) else {
+            return;
+        };
+        let shift = ui.input(|i| i.modifiers.shift);
+        let mut clicked: Option<usize> = None;
+        let mut link: Option<String> = None;
+        let none = HashSet::new();
+        let mut n = 0;
+        for b in blocks {
+            match b {
+                Block::Turn { user, answer, .. } => {
+                    let on = self
+                        .chat
+                        .select
+                        .as_ref()
+                        .is_some_and(|s| s.picked.contains(&n));
+                    let frame = egui::Frame::new()
+                        .fill(if on {
+                            t.action_selected
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(4, 2));
+                    frame.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            let mut v = on;
+                            let r = ui.checkbox(&mut v, "");
+                            accessible_name(ui.ctx(), &r, &format!("Select message {}", n + 1));
+                            if r.clicked() {
+                                clicked = Some(n);
+                            }
+                            ui.vertical(|ui| {
+                                if !user.is_empty() {
+                                    let item = Item::User {
+                                        text: user,
+                                        queued: false,
+                                        when: String::new(),
+                                    };
+                                    chat_item(ui, &item, t, &none, &mut link);
+                                }
+                                if !answer.is_empty() {
+                                    let item = Item::Assistant {
+                                        text: answer,
+                                        when: String::new(),
+                                    };
+                                    chat_item(ui, &item, t, &none, &mut link);
+                                }
+                            });
+                        });
+                    });
+                    n += 1;
+                }
+                Block::Note(text) => {
+                    chat_item(
+                        ui,
+                        &Item::Notice { text, error: false },
+                        t,
+                        &none,
+                        &mut link,
+                    );
+                }
+            }
+        }
+        if let Some(url) = link {
+            (self.cfg.open_url)(&url);
+        }
+        if let (Some(c), Some(sel)) = (clicked, self.chat.select.as_mut()) {
+            sel.confirm_delete = false;
+            match sel.anchor.filter(|_| shift) {
+                Some(a) => {
+                    for i in a.min(c)..=a.max(c) {
+                        sel.picked.insert(i);
+                    }
+                }
+                None => {
+                    if !sel.picked.remove(&c) {
+                        sel.picked.insert(c);
+                    }
+                }
+            }
+            sel.anchor = Some(c);
+        }
+    }
+
+    /// Above the message box while selecting: how many are ticked and what to do with them.
+    fn select_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        use crate::tree::Edit;
+        use prism_core::topic_edit::{Block, Target};
+        let Some(tp) = self.chat.topics.as_ref() else {
+            self.chat.select = None;
+            return;
+        };
+        let Some(sel) = self.chat.select.as_ref() else {
+            return;
+        };
+        let picked: Vec<usize> = sel.picked.iter().copied().collect();
+        let confirm = sel.confirm_delete;
+        let chat = tp.index.chat.clone();
+        let topic = tp.index.current.clone();
+        let here = tp.index.current().label.clone();
+        let topics: Vec<(String, String)> = tp
+            .index
+            .threads
+            .iter()
+            .filter(|th| th.id != topic && !th.label.is_empty())
+            .map(|th| (th.id.clone(), th.label.clone()))
+            .collect();
+        let all = self
+            .ws()
+            .map(prism_core::topics::Index::all)
+            .unwrap_or_default();
+        let chat_names: Vec<String> = all.iter().map(|i| i.name()).collect();
+        let topic_names: Vec<String> = tp.index.threads.iter().map(|th| th.label.clone()).collect();
+        let chats: Vec<(String, String)> = all
+            .into_iter()
+            .filter(|i| i.chat != chat && i.threads.iter().any(|th| !th.messages.is_empty()))
+            .map(|i| (i.chat.clone(), i.name()))
+            .collect();
+        // A name for a new topic or chat: the first ticked message's first words, unless a
+        // chat or topic has that name already (the demo video showed two chats called "Let us
+        // research TVs"); then the next ticked message's, else the name with a number.
+        let users: Vec<String> = tp
+            .blocks()
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Turn { user, .. } => Some(user),
+                Block::Note(_) => None,
+            })
+            .collect();
+        let labels: Vec<String> = picked
+            .iter()
+            .filter_map(|&i| users.get(i))
+            .map(|u| prism_core::topics::label_from(u))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let topic_name = fresh_name(&labels, &topic_names);
+        let chat_name = fresh_name(&labels, &chat_names);
+        let mut edit: Option<Target> = None;
+        let mut ask_delete: Option<bool> = None;
+        let n = picked.len();
+        let what = if n == 1 { "message" } else { "messages" };
+        egui::Frame::new()
+            .fill(t.surface_app)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if n == 0 {
+                        ui.label(
+                            RichText::new("Tick messages to move or delete them. Shift+click ticks a range. Esc or Done selecting ends.")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                    } else if confirm {
+                        ui.label(
+                            RichText::new(format!("Delete {n} {what}? They leave this topic's file."))
+                                .text_style(theme::dense())
+                                .color(t.text_primary),
+                        );
+                        if danger_button(ui, "Delete messages").clicked() {
+                            edit = Some(Target::Delete);
+                        }
+                        if button_compact(ui, "Keep them", true).clicked() {
+                            ask_delete = Some(false);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{n} {what} selected"))
+                                .text_style(theme::dense())
+                                .family(crate::fonts::semibold()),
+                        );
+                        let r = button_compact(ui, "Move to topic…", !topics.is_empty());
+                        egui::Popup::menu(&r).show(|ui| {
+                            for (id, label) in &topics {
+                                if menu_item(ui, None, label, true).clicked() {
+                                    edit = Some(Target::Topic {
+                                        chat: chat.clone(),
+                                        topic: id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        let r = button_compact(ui, "Move to chat…", !chats.is_empty());
+                        egui::Popup::menu(&r).show(|ui| {
+                            for (id, label) in &chats {
+                                if menu_item(ui, None, label, true).clicked() {
+                                    edit = Some(Target::NewTopic {
+                                        chat: id.clone(),
+                                        label: here.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if button_compact(ui, "New topic from these", true).clicked() {
+                            edit = Some(Target::NewTopic {
+                                chat: chat.clone(),
+                                label: topic_name.clone(),
+                            });
+                        }
+                        if button_compact(ui, "New chat from these", true).clicked() {
+                            edit = Some(Target::NewChat {
+                                label: chat_name.clone(),
+                            });
+                        }
+                        if button_compact(ui, "Delete", true).clicked() {
+                            ask_delete = Some(true);
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        if let (Some(a), Some(sel)) = (ask_delete, self.chat.select.as_mut()) {
+            sel.confirm_delete = a;
+        }
+        if let Some(to) = edit {
+            self.chat.select = None;
+            self.topic_edit(Edit::Messages {
+                chat,
+                topic,
+                picked,
+                to,
+            });
+        }
+    }
+
+    /// Apply the card's answer.
+    fn card_choose(&mut self, c: prism_core::topics::CardChoice) {
+        self.chat.card = None;
+        if let Some(r) = self.chat.topics.as_mut().and_then(|t| t.choose(c)) {
+            self.topics_apply(r);
+        }
+    }
+
+    /// The topic card: a small framed multiple choice above the message box while an offer
+    /// waits. Numbers or arrows pick a line, Space ticks, Enter goes on, Esc keeps it here; the
+    /// keys are the card's only while the message box is empty (typing is never blocked, and a
+    /// new message keeps the waiting one in the current topic).
+    fn topic_card(&mut self, ui: &mut Ui) {
+        use prism_core::topics::{CardChoice, CardForm, CardRow};
+        let Some(card) = self.chat.topics.as_ref().and_then(|t| t.card()) else {
+            self.chat.card = None;
+            return;
+        };
+        let t = *theme::current(ui.ctx());
+        let key = format!("{}|{}", card.why, card.suggested);
+        if self.chat.card.as_ref().is_none_or(|c| c.key != key) {
+            self.chat.card = Some(CardForm::new(&card));
+        }
+        let name_id = egui::Id::new("topic_card_name");
+        let name_focus = ui.memory(|m| m.has_focus(name_id));
+        let mut go: Option<CardChoice> = None;
+        {
+            let ui_state = self.chat.card.as_mut().unwrap();
+            let rows = ui_state.rows(&card);
+            ui_state.sel = ui_state.sel.min(rows.len() - 1);
+            if self.chat.input.trim().is_empty() && !name_focus {
+                let numbered: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !matches!(r, CardRow::Bring(..) | CardRow::BringAll))
+                    .map(|(i, _)| i)
+                    .collect();
+                ui.input_mut(|i| {
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        ui_state.sel = (ui_state.sel + 1).min(rows.len() - 1);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        ui_state.sel = ui_state.sel.saturating_sub(1);
+                    }
+                    let digits = [
+                        egui::Key::Num1,
+                        egui::Key::Num2,
+                        egui::Key::Num3,
+                        egui::Key::Num4,
+                        egui::Key::Num5,
+                    ];
+                    for (n, k) in digits.iter().enumerate() {
+                        if i.consume_key(egui::Modifiers::NONE, *k) {
+                            if let Some(at) = numbered.get(n) {
+                                ui_state.sel = *at;
+                            }
+                        }
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+                        match &rows[ui_state.sel] {
+                            CardRow::Bring(id, ..) => {
+                                if !ui_state.bring.remove(id) {
+                                    ui_state.bring.insert(id.clone());
+                                }
+                            }
+                            CardRow::BringAll => {
+                                if ui_state.bring.len() == card.topics.len() {
+                                    ui_state.bring.clear();
+                                } else {
+                                    ui_state.bring =
+                                        card.topics.iter().map(|t| t.id.clone()).collect();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                        go = Some(CardChoice::Keep);
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                        go = ui_state.choice(&rows[ui_state.sel]);
+                    }
+                });
+                // The input must not see the digits or the space just taken.
+                ui.input_mut(|i| {
+                    i.events.retain(|e| {
+                        !matches!(e, egui::Event::Text(t) if t == " " || (t.len() == 1 && t.chars().all(|c| ('1'..='5').contains(&c))))
+                    })
+                });
+            }
+        }
+        let ui_state = self.chat.card.as_mut().unwrap();
+        let rows = ui_state.rows(&card);
+        let resp = egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(egui::Stroke::new(1.0, t.border_strong))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(&card.why).text_style(theme::label()));
+                ui.label(
+                    RichText::new(format!("Your message: {}", crate::fmt::clip(&card.message, 120)))
+                        .color(t.text_secondary),
+                );
+                let mut n = 0;
+                for (i, row) in rows.iter().enumerate() {
+                    let on = ui_state.sel == i;
+                    let numbered = !matches!(row, CardRow::Bring(..) | CardRow::BringAll);
+                    if numbered {
+                        n += 1;
+                    }
+                    let r = match row {
+                        CardRow::Keep => ui.selectable_label(
+                            on,
+                            format!("{n}. Keep it in \"{}\"", card.current),
+                        ),
+                        CardRow::Move(_, label) => ui.selectable_label(
+                            on,
+                            format!("{n}. Move it to \"{label}\""),
+                        ),
+                        CardRow::New => {
+                            ui.horizontal(|ui| {
+                                let r = ui.selectable_label(
+                                    on,
+                                    format!("{n}. Start a new topic:"),
+                                );
+                                let f = ui.add(
+                                    egui::TextEdit::singleline(&mut ui_state.name)
+                                        .id(name_id)
+                                        .desired_width(260.0)
+                                        .hint_text("Topic name"),
+                                );
+                                accessible_name(ui.ctx(), &f, "New topic name");
+                                if f.gained_focus() || f.changed() {
+                                    ui_state.sel = i;
+                                }
+                                if f.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    go = ui_state.choice(&CardRow::New);
+                                }
+                                r
+                            })
+                            .inner
+                        }
+                        CardRow::BringAll => {
+                            let all = ui_state.bring.len() == card.topics.len();
+                            let mut v = all;
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    let r = ui.checkbox(&mut v, "Bring along (with the new topic): all / none");
+                                    if on {
+                                        ui.label(RichText::new("(Space ticks)").size(12.0).color(t.accent_fg));
+                                    }
+                                    r
+                                })
+                                .inner;
+                            if r.changed() {
+                                if v {
+                                    ui_state.bring =
+                                        card.topics.iter().map(|t| t.id.clone()).collect();
+                                } else {
+                                    ui_state.bring.clear();
+                                }
+                                ui_state.sel = i;
+                            }
+                            r
+                        }
+                        CardRow::Bring(id, label, brief) => {
+                            let mut v = ui_state.bring.contains(id);
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.add_space(40.0);
+                                    let r = ui.checkbox(&mut v, label.as_str());
+                                    if !brief.is_empty() {
+                                        ui.label(
+                                            RichText::new(crate::fmt::clip(brief, 70))
+                                                .size(12.0)
+                                                .color(t.text_secondary),
+                                        );
+                                    }
+                                    if on {
+                                        ui.label(RichText::new("(Space ticks)").size(12.0).color(t.accent_fg));
+                                    }
+                                    r
+                                })
+                                .inner;
+                            if r.changed() {
+                                if v {
+                                    ui_state.bring.insert(id.clone());
+                                } else {
+                                    ui_state.bring.remove(id);
+                                }
+                                ui_state.sel = i;
+                            }
+                            r
+                        }
+                        CardRow::Other => {
+                            ui.horizontal(|ui| {
+                                let r = ui.selectable_label(on, format!("{n}. Other topic:"));
+                                let shown = ui_state
+                                    .other
+                                    .as_ref()
+                                    .and_then(|id| card.topics.iter().find(|t| &t.id == id))
+                                    .map_or("Choose…".to_string(), |t| t.label.clone());
+                                let cb = dropdown(ui, None, &shown, "Other topic", false);
+                                egui::Popup::menu(&cb).show(|ui| {
+                                    for o in CardForm::others(&card) {
+                                        let is = ui_state.other.as_deref() == Some(&o.id);
+                                        let r = menu_item(ui, is.then_some(Icon::Check), &o.label, true);
+                                        let name = format!("Pick topic {}", o.label);
+                                        r.widget_info(move || {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                name.clone(),
+                                            )
+                                        });
+                                        if r.clicked() {
+                                            ui_state.other = Some(o.id.clone());
+                                            ui_state.sel = i;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                r
+                            })
+                            .inner
+                        }
+                    };
+                    if r.clicked() {
+                        ui_state.sel = i;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ok = ui_state.choice(&rows[ui_state.sel.min(rows.len() - 1)]);
+                    if primary_button_enabled(ui, "Go on", ok.is_some()).clicked() {
+                        go = ok;
+                    }
+                    if quiet_button(ui, "Keep it here").clicked() {
+                        go = Some(CardChoice::Keep);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "1-{} or the arrow keys choose · Space ticks · Enter goes on · Esc keeps it here",
+                            rows.iter()
+                                .filter(|r| !matches!(r, CardRow::Bring(..) | CardRow::BringAll))
+                                .count()
+                        ))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                    );
+                });
+                ui.label(RichText::new(&card.hint).size(12.0).color(t.text_secondary));
+            });
+        accessible_name(ui.ctx(), &resp.response, "Topic card");
+        if let Some(c) = go {
+            self.card_choose(c);
+        }
+    }
+
+    /// The topic selector (Auto first, then each topic).
+    fn topic_bar(&mut self, ui: &mut Ui) {
+        let Some(t) = self.chat.topics.as_ref() else {
+            return;
+        };
+        let rows = t.selector();
+        let choices = t.offer_choices().filter(|_| t.card().is_none());
+        let now = t.index.current().label.clone();
+        let mut line: Option<String> = None;
+        let mut select_toggle = false;
+        // What each topic holds, for the rows: "4 messages · 2 h ago".
+        let now_s = prism_core::detached::now();
+        let details: Vec<String> = t
+            .index
+            .threads
+            .iter()
+            .map(|th| {
+                let n = th.turns.max(th.messages.len());
+                format!(
+                    "{n} message{} · {}",
+                    if n == 1 { "" } else { "s" },
+                    crate::fmt::ago(now_s, th.last_used)
+                )
+            })
+            .collect();
+        let also: Vec<String> = self
+            .chat
+            .forced
+            .iter()
+            .map(|(n, _)| context_name(n))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            let auto = rows.first().is_some_and(|r| r.3);
+            let shown = rows
+                .iter()
+                .find(|r| r.3)
+                .map(|r| r.1.clone())
+                .unwrap_or_default();
+            let text = if !auto {
+                format!("Topic: {shown}")
+            } else if now.is_empty() {
+                "Topic: Auto".to_string()
+            } else {
+                format!("Topic: Auto ({now})")
+            };
+            // T-05: a chosen topic is a mode, so it looks like one (lock, accent) and has its
+            // way back next to it; the list opens upward, clear of the status bar.
+            let r = dropdown(
+                ui,
+                (!auto).then_some(Icon::Lock),
+                &text,
+                "Topic selector",
+                !auto,
+            );
+            egui::Popup::menu(&r)
+                .align(egui::RectAlign::TOP_START)
+                .width(320.0)
+                .show(|ui| {
+                    ui.set_min_width(320.0);
+                    for (key, label, _, on) in &rows {
+                        let detail = key
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| details.get(n - 1))
+                            .map_or("", String::as_str);
+                        let icon = on.then_some(Icon::Check);
+                        if menu_item_key(ui, icon, label, detail, true).clicked() {
+                            line = Some(format!("/topic {key}"));
+                            ui.close();
+                        }
+                    }
+                });
+            if !auto
+                && icons::icon_button_sized(ui, Icon::Close, "Back to Auto", 14.0, 28.0)
+                    .on_hover_text("Back to Auto: Prism picks the topic for each message")
+                    .clicked()
+            {
+                line = Some("/topic auto".to_string());
+            }
+            let selecting = self.chat.select.is_some();
+            let can = !self.chat.busy
+                && t.blocks()
+                    .iter()
+                    .any(|b| matches!(b, prism_core::topic_edit::Block::Turn { .. }));
+            let label = if selecting {
+                "Done selecting"
+            } else {
+                "Select"
+            };
+            let r = button_compact(ui, label, can || selecting).on_hover_text(
+                "Tick messages to move them to another topic or chat, or delete them",
+            );
+            if r.clicked() {
+                select_toggle = true;
+            }
+            match &choices {
+                Some(c) if !c.is_empty() => {
+                    for (answer, label) in c {
+                        if button_compact(ui, label, true).clicked() {
+                            line = Some(format!("\u{1}{answer}"));
+                        }
+                    }
+                }
+                Some(_) => help(ui, "Type the numbers (1,3), all or none."),
+                None => {}
+            }
+            // In the row, so the message box does not jump when something is added (C-07).
+            if !also.is_empty() {
+                ui.label(
+                    RichText::new(format!("Claude will also read: {}", also.join(", ")))
+                        .size(12.0)
+                        .color(theme::current(ui.ctx()).text_secondary),
+                );
+            }
+        });
+        if select_toggle {
+            self.chat.select = match self.chat.select {
+                Some(_) => None,
+                None => Some(Selection::default()),
+            };
+        }
+        if let Some(l) = line {
+            // A leading marker means an answer to the offer (it may be empty).
+            match l.strip_prefix('\u{1}') {
+                Some(answer) => {
+                    self.topics_line(answer);
+                }
+                None => {
+                    self.topics_line(&l);
+                }
+            }
+        }
+    }
+
+    fn chat_input(&mut self, ui: &mut Ui) {
+        let t = *theme::current(ui.ctx());
+        self.topic_card(ui);
+        if self.chat.select.is_some() {
+            self.select_bar(ui, &t);
+        }
+        self.topic_bar(ui);
+        let id = ui.id().with("chat_input_field");
+        let ctx = ui.ctx().clone();
+        let focused = ctx.memory(|m| m.has_focus(id));
+        let mut send = false;
+        let popup = self.slash_popup(ui, id, focused);
+        if focused {
+            // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
+            let plain_enter = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                })
+            });
+            if plain_enter
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                send = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::J)) {
+                insert_newline(&ctx, id, &mut self.chat.input);
+            }
+        }
+        let rows = self.chat.input.lines().count().clamp(2, 8);
+        let frame_h = (rows as f32) * 18.0 + 16.0;
+        let w = ui.available_width();
+        let r = ui
+            .allocate_ui_with_layout(egui::vec2(w, frame_h), Layout::top_down(Align::Min), |ui| {
+                ui.add_sized(
+                    [w, frame_h],
+                    egui::TextEdit::multiline(&mut self.chat.input)
+                        .id(id)
+                        // While the command popup is open, Tab completes instead of moving on.
+                        .lock_focus(popup)
+                        .hint_text("Ask something, or type / for commands")
+                        .font(theme::input())
+                        .margin(egui::Margin {
+                            left: 8,
+                            right: 48,
+                            top: 8,
+                            bottom: 8,
+                        })
+                        .desired_rows(2)
+                        .return_key(Some(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        ))),
+                )
+            })
+            .inner;
+        accessible_name(&ctx, &r, "Message");
+        if popup && r.has_focus() {
+            // Esc closes the popup and the box keeps the keyboard (egui would let go of it).
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
+        if self.chat.focus_input {
+            r.request_focus();
+            self.chat.focus_input = false;
+        }
+        // The Send button lives inside the field's right end.
+        let btn = Rect::from_min_size(
+            Pos2::new(r.rect.max.x - 40.0, r.rect.max.y - 40.0),
+            Vec2::splat(32.0),
+        );
+        // C-07: while Claude works and nothing is typed, the button is Stop (the same question
+        // as the status row's Stop); with text it sends, and the message is queued.
+        let can = !self.chat.input.trim().is_empty();
+        let stop = self.chat.busy && !can;
+        let br = ui.interact(
+            btn,
+            id.with("send"),
+            if can || stop {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if can {
+            let fill = if br.hovered() {
+                t.primary_hover
+            } else {
+                t.primary
+            };
+            ui.painter().rect_filled(btn, 4, fill);
+        } else {
+            let fill = if stop && br.hovered() {
+                t.action_hover
+            } else {
+                t.surface_paper
+            };
+            ui.painter().rect(
+                btn,
+                4,
+                fill,
+                egui::Stroke::new(1.0, t.border_control),
+                egui::StrokeKind::Inside,
+            );
+        }
+        icons::paint(
+            ui,
+            if stop { Icon::Stop } else { Icon::Send },
+            Rect::from_center_size(btn.center(), Vec2::splat(18.0)),
+            if can {
+                t.primary_contrast
+            } else if stop {
+                t.text_primary
+            } else {
+                t.text_disabled
+            },
+        );
+        let name = if stop { "Stop Claude" } else { "Send" };
+        br.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name)
+        });
+        let br = br.on_hover_text(if stop {
+            "Stop Claude…"
+        } else {
+            "Send (Enter)"
+        });
+        if br.clicked() {
+            if stop {
+                self.chat.dialog = ChatDialog::Stop;
+            } else {
+                send = true;
+            }
+        }
+        if send {
+            self.submit_chat();
+        }
+        if self.chat.busy {
+            let quiet = self.chat.last_event.map_or(0, |t| t.elapsed().as_secs());
+            if quiet >= QUIET_SECS {
+                help(
+                    ui,
+                    &format!("Nothing back for {quiet} seconds. Claude may still be thinking; Stop ends this answer."),
+                );
+            } else {
+                help(
+                    ui,
+                    "Claude is working. What you send is read at the next step.",
+                );
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        } else {
+            help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
+        }
+    }
+
+    /// The command popup: while the message starts with `/` and has no space yet, the commands
+    /// grouped by category and filtered by what is typed. Up and Down choose, Tab or Enter
+    /// completes (Enter sends a complete command that takes nothing), a click completes.
+    /// The command popup over the box while a `/name` is typed. True when it shows.
+    fn slash_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) -> bool {
+        let typed = self.chat.input.clone();
+        if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+            self.chat.slash_sel = 0;
+            self.chat.slash_closed = None;
+            return false;
+        }
+        if self.chat.slash_closed.as_ref() == Some(&typed) {
+            return false;
+        }
+        self.chat.slash_closed = None;
+        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.chat.slash_closed = Some(typed);
+            return false;
+        }
+        let cmds = prism_core::slash::all(self.ws());
+        let list: Vec<prism_core::slash::Command> = prism_core::slash::matching(&cmds, &typed)
+            .into_iter()
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            return false;
+        }
+        let n = list.len();
+        self.chat.slash_sel = self.chat.slash_sel.min(n - 1);
+        let mut pick: Option<usize> = None;
+        if focused {
+            let exact = list
+                .iter()
+                .any(|c| typed == format!("/{}", c.name) && c.args.is_empty())
+            // An old name typed in full is sent as it is.
+            || prism_core::slash::all(None)
+                .iter()
+                .any(|c| c.old.contains(&typed));
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    self.chat.slash_sel = (self.chat.slash_sel + 1).min(n - 1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    self.chat.slash_sel = self.chat.slash_sel.saturating_sub(1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                    || (!exact && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    pick = Some(self.chat.slash_sel);
+                }
+            });
+        }
+        let t = *theme::current(ui.ctx());
+        egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(egui::Stroke::new(1.0, t.border_strong))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        let mut last = String::new();
+                        for (i, c) in list.iter().enumerate() {
+                            let cat = c.category().to_string();
+                            if cat != last && !cat.is_empty() {
+                                ui.label(RichText::new(&cat).size(12.0).color(t.text_secondary));
+                                last = cat;
+                            }
+                            let args = if c.args.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", c.args)
+                            };
+                            let on = i == self.chat.slash_sel;
+                            let r =
+                                ui.selectable_label(on, format!("/{}{args}   {}", c.name, c.about));
+                            accessible_name(ui.ctx(), &r, &format!("Command /{}", c.name));
+                            if on {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new("Up and Down choose · Tab or Enter completes")
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            });
+        if let Some(i) = pick {
+            self.chat.input = prism_core::slash::completion(&list[i]);
+            self.chat.slash_sel = 0;
+            // The caret goes to the end of the completed name.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.chat.input.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), id);
+            // After the field is drawn (Tab would move the focus on otherwise).
+            self.chat.focus_input = true;
+        }
+        true
+    }
+
+    pub(crate) fn chat_dialogs(&mut self, ctx: &egui::Context) {
+        match &mut self.chat.dialog {
+            ChatDialog::None => {}
+            ChatDialog::Stop => {
+                let mut choice = None;
+                let out = dialog(
+                    ctx,
+                    "stop_dialog",
+                    420.0,
+                    "Stop Claude?",
+                    |ui| {
+                        help(ui, "It will stop what it is doing now. Anything it already changed stays as it is.");
+                    },
+                    |ui| {
+                        if danger_button(ui, "Stop").clicked() {
+                            choice = Some(true);
+                        }
+                        if dialog_default(button(ui, "Keep going")).clicked() {
+                            choice = Some(false);
+                        }
+                    },
+                );
+                if out.closed {
+                    choice = Some(false);
+                }
+                match choice {
+                    Some(true) => {
+                        self.chat.dialog = ChatDialog::None;
+                        self.stop_chat();
+                    }
+                    Some(false) => self.chat.dialog = ChatDialog::None,
+                    None => {}
+                }
+            }
+            ChatDialog::Remember(text) => {
+                let mut choice = None;
+                let out = dialog_with(
+                    ctx,
+                    "remember_dialog",
+                    420.0,
+                    "Remember something",
+                    |ui, part| {
+                        if part == Part::Body {
+                            help(ui, "A short fact about your project. It is added to every new conversation.");
+                            ui.add_space(4.0);
+                            let r = field(
+                                ui,
+                                "What to remember",
+                                text,
+                                "For example: we use tabs, not spaces",
+                            );
+                            // Enter saves (B-06), as the button does.
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter && (r.lost_focus() || r.has_focus()) && !text.trim().is_empty()
+                            {
+                                choice = Some(true);
+                            }
+                            r.request_focus();
+                        } else {
+                            if primary_button_enabled(ui, "Remember", !text.trim().is_empty())
+                                .clicked()
+                            {
+                                choice = Some(true);
+                            }
+                            if button(ui, "Cancel").clicked() {
+                                choice = Some(false);
+                            }
+                        }
+                    },
+                );
+                // A stray click behind the dialog keeps what was typed; Esc and Cancel close it.
+                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if out.closed && choice.is_none() && (esc || text.trim().is_empty()) {
+                    choice = Some(false);
+                }
+                if let Some(ok) = choice {
+                    let fact = std::mem::take(text);
+                    self.chat.dialog = ChatDialog::None;
+                    if ok {
+                        self.remember(&fact);
+                    }
+                }
+            }
+            ChatDialog::AddContext(list) => {
+                let mut pick: Option<Option<String>> = None;
+                let t = *theme::current(ctx);
+                let out = dialog_with(
+                    ctx,
+                    "context_dialog",
+                    420.0,
+                    "Add context to your next message",
+                    |ui, part| {
+                        if part == Part::Body {
+                            help(
+                                ui,
+                                "Pick something for Claude to read along with your next message.",
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    for (name, desc) in list.iter() {
+                                        if named(
+                                            quiet_button(ui, &context_name(name)),
+                                            name.as_str(),
+                                        )
+                                        .on_hover_text(desc.as_str())
+                                        .clicked()
+                                        {
+                                            pick = Some(Some(name.clone()));
+                                        }
+                                        ui.label(
+                                            RichText::new(crate::fmt::clip(desc, 70))
+                                                .size(12.0)
+                                                .color(t.text_secondary),
+                                        );
+                                    }
+                                });
+                        } else if button(ui, "Cancel").clicked() {
+                            pick = Some(None);
+                        }
+                    },
+                );
+                if out.closed {
+                    pick = Some(None);
+                }
+                if let Some(p) = pick {
+                    self.chat.dialog = ChatDialog::None;
+                    if let Some(name) = p {
+                        self.add_context(&name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A context item in words (X-02): "memory" is "Remembered facts", "design:ui" is "Design guide:
+/// ui", and so on; the slug never shows.
+pub(crate) fn context_name(item: &str) -> String {
+    match item.split_once(':') {
+        None if item == "memory" => "Remembered facts".into(),
+        None if item == "topics" => "Topics of other chats".into(),
+        Some(("design", n)) => format!("Design guide: {n}"),
+        Some(("skill", n)) => format!("Skill: {n}"),
+        Some(("rules", n)) => format!("Project rules ({n})"),
+        Some(("mcp", n)) => format!("Extra tool: {n}"),
+        _ => item.to_string(),
+    }
+}
+
+/// The first of `labels` that is not `taken`; else the first with the lowest free number
+/// ("Garden 2").
+fn fresh_name(labels: &[String], taken: &[String]) -> String {
+    if let Some(l) = labels.iter().find(|l| !taken.contains(l)) {
+        return l.clone();
+    }
+    let Some(base) = labels.first().cloned() else {
+        return String::new();
+    };
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|l| !taken.contains(l))
+        .unwrap_or(base)
+}
+
+fn clock() -> String {
+    prism_core::text::local_clock_now()
+}
+
+/// Insert a line break at the caret (Ctrl+J).
+fn insert_newline(ctx: &egui::Context, id: egui::Id, text: &mut String) {
+    let chars = text.chars().count();
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let at = state
+        .cursor
+        .char_range()
+        .map_or(chars, |r| usize::from(r.primary.index).min(chars));
+    let byte = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
+    text.insert(byte, '\n');
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(at + 1),
+        )));
+    state.store(ctx, id);
+}
+
+/// A notice across the view (X-04): neutral, since yellow means "running"; it takes its own
+/// height, so nothing sits under it.
+fn theme_banner(ui: &mut Ui, t: &theme::Tokens, text: &str, buttons: impl FnOnce(&mut Ui)) {
+    crate::app::theme_frame(&t.waiting).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            icons::icon_colored(ui, Icon::Info, 16.0, t.text_secondary);
+            ui.label(
+                RichText::new(text)
+                    .text_style(theme::dense())
+                    .color(t.text_primary),
+            );
+            buttons(ui);
+        });
+    });
+    ui.add_space(theme::S2);
+}
+
+fn text_for_router(prompt: &str) -> String {
+    prompt
+        .rsplit("</context>\n\n")
+        .next()
+        .unwrap_or(prompt)
+        .to_string()
+}
+
+/// One row of the transcript. Returns a tool id when its row was clicked (open/close).
+/// A topic file's blocks as the conversation shows them: messages, answers, and the one-line
+/// notes where messages moved or were deleted.
+fn items_from_blocks(blocks: Vec<prism_core::topic_edit::Block>) -> Vec<Item> {
+    use prism_core::topic_edit::Block;
+    let mut out = Vec::new();
+    for b in blocks {
+        match b {
+            Block::Turn { user, answer, meta } => {
+                // Times, cost and tool rows when a window kept them (C-12).
+                let meta = prism_core::topic_edit::TurnMeta::parse(&meta);
+                let clock_at = |secs: u64| {
+                    prism_core::text::local_iso(secs)
+                        .get(11..16)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let (asked, at) = meta.as_ref().map_or((String::new(), String::new()), |m| {
+                    (clock_at(m.asked), clock_at(m.at))
+                });
+                if !user.is_empty() {
+                    out.push(Item::User {
+                        text: user,
+                        queued: false,
+                        when: asked,
+                    });
+                }
+                for (i, (name, input)) in meta.iter().flat_map(|m| &m.tools).enumerate() {
+                    out.push(Item::Tool {
+                        id: format!("saved-{}-{i}", out.len()),
+                        name: name.clone(),
+                        input: input.clone(),
+                        result: Some((false, String::new(), 0)),
+                    });
+                }
+                if !answer.is_empty() {
+                    out.push(Item::Assistant {
+                        text: answer,
+                        when: at,
+                    });
+                }
+                if let Some(m) = meta.filter(|m| m.input_tokens + m.output_tokens > 0) {
+                    out.push(Item::Cost {
+                        cost: fmt::usd(m.cost_usd),
+                        detail: format!(
+                            "{} in · {} out tokens",
+                            fmt::thousands(m.input_tokens),
+                            fmt::thousands(m.output_tokens)
+                        ),
+                    });
+                }
+            }
+            Block::Note(text) => out.push(Item::Notice { text, error: false }),
+        }
+    }
+    out
+}
+
+fn chat_item(
+    ui: &mut Ui,
+    item: &Item,
+    t: &Tokens,
+    open: &HashSet<String>,
+    link: &mut Option<String>,
+) -> Option<String> {
+    match item {
+        Item::User { text, queued, when } => {
+            let rule_x = ui.cursor().min.x;
+            let top = ui.cursor().min.y;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(8.0);
+                icons::icon_colored(ui, Icon::Person, 14.0, t.text_secondary);
+                ui.label(
+                    RichText::new("You")
+                        .size(12.0)
+                        .family(crate::fonts::semibold())
+                        .color(t.text_secondary),
+                );
+                ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(theme::READING_WIDTH);
+                    ui.add(
+                        egui::Label::new(RichText::new(text.as_str()).text_style(theme::dense()))
+                            .wrap(),
+                    );
+                });
+            });
+            if *queued {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Queued – read at the next step")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
+                });
+            }
+            let bottom = ui.cursor().min.y;
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rule_x, top + 6.0),
+                    Pos2::new(rule_x + 2.0, bottom),
+                ),
+                0,
+                t.accent_fg,
+            );
+            ui.add_space(8.0);
+            None
+        }
+        Item::Assistant { text, when } => {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(8.0);
+                icons::icon_colored(ui, Icon::Robot, 14.0, t.text_secondary);
+                ui.label(
+                    RichText::new("Claude")
+                        .size(12.0)
+                        .family(crate::fonts::semibold())
+                        .color(t.text_secondary),
+                );
+                ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
+            });
+            ui.horizontal_top(|ui| {
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    if let Some(url) = crate::markdown::show(ui, text, t) {
+                        *link = Some(url);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            None
+        }
+        Item::Cost { cost, detail } => {
+            // Under the answer it belongs to, not at the far edge of a wide window.
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(cost).size(12.0).color(t.text_secondary))
+                    .on_hover_text(detail.as_str());
+            });
+            ui.add_space(6.0);
+            None
+        }
+        Item::Tool {
+            id,
+            name,
+            input,
+            result,
+        } => {
+            let summary = tool_summary(name, input);
+            let is_open = open.contains(id);
+            let (rect, r) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+            if r.hovered() {
+                ui.painter().rect_filled(rect, 4, t.action_hover);
+            }
+            let mut x = rect.min.x + 4.0;
+            icons::paint(
+                ui,
+                if is_open {
+                    Icon::ExpandMore
+                } else {
+                    Icon::ChevronRight
+                },
+                Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+                t.text_secondary,
+            );
+            x += 20.0;
+            icons::paint(
+                ui,
+                tool_icon(name),
+                Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+                t.text_primary,
+            );
+            x += 22.0;
+            let g = ui.painter().layout_no_wrap(
+                tool_label(name).to_string(),
+                egui::FontId::new(12.0, crate::fonts::semibold()),
+                t.text_primary,
+            );
+            let gw = g.size().x;
+            ui.painter().galley(
+                Pos2::new(x, rect.center().y - g.size().y / 2.0),
+                g,
+                t.text_primary,
+            );
+            x += gw + 8.0;
+            // Status at the right.
+            let (word, col, icon) = match result {
+                None => ("Running", t.running.fg, Icon::Running),
+                Some((true, ..)) => ("Failed", t.error.fg, Icon::Error),
+                Some(_) => ("Done", t.ok.fg, Icon::CheckCircle),
+            };
+            let sg = ui.painter().layout_no_wrap(
+                word.to_string(),
+                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                col,
+            );
+            let sw = sg.size().x;
+            ui.painter().galley(
+                Pos2::new(rect.max.x - 8.0 - sw, rect.center().y - sg.size().y / 2.0),
+                sg,
+                col,
+            );
+            icons::paint(
+                ui,
+                icon,
+                Rect::from_center_size(
+                    Pos2::new(rect.max.x - 8.0 - sw - 10.0, rect.center().y),
+                    Vec2::splat(14.0),
+                ),
+                col,
+            );
+            let _ = x;
+            let label = format!("{}: {summary}", tool_label(name));
+            r.widget_info(move || {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+            });
+            if is_open {
+                egui::Frame::new()
+                    .fill(t.surface_sunken)
+                    .corner_radius(4)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Command")
+                                        .size(12.0)
+                                        .family(crate::fonts::semibold())
+                                        .color(t.text_secondary),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&summary)
+                                            .text_style(egui::TextStyle::Monospace),
+                                    )
+                                    .wrap(),
+                                );
+                                match result {
+                                    Some((err, preview, chars)) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(if *err {
+                                                "It failed"
+                                            } else {
+                                                "Result"
+                                            })
+                                            .size(12.0)
+                                            .family(crate::fonts::semibold())
+                                            .color(t.text_secondary),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(fmt::clip(preview, 600))
+                                                    .text_style(egui::TextStyle::Monospace),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if *chars > preview.chars().count() {
+                                            help(
+                                                ui,
+                                                &format!(
+                                                    "{} characters in all",
+                                                    fmt::thousands(*chars as u64)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    None => help(ui, "Still running…"),
+                                }
+                            });
+                    });
+            }
+            r.clicked().then(|| id.clone())
+        }
+        Item::Divider(text) => {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(text.as_str())
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            });
+            ui.add_space(6.0);
+            None
+        }
+        Item::Notice { text, error } => {
+            ui.add_space(4.0);
+            let c = if *error { &t.error } else { &t.waiting };
+            crate::app::theme_frame(c).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text.as_str())
+                            .text_style(theme::dense())
+                            .color(c.fg),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(4.0);
+            None
+        }
+    }
+}
+
+/// What a tool call is called for people ("Bash" is a machine word).
+pub(crate) fn tool_label(name: &str) -> &str {
+    match name {
+        "Bash" => "Ran a command",
+        "Read" => "Read a file",
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "Changed a file",
+        "Grep" | "Glob" => "Searched the project",
+        "WebSearch" | "WebFetch" => "Looked something up",
+        "Task" | "Agent" => "Asked a helper",
+        other => other,
+    }
+}
+
+fn tool_icon(name: &str) -> Icon {
+    match name {
+        "Bash" => Icon::Terminal,
+        "Grep" | "Glob" | "WebSearch" => Icon::Search,
+        _ => Icon::File,
+    }
+}
+
+/// One line about what a tool call does: the command, or the file.
+fn tool_summary(name: &str, input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(k).and_then(|x| x.as_str()))
+            .map(str::to_string)
+    };
+    let s = match name {
+        "Bash" => pick(&["command"]),
+        "Grep" | "Glob" => pick(&["pattern"]),
+        _ => pick(&["file_path", "path", "command", "pattern", "url"]),
+    };
+    fmt::clip(&s.unwrap_or_else(|| input.to_string()), 120)
+}
+
+/// Load the setup and start a live session (on a worker thread).
+fn open(
+    ws: &Workspace,
+    resume: Option<&str>,
+    model: Option<&str>,
+    kind: Kind,
+    hide: &[std::path::PathBuf],
+) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
+    let setup = Setup::load(ws)?;
+    let backend = setup.backend(None)?;
+    let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    // The answer shows while it is written.
+    req.spec.meta.partial_text = true;
+    // The wall between chats: other chats' topic folders are hidden from the agent.
+    for p in hide {
+        let rel = p.strip_prefix(&ws.root).unwrap_or(p).display().to_string();
+        let rel = rel.replace('\\', "/");
+        req.spec.hide.push(p.display().to_string());
+        req.spec.deny.push(format!("Read(./{rel})"));
+        req.spec.deny.push(format!("Read(./{rel}/**)"));
+    }
+    prism_core::backend::preflight(backend.as_ref(), &req.spec)?;
+    let model = req.spec.model.clone();
+    let limits = backend
+        .provider()
+        .map(|p| {
+            setup
+                .models
+                .catalogue()
+                .models(p)
+                .iter()
+                .filter(|m| m.context > 0)
+                .map(|m| (m.id.clone(), m.context))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (control, events) = prism_core::session::start(&backend, &req)?.into_parts();
+    Ok((
+        Started {
+            control,
+            model,
+            limits,
+        },
+        events,
+    ))
+}
+
+#[allow(dead_code)]
+fn _bus_is_send(_: Bus) {}
+
+impl ChatState {
+    pub fn input_text(&self) -> String {
+        self.input.clone()
+    }
+}

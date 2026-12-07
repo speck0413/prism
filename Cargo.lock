@@ -1832,61 +1832,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "crossterm",
- "harness-core",
- "libc",
- "ratatui",
- "rustls",
- "serde_json",
- "spake2",
- "tempfile",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "harness-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libc",
- "rcgen",
- "ring",
- "rquickjs",
- "rustls",
- "serde",
- "serde_json",
- "spake2",
- "syn 2.0.119",
- "tempfile",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "harness-egui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dirs",
- "eframe",
- "egui",
- "egui_extras",
- "egui_kittest",
- "harness-core",
- "kurbo",
- "pulldown-cmark",
- "rfd",
- "serde_json",
- "tempfile",
- "toml 0.8.23",
- "vello_cpu",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3267,6 +3212,61 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "prism"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "libc",
+ "prism-core",
+ "ratatui",
+ "rustls",
+ "serde_json",
+ "spake2",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "prism-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rcgen",
+ "ring",
+ "rquickjs",
+ "rustls",
+ "serde",
+ "serde_json",
+ "spake2",
+ "syn 2.0.119",
+ "tempfile",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "prism-egui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "egui_kittest",
+ "kurbo",
+ "prism-core",
+ "pulldown-cmark",
+ "rfd",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.23",
+ "vello_cpu",
+]
 
 [[package]]
 name = "proc-macro-crate"

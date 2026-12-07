@@ -1,0 +1,55 @@
+//! The owner's colour rule, in one place: done is green, in progress is yellow (amber in dark),
+//! failed is red, idle is grey. "Needs you" is its own solid badge, never just a colour (HS-10,
+//! HS-11). Every status also has an icon and a word.
+
+use crate::icons::Icon;
+use crate::theme::{StatusColors, Tokens};
+use prism_core::dashboard::{Colour, Reason, State};
+
+pub fn dash_colors(t: &Tokens, c: Colour) -> StatusColors {
+    match c {
+        Colour::Green => t.ok,
+        Colour::Yellow => t.running,
+        Colour::NeedsYou => t.error,
+        Colour::Red => t.error,
+        Colour::Grey => t.waiting,
+    }
+}
+
+pub fn state_word(s: State) -> &'static str {
+    match s {
+        State::NeedsYou => "Needs you",
+        State::Failed => "Failed",
+        State::Running => "Running",
+        State::Idle => "Idle",
+        State::Unknown => "Unknown",
+    }
+}
+
+pub fn state_icon(s: State) -> Icon {
+    match s {
+        State::NeedsYou => Icon::Person,
+        State::Failed => Icon::Error,
+        State::Running => Icon::Running,
+        State::Idle => Icon::Idle,
+        State::Unknown => Icon::Info,
+    }
+}
+
+/// What the badge says for a Needs-you reason: what happened. The card's button says what to do
+/// ("Sign in", "Reconnect", "Choose next step"), so the two never repeat each other.
+pub fn reason_word(r: Reason) -> &'static str {
+    match r {
+        Reason::SignIn => "Signed out",
+        Reason::ConnectionLost => "Connection lost",
+        Reason::Choose => "Run stopped",
+    }
+}
+
+pub fn reason_icon(r: Reason) -> Icon {
+    match r {
+        Reason::SignIn => Icon::Lock,
+        Reason::ConnectionLost => Icon::LinkOff,
+        Reason::Choose => Icon::Person,
+    }
+}

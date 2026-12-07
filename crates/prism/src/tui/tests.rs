@@ -1,0 +1,1131 @@
+//! End-to-end tests: the real `App` driven with key and mouse events, a fake `claude`, a temp
+//! workspace, and assertions on rendered frames (ratatui's `TestBackend`). Each asserted frame is
+//! also written as an SVG to `target/tui-shots/` (see `svg.rs`).
+//!
+//! Nothing here sleeps: tests block on the app's own message channel until the state they wait
+//! for has arrived.
+
+use super::app::{App, Effect, Section, View};
+use super::svg;
+use super::theme::{Depth, Mode, Theme};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use prism_core::init;
+use prism_core::registry::{Entry, Registry};
+use prism_core::workspace::Workspace;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use ratatui::Terminal;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(8);
+
+/// One fake `claude` for everything the TUI starts: `auth status|login`, live sessions
+/// (`--input-format stream-json`), the context overhead probe (prompt `ok`) and scripted one-shot
+/// flow calls (`reply.N`, `hook.N`).
+const FAKE: &str = r#"#!/bin/bash
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+if [ "$1" = auth ]; then
+  case "$2" in
+    status) if [ -f "$D/loggedin" ]; then echo '{"loggedIn":true}'; else echo '{"loggedIn":false}'; fi; exit 0 ;;
+    login) echo yes > "$D/loggedin"; exit 0 ;;
+  esac
+fi
+if [ -n "$PRISM_PROBE" ]; then
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose","Plan","statusline-setup"],"mcp_servers":[]}'
+  exit 0
+fi
+case "$*" in
+*--input-format*)
+  n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
+  printf '%s\0' "$@" > "$D/argv.live.$n"
+  sid="live-$n"; inited=0
+  content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+  while IFS= read -r line; do
+    text=$(content "$line")
+    echo "recv:$text" >> "$D/order.log"
+    if [ $inited = 0 ]; then
+      echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+      inited=1
+    fi
+    if [ "$text" = slow ]; then
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
+      if IFS= read -r -t 5 more; then
+        more=$(content "$more"); echo "recv:$more" >> "$D/order.log"
+        # A test that wants to look at the queued message first holds the answer back.
+        while [ -f "$D/hold" ]; do sleep 0.02; done
+        reply="handled slow and $more"
+      else
+        reply="handled slow"
+      fi
+    elif printf '%s' "$text" | grep -q -e '\\n\\n@' -e '^@'; then
+      # A search of the topic files the agent was told about: a Grep call, then what it found.
+      f=$(printf '%s' "$text" | sed 's/.* = \([^);]*\.md\).*/\1/')
+      found=$(grep -i -m1 mixer "$f" | tr -d '"')
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"mixer","path":"'"$f"'"}}],"usage":{}}}'
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g1","content":"'"$found"'"}]}}'
+      reply="found: $found"
+    else
+      reply="echo $text"
+    fi
+    cr=$(cat "$D/tokens" 2>/dev/null || echo 1000)
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":'$cr',"cache_creation_input_tokens":0,"output_tokens":5}}}'
+    echo "result" >> "$D/order.log"
+    echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+  done
+  exit 0 ;;
+esac
+prompt=$(cat)
+sys=""; prev=""; model=""
+for a in "$@"; do
+  [ "$prev" = "--system-prompt" ] && sys="$a"
+  [ "$prev" = "--model" ] && model="$a"
+  prev="$a"
+done
+if [ "$prompt" = ok ] && [ "$sys" != "Reply with ok." ]; then
+  total=$(cat "$D/overhead" 2>/dev/null || echo 4000)
+  echo '{"type":"system","subtype":"init","session_id":"probe","model":"'$model'","tools":["Read"],"mcp_servers":[]}'
+  echo '{"type":"result","session_id":"probe","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":'$((total-3))',"output_tokens":4},"result":"ok"}'
+  exit 0
+fi
+n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
+printf '%s' "$prompt" > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
+sid="sess-$n"
+[ -f "$D/hook.$n" ] && sh "$D/hook.$n"
+text=$(cat "$D/reply.$n" 2>/dev/null || echo "SIGNAL: done ok")
+echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{}}}'
+echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+"#;
+
+const CATALOGUE: &str = r#"{
+ "anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "limit": {"context": 200000, "output": 8000},
+     "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "limit": {"context": 1000000, "output": 64000},
+     "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}}}}
+}"#;
+
+/// Environment variables are process-wide, so tests that start fakes run one at a time.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct T {
+    app: App,
+    term: Terminal<TestBackend>,
+    last: Buffer,
+    dir: tempfile::TempDir,
+    ws: Workspace,
+    registry: Registry,
+    _guard: MutexGuard<'static, ()>,
+}
+
+const COLS: u16 = 120;
+const ROWS: u16 = 40;
+
+impl T {
+    fn new() -> T {
+        Self::build(true)
+    }
+
+    fn build(logged_in: bool) -> T {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let script = p("fake-claude");
+        std::fs::write(&script, FAKE).unwrap();
+        make_executable(&script);
+        std::fs::create_dir_all(p("t")).unwrap();
+        std::fs::write(p("catalogue.json"), CATALOGUE).unwrap();
+        std::env::set_var("PRISM_CLAUDE_BIN", &script);
+        std::env::set_var("PRISM_TEST_DIR", p("t"));
+        std::env::set_var(
+            "PRISM_CATALOGUE_URL",
+            format!("file://{}", p("catalogue.json").display()),
+        );
+        std::env::set_var("XDG_CACHE_HOME", p("cache"));
+        std::env::set_var("PRISM_STATE_DIR", p("state"));
+        std::env::set_var("PRISM_LINK_DIR", p("links"));
+        std::env::set_var("PRISM_CLAUDE_VERSIONS", p("versions"));
+        std::env::set_var("PRISM_TRUST_DIR", p("trust"));
+        if logged_in {
+            std::fs::write(p("t/loggedin"), "yes").unwrap();
+        }
+        let root = p("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        init::init(&root).unwrap();
+        let cfg = root.join(".prism/prism.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let text = text.replace("npx playwright test --list", "true");
+        let text = text.replace("npx playwright test", "test -f built");
+        // These tests are about the screens, not the sandbox: a CI host without bubblewrap must not
+        // refuse the fake gates (the sandbox's own behaviour is covered in the CLI tests).
+        let text = text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
+        // The topic judge is a real Haiku call; the tests keep to the rules.
+        let text = text.replace("judge = \"auto\"", "judge = \"off\"");
+        std::fs::write(&cfg, text).unwrap();
+        let ws = Workspace::find(&root).unwrap();
+        // The dashboard reads a registry of this test, never the user's.
+        let registry = Registry::at(&p("state"));
+        let mut app = App::with_registry(ws.clone(), registry.clone()).unwrap();
+        app.theme = Theme::new(Depth::True, Mode::Dark);
+        T {
+            app,
+            term: Terminal::new(TestBackend::new(COLS, ROWS)).unwrap(),
+            last: Buffer::empty(ratatui::layout::Rect::new(0, 0, COLS, ROWS)),
+            dir,
+            ws,
+            registry,
+            _guard: guard,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Render the app and return the frame as text, one line per row.
+    fn draw(&mut self) -> String {
+        self.app.drain();
+        self.term.draw(|f| self.app.draw(f)).unwrap();
+        self.last = self.term.backend().buffer().clone();
+        text_of(&self.last)
+    }
+
+    /// Block on the app's messages until `done` holds, redrawing after each one.
+    fn wait(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        loop {
+            self.app.drain();
+            if done(&self.app) {
+                return;
+            }
+            if !self.app.wait_msg(WAIT) {
+                let frame = self.draw();
+                panic!("timed out waiting for {what}\n{frame}");
+            }
+        }
+    }
+
+    /// Block until the rendered frame contains `needle`.
+    fn wait_frame(&mut self, needle: &str) -> String {
+        loop {
+            let frame = self.draw();
+            if frame.contains(needle) {
+                return frame;
+            }
+            if !self.app.wait_msg(WAIT) {
+                panic!("timed out waiting for {needle:?} on screen\n{frame}");
+            }
+        }
+    }
+
+    /// Draw until the frame contains `needle` (state that changes without a message, such as the
+    /// number of viewers, is only seen by drawing again, as the terminal loop does every tick).
+    fn poll_frame(&mut self, needle: &str) -> String {
+        let end = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let frame = self.draw();
+            if frame.contains(needle) {
+                return frame;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {needle:?} on screen\n{frame}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn assert_frame(&mut self, needle: &str) -> String {
+        let frame = self.draw();
+        assert!(frame.contains(needle), "no {needle:?} in\n{frame}");
+        frame
+    }
+
+    fn assert_not_frame(&mut self, needle: &str) {
+        let frame = self.draw();
+        assert!(!frame.contains(needle), "unexpected {needle:?} in\n{frame}");
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn ctrl(&mut self, c: char) {
+        self.app
+            .on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key(KeyCode::Char(c));
+        }
+    }
+
+    /// Where `needle` first appears on the last drawn frame (column, row).
+    fn find(&mut self, needle: &str) -> (u16, u16) {
+        let frame = self.draw();
+        for (y, line) in frame.lines().enumerate() {
+            if let Some(i) = line.find(needle) {
+                return (line[..i].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("no {needle:?} in\n{frame}");
+    }
+
+    /// Turn "Show model choices (advanced)" on through the Setup view, as a user would.
+    fn show_models(&mut self) {
+        self.key(KeyCode::F(4));
+        self.app.select_section(Section::Options);
+        self.assert_frame("Show model choices (advanced): off");
+        self.key(KeyCode::Down);
+        self.key(KeyCode::Enter);
+        self.assert_frame("Show model choices (advanced): on");
+    }
+
+    fn shot(&self, name: &str) {
+        svg::write(name, &self.last);
+    }
+
+    fn key_mod(&mut self, code: KeyCode, m: KeyModifiers) {
+        self.app.on_key(KeyEvent::new(code, m));
+    }
+
+    /// Make another workspace the dashboard knows: `setup` shapes its board.
+    fn other_workspace(&self, name: &str, at: u64, setup: impl FnOnce(&Workspace)) -> String {
+        let root = self.path(name);
+        std::fs::create_dir_all(&root).unwrap();
+        init::init(&root).unwrap();
+        setup(&Workspace::at(&root));
+        let path = root.display().to_string();
+        self.registry
+            .touch_at(&Entry::local(path.clone()), at)
+            .unwrap();
+        path
+    }
+}
+
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perm = std::fs::metadata(path).unwrap().permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(path, perm).unwrap();
+}
+
+fn text_of(buf: &Buffer) -> String {
+    let w = buf.area.width as usize;
+    buf.content()
+        .chunks(w)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .map(|l| l.trim_end().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------- chat
+
+#[test]
+fn esc_never_interrupts_and_ctrl_c_asks_first() {
+    let mut t = T::new();
+    t.type_text("slow");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Command  Running");
+    t.key(KeyCode::Esc);
+    assert!(t.app.chat_busy(), "Esc must not interrupt");
+    t.assert_not_frame("Stopped. Changes");
+
+    t.ctrl('c');
+    t.assert_frame(
+        "Stop Claude? It stops now; changes made so far stay. (y = stop, n = keep going)",
+    );
+    t.shot("chat-confirm-interrupt");
+    t.key(KeyCode::Char('n'));
+    t.assert_not_frame("Stop Claude?");
+    assert!(t.app.chat_busy());
+
+    t.ctrl('c');
+    t.key(KeyCode::Char('y'));
+    t.wait_frame("Stopped. Changes made so far stay.");
+}
+
+#[test]
+fn slash_commands_remember_model_reload_and_unknown() {
+    let mut t = T::new();
+    t.type_text("/remember the build uses cargo");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Remembered.");
+    assert!(std::fs::read_to_string(t.ws.memory_path())
+        .unwrap()
+        .contains("the build uses cargo"));
+    t.type_text("/model");
+    t.key(KeyCode::Enter);
+    t.wait_frame("model: Haiku");
+    t.type_text("/model auto");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Back to Auto: Prism picks the model.");
+    t.type_text("/reload");
+    t.key(KeyCode::Enter);
+    // The reload summary is a message in the status bar; the details are in Logs, not the chat.
+    let frame = t.wait_frame("Reloaded 1 setting.");
+    assert!(!frame.contains("reloaded memory"), "{frame}");
+    t.key(KeyCode::F(7));
+    t.wait_frame("reloaded memory");
+    t.key(KeyCode::Esc);
+    t.type_text("/nonsense");
+    t.key(KeyCode::Enter);
+    t.wait_frame("unknown command /nonsense");
+    t.type_text("/skill:nothing");
+    t.key(KeyCode::Enter);
+    t.wait_frame("✗ ");
+}
+
+// ---------------------------------------------------------------- modes
+
+// ---------------------------------------------------------------- tabs
+
+// ---------------------------------------------------------------- runs
+
+// ---------------------------------------------------------------- context
+
+fn write_transcript(t: &T, sid: &str, total: u64) {
+    std::fs::create_dir_all(t.ws.transcripts_dir()).unwrap();
+    let init = r#"{"type":"system","subtype":"init","session_id":"ctx1","model":"claude-haiku-9-1","tools":["Read"],"mcp_servers":[]}"#;
+    let usage = format!(
+        r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"hi"}}],"usage":{{"input_tokens":100,"output_tokens":5,"cache_read_input_tokens":{},"cache_creation_input_tokens":900}}}}}}"#,
+        total - 1000
+    );
+    let text = format!("{init}\n{usage}\n");
+    std::fs::write(t.ws.transcripts_dir().join(format!("{sid}.jsonl")), text).unwrap();
+}
+
+#[test]
+fn context_view_shows_the_breakdown_numbers() {
+    let mut t = T::new();
+    write_transcript(&t, "ctx1", 6000);
+    t.key(KeyCode::F(6));
+    let frame = t.wait_frame("6,000 of 200,000 (3%)");
+    // One summary line and the bar: no formula, no model name, no category table.
+    for hidden in [
+        "Auto-compact",
+        "Messages",
+        "claude-haiku",
+        "194000",
+        "Session on",
+    ] {
+        assert!(!frame.contains(hidden), "{hidden} is a detail\n{frame}");
+    }
+    assert!(frame.contains("█") && frame.contains("░"), "{frame}");
+    t.shot("context");
+    // The status bar says the same number.
+    t.assert_frame("Context 3%");
+    t.key(KeyCode::Char('d'));
+    let frame = t.assert_frame("Auto-compact");
+    for needle in [
+        "Messages",
+        "≈2,001",
+        "Free space",
+        "194,000",
+        "Last compaction: none",
+    ] {
+        assert!(frame.contains(needle), "{needle} missing\n{frame}");
+    }
+    for line in frame.lines() {
+        assert!(
+            line.chars().count() <= 120,
+            "a line runs past the edge: {line}"
+        );
+    }
+    t.assert_frame("Context use");
+    // The panel is short: scroll for the lists.
+    t.key(KeyCode::PageDown);
+    let frame = t.draw();
+    for needle in ["Loaded items", "MCP servers", "Memory ("] {
+        assert!(frame.contains(needle), "{needle} missing\n{frame}");
+    }
+    // The lists are collapsed; 1 expands the first.
+    t.key(KeyCode::Char('1'));
+    t.assert_frame("[-]");
+    t.shot("context-expanded");
+}
+
+#[test]
+fn context_view_says_why_there_are_no_numbers() {
+    let mut t = T::new();
+    t.key(KeyCode::F(6));
+    t.wait_frame("no sessions yet");
+}
+
+// ---------------------------------------------------------------- setup
+
+#[test]
+fn setup_adds_and_removes_mcp_servers_agents_skills_and_workflows() {
+    let mut t = T::new();
+    t.key(KeyCode::F(4));
+    let frame = t.assert_frame("MCP servers");
+    // The list order is the ribbon's: Memory first.
+    assert!(
+        frame.find("Memory").unwrap() < frame.find("MCP servers").unwrap(),
+        "{frame}"
+    );
+    t.app.select_section(Section::Mcp);
+    t.key(KeyCode::Char('a'));
+    t.type_text("fs echo hello");
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("Added fs.");
+    assert!(
+        frame.contains("runs a program") && !frame.contains("stdio"),
+        "{frame}"
+    );
+    assert!(!frame.contains("prism.toml"), "{frame}");
+    assert!(std::fs::read_to_string(t.ws.mcp_path())
+        .unwrap()
+        .contains("\"fs\""));
+    t.shot("setup-mcp");
+    t.key(KeyCode::Char('d'));
+    t.assert_frame("Remove fs? (y/n)");
+    t.key(KeyCode::Char('y'));
+    t.assert_frame("Removed fs.");
+    assert!(!std::fs::read_to_string(t.ws.mcp_path())
+        .unwrap()
+        .contains("\"fs\""));
+}
+
+#[test]
+fn setup_models_pin_unpin_memory_and_reload_all() {
+    let mut t = T::new();
+    t.show_models();
+    t.app.select_section(Section::Models);
+    let frame = t.assert_frame("claude-sonnet-9-1");
+    assert!(
+        frame.contains("Follows the latest") && !frame.contains("ctx 1"),
+        "{frame}"
+    );
+    t.key(KeyCode::Down); // haiku is cheaper, so it is listed first
+    t.key(KeyCode::Char('p'));
+    let frame = t.assert_frame("Pinned sonnet to claude-sonnet-9-1.");
+    assert!(!frame.contains("prism.toml"), "{frame}");
+    assert!(std::fs::read_to_string(t.ws.config_path())
+        .unwrap()
+        .contains("model = \"claude-sonnet-9-1\""));
+    t.shot("setup-models-pinned");
+    t.key(KeyCode::Char('u'));
+    t.assert_frame("Stopped pinning");
+    t.app.select_section(Section::Memory);
+    t.key(KeyCode::Char('a'));
+    t.type_text("tabs not spaces");
+    t.key(KeyCode::Enter);
+    t.assert_frame("tabs not spaces");
+    t.key(KeyCode::Char('R'));
+    t.wait_frame("Reloaded");
+}
+
+// ---------------------------------------------------------------- status line
+
+#[test]
+fn the_status_line_shows_the_reload_indicator_when_files_change() {
+    let mut t = T::new();
+    // Reload is shown only when something needs it; "tips" and "reload: ok" are gone.
+    let frame = t.assert_frame("Nothing needs you");
+    assert!(
+        !frame.contains("reload: ok") && !frame.contains("tips"),
+        "{frame}"
+    );
+    std::fs::write(t.ws.memory_path(), "- a new fact\n").unwrap();
+    t.wait_frame("Settings changed: press R in Settings to reload");
+    t.type_text("/reload");
+    t.key(KeyCode::Enter);
+    t.wait("the reload", |a| a.pending_reload.is_empty());
+    t.assert_not_frame("Settings changed");
+}
+
+#[test]
+fn the_apps_own_remember_is_not_a_change_made_outside() {
+    // B-14: /remember wrote the memory file and the status line then asked for a reload.
+    let mut t = T::new();
+    t.type_text("/remember we use tabs");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Remembered.");
+    // A change made outside right after: only that one asks for a reload.
+    std::fs::write(t.ws.dir().join("prism.toml"), {
+        let c = std::fs::read_to_string(t.ws.dir().join("prism.toml")).unwrap();
+        c + "\n"
+    })
+    .unwrap();
+    t.wait("the outside change", |a| !a.pending_reload.is_empty());
+    assert!(
+        !t.app.pending_reload.contains("memory"),
+        "{:?}",
+        t.app.pending_reload
+    );
+}
+
+// ---------------------------------------------------------------- sign-in
+
+#[test]
+fn not_signed_in_shows_a_prompt_and_s_runs_the_login_then_checks_again() {
+    let mut t = T::build(false);
+    t.wait("sign-in check", |a| a.auth_known());
+    let frame = t.assert_frame("Claude needs you to sign in. Press Ctrl+S.");
+    assert!(frame.contains("! Not signed in"), "{frame}");
+    assert!(
+        !frame.contains("NOT signed in") && !frame.contains("NEEDS YOU"),
+        "{frame}"
+    );
+    t.shot("signin-prompt");
+    // The prompt is on every view.
+    t.key(KeyCode::F(3));
+    t.assert_frame("Claude needs you to sign in. Press Ctrl+S.");
+    // A bare letter never signs in: the composer may have the focus.
+    t.key(KeyCode::F(2));
+    t.key(KeyCode::Char('S'));
+    assert_eq!(t.app.take_effect(), None);
+    assert_eq!(t.app.chat_input(), "S");
+    t.key(KeyCode::Backspace);
+
+    t.ctrl('s');
+    assert_eq!(t.app.take_effect(), Some(Effect::SignIn));
+    struct Screen(std::cell::Cell<u32>);
+    impl super::Screen for Screen {
+        fn suspend(&self) -> anyhow::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+        fn resume(&self) -> anyhow::Result<()> {
+            self.0.set(self.0.get() + 10);
+            Ok(())
+        }
+    }
+    let screen = Screen(std::cell::Cell::new(0));
+    super::sign_in(&mut t.app, &screen);
+    assert_eq!(screen.0.get(), 11, "leaves the screen, then restores it");
+    t.wait("signed in", |a| a.signed_in() == Some(true));
+    t.assert_not_frame("Press Ctrl+S");
+    let frame = t.assert_frame("✓ You're signed in");
+    assert!(!frame.contains("Not signed in"), "{frame}");
+    t.shot("signin-done");
+}
+
+#[test]
+fn only_logged_in_is_read_from_the_auth_status() {
+    assert_eq!(
+        super::parse_logged_in(r#"{"loggedIn":true,"email":"a@b"}"#),
+        Some(true)
+    );
+    assert_eq!(super::parse_logged_in(r#"{"loggedIn":false}"#), Some(false));
+    assert_eq!(super::parse_logged_in("not json"), None);
+}
+
+// ---------------------------------------------------------------- auto mode and tiers
+
+// ---------------------------------------------------------------- frame
+
+// ---------------------------------------------------------------- chat input
+
+#[test]
+fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
+    let mut t = T::new();
+    t.type_text("a");
+    t.key_mod(KeyCode::Enter, KeyModifiers::SHIFT);
+    t.type_text("b");
+    t.key_mod(KeyCode::Enter, KeyModifiers::ALT);
+    t.type_text("c");
+    t.key_mod(KeyCode::Char('j'), KeyModifiers::CONTROL);
+    t.type_text("d");
+    assert_eq!(t.app.chat_input(), "a\nb\nc\nd");
+    let frame = t.draw();
+    let rows: Vec<&str> = frame.lines().collect();
+    let first = rows
+        .iter()
+        .position(|l| l.contains("› a"))
+        .expect("first row");
+    assert!(rows[first + 3].contains("d"), "four rows\n{frame}");
+    t.shot("chat-multiline-input");
+    // Up and Down move between the lines; Backspace joins them.
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Home);
+    t.key(KeyCode::Backspace);
+    assert_eq!(t.app.chat_input(), "ab\nc\nd");
+    // Pasted text keeps its line breaks.
+    t.app.on_paste("x\r\ny");
+    assert!(
+        t.app.chat_input().contains("x\ny"),
+        "{}",
+        t.app.chat_input()
+    );
+    // Enter sends: here a command, so it clears the input at once.
+    for _ in 0..60 {
+        t.key(KeyCode::Delete);
+        t.key(KeyCode::Backspace);
+    }
+    assert_eq!(t.app.chat_input(), "");
+    t.type_text("/model");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app.chat_input(), "");
+    t.wait_frame("model: Haiku");
+}
+
+#[test]
+fn the_input_grows_to_six_rows_and_then_scrolls() {
+    let mut t = T::new();
+    let input_rows = |t: &mut T| {
+        let frame = t.draw();
+        let rows: Vec<&str> = frame.lines().collect();
+        let line = rows.iter().position(|l| l.contains("─ Message")).unwrap();
+        // The input rows run from the hairline to the bottom panel or status bar.
+        rows[line + 1..]
+            .iter()
+            .take_while(|l| !l.contains("Nothing needs you") && !l.contains("Context use"))
+            .count()
+    };
+    assert_eq!(input_rows(&mut t), 1);
+    for (n, word) in [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ]
+    .iter()
+    .enumerate()
+    {
+        t.type_text(word);
+        t.key_mod(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(input_rows(&mut t), (n + 2).min(6), "after {word}");
+    }
+    t.type_text("nine");
+    let frame = t.draw();
+    assert!(
+        frame.contains("nine"),
+        "the cursor row stays visible\n{frame}"
+    );
+    assert!(
+        !frame.contains("› one"),
+        "the oldest rows scroll away\n{frame}"
+    );
+    assert!(frame.contains("↑ 3 more lines"), "{frame}");
+    t.shot("chat-input-six-rows");
+}
+
+#[test]
+fn esc_does_not_clear_or_send_the_input() {
+    let mut t = T::new();
+    t.type_text("draft");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app.chat_input(), "draft");
+}
+
+// ---------------------------------------------------------------- dashboard
+
+#[test]
+fn the_app_starts_on_the_dashboard_when_other_workspaces_are_known() {
+    {
+        let alone = T::new();
+        assert_eq!(alone.app.view(), View::Chat);
+    }
+    let t = T::new();
+    t.other_workspace("other", 10, |_| {});
+    let app = App::with_registry(t.ws.clone(), t.registry.clone()).unwrap();
+    assert_eq!(app.view(), View::Dashboard);
+}
+
+#[test]
+fn an_unreachable_remote_is_a_solid_red_reconnect_badge() {
+    let mut t = T::new();
+    t.registry
+        .touch_at(&Entry::remote("buildbox", "~/shop"), 500)
+        .unwrap();
+    t.key(KeyCode::F(1));
+    t.assert_frame("! Reconnect");
+    let (x, y) = t.find("! Reconnect");
+    assert_eq!(t.last[(x, y)].bg, Color::Rgb(0xE5, 0x59, 0x4B));
+}
+
+// ---------------------------------------------------------------- remote workspaces
+
+#[path = "../../../prism-core/tests/fixtures/remote/host.rs"]
+mod host;
+
+use prism_core::api::Workspace as _;
+use prism_core::client::SshTransport;
+use prism_core::remote::{Remote, Retry};
+use std::sync::Arc;
+
+/// The `prism` binary next to the test binary: what the pretend host runs for `prism rpc`.
+fn prism_bin() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let bin = exe.parent().unwrap().parent().unwrap().join("prism");
+    assert!(bin.is_file(), "build the prism binary first: {bin:?}");
+    bin
+}
+
+fn fast() -> Remote {
+    Remote {
+        transport: Arc::new(SshTransport),
+        retry: Retry {
+            first: Duration::from_millis(40),
+            max: Duration::from_millis(160),
+        },
+    }
+}
+
+/// A pretend host with a project, and the app opened on it through the real client code.
+fn remote_t() -> (T, host::FakeHost) {
+    let mut t = T::new();
+    let h = host::FakeHost::new(&prism_bin());
+    // The pretend host's own state directory is not the app's.
+    let app_state = t.path("state");
+    h.set_env();
+    std::env::set_var("PRISM_STATE_DIR", &app_state);
+    std::env::set_var("PRISM_LINK_DIR", t.path("links"));
+    t.app.remote = fast();
+    super::reopen_remote(
+        &mut t.app,
+        "fakehost",
+        &h.proj().display().to_string(),
+        false,
+    );
+    assert!(t.app.api.is_remote(), "the remote workspace opened");
+    (t, h)
+}
+
+#[test]
+fn two_terminals_and_a_window_share_one_remote_session() {
+    let (mut t, h) = remote_t();
+    t.key(KeyCode::F(2));
+    t.type_text("one");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo one");
+
+    // Another viewer (here the core client, as a second UI would use it) joins and speaks.
+    let other = prism_core::remote::RemoteWorkspace::open(
+        Arc::new(SshTransport),
+        fast().retry,
+        "fakehost",
+        &h.proj().display().to_string(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let b = other.attach_active().unwrap().expect("the running session");
+    b.control.send("from the other window").unwrap();
+    // This terminal shows what the other viewer said, and that two are looking.
+    t.wait_frame("from the other window");
+    t.poll_frame("2 viewing");
+    t.shot("remote-two-viewing");
+    // And the other viewer sees this terminal's message.
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let mut saw = false;
+    while !saw && std::time::Instant::now() < end {
+        if let Ok(prism_core::stream::Event::User { text, .. }) =
+            b.events.recv_timeout(Duration::from_millis(100))
+        {
+            saw |= text == "one";
+        }
+    }
+    assert!(saw, "the other viewer sees this terminal's message");
+    assert_eq!(
+        h.texts(&h.session_id().unwrap()),
+        ["echo one", "echo from the other window"]
+    );
+    h.stop_all();
+}
+
+// ---------------------------------------------------------------- parity: a remote workspace
+
+// ---------------------------------------------------------------- topics
+
+fn send(t: &mut T, line: &str) {
+    t.type_text(line);
+    t.key(KeyCode::Enter);
+}
+
+#[test]
+fn the_message_line_shows_the_topic_and_the_selector_lists_auto_first() {
+    let mut t = T::new();
+    send(&mut t, "let us research TVs");
+    t.wait_frame("echo let us research TVs");
+    t.wait_frame("Topic: Auto (let us research TVs) · Ctrl+O");
+    send(&mut t, "/topic");
+    t.wait_frame("Topic for your messages");
+    let frame = t.wait_frame("1. let us research TVs");
+    assert!(frame.contains("* auto. Auto"), "{frame}");
+    // Ctrl+O picks the first topic by hand; again goes back to Auto.
+    t.ctrl('o');
+    t.wait_frame("Topic: let us research TVs (chosen)");
+    t.ctrl('o');
+    t.wait_frame("Topic: Auto (");
+    t.shot("chat-topic-selector");
+}
+
+/// A big chat about TVs, then another subject: the topic card waits.
+fn card_t() -> T {
+    let mut t = T::new();
+    std::fs::write(t.path("t/tokens"), "50000").unwrap();
+    send(&mut t, "let us research TVs");
+    t.wait_frame("echo let us research TVs");
+    t.wait("the first turn's end", |a| !a.chat_busy());
+    send(&mut t, "which audio mixer works with surround sound");
+    t.wait_frame("This looks like a different subject from \"let us research TVs\"");
+    t
+}
+
+#[test]
+fn the_topic_card_is_numbered_and_esc_keeps_the_message_here() {
+    let mut t = card_t();
+    let frame = t.assert_frame("› 1. Keep it in \"let us research TVs\"");
+    assert!(
+        frame.contains("2. Start a new topic: [which audio mixer works with surround]"),
+        "{frame}"
+    );
+    assert!(frame.contains("[x] let us research TVs"), "{frame}");
+    t.shot("chat-topic-card");
+    t.key(KeyCode::Esc);
+    t.wait_frame("echo which audio mixer works with surround sound");
+    t.assert_not_frame("This looks like");
+    assert_eq!(
+        std::fs::read_to_string(t.path("t/starts")).unwrap().trim(),
+        "1"
+    );
+}
+
+#[test]
+fn the_topic_card_names_a_new_topic_and_then_moves_back() {
+    let mut t = card_t();
+    // 2 = new topic; Right types its name; Enter starts it, bringing the ticked topic.
+    t.key(KeyCode::Char('2'));
+    t.key(KeyCode::Right);
+    for _ in 0..8 {
+        t.key(KeyCode::Backspace);
+    }
+    t.type_text("gear");
+    t.key(KeyCode::Enter);
+    t.wait_frame("New topic \"which audio mixer works with gear\"");
+    t.wait_frame("Brought along from earlier topics");
+    t.wait("the turn's end", |a| !a.chat_busy());
+    // About the TVs again: the card suggests moving there; Enter takes it.
+    send(&mut t, "I bought TV X");
+    t.wait_frame("This looks like your earlier topic \"let us research TVs\"");
+    t.assert_frame("› 2. Move it to \"let us research TVs\"");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Now on \"let us research TVs\"");
+    // The third session writes its arguments when it starts.
+    let argv = t.path("t/argv.live.3");
+    t.wait("the third start", |_| {
+        std::fs::read_to_string(&argv).is_ok_and(|a| a.contains("--resume\0live-1"))
+    });
+}
+
+#[test]
+fn a_message_typed_while_the_card_waits_keeps_the_first_here() {
+    let mut t = card_t();
+    // Typing goes to the message line (letters are never the card's keys).
+    t.type_text("and soundbars too");
+    t.key(KeyCode::Enter);
+    t.wait_frame("echo and soundbars too");
+    t.assert_not_frame("This looks like");
+    let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(log.contains("recv:which audio mixer"), "{log}");
+}
+
+#[test]
+fn a_stopped_run_is_answered_on_the_runs_view() {
+    // B-10: the options of a run that waits for the person can be picked in the app.
+    let mut t = T::new();
+    let rec = prism_core::runstate::Recommendation {
+        why: "The agent gave up: need the discount rates.".into(),
+        tried: "need the discount rates".into(),
+        options: ["add-fact", "split", "stop"]
+            .iter()
+            .map(|id| prism_core::runstate::EscalateOption {
+                id: id.to_string(),
+                title: format!("title {id}"),
+                needs_text: *id != "stop",
+                ..Default::default()
+            })
+            .collect(),
+        default: "add-fact".into(),
+        ..Default::default()
+    };
+    prism_core::runstate::RunState {
+        state: "run".into(),
+        request: "price the basket".into(),
+        needs_you: Some(rec),
+        ..Default::default()
+    }
+    .save(&t.ws);
+    std::fs::write(t.path("t/hook.1"), "touch built").unwrap();
+    t.key(KeyCode::F(3));
+    t.assert_frame("Needs you");
+    t.assert_frame("need the discount rates");
+    t.assert_frame("f  title add-fact (Enter)");
+    t.assert_frame("x  title stop");
+    t.key(KeyCode::Char('f'));
+    t.assert_frame("The fact the agent was missing");
+    t.type_text("SAVE10 is ten percent");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The run finished and its check passed");
+    let rules = std::fs::read_to_string(t.ws.root.join("CLAUDE.md")).unwrap_or_default()
+        + &std::fs::read_to_string(t.ws.root.join("AGENTS.md")).unwrap_or_default();
+    assert!(rules.contains("SAVE10 is ten percent"), "{rules}");
+    t.assert_not_frame("Needs you");
+}
+
+#[test]
+fn a_turn_with_nothing_back_for_long_says_so_with_the_way_out() {
+    // B-03: a turn sat in Working for 100 s with nothing shown.
+    let mut t = T::new();
+    t.type_text("slow");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Command  Running");
+    t.assert_not_frame("Nothing back for");
+    t.app.chat.last_event = Some(std::time::Instant::now() - Duration::from_secs(60));
+    t.assert_frame("Nothing back for 60 s; Ctrl+C stops this answer");
+    t.ctrl('c');
+    t.key(KeyCode::Char('y'));
+    t.wait_frame("Stopped. Changes made so far stay.");
+}
+
+#[test]
+fn filter_steps_forward_and_back_and_search_finds_the_workspace() {
+    // B-12 (TUI): f three times, F three times, then / ws.
+    let mut t = T::new();
+    t.other_workspace("shop-ws", 10, |_| {});
+    t.app = App::with_registry(t.ws.clone(), t.registry.clone()).unwrap();
+    t.key(KeyCode::F(1));
+    for _ in 0..3 {
+        t.key(KeyCode::Char('f'));
+    }
+    assert_eq!(t.app.dash.filter, super::dashboard::Filter::Running);
+    for _ in 0..3 {
+        t.app
+            .on_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    }
+    assert_eq!(t.app.dash.filter, super::dashboard::Filter::All);
+    t.key(KeyCode::Char('/'));
+    t.type_text("shop");
+    let frame = t.draw();
+    assert!(frame.contains("shop-ws"), "{frame}");
+    assert!(!frame.contains("No workspace matches"), "{frame}");
+}
+
+#[test]
+fn a_plain_turn_can_search_the_topics_of_this_chat() {
+    // B-03, owner's decision: read-only tools are on in chat, so `@...` finds an earlier topic.
+    let mut t = T::new();
+    send(&mut t, "which audio mixer for a studio");
+    t.wait_frame("echo which audio mixer for a studio");
+    send(&mut t, "/new-topic soup");
+    t.wait_frame("New topic");
+    send(&mut t, "tomato soup");
+    t.wait_frame("echo");
+    send(&mut t, "@we discussed the mixer, what was it?");
+    t.wait_frame("found: # which audio mixer for a studio");
+    let args = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
+    assert!(args.contains("--tools\0Read,Grep,Glob\0"), "{args:?}");
+}
+
+#[test]
+fn a_run_starts_from_the_runs_view() {
+    let mut t = T::new();
+    std::fs::write(t.path("t/hook.1"), "touch built").unwrap();
+    t.key(KeyCode::F(3));
+    t.assert_frame("n starts a run");
+    t.key(KeyCode::Char('n'));
+    t.type_text("make it build");
+    t.key(KeyCode::Tab);
+    t.type_text("test -f built");
+    t.assert_frame("Check: test -f built");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The run finished and its check passed.");
+    let prompt = std::fs::read_to_string(t.path("t/prompt.1")).unwrap();
+    assert!(prompt.contains("make it build"), "{prompt}");
+}
+
+#[test]
+fn check_setup_lists_the_folder_and_sets_a_check() {
+    let mut t = T::new();
+    // No check of the project's own: the placeholder again.
+    let cfg = t.ws.config_path();
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("\"test -f built\"", "\"npx playwright test\""),
+    )
+    .unwrap();
+    t.key(KeyCode::F(4));
+    t.app.select_section(Section::Checkup);
+    let frame = t.assert_frame("This folder is set up for Prism.");
+    assert!(frame.contains("No check is set"), "{frame}");
+    // The problem lines come first; the first one here is the missing check.
+    let at = frame.find("No check is set").unwrap();
+    assert!(at < frame.find("This folder is set up").unwrap(), "{frame}");
+    // The problem is the first line: Enter takes its action (a field for the command).
+    t.key(KeyCode::Enter);
+    t.type_text("npm test");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Runs are checked with: npm test");
+}
+
+#[test]
+fn slash_opens_the_command_popup_which_filters_and_completes() {
+    let mut t = T::new();
+    t.type_text("/");
+    let frame = t.assert_frame("/topic:new [name]");
+    assert!(
+        frame.contains("topic") && frame.contains("/topic:merge A into B"),
+        "{frame}"
+    );
+    t.shot("chat-slash-popup");
+    t.type_text("tnew");
+    let frame = t.assert_frame("› /topic:new");
+    assert!(!frame.contains("/memory:add"), "{frame}");
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app.chat_input(), "/topic:new ");
+    t.type_text("gear");
+    t.key(KeyCode::Enter);
+    t.wait_frame("New topic \"gear\"");
+    send(&mut t, "/back");
+    t.wait_frame("/back is now called /topic:back.");
+    send(&mut t, "/help");
+    t.wait_frame("/msg:list  Number this topic's messages");
+}
+
+#[test]
+fn the_chat_list_is_a_tree_of_topics_and_a_topic_opens_on_its_own() {
+    let mut t = T::new();
+    // A saved chat with two topics.
+    let cfg = prism_core::config::Config::load(&t.ws).unwrap();
+    let mut tp = prism_core::topics::Topics::open(&t.ws, &cfg.topics, "claude", None).unwrap();
+    let now = prism_core::topics::now();
+    let cur = tp.index.current.clone();
+    tp.pin(Some(&cur));
+    tp.message("let us plan the garden", now - 60);
+    tp.turn_done("live-old", 500, &[], "Plant tulips in autumn.", now - 59);
+    tp.command("/new-topic Mixers").unwrap();
+    let cur = tp.index.current.clone();
+    tp.pin(Some(&cur));
+    tp.message("mixers with eight channels", now - 40);
+    tp.turn_done("live-mix", 500, &[], "Eight is plenty.", now - 39);
+    let chat = tp.index.chat.clone();
+    drop(tp);
+    t.ctrl('l');
+    let frame = t.assert_frame("▸ let us plan the garden");
+    assert!(!frame.contains("Mixers  (1)"), "{frame}");
+    t.key(KeyCode::Right);
+    t.assert_frame("Mixers  (1)");
+    t.shot("chat-list-tree");
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Enter);
+    let frame = t.assert_frame("Eight is plenty.");
+    assert!(!frame.contains("Plant tulips"), "{frame}");
+    assert!(frame.contains("Topic: Mixers (chosen)"), "{frame}");
+    // ← on a topic goes up to its chat; ← again closes it.
+    t.ctrl('l');
+    t.key(KeyCode::Left);
+    t.key(KeyCode::Left);
+    t.assert_frame("▸ let us plan the garden");
+    t.key(KeyCode::Esc);
+    // The edits are commands.
+    send(&mut t, "/topic:merge 2 into 1");
+    t.wait_frame("\"Mixers\" is now part of \"let us plan the garden\".");
+    let idx = prism_core::topics::Index::load(&t.ws, &chat).unwrap();
+    assert_eq!(idx.threads.len(), 1);
+}

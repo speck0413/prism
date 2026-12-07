@@ -1,6 +1,6 @@
-# harness: design
+# prism: design
 
-A lean, workspace-scoped coding harness around the Claude Code CLI, written in Rust, with two front
+A lean, workspace-scoped coding prism around the Claude Code CLI, written in Rust, with two front
 ends (a TUI and an egui app) over one core. Focus: software development with TDD, a red-team review
 step, and a council that runs retrospectives on token efficiency.
 
@@ -12,11 +12,11 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 1. **Minimal by default.** Pi's system prompt and four tools (Read, Edit, Write, Bash). Nothing else
    loads unless the workspace asks for it.
 2. **Workspace only.** MCP servers, skills, subagents, prompts and agents come only from
-   `<workspace>/.harness/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
+   `<workspace>/.prism/` (and `AGENTS.md`/`CLAUDE.md` at the workspace root). Never from `~/.claude`,
    user settings, plugins or global MCP.
-3. **Everything editable.** Every word a model reads is a markdown file under `.harness/`: roles
-   (`agents/`), the system prompt, every frame the harness puts around a task, a retry, a review or
-   a canary question (`prompts/`), skills, rules, design guides. `harness init` writes the defaults
+3. **Everything editable.** Every word a model reads is a markdown file under `.prism/`: roles
+   (`agents/`), the system prompt, every frame the prism puts around a task, a retry, a review or
+   a canary question (`prompts/`), skills, rules, design guides. `prism init` writes the defaults
    and never overwrites them; the Rust code holds structure and variables, not wording. See
    "Everything is external".
 4. **Orchestrate, don't think.** The core is a state machine plus known prompts. Agents decide and
@@ -30,14 +30,14 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 ## Layout
 ```
 Cargo.toml                 workspace
-crates/harness-core        library: everything except rendering
-crates/harness             bin `harness`: CLI subcommands; no subcommand = TUI (ratatui)
-crates/harness-egui        bin `harness-gui`: egui front end over the same core
+crates/prism-core        library: everything except rendering
+crates/prism             bin `prism`: CLI subcommands; no subcommand = TUI (ratatui)
+crates/prism-egui        bin `prism-gui`: egui front end over the same core
 ```
 
-## Workspace files (`.harness/`)
+## Workspace files (`.prism/`)
 ```
-harness.toml               model, permission mode, allowlist, check commands, council
+prism.toml               model, permission mode, allowlist, check commands, council
 prompts/system.md          system prompt (pi-derived, templated)
 prompts/*.md, prompts/canary/*.md   every other text a model reads (see Everything is external)
 mcp.json                   MCP servers, Claude's format: {"mcpServers": {...}}; none attached by default
@@ -50,9 +50,9 @@ runs/mcp-requests/<name>.json  pending "attach this MCP server" requests (gitign
 runs/transcripts/<session>.jsonl  raw stream-json per call (gitignored)
 retros/<date>.md           council retrospectives
 ```
-Workspace root = the nearest ancestor of cwd containing `.harness/`.
+Workspace root = the nearest ancestor of cwd containing `.prism/`.
 
-### harness.toml (defaults written by `harness init`)
+### prism.toml (defaults written by `prism init`)
 ```toml
 model = "sonnet"                 # a family floats to the newest model of it; a full id is pinned (see Models)
 permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
@@ -64,12 +64,12 @@ tools = ["Read", "Edit", "Write", "Bash"]
 inline_max_chars = 2000          # rules files and memory up to this size stay in the prompt
 
 [canary]
-# headroom_tokens = 20000        # `harness canary --max` is capped at the model's context limit minus this
+# headroom_tokens = 20000        # `prism canary --max` is capped at the model's context limit minus this
 
 [checks]
-test = "cargo test"              # the check `harness run` gates on
-ui = "harness ui-check"          # extra check for web projects; delete the line to turn it off
-e2e = "npx playwright test"      # end-to-end check; `harness init` writes
+test = "cargo test"              # the check `prism run` gates on
+ui = "prism ui-check"          # extra check for web projects; delete the line to turn it off
+e2e = "npx playwright test"      # end-to-end check; `prism init` writes
                                  # one that fits the project it finds (Cargo.toml, package.json, pytest)
 e2e_list = "npx playwright test --list"   # must exit 0: the tests are found
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # test files a run may not change
@@ -105,15 +105,15 @@ chair = { model = "opus", agent = "council-chair" }
 
 ## Models
 No model id or version appears in the code or the default config. Models come from a public
-catalogue, `https://models.dev/api.json` (`[models] catalogue_url`; `$HARNESS_CATALOGUE_URL`
+catalogue, `https://models.dev/api.json` (`[models] catalogue_url`; `$PRISM_CATALOGUE_URL`
 overrides it, a `file://` path works for tests). Per provider it lists models with `release_date`,
 `limit {context, output}` and `cost {input, output, cache_read, cache_write}` (USD per million
-tokens). `harness-core/src/catalogue.rs` fetches it with the **`curl` binary** (no TLS dependency in
-harness), caches it in `$XDG_CACHE_HOME/harness/catalogue.json` (else `~/.cache/harness/`) for 24 h,
+tokens). `prism-core/src/catalogue.rs` fetches it with the **`curl` binary** (no TLS dependency in
+prism), caches it in `$XDG_CACHE_HOME/prism/catalogue.json` (else `~/.cache/prism/`) for 24 h,
 and on any error uses the last copy with a one-line warning (or, with no copy, passes model names
 through as written). Each backend names its provider (`claude-cli` -> `anthropic`).
 
-A model setting (`model` in harness.toml, council members, an agent's `model:` frontmatter,
+A model setting (`model` in prism.toml, council members, an agent's `model:` frontmatter,
 `--model`) is one of:
 - a **family word** (`haiku`, `sonnet`, `opus`, `fable`, any word that is a segment of the ids), which
   floats to the newest catalogue model of that family by `release_date`, skipping models known to be
@@ -122,35 +122,35 @@ A model setting (`model` in harness.toml, council members, an agent's `model:` f
   catalogue does not list a pinned id, `doctor` and dispatch print a warning and keep using it. It is
   never switched silently.
 
-Commands: `harness models` lists each family with its resolved newest model, context, prices, where
-it is pinned in config, and known availability. `harness models pin <family> [--role <agent>]` writes
-the currently resolved id over every `model = "<family>"` in harness.toml, or into the agent's
-frontmatter with `--role`. `harness models unpin [<family>] [--role <agent>]` puts the family word
+Commands: `prism models` lists each family with its resolved newest model, context, prices, where
+it is pinned in config, and known availability. `prism models pin <family> [--role <agent>]` writes
+the currently resolved id over every `model = "<family>"` in prism.toml, or into the agent's
+frontmatter with `--role`. `prism models unpin [<family>] [--role <agent>]` puts the family word
 back.
 
-**Availability is learned lazily.** After each call the harness records `{model_id: status, ts}` in
+**Availability is learned lazily.** After each call the prism records `{model_id: status, ts}` in
 `<cache>/availability.json`. A call refused for free (`is_error`, `api_error_status` 404, $0 cost, or
 `unrecognized_model` in the result or stderr) marks the model unavailable. If the setting was a
-family, the harness retries **once** with the cheapest remaining available model of the same family,
+family, the prism retries **once** with the cheapest remaining available model of the same family,
 else the newest model of the next family up by catalogue input price, and prints one line saying so
 (`ask`, `run` and `chat`; in chat the last message is resent). A pinned model fails
-loudly instead. `catalogue::rank_by_price()` orders models by price; `harness advise` uses it. No tier order is hardcoded.
+loudly instead. `catalogue::rank_by_price()` orders models by price; `prism advise` uses it. No tier order is hardcoded.
 
 The default `allow` list holds `cargo`, `git status`, `git diff`, `ls`, `rg`, `cd`, plus nine
 read-only inspection commands (`grep`, `find`, `cat`, `head`, `tail`, `wc`, `pwd`, `echo`, `sed -n`)
 so a subagent such as `explorer` can search without a permission prompt it cannot answer. Nothing
 that writes is on it (no bare `sed`, `rm`, `mv`, `cp`, `tee`). Claude Code matches these as command
 prefixes: a `find ... -delete` or an `echo > file` redirect is its own judgement call, so tighten the
-list in `harness.toml` where that matters.
+list in `prism.toml` where that matters.
 
 ## Claude CLI pinning and the drift fingerprint
-`[backends.claude] cli = "latest" | "<version>" | "<path>"`. `latest` runs `$HARNESS_CLAUDE_BIN` or
+`[backends.claude] cli = "latest" | "<version>" | "<path>"`. `latest` runs `$PRISM_CLAUDE_BIN` or
 `claude` on PATH. A version names an executable in Claude Code's versions directory
-(`~/.local/share/claude/versions/<version>`, `$HARNESS_CLAUDE_VERSIONS` overrides; the auto-updater may
-prune old ones); a missing version is an error listing the installed ones. `harness doctor` shows the
+(`~/.local/share/claude/versions/<version>`, `$PRISM_CLAUDE_VERSIONS` overrides; the auto-updater may
+prune old ones); a missing version is an error listing the installed ones. `prism doctor` shows the
 installed versions and which is in use. This lives in `claude/cli.rs`.
 
-`harness fingerprint` runs a fixed probe: system prompt "Reply with ok.", tools `Read` only, the
+`prism fingerprint` runs a fixed probe: system prompt "Reply with ok.", tools `Read` only, the
 cheapest available catalogue model (the next one if it is refused), prompt "ok". It appends
 `{label, cli_version, model, input_total, ts}` to `<cache>/cli-fingerprints.jsonl`, where
 `input_total = input + cache_read + cache_creation` tokens, and reports the change against the last
@@ -159,14 +159,14 @@ call compared with 2.1.333". `ask`, `chat`, `run` and `doctor` run it once autom
 `claude --version` differs from the last fingerprint (silent when the catalogue lists no priced
 model). The advisor reports the drift too.
 
-Fallback for `latest`: with `$HARNESS_CLAUDE_BIN` unset and `claude` not on PATH (a non-interactive SSH login
-has no `~/.local/bin`), harness uses `~/.local/bin/claude`, then the newest file in the versions directory;
+Fallback for `latest`: with `$PRISM_CLAUDE_BIN` unset and `claude` not on PATH (a non-interactive SSH login
+has no `~/.local/bin`), prism uses `~/.local/bin/claude`, then the newest file in the versions directory;
 `doctor` says which, and the error names both places when neither exists.
 
 ## Process cleanup
 Each backend process is spawned as its own process group (Unix). When it exits, or 10 s after a one-shot
-turn's result event (`$HARNESS_KILL_GRACE_MS` overrides), the harness kills that group, so a dev server the
-agent left running in the background cannot hold the call open. Only the group harness started is killed;
+turn's result event (`$PRISM_KILL_GRACE_MS` overrides), the prism kills that group, so a dev server the
+agent left running in the background cannot hold the call open. Only the group prism started is killed;
 a live session's process is not killed between results, and detached session holders are untouched until
 stopped. Windows: `taskkill /T` on the backend's tree (best effort; no Job Object).
 
@@ -180,16 +180,16 @@ catalogue again regardless of its age.
 - Chat: `/reload [item|all]`. When a restart is needed the session restarts with `--resume` and says it
   costs one uncached turn; otherwise nothing restarts (design edits that do not touch the
   prompt, extensions).
-- `watch::Watch::spawn(ws, interval)` polls the modification times and sizes under `.harness/`
+- `watch::Watch::spawn(ws, interval)` polls the modification times and sizes under `.prism/`
   (and the root rules files) every 2 s on a thread, no new dependency, and sends the items that
-  changed. `harness chat --watch` turns each batch into a reload ("files changed: reloaded ..."); the
-  TUI and egui can use the same receiver. `$HARNESS_WATCH_MS` changes the interval (tests).
+  changed. `prism chat --watch` turns each batch into a reload ("files changed: reloaded ..."); the
+  TUI and egui can use the same receiver. `$PRISM_WATCH_MS` changes the interval (tests).
 
 ## Advisor
-`harness advise [--since YYYY-MM-DD]` prints recommendations; `chat` prints one `hint[...]` line after
+`prism advise [--since YYYY-MM-DD]` prints recommendations; `chat` prints one `hint[...]` line after
 a turn when a rule fires, each at most once per session. It only recommends; it never changes a file.
 Rules use hard facts (dispatch records, `context.jsonl`, transcripts, catalogue prices, file sizes).
-Thresholds are `[advisor]` keys in harness.toml:
+Thresholds are `[advisor]` keys in prism.toml:
 
 | Rule | Fires when | Key (default) |
 |---|---|---|
@@ -203,7 +203,7 @@ Thresholds are `[advisor]` keys in harness.toml:
 | `cli-drift` | the fingerprint changed by more than N tokens between CLI versions | `fingerprint_drift_tokens` (100) |
 
 Each hint names the file or setting, the numbers and the suggested change, for example
-`hint[expensive-model] .harness/harness.toml (model): 3 turns with under 300 output tokens ... consider model = "haiku"`.
+`hint[expensive-model] .prism/prism.toml (model): 3 turns with under 300 output tokens ... consider model = "haiku"`.
 Transcript rules read the last 50 sessions through the backend's own transcript parser.
 
 ## The Claude call (engine)
@@ -211,25 +211,25 @@ One process per turn: `claude -p <prompt>` with:
 ```
 --output-format stream-json --verbose
 --model <model>
---system-prompt <rendered .harness/prompts/system.md>
---tools <comma list>                     (+ "Agent" only when .harness/agents has subagents)
+--system-prompt <rendered .prism/prompts/system.md>
+--tools <comma list>                     (+ "Agent" only when .prism/agents has subagents)
 --setting-sources ""                     (no user/project/local settings, CLAUDE.md, skills, plugins)
 --strict-mcp-config --mcp-config <file>  (only servers enabled for the session, see Context;
                                            otherwise --strict-mcp-config alone)
 --disable-slash-commands
 --permission-mode <permission_mode>
---allowedTools <allow...>                (config allow + `Bash(harness ctx load:*)`)
+--allowedTools <allow...>                (config allow + `Bash(prism ctx load:*)`)
 --agents <json>                          (when subagents exist)
---disallowedTools Edit/Write(.harness/<entry>[/**]) for every entry but .harness/tmp [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
+--disallowedTools Edit/Write(.prism/<entry>[/**]) for every entry but .prism/tmp [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
 --resume <session_id>                    (follow-up turns in a chat)
 ```
 This is the `claude-cli` backend; env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` is set on every process.
 `--bare` is **not** used: it ignores OAuth and needs an API key; subscription auth must keep working.
-The `claude` binary is `$HARNESS_CLAUDE_BIN` or `claude` on PATH (tests point it at a fake script).
+The `claude` binary is `$PRISM_CLAUDE_BIN` or `claude` on PATH (tests point it at a fake script).
 
 Measured (2026-12-05, claude 2.1.333, Haiku, Read only): whole-call context 3.6k tokens, init event
 shows `tools: ["Read"]`, `mcp_servers: []`, `skills: []`, `slash_commands: []`. Fixture:
-`crates/harness-core/tests/fixtures/read_turn.jsonl`.
+`crates/prism-core/tests/fixtures/read_turn.jsonl`.
 
 ### Stream events (parsed from stream-json lines)
 - `{"type":"system","subtype":"init"}` → `Init { session_id, model, tools, mcp_servers }`
@@ -252,7 +252,7 @@ an empty duplicate record with the same session id. A **live session** still wri
 turn, each holding what came since the previous result. Both UIs consume the same channel.
 
 ## Backends
-Everything above the engine talks to a `Backend` trait (`harness-core/src/backend.rs`) and the
+Everything above the engine talks to a `Backend` trait (`prism-core/src/backend.rs`) and the
 normalized `Event`s; Claude's flags and stream-json live only in `claude/`. Config: `backend =
 "claude"` (default) and optional `[backends.<name>] kind = "claude-cli" | "jsonl-adapter"`. An agent
 file may set `backend: <name>`. Dispatch records carry `backend`. Capabilities (`mcp`,
@@ -270,7 +270,7 @@ default = "off"         # "off" (the CLI's own window, like stock) | <tokens>
 [compaction.haiku]      # a family word or a pinned model id
 window = 90000          # <tokens> | "off"
 ```
-- **off** (the default): the harness sets no window variable, so the CLI uses its own default,
+- **off** (the default): the prism sets no window variable, so the CLI uses its own default,
   exactly like stock Claude Code. An explicit `<tokens>` window, per model or per task, still applies.
 - The removed `auto` mode (a target from the model's context price tier, `default_window` and the
   canary, then calibrated) is gone; an old `"auto"` value reads as `off`, and the old `tier_margin` and
@@ -288,18 +288,18 @@ window = 90000          # <tokens> | "off"
   65000 tokens). Every `compact_boundary` event with trigger `auto` appends `{model, setting,
   observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. The expected trigger of an
   explicit window is its observed point, else the window scaled by the best observed ratio (setting /
-  trigger), else by 65000/40000; `harness context` shows it.
+  trigger), else by 65000/40000; `prism context` shows it.
 - **Events.** `system/status` becomes `Event::Status { status }` (`compacting`, then cleared) and
   `system/compact_boundary` becomes `Event::Compacted { pre_tokens, post_tokens, duration_ms,
-  trigger }`. Dispatch records carry `compactions` (omitted when 0); `harness stats` has a
+  trigger }`. Dispatch records carry `compactions` (omitted when 0); `prism stats` has a
   `compactions` column.
-- **Visibility.** `harness models` appends `compaction: <setting> (<source>)` to each family row and
-  `harness doctor` prints it for the configured model, followed by one `compaction override: agent
+- **Visibility.** `prism models` appends `compaction: <setting> (<source>)` to each family row and
+  `prism doctor` prints it for the configured model, followed by one `compaction override: agent
   <name> = <value>` line per agent file that sets one. The source says `config [compaction.haiku]`,
   `agent run frontmatter`, or `config [compaction] default`.
 
 ## Context panel
-`harness context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
+`prism context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
 &BreakdownOptions { session, probe }) -> Breakdown` (`breakdown.rs`) give the TUI and egui the
 numbers of a Claude-desktop-style context panel for one session (default: the latest session with a
 transcript). `--json` prints `Breakdown` serialized; the keys below are stable and sorted:
@@ -329,7 +329,7 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
   agent's own override is not known to a panel). `trigger` is the context size it is meant to fire at
   (auto: the target; an explicit window: the observed trigger of that setting from calibration, else
   scaled by the best ratio or 65000/40000), `buffer = limit - trigger`. With `off` or the CLI's own
-  default there is no trigger and no buffer (the CLI's built-in buffer is not known to the harness).
+  default there is no trigger and no buffer (the CLI's built-in buffer is not known to the prism).
 - **Measured overhead:** system prompt + tool definitions + MCP schemas are fixed per configuration.
   A probe measures them once: a call to the cheapest family (`haiku`) with the prompt `ok` and the
   session's real flags (the argv `ask` would build: tools, allow list, `--strict-mcp-config` with the
@@ -341,7 +341,7 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
   `overhead.measured` is `false`, `system_tools` is unknown and the rest is estimated.
 - **Split (estimates, chars/4 rounded up):** the rendered system prompt is split into the memory
   block, the context manifest (skills, designs, MCP lines, not-inlined items) and the base prompt;
-  these are capped by the measured overhead. MCP tools: the harness lists a server's tools itself for
+  these are capped by the measured overhead. MCP tools: the prism lists a server's tools itself for
   its own extension server (`mcp-serve`) and by a quick `initialize` + `tools/list` against a stdio
   server in `mcp.json` (5 s limit), and estimates chars/4 of the schemas; for anything else
   `tools` and `tokens` are `null` ("unknown"). `system_tools` (the CLI's tool definitions) is the
@@ -350,12 +350,12 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
   `context.jsonl` records of this session, `bytes / 4` each; they sit inside the messages, so they
   are carved out of that figure.
 - **Last compaction:** pre and post tokens from the last `compact_boundary` in the transcript, and the
-  `ts` of the dispatch record that counted it (the harness has no clock on stream lines).
+  `ts` of the dispatch record that counted it (the prism has no clock on stream lines).
 - **Expandable lists:** `loaded_context` (item, bytes, tokens), `mcp_servers` (name, tool count,
   tokens) and `memory_lines`.
 
 ## Canary
-`harness canary <model> [--budget <usd>] [--max <tokens>] [--tries 3] [--step 25000]` measures where
+`prism canary <model> [--budget <usd>] [--max <tokens>] [--tries 3] [--step 25000]` measures where
 instructions start to slip as context grows (defaults: budget 3.00 USD, max 200000, tries 3, step
 25000). It costs real money and is never run by tests against the real `claude`.
 - **Protocol** (the templates in `prompts/canary/`; the checks read their expected words from the
@@ -383,15 +383,15 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   printed when the cap applies.
 - **Output.** A table of context size against pass/fail per canary, `recommended window:` (the
   largest all-pass size rounded down to `--step`), and the cost. Saved to
-  `<cache>/canary/<model-id>.json` and, inside a workspace, `.harness/runs/canary-<model>-<ts>.md`.
+  `<cache>/canary/<model-id>.json` and, inside a workspace, `.prism/runs/canary-<model>-<ts>.md`.
   The sessions run in a scratch workspace under the cache, so they never appear in the project's
   `stats`. It also names the first failing size and the first failing canary.
-- **Accepting.** `harness canary --accept <model>` writes the saved recommendation to
-  `[compaction.<model>] window = N` in harness.toml (the model as given: a family or a pinned id),
+- **Accepting.** `prism canary --accept <model>` writes the saved recommendation to
+  `[compaction.<model>] window = N` in prism.toml (the model as given: a family or a pinned id),
   replacing an existing `window`. Nothing else ever writes it. Without accepting, a saved result
   changes nothing.
 - **Hard mode** (`--hard`; the easy canary was passed by every model up to 800k). Same search,
-  budget and output, but: the system prompt is the harness's normal minimal one (no rules); turn 1
+  budget and output, but: the system prompt is the prism's normal minimal one (no rules); turn 1
   is a normal task (read `corpus/0000.txt`) that gives the codename; turn 2 gives the rules
   mid-conversation (start with `George,`, never `very`, end with the line `ACK <n>`, n = user
   messages sent so far). Context grows only through tool results: Read and Bash (allow list `cat`,
@@ -413,16 +413,16 @@ gets `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` and t
 `ANTHROPIC_DEFAULT_*_MODEL` variables set to `model`, a placeholder `ANTHROPIC_AUTH_TOKEN`
 (`env = { ... }` overrides any of them), and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
 `effort` becomes `--effort`. The CLI's cost figures are Anthropic's prices and mean nothing here, so
-the harness works the cost out itself: `price_in` and `price_out` (US dollars per million tokens),
+the prism works the cost out itself: `price_in` and `price_out` (US dollars per million tokens),
 which default to 0, and `--max-budget-usd` is left off. Whether a given server accepts Claude Code's
-requests (tool use, `count_tokens`, streaming) is for that server to prove; the harness only sets the
+requests (tool use, `count_tokens`, streaming) is for that server to prove; the prism only sets the
 variables. Claude Code's own prompt is large (about 20k tokens) and assumes a 200k window, which
 small local models handle badly: that is what the pi backend is for.
 
 **`backend = "pi"`** runs `pi --mode json` headless in the workspace: the task prompt on stdin,
-`--no-session`, no extensions, skills, MCP or project context files, the harness's system prompt,
+`--no-session`, no extensions, skills, MCP or project context files, the prism's system prompt,
 and pi's own tool names for the call's tools. Either `base_url` (an OpenAI-compatible server; the
-harness writes a one-provider pi configuration under `.harness/tmp/pi/<name>/` and points
+prism writes a one-provider pi configuration under `.prism/tmp/pi/<name>/` and points
 `PI_CODING_AGENT_DIR` at it, so nothing of the user's pi setup leaks in) or `provider` (a provider of
 the user's own pi configuration) says where the model is. Per request: `thinking` (`--thinking`),
 `max_tokens`, `context_window`, `sampling` (any request fields: `temperature`, `top_p`, `top_k`,
@@ -435,8 +435,8 @@ override it.
 
 *Sandbox.* pi has no pre-tool hooks, so the whole process runs in the gate sandbox (bubblewrap on
 Linux and WSL2, `sandbox-exec` on macOS): the machine read-only, writes only in the workspace,
-`.harness/tmp` and `allow_write`, and everything the harness keeps in `.harness/` (tasks, prompts,
-`harness.toml`, runs, ...) read-only. The network stays open because pi must reach its model server
+`.prism/tmp` and `allow_write`, and everything the prism keeps in `.prism/` (tasks, prompts,
+`prism.toml`, runs, ...) read-only. The network stays open because pi must reach its model server
 (the sandbox cannot filter to one address); `allow_network` does not apply. Like gates, when no
 sandbox can start and `[sandbox] fail_if_unavailable` is true the call is refused with the reason;
 with it false pi runs bare and a warning is printed; `[sandbox] enabled = false` is the owner's
@@ -444,7 +444,7 @@ opt-out. Not enforced for pi: Claude's per-tool allow/deny rules and the shell w
 frozen-test hash check after the call still applies.
 
 *Deny list for pi.* The plain command rules of `[permissions] deny` (`Bash(git push:*)`,
-`Bash(sudo:*)`, `Bash(pip install:*)`, ...) become small `sh` scripts in `.harness/shims/`, written
+`Bash(sudo:*)`, `Bash(pip install:*)`, ...) become small `sh` scripts in `.prism/shims/`, written
 before the sandbox is made (so they are read-only to pi) and put first on pi's `PATH`. A shim
 refuses a denied argument prefix with a plain message naming the rule and exits 126; any other use
 runs the real program. Rules with wildcards or pipes (`curl * | sh*`) and other tools' rules
@@ -464,8 +464,8 @@ the task up when the model is the floor.
 agent runs through retries), the official thinking sampling (temperature 1.0, top_p 0.95, top_k 20,
 min_p 0), a large `max_tokens` because thinking counts toward it, one request at a time on the server
 (`-np 1`, so its prompt cache stays warm), a stable prompt prefix, and a nudge to start editing early
-(`floor_first_edit_calls`). The commented block in the `harness.toml` template has all of these.
-`pi` is looked up on PATH; `$HARNESS_PI_BIN` overrides it (tests use a fake).
+(`floor_first_edit_calls`). The commented block in the `prism.toml` template has all of these.
+`pi` is looked up on PATH; `$PRISM_PI_BIN` overrides it (tests use a fake).
 
 ## Guard
 `[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not
@@ -495,34 +495,34 @@ user lines written to its stdin mid-turn are taken at the next step boundary and
 turn (verified 2026-12-05: one `result` covered both). Each `result` writes one dispatch record and
 the transcript is appended per session id. `interrupt()` kills the process and restarts it with
 `--resume <session_id>`. Backends with `live_input == false` get a core fallback: mid-turn messages
-are queued and delivered, joined, as the next turn (with resume when supported). `harness chat` is
+are queued and delivered, joined, as the next turn (with resume when supported). `prism chat` is
 the line-mode REPL over this; the TUI will use the same handle.
 
 ## Remote development
-`harness session serve <id>` is a long-lived holder that owns one live backend session
-(`SessionHandle`) and talks only through files under `.harness/runs/live/<id>/`: `inbox.jsonl`
+`prism session serve <id>` is a long-lived holder that owns one live backend session
+(`SessionHandle`) and talks only through files under `.prism/runs/live/<id>/`: `inbox.jsonl`
 (user messages, tailed by byte offset), `events.jsonl` (`{"seq","event"}` per normalized event),
 `state.json` (pid, status, heartbeat) and `control` (`interrupt`, `stop`). `session start` launches it
 detached (tmux or `setsid nohup` on Unix, a detached process group on Windows), so it outlives the
-starter; `session list|attach|stop` and `chat --detached` use the same files. `harness remote ...`
-runs on another host, of any OS, through one entry point: the client runs `ssh HOST harness rpc` and
+starter; `session list|attach|stop` and `chat --detached` use the same files. `prism remote ...`
+runs on another host, of any OS, through one entry point: the client runs `ssh HOST prism rpc` and
 talks newline-delimited JSON-RPC 2.0 on its stdin and stdout (`hello`, `init`, `status`, `sessions`,
 `session.*`, `run`, `logs`, `context`; typed errors; a protocol version). Everything is
 passed as JSON, never as shell text, so the host's shell (sh, cmd, PowerShell) does not matter, and
 no `tmux`, `uname` or POSIX quoting is needed there. The client finds the host binary on PATH, else at
-`~/.local/bin/harness` (Unix) or `%LOCALAPPDATA%\harness\harness.exe` (Windows), and remembers which
+`~/.local/bin/prism` (Unix) or `%LOCALAPPDATA%\prism\prism.exe` (Windows), and remembers which
 (and the host's OS) after the first `hello`. It uses the system `ssh` (BatchMode, `~/.ssh/config`, no
-passwords, nothing copied except the harness binary on a confirmed `remote install`) and reattaches
+passwords, nothing copied except the prism binary on a confirmed `remote install`) and reattaches
 by sequence number after a dropped connection. The dashboard's remote cards are the host's own
 `status` summary; an unreachable host is `needs_you` / `connection_lost`. Wire types, typed errors
-and per-OS path logic: `harness-core/src/rpc.rs`; session files: `harness-core/src/detached.rs`;
-server: `crates/harness/src/rpc.rs`; client: `crates/harness/src/remote.rs`. Details and the
+and per-OS path logic: `prism-core/src/rpc.rs`; session files: `prism-core/src/detached.rs`;
+server: `crates/prism/src/rpc.rs`; client: `crates/prism/src/remote.rs`. Details and the
 method reference: `docs/REMOTE.md`.
 
 ## Memory
 Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
-`harness remember "<fact>"` appends `- <fact>` to `.harness/memory.md`; `harness memory` prints it;
-`harness forget <n>` removes line n; `/remember <fact>` in `harness chat` does the same without
+`prism remember "<fact>"` appends `- <fact>` to `.prism/memory.md`; `prism memory` prints it;
+`prism forget <n>` removes line n; `/remember <fact>` in `prism chat` does the same without
 sending it to the model. Memory is a context item (`memory`): inline as `<memory>...</memory>` when
 it is at most `[context] inline_max_chars`, else loaded on demand. It is read when a session or turn
 starts.
@@ -530,7 +530,7 @@ starts.
 ## System prompt (pi-derived default, `prompts/system.md`)
 Templated with `{{tools}}`, `{{context}}`, `{{cwd}}`. Empty sections are dropped.
 ```
-You are a coding assistant running inside harness, a coding agent harness. Help users inspect files, run commands, and modify code.
+You are a coding assistant running inside prism, a coding agent prism. Help users inspect files, run commands, and modify code.
 
 <tools>
 {{tools}}
@@ -562,25 +562,25 @@ Items, each with a name and a one-line description:
 
 | Name | Source |
 |---|---|
-| `skill:<name>` | `.harness/skills/<name>/SKILL.md` (description from its frontmatter) |
+| `skill:<name>` | `.prism/skills/<name>/SKILL.md` (description from its frontmatter) |
 | `rules:AGENTS.md`, `rules:CLAUDE.md` | workspace root only |
-| `memory` | `.harness/memory.md` |
-| `design:<name>` | built-in guides and `.harness/design/<name>.md` (see Design guides) |
-| `mcp:<name>` | servers in `.harness/mcp.json` |
+| `memory` | `.prism/memory.md` |
+| `design:<name>` | built-in guides and `.prism/design/<name>.md` (see Design guides) |
+| `mcp:<name>` | servers in `.prism/mcp.json` |
 
 Inline exceptions: rules files and memory at most `[context] inline_max_chars` characters (default
 2000) stay in the prompt (`<project_context>`, `<memory>`); larger ones go into the manifest. The
-manifest is one line, "Load an item with `harness ctx load <name>` when the task needs it.", then one
+manifest is one line, "Load an item with `prism ctx load <name>` when the task needs it.", then one
 `- <name>: <description>` line per item. With no items the section is dropped.
 
-- `harness ctx list` prints the manifest. `harness ctx load <name>` prints the item's content, so the
-  agent loads it through Bash. The CLI adds `Bash(harness ctx load:*)` to the allow list and puts its own
-  directory first on `PATH` (as `plan` does) so `harness` resolves for the child.
-- Every load appends `{ts, session_id, item, bytes}` to `.harness/runs/context.jsonl`. `session_id` comes
-  from `HARNESS_SESSION`, which the Claude backend sets when a call resumes a session (empty on the first
+- `prism ctx list` prints the manifest. `prism ctx load <name>` prints the item's content, so the
+  agent loads it through Bash. The CLI adds `Bash(prism ctx load:*)` to the allow list and puts its own
+  directory first on `PATH` (as `plan` does) so `prism` resolves for the child.
+- Every load appends `{ts, session_id, item, bytes}` to `.prism/runs/context.jsonl`. `session_id` comes
+  from `PRISM_SESSION`, which the Claude backend sets when a call resumes a session (empty on the first
   turn of a new session). The advisor will read this log later.
 - **MCP servers** are attached only when enabled for the session. The user forces one with `/mcp:<name>`
-  in chat. The agent asks by running `harness ctx load mcp:<name>`; that prints "mcp:<name> will be
+  in chat. The agent asks by running `prism ctx load mcp:<name>`; that prints "mcp:<name> will be
   enabled; end your turn and you will be resumed with it." and writes `runs/mcp-requests/<name>.json`
   (name, session_id, ts). When the turn ends the core takes the requests that belong to the session (or
   were made before its id was known):
@@ -602,7 +602,7 @@ The default `run` role ends with `SIGNAL: done|changes_needed|blocked
 test, so an unattended run records what it assumed instead of stopping or guessing silently.
 
 ## Design guides
-Four built-in context items, embedded with `include_str!` from `harness-core/src/defaults/design/`:
+Four built-in context items, embedded with `include_str!` from `prism-core/src/defaults/design/`:
 - `design:ui`: the GUI rules (ids `UI-nn`): principles, tokens, layout, phone, components, status colours,
   typography, accessibility, wording, motion, light/dark.
 - `design:markdown`: rules for editing and showing markdown (ids `MD-nn`).
@@ -613,17 +613,17 @@ Four built-in context items, embedded with `include_str!` from `harness-core/src
   source key, plus conflicts with the UI guide and a review checklist). It adds to `design:ui`; where they
   differ the UI guide wins.
 
-`.harness/design/<name>.md` overrides the built-in guide of the same name (the workspace file wins) and a
+`.prism/design/<name>.md` overrides the built-in guide of the same name (the workspace file wins) and a
 new name adds an item. Rule ids are kept so findings can cite them. The guides drop only instructions
 that belong to a particular build pipeline; the rules themselves are unchanged.
 
 ## Subagents
-`.harness/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.
-The same files are the roles `harness run` and the council dispatch (their body becomes the user-message
+`.prism/agents/<name>.md` → `--agents '{"<name>": {"description", "prompt", "tools"?, "model"?}}'`.
+The same files are the roles `prism run` and the council dispatch (their body becomes the user-message
 preamble, and their `model`/`tools` override the defaults for that call).
 A file with `subagent: false` is a role only and is not offered.
 
-**On by default.** `harness init` writes two subagents (never overwriting): `worker` (model `sonnet`,
+**On by default.** `prism init` writes two subagents (never overwriting): `worker` (model `sonnet`,
 tools `Read,Edit,Write,Bash`: implement exactly the brief, smallest change, run the checks it names,
 reply in at most 10 lines) and `explorer` (model `haiku`, tools `Read,Bash`: find facts, read only,
 reply with `file:line` evidence in at most 10 lines). They have no SIGNAL line. Delete both files to run without subagents; then the `Agent` tool, `--agents` and the rules below
@@ -634,18 +634,18 @@ cost nothing.
 split larger work into independent pieces with self-contained briefs (goal, files, checks), keep the
 main context for planning, coordinating and checking, and trust a report only after verifying its key
 claims. Cost: 318 chars (about 80 tokens) of system prompt, 1048 -> 1405 chars with the two default
-subagents and the `Agent` tool line. An existing `.harness/prompts/system.md` is never rewritten by
+subagents and the `Agent` tool line. An existing `.prism/prompts/system.md` is never rewritten by
 `init`; copy the block in to get the rules.
 
 **Built-in types are excluded.** Claude Code offers its own subagent types (claude 2.1.333:
 `claude`, `Explore`, `general-purpose`, `Plan`, `statusline-setup`, `web-fetch`) next to `--agents`.
-The harness offers only the workspace's, so it adds `--disallowedTools "Agent(<type>)"` for every
+The prism offers only the workspace's, so it adds `--disallowedTools "Agent(<type>)"` for every
 built-in type it did not define. Verified on 2.1.333: with those six denied, a model asked to list
 its subagent types answered only `worker` (the stream-json `init` event still lists all of them, so
 it reports what exists, not what is allowed). The list is not hardcoded: once per CLI version the
-harness starts `claude -p` with no `--agents` (env `HARNESS_PROBE=builtin-agents`), reads the `agents`
+prism starts `claude -p` with no `--agents` (env `PRISM_PROBE=builtin-agents`), reads the `agents`
 array of the `init` event, which is sent before any model request, and stops the process (no cost).
-The result is cached in `<cache>/harness/builtin-agents.json` by version, next to the fingerprints.
+The result is cached in `<cache>/prism/builtin-agents.json` by version, next to the fingerprints.
 A workspace agent with a built-in's name replaces it and is not denied. If the probe fails, nothing is
 excluded and a warning is printed; the call goes ahead. Dependence on Claude Code: the `Agent(<type>)`
 rule syntax and the `agents` field of the init event.
@@ -654,11 +654,11 @@ rule syntax and the `agents` field of the init event.
 `runs/dispatches.jsonl` record: `ts, session_id, agent?, model, duration_ms,
 num_turns, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd,
 tool_counts{name:n}, backend, is_error, permission_denials, transcript`.
-`harness stats [--by model|agent|state|tool] [--since <date>]` aggregates them. Both UIs tail the
+`prism stats [--by model|agent|state|tool] [--since <date>]` aggregates them. Both UIs tail the
 file, so they show runs started from any front end or terminal.
 
 ## Council retrospective
-`harness retro [--since <date>]`: writes a short evidence file (stats table + paths of the
+`prism retro [--since <date>]`: writes a short evidence file (stats table + paths of the
 transcripts in range), dispatches each council member read-only (tools: Read, Bash) with its agent
 prompt and that file, then the chair merges their answers into `retros/<date>.md`: ranked proposals
 to cut tokens (prompt lines, tools), each with the measured evidence. Nothing is
@@ -668,17 +668,17 @@ applied automatically.
 Both show four views: **Dashboard** (every workspace and what needs you), **Chat** (streaming transcript, input, status: model, context tokens, session
 cost), **Runs** (live dispatch table, totals by model),
 **Settings** (MCP servers, subagents, skills, extensions, memory: list, add, remove).
-- TUI: `ratatui` + `crossterm`, `harness` with no subcommand (`crates/harness/src/tui/`). `tui::App` is the
+- TUI: `ratatui` + `crossterm`, `prism` with no subcommand (`crates/prism/src/tui/`). `tui::App` is the
   seam: `on_key`/`on_mouse` and background messages (session events, `events::watch`, `claude auth status`,
   context breakdown, advisor) go in over one channel, `draw` renders a frame; the terminal loop and the
   end-to-end tests (fake `claude`, `TestBackend`, SVG shots in `target/tui-shots/`) drive the same methods.
-  Setup removals come from `harness-core/src/edit.rs`. Edits to workspace
+  Setup removals come from `prism-core/src/edit.rs`. Edits to workspace
   `[ui] show_models` (default off) hides every model id in the TUI; Setup > Options flips it through
   `edit::set_show_models`.
   Edits to workspace
   files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
   Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
-- egui: `harness-gui`, separate crate so the TUI build never pulls in egui. It only renders: every
+- egui: `prism-gui`, separate crate so the TUI build never pulls in egui. It only renders: every
   action goes through core (`events`, `session`, `breakdown`,
   `reload`, `compaction::set_window`, `edit`). Background threads (session events, `events::watch`,
   sign-in, breakdown) send messages to the UI thread and request a repaint; no polling loop draws
@@ -687,7 +687,7 @@ cost), **Runs** (live dispatch table, totals by model),
   follow `design/egui.md` in `theme.rs`; tests find widgets by accessible name.
 
 - Both: **Runs** starts a run (the window's "Start a run" box; `n` in the terminal app) and answers
-  a stopped one (the needs-you card); **Settings > Check setup** is `harness doctor` in plain words
+  a stopped one (the needs-you card); **Settings > Check setup** is `prism doctor` in plain words
   with one action per problem (`checkup.rs`). The topic offer is a numbered card (`Topics::card`,
   `CardForm`). **Slash commands** are named `category:command` (`/topic:new`, `/memory:add`,
   `/run:start`, `/test:none`, ...) in `prompts/commands.md`; typing `/` opens a popup grouped by
@@ -696,9 +696,9 @@ cost), **Runs** (live dispatch table, totals by model),
   hint (aliases to be removed later); `/help` lists the groups. The phone layout is gone (desktop).
 
 ## Everything is external
-The owner's rule: every word a model sees comes from an editable file under `.harness/`, as in
+The owner's rule: every word a model sees comes from an editable file under `.prism/`, as in
 PRISM. The built-in defaults are embedded in the binary (`defaults/prompts/`), written once by
-`harness init` to `.harness/prompts/`, never overwritten, and read again at each use, so an edit is
+`prism init` to `.prism/prompts/`, never overwritten, and read again at each use, so an edit is
 live on the next call and `/reload` lists it as a change of `prompts`. The Rust code holds the
 structure (which template, which variables) and nothing a model reads.
 
@@ -709,11 +709,11 @@ Values are never scanned again. One trailing newline of a file is not part of th
 frontmatter holds settings the code reads; a file that lacks one keeps the default's. `messages.md` and
 `ui-check.md` are catalogues: one short line per key in the frontmatter.
 
-**Byte-identical.** The defaults render exactly what the harness always sent. Golden files under
-`crates/harness/tests/golden/` and `crates/harness-core/tests/golden/` (captured before the move;
+**Byte-identical.** The defaults render exactly what the prism always sent. Golden files under
+`crates/prism/tests/golden/` and `crates/prism-core/tests/golden/` (captured before the move;
 `GOLDEN_UPDATE=1 cargo test` rewrites them) hold the retro, the context manifest, the canary protocol, the probes and the UI check's findings.
 
-**The files** (`.harness/prompts/`):
+**The files** (`.prism/prompts/`):
 
 | File | What it controls |
 |---|---|
@@ -726,16 +726,16 @@ frontmatter holds settings the code reads; a file that lacks one keeps the defau
 | `probe.md` | the fingerprint and built-in-agents probe: the system prompt (body) and the one message (`prompt:`) |
 | `scaffold-agent.md`, `scaffold-skill.md` | the body of `agent new` and `skill new` stubs |
 | `messages.md` | one line each: manifest lines and descriptions, `ctx load` results, the tool lines of the system prompt, compaction notes ( rate limit), feedback lines (agent reported, step failed), retry reasons, hook denials |
-| `ui-check.md` | the sentence of each `harness ui-check` finding |
+| `ui-check.md` | the sentence of each `prism ui-check` finding |
 | `canary/system.md` | the canary's system prompt; frontmatter `greeting`, `banned`, `ack` are what the checks look for |
 | `canary/intro.md`, `question.md`, `filler.md`, `hard-intro.md`, `rules.md`, `read-task.md`, `distractors.md` | the other canary messages (one distractor note per line) |
 
-Design guides and cards are written to `.harness/design/` by `harness init` too.
+Design guides and cards are written to `.prism/design/` by `prism init` too.
 
 **What stays in Rust** (structure, not wording): the XML wrappers `<context name=...>`, `<memory>`,
 `<project_context>`, `<file path=...>`; error messages for the person who ran a command (`bail!`); the
 event-record data; progress lines printed to the terminal; UI labels
-in the two front ends. The guard test `crates/harness-core/tests/hardcoded_prompts.rs` scans
+in the two front ends. The guard test `crates/prism-core/tests/hardcoded_prompts.rs` scans
 `crates/*/src/**/*.rs` outside test code for string literals that look like prose (more than six
 words, capital, sentence punctuation) or start `You `, `Reply`, `Owner feedback`, and fails with
 `file:line`. `tests/prose-allowlist.txt` lists the exceptions, with the reason; a stale line fails too.
@@ -753,13 +753,13 @@ current thread (`@we discussed the retry limit`), the agent searches the other t
 channels in a chat tool: related but separate context. Topics belong to one chat only; a new chat
 starts with none (a topic of another chat is reachable only by `/import-topic` or `search = "all"`).
 
-**Files.** `.harness/chats/<chat>/index.json`: the threads, each with its backend session id, label,
+**Files.** `.prism/chats/<chat>/index.json`: the threads, each with its backend session id, label,
 files touched, the user's recent messages, last used, approximate context tokens and a cache-warm
-estimate. `.harness/chats/<chat>/topics/<thread>.md`: label, files touched, then the turns as text
+estimate. `.prism/chats/<chat>/topics/<thread>.md`: label, files touched, then the turns as text
 (`## user`, `## assistant`; no tool calls or results), updated as the thread runs. No model writes
-either. The folder is gitignored (`chats/`). It sits under `.harness/`, so the agent can read it and
-never write it: Claude's edit tools are denied on `.harness/chats/**` (`GUARDED`), and pi and
-commands run in the sandbox with `.harness/` read-only (tested with bubblewrap).
+either. The folder is gitignored (`chats/`). It sits under `.prism/`, so the agent can read it and
+never write it: Claude's edit tools are denied on `.prism/chats/**` (`GUARDED`), and pi and
+commands run in the sandbox with `.prism/` read-only (tested with bubblewrap).
 
 **Chats are walled off from each other; topics inside a chat are not.** A chat is named by its
 first topic ("let's research TVs"). Every topic of a chat is searchable by default. A new chat
@@ -770,13 +770,13 @@ by the sandbox when a session starts (Claude's `sandbox.filesystem.denyRead`, a 
 seatbelt deny on macOS; the same mechanism as the blind folders) and its Read tool is denied by
 rule. An import hides that chat's files one by one except the imported topic's, and restarts the
 session (resuming) so the new view applies. If `[sandbox]` is off the wall only stops the Read tool,
-and `harness chat` says so. Not verified here: the macOS seatbelt path (untested on a Mac).
+and `prism chat` says so. Not verified here: the macOS seatbelt path (untested on a Mac).
 
 **Access, not pasting.** The agent gets no topic text up front. One line of `prompts/topic-access.md`
 lists the chat's other topics as `label = file` (names and paths only) and says to grep them when
 the user refers to something not in this conversation. The line rides with a thread's first
 message, with a message that has an `@word` (such a message never triggers routing: it stays put
-and the agent searches), and with the next message after an import. The harness does not parse
+and the agent searches), and with the next message after an import. The prism does not parse
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
 pasting a log cost 4-7 times its path.) Plain chat turns have the read-only tools by default (`[modes] ask_tools = ["Read", "Grep",
 "Glob"]`, owner's decision 2026-12-07): the agent can search the workspace and this chat's topic
@@ -830,8 +830,8 @@ an existing one, or a new one.
   old topic-surgery commands (`/rename-topic`, `/move-topic`, ...) answer with one plain line; the
   edits below replace them.
 - *Edits* (owner, 2026-12-07: topics as a tree in the sidebar, right-click menus, message
-  selection; `harness-core/src/topic_edit.rs`). A backend session cannot be edited, so every edit
-  works on the harness's own files. A message is one turn (what the person wrote and its answer).
+  selection; `prism-core/src/topic_edit.rs`). A backend session cannot be edited, so every edit
+  works on the prism's own files. A message is one turn (what the person wrote and its answer).
   Moving messages leaves a one-line note in the source file ("3 messages moved to Chat / Topic";
   delete: "3 messages deleted", the text gone from the file) and appends them to the target after
   a "moved here from" note. The target topic gets `moved_in`, so the access line names its own
@@ -854,7 +854,7 @@ an existing one, or a new one.
 - *Selector:* `/topic` shows Auto first (the router decides, the default) and then every topic with
   its brief; `/topic N` sends every message against topic N until `/topic auto`. Every message shows
   `[topic: ...]` (with `, chosen` when pinned). `Topics::selector()` and `Topics::pin()` are the API a
-  front end draws from; the line-mode chat (`harness chat`), the terminal app (Ctrl+O cycles Auto and the topics; the
+  front end draws from; the line-mode chat (`prism chat`), the terminal app (Ctrl+O cycles Auto and the topics; the
   message line shows `Topic: Auto (X)`; Enter on an empty line answers an offer) and the desktop
   window (a Topic dropdown above the message box and buttons for the offer) all use them.
 - *Briefs:* each topic has a label and a 1-3 line brief of what it is about overall (index and file
@@ -862,13 +862,13 @@ an existing one, or a new one.
   written again after `brief_every` (5) new messages. Shown by `/topics` and the selector.
 - Off (`enabled = false`): none of this runs, nothing is written, and `/topics` is an ordinary message.
 
-**Code.** `harness-core/src/topics.rs` (index, files, detector, judge, cost, the `Topics` state
-machine that takes lines and returns what to print and do), glue in `harness/src/commands.rs`
-(plain `harness chat`; the TUI and the egui front end do not use it yet). Words: `topic_*` in
+**Code.** `prism-core/src/topics.rs` (index, files, detector, judge, cost, the `Topics` state
+machine that takes lines and returns what to print and do), glue in `prism/src/commands.rs`
+(plain `prism chat`; the TUI and the egui front end do not use it yet). Words: `topic_*` in
 `prompts/messages.md`, `topic-access.md`, `topic-judge.md`, `topic-label.md`.
 
 **Benchmark (before any merge; blind, arms fixed in advance).**
-*Stage 0, free:* replay existing transcripts (`.harness/runs/transcripts`) through the detector with
+*Stage 0, free:* replay existing transcripts (`.prism/runs/transcripts`) through the detector with
 no model: how often it fires, at what context size, with what idle gap and path overlap. If it
 rarely fires above `offer_tokens`, stop.
 *Stage 1:* replay multi-topic sessions (topic A, then B, then C where C needs a fact stated only in
@@ -884,14 +884,14 @@ Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), w
 from a brief, project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`).
 
 ## Extensions (embedded JavaScript)
-Goal: like pi's TypeScript extensions, an agent can extend the harness by dropping a file in the
+Goal: like pi's TypeScript extensions, an agent can extend the prism by dropping a file in the
 workspace, with no runtime to install. Engine: **QuickJS via `rquickjs`** (C source vendored and
 compiled into the binary, no system dependency at run time). JavaScript because models write it most
 fluently and it is closest to pi's extensions. TypeScript type-stripping may come later if it proves
 worth its weight.
 
-Files: `.harness/extensions/*.js` (workspace only, loaded in name order, reloaded by `/reload` or
-`harness ext reload`). Each file is an ES module whose default export receives the API:
+Files: `.prism/extensions/*.js` (workspace only, loaded in name order, reloaded by `/reload` or
+`prism ext reload`). Each file is an ES module whose default export receives the API:
 ```js
 export default function (h) {
   h.tool({ name, description, schema, run: (args, ctx) => result });   // tool the model can call
@@ -904,24 +904,24 @@ export default function (h) {
 }
 ```
 Host API (`h.*` and `ctx.*`), deliberately small: `read(path)`, `write(path, text)`, `exec(cmd, args,
-{timeout})` → `{code, stdout, stderr}` (no shell, timeout in ms), `log(msg)`, `config` (harness.toml
+{timeout})` → `{code, stdout, stderr}` (no shell, timeout in ms), `log(msg)`, `config` (prism.toml
 as an object), `workspace` (root path). Paths are confined to the workspace root. Each hook call has
-a 2 s CPU limit and the runtime a 64 MiB memory limit. Implemented in `harness-core/src/ext/`;
+a 2 s CPU limit and the runtime a 64 MiB memory limit. Implemented in `prism-core/src/ext/`;
 the exact contracts (MCP, PreToolUse hook, limits) are in `docs/EXTENSIONS.md`.
 
 How each hook reaches Claude:
-- **Tools:** the harness binary is also an MCP stdio server (`harness mcp-serve`) exposing every
+- **Tools:** the prism binary is also an MCP stdio server (`prism mcp-serve`) exposing every
   extension tool. It is added to the call's MCP config automatically when any extension defines a
-  tool, so extension tools appear as `mcp__harness__<name>`.
+  tool, so extension tools appear as `mcp__prism__<name>`.
 - **pre_tool:** passed as Claude Code hooks through `--settings '{"hooks":{"PreToolUse":[...]}}'`
-  whose command is `harness hook pre_tool`; it runs the extensions and answers allow/deny.
+  whose command is `prism hook pre_tool`; it runs the extensions and answers allow/deny.
   `--setting-sources ""` still applies, so no user hooks load.
 - **before_turn / event / after_turn / transition / step / command / status:** run in-process.
 
-`harness ext new <name>` writes a commented starter file that uses every hook once.
-`harness ext list` shows each extension and what it registered; a failing extension is
+`prism ext new <name>` writes a commented starter file that uses every hook once.
+`prism ext list` shows each extension and what it registered; a failing extension is
 reported and skipped, never fatal, except that a failing extension makes the `pre_tool` guard deny
-every tool call (see Trust boundary). An extension loads only after `harness ext trust`.
+every tool call (see Trust boundary). An extension loads only after `prism ext trust`.
 
 ## Permissions: open by default, a short deny list
 
@@ -931,14 +931,14 @@ may run any command, chains, redirects, heredocs and `cd` included (`Bash(*)`), 
 `[permissions] deny` lists. The permission mode stays `acceptEdits`; `bypassPermissions` is never
 used. Calls with no role keep the narrow set: the user's `allow` list plus each
 role's own commands. (The old `[permissions] policy = "narrow"` switch is removed; a `policy` line
-in `harness.toml` is ignored.)
+in `prism.toml` is ignored.)
 
-A role's own commands live in its agent file: `allow: harness design, harness ui-check, project,
+A role's own commands live in its agent file: `allow: prism design, prism ui-check, project,
 open` (comma separated; `open` asks for `Bash(*)`; `project` expands to the project's own
 build, test and run commands, found from `[checks]`, `package.json`, `pyproject.toml`, `go.mod`,
-`Makefile` and `Cargo.toml`, never a fixed list). Every call also gets the harness's read-only
+`Makefile` and `Cargo.toml`, never a fixed list). Every call also gets the prism's read-only
 commands (`ctx load|list`, `--help`). A file without `allow:` gets the shipped
-profile of the same name; an empty `allow:` gets none. `harness tools [role]` prints the
+profile of the same name; an empty `allow:` gets none. `prism tools [role]` prints the
 effective `tools`, `allow` and `deny` lines without starting anything.
 
 A user's narrow `allow` list never cancels `Bash(*)` (rules only add). Only a deny does,
@@ -953,11 +953,11 @@ and the deny list beats every allow. The default deny list, each item with its r
 | `cat .env`, `Read(./.env*)`, `Read(~/.ssh/**)`, `Read(~/.aws/**)` | obvious secret files |
 
 Writes outside the workspace are not a rule but code: with `Bash(*)` Claude Code's own path
-check no longer applies, so the pre-tool hook (`harness hook pre_tool`, installed for every
+check no longer applies, so the pre-tool hook (`prism hook pre_tool`, installed for every
 call) runs `writeguard` on each Bash command and refuses redirects, `tee`, `rm`,
 `mkdir`, `touch` and the target of `cp`/`mv`/`ln` that resolve outside the workspace. It reads
 command text, so a path built from a variable is not resolved: it guards against mistakes, not
-a hostile agent. The harness's own gates are unchanged and independent of the permissions: the
+a hostile agent. The prism's own gates are unchanged and independent of the permissions: the
 frozen-test hashes, the gate files, the runaway guard and the budget limit.
 
 ### Sandbox: what makes the open permissions safe
@@ -970,19 +970,19 @@ leave), `sandbox.filesystem.allowWrite|denyWrite` (absolute or `~/` paths; deny 
 `sandbox.network.allowedDomains` (an unlisted domain is refused with no prompt, headless too) and
 `sandbox.network.allowAllUnixSockets`.
 
-Writes: the workspace, `.harness/tmp` and `[sandbox] allow_write` (tool caches; `deny_write`
+Writes: the workspace, `.prism/tmp` and `[sandbox] allow_write` (tool caches; `deny_write`
 keeps `~/.cargo/bin` read-only). Network: the registries of the project's own tooling (npm, crates,
-PyPI, Go, found from its files) plus `allow_network`. Every owned call and every gate gets its own temp folder `<workspace>/.harness/tmp/<call-id>/`
+PyPI, Go, found from its files) plus `allow_network`. Every owned call and every gate gets its own temp folder `<workspace>/.prism/tmp/<call-id>/`
 (or under `[temp] dir`; never the system's temp, which is RAM on many hosts), with `TMPDIR` (and
 `TEMP`, `TMP` on Windows) pointing at it, and the base folder has its own `.gitignore`. The folder
-holds a `.harness-call` marker with the owner's pid and is removed when the call ends (a drop guard;
+holds a `.prism-call` marker with the owner's pid and is removed when the call ends (a drop guard;
 on Ctrl+C or a termination signal the stop handler removes it). A unix socket path holds at most 107
 bytes and Claude's sandbox binds sockets under `TMPDIR`, so when that path is longer than 40 bytes
-(deep run folders) `TMPDIR` is a short link to it in `~/.harness-t` (on disk), or `$XDG_RUNTIME_DIR`
+(deep run folders) `TMPDIR` is a short link to it in `~/.prism-t` (on disk), or `$XDG_RUNTIME_DIR`
 only when that cannot be made; otherwise the sandbox failed to start and the CLI went on without it.
-At startup the harness removes marked folders (and links) whose owner is gone and that are older than
-`[temp] max_age_hours` (24); `harness clean [--dry-run] [--all-workspaces]` removes them at once, only
-by marker and never anything else; `harness doctor` warns when the system temp is tmpfs and holds more
+At startup the prism removes marked folders (and links) whose owner is gone and that are older than
+`[temp] max_age_hours` (24); `prism clean [--dry-run] [--all-workspaces]` removes them at once, only
+by marker and never anything else; `prism doctor` warns when the system temp is tmpfs and holds more
 than `[temp] warn_mb` (5120) or 10% of RAM.
 `fail_if_unavailable` defaults to true (not on native Windows) and is always sent as true where the
 probe found the sandbox usable, so a failed start refuses commands instead of running them free.
@@ -990,18 +990,18 @@ probe found the sandbox usable, so a failed start refuses commands instead of ru
 Availability is probed once per process (`sandbox::detect`): not on native Windows, not without
 bwrap and socat, not when the system blocks bwrap. Where the system forbids the nested user
 namespace Claude's socket filter needs (Ubuntu's AppArmor), every command fails with an
-`apply-seccomp` error, so the harness sets `allowAllUnixSockets`; files and network stay isolated.
-`harness doctor` says which case applies; while there is no working
+`apply-seccomp` error, so the prism sets `allowAllUnixSockets`; files and network stay isolated.
+`prism doctor` says which case applies; while there is no working
 sandbox, both front ends show a "No sandbox" chip. Settings has a Safety group for the sandbox
 (`sandbox` over `settings.set`, so remote works too).
 
-Gate commands (the harness's own `sh -c` checks, precheck and ui check in `flow::run_check`) run
+Gate commands (the prism's own `sh -c` checks, precheck and ui check in `flow::run_check`) run
 inside the same kind of sandbox, so agent-written tests cannot write outside the project or reach
 the network with the owner's rights. `[sandbox] gates = true` (default; only while `enabled`) turns
 it on, `false` opts out; `gates_network = false` (default) means no network at all for gates:
 loopback works (a dev server and its e2e test can talk), but there is no per-domain filter, since
-that needs Claude's proxy, which the harness does not run. Rules: the same as the agent's (writes
-only in the workspace, `.harness/tmp` and `allow_write`; `deny_write` stays read-only). Linux and
+that needs Claude's proxy, which the prism does not run. Rules: the same as the agent's (writes
+only in the workspace, `.prism/tmp` and `allow_write`; `deny_write` stays read-only). Linux and
 WSL2: `bwrap --ro-bind / /` with `--bind` for the writable folders, `--unshare-user --unshare-pid
 --unshare-ipc --unshare-net --new-session --die-with-parent` (`sandbox::bwrap_args`, pure, unit
 tested); gates need only bwrap, not socat, and not the nested user namespace Claude's socket
@@ -1010,34 +1010,34 @@ filter needs, so Ubuntu's AppArmor restriction does not stop them (verified on t
 with a warning). macOS: `sandbox-exec -p` with a generated profile (`sandbox::seatbelt_profile`:
 deny file writes, allow the same folders, deny network except loopback). The macOS path is
 **untested**: it was written without a Mac, only the profile text is unit tested, and only macOS CI
-can exercise it. Native Windows has no sandbox: gates run bare, `harness doctor` prints a red
+can exercise it. Native Windows has no sandbox: gates run bare, `prism doctor` prints a red
 "WARNING: gates run without a sandbox", the check log starts with the same line and each check
 record carries `sandbox: "none"` and `sandbox_warning`; `fail_if_unavailable`
-refuses to run the check instead. Environment: the gate gets the harness's own environment (the
+refuses to run the check instead. Environment: the gate gets the prism's own environment (the
 same PATH and HOME as the agent's shell) with `TMPDIR` (and `TEMP`/`TMP` on Windows) set to
-`.harness/tmp` as for the agent, and `HARNESS_*`, `CLAUDE_*` and `CLAUDECODE` removed.
+`.prism/tmp` as for the agent, and `PRISM_*`, `CLAUDE_*` and `CLAUDECODE` removed.
 
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
-and permit it. Those files are: `harness.toml` (checks, allow list, permission mode),
+and permit it. Those files are: `prism.toml` (checks, allow list, permission mode),
 `agents/`, `prompts/`, `extensions/` and `mcp.json`. What holds, whatever the agent tries:
 1. **Snapshot per run.** `Setup::load` hashes the gate files when a run (or any command) starts.
-   Before every dispatch, every precheck and check, `harness run` compares them with the snapshot. A change blocks the run with
+   Before every dispatch, every precheck and check, `prism run` compares them with the snapshot. A change blocks the run with
    "gate files changed during the run: <files>"; nothing that the agent changed is ever used as a
    verdict. This holds when the agent writes through Bash.
-2. **No Edit or Write on `.harness/`.** Every call passes `--disallowedTools Edit(.harness/**)
-   Write(.harness/**)`, so the built-in edit tools cannot touch the folder at all . Bash is not blocked (it is how the agent builds and tests); item 1
+2. **No Edit or Write on `.prism/`.** Every call passes `--disallowedTools Edit(.prism/**)
+   Write(.prism/**)`, so the built-in edit tools cannot touch the folder at all . Bash is not blocked (it is how the agent builds and tests); item 1
    covers it.
 3. **Extensions are trusted code.** A `.js` extension runs with the user's rights: `exec` starts any
    program and is not confined to the workspace (only `read` and `write` are), and its tools are
    allowed without a prompt. So an extension loads only when its sha-256 is in the user's trust store
-   (`$XDG_DATA_HOME/harness/trust/`, outside the workspace, one file per workspace), written by
-   `harness ext trust` after the user has read the files. A new or changed file is reported as "not
-   trusted" and does not load, so an agent-written extension never runs and `mcp__harness` is not
+   (`$XDG_DATA_HOME/prism/trust/`, outside the workspace, one file per workspace), written by
+   `prism ext trust` after the user has read the files. A new or changed file is reported as "not
+   trusted" and does not load, so an agent-written extension never runs and `mcp__prism` is not
    added to the allow list for it.
 4. **The checks that judge are also the ones the agent may run.** The allow list gains only the exact
    check and precheck commands of the current state, never a wildcard.
-5. **The guard fails closed.** `harness hook pre_tool` denies on any error (unreadable input, no
+5. **The guard fails closed.** `prism hook pre_tool` denies on any error (unreadable input, no
    workspace, an extension that failed to load, a handler that threw or timed out). Claude Code reads
    a hook that exits non-zero without a decision as "allow", so the hook always exits 0 with the
    decision. One hook call may run at most 30 s of wall-clock time, `exec` waits included.
@@ -1047,7 +1047,7 @@ between two checks.
 
 ## Run (the thin path)
 
-Only what has measured evidence is kept. `harness run "<words>"` sends the user's words to one
+Only what has measured evidence is kept. `prism run "<words>"` sends the user's words to one
 session, unchanged. A model never rewrites the request: no brief, no classifier, no plan. The
 orchestrator is a state machine; it reads only the check's exit code, the frozen-test hashes and the
 agent's `SIGNAL:` line. A run starts on `[route] small` at low effort. `--continue` with words
@@ -1061,7 +1061,7 @@ fix already passed. So the check has a kind, found from the files with no model:
 -> `npx playwright test` (e2e); `Cargo.toml` -> `cargo test`; a `package.json` test script ->
 `npm test`; `pytest.ini`/`conftest.py`/`tox.ini`/pytest in `pyproject.toml` -> `pytest`; `go.mod` ->
 `go test ./...`; a Makefile `test:`, `check:` or `sim:` target -> `make <target>` (all `run`).
-`harness init` saves it as `[check] cmd` and `kind` and says so in plain words; with nothing found
+`prism init` saves it as `[check] cmd` and `kind` and says so in plain words; with nothing found
 it asks once (Check setup or `[check] cmd`). The run agent's line follows the kind
 (`prompts/check-run.md`: run it once at the end and stop when it passes; `check-e2e.md`: cover the
 request with an end-to-end test). One request may say otherwise with a leading `/test:run "<cmd>"`,
@@ -1081,7 +1081,7 @@ later is justified only by the blind benchmark at the end of this section.
   `SIGNAL:` note as the ruled-out line).
 - Strike 2 on the same size: the run stops, the work tree stays, and the run is "needs you" (red in
   the TUI and egui dashboards; a terminal message; `needs_you` in
-  `.harness/runs/run-state.json`). It shows the check command, the last 15 lines of its output, what
+  `.prism/runs/run-state.json`). It shows the check command, the last 15 lines of its output, what
   the agent said it tried (the structured `SIGNAL:` note, no prose parsing), and ranked options with a
   one-line reason and rough cost, default first:
   1. Add the missing fact: the user types one line, it is appended to the rules file (`AGENTS.md` or
@@ -1094,7 +1094,7 @@ later is justified only by the blind benchmark at the end of this section.
   4. Stop here: nothing more runs; the tree is the user's.
 - Enter takes the default: `add-fact`, or `[escalate] default = "add-fact" | "size-up" | "stop"`.
   The default is listed first.
-- `harness run --continue` answers a stopped run: on a terminal it asks (Enter, a letter or a number);
+- `prism run --continue` answers a stopped run: on a terminal it asks (Enter, a letter or a number);
   `--option add-fact|size-up|split|stop` with `--text "..."` answers from a script, and `--size up`
   is the explicit size-up. A budget stop, a usage limit or a guard stop are unchanged.
 - Headless (`--headless`, or no terminal): stop with **exit code 3** and the options in the
@@ -1126,11 +1126,11 @@ Everything below is in the tag `preflight-full-2026-12-06` (`git show preflight-
 
 | Removed | What would justify it |
 |---|---|
-| `harness ready` (facts, check, check-shown-red, `--ask`) | an experiment where runs with `ready` beat runs without it on the same tasks, with the spec in the repo (earlier: no gain once the spec was there) |
-| `harness debrief` | learned one-line rules that change a later run's result (automatic debrief: 1/6 vs 6/6 for a person's line, so only a person-written line is worth testing) |
-| `harness new` wizard and `prompts/flows/*` | the templated prompt passing more than the plain words at equal cost (earlier: templates cost 16-25% more, no gain) |
-| `route` rules (medium for no check/spec or testbench authoring, large for the pre-run audit, `[route] private`) and `harness route` | a paired run per rule showing the bigger model wins enough to pay for itself |
-| `harness tb-gate` (two-sided testbench gate, `gate2` before) | an end-to-end run showing the gate catches a bad testbench that blind authoring alone misses |
+| `prism ready` (facts, check, check-shown-red, `--ask`) | an experiment where runs with `ready` beat runs without it on the same tasks, with the spec in the repo (earlier: no gain once the spec was there) |
+| `prism debrief` | learned one-line rules that change a later run's result (automatic debrief: 1/6 vs 6/6 for a person's line, so only a person-written line is worth testing) |
+| `prism new` wizard and `prompts/flows/*` | the templated prompt passing more than the plain words at equal cost (earlier: templates cost 16-25% more, no gain) |
+| `route` rules (medium for no check/spec or testbench authoring, large for the pre-run audit, `[route] private`) and `prism route` | a paired run per rule showing the bigger model wins enough to pay for itself |
+| `prism tb-gate` (two-sided testbench gate, `gate2` before) | an end-to-end run showing the gate catches a bad testbench that blind authoring alone misses |
 | escalation rework (`--large`, `--audit`, routing facts) | a ladder comparison on checked tasks against the plain small-then-medium step-up |
 
 Old config keys (`[ready]`, `[route] private`) are ignored with one warning line; `blind` now lives in

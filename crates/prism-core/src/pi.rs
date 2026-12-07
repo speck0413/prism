@@ -1,0 +1,455 @@
+//! The `pi` agent as a backend: `pi --mode json` run headless in the task's workspace, inside the
+//! gate sandbox (pi has no Claude Code hooks, so the sandbox is what keeps its writes in the
+//! workspace). The only module that knows pi's flags and its JSON event stream; what comes out is
+//! the same normalized [`Event`]s the Claude backend produces, so the flow does not care which one
+//! ran.
+
+use crate::backend::{Backend, Capabilities, Probe, Runtime, TurnHandle, TurnRequest};
+use crate::config::{ModelEntry, SandboxConfig};
+use crate::engine::{self, Price, ProcessSpec};
+use crate::sandbox::AgentSandbox;
+use crate::stream::{Done, Event, Usage};
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::process::Command;
+use std::time::Instant;
+
+/// Environment variable that overrides the `pi` binary (tests point it at a fake).
+pub const BIN_ENV: &str = "PRISM_PI_BIN";
+
+/// The provider name the prism gives the server of a `base_url` entry in pi's own configuration.
+const PROVIDER: &str = "prism";
+
+/// The `pi` binary to run: `$PRISM_PI_BIN` or `pi` on PATH.
+pub fn binary() -> String {
+    std::env::var(BIN_ENV).unwrap_or_else(|_| "pi".to_string())
+}
+
+/// `[models.<name>] backend = "pi"`.
+pub struct PiCli {
+    name: String,
+    binary: String,
+    entry: ModelEntry,
+    sandbox: SandboxConfig,
+}
+
+impl PiCli {
+    pub fn new(name: &str, entry: &ModelEntry, sandbox: &SandboxConfig) -> Self {
+        Self {
+            name: name.to_string(),
+            binary: binary(),
+            entry: entry.clone(),
+            sandbox: sandbox.clone(),
+        }
+    }
+
+    /// pi's own tool names for the tools the call is given; unknown ones are left out.
+    fn tools(spec_tools: &[String]) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for t in spec_tools {
+            let name = match t.as_str() {
+                "Read" => "read",
+                "Edit" | "MultiEdit" => "edit",
+                "Write" => "write",
+                "Bash" => "bash",
+                "Grep" => "grep",
+                "Glob" => "find",
+                _ => continue,
+            };
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// The arguments of `pi` (the prompt is sent on stdin).
+    fn args(&self, spec: &crate::backend::CallSpec) -> Vec<String> {
+        let s = |v: &str| v.to_string();
+        let mut a = vec![
+            s("--mode"),
+            s("json"),
+            s("--no-session"),
+            s("--offline"),
+            s("--no-context-files"),
+            s("--no-extensions"),
+            s("--no-skills"),
+            s("--no-mcp"),
+            s("--no-prompt-templates"),
+            s("--no-themes"),
+            s("--provider"),
+            if self.entry.base_url.is_empty() {
+                self.entry.provider.clone()
+            } else {
+                s(PROVIDER)
+            },
+            s("--model"),
+            spec.model.clone(),
+        ];
+        if !self.entry.thinking.is_empty() {
+            a.extend([s("--thinking"), self.entry.thinking.clone()]);
+        }
+        a.extend([s("--system-prompt"), spec.system_prompt.clone()]);
+        let tools = Self::tools(&spec.tools);
+        if tools.is_empty() {
+            a.push(s("--no-tools"));
+        } else {
+            a.extend([s("--tools"), tools.join(",")]);
+        }
+        a
+    }
+
+    /// pi's own configuration folder for a `base_url` entry: just the one provider, so nothing of
+    /// the user's own pi setup (extensions, other servers) reaches the call. Rewritten every call.
+    fn agent_dir(&self, spec: &crate::backend::CallSpec) -> Result<std::path::PathBuf> {
+        let dir = crate::sandbox::ensure_tmp(&spec.ws)
+            .join("pi")
+            .join(&self.name);
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let e = &self.entry;
+        let mut model = json!({
+            "id": spec.model,
+            "name": spec.model,
+            "reasoning": !matches!(e.thinking.as_str(), "" | "off"),
+            "input": ["text"],
+        });
+        if e.context_window > 0 {
+            model["contextWindow"] = e.context_window.into();
+        }
+        if e.max_tokens > 0 {
+            model["maxTokens"] = e.max_tokens.into();
+        }
+        if !e.sampling.is_empty() {
+            model["samplingParams"] = serde_json::to_value(&e.sampling)?;
+        }
+        if !e.thinking_format.is_empty() {
+            model["compat"] = json!({ "thinkingFormat": e.thinking_format });
+        }
+        let file = json!({"providers": {PROVIDER: {
+            "name": self.name,
+            "baseUrl": e.base_url,
+            "api": "openai-completions",
+            "apiKey": "none",
+            "models": [model],
+        }}});
+        let path = dir.join("models.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&file)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(dir)
+    }
+
+    fn version(&self) -> Option<String> {
+        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+impl Backend for PiCli {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            cost: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
+        let spec = &req.spec;
+        // The deny list of [permissions] reaches pi as commands that refuse (see `shim`), written
+        // before the sandbox is made so that the sandbox keeps them read-only.
+        let shims = crate::shim::install(&spec.ws, &spec.deny);
+        let sandbox =
+            AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide).map_err(|e| anyhow!(e))?;
+        let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
+        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        let tmp = call_tmp.env_path().display().to_string();
+        let mut env: Vec<(String, String)> = [
+            ("PI_OFFLINE", "1"),
+            ("PI_SKIP_VERSION_CHECK", "1"),
+            ("PI_TELEMETRY", "0"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+        env.push(("TMPDIR".into(), tmp));
+        if let Some(dir) = shims {
+            env.push(("PATH".into(), crate::shim::path_with(&dir)));
+        }
+        if !self.entry.base_url.is_empty() {
+            env.push((
+                "PI_CODING_AGENT_DIR".into(),
+                self.agent_dir(spec)?.display().to_string(),
+            ));
+        }
+        engine::spawn_turn(ProcessSpec {
+            stdin: Some(req.prompt.clone()),
+            ws: spec.ws.clone(),
+            backend: self.name.clone(),
+            binary,
+            argv,
+            env,
+            model: spec.model.clone(),
+            meta: spec.meta.clone(),
+            ext: spec.ext.clone(),
+            parse: parse_line,
+            guard: spec.guard.clone(),
+            window: None,
+            tmp: Some(call_tmp),
+            price: Some(Price {
+                input: self.entry.price_in,
+                output: self.entry.price_out,
+            }),
+        })
+    }
+
+    fn runtime(&self) -> Option<Runtime> {
+        Some(Runtime {
+            label: "pi".into(),
+            version: self.version()?,
+        })
+    }
+
+    fn probe(&self, _model: &str, _tools: &[String]) -> Probe {
+        Probe::Unsupported
+    }
+
+    fn transcript_parser(&self) -> Option<crate::backend::TranscriptParser> {
+        Some(parse_line)
+    }
+
+    fn doctor(&self, req: &TurnRequest) -> Vec<String> {
+        let mut args = self.args(&req.spec);
+        if let Some(i) = args.iter().position(|a| a == "--system-prompt") {
+            args[i + 1] = "<elided>".into();
+        }
+        vec![
+            format!(
+                "pi: {} ({})",
+                self.binary,
+                self.version().unwrap_or_else(|| "not runnable".into())
+            ),
+            format!("argv: {}", args.join(" ")),
+            "pi runs inside the gate sandbox; the files the prism keeps in .prism/ are read-only to it".into(),
+        ]
+    }
+}
+
+/// What the stream so far adds up to; one process, one reader thread, so one of these per call.
+#[derive(Default)]
+struct Acc {
+    session_id: String,
+    started: Option<Instant>,
+    turns: u64,
+    usage: Usage,
+    cost: f64,
+    last_text: String,
+    error: Option<String>,
+}
+
+thread_local! {
+    static ACC: RefCell<Acc> = RefCell::new(Acc::default());
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_string()
+}
+
+/// pi's tool names as the prism (and Claude) know them.
+fn tool_name(pi: &str) -> String {
+    match pi {
+        "read" => "Read",
+        "bash" => "Bash",
+        "edit" => "Edit",
+        "write" => "Write",
+        "grep" => "Grep",
+        "find" => "Glob",
+        "ls" => "LS",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// Parse one line of `pi --mode json`; unknown lines yield no events.
+pub fn parse_line(line: &str) -> Vec<Event> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    ACC.with(|acc| {
+        let mut acc = acc.borrow_mut();
+        match v["type"].as_str() {
+            Some("session") => {
+                *acc = Acc {
+                    session_id: str_of(&v["id"]),
+                    started: Some(Instant::now()),
+                    ..Acc::default()
+                };
+                vec![Event::Init {
+                    session_id: acc.session_id.clone(),
+                    model: String::new(),
+                    tools: Vec::new(),
+                    mcp_servers: Vec::new(),
+                }]
+            }
+            Some("message_end") if v["message"]["role"] == "assistant" => {
+                assistant(&v["message"], &mut acc)
+            }
+            Some("tool_execution_end") => {
+                let text: String = v["result"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                vec![Event::ToolResult {
+                    id: str_of(&v["toolCallId"]),
+                    is_error: v["isError"].as_bool().unwrap_or(false),
+                    preview: text.chars().take(400).collect(),
+                    chars: text.chars().count(),
+                }]
+            }
+            Some("compaction_end") if v["result"].is_object() => vec![Event::Compacted {
+                pre_tokens: v["result"]["tokensBefore"].as_u64().unwrap_or(0),
+                post_tokens: v["result"]["estimatedTokensAfter"].as_u64().unwrap_or(0),
+                duration_ms: 0,
+                trigger: match v["reason"].as_str() {
+                    Some("manual") => "manual".into(),
+                    _ => "auto".into(),
+                },
+            }],
+            Some("agent_settled") => {
+                let failed = acc.error.is_some() && acc.last_text.is_empty();
+                vec![Event::Done(Done {
+                    session_id: acc.session_id.clone(),
+                    is_error: failed,
+                    num_turns: acc.turns,
+                    duration_ms: acc.started.map_or(0, |t| t.elapsed().as_millis() as u64),
+                    cost_usd: acc.cost,
+                    usage: acc.usage,
+                    result: if failed {
+                        acc.error.clone().unwrap_or_default()
+                    } else {
+                        acc.last_text.clone()
+                    },
+                    ..Done::default()
+                })]
+            }
+            _ => Vec::new(),
+        }
+    })
+}
+
+/// A finished assistant message: its text, tool calls and usage, in the order Claude's stream has
+/// them.
+fn assistant(msg: &Value, acc: &mut Acc) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut text = String::new();
+    for b in msg["content"].as_array().into_iter().flatten() {
+        match b["type"].as_str() {
+            Some("text") => {
+                text.push_str(b["text"].as_str().unwrap_or_default());
+                events.push(Event::Text {
+                    text: str_of(&b["text"]),
+                });
+            }
+            Some("toolCall") => events.push(Event::ToolUse {
+                id: str_of(&b["id"]),
+                name: tool_name(b["name"].as_str().unwrap_or_default()),
+                input: b["arguments"].clone(),
+            }),
+            _ => {}
+        }
+    }
+    acc.error = (msg["stopReason"] == "error").then(|| {
+        msg["errorMessage"]
+            .as_str()
+            .unwrap_or("the model call failed")
+            .to_string()
+    });
+    acc.last_text = text;
+    let u = &msg["usage"];
+    if u.is_object() {
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let usage = Usage {
+            input_tokens: n("input"),
+            output_tokens: n("output"),
+            cache_read_tokens: n("cacheRead"),
+            cache_creation_tokens: n("cacheWrite"),
+        };
+        acc.turns += 1;
+        acc.usage.input_tokens += usage.input_tokens;
+        acc.usage.output_tokens += usage.output_tokens;
+        acc.usage.cache_read_tokens += usage.cache_read_tokens;
+        acc.usage.cache_creation_tokens += usage.cache_creation_tokens;
+        acc.cost += u["cost"]["total"].as_f64().unwrap_or(0.0);
+        events.push(Event::Usage(usage));
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(lines: &[&str]) -> Vec<Event> {
+        lines.iter().flat_map(|l| parse_line(l)).collect()
+    }
+
+    #[test]
+    fn a_pi_run_becomes_the_same_events_a_claude_run_has() {
+        let events = run(&[
+            r#"{"type":"session","id":"s1","cwd":"/w"}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"on it"},{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"a"}}],"usage":{"input":10,"output":4,"cacheRead":2,"cacheWrite":0,"cost":{"total":0.5}},"stopReason":"toolUse"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"SIGNAL: done"}],"usage":{"input":12,"output":3},"stopReason":"stop"}}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ]);
+        assert!(matches!(&events[0], Event::Init { session_id, .. } if session_id == "s1"));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::ToolUse { name, .. } if name == "Edit")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::ToolResult { id, .. } if id == "c1")));
+        let Some(Event::Done(d)) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            (d.num_turns, d.usage.input_tokens, d.usage.output_tokens),
+            (2, 22, 7)
+        );
+        assert_eq!(d.usage.cache_read_tokens, 2);
+        assert!(!d.is_error);
+        assert_eq!(d.result, "SIGNAL: done");
+        assert!((d.cost_usd - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_run_whose_last_message_failed_is_an_error_with_the_servers_words() {
+        let events = run(&[
+            r#"{"type":"session","id":"s2"}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"Connection error."}}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ]);
+        let Some(Event::Done(d)) = events.last() else {
+            panic!()
+        };
+        assert!(d.is_error);
+        assert_eq!(d.result, "Connection error.");
+    }
+
+    #[test]
+    fn pi_gets_its_own_names_for_the_tools_the_call_has() {
+        let t = |v: &[&str]| PiCli::tools(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            t(&["Read", "Edit", "Write", "Bash", "Agent"]),
+            ["read", "edit", "write", "bash"]
+        );
+        assert!(t(&[]).is_empty());
+    }
+}

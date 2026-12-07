@@ -1,17 +1,17 @@
-# Trying harness on macOS
+# Trying prism on macOS
 
 Quick start for the `topics` branch (the whole app: main plus topics).
 
 ## Build and run
 ```sh
 git fetch && git checkout topics
-cargo build --release            # needs Rust (rustup.rs); builds harness and harness-gui
+cargo build --release            # needs Rust (rustup.rs); builds prism and prism-gui
 cd /path/to/your/project
-/full/path/to/target/release/harness init        # writes .harness/ and says which check it found
-/full/path/to/target/release/harness doctor      # the CLI version of Settings > Check setup
+/full/path/to/target/release/prism init        # writes .prism/ and says which check it found
+/full/path/to/target/release/prism doctor      # the CLI version of Settings > Check setup
 ```
-`harness` alone opens the terminal app; `harness-gui` is the desktop window;
-`packaging/macos/build-app.sh` makes Harness.app (unsigned: right-click, Open).
+`prism` alone opens the terminal app; `prism-gui` is the desktop window;
+`packaging/macos/build-app.sh` makes Prism.app (unsigned: right-click, Open).
 Claude Code (`claude`) must be installed and signed in. In the window, Settings > **Check setup**
 says what works and offers one button per problem (install, sign in, set up the folder, sandbox,
 set a check).
@@ -45,13 +45,13 @@ set a check).
   lines of text wrap at a comfortable reading width.
 - Plain chat turns have read-only tools (Read, Grep, Glob): the agent can look through the project
   and this chat's topics, never edit or run anything. A folder set up before this change keeps
-  `ask_tools = []` in `.harness/harness.toml`; set `ask_tools = ["Read", "Grep", "Glob"]` there.
+  `ask_tools = []` in `.prism/prism.toml`; set `ask_tools = ["Read", "Grep", "Glob"]` there.
 - Type `/` for the command popup: commands are grouped (`/topic:new`, `/memory:add`,
   `/run:start`, `/model:auto`, ...), filtered as you type; Up/Down choose, Tab or Enter completes.
   Old names (`/new-topic`, `/remember`) still work and say their new name. `/help` lists them.
 
 ## Topics
-Topics work in the window, the terminal app and `harness chat`. On by default; off:
+Topics work in the window, the terminal app and `prism chat`. On by default; off:
 `[topics] enabled = false`.
 - When a message looks like a different subject (or like an earlier topic), a small card shows
   under the conversation with your message and numbered choices: 1 Keep it in "<this topic>",
@@ -60,9 +60,9 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
   Numbers or arrows choose, Space ticks, Enter goes on, Esc keeps it here; mouse works in the window.
   The keys are the card's only while the message box is empty: just typing a new message keeps the
   waiting one in the current topic. The cost difference is a small hint.
-  Clip: harness-demo/topic-card.mp4.
+  Clip: prism-demo/topic-card.mp4.
 - `@...`, "we discussed ..." and "we talked about ..." find earlier topics: the agent searches the
-  topic files (`.harness/chats/<chat>/topics/`). Other chats stay hidden by the sandbox until you
+  topic files (`.prism/chats/<chat>/topics/`). Other chats stay hidden by the sandbox until you
   `/topic:import` (or `[topics] search = "all"`).
 - Choosing the topic: the window's Topic dropdown (it opens upward, each topic with its message
   count and when it was last used; a chosen topic shows a lock and an x that goes back to Auto),
@@ -87,7 +87,7 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
   "Select from here". Tick messages (Shift+click ticks a range); a bar offers Move to topic…,
   Move to chat…, New topic from these, New chat from these, Delete (asks first). "Done selecting"
   or Esc ends.
-- What a move does: Claude's own session history cannot be edited, so moves work on harness's
+- What a move does: Claude's own session history cannot be edited, so moves work on prism's
   topic files. The messages leave a one-line note ("2 messages moved to ...") and arrive after a
   "moved here from ..." note; the topic that got them tells its agent where they are (it finds
   them by search; they are not replayed). Briefs are written again. Extract makes a new chat that
@@ -97,13 +97,13 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
   or topic, Esc closes). The edits are commands: `/topic:rename`, `/topic:merge 2 into 1`,
   `/topic:move [N] to <chat name>`, `/topic:extract [N]`, `/topic:delete [N]` (asks first),
   `/msg:list`, `/msg:move 2-3 to 1` (or `to new <name>`, `to newchat <name>`, `to chat <name>`),
-  `/msg:delete <which>` (asks first). They work in the window and `harness chat` too.
+  `/msg:delete <which>` (asks first). They work in the window and `prism chat` too.
 
 ## Runs
 - Window: Runs > "Start a run": what it should do, an optional check command, Enter. A yellow line
   shows its progress; then Done or Needs you, with the cost. Terminal app: `n` on Runs (Tab to the
-  check). Also `/run:start <words>` in chat, or `harness run "<words>"`.
-- The check: `harness init` finds it from the files (Playwright -> e2e test; `cargo test`,
+  check). Also `/run:start <words>` in chat, or `prism run "<words>"`.
+- The check: `prism init` finds it from the files (Playwright -> e2e test; `cargo test`,
   `npm test`, `pytest`, `go test`, `make test|check|sim`) and saves it as `[check] cmd` and `kind`.
   A `run` check is run once at the end; an `e2e` one asks for an end-to-end test. Nothing found:
   set one in Check setup. One request may say otherwise: `/test:none`, `/test:e2e`, `/test:write`
@@ -122,7 +122,7 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
 - Backends: `backend = "pi"` or a `[models.<name>]` entry with `base_url` for a local model such as
   Qwen (see docs/DESIGN.md, "Named models and mixed backends").
 - Safety: the sandbox (`sandbox-exec` on macOS) wraps commands; Check setup says whether it can
-  start. `harness clean` removes temp files a stopped run left.
+  start. `prism clean` removes temp files a stopped run left.
 
 ## Known limits
 - Built and tested on Linux, and on Windows for the unit and CLI tests; macOS paths and the

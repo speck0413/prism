@@ -1,0 +1,161 @@
+backend = "claude"              # which [backends.*] entry runs the calls
+model = "auto"                   # auto = the small model of [route]; or a family (haiku|sonnet|opus|...) that floats to the newest model, or a full id (`prism models pin`)
+permission_mode = "acceptEdits"  # passed to --permission-mode; never defaulted to bypass
+allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)", "Bash(rg:*)", "Bash(cd:*)",
+         "Bash(grep:*)", "Bash(find:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(pwd:*)", "Bash(echo:*)", "Bash(sed -n:*)",
+         "Bash(mkdir:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git log:*)"]   # nine read-only, then four small writes; no python3 or other interpreter: it would run anything
+tools = ["Read", "Edit", "Write", "Bash"]
+
+[context]
+inline_max_chars = 2000       # rules files and memory up to this size stay in the prompt; larger items are loaded on demand
+mcp_list_timeout_secs = 5     # `prism breakdown` waits this long for an MCP server to list its tools
+
+[canary]
+# headroom_tokens = 20000     # `prism canary --max` is capped at the model's context limit minus this
+
+[check]                          # the check a run is judged by; found by `prism init`, change it freely
+cmd = ""                         # e.g. "cargo test", "npm test", "pytest", "make sim"; empty: the [checks] keys below, else the project's files
+kind = "run"                     # run: run it once at the end, done when it passes; e2e: a change gets an end-to-end test
+
+[checks]
+test = "cargo test"              # the check `prism run` gates on
+e2e = "npx playwright test"      # end-to-end check
+e2e_list = "npx playwright test --list"   # must exit 0 in red: the tests are found (a missing runner is not a red)
+test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # files red writes; green and red-team may not change them
+ui = "prism ui-check"          # extra check for web projects; delete the line to turn the gate off
+
+[run]                            # `prism run`
+tail_lines = 40                  # how many last lines of a failed check's output the next attempt is shown
+default_check_timeout_secs = 600 # a check without its own timeout gets this many seconds
+
+[modes]                          # what a chat message may use, (a plain chat turn, or `/web` research)
+ask_tools = ["Read", "Grep", "Glob"]   # an ask turn (a question): read-only tools (it can search the workspace and this chat's topics, never edit or run); [] for none; no subagents, rules not inlined
+research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
+research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
+
+[permissions]                    # the roles that build and test may run any command in the workspace except `deny` (see docs/DESIGN.md)
+deny = [                         # refused whatever else is allowed; the first rules to edit
+  "Bash(sudo:*)", "Bash(apt:*)", "Bash(apt-get:*)", "Bash(brew:*)", "Bash(choco:*)", "Bash(winget:*)",   # system installs
+  "Bash(npm install -g:*)", "Bash(pip install:*)", "Bash(pip3 install:*)",                               # global installs (a venv's own pip is not matched)
+  "Bash(git push:*)",                                                                                    # nothing leaves the machine unasked
+  "Bash(curl * | sh*)", "Bash(curl * | bash*)", "Bash(wget * | sh*)", "Bash(wget * | bash*)",             # download and run
+  "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
+]
+
+[sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux, WSL2 and macOS)
+enabled = true                   # commands write only in the project and its .prism/tmp, and reach only the sites listed here and the registries your tooling needs
+fail_if_unavailable = true       # true (not on native Windows): stop when the sandbox cannot start; false: warn and run without it
+gates = true                     # the prism's own check commands (e2e, ui) run in the same kind of sandbox; false: they run unsandboxed
+gates_network = false            # true: those checks may use the network (false: none; localhost still works)
+allow_network = []               # more sites commands may reach, e.g. ["github.com", "*.example.org"]
+allow_write = ["~/.cargo", "~/.npm", "~/.cache"]   # folders outside the project commands may write to (tool caches)
+deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write
+
+[ui]
+show_models = false              # front ends hide model lists and pickers; `prism models` always works
+preview_chars = 200              # characters of a tool result shown in a conversation view
+
+[prompt]                         # the system prompt of owned calls
+mode = "own"                     # own: the prism's minimal prompt and tools | claude-code: Claude Code's own prompt and default tools, the role text appended (gates, sandbox, deny list and isolation stay)
+
+[gates]                          # the prism's own checks after a run
+enabled = true                   # false: the session runs once; no e2e or ui check, no resume rounds
+
+[budget]                         # what a whole run may spend, over all its rounds together
+run_usd = 10.0                   # stops the run as needs-you at this many dollars (0 = no cap); each round is capped at what is left. About 3x the dearest run measured, below 3 rounds at the per-call cap
+
+[testbench]                      # `prism run --blind` (a testbench author); no model is called
+blind = ["rtl", "src"]           # folders a blind run cannot read: the sandbox hides them
+
+[route]                          # the sizes of a run: it starts on small at low effort; a failed check goes up one size (or, with [escalate] auto = false, your choice), in a new session
+small = "haiku"                  # where every run starts (a family word floats to the newest model)
+medium = "sonnet"                # where a failed check sends the run
+large = ""                       # where a failed check on medium sends it; empty = the ladder stops at medium
+effort_small = "low"             # Claude Code's effort for each
+effort_medium = "medium"
+effort_large = "high"
+
+[escalate]                       # what a failed check does
+auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
+default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop
+
+[topics]                         # long-running chats: topics inside a chat (see docs/DESIGN.md)
+enabled = true                   # false: no topics at all (/topics, /topic, /new-topic, /import-topic, /back and the offers when a message starts a different topic)
+offer_tokens = 40000             # the offer appears only when a changed topic would carry at least this much context
+warm_secs = 300                  # the prompt cache counts as warm this long after the last turn
+judge = "auto"                   # asked only when the rules are unsure and the thread is big: one minimal Haiku call (about $0.0002, skipped offline); off = rules only; or a shell command (prompt on stdin, answers SAME or CHANGED)
+search = "chat"                  # chat: the agent searches this chat's topics (plus topics you import); all: every chat of the workspace
+# brief_every = 5               # a topic's brief is written again after this many new messages
+# brief = ""                    # claude = a minimal Haiku call writes the brief; or a shell command (prompt on stdin); default: the topic's keywords
+# label = ""                     # optional command that writes a topic's label once; default: the first message
+
+[detached]                       # background sessions (`prism session`)
+heartbeat_secs = 2               # a session refreshes its heartbeat this often
+stale_secs = 10                  # a session whose heartbeat is older than this is stale
+
+[temp]                           # temp files of calls and gates: one folder per call, removed when it ends
+dir = ""                         # where they go; empty = .prism/tmp in the workspace (never the system temp)
+max_age_hours = 24               # leftovers of a stopped prism are cleared at start once this old
+warn_mb = 5120                   # `prism doctor` warns when the system temp is in memory and holds more
+
+[compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
+default = "off"                  # off (the CLI's own window, like stock) | a token count
+
+[guard]                          # stops a runaway call; 0 turns a rule off
+max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit
+max_turns_per_call = 200         # round trips (an assistant message and its tool results) in one call
+max_wall_minutes_per_call = 60.0 # wall-clock minutes of one call
+repeat_tool_limit = 8            # the same tool with the same input this many times in a row
+first_edit_tool_calls = 0        # tool calls before the first file edit (0 = off; [auto] floor_first_edit_calls sets it for the floor model)
+kill_grace_secs = 10             # a one-shot call's process may linger this long after its result, then its process group is killed
+stderr_tail_lines = 20           # how many last lines of a failed process's stderr an error shows
+
+[council]
+members = [
+  { name = "economist", model = "sonnet", agent = "council-economist" },
+  { name = "skeptic",   model = "opus",   agent = "council-skeptic" },
+]
+chair = { model = "opus", agent = "council-chair" }
+
+[models]
+catalogue_url = "https://models.dev/api.json"   # prices, limits and release dates; $PRISM_CATALOGUE_URL overrides
+catalogue_ttl_hours = 24         # a cached catalogue is used this long before it is fetched again
+
+# Models of your own. haiku, sonnet and opus need no entry; name an entry in [route] or an agent's `model:`.
+# Qwen4-35B-A3B on a llama.cpp server, run by the pi agent inside the sandbox (settings from docs/research):
+# [models.qwen4]
+# backend = "pi"
+# base_url = "http://127.0.0.1:18764/v1"   # OpenAI-compatible; reach a remote host through an ssh tunnel
+# model = "qwen4-35b-a3b"
+# thinking = "high"                        # thinking off or low makes agent work worse; keep high
+# thinking_format = "qwen-chat-template"   # how the server takes the thinking switch
+# max_tokens = 32768                       # thinking counts toward this; raise it for long work
+# context_window = 131072
+# sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0 }
+#
+# The same Claude Code CLI on a server that speaks Anthropic's /v1/messages (cost counts as 0 unless priced):
+# [models.local]
+# backend = "claude"
+# base_url = "http://127.0.0.1:18764"
+# model = "qwen4-35b-a3b"
+# price_in = 0.0                           # US dollars per million tokens; leave out for free
+# price_out = 0.0
+
+[backends.claude]
+cli = "latest"                # latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path
+
+[advisor]                     # thresholds of `prism advise` and the hints in chat (recommend only)
+scan_sessions = 50               # how many recent sessions the transcript rules read
+tiny_turn_min_count = 3
+tiny_turn_max_output_tokens = 300
+price_ratio = 4.0
+skill_sessions = 20
+skill_no_tool_min = 3
+skill_max_chars = 8000
+skill_description_max_chars = 200
+rules_max_factor = 3
+mcp_unused_min_sessions = 3
+tool_output_max_chars = 20000
+delegate_min_tool_calls = 8      # hint "consider delegating": more tool calls than this, no subagent used,
+delegate_read_max_chars = 20000  # and a Read result larger than this
+fingerprint_drift_tokens = 100

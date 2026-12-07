@@ -1,0 +1,1081 @@
+//! Moving, merging, extracting and deleting topics and messages (the sidebar's right-click menus,
+//! message selection, and the `/topic:*` and `/msg:*` commands).
+//!
+//! A backend session's history cannot be edited, so every edit works on the prism's own files:
+//! the topic files (`.prism/chats/<chat>/topics/<thread>.md`) and the chat indexes. Messages that
+//! leave a topic leave a one-line note behind ("3 messages moved to ..."), and the place they go to
+//! gets them appended after a note ("3 messages moved here from ..."). A session never replays
+//! them: the topic that received them is marked `moved_in`, so the access line names its own file
+//! and the agent finds them by search, as with imported topics. Briefs are written again after
+//! every edit. A message here is one turn: what the person wrote and the answer to it.
+
+use crate::config::TopicsConfig;
+use crate::templates;
+use crate::topics::{
+    chats_dir, header, make_brief, now, topic_file, Index, Thread, MAX_MESSAGES, MAX_MESSAGE_CHARS,
+    TURN_MARK,
+};
+use crate::workspace::Workspace;
+use anyhow::{bail, Context, Result};
+
+/// A piece of a topic file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    /// One message of the person and the answer to it (either may be empty), and the turn's
+    /// times, cost and tool calls as a window saw them (`meta`: raw JSON, empty when unknown).
+    Turn {
+        user: String,
+        answer: String,
+        meta: String,
+    },
+    /// A one-line marker: messages moved here, moved away or deleted.
+    Note(String),
+}
+
+/// Where selected messages go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// An existing topic (of this chat or another).
+    Topic { chat: String, topic: String },
+    /// A new topic of `chat` called `label`.
+    NewTopic { chat: String, label: String },
+    /// A new chat (one topic called `label`): the wall between chats keeps it apart.
+    NewChat { label: String },
+    /// Gone: removed from the topic file, a note left in their place.
+    Delete,
+}
+
+/// Where an edit put things: the chat and topic (empty for a delete) and how many messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Done {
+    pub count: usize,
+    pub chat: String,
+    pub topic: String,
+}
+
+/// The line after an answer that keeps what a window showed with it: when it was asked and
+/// answered, the cost and token counts, and the tool calls. An HTML comment, so a reader of the
+/// topic file (the agent, a person) skips it; it moves with its turn.
+const META_OPEN: &str = "<!-- prism-turn ";
+/// The marker written before the rename; still read.
+const META_OPEN_OLD: &str = "<!-- harness-turn ";
+const META_CLOSE: &str = " -->";
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TurnMeta {
+    /// Unix seconds the message was sent and the answer ended.
+    #[serde(default)]
+    pub asked: u64,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// (tool name, one line about the call).
+    #[serde(default)]
+    pub tools: Vec<(String, String)>,
+}
+
+impl TurnMeta {
+    /// The comment line for the topic file.
+    pub fn line(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        // `-->` can only sit inside a JSON string; `\u003e` keeps the comment whole.
+        format!(
+            "{META_OPEN}{}{META_CLOSE}",
+            json.replace("-->", "--\\u003e")
+        )
+    }
+
+    /// A block's `meta` read back (`None`: none, or not readable).
+    pub fn parse(meta: &str) -> Option<Self> {
+        serde_json::from_str(meta).ok()
+    }
+}
+
+/// The blocks of a topic file, oldest first. Headings are lines of their own (`## user`,
+/// `## assistant`, `## note`); an answer joins the message before it.
+pub fn read_blocks(ws: &Workspace, chat: &str, topic: &str) -> Vec<Block> {
+    let text = std::fs::read_to_string(topic_file(ws, chat, topic)).unwrap_or_default();
+    parse_blocks(text.split_once(TURN_MARK).map_or("", |(_, b)| b))
+}
+
+pub(crate) fn parse_blocks(body: &str) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::new();
+    let mut who: Option<&str> = None;
+    let mut buf: Vec<&str> = Vec::new();
+    let flush = |out: &mut Vec<Block>, who: Option<&str>, buf: &mut Vec<&str>| {
+        let mut meta = String::new();
+        if who == Some("assistant") {
+            buf.retain(|l| {
+                match l
+                    .strip_prefix(META_OPEN)
+                    .or_else(|| l.strip_prefix(META_OPEN_OLD))
+                    .and_then(|r| r.strip_suffix(META_CLOSE))
+                {
+                    Some(m) => {
+                        meta = m.to_string();
+                        false
+                    }
+                    None => true,
+                }
+            });
+        }
+        let text = buf.join("\n").trim().to_string();
+        buf.clear();
+        match who {
+            Some("user") => out.push(Block::Turn {
+                user: text,
+                answer: String::new(),
+                meta: String::new(),
+            }),
+            Some("assistant") if text.is_empty() && meta.is_empty() => {}
+            Some("assistant") => match out.last_mut() {
+                Some(Block::Turn {
+                    answer, meta: m, ..
+                }) => {
+                    if !answer.is_empty() && !text.is_empty() {
+                        answer.push_str("\n\n");
+                    }
+                    answer.push_str(&text);
+                    if !meta.is_empty() {
+                        *m = meta;
+                    }
+                }
+                _ => out.push(Block::Turn {
+                    user: String::new(),
+                    answer: text,
+                    meta,
+                }),
+            },
+            Some("note") if !text.is_empty() => out.push(Block::Note(text)),
+            _ => {}
+        }
+    };
+    for line in body.lines() {
+        let head = match line {
+            "## user" => Some("user"),
+            "## assistant" => Some("assistant"),
+            "## note" => Some("note"),
+            _ => None,
+        };
+        match head {
+            Some(h) => {
+                flush(&mut out, who, &mut buf);
+                who = Some(h);
+            }
+            None => buf.push(line),
+        }
+    }
+    flush(&mut out, who, &mut buf);
+    out
+}
+
+fn join_blocks(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for b in blocks {
+        match b {
+            Block::Turn { user, answer, meta } => {
+                if !user.is_empty() {
+                    out.push_str(&format!("\n## user\n{user}\n"));
+                }
+                let meta = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!("{META_OPEN}{meta}{META_CLOSE}\n")
+                };
+                if !answer.is_empty() || !meta.is_empty() {
+                    out.push_str(&format!("\n## assistant\n{answer}\n{meta}"));
+                }
+            }
+            Block::Note(n) => out.push_str(&format!("\n## note\n{n}\n")),
+        }
+    }
+    out
+}
+
+fn turns(blocks: &[Block]) -> impl Iterator<Item = &Block> {
+    blocks.iter().filter(|b| matches!(b, Block::Turn { .. }))
+}
+
+/// The topic edits of one workspace.
+pub struct Editor<'a> {
+    pub ws: &'a Workspace,
+    pub cfg: &'a TopicsConfig,
+}
+
+/// Loaded chat indexes, saved together at the end of an edit.
+struct Open {
+    list: Vec<Index>,
+}
+
+impl Open {
+    fn get(&mut self, ws: &Workspace, chat: &str) -> Result<&mut Index> {
+        if let Some(i) = self.list.iter().position(|i| i.chat == chat) {
+            return Ok(&mut self.list[i]);
+        }
+        let idx = Index::load(ws, chat).context("no such chat")?;
+        self.list.push(idx);
+        Ok(self.list.last_mut().expect("just pushed"))
+    }
+
+    fn save(&self, ws: &Workspace) -> Result<()> {
+        for i in &self.list {
+            i.save(ws)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Editor<'a> {
+    pub fn new(ws: &'a Workspace, cfg: &'a TopicsConfig) -> Self {
+        Self { ws, cfg }
+    }
+
+    fn msg(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        templates::message(Some(self.ws), key, vars)
+    }
+
+    /// `"Chat / Topic"` as a person reads it (the topic alone when the chat has its name).
+    fn place(&self, idx: &Index, topic: &str) -> String {
+        let label = idx.thread(topic).map_or("", |t| t.label.as_str());
+        let chat = idx.name();
+        if chat == label || label.is_empty() {
+            chat
+        } else {
+            format!("{chat} / {label}")
+        }
+    }
+
+    fn note(&self, key: &str, count: usize, place: &str) -> Block {
+        let what = if count == 1 { "message" } else { "messages" };
+        Block::Note(self.msg(
+            key,
+            &[
+                ("count", &count.to_string()),
+                ("what", what),
+                ("place", place),
+            ],
+        ))
+    }
+
+    /// Write `blocks` as the topic's file and bring the index in step: the person's messages,
+    /// the count, and a brief written again.
+    fn write(&self, idx: &mut Index, topic: &str, blocks: &[Block]) {
+        let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) else {
+            return;
+        };
+        let mut msgs: Vec<String> = turns(blocks)
+            .filter_map(|b| match b {
+                Block::Turn { user, .. } if !user.is_empty() => {
+                    Some(user.chars().take(MAX_MESSAGE_CHARS).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        let extra = msgs.len().saturating_sub(MAX_MESSAGES);
+        msgs.drain(..extra);
+        t.messages = msgs;
+        t.turns = turns(blocks).count();
+        t.brief = if t.messages.is_empty() {
+            String::new()
+        } else {
+            make_brief(self.ws, self.cfg, t)
+        };
+        t.brief_at = t.turns;
+        let path = topic_file(self.ws, &idx.chat, topic);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let t = t.clone();
+        let _ = std::fs::write(
+            path,
+            format!("{}{}", header(&idx.chat, &t), join_blocks(blocks)),
+        );
+    }
+
+    fn blocks(&self, chat: &str, topic: &str) -> Vec<Block> {
+        read_blocks(self.ws, chat, topic)
+    }
+
+    fn new_chat_id(&self) -> String {
+        crate::topics::new_chat_id(self.ws)
+    }
+
+    pub fn rename_topic(&self, chat: &str, topic: &str, label: &str) -> Result<()> {
+        let label = label.trim();
+        if label.is_empty() {
+            bail!("a topic needs a name");
+        }
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        let first = idx
+            .threads
+            .iter()
+            .find(|t| !t.label.is_empty())
+            .map(|t| t.id.clone());
+        let t = idx
+            .threads
+            .iter_mut()
+            .find(|t| t.id == topic)
+            .context("no such topic")?;
+        t.label = label.to_string();
+        // A chat named after its first topic (never renamed itself) follows it.
+        if first.as_deref() == Some(topic) && idx.name.is_empty() {
+            idx.name = label.to_string();
+        }
+        let blocks = self.blocks(chat, topic);
+        self.write(&mut idx, topic, &blocks);
+        idx.save(self.ws)
+    }
+
+    pub fn rename_chat(&self, chat: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a chat needs a name");
+        }
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        idx.name = name.to_string();
+        idx.save(self.ws)
+    }
+
+    /// The chat's folder goes, and any other chat's import of its topics.
+    pub fn delete_chat(&self, chat: &str) -> Result<()> {
+        let dir = chats_dir(self.ws).join(chat);
+        if !dir.join("index.json").exists() {
+            bail!("no such chat");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        self.forget_imports(|r| r.split_once('/').is_some_and(|(c, _)| c == chat))
+    }
+
+    fn forget_imports(&self, gone: impl Fn(&str) -> bool) -> Result<()> {
+        for mut idx in Index::all(self.ws) {
+            let before = idx.imported.len();
+            idx.imported.retain(|r| !gone(r));
+            if idx.imported.len() != before {
+                idx.save(self.ws)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A new, empty topic in `chat` (the chat's current topic stays). Its id.
+    pub fn new_topic(&self, chat: &str, label: &str) -> Result<String> {
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        let backend = backend_of(&idx);
+        let id = add_thread(&mut idx, label.trim(), &backend);
+        let blocks: Vec<Block> = Vec::new();
+        self.write(&mut idx, &id, &blocks);
+        idx.save(self.ws)?;
+        Ok(id)
+    }
+
+    /// Let `into` search the topic `topic` of `from` (access only, as `/topic:import`).
+    pub fn import_topic(&self, into: &str, from: &str, topic: &str) -> Result<()> {
+        if into == from {
+            bail!("that topic is in this chat already");
+        }
+        let mut idx = Index::load(self.ws, into).context("no such chat")?;
+        let r = format!("{from}/{topic}");
+        if !idx.imported.contains(&r) {
+            idx.imported.push(r);
+        }
+        idx.save(self.ws)
+    }
+
+    /// Move the messages `picked` (positions among the topic's messages, from 0) of `topic` in
+    /// `chat` to `to`. The source keeps a one-line note where they were.
+    pub fn move_messages(
+        &self,
+        chat: &str,
+        topic: &str,
+        picked: &[usize],
+        to: Target,
+    ) -> Result<Done> {
+        let mut open = Open { list: Vec::new() };
+        let src = open.get(self.ws, chat)?.clone();
+        if src.thread(topic).is_none() {
+            bail!("no such topic");
+        }
+        let blocks = self.blocks(chat, topic);
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        let mut at = None;
+        let mut n = 0;
+        for b in blocks {
+            if matches!(b, Block::Turn { .. }) {
+                if picked.contains(&n) {
+                    at.get_or_insert(kept.len());
+                    taken.push(b);
+                } else {
+                    kept.push(b);
+                }
+                n += 1;
+            } else {
+                kept.push(b);
+            }
+        }
+        let Some(at) = at else {
+            bail!("no such message");
+        };
+        let count = taken.len();
+        let from_place = self.place(&src, topic);
+        let backend = src
+            .thread(topic)
+            .map(|t| t.backend.clone())
+            .unwrap_or_default();
+        // Where they go.
+        let (dchat, dtopic) = match &to {
+            Target::Delete => (String::new(), String::new()),
+            Target::Topic { chat: c, topic: t } => {
+                if c == chat && t == topic {
+                    bail!("that is the same topic");
+                }
+                let idx = open.get(self.ws, c)?;
+                if idx.thread(t).is_none() {
+                    bail!("no such topic");
+                }
+                (c.clone(), t.clone())
+            }
+            Target::NewTopic { chat: c, label } => {
+                let idx = open.get(self.ws, c)?;
+                let id = add_thread(idx, label.trim(), &backend);
+                (c.clone(), id)
+            }
+            Target::NewChat { label } => {
+                let id = self.new_chat_id();
+                let mut idx = Index::fresh(&id, &backend, "");
+                idx.threads[0].label = label.trim().to_string();
+                idx.name = label.trim().to_string();
+                open.list.push(idx);
+                (id, "t1".to_string())
+            }
+        };
+        let note = if dchat.is_empty() {
+            self.note("topic_note_deleted", count, "")
+        } else {
+            let didx = open.get(self.ws, &dchat)?.clone();
+            self.note("topic_note_moved_out", count, &self.place(&didx, &dtopic))
+        };
+        kept.insert(at, note);
+        self.write(open.get(self.ws, chat)?, topic, &kept);
+        if !dchat.is_empty() {
+            let mut dest = self.blocks(&dchat, &dtopic);
+            dest.push(self.note("topic_note_moved_in", count, &from_place));
+            dest.extend(taken);
+            let idx = open.get(self.ws, &dchat)?;
+            if let Some(t) = idx.threads.iter_mut().find(|t| t.id == dtopic) {
+                t.moved_in = true;
+                t.last_used = t.last_used.max(now());
+            }
+            self.write(idx, &dtopic, &dest);
+        }
+        open.save(self.ws)?;
+        Ok(Done {
+            count,
+            chat: dchat,
+            topic: dtopic,
+        })
+    }
+
+    /// Every message of `from` goes to `into` (same chat), `into`'s brief is written again, and
+    /// `from` is gone (links and `/topic:back` follow to `into`).
+    pub fn merge_topic(&self, chat: &str, from: &str, into: &str) -> Result<Done> {
+        if from == into {
+            bail!("that is the same topic");
+        }
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        let a = idx.thread(from).cloned().context("no such topic")?;
+        idx.thread(into).context("no such topic")?;
+        let mut dest = self.blocks(chat, into);
+        let src: Vec<Block> = self
+            .blocks(chat, from)
+            .into_iter()
+            .filter(|b| matches!(b, Block::Turn { .. }))
+            .collect();
+        let count = src.len();
+        if count > 0 {
+            dest.push(self.note("topic_note_moved_in", count, &self.place(&idx, from)));
+            dest.extend(src);
+        }
+        if let Some(b) = idx.threads.iter_mut().find(|t| t.id == into) {
+            for f in &a.files {
+                if !b.files.contains(f) {
+                    b.files.push(f.clone());
+                }
+            }
+            b.moved_in |= count > 0;
+            b.last_used = b.last_used.max(a.last_used);
+        }
+        self.write(&mut idx, into, &dest);
+        remove_thread(&mut idx, from, Some(into));
+        let _ = std::fs::remove_file(topic_file(self.ws, chat, from));
+        idx.save(self.ws)?;
+        self.forget_imports(|r| r == format!("{chat}/{from}"))?;
+        Ok(Done {
+            count,
+            chat: chat.into(),
+            topic: into.into(),
+        })
+    }
+
+    /// The whole topic goes to chat `to` as a new topic there (same name and brief, a fresh
+    /// session: the moved messages reach the agent by search).
+    pub fn move_topic(&self, chat: &str, topic: &str, to: &str) -> Result<Done> {
+        if chat == to {
+            bail!("that topic is in this chat already");
+        }
+        let label = Index::load(self.ws, chat)
+            .and_then(|i| i.thread(topic).map(|t| t.label.clone()))
+            .context("no such topic")?;
+        self.take_topic(
+            chat,
+            topic,
+            Target::NewTopic {
+                chat: to.into(),
+                label,
+            },
+        )
+    }
+
+    /// The topic becomes a chat of its own (walled off like any chat: it sees only what was in
+    /// the topic). Where it went.
+    pub fn extract_topic(&self, chat: &str, topic: &str) -> Result<Done> {
+        let label = Index::load(self.ws, chat)
+            .and_then(|i| i.thread(topic).map(|t| t.label.clone()))
+            .context("no such topic")?;
+        self.take_topic(chat, topic, Target::NewChat { label })
+    }
+
+    fn take_topic(&self, chat: &str, topic: &str, to: Target) -> Result<Done> {
+        let all: Vec<usize> = (0..turns(&self.blocks(chat, topic)).count()).collect();
+        let files = Index::load(self.ws, chat)
+            .and_then(|i| i.thread(topic).map(|t| t.files.clone()))
+            .unwrap_or_default();
+        let done = if all.is_empty() {
+            // Nothing said yet: an empty topic there.
+            match to {
+                Target::NewTopic { chat: c, label } => Done {
+                    count: 0,
+                    topic: self.new_topic(&c, &label)?,
+                    chat: c,
+                },
+                Target::NewChat { label } => {
+                    let id = self.new_chat_id();
+                    let mut idx = Index::fresh(&id, "", "");
+                    idx.threads[0].label = label.clone();
+                    idx.name = label;
+                    idx.save(self.ws)?;
+                    Done {
+                        count: 0,
+                        chat: id,
+                        topic: "t1".into(),
+                    }
+                }
+                _ => bail!("not a place for a topic"),
+            }
+        } else {
+            self.move_messages(chat, topic, &all, to)?
+        };
+        if let Some(mut idx) = Index::load(self.ws, &done.chat) {
+            if let Some(t) = idx.threads.iter_mut().find(|t| t.id == done.topic) {
+                t.files = files;
+            }
+            let blocks = self.blocks(&done.chat, &done.topic);
+            self.write(&mut idx, &done.topic, &blocks);
+            idx.save(self.ws)?;
+        }
+        self.delete_topic(chat, topic)?;
+        Ok(done)
+    }
+
+    /// The topic and its file are gone; links to it are dropped. A chat left with no topic gets
+    /// one empty topic (it no longer shows in the chat list).
+    pub fn delete_topic(&self, chat: &str, topic: &str) -> Result<()> {
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        idx.thread(topic).context("no such topic")?;
+        remove_thread(&mut idx, topic, None);
+        let _ = std::fs::remove_file(topic_file(self.ws, chat, topic));
+        idx.save(self.ws)?;
+        self.forget_imports(|r| r == format!("{chat}/{topic}"))
+    }
+}
+
+fn backend_of(idx: &Index) -> String {
+    idx.threads
+        .first()
+        .map(|t| t.backend.clone())
+        .unwrap_or_default()
+}
+
+/// A new thread in `idx` (not made current), linked to nothing. Its id.
+fn add_thread(idx: &mut Index, label: &str, backend: &str) -> String {
+    let next = idx
+        .threads
+        .iter()
+        .filter_map(|t| t.id.strip_prefix('t')?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let id = format!("t{next}");
+    idx.threads.push(Thread {
+        id: id.clone(),
+        backend: backend.into(),
+        label: label.into(),
+        last_used: now(),
+        ..Thread::default()
+    });
+    id
+}
+
+/// Take `id` out of the index; links and the current topic move to `heir` (or the parent, or the
+/// first topic left).
+fn remove_thread(idx: &mut Index, id: &str, heir: Option<&str>) {
+    let Some(pos) = idx.threads.iter().position(|t| t.id == id) else {
+        return;
+    };
+    let gone = idx.threads.remove(pos);
+    let heir: Option<String> = heir
+        .map(String::from)
+        .or_else(|| gone.parent.clone().filter(|p| idx.thread(p).is_some()));
+    for t in &mut idx.threads {
+        if t.parent.as_deref() == Some(id) {
+            t.parent = heir.clone().filter(|h| *h != t.id);
+        }
+        t.related.retain(|r| r != id);
+        if let Some(h) = &heir {
+            if *h != t.id && gone.related.contains(&t.id) && !t.related.contains(h) {
+                t.related.push(h.clone());
+            }
+        }
+    }
+    if idx.threads.is_empty() {
+        let backend = gone.backend.clone();
+        let mut fresh = Index::fresh(&idx.chat, &backend, "");
+        let next = id
+            .strip_prefix('t')
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+            + 1;
+        fresh.threads[0].id = format!("t{next}");
+        idx.threads = fresh.threads;
+    }
+    if idx.current == id || idx.thread(&idx.current.clone()).is_none() {
+        idx.current = heir
+            .filter(|h| idx.thread(h).is_some())
+            .unwrap_or_else(|| idx.threads[0].id.clone());
+    }
+}
+
+/// `"last"`, `"3"`, `"2-4"` or `"1,3"` as positions (from 0) among `len` messages, numbered from
+/// 1 as `/msg:list` shows them.
+pub fn parse_range(word: &str, len: usize) -> Option<Vec<usize>> {
+    if len == 0 {
+        return None;
+    }
+    if word == "last" {
+        return Some(vec![len - 1]);
+    }
+    if word == "all" {
+        return Some((0..len).collect());
+    }
+    let mut out = Vec::new();
+    for part in word.split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (usize, usize) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+        if a < 1 || a > b || b > len {
+            return None;
+        }
+        out.extend(a - 1..b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topics::{topic_file_rel, Topics};
+
+    #[test]
+    fn both_turn_markers_are_read_and_new_is_written() {
+        let body = "\n## user\nhi\n\n## assistant\nA\n<!-- harness-turn {\"at\":7} -->\n\n## user\nq\n\n## assistant\nB\n<!-- prism-turn {\"at\":9} -->\n";
+        let metas: Vec<String> = parse_blocks(body)
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Turn { meta, .. } => Some(meta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metas, ["{\"at\":7}", "{\"at\":9}"]);
+        assert!(TurnMeta::default().line().starts_with("<!-- prism-turn "));
+    }
+
+    fn setup() -> (tempfile::TempDir, Workspace, TopicsConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path().to_path_buf());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let cfg = TopicsConfig {
+            enabled: true,
+            judge: "off".into(),
+            ..TopicsConfig::default()
+        };
+        (dir, ws, cfg)
+    }
+
+    /// A chat with topics, each a list of (message, answer).
+    fn chat(ws: &Workspace, cfg: &TopicsConfig, topics: &[(&str, &[(&str, &str)])]) -> String {
+        let mut t = Topics::open(ws, cfg, "claude", None).unwrap();
+        for (n, (label, turns)) in topics.iter().enumerate() {
+            if n > 0 {
+                t.command(&format!("/new-topic {label}")).unwrap();
+            }
+            // Chosen, so the router never offers a move while the test builds the chat.
+            let cur = t.index.current.clone();
+            t.pin(Some(&cur));
+            for (m, a) in turns.iter() {
+                t.message(m, now());
+                t.turn_done(&format!("s-{n}"), 100, &[], a, now());
+            }
+        }
+        t.index.chat.clone()
+    }
+
+    fn file(ws: &Workspace, chat: &str, topic: &str) -> String {
+        std::fs::read_to_string(ws.root.join(topic_file_rel(chat, topic))).unwrap_or_default()
+    }
+
+    #[test]
+    fn blocks_round_trip_and_headings_inside_answers_stay_put() {
+        let body = "\n## user\nhi\n\n## assistant\n# Title\n### small\ntext\n\n## note\n2 messages moved away\n\n## assistant\nlone\n";
+        let b = parse_blocks(body);
+        assert_eq!(
+            b,
+            vec![
+                Block::Turn {
+                    user: "hi".into(),
+                    answer: "# Title\n### small\ntext".into(),
+                    meta: String::new(),
+                },
+                Block::Note("2 messages moved away".into()),
+                Block::Turn {
+                    user: String::new(),
+                    answer: "lone".into(),
+                    meta: String::new(),
+                },
+            ]
+        );
+        assert_eq!(parse_blocks(&join_blocks(&b)), b);
+    }
+
+    #[test]
+    fn a_turns_times_cost_and_tools_ride_along_hidden_from_its_text() {
+        let m = TurnMeta {
+            asked: 10,
+            at: 20,
+            cost_usd: 0.012,
+            tools: vec![("Bash".into(), "echo a-->b".into())],
+            ..TurnMeta::default()
+        };
+        let body = format!("\n## user\nhi\n\n## assistant\nhello\n{}\n", m.line());
+        let b = parse_blocks(&body);
+        let Block::Turn { answer, meta, .. } = &b[0] else {
+            panic!("{b:?}")
+        };
+        assert_eq!(answer, "hello");
+        assert_eq!(TurnMeta::parse(meta), Some(m));
+        assert_eq!(parse_blocks(&join_blocks(&b)), b);
+    }
+
+    #[test]
+    fn ranges_read_last_single_spans_and_lists() {
+        assert_eq!(parse_range("last", 4), Some(vec![3]));
+        assert_eq!(parse_range("2-3", 4), Some(vec![1, 2]));
+        assert_eq!(parse_range("1,3", 4), Some(vec![0, 2]));
+        assert_eq!(parse_range("5", 4), None);
+        assert_eq!(parse_range("x", 4), None);
+        assert_eq!(parse_range("1", 0), None);
+    }
+
+    #[test]
+    fn moved_messages_leave_a_note_and_arrive_marked_in_the_other_topic() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[
+                (
+                    "TVs",
+                    &[
+                        ("tell me about TVs", "OLED is nice"),
+                        ("the mixer for surround", "Get a Yamaha"),
+                    ],
+                ),
+                ("Mixers", &[("which mixer", "A small one")]),
+            ],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        let done = ed
+            .move_messages(
+                &c,
+                "t1",
+                &[1],
+                Target::Topic {
+                    chat: c.clone(),
+                    topic: "t2".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(done.count, 1);
+        let src = read_blocks(&ws, &c, "t1");
+        assert_eq!(src.len(), 2);
+        assert!(
+            matches!(&src[1], Block::Note(n) if n.contains("1 message moved to") && n.contains("Mixers")),
+            "{src:?}"
+        );
+        let t1 = file(&ws, &c, "t1");
+        assert!(!t1.contains("Yamaha"), "{t1}");
+        let t2 = file(&ws, &c, "t2");
+        assert!(
+            t2.contains("moved here from") && t2.contains("Get a Yamaha"),
+            "{t2}"
+        );
+        let idx = Index::load(&ws, &c).unwrap();
+        let (a, b) = (idx.thread("t1").unwrap(), idx.thread("t2").unwrap());
+        assert_eq!(a.messages, ["tell me about TVs"]);
+        assert_eq!(b.messages, ["which mixer", "the mixer for surround"]);
+        assert!(b.moved_in && !a.moved_in);
+        assert!(b.brief.contains("mixer"), "{}", b.brief);
+        // The session that never saw them is told where they are (its own file).
+        let mut t = Topics::open_chat(&ws, &cfg, "claude", &c).unwrap();
+        t.command("/topics 2").unwrap();
+        let r = t.message("@mixer what did we pick", now());
+        let sent = r.send.unwrap();
+        assert!(sent.contains(&format!("{c}/topics/t2.md")), "{sent}");
+    }
+
+    #[test]
+    fn deleted_messages_go_from_the_file_and_leave_a_note() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[(
+                "Garden",
+                &[
+                    ("plant tulips", "In autumn"),
+                    ("secret code 42", "noted"),
+                    ("roses", "June"),
+                ],
+            )],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        let done = ed.move_messages(&c, "t1", &[1], Target::Delete).unwrap();
+        assert_eq!(
+            done,
+            Done {
+                count: 1,
+                chat: String::new(),
+                topic: String::new()
+            }
+        );
+        let f = file(&ws, &c, "t1");
+        assert!(
+            !f.contains("secret code") && f.contains("1 message deleted"),
+            "{f}"
+        );
+        let b = read_blocks(&ws, &c, "t1");
+        assert!(matches!(&b[1], Block::Note(_)));
+        assert_eq!(
+            Index::load(&ws, &c).unwrap().threads[0].messages,
+            ["plant tulips", "roses"]
+        );
+        assert!(ed.move_messages(&c, "t1", &[7], Target::Delete).is_err());
+    }
+
+    #[test]
+    fn merge_moves_everything_and_removes_the_topic() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[
+                ("TVs", &[("tvs please", "ok")]),
+                ("Mixers", &[("mixer a", "x"), ("mixer b", "y")]),
+            ],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        let done = ed.merge_topic(&c, "t2", "t1").unwrap();
+        assert_eq!(done.count, 2);
+        let idx = Index::load(&ws, &c).unwrap();
+        assert_eq!(idx.threads.len(), 1);
+        assert_eq!(idx.current, "t1");
+        assert!(idx.threads[0].related.is_empty());
+        assert_eq!(
+            idx.threads[0].messages,
+            ["tvs please", "mixer a", "mixer b"]
+        );
+        assert!(!ws.root.join(topic_file_rel(&c, "t2")).exists());
+        assert!(file(&ws, &c, "t1").contains("2 messages moved here from"));
+        assert!(ed.merge_topic(&c, "t1", "t1").is_err());
+    }
+
+    #[test]
+    fn extract_makes_a_walled_off_chat_with_only_that_topic() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[
+                ("TVs", &[("tvs please", "ok")]),
+                ("Lights", &[("christmas lights", "warm white")]),
+            ],
+        );
+        // An import into the old chat must not follow the topic.
+        let other = chat(&ws, &cfg, &[("Other", &[("other thing", "x")])]);
+        let ed = Editor::new(&ws, &cfg);
+        ed.import_topic(&c, &other, "t1").unwrap();
+        let done = ed.extract_topic(&c, "t2").unwrap();
+        assert_ne!(done.chat, c);
+        let new = Index::load(&ws, &done.chat).unwrap();
+        assert_eq!(new.name(), "Lights");
+        assert_eq!(new.threads.len(), 1);
+        assert!(new.imported.is_empty());
+        assert_eq!(new.threads[0].messages, ["christmas lights"]);
+        assert!(
+            new.threads[0].session.is_empty(),
+            "a fresh session, not the old chat's"
+        );
+        let old = Index::load(&ws, &c).unwrap();
+        assert_eq!(old.threads.len(), 1);
+        // The new chat's agent cannot read the old chat.
+        let t = Topics::open_chat(&ws, &cfg, "claude", &done.chat).unwrap();
+        let hidden = t.hide_paths();
+        assert!(hidden.iter().any(|p| p.ends_with(&c)), "{hidden:?}");
+        assert!(hidden.iter().any(|p| p.ends_with(&other)), "{hidden:?}");
+    }
+
+    #[test]
+    fn a_topic_moves_to_another_chat_and_new_messages_can_start_a_chat() {
+        let (_d, ws, cfg) = setup();
+        let a = chat(
+            &ws,
+            &cfg,
+            &[
+                ("TVs", &[("tvs please", "ok")]),
+                ("Mixers", &[("mixer", "y")]),
+            ],
+        );
+        let b = chat(&ws, &cfg, &[("Audio", &[("audio stuff", "z")])]);
+        let ed = Editor::new(&ws, &cfg);
+        let done = ed.move_topic(&a, "t2", &b).unwrap();
+        assert_eq!(done.chat, b);
+        let bi = Index::load(&ws, &b).unwrap();
+        let moved = bi.thread(&done.topic).unwrap();
+        assert_eq!(moved.label, "Mixers");
+        assert_eq!(moved.messages, ["mixer"]);
+        assert_eq!(Index::load(&ws, &a).unwrap().threads.len(), 1);
+        // Messages to a new chat and to a new topic.
+        let n = ed
+            .move_messages(
+                &b,
+                "t1",
+                &[0],
+                Target::NewChat {
+                    label: "Fresh".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            Index::load(&ws, &n.chat).unwrap().threads[0].messages,
+            ["audio stuff"]
+        );
+        let n = ed
+            .move_messages(
+                &n.chat,
+                "t1",
+                &[0],
+                Target::NewTopic {
+                    chat: n.chat.clone(),
+                    label: "Side".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(n.topic, "t2");
+    }
+
+    #[test]
+    fn deleting_the_current_or_last_topic_and_a_chat_keeps_the_indexes_whole() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[
+                ("TVs", &[("tvs please", "ok")]),
+                ("Mixers", &[("mixer", "y")]),
+            ],
+        );
+        let ed = Editor::new(&ws, &cfg);
+        ed.delete_topic(&c, "t2").unwrap();
+        let idx = Index::load(&ws, &c).unwrap();
+        assert_eq!(idx.current, "t1", "the parent takes over");
+        ed.delete_topic(&c, "t1").unwrap();
+        let idx = Index::load(&ws, &c).unwrap();
+        assert_eq!(idx.threads.len(), 1);
+        assert!(idx.threads[0].messages.is_empty());
+        ed.rename_chat(&c, "Renamed").unwrap();
+        assert_eq!(Index::load(&ws, &c).unwrap().name(), "Renamed");
+        ed.delete_chat(&c).unwrap();
+        assert!(Index::load(&ws, &c).is_none());
+    }
+
+    #[test]
+    fn rename_topic_rewrites_the_file_header_and_names_an_unnamed_chat() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(&ws, &cfg, &[("TVs", &[("tvs please", "ok")])]);
+        let ed = Editor::new(&ws, &cfg);
+        ed.rename_topic(&c, "t1", "Televisions").unwrap();
+        assert!(file(&ws, &c, "t1").starts_with("# Televisions\n"));
+        assert!(file(&ws, &c, "t1").contains("tvs please"));
+        assert!(ed.rename_topic(&c, "t1", " ").is_err());
+    }
+
+    #[test]
+    fn the_slash_commands_list_move_merge_and_ask_before_deleting() {
+        let (_d, ws, cfg) = setup();
+        let c = chat(
+            &ws,
+            &cfg,
+            &[
+                ("TVs", &[("tvs please", "ok"), ("mixer question", "y")]),
+                ("Mixers", &[("mixer", "y")]),
+            ],
+        );
+        let mut t = Topics::open_chat(&ws, &cfg, "claude", &c).unwrap();
+        t.command("/topics 1").unwrap();
+        let r = t.command("/msg:list").unwrap();
+        assert_eq!(r.say, ["1. tvs please", "2. mixer question"]);
+        let r = t.command("/msg:move 2 to 2").unwrap();
+        assert!(
+            r.say[0].starts_with("Moved 1 message to \"Mixers\""),
+            "{:?}",
+            r.say
+        );
+        assert_eq!(t.index.thread("t2").unwrap().messages.len(), 2, "reloaded");
+        let r = t.command("/topic:delete 2").unwrap();
+        assert!(r.say[0].contains("/topic:delete 2 yes"), "{:?}", r.say);
+        assert_eq!(t.index.threads.len(), 2);
+        let r = t.command("/topic:merge 2 into 1").unwrap();
+        assert!(r.say[0].contains("is now part of"), "{:?}", r.say);
+        assert_eq!(t.index.threads.len(), 1);
+        let r = t.command("/topic:extract").unwrap();
+        assert!(r.say[0].contains("a chat of its own"), "{:?}", r.say);
+        // The chat's only topic left: the chat is on a fresh, empty topic now.
+        assert!(matches!(r.switch, Some(crate::topics::Switch::Fresh)));
+        assert!(t.command("/msg:move 9 to 1").unwrap().say[0].contains("No such message"));
+    }
+}

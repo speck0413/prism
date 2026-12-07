@@ -1,0 +1,199 @@
+//! Small workspace edits a front end's Setup view needs and the CLI has no command for: removing
+//! agents, skills, extensions and workflows, and listing and creating workflows.
+
+use crate::workspace::{check_name, Workspace};
+use anyhow::{bail, Context, Result};
+
+/// Delete `.prism/agents/<name>.md`.
+pub fn remove_agent(ws: &Workspace, name: &str) -> Result<()> {
+    remove_file(
+        ws.agents_dir().join(format!("{}.md", checked(name)?)),
+        "agent",
+        name,
+    )
+}
+
+/// Delete the skill directory `.prism/skills/<name>/`.
+pub fn remove_skill(ws: &Workspace, name: &str) -> Result<()> {
+    let dir = ws.skills_dir().join(checked(name)?);
+    if !dir.join("SKILL.md").is_file() {
+        bail!("no skill named {name}");
+    }
+    std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
+}
+
+/// Delete `.prism/extensions/<name>.js`.
+pub fn remove_extension(ws: &Workspace, name: &str) -> Result<()> {
+    remove_file(
+        ws.extensions_dir().join(format!("{}.js", checked(name)?)),
+        "extension",
+        name,
+    )
+}
+
+fn checked(name: &str) -> Result<&str> {
+    check_name(name)?;
+    Ok(name)
+}
+
+fn remove_file(path: std::path::PathBuf, what: &str, name: &str) -> Result<()> {
+    if !path.is_file() {
+        bail!("no {what} named {name}");
+    }
+    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// Set `[ui] show_models` in `.prism/prism.toml` (the toggle front ends offer in Setup).
+pub fn set_show_models(ws: &Workspace, on: bool) -> Result<()> {
+    set_toml_value(ws, "ui", "show_models", if on { "true" } else { "false" })
+}
+
+/// Set `[sandbox] enabled`.
+pub fn set_sandbox(ws: &Workspace, on: bool) -> Result<()> {
+    set_toml_value(ws, "sandbox", "enabled", if on { "true" } else { "false" })
+}
+
+/// Set the check runs are judged by (`[check] cmd`; the kind stays).
+pub fn set_check(ws: &Workspace, cmd: &str) -> Result<()> {
+    if cmd.trim().is_empty() || cmd.contains(['"', '\n', '\\']) {
+        bail!("{cmd:?} is not a check command");
+    }
+    set_toml_value(ws, "check", "cmd", &format!("\"{}\"", cmd.trim()))
+}
+
+/// Set the top-level `model` (`auto`, a family or an id).
+pub fn set_model(ws: &Workspace, model: &str) -> Result<()> {
+    if model.trim().is_empty() || model.contains(['"', '\n', '\\']) {
+        bail!("{model:?} is not a model setting");
+    }
+    set_toml_value(ws, "", "model", &format!("\"{}\"", model.trim()))
+}
+
+fn set_toml_value(ws: &Workspace, table: &str, key: &str, value: &str) -> Result<()> {
+    let path = ws.config_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(&path, with_value(&text, table, key, value))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `text` with `key = value` set under `[table]` (`""`: the top level): the key's line is
+/// rewritten in place (its comment kept), or added at the end of the table, or the table is
+/// appended.
+fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
+    let header = format!("[{table}]");
+    let mut out: Vec<String> = Vec::new();
+    let (mut inside, mut done, mut seen) = (table.is_empty(), false, table.is_empty());
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if inside && !done {
+                out.push(format!("{key} = {value}"));
+                done = true;
+            }
+            inside = !table.is_empty() && t.split('#').next().unwrap_or("").trim() == header;
+            seen |= inside;
+        } else if inside && !done && t.split('=').next().map(str::trim) == Some(key) {
+            let comment = line.find('#').map(|i| format!(" {}", &line[i..]));
+            out.push(format!("{key} = {value}{}", comment.unwrap_or_default()));
+            done = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !done {
+        if !seen {
+            out.push(String::new());
+            out.push(header);
+        }
+        out.push(format!("{key} = {value}"));
+    }
+    out.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn with_show_models(text: &str, on: bool) -> String {
+    with_value(text, "ui", "show_models", if on { "true" } else { "false" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws() -> (tempfile::TempDir, Workspace) {
+        let d = tempfile::tempdir().unwrap();
+        crate::init::init(d.path()).unwrap();
+        let ws = Workspace::find(d.path()).unwrap();
+        (d, ws)
+    }
+
+    #[test]
+    fn the_sandbox_is_set_in_place() {
+        let (_d, ws) = ws();
+        set_sandbox(&ws, false).unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert!(!c.sandbox.enabled);
+        assert!(c.permissions.deny.len() > 5, "the deny list is kept");
+        set_sandbox(&ws, true).unwrap();
+        assert!(crate::config::Config::load(&ws).unwrap().sandbox.enabled);
+    }
+
+    #[test]
+    fn removes_agents_skills_and_extensions_and_refuses_unknown_or_unsafe_names() {
+        let (_d, ws) = ws();
+        crate::agents::new_agent(&ws, "scout", "looks", None, &[]).unwrap();
+        crate::skills::new_skill(&ws, "review", "reviews").unwrap();
+        crate::ext::new_extension(&ws, "hello").unwrap();
+        remove_agent(&ws, "scout").unwrap();
+        remove_skill(&ws, "review").unwrap();
+        remove_extension(&ws, "hello").unwrap();
+        assert!(crate::agents::list(&ws)
+            .unwrap()
+            .iter()
+            .all(|a| a.name != "scout"));
+        assert!(crate::skills::list(&ws).unwrap().is_empty());
+        assert!(!ws.extensions_dir().join("hello.js").exists());
+        assert!(remove_agent(&ws, "scout").is_err());
+        assert!(remove_skill(&ws, "../x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod show_models_tests {
+    use super::with_show_models;
+
+    #[test]
+    fn rewrites_adds_and_appends() {
+        let a = "[ui]\nshow_models = false   # hide\n\n[council]\nx = 1\n";
+        assert_eq!(
+            with_show_models(a, true),
+            "[ui]\nshow_models = true # hide\n\n[council]\nx = 1\n"
+        );
+        let b = "[ui]\n\n[council]\nx = 1\n";
+        assert!(with_show_models(b, true).contains("show_models = true\n[council]"));
+        let c = "model = \"auto\"\n";
+        assert_eq!(
+            with_show_models(c, true),
+            "model = \"auto\"\n\n[ui]\nshow_models = true\n"
+        );
+        let d = "[ui]\n";
+        assert_eq!(with_show_models(d, false), "[ui]\nshow_models = false\n");
+        let e = "model = \"auto\" # picks\n\n[ui]\n";
+        assert_eq!(
+            super::with_value(e, "", "model", "\"sonnet\""),
+            "model = \"sonnet\" # picks\n\n[ui]\n"
+        );
+        assert_eq!(
+            super::with_value("[ui]\n", "flow", "tier", "\"full\""),
+            "[ui]\n\n[flow]\ntier = \"full\"\n"
+        );
+        assert_eq!(
+            super::with_value(
+                "a = 1\n[flow]\ntier = \"auto\"\n[x]\n",
+                "flow",
+                "tier",
+                "\"quick\""
+            ),
+            "a = 1\n[flow]\ntier = \"quick\"\n[x]\n"
+        );
+    }
+}
