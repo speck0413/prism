@@ -226,6 +226,8 @@ impl App {
         let cost = fmt::usd(spent);
         match r {
             Ok((o, lines)) => {
+                // The run is over: an empty box, so Start can't run it again by accident.
+                self.runs.request.clear();
                 for l in lines {
                     self.log(l);
                 }

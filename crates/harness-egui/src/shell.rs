@@ -527,6 +527,7 @@ impl App {
         let signed_out = self.signed_in() == Some(false);
         let waiting_run = self.runs.pending.is_some();
         let busy = self.chat.is_busy();
+        let run_busy = self.runs.started.is_some() || self.runs.answering;
         let (sc, icon, word, sub) = if signed_out {
             (
                 t.error,
@@ -548,6 +549,8 @@ impl App {
                 "Working",
                 "Claude is answering your message",
             )
+        } else if run_busy {
+            (t.running, Icon::Running, "Working", "A run is working")
         } else {
             (t.waiting, Icon::Idle, "Idle", "")
         };
@@ -575,6 +578,7 @@ impl App {
             if let Some(since) = self
                 .chat
                 .busy_since()
+                .or(self.runs.started)
                 .filter(|_| !signed_out && !waiting_run)
             {
                 ui.label(

@@ -607,17 +607,33 @@ fn a_run_starts_from_the_run_box_and_says_how_it_ended() {
     let mut h = open_main(&env);
     click(&mut h, "Runs");
     wait_until(&mut h, "run box", |h| has(h, "Start a run"));
-    // The agent's call makes the check pass.
-    std::fs::write(env.path("t/hook.1"), "touch built").unwrap();
+    // The agent's call makes the check pass, once the test lets it go on.
+    std::fs::write(
+        env.path("t/hook.1"),
+        "while [ ! -f \"$HARNESS_TEST_DIR/go\" ]; do sleep 0.05; done; touch built",
+    )
+    .unwrap();
     type_into(&mut h, "Check command for this run", "test -f built");
     type_into(&mut h, "What the run should do", "make it build");
     shot(&mut h, "63-run-box");
     h.key_press(egui::Key::Enter);
     h.run_ok();
+    // Found by the demo video: the status row said Idle while the run worked.
+    wait_until(&mut h, "status row says working", |h| {
+        has(h, "Working") && has(h, "A run is working")
+    });
+    std::fs::write(env.path("t/go"), "").unwrap();
     wait_until(&mut h, "done", |h| {
         h.query_by_label_contains("Done: the check passed.")
             .is_some()
     });
+    assert!(has(&h, "Idle"));
+    // The box is empty again, so Start can't run the same request by accident.
+    let request = h
+        .query_by_label("What the run should do")
+        .and_then(|n| n.value())
+        .unwrap_or_default();
+    assert_eq!(request, "");
     shot(&mut h, "64-run-box-done");
     assert!(
         env.t("prompt.1").contains("make it build"),
