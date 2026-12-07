@@ -61,6 +61,11 @@ impl Spec {
         }
         self
     }
+    fn badge(mut self, n: u32) -> Self {
+        self.badge = n;
+        self
+    }
+
     fn pressed(mut self, on: bool) -> Self {
         self.pressed = on;
         self
@@ -76,9 +81,9 @@ pub(crate) struct Group {
 }
 
 impl App {
-    /// What needs the person: a missing sign-in.
+    /// What needs the person: a missing sign-in, a run that waits for a choice (N-01).
     pub(crate) fn needs_you_count(&self) -> usize {
-        usize::from(self.signed_in() == Some(false))
+        usize::from(self.signed_in() == Some(false)) + usize::from(self.runs.pending.is_some())
     }
 
     fn folder_ready(&self) -> bool {
@@ -114,6 +119,7 @@ impl App {
                             .when(open, first),
                         spec(Cmd::ShowRuns, "Runs", Icon::Runs)
                             .pressed(self.main == Main::Runs)
+                            .badge(u32::from(self.runs.pending.is_some()))
                             .when(open, first),
                     ],
                 },

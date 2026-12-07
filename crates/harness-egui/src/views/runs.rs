@@ -42,6 +42,7 @@ pub struct RunsState {
     pub(crate) progress: Vec<String>,
     /// How the last run ended: (it worked, the sentence).
     pub(crate) result: Option<(bool, String)>,
+    pub(crate) pending_checked: Option<std::time::Instant>,
 }
 
 impl RunsState {
@@ -64,8 +65,11 @@ impl RunsState {
     }
 }
 
-/// `4:33 PM`-style time of a record: the time today, the date and time otherwise (UTC).
+/// `4:33 PM`-style time of a record on this machine's clock: the time today, the date and time
+/// otherwise.
 fn when(ts: &str, today: &str) -> String {
+    let local = crate::fmt::unix_from_iso(ts).map(harness_core::text::local_iso);
+    let ts = local.as_deref().unwrap_or(ts);
     let (date, time) = (ts.get(..10).unwrap_or(ts), ts.get(11..16).unwrap_or(""));
     if date.len() < 10 || time.is_empty() {
         return "—".to_string();
@@ -98,6 +102,15 @@ impl App {
 
     /// Keep the runs fresh for the status bar and header even when Runs is not shown.
     pub(crate) fn ensure_runs(&mut self) {
+        // A run started in a terminal can stop for the person at any time: look every 2 s.
+        if self
+            .runs
+            .pending_checked
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
+        {
+            self.runs.pending_checked = Some(std::time::Instant::now());
+            self.runs.pending = self.ws().and_then(harness_core::run::pending);
+        }
         if (self.runs.dirty || !self.runs.loaded) && self.ws.as_ref().is_some_and(|w| w.initialised)
         {
             self.refresh_runs_quietly(false);
@@ -450,7 +463,7 @@ impl App {
             .family(crate::fonts::semibold()),
         );
         ui.add_space(4.0);
-        let today = harness_core::engine::now_iso()[..10].to_string();
+        let today = harness_core::text::local_iso(harness_core::detached::now())[..10].to_string();
         let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
         let show_models = self.show_models;
         // Columns: (name, width or 0 = the rest, sort key, right aligned)

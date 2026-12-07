@@ -252,10 +252,14 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         return s;
     }
     let records = crate::stats::load(&ws, None).unwrap_or_default();
-    let today = iso_from_unix(cx.now)[..10].to_string();
+    // "Today" on this machine's clock (F-03: it rolled over at UTC midnight).
+    let today = crate::text::local_iso(cx.now)[..10].to_string();
     s.cost_today_usd = records
         .iter()
-        .filter(|r| r.ts.starts_with(&today))
+        .filter(|r| {
+            crate::text::unix_from_iso(&r.ts)
+                .is_some_and(|u| crate::text::local_iso(u).starts_with(&today))
+        })
         .map(|r| r.cost_usd)
         .sum::<f64>()
         // An empty f64 sum is -0.0, which prints as "$-0.00"; adding 0.0 makes it +0.0.

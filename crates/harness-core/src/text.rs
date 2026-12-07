@@ -4,6 +4,48 @@
 
 use std::path::Path;
 
+/// Seconds east of UTC on this machine at `unix` (0 where the zone is not known: Windows for now).
+pub fn local_offset(unix: u64) -> i64 {
+    #[cfg(unix)]
+    {
+        let t = unix as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers are valid for the call; localtime_r only writes into `tm`.
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return tm.tm_gmtoff as i64;
+        }
+    }
+    let _ = unix;
+    0
+}
+
+/// `unix` on this machine's clock as `YYYY-MM-DDTHH:MM:SS` (F-03: the windows showed UTC).
+pub fn local_iso(unix: u64) -> String {
+    let local = (unix as i64 + local_offset(unix)).max(0) as u64;
+    crate::engine::iso_from_unix(local)
+}
+
+/// Unix seconds of a UTC `2026-12-05T10:00:00Z` (or with fractions), when it parses.
+pub fn unix_from_iso(iso: &str) -> Option<u64> {
+    let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, s) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s).ok()
+}
+
+/// `HH:MM` now on this machine's clock.
+pub fn local_clock_now() -> String {
+    let now = crate::detached::now();
+    local_iso(now).get(11..16).unwrap_or("").to_string()
+}
+
 /// A cost for people, the same in every window: cents from one cent up (`$0.30`, `$12.40`),
 /// tenths of a cent below that (`$0.0045`, `$0.0003`), so a real call never reads `$0.00`;
 /// `<$0.0001` for less, `$0.00` only for nothing at all.

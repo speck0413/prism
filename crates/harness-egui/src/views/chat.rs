@@ -949,6 +949,54 @@ impl App {
         self.ensure_chat();
     }
 
+    /// Reopen a saved chat (C-01): its topics, its conversation so far from the topic file, and
+    /// its session, resumed with the next message.
+    pub(crate) fn open_saved_chat(&mut self, chat: &str) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let Ok(cfg) = harness_core::config::Config::load(&ws) else {
+            return;
+        };
+        let Some(topics) =
+            harness_core::topics::Topics::open_chat(&ws, &cfg.topics, &cfg.backend, chat)
+        else {
+            self.toast("That chat could not be opened.");
+            return;
+        };
+        if let Conn::Ready(c) = &self.chat.conn {
+            c.close();
+        }
+        self.chat.gen += 1;
+        self.chat = ChatState {
+            gen: self.chat.gen,
+            ..ChatState::default()
+        };
+        for (mine, text) in topics.transcript() {
+            self.chat.items.push(if mine {
+                Item::User {
+                    text,
+                    queued: false,
+                    when: String::new(),
+                }
+            } else {
+                Item::Assistant {
+                    text,
+                    when: String::new(),
+                }
+            });
+        }
+        self.chat.session_id = topics.index.current().session.clone();
+        self.chat.topics = Some(topics);
+        // The session resumes with the next message.
+        self.chat.started_once = true;
+        self.log(format!("reopened chat {chat}"));
+        self.show_main(crate::app::Main::Chat);
+    }
+
+    /// The chat on screen, as the chat list knows it (`None`: not saved yet).
+    pub(crate) fn current_chat_id(&self) -> Option<String> {
+        self.chat.topics.as_ref().map(|t| t.index.chat.clone())
+    }
+
     pub(crate) fn open_add_context(&mut self) {
         if let Some(api) = self.api() {
             let list = api
@@ -1717,10 +1765,7 @@ impl App {
 }
 
 fn clock() -> String {
-    harness_core::engine::now_iso()
-        .get(11..16)
-        .unwrap_or("")
-        .to_string()
+    harness_core::text::local_clock_now()
 }
 
 /// Insert a line break at the caret (Ctrl+J).

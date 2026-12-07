@@ -629,3 +629,33 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
         h.query_by_label_contains("/topic:new [name]").is_some()
     });
 }
+
+#[test]
+fn an_earlier_chat_is_listed_and_reopens_with_its_conversation() {
+    // C-01: the sidebar listed only the chat on screen.
+    let env = Env::new();
+    env.init_workspace();
+    let ws = harness_core::workspace::Workspace::at(env.ws_root());
+    let cfg = harness_core::config::Config::load(&ws).unwrap();
+    let mut t = harness_core::topics::Topics::open(&ws, &cfg.topics, "claude", None).unwrap();
+    let now = harness_core::detached::now();
+    t.message("let us plan the garden", now - 3600);
+    t.turn_done("live-old", 500, &[], "Plant tulips in autumn.", now - 3599);
+    let mut h = open_main(&env);
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
+    shot(&mut h, "07-chat-list");
+    click(&mut h, "Open chat let us plan the garden");
+    wait_until(&mut h, "its conversation", |h| {
+        h.query_by_label_contains("Plant tulips in autumn.")
+            .is_some()
+    });
+    send_msg(&mut h, "and roses?");
+    wait_until(&mut h, "resumed", |_h| {
+        (1..4).any(|n| {
+            env.t(&format!("argv.live.{n}"))
+                .contains("--resume\0live-old")
+        })
+    });
+}

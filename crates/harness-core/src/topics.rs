@@ -880,6 +880,43 @@ impl Topics {
         })
     }
 
+    /// Open the saved chat `chat` (the chat list of a window); `None` when it has no index.
+    pub fn open_chat(
+        ws: &Workspace,
+        cfg: &TopicsConfig,
+        backend: &str,
+        chat: &str,
+    ) -> Option<Self> {
+        let index = Index::load(ws, chat)?;
+        let session = index.current().session.clone();
+        let mut t = Self::open(ws, cfg, backend, None).ok()?;
+        // `open` made a fresh index; take the saved one instead (and drop the fresh file).
+        let fresh = t.index.chat.clone();
+        let _ = std::fs::remove_dir_all(chats_dir(ws).join(&fresh));
+        t.index = index;
+        let _ = session;
+        Some(t)
+    }
+
+    /// The turns of the current thread's file, oldest first: `(true, text)` for the person,
+    /// `(false, text)` for the answer. For showing a reopened chat.
+    pub fn transcript(&self) -> Vec<(bool, String)> {
+        let path = topic_file(&self.ws, &self.index.chat, &self.index.current);
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let body = text.split_once(TURN_MARK).map_or("", |(_, b)| b);
+        let mut out = Vec::new();
+        for part in body.split("\n## ").skip(1) {
+            let (who, rest) = part.split_once('\n').unwrap_or((part, ""));
+            let rest = rest.trim().to_string();
+            match who.trim() {
+                "user" if !rest.is_empty() => out.push((true, rest)),
+                "assistant" if !rest.is_empty() => out.push((false, rest)),
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Replace the detector (a classifier chosen by the benchmark).
     pub fn with_detector(mut self, d: Box<dyn Detector>) -> Self {
         self.detector = d;

@@ -429,7 +429,7 @@ impl App {
     pub(crate) fn log(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
         self.log_times.push(
-            harness_core::engine::now_iso()
+            harness_core::text::local_iso(harness_core::detached::now())
                 .get(11..19)
                 .unwrap_or("")
                 .to_string(),

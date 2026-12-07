@@ -46,19 +46,6 @@ impl App {
                 .frame(bar(t.surface_paper, Margin::symmetric(12, 0)))
                 .show(ui, |ui| self.status_bar(ui, &t));
         }
-        if self.header_needed() {
-            Panel::top("status_header")
-                .exact_size(theme::STATUS_HEADER)
-                .frame(bar(
-                    if self.needs_you_count() > 0 {
-                        t.error.bg
-                    } else {
-                        t.surface_paper
-                    },
-                    Margin::symmetric(16, 0),
-                ))
-                .show(ui, |ui| self.status_header(ui, &t));
-        }
         if self.drawer.is_some() && self.ws.is_some() {
             Panel::bottom("drawer")
                 .default_size(theme::DRAWER)
@@ -109,6 +96,23 @@ impl App {
             .show(ui, |ui| {
                 self.main_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                // F-02: one permanent 32 px status row over the main area only, so nothing
+                // jumps when a turn starts or ends.
+                if self.header_needed() {
+                    let fill = if self.needs_you_count() > 0 {
+                        t.error.bg
+                    } else {
+                        t.surface_paper
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .inner_margin(Margin::symmetric(16, 0))
+                        .show(ui, |ui| {
+                            ui.set_height(theme::STATUS_HEADER);
+                            ui.set_width(ui.available_width());
+                            self.status_header(ui, &t);
+                        });
+                }
                 self.main_area(ui, stage);
             });
         self.dialogs(&ctx);
@@ -602,18 +606,74 @@ impl App {
             });
     }
 
+    /// The chats of this project, newest first (C-01): the one on screen, then every saved chat;
+    /// chats older than a week sit under a closed "Earlier". A click reopens a chat.
     fn sidebar_chats_list(&mut self, ui: &mut Ui, t: &Tokens) {
-        let title = self
-            .chat
-            .first_message()
-            .unwrap_or_else(|| "New chat".into());
+        let now = harness_core::detached::now();
+        let current = self.current_chat_id();
+        let saved: Vec<harness_core::topics::Index> = self
+            .ws()
+            .map(harness_core::topics::Index::all)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
+            .collect();
+        let mut open: Option<String> = None;
+        // The chat on screen first when it is not saved yet (a new chat).
+        if current
+            .as_ref()
+            .is_none_or(|c| !saved.iter().any(|i| &i.chat == c))
+        {
+            let title = self
+                .chat
+                .first_message()
+                .unwrap_or_else(|| "New chat".into());
+            if self.chat_row(ui, t, &title, "now", self.main == Main::Chat) {
+                self.show_main(Main::Chat);
+            }
+        }
+        let week = 7 * 24 * 3600;
+        let (recent, earlier): (Vec<_>, Vec<_>) = saved
+            .iter()
+            .partition(|i| now.saturating_sub(i.last_used()) < week);
+        for i in recent {
+            let on = current.as_deref() == Some(i.chat.as_str()) && self.main == Main::Chat;
+            if self.chat_row(ui, t, &i.name(), &crate::fmt::ago(now, i.last_used()), on) {
+                open = Some(i.chat.clone());
+            }
+        }
+        if !earlier.is_empty() {
+            egui::CollapsingHeader::new(format!("Earlier ({})", earlier.len()))
+                .id_salt("earlier_chats")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for i in earlier {
+                        let on = current.as_deref() == Some(i.chat.as_str());
+                        if self.chat_row(ui, t, &i.name(), &crate::fmt::ago(now, i.last_used()), on)
+                        {
+                            open = Some(i.chat.clone());
+                        }
+                    }
+                });
+        }
+        if let Some(chat) = open {
+            if current.as_deref() == Some(chat.as_str()) {
+                self.show_main(Main::Chat);
+            } else {
+                self.open_saved_chat(&chat);
+            }
+        }
+    }
+
+    /// One 28 px chat row: icon, title elided to the width the time leaves (C-02), the time.
+    fn chat_row(&mut self, ui: &mut Ui, t: &Tokens, title: &str, when: &str, on: bool) -> bool {
         let (rect, r) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
-        if r.hovered() || self.main == Main::Chat {
+        if r.hovered() || on {
             ui.painter().rect_filled(
                 rect,
                 4,
-                if self.main == Main::Chat {
+                if on {
                     t.action_selected
                 } else {
                     t.action_hover
@@ -629,140 +689,125 @@ impl App {
             ),
             t.text_secondary,
         );
-        let g = ui.painter().layout_no_wrap(
-            crate::fmt::clip(&title, 28),
+        let time = ui.painter().layout_no_wrap(
+            when.to_string(),
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            t.text_secondary,
+        );
+        let time_w = time.size().x;
+        ui.painter().galley(
+            Pos2::new(
+                rect.max.x - 6.0 - time_w,
+                rect.center().y - time.size().y / 2.0,
+            ),
+            time,
+            t.text_secondary,
+        );
+        let room = (rect.width() - 28.0 - time_w - 14.0).max(20.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            title.to_string(),
             FontId::new(13.0, egui::FontFamily::Proportional),
             t.text_primary,
         );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let g = ui.painter().layout_job(job);
         ui.painter().galley(
             Pos2::new(rect.min.x + 28.0, rect.center().y - g.size().y / 2.0),
             g,
             t.text_primary,
         );
-        ui.painter().text(
-            Pos2::new(rect.max.x - 6.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "now",
-            FontId::new(12.0, egui::FontFamily::Proportional),
-            t.text_secondary,
-        );
-        r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open this chat")
+        let name = format!("Open chat {title}");
+        r.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone())
         });
-        if r.clicked() {
-            self.show_main(Main::Chat);
-        }
+        r.clicked()
     }
 
     // ---- status header ----
 
     fn header_needed(&self) -> bool {
-        self.ws.is_some()
-            && self.stage() == Stage::Main
-            && (self.chat.is_busy() || self.needs_you_count() > 0)
+        // Permanent while a project is open (F-02: it used to come and go with each turn).
+        self.ws.is_some() && self.stage() == Stage::Main
     }
 
+    /// The status row: Needs you (red, the reason and its one action), Working (yellow, Stop), or
+    /// Idle (grey). The money shows only while a turn runs.
     fn status_header(&mut self, ui: &mut Ui, t: &Tokens) {
-        let needs = self.needs_you_count();
-        // One source for money: the Runs list, the same data the Runs panel totals.
-        let spent = self.spent();
+        let signed_out = self.signed_in() == Some(false);
+        let waiting_run = self.runs.pending.is_some();
         let busy = self.chat.is_busy();
-        let (sc, icon, word, sub) = if needs > 0 {
+        let (sc, icon, word, sub) = if signed_out {
             (
                 t.error,
                 Icon::Person,
                 "Needs you",
-                "Claude needs you to sign in".to_string(),
+                "Claude needs you to sign in",
+            )
+        } else if waiting_run {
+            (
+                t.error,
+                Icon::Person,
+                "Needs you",
+                "A run stopped and waits for your choice",
             )
         } else if busy {
             (
                 t.running,
                 Icon::Running,
                 "Working",
-                "Claude is answering your message".to_string(),
+                "Claude is answering your message",
             )
         } else {
-            (t.waiting, Icon::Pause, "Idle", String::new())
+            (t.waiting, Icon::Pause, "Idle", "")
         };
-        let mut run: Option<Cmd> = None;
+        let mut sign_in = false;
+        let mut choose = false;
         let mut stop = false;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            // The state circle (needs you: solid, pulsing).
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-            let (fill, ink) = if needs > 0 {
-                (sc.solid, sc.on_solid)
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if signed_out || waiting_run {
+                chip_icon(ui, Some(icon), word, &sc);
             } else {
-                (sc.bg, sc.fg)
-            };
-            let mut radius = 18.0;
-            if needs > 0 && !self.reduced_motion() {
-                let time = ui.ctx().input(|i| i.time);
-                let k = ((time * std::f64::consts::PI).sin() * 0.5 + 0.5) as f32;
-                ui.painter().circle_filled(
-                    rect.center(),
-                    18.0 + 3.0 * k,
-                    sc.solid.gamma_multiply(0.25 * (1.0 - k)),
+                icons::icon_colored(ui, icon, 16.0, sc.fg);
+                ui.label(
+                    RichText::new(word)
+                        .size(13.0)
+                        .family(crate::fonts::semibold())
+                        .color(sc.fg),
                 );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(60));
-                radius = 18.0;
             }
-            ui.painter().circle_filled(rect.center(), radius, fill);
-            icons::paint(
-                ui,
-                icon,
-                Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
-                ink,
-            );
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(12.0);
-                ui.label(RichText::new(word).text_style(theme::h3()).color(sc.fg));
-                if !sub.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(crate::fmt::clip(&sub, 70))
-                                .size(12.0)
-                                .color(t.text_secondary),
-                        )
-                        .truncate(),
+            if !sub.is_empty() {
+                ui.label(RichText::new(sub).size(13.0).color(t.text_primary));
+            }
+            if busy && !signed_out && !waiting_run {
+                let spent = self.spent();
+                if spent > 0.0 {
+                    ui.label(
+                        RichText::new(format!("{} so far", crate::fmt::usd(spent)))
+                            .size(12.0)
+                            .color(t.text_secondary),
                     );
                 }
-            });
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Spent so far")
-                        .size(12.0)
-                        .color(t.text_secondary),
-                );
-                ui.label(
-                    RichText::new(crate::fmt::usd(spent))
-                        .size(14.0)
-                        .family(crate::fonts::semibold()),
-                );
-            });
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let r = icons::icon_button_sized(ui, Icon::MoreHoriz, "More actions", 18.0, 28.0);
-                egui::Popup::menu(&r).show(|ui| {
-                    if menu_item(ui, Some(Icon::Terminal), "Open the logs", true).clicked() {
-                        run = Some(Cmd::Panel(Drawer::Logs));
-                        ui.close();
-                    }
-                });
-                if busy && button(ui, "Stop").clicked() {
+                if signed_out && primary_button(ui, "Sign in").clicked() {
+                    sign_in = true;
+                } else if waiting_run && !signed_out && primary_button(ui, "Choose").clicked() {
+                    choose = true;
+                }
+                if busy && button_compact(ui, "Stop", true).clicked() {
                     stop = true;
                 }
             });
         });
+        if sign_in {
+            self.sign_in_open = true;
+        }
+        if choose {
+            self.show_main(Main::Runs);
+        }
         if stop {
             self.chat.dialog = crate::views::chat::ChatDialog::Stop;
-        }
-        if let Some(c) = run {
-            self.run_cmd(c);
         }
     }
 
@@ -1180,7 +1225,8 @@ impl App {
     }
 
     pub(crate) fn sign_in_visible(&self) -> bool {
-        self.ws.is_some() && (self.stage() == Stage::SignIn || self.sign_in_open)
+        // W-01: the dialog opens on the welcome screen too.
+        self.stage() == Stage::SignIn || self.sign_in_open
     }
 
     fn shell_overlays(&mut self, ctx: &Context) {
