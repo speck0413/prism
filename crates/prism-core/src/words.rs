@@ -45,7 +45,10 @@ pub fn answering(config: &crate::config::Config) -> (String, bool) {
             }
         }
     }
-    let kind = config.backends.get(&config.backend).map(|b| b.kind.as_str());
+    let kind = config
+        .backends
+        .get(&config.backend)
+        .map(|b| b.kind.as_str());
     if config.backend != "claude" && kind != Some("claude-cli") {
         let n = word(&config.backend).unwrap_or_else(|| config.backend.clone());
         return (n, false);
@@ -73,8 +76,12 @@ mod tests {
         let c = Config::parse("").unwrap();
         assert_eq!(answering(&c), ("Claude".to_string(), true));
         let local = "model = \"qwen4-35b\"\n[models.qwen4-35b]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
-        assert_eq!(answering(&Config::parse(local).unwrap()), ("Qwen".to_string(), false));
-        let by_backend = "backend = \"qwen4\"\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://x/v1\"\n";
+        assert_eq!(
+            answering(&Config::parse(local).unwrap()),
+            ("Qwen".to_string(), false)
+        );
+        let by_backend =
+            "backend = \"qwen4\"\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://x/v1\"\n";
         assert_eq!(answering(&Config::parse(by_backend).unwrap()).0, "Qwen");
     }
 }

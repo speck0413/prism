@@ -551,7 +551,12 @@ impl App {
                 format!("{who} is answering your message"),
             )
         } else if run_busy {
-            (t.running, Icon::Running, "Working", "A run is working".to_string())
+            (
+                t.running,
+                Icon::Running,
+                "Working",
+                "A run is working".to_string(),
+            )
         } else {
             (t.waiting, Icon::Idle, "Idle", String::new())
         };
@@ -811,7 +816,10 @@ impl App {
                 )
                 .on_hover_text("People looking at this chat now");
             }
-            if let Some(ok) = self.signed_in().filter(|_| !self.is_remote()) {
+            if let Some(ok) = self
+                .signed_in()
+                .filter(|_| !self.is_remote() && self.claude_active())
+            {
                 let (ic, col, txt) = if ok {
                     (Icon::CheckCircle, t.ok.fg, "Signed in")
                 } else {
@@ -903,7 +911,7 @@ impl App {
                     .map_or("–".to_string(), |p| format!("{p:.0}%"));
                 let pressed = self.drawer == Some(Drawer::Context);
                 if bar_item(ui, Icon::Speed, &ctx_text, t.text_secondary, t, pressed)
-                    .on_hover_text("How full Claude's memory is")
+                    .on_hover_text(format!("How full {}'s memory is", self.answering()))
                     .clicked()
                 {
                     run = Some(Cmd::Panel(Drawer::Context));

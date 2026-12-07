@@ -143,7 +143,7 @@ impl App {
             ui.set_max_width(720.0);
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(
-                RichText::new("How full Claude's memory is")
+                RichText::new(format!("How full {}'s memory is", self.answering()))
                     .size(12.0)
                     .family(crate::fonts::semibold())
                     .color(t.text_secondary),

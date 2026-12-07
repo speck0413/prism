@@ -786,7 +786,10 @@ mod tests {
                 why.starts_with("Commands run without a sandbox here"),
                 "{why}"
             );
-            assert!(why.contains("Still active: Prism stops shell commands"), "{why}");
+            assert!(
+                why.contains("Still active: Prism stops shell commands"),
+                "{why}"
+            );
         }
     }
 
@@ -1315,7 +1318,10 @@ mod tests {
         }) else {
             panic!("native Windows has no sandbox");
         };
-        assert!(why.starts_with("Commands run without a sandbox here"), "{why}");
+        assert!(
+            why.starts_with("Commands run without a sandbox here"),
+            "{why}"
+        );
         assert!(why.contains("agent CLI sandbox"), "{why}");
         assert!(why.contains("outside this folder"), "{why}");
         assert!(why.contains("not a sandbox"), "{why}");

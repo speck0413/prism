@@ -226,7 +226,15 @@ impl App {
             return false;
         };
         // What Settings writes is the app's own write, not a change made outside (R5).
-        for item in ["config", "models", "agents", "mcp", "skills", "extensions", "memory"] {
+        for item in [
+            "config",
+            "models",
+            "agents",
+            "mcp",
+            "skills",
+            "extensions",
+            "memory",
+        ] {
             self.writing(item);
         }
         match f(&*api) {
@@ -250,7 +258,11 @@ impl App {
             return;
         };
         let installed = !matches!(self.auth, Some(crate::auth::Status::NotInstalled));
-        let mut lines = prism_core::checkup::run(&ws, installed, self.signed_in().filter(|_| self.claude_active()));
+        let mut lines = prism_core::checkup::run(
+            &ws,
+            installed,
+            self.signed_in().filter(|_| self.claude_active()),
+        );
         lines.sort_by_key(|l| match l.level {
             Level::Problem => 0,
             Level::Warn => 1,

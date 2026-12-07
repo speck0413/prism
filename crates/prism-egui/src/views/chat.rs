@@ -2018,7 +2018,11 @@ impl App {
                 t.text_disabled
             },
         );
-        let name = if stop { format!("Stop {who}") } else { "Send".to_string() };
+        let name = if stop {
+            format!("Stop {who}")
+        } else {
+            "Send".to_string()
+        };
         br.widget_info(move || {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name.clone())
         });

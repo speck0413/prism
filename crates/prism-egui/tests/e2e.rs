@@ -328,12 +328,22 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         h.run_ok();
     }
-    assert_eq!(h.state().reload_hint(), None, "own settings change was reported as outside");
+    assert_eq!(
+        h.state().reload_hint(),
+        None,
+        "own settings change was reported as outside"
+    );
     // A hand edit of prism.toml still does.
     let cfg = env.ws_root().join(".prism/prism.toml");
     std::fs::write(&cfg, toml + "\n# edited by hand\n").unwrap();
-    wait_until(&mut h, "outside change", |h| h.state().reload_hint().is_some());
-    assert!(h.state().reload_hint().unwrap().contains(&"config".to_string()));
+    wait_until(&mut h, "outside change", |h| {
+        h.state().reload_hint().is_some()
+    });
+    assert!(h
+        .state()
+        .reload_hint()
+        .unwrap()
+        .contains(&"config".to_string()));
     // S-01: the helpers Prism needs cannot be removed from the window.
     click(&mut h, "Helpers section");
     wait_until(&mut h, "helpers", |h| {
@@ -1235,7 +1245,11 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
     assert!(has(&h, "Ask Claude about this project"));
     drop(h);
     // The same folder with a local model answering: nothing to sign in to.
-    let text = claude_toml.lines().filter(|l| !l.trim_start().starts_with("model =")).collect::<Vec<_>>().join("\n");
+    let text = claude_toml
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("model ="))
+        .collect::<Vec<_>>()
+        .join("\n");
     std::fs::write(&cfg, format!("model = \"qwen4\"\n{text}{LOCAL}")).unwrap();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main (local)", |h| h.state().stage_name() == "main");

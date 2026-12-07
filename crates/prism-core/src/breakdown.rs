@@ -366,7 +366,11 @@ pub fn configured_window(config: &crate::config::Config, model: &str) -> Option<
     let entries = &config.models.entries;
     entries
         .get(model)
-        .or_else(|| entries.values().find(|e| !e.model.is_empty() && e.model == model))
+        .or_else(|| {
+            entries
+                .values()
+                .find(|e| !e.model.is_empty() && e.model == model)
+        })
         .map(|e| e.context_window)
         .filter(|c| *c > 0)
 }

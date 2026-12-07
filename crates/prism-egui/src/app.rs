@@ -332,8 +332,7 @@ impl App {
             return Stage::SignIn;
         }
         // Another backend (a local model) has nothing to sign in to.
-        let signed_in =
-            matches!(self.auth, Some(auth::Status::SignedIn)) || !self.claude_active();
+        let signed_in = matches!(self.auth, Some(auth::Status::SignedIn)) || !self.claude_active();
         if self.auth.is_none() {
             return Stage::Checking;
         }
