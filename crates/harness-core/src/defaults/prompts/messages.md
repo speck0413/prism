@@ -61,6 +61,7 @@ run_tests_changed: The agent changed tests that existed before the run ({{files}
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+topic_surgery_removed: That command was removed. /topics lists the topics, /topic chooses one, /new-topic starts one.
 topic_card_why: This looks like a different subject from "{{label}}".
 topic_card_why_match: This looks like your earlier topic "{{label}}".
 topic_card_hint: Keeping it carries {{tokens}}k of context (about ${{carry}}); a new topic starts at about ${{fresh}}.
@@ -78,25 +79,15 @@ topic_row: {{n}}. {{label}} ({{messages}} messages, {{files}} files){{related}}{
 topic_related: ", linked to {{labels}}"
 topic_route: This looks like "{{label}}" ({{tokens}}k, {{cache}}, about ${{carry}} to carry on there). Enter = go there | c = carry on here | n = new topic | p = bring topics of other chats
 topic_chat_named: This chat is called "{{name}}".
-topic_usage_rename: Usage: /rename-topic [number] new label
-topic_usage_merge: Usage: /merge-topic 2 into 1 (numbers from /topics)
-topic_usage_move: Usage: /move-topic [last|3|2-4] to 2 (numbers from /topics messages and /topics)
-topic_usage_split: Usage: /split-topic [last|3|2-4] label (those messages become a new topic)
-topic_renamed: Topic renamed to "{{label}}".
-topic_merged: "{{from}}" is now part of "{{into}}".
-topic_moved: Moved {{count}} message(s) to "{{label}}".
-topic_move_none: No such message in this topic (see /topics messages).
-topic_split: Those messages are now their own topic, "{{label}}", linked to this one.
 topic_auto: Auto: the topic is chosen for each message.
 topic_auto_label: Auto
 topic_auto_brief: the topic is chosen for each message
 topic_chosen: Using "{{label}}" for every message until you choose Auto (/topic auto).
 topic_selector_header: Topic for your messages (/topic auto or /topic N):
 topic_brief_line: "     {{brief}}"
-topic_more: More: /topic (choose the topic), /topics help (manage topics).
+topic_more: More: /topic chooses the topic for your messages.
 topic_now: "[topic: {{label}}]"
 topic_now_chosen: "[topic: {{label}}, chosen]"
-topic_removed: Removed {{count}} message(s) from this topic.
 topic_btn_carry: Carry on
 topic_btn_go: Go to that topic
 topic_btn_here: Carry on here

@@ -25,8 +25,7 @@ Topics work in the terminal app (`harness`), the desktop window (`harness-gui`) 
 - Choosing the topic: the terminal app shows `Topic: Auto (X)` on the message line, Ctrl+O cycles
   Auto and the topics, `/topic` lists them with briefs; the window has a Topic dropdown above the
   message box. Auto lets the router decide.
-- Also in all three: `/topics` (with briefs), `/topics help` (advanced: move, remove, split,
-  merge, rename), `/back`, `/new-topic`, `/import-topic`.
+- Also in all three: `/topics` (with briefs), `/topic`, `/back`, `/new-topic`, `/import-topic`.
 - The classifier: deterministic rules, plus one cheap Haiku call (about $0.0002) only when the
   rules are unsure and the chat is big; no Claude login or offline means rules only. `judge = "off"`
   under `[topics]` turns the call off.
@@ -59,8 +58,6 @@ Topics work in the terminal app (`harness`), the desktop window (`harness-gui`) 
 - With no desktop folder dialog (no xdg portal) "Open folder…" asks for the path in a box;
   "Type a folder path…" in the Open folder menu does the same.
 - Importing the last check's output is not built; topics hold your messages, replies and files.
-- Topic management (move, remove, split, merge, rename) is by command only; no menus yet.
 - Not benchmarked: whether topics beat one long thread is untested; do not merge on feel.
 - The wall between chats needs `[sandbox] enabled = true`; with it off only the Read tool is stopped.
-- Moving or removing a message edits the topic files, not what a running session already read.
 - Built and tested on Linux; macOS paths and the sandbox are untried here.

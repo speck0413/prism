@@ -571,58 +571,6 @@ fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
     let _ = std::fs::write(path, out);
 }
 
-/// The turns of a thread's file (everything after the header).
-fn read_body(ws: &Workspace, chat: &str, id: &str) -> String {
-    let text = std::fs::read_to_string(topic_file(ws, chat, id)).unwrap_or_default();
-    text.split_once(TURN_MARK)
-        .map_or(String::new(), |(_, b)| b.to_string())
-}
-
-fn write_body(ws: &Workspace, chat: &str, t: &Thread, body: &str) {
-    let path = topic_file(ws, chat, &t.id);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, format!("{}{body}", header(chat, t)));
-}
-
-/// The turns of a body, each as the text after its `## user` heading (the answer included).
-fn parse_turns(body: &str) -> Vec<String> {
-    body.split("\n## user\n")
-        .skip(1)
-        .map(String::from)
-        .collect()
-}
-
-fn join_turns(turns: &[String]) -> String {
-    turns.iter().map(|t| format!("\n## user\n{t}")).collect()
-}
-
-fn user_text(turn: &str) -> String {
-    turn.split("\n## assistant\n")
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_string()
-}
-
-/// "last", "3" or "2-4" as zero-based inclusive positions among `len` turns.
-fn parse_range(word: &str, len: usize) -> Option<(usize, usize)> {
-    if len == 0 {
-        return None;
-    }
-    if word == "last" {
-        return Some((len - 1, len - 1));
-    }
-    let (a, b) = word.split_once('-').unwrap_or((word, word));
-    let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
-    (a >= 1 && a <= b && b <= len).then_some((a - 1, b - 1))
-}
-
-fn looks_like_range(word: &str) -> bool {
-    word == "last" || (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit() || c == '-'))
-}
-
 /// The most frequent subject words of a topic, as a brief when no model writes one.
 fn keyword_brief(t: &Thread) -> String {
     let mut count: std::collections::BTreeMap<String, usize> = Default::default();
@@ -1500,13 +1448,8 @@ impl Topics {
         };
         Some(match cmd {
             "/topics" if arg.is_empty() => say(self.list()),
-            "/topics" if arg == "help" => {
-                say(vec![templates::text(Some(&self.ws), "topic-help", &[])])
-            }
-            "/topics" if arg == "messages" => say(self.message_lines()),
             "/topics" => self.goto(arg),
             "/topic" => self.select(arg),
-            "/remove-topic" => self.remove(arg),
             "/new-topic" => {
                 let parent = self.index.current().label.clone();
                 self.index.branch(arg, &self.backend);
@@ -1544,10 +1487,10 @@ impl Topics {
                 }
             }
             "/import-topic" => self.import(arg),
-            "/rename-topic" => self.rename(arg),
-            "/merge-topic" => self.merge(arg),
-            "/move-topic" => self.move_last(arg),
-            "/split-topic" => self.split(arg),
+            // Removed (owner, 2026-12-07): one plain line instead.
+            "/rename-topic" | "/merge-topic" | "/move-topic" | "/split-topic" | "/remove-topic" => {
+                self.say("topic_surgery_removed", &[])
+            }
             _ => return None,
         })
     }
@@ -1563,191 +1506,6 @@ impl Topics {
             say: vec![self.msg(key, vars)],
             ..Reply::default()
         }
-    }
-
-    /// Rewrite the file of thread `i` from its current label and files (turns kept).
-    fn refresh_file(&self, i: usize) {
-        let t = self.index.threads[i].clone();
-        write_turn(&self.ws, &self.index.chat, &t, "user", "");
-    }
-
-    /// `/rename-topic [N] <label>`: N defaults to the current topic.
-    fn rename(&mut self, arg: &str) -> Reply {
-        let (n, label) = match arg.split_once(char::is_whitespace) {
-            Some((n, rest)) if n.parse::<usize>().is_ok() => (Some(n), rest.trim()),
-            _ => (None, arg),
-        };
-        let at = match n {
-            Some(n) => self.nth(n),
-            None => self
-                .index
-                .threads
-                .iter()
-                .position(|t| t.id == self.index.current),
-        };
-        let Some(i) = at.filter(|_| !label.is_empty()) else {
-            return self.say("topic_usage_rename", &[]);
-        };
-        self.index.threads[i].label = label.to_string();
-        self.refresh_file(i);
-        self.save();
-        self.say("topic_renamed", &[("label", label)])
-    }
-
-    /// The turns of thread `i`, from its file.
-    fn turns_of(&self, i: usize) -> Vec<String> {
-        parse_turns(&read_body(
-            &self.ws,
-            &self.index.chat,
-            &self.index.threads[i].id,
-        ))
-    }
-
-    /// Replace thread `i`'s turns: the file and the index's messages stay in step.
-    fn set_turns(&mut self, i: usize, turns: &[String]) {
-        let mut msgs: Vec<String> = turns.iter().map(|t| user_text(t)).collect();
-        let extra = msgs.len().saturating_sub(MAX_MESSAGES);
-        msgs.drain(..extra);
-        self.index.threads[i].messages = msgs;
-        self.index.threads[i].brief.clear();
-        self.refresh_brief(i);
-        let t = self.index.threads[i].clone();
-        write_body(&self.ws, &self.index.chat, &t, &join_turns(turns));
-    }
-
-    /// `/merge-topic A into B`: B takes A's messages, files and turns; A is gone.
-    fn merge(&mut self, arg: &str) -> Reply {
-        let parts: Vec<&str> = arg.split_whitespace().filter(|w| *w != "into").collect();
-        let (Some(a), Some(b)) = (
-            parts.first().and_then(|n| self.nth(n)),
-            parts.get(1).and_then(|n| self.nth(n)),
-        ) else {
-            return self.say("topic_usage_merge", &[]);
-        };
-        if a == b || parts.len() != 2 {
-            return self.say("topic_usage_merge", &[]);
-        }
-        let from = self.index.threads[a].clone();
-        let into_id = self.index.threads[b].id.clone();
-        let mut turns = self.turns_of(b);
-        turns.extend(self.turns_of(a));
-        for f in &from.files {
-            if !self.index.threads[b].files.contains(f) {
-                self.index.threads[b].files.push(f.clone());
-            }
-        }
-        self.set_turns(b, &turns);
-        let _ = std::fs::remove_file(topic_file(&self.ws, &self.index.chat, &from.id));
-        let was_current = self.index.current == from.id;
-        self.index.threads.remove(a);
-        if self.pinned.as_deref() == Some(from.id.as_str()) {
-            self.pinned = Some(into_id.clone());
-        }
-        for t in &mut self.index.threads {
-            if t.parent.as_deref() == Some(from.id.as_str()) {
-                t.parent = Some(into_id.clone());
-            }
-            t.related.retain(|r| *r != from.id);
-            if t.id != into_id && from.related.contains(&t.id) && !t.related.contains(&into_id) {
-                t.related.push(into_id.clone());
-            }
-        }
-        let into_label = self
-            .index
-            .thread(&into_id)
-            .map(|t| t.label.clone())
-            .unwrap_or_default();
-        let mut reply = self.say(
-            "topic_merged",
-            &[("from", &from.label), ("into", &into_label)],
-        );
-        if was_current {
-            self.index.current = into_id.clone();
-            let t = self.index.thread(&into_id).cloned().unwrap_or_default();
-            reply.switch = Some(resume_or_fresh(&t));
-        }
-        self.save();
-        reply
-    }
-
-    fn current_pos(&self) -> Option<usize> {
-        self.index
-            .threads
-            .iter()
-            .position(|t| t.id == self.index.current)
-    }
-
-    /// `/move-topic [range] to N`: messages (and their answers) of this topic go to topic N.
-    /// A range is `last` (the default), `3` or `2-4`, numbered as `/topics messages` shows.
-    fn move_last(&mut self, arg: &str) -> Reply {
-        let words: Vec<&str> = arg.split_whitespace().collect();
-        let Some(to) = words.iter().rev().find_map(|w| self.nth(w)) else {
-            return self.say("topic_usage_move", &[]);
-        };
-        let range = words
-            .first()
-            .copied()
-            .filter(|w| looks_like_range(w))
-            .unwrap_or("last");
-        let range = if words.len() == 1 { "last" } else { range };
-        self.move_range(range, Some(to))
-    }
-
-    /// `/remove-topic [range]`: take messages out of this topic (nothing is sent anywhere).
-    fn remove(&mut self, arg: &str) -> Reply {
-        let range = arg.split_whitespace().next().unwrap_or("last");
-        self.move_range(range, None)
-    }
-
-    /// Move (`Some(to)`) or drop (`None`) the range of turns of the current topic.
-    fn move_range(&mut self, range: &str, to: Option<usize>) -> Reply {
-        let Some(from) = self.current_pos() else {
-            return self.say("topic_move_none", &[]);
-        };
-        if to == Some(from) {
-            return self.say("topic_usage_move", &[]);
-        }
-        let mut turns = self.turns_of(from);
-        let Some((a, b)) = parse_range(range, turns.len()) else {
-            return self.say("topic_move_none", &[]);
-        };
-        let taken: Vec<String> = turns.drain(a..=b).collect();
-        let count = taken.len().to_string();
-        self.set_turns(from, &turns);
-        let reply = match to {
-            Some(to) => {
-                let mut into = self.turns_of(to);
-                into.extend(taken);
-                self.set_turns(to, &into);
-                let label = self.index.threads[to].label.clone();
-                self.say("topic_moved", &[("label", &label), ("count", &count)])
-            }
-            None => self.say("topic_removed", &[("count", &count)]),
-        };
-        self.save();
-        reply
-    }
-
-    /// `/split-topic [range] label`: those messages (default the last) start a new topic linked to
-    /// this one.
-    fn split(&mut self, arg: &str) -> Reply {
-        let (range, label) = match arg.split_once(char::is_whitespace) {
-            Some((r, rest)) if looks_like_range(r) => (r, rest.trim()),
-            _ => ("last", arg),
-        };
-        let Some(from) = self.current_pos().filter(|_| !label.is_empty()) else {
-            return self.say("topic_usage_split", &[]);
-        };
-        if parse_range(range, self.turns_of(from).len()).is_none() {
-            return self.say("topic_usage_split", &[]);
-        }
-        let parent = self.index.threads[from].id.clone();
-        self.index.branch(label, &self.backend);
-        let to = self.index.threads.len() - 1;
-        self.index.current = parent;
-        let mut r = self.move_range(range, Some(to));
-        r.say = vec![self.msg("topic_split", &[("label", label)])];
-        r
     }
 
     /// `/topic [auto|N]`: the selector. Auto lets the router decide; a number sends the next
@@ -1969,26 +1727,6 @@ impl Topics {
             }
         }
         out
-    }
-
-    /// The current topic's messages, numbered for `/move-topic` and `/remove-topic`.
-    fn message_lines(&self) -> Vec<String> {
-        let Some(i) = self.current_pos() else {
-            return vec![self.msg("topic_move_none", &[])];
-        };
-        let turns = self.turns_of(i);
-        if turns.is_empty() {
-            return vec![self.msg("topic_move_none", &[])];
-        }
-        turns
-            .iter()
-            .enumerate()
-            .map(|(n, t)| {
-                let first = user_text(t);
-                let first = first.lines().next().unwrap_or("");
-                format!("{}. {}", n + 1, first.chars().take(80).collect::<String>())
-            })
-            .collect()
     }
 
     fn list(&self) -> Vec<String> {

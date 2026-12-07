@@ -91,7 +91,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "topic-brief",
         include_str!("defaults/prompts/topic-brief.md"),
     ),
-    ("topic-help", include_str!("defaults/prompts/topic-help.md")),
     (
         "topic-judge",
         include_str!("defaults/prompts/topic-judge.md"),

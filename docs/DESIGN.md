@@ -815,12 +815,11 @@ an existing one, or a new one.
   the message there. Example: "let's research TVs" names the chat and the first topic; "what mixer
   goes with surround sound" offers a new topic "Mixer" linked to TVs; "I bought TV X" offers to go
   back to TVs; a new chat "Christmas lights" knows nothing of the first.
-- Commands: `/topics` (list, with links; `/topics N` goes to topic N), `/new-topic [label]`,
-  `/import-topic [other|<chat>]`, `/back` (resume the parent's session), and, minimal, `/rename-topic
-  [N] label`, `/merge-topic A into B` (B takes A's messages, files and turns; A is removed),
-  `/move-topic last to N` (the last message and its answer), `/split-topic label` (the last message
-  becomes a new linked topic). A switch ends the live session and resumes or starts another; the old
-  one stays resumable.
+- Commands: `/topics` (list, with links; `/topics N` goes to topic N), `/topic` (the selector),
+  `/new-topic [label]`, `/import-topic [other|<chat>]`, `/back` (resume the parent's session). A
+  switch ends the live session and resumes or starts another; the old one stays resumable. The
+  topic-surgery commands (rename, move, remove, split, merge) were removed (owner, 2026-12-07; the
+  council found nothing asked for them); typed, they answer with one plain line.
 - *Selector:* `/topic` shows Auto first (the router decides, the default) and then every topic with
   its brief; `/topic N` sends every message against topic N until `/topic auto`. Every message shows
   `[topic: ...]` (with `, chosen` when pinned). `Topics::selector()` and `Topics::pin()` are the API a
@@ -830,12 +829,6 @@ an existing one, or a new one.
 - *Briefs:* each topic has a label and a 1-3 line brief of what it is about overall (index and file
   header). It is the topic's top keywords unless `[topics] brief` names a small-model command, and is
   written again after `brief_every` (5) new messages. Shown by `/topics` and the selector.
-- *Prune and migrate:* `/topics messages` numbers the topic's messages; `/move-topic [last|3|2-4] to
-  N`, `/remove-topic [range]`, `/split-topic [range] label`, `/merge-topic A into B`, `/rename-topic`.
-  The topic files are the source of truth: moved messages (with their answers) are rewritten into
-  the target's file, so they are searchable there, and the index follows. A session's own memory
-  is not edited (an agent that already read a message still has it in that session).
-  These are advanced: `/topics` ends with a hint and `/topics help` lists them; nothing asks for them.
 - Off (`enabled = false`): none of this runs, nothing is written, and `/topics` is an ordinary message.
 
 **Code.** `harness-core/src/topics.rs` (index, files, detector, judge, cost, the `Topics` state

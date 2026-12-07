@@ -4808,34 +4808,21 @@ fn topics_tv_mixer_flow_routes_back_links_and_keeps_chats_apart() {
 }
 
 #[test]
-fn topics_can_be_renamed_moved_split_and_merged() {
+fn the_removed_topic_commands_say_so_in_one_line() {
     let env = Env::topics(true);
     let mut chat = env.chat(&[]);
     turn(&mut chat, "let's research TVs", "live-1");
-    chat.send("which audio mixer works with surround sound");
-    chat.wait_for("Enter = carry on");
-    chat.send("n");
-    chat.wait_for("session live-2");
-    chat.send("/rename-topic Mixers");
-    chat.wait_for("Topic renamed to \"Mixers\"");
-    chat.send("/move-topic last to 1");
-    chat.wait_for("Moved 1 message(s) to \"let's research TVs\"");
-    chat.send("/split-topic");
-    chat.wait_for("Usage: /split-topic");
-    chat.send("/merge-topic 2 into 1");
-    chat.wait_for("\"Mixers\" is now part of \"let's research TVs\"");
-    chat.send("/topics");
-    chat.wait_for("1. let's research TVs (2 messages");
+    for cmd in [
+        "/rename-topic Mixers",
+        "/move-topic last to 1",
+        "/split-topic x",
+        "/merge-topic 2 into 1",
+        "/remove-topic last",
+    ] {
+        chat.send(cmd);
+        chat.wait_for("That command was removed.");
+    }
     chat.finish();
-    let idx = env.chat_indexes();
-    assert_eq!(idx[0]["threads"].as_array().unwrap().len(), 1);
-    let id = idx[0]["chat"].as_str().unwrap();
-    let file = env.ws_file(&format!(".harness/chats/{id}/topics/t1.md"));
-    assert!(file.contains("which audio mixer works"), "{file}");
-    assert!(!env
-        .workspace()
-        .join(format!(".harness/chats/{id}/topics/t2.md"))
-        .exists());
 }
 
 #[test]
@@ -4935,7 +4922,7 @@ fn topics_resume_finds_the_chat_and_new_topic_names_itself_from_its_first_messag
 }
 
 #[test]
-fn topics_are_on_by_default_and_help_lists_the_advanced_commands() {
+fn topics_are_on_by_default_and_list_with_a_hint() {
     let env = Env::topics(true);
     let toml = env.ws_file(".harness/harness.toml");
     assert!(
@@ -4945,10 +4932,7 @@ fn topics_are_on_by_default_and_help_lists_the_advanced_commands() {
     let mut chat = env.chat(&[]);
     turn(&mut chat, FIRST, "live-1");
     chat.send("/topics");
-    chat.wait_for("More: /topic (choose the topic), /topics help");
-    chat.send("/topics help");
-    chat.wait_for("advanced");
-    chat.wait_for("/merge-topic A into B");
+    chat.wait_for("More: /topic chooses the topic for your messages.");
     chat.finish();
 }
 
@@ -5027,59 +5011,6 @@ fn topics_have_briefs_that_follow_the_topic_and_a_small_model_may_write_them() {
         .contains("brief: Fixing the login checks"));
 }
 
-#[test]
-fn topics_messages_can_be_moved_removed_and_split_and_stay_searchable() {
-    let env = Env::topics(true);
-    let mut chat = env.chat(&[]);
-    turn(&mut chat, FIRST, "live-1");
-    chat.send(OTHER);
-    chat.wait_for("Enter = carry on");
-    chat.send("n");
-    chat.wait_for("session live-2");
-    // Back on topic 1, with two more messages that belong elsewhere.
-    chat.send("/back");
-    chat.wait_for("Back on");
-    turn(
-        &mut chat,
-        "the login validation needs a retry limit",
-        "live-1",
-    );
-    turn(
-        &mut chat,
-        "the login validation retry limit is five",
-        "live-1",
-    );
-    chat.send("/topics messages");
-    chat.wait_for("1. edit src/auth.rs fix the login validation");
-    chat.wait_for("3. the login validation retry limit is five");
-    // Move messages 2-3 to topic 2; they are searchable there.
-    chat.send("/move-topic 2-3 to 2");
-    chat.wait_for("Moved 2 message(s) to \"write the quarterly billing report");
-    chat.send("/remove-topic 9");
-    chat.wait_for("No such message in this topic");
-    chat.send("/split-topic 1 Auth work");
-    chat.wait_for("their own topic, \"Auth work\"");
-    chat.send("/remove-topic last");
-    chat.wait_for("No such message in this topic");
-    chat.finish();
-    let idx = env.chat_indexes();
-    let id = idx[0]["chat"].as_str().unwrap();
-    let t2 = env.ws_file(&format!(".harness/chats/{id}/topics/t2.md"));
-    assert!(t2.contains("retry limit is five"), "{t2}");
-    assert!(t2.contains("write the quarterly billing report"), "{t2}");
-    let t3 = env.ws_file(&format!(".harness/chats/{id}/topics/t3.md"));
-    assert!(t3.starts_with("# Auth work\n"), "{t3}");
-    assert!(
-        t3.contains("edit src/auth.rs fix the login validation"),
-        "{t3}"
-    );
-    let t1 = env.ws_file(&format!(".harness/chats/{id}/topics/t1.md"));
-    assert!(!t1.contains("retry limit"), "{t1}");
-    let threads = idx[0]["threads"].as_array().unwrap();
-    assert_eq!(threads[0]["messages"].as_array().unwrap().len(), 0);
-    assert_eq!(threads[1]["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(threads[2]["related"][0], "t1");
-}
 
 /// The `--settings` JSON of a start, parsed.
 fn settings_of(env: &Env, n: u32) -> serde_json::Value {
