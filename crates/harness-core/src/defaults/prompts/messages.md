@@ -57,7 +57,8 @@ esc_no_pending: Nothing is waiting for a choice. Give your words: harness run ".
 esc_bad_option: That option is not on offer here.
 esc_need_text: That option needs a line of text: add --text "...".
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
-route_start: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
+route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
+route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
 ---
 One short line per message the harness puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave

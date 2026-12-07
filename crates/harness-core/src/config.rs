@@ -41,13 +41,15 @@ pub struct Config {
     pub escalate: EscalateConfig,
 }
 
-/// `[escalate]`: what happens when the check fails twice on one size.
+/// `[escalate]`: what happens when the check fails. By default the run steps up a size by itself;
+/// with `auto = false` it stops after two failures on one size and recommends what to do.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct EscalateConfig {
     /// The option Enter takes: `add-fact`, `size-up` or `stop`.
     pub default: String,
-    /// True: step up a size on the first failed check without asking (the old behaviour).
+    /// True (the default): step up a size on the first failed check without asking. False: the
+    /// recommend mode: stop after two failed checks on one size and show the options.
     pub auto: bool,
 }
 
@@ -55,7 +57,7 @@ impl Default for EscalateConfig {
     fn default() -> Self {
         Self {
             default: "add-fact".into(),
-            auto: false,
+            auto: true,
         }
     }
 }
@@ -283,8 +285,8 @@ impl Default for TestbenchConfig {
     }
 }
 
-/// `[route]`: the sizes of a run. It starts on `small` at low effort; a size up is the user's
-/// choice after two failed checks (or `[escalate] auto`), in a new session with a handoff.
+/// `[route]`: the sizes of a run. It starts on `small` at low effort; a failed check steps up
+/// by itself (or, with `[escalate] auto = false`, is the user's choice after two failures), in a new session with a handoff.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct RouteConfig {

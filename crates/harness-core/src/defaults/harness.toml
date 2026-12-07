@@ -63,7 +63,7 @@ run_usd = 10.0                   # stops the run as needs-you at this many dolla
 [testbench]                      # `harness run --blind` (a testbench author); no model is called
 blind = ["rtl", "src"]           # folders a blind run cannot read: the sandbox hides them
 
-[route]                          # the sizes of a run: it starts on small at low effort; size-up (your choice, or [escalate] auto) goes up one, in a new session
+[route]                          # the sizes of a run: it starts on small at low effort; a failed check goes up one size (or, with [escalate] auto = false, your choice), in a new session
 small = "haiku"                  # where every run starts (a family word floats to the newest model)
 medium = "sonnet"                # where a failed check sends the run
 large = ""                       # where a failed check on medium sends it; empty = the ladder stops at medium
@@ -71,9 +71,9 @@ effort_small = "low"             # Claude Code's effort for each
 effort_medium = "medium"
 effort_large = "high"
 
-[escalate]                       # a check that fails twice on one size stops the run and asks you
-default = "add-fact"             # what Enter takes: add-fact | size-up | stop
-auto = false                     # true: step up a size on the first failed check without asking (the old behaviour)
+[escalate]                       # what a failed check does
+auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
+default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop
 
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often

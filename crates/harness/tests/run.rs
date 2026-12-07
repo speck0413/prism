@@ -73,6 +73,14 @@ impl Env {
         env
     }
 
+    /// Turn on the opt-in recommend mode: `[escalate] auto = false`.
+    fn recommend(&self) {
+        let cfg = self.workspace().join(".harness/harness.toml");
+        let t = std::fs::read_to_string(&cfg).unwrap();
+        assert!(t.contains("auto = true"));
+        std::fs::write(&cfg, t.replace("auto = true", "auto = false")).unwrap();
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -195,6 +203,7 @@ fn the_users_words_reach_the_agent_unchanged_with_the_search_line_and_the_run_is
 /// A run whose check fails on the first two calls (the third succeeds when `built` exists).
 fn stopped_env() -> (Env, Output) {
     let env = Env::new(Some("echo STILL-RED; test -f built"));
+    env.recommend();
     env.write("CLAUDE.md", GOOD_RULES);
     for n in [1, 2] {
         std::fs::write(
@@ -260,6 +269,7 @@ fn a_first_failed_check_retries_at_the_same_size_and_a_second_stops_for_the_user
     assert_eq!(n["tried"], "tried the obvious fix");
     // Headless is the same exit code.
     let h = Env::new(Some("false"));
+    h.recommend();
     h.write("CLAUDE.md", GOOD_RULES);
     let out = h.with(&["run", "--headless", "x"], "");
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
@@ -356,6 +366,7 @@ fn split_runs_the_users_smaller_step_and_stop_leaves_the_tree() {
 #[test]
 fn the_default_comes_from_config_and_goes_first() {
     let env = Env::new(Some("false"));
+    env.recommend();
     env.write("CLAUDE.md", GOOD_RULES);
     let cfg = env.workspace().join(".harness/harness.toml");
     let t = std::fs::read_to_string(&cfg).unwrap();
@@ -372,12 +383,9 @@ fn the_default_comes_from_config_and_goes_first() {
 }
 
 #[test]
-fn auto_true_steps_up_on_the_first_failed_check_without_asking() {
+fn by_default_a_failed_check_steps_up_without_asking() {
     let env = Env::new(Some("echo STILL-RED; test -f built"));
     env.write("CLAUDE.md", GOOD_RULES);
-    let cfg = env.workspace().join(".harness/harness.toml");
-    let t = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(&cfg, t.replace("auto = false", "auto = true")).unwrap();
     env.hook(2, "touch built");
     env.ok(&["run", "make it work"]);
     assert_eq!(env.calls(), 2);

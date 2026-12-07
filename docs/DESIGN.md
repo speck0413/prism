@@ -905,14 +905,15 @@ orchestrator is a state machine; it reads only the check's exit code, the frozen
 agent's `SIGNAL:` line. A run starts on `[route] small` at low effort. `--continue` with words
 carries on the last session. `--unfrozen` turns the frozen-test check off for test authoring.
 
-### Escalation is recommended, not automatic
+### Escalation: automatic step-up by default, recommend mode opt-in
 
-Changed 2026-12-06 (owner: "find a path to recommend escalation; the user should step in").
-**This is a control and UX change that needs the owner's approval; it is not auto-approved.**
-The old behaviour (a failed check steps up small -> medium -> large by itself) is still there
-behind `[escalate] auto = true`.
+Owner decision 2026-12-06: "Merge, auto on by default". `[escalate] auto = true` is the default: a
+failed check (one the agent did not write) steps up small -> medium -> large by itself, in a fresh
+session with a handoff. Setting `[escalate] auto = false` turns on the recommend mode below (the
+user steps in); the rest of this section describes that opt-in mode. Making recommend the default
+later is justified only by the blind benchmark at the end of this section.
 
-- Strike 1: the check (one the agent did not write) fails. The run tries once more on the same size,
+- Strike 1 (with `auto = false`): the check (one the agent did not write) fails. The run tries once more on the same size,
   in a fresh session with a handoff (the user's words, the check's output tail, the agent's own
   `SIGNAL:` note as the ruled-out line).
 - Strike 2 on the same size: the run stops, the work tree stays, and the run is "needs you" (red in
@@ -935,7 +936,8 @@ behind `[escalate] auto = true`.
   is the explicit size-up. A budget stop, a usage limit or a guard stop are unchanged.
 - Headless (`--headless`, or no terminal): stop with **exit code 3** and the options in the
   run-state JSON so a script or remote client can pick with `--continue --option`. Nothing escalates
-  unless `[escalate] auto = true` (default false), which steps up on the first failed check as before.
+  in recommend mode (`auto = false`); with the default `auto = true` the run steps up by itself and
+  only stops (as needs-you) when the last size fails.
 - Prompt and option texts live in `prompts/messages.md` (`esc_*`), not in Rust.
 
 Blind benchmark that would measure it (not yet run): tasks where the small size fails its check

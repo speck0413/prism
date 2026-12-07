@@ -221,7 +221,14 @@ pub fn run(
             effort: String::new(),
         }],
         None => {
-            log(&say("route_start", &[]));
+            log(&say(
+                if cfg.escalate.auto {
+                    "route_start"
+                } else {
+                    "route_start_ask"
+                },
+                &[],
+            ));
             ladder(cfg)
         }
     };
