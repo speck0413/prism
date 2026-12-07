@@ -822,6 +822,17 @@ fn right_click_on_a_topic_merges_it_into_another() {
     wait_until(&mut h, "picker", |h| {
         has(h, "Merge into let us plan the garden")
     });
+    // Esc backs out of the picker, as Cancel does.
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    wait_until(&mut h, "picker closed", |h| {
+        !has(h, "Merge into let us plan the garden")
+    });
+    click_secondary(&mut h, "Open topic Mixers");
+    click(&mut h, "Merge into…");
+    wait_until(&mut h, "picker again", |h| {
+        has(h, "Merge into let us plan the garden")
+    });
     click(&mut h, "Merge into let us plan the garden");
     wait_until(&mut h, "merged", |h| !has(h, "Open topic Mixers"));
     let idx = index_of(&env, &chat);

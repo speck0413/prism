@@ -354,7 +354,9 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(RichText::new(say).size(12.0).color(t.text_secondary));
                 body(ui, acts);
-                if button_compact(ui, "Cancel", true).clicked() {
+                // Esc backs out, as in the rename box (found by the demo video: only Cancel did).
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if button_compact(ui, "Cancel", true).clicked() || esc {
                     acts.push(Act::Cancel);
                 }
             });
