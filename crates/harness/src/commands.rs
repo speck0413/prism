@@ -1514,9 +1514,9 @@ pub fn dashboard(json: bool) -> Result<()> {
         });
         let detail = s.detail.clone().unwrap_or_default();
         println!(
-            "{word:<24} {:<18} {place:<24} ${:.2} today  {}  {detail}",
+            "{word:<24} {:<18} {place:<24} {} today  {}  {detail}",
             s.name,
-            s.cost_today_usd,
+            harness_core::text::usd(s.cost_today_usd),
             s.context_pct
                 .map_or("ctx -".to_string(), |p| format!("ctx {p}%")),
         );

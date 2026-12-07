@@ -518,7 +518,7 @@ impl App {
                 st(if idle { Tok::Secondary } else { Tok::Text }),
             ));
             spans.push(Span::styled(
-                format!("{:>8}", format!("${:.2}", s.cost_today_usd + 0.0)),
+                format!("{:>8}", super::words::money(s.cost_today_usd)),
                 st(Tok::Text),
             ));
             spans.push(Span::styled(

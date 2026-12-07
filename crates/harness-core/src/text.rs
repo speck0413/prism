@@ -4,6 +4,22 @@
 
 use std::path::Path;
 
+/// A cost for people, the same in every window: cents from one cent up (`$0.30`, `$12.40`),
+/// tenths of a cent below that (`$0.0045`, `$0.0003`), so a real call never reads `$0.00`;
+/// `<$0.0001` for less, `$0.00` only for nothing at all.
+pub fn usd(v: f64) -> String {
+    let v = v.max(0.0) + 0.0;
+    if v == 0.0 {
+        "$0.00".into()
+    } else if v >= 0.01 {
+        format!("${v:.2}")
+    } else if v >= 0.00005 {
+        format!("${v:.4}")
+    } else {
+        "<$0.0001".into()
+    }
+}
+
 /// `text` with every `\r\n` turned into `\n` (a lone `\r` stays).
 pub fn lf(text: &str) -> String {
     if text.contains("\r\n") {
@@ -31,6 +47,18 @@ pub fn lf_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_call_never_costs_zero_dollars() {
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(usd(-0.0), "$0.00");
+        assert_eq!(usd(0.0045), "$0.0045");
+        assert_eq!(usd(0.0003), "$0.0003");
+        assert_eq!(usd(0.00001), "<$0.0001");
+        assert_eq!(usd(0.01), "$0.01");
+        assert_eq!(usd(0.3), "$0.30");
+        assert_eq!(usd(12.345), "$12.35");
+    }
 
     #[test]
     fn crlf_becomes_lf_and_binary_is_kept() {

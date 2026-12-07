@@ -3742,7 +3742,10 @@ fn a_live_sessions_cumulative_model_usage_is_recorded_per_turn() {
     chat.wait_for("echo one");
     chat.send("two");
     chat.wait_for("echo two");
-    chat.finish();
+    let out = chat.finish();
+    // B-04: what the chat shows for a turn is that turn's cost, not the session's so far.
+    assert_eq!(out.matches("cost $0.010000").count(), 2, "{out}");
+    assert!(!out.contains("cost $0.020000"), "{out}");
     let recs = dispatch_records(&env);
     assert_eq!(recs.len(), 2);
     // The CLI reports 10/5/$0.01 after turn one and 20/10/$0.02 after turn two.

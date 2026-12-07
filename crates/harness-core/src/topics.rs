@@ -708,8 +708,9 @@ fn k(tokens: u64) -> String {
     ((tokens + 500) / 1000).to_string()
 }
 
+/// Dollars without the sign (the message has it): the shared formatter's precision.
 fn usd(v: f64) -> String {
-    format!("{v:.2}")
+    crate::text::usd(v).replace('$', "")
 }
 
 impl Topics {

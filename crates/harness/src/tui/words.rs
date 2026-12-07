@@ -13,9 +13,9 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
-/// A cost for people: `$0.01`.
+/// A cost for people: `$0.01`, `$0.0003` (the one formatter every window uses).
 pub fn money(usd: f64) -> String {
-    format!("${usd:.2}")
+    harness_core::text::usd(usd)
 }
 
 /// `18:24` on the clock of this machine for `unix` seconds (UTC where the zone is unknown).

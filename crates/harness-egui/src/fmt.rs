@@ -13,9 +13,9 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// A cost: the one formatter every window uses (sub-cent costs stay visible).
 pub fn usd(v: f64) -> String {
-    let v = if v.abs() < 0.005 { 0.0 } else { v };
-    format!("${v:.2}")
+    harness_core::text::usd(v)
 }
 
 /// A percentage with one decimal.

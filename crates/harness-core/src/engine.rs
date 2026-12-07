@@ -524,10 +524,23 @@ fn pump(
                 }
             }
         }
-        if let Err(e) = rec.observe(&line, &events) {
-            let _ = tx.send(Event::Error {
-                message: format!("{e:#}"),
-            });
+        match rec.observe(&line, &events) {
+            // A live session reports running totals; the windows show each turn's own (B-04).
+            Ok(Some(turn)) if live.is_some() => {
+                for e in &mut events {
+                    if let Event::Done(d) = e {
+                        d.cost_usd = turn.cost_usd;
+                        d.usage = turn.usage;
+                        d.models = turn.models.clone();
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(Event::Error {
+                    message: format!("{e:#}"),
+                });
+            }
         }
         for event in events {
             if let Some(live) = &live {
@@ -684,7 +697,8 @@ impl Recorder {
     }
 
     /// Update state from the events of one line, write the line, and record any result.
-    fn observe(&mut self, line: &str, events: &[Event]) -> Result<()> {
+    /// The turn's own totals come back for a result of a live session.
+    fn observe(&mut self, line: &str, events: &[Event]) -> Result<Option<Done>> {
         let mut done = None;
         for event in events {
             match event {
@@ -732,10 +746,10 @@ impl Recorder {
         match done {
             Some(d) if self.one_shot => {
                 self.hold(d);
-                Ok(())
+                Ok(None)
             }
-            Some(d) => self.finish(d),
-            None => Ok(()),
+            Some(d) => self.finish(d).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -764,7 +778,7 @@ impl Recorder {
     /// Write the held result of a one-shot call, if any.
     fn flush(&mut self) -> Result<()> {
         match self.held.take() {
-            Some(d) => self.finish(&d),
+            Some(d) => self.finish(&d).map(|_| ()),
             None => Ok(()),
         }
     }
@@ -869,9 +883,10 @@ impl Recorder {
         out
     }
 
-    /// Write the record for a result and start counting afresh.
-    fn finish(&mut self, done: &Done) -> Result<()> {
-        let done = &self.since_last(done);
+    /// Write the record for a result and start counting afresh; the record's own totals.
+    fn finish(&mut self, done: &Done) -> Result<Done> {
+        let turn = self.since_last(done);
+        let done = &turn;
         let id = &done.session_id;
         let record = DispatchRecord {
             ts: now_iso(),
@@ -916,7 +931,7 @@ impl Recorder {
         self.usage = Usage::default();
         append_record(&self.spec.ws, &record)?;
         self.spec.ext.fire_after_turn(&record);
-        Ok(())
+        Ok(turn)
     }
 }
 
