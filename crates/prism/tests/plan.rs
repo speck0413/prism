@@ -138,6 +138,8 @@ fn flow(local: bool) {
     assert!(tickets.contains("\"spec\": \"Your call.\""), "{tickets}");
     let p3 = std::fs::read_to_string(dir.join("t/prompt.3")).unwrap();
     assert!(p3.contains("1: ok\n2: your call"), "{p3}");
+    let p2 = std::fs::read_to_string(dir.join("t/prompt.2")).unwrap();
+    assert!(p2.contains("where we stopped"), "{p2}");
     if local {
         // pi cannot resume a session: the conversation so far travels with the message.
         assert!(
