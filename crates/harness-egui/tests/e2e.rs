@@ -739,6 +739,32 @@ fn an_earlier_chat_is_listed_and_reopens_with_its_conversation() {
 }
 
 #[test]
+fn a_reopened_chat_shows_its_tool_rows_and_costs() {
+    // Found by the demo video: a topic or an extracted chat, opened on its own, showed its
+    // messages without times, costs or tool rows.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "slow");
+    wait_until(&mut h, "tool row", |h| has(h, "Ran a command: ls"));
+    send_msg(&mut h, "more");
+    wait_until(&mut h, "answered", |h| {
+        h.query_by_label_contains("handled slow and more").is_some() && !h.state().chat_busy()
+    });
+    assert!(has(&h, "$0.01"));
+    click(&mut h, "New chat");
+    wait_until(&mut h, "a new chat", |h| {
+        !has(h, "Ran a command: ls") && has(h, "Open chat slow")
+    });
+    click(&mut h, "Open chat slow");
+    wait_until(&mut h, "its conversation", |h| {
+        h.query_by_label_contains("handled slow and more").is_some()
+    });
+    assert!(has(&h, "Ran a command: ls"), "the tool row");
+    assert!(has(&h, "$0.01"), "the cost");
+    shot(&mut h, "07b-chat-reopened-with-tools");
+}
+
+#[test]
 fn tab_moves_a_visible_focus_and_f_keys_switch_pages() {
     let env = Env::new();
     let mut h = open_main(&env);

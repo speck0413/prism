@@ -21,8 +21,13 @@ use anyhow::{bail, Context, Result};
 /// A piece of a topic file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    /// One message of the person and the answer to it (either may be empty).
-    Turn { user: String, answer: String },
+    /// One message of the person and the answer to it (either may be empty), and the turn's
+    /// times, cost and tool calls as a window saw them (`meta`: raw JSON, empty when unknown).
+    Turn {
+        user: String,
+        answer: String,
+        meta: String,
+    },
     /// A one-line marker: messages moved here, moved away or deleted.
     Note(String),
 }
@@ -48,6 +53,44 @@ pub struct Done {
     pub topic: String,
 }
 
+/// The line after an answer that keeps what a window showed with it: when it was asked and
+/// answered, the cost and token counts, and the tool calls. An HTML comment, so a reader of the
+/// topic file (the agent, a person) skips it; it moves with its turn.
+const META_OPEN: &str = "<!-- harness-turn ";
+const META_CLOSE: &str = " -->";
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TurnMeta {
+    /// Unix seconds the message was sent and the answer ended.
+    #[serde(default)]
+    pub asked: u64,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// (tool name, one line about the call).
+    #[serde(default)]
+    pub tools: Vec<(String, String)>,
+}
+
+impl TurnMeta {
+    /// The comment line for the topic file.
+    pub fn line(&self) -> String {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        // `-->` can only sit inside a JSON string; `\u003e` keeps the comment whole.
+        format!("{META_OPEN}{}{META_CLOSE}", json.replace("-->", "--\\u003e"))
+    }
+
+    /// A block's `meta` read back (`None`: none, or not readable).
+    pub fn parse(meta: &str) -> Option<Self> {
+        serde_json::from_str(meta).ok()
+    }
+}
+
 /// The blocks of a topic file, oldest first. Headings are lines of their own (`## user`,
 /// `## assistant`, `## note`); an answer joins the message before it.
 pub fn read_blocks(ws: &Workspace, chat: &str, topic: &str) -> Vec<Block> {
@@ -60,24 +103,46 @@ pub(crate) fn parse_blocks(body: &str) -> Vec<Block> {
     let mut who: Option<&str> = None;
     let mut buf: Vec<&str> = Vec::new();
     let flush = |out: &mut Vec<Block>, who: Option<&str>, buf: &mut Vec<&str>| {
+        let mut meta = String::new();
+        if who == Some("assistant") {
+            buf.retain(|l| {
+                match l
+                    .strip_prefix(META_OPEN)
+                    .and_then(|r| r.strip_suffix(META_CLOSE))
+                {
+                    Some(m) => {
+                        meta = m.to_string();
+                        false
+                    }
+                    None => true,
+                }
+            });
+        }
         let text = buf.join("\n").trim().to_string();
         buf.clear();
         match who {
             Some("user") => out.push(Block::Turn {
                 user: text,
                 answer: String::new(),
+                meta: String::new(),
             }),
-            Some("assistant") if text.is_empty() => {}
+            Some("assistant") if text.is_empty() && meta.is_empty() => {}
             Some("assistant") => match out.last_mut() {
-                Some(Block::Turn { answer, .. }) => {
-                    if !answer.is_empty() {
+                Some(Block::Turn {
+                    answer, meta: m, ..
+                }) => {
+                    if !answer.is_empty() && !text.is_empty() {
                         answer.push_str("\n\n");
                     }
                     answer.push_str(&text);
+                    if !meta.is_empty() {
+                        *m = meta;
+                    }
                 }
                 _ => out.push(Block::Turn {
                     user: String::new(),
                     answer: text,
+                    meta,
                 }),
             },
             Some("note") if !text.is_empty() => out.push(Block::Note(text)),
@@ -107,12 +172,17 @@ fn join_blocks(blocks: &[Block]) -> String {
     let mut out = String::new();
     for b in blocks {
         match b {
-            Block::Turn { user, answer } => {
+            Block::Turn { user, answer, meta } => {
                 if !user.is_empty() {
                     out.push_str(&format!("\n## user\n{user}\n"));
                 }
-                if !answer.is_empty() {
-                    out.push_str(&format!("\n## assistant\n{answer}\n"));
+                let meta = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!("{META_OPEN}{meta}{META_CLOSE}\n")
+                };
+                if !answer.is_empty() || !meta.is_empty() {
+                    out.push_str(&format!("\n## assistant\n{answer}\n{meta}"));
                 }
             }
             Block::Note(n) => out.push_str(&format!("\n## note\n{n}\n")),
@@ -668,15 +738,36 @@ mod tests {
             vec![
                 Block::Turn {
                     user: "hi".into(),
-                    answer: "# Title\n### small\ntext".into()
+                    answer: "# Title\n### small\ntext".into(),
+                    meta: String::new(),
                 },
                 Block::Note("2 messages moved away".into()),
                 Block::Turn {
                     user: String::new(),
-                    answer: "lone".into()
+                    answer: "lone".into(),
+                    meta: String::new(),
                 },
             ]
         );
+        assert_eq!(parse_blocks(&join_blocks(&b)), b);
+    }
+
+    #[test]
+    fn a_turns_times_cost_and_tools_ride_along_hidden_from_its_text() {
+        let m = TurnMeta {
+            asked: 10,
+            at: 20,
+            cost_usd: 0.012,
+            tools: vec![("Bash".into(), "echo a-->b".into())],
+            ..TurnMeta::default()
+        };
+        let body = format!("\n## user\nhi\n\n## assistant\nhello\n{}\n", m.line());
+        let b = parse_blocks(&body);
+        let Block::Turn { answer, meta, .. } = &b[0] else {
+            panic!("{b:?}")
+        };
+        assert_eq!(answer, "hello");
+        assert_eq!(TurnMeta::parse(meta), Some(m));
         assert_eq!(parse_blocks(&join_blocks(&b)), b);
     }
 

@@ -101,6 +101,9 @@ pub struct ChatState {
     /// What the agent said and the files it touched in the running turn (for the topic file).
     turn_text: String,
     turn_files: Vec<String>,
+    /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
+    turn_asked: u64,
+    turn_tools: Vec<(String, String)>,
     /// What to show for the next message (what was typed, without the access line).
     shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
@@ -407,6 +410,7 @@ impl App {
                 }
                 if !c.busy {
                     c.busy_from = Some(std::time::Instant::now());
+                    c.turn_asked = harness_core::topics::now();
                 }
                 c.busy = true;
             }
@@ -428,6 +432,7 @@ impl App {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
+                c.turn_tools.push((name.clone(), tool_summary(&name, &input)));
                 c.items.push(Item::Tool {
                     id,
                     name,
@@ -488,6 +493,7 @@ impl App {
                 if !d.session_id.is_empty() {
                     c.session_id = d.session_id.clone();
                 }
+                let tools = std::mem::take(&mut c.turn_tools);
                 if let Some(t) = c.topics.as_mut() {
                     let u = &d.usage;
                     let ctx = c
@@ -497,13 +503,16 @@ impl App {
                         std::mem::take(&mut c.turn_text),
                         std::mem::take(&mut c.turn_files),
                     );
-                    t.turn_done(
-                        &d.session_id,
-                        ctx,
-                        &files,
-                        &text,
-                        harness_core::topics::now(),
-                    );
+                    let at = harness_core::topics::now();
+                    let meta = harness_core::topic_edit::TurnMeta {
+                        asked: if c.turn_asked > 0 { c.turn_asked } else { at },
+                        at,
+                        cost_usd: d.cost_usd,
+                        input_tokens: d.usage.input_tokens,
+                        output_tokens: d.usage.output_tokens,
+                        tools,
+                    };
+                    t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
                 }
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
@@ -1220,7 +1229,7 @@ impl App {
             .filter(|b| matches!(b, Block::Turn { .. }))
             .collect();
         let at = turns.iter().rposition(|b| match b {
-            Block::Turn { user, answer } => {
+            Block::Turn { user, answer, .. } => {
                 if mine {
                     user.trim() == text.trim()
                 } else {
@@ -1250,7 +1259,7 @@ impl App {
         let mut n = 0;
         for b in blocks {
             match b {
-                Block::Turn { user, answer } => {
+                Block::Turn { user, answer, .. } => {
                     let on = self
                         .chat
                         .select
@@ -2314,18 +2323,46 @@ fn items_from_blocks(blocks: Vec<harness_core::topic_edit::Block>) -> Vec<Item> 
     let mut out = Vec::new();
     for b in blocks {
         match b {
-            Block::Turn { user, answer } => {
+            Block::Turn { user, answer, meta } => {
+                // Times, cost and tool rows when a window kept them (C-12).
+                let meta = harness_core::topic_edit::TurnMeta::parse(&meta);
+                let clock_at = |secs: u64| {
+                    harness_core::text::local_iso(secs)
+                        .get(11..16)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let (asked, at) = meta
+                    .as_ref()
+                    .map_or((String::new(), String::new()), |m| {
+                        (clock_at(m.asked), clock_at(m.at))
+                    });
                 if !user.is_empty() {
                     out.push(Item::User {
                         text: user,
                         queued: false,
-                        when: String::new(),
+                        when: asked,
+                    });
+                }
+                for (i, (name, input)) in meta.iter().flat_map(|m| &m.tools).enumerate() {
+                    out.push(Item::Tool {
+                        id: format!("saved-{}-{i}", out.len()),
+                        name: name.clone(),
+                        input: input.clone(),
+                        result: Some((false, String::new(), 0)),
                     });
                 }
                 if !answer.is_empty() {
-                    out.push(Item::Assistant {
-                        text: answer,
-                        when: String::new(),
+                    out.push(Item::Assistant { text: answer, when: at });
+                }
+                if let Some(m) = meta.filter(|m| m.input_tokens + m.output_tokens > 0) {
+                    out.push(Item::Cost {
+                        cost: fmt::usd(m.cost_usd),
+                        detail: format!(
+                            "{} in · {} out tokens",
+                            fmt::thousands(m.input_tokens),
+                            fmt::thousands(m.output_tokens)
+                        ),
                     });
                 }
             }

@@ -964,7 +964,7 @@ impl Topics {
         self.blocks()
             .into_iter()
             .flat_map(|b| match b {
-                crate::topic_edit::Block::Turn { user, answer } => {
+                crate::topic_edit::Block::Turn { user, answer, .. } => {
                     vec![(true, user), (false, answer)]
                 }
                 crate::topic_edit::Block::Note(_) => Vec::new(),
@@ -1077,6 +1077,20 @@ impl Topics {
         let t = self.index.threads[pos].clone();
         write_turn(&self.ws, &self.index.chat, &t, "assistant", reply);
         self.save();
+    }
+
+    /// `turn_done`, with what the window showed with the answer (times, cost, tool calls) kept
+    /// in the topic file, so the turn reads the same when its topic is opened on its own.
+    pub fn turn_done_with(
+        &mut self,
+        session: &str,
+        tokens: u64,
+        files: &[String],
+        reply: &str,
+        meta: &crate::topic_edit::TurnMeta,
+    ) {
+        let text = format!("{}\n{}", reply.trim_end(), meta.line());
+        self.turn_done(session, tokens, files, &text, meta.at);
     }
 
     /// Write the topic's brief again when it has none or has grown by `brief_every` messages: a
@@ -1827,7 +1841,7 @@ impl Topics {
         let mut out = Vec::new();
         let mut n = 0;
         for b in self.blocks() {
-            if let crate::topic_edit::Block::Turn { user, answer } = b {
+            if let crate::topic_edit::Block::Turn { user, answer, .. } = b {
                 n += 1;
                 let first = if user.is_empty() { answer } else { user };
                 let first = first.lines().next().unwrap_or("").to_string();

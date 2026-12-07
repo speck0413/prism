@@ -194,7 +194,7 @@ impl App {
         let mut items = Vec::new();
         for b in t.blocks() {
             match b {
-                Block::Turn { user, answer } => {
+                Block::Turn { user, answer, .. } => {
                     if !user.is_empty() {
                         items.push(Entry::User {
                             text: user,
