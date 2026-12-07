@@ -1,0 +1,87 @@
+# Demo video guide (VD-nn)
+
+For a narrated walkthrough that shows a feature working: a screen recording with a voice. Load it
+before recording. Tool names are examples; use what the machine has. Sources are at the end.
+
+## Shape
+- VD-01 Organise by what the viewer wants to do ("Start a chat", "Find an old conversation"), not by
+  screen or menu.
+- VD-02 Each part: one sentence for the goal, do it live, then say what changed on screen and why it
+  matters. One thing at a time; let each action finish before talking about the next.
+- VD-03 Open with the first launch (or the state the viewer starts from). End with a recap of the three
+  or four things to try first.
+- VD-04 Show what really happens. A failure or a slow step stays in; log it. Do not cut it out.
+
+## Narration
+- VD-10 Say "you". Plain spoken English, short sentences, one idea each, contractions are fine, like
+  a colleague at their desk.
+- VD-11 Say what to do, then why: "Click New chat. Each chat keeps its own history."
+- VD-12 Name controls exactly as labelled on screen. No internal ids, paths or enum names.
+- VD-13 A shortcut once per control, after the click: "Click Settings, or press F4."
+- VD-14 No marketing words (seamless, powerful, effortlessly, unlock). No filler openers ("Now let's go
+  ahead and", "As you can see"). Do not read out every field; skip the obvious.
+- VD-15 Write the script, read it aloud in your head, rewrite anything that sounds like
+  documentation, then cut a third of the words. Narrate only what is visible at that moment.
+
+## Capture
+- VD-20 Record the screen continuously while you operate the app: the viewer sees the pointer move,
+  clicks land, menus open and text being typed. Lay the voice over the live footage. Stills are for
+  title cards only. Examples: ffmpeg x11grab (Linux), gdigrab (Windows), avfoundation (macOS); a
+  virtual display such as Xvfb when there is no screen.
+- VD-21 Mouse first: click buttons, tabs and menus, open right-click menus. Use keys for the shortcut
+  you are teaching or for typing text. Drive it with xdotool, AutoHotkey or cliclick.
+- VD-22 Move the pointer in steps at a human speed (about half a second to cross the screen), and
+  pause briefly before each click. Make the pointer visible; if the app draws it badly, say so in the
+  log, do not fake it.
+- VD-23 Size the app window to fill the frame (1280x720 or 1920x1080, 15 to 30 fps). Text must be
+  readable at a quarter of the size. Raise the font size rather than zooming the video.
+- VD-24 Wait for each result (poll the screen or the app, do not guess with fixed sleeps) and hold
+  the final state about two seconds before moving on.
+- VD-25 Nothing private on screen: no keys, tokens, emails, real names, home paths with a user name,
+  other projects, notifications. Use a throwaway project and account.
+- VD-26 Keep real model or service calls small and cheap; say once that the answers are real.
+
+## Pacing and length
+- VD-30 One feature: 1 to 3 minutes. A full tour: at most 10 minutes, split into chapters of about 1
+  minute. Shorter is better.
+- VD-31 About 140 words per minute for speech. A pause of 0.5 to 1 second after each action and
+  between lines. A wait longer than 4 seconds is picture only, with a short line first.
+- VD-32 A chapter title card (2 to 3 seconds, big text, title only) before each chapter. Title
+  cards are made from still images and may have a short voice line.
+
+## Audio
+- VD-40 Use a local text to speech voice, one voice for the whole video (example: Kokoro, voice
+  af_heart, speed 1.0). Never a cloud voice that needs a key or sends the text away.
+- VD-41 Make one audio clip per line. Place each clip at the moment its action ends (record the
+  time of every action in an offsets file), so voice and picture match. Do not stretch the video to
+  the voice.
+- VD-42 Even loudness, no clipping, no music under the voice.
+
+## Files that go with the video
+- VD-50 `narration.md`: every spoken line with its start time `[mm:ss]`, chapter headings, the voice
+  used, and a short note on what is real.
+- VD-51 Captions: an `.srt` or `.vtt` made from the same lines and times. A text transcript is
+  kept beside the video, so no one has to watch it to find a step.
+- VD-52 List the chapters with start times (in `narration.md`, and in the video as chapter marks if
+  the player supports them).
+- VD-53 Bugs found while recording go in a bugs file next to the video, not into the video edit.
+
+## Check before you hand it back
+Run each, fix, run again.
+1. `ffprobe`: one video and one audio stream, the duration is within the VD-30 target, and the audio
+   length is within a second or two of the video.
+2. Extract a frame at the start of every chapter and a few in between (`ffmpeg -ss T -i v.mp4 -frames:v 1`).
+   Open and look at them: none blank or black, the app fills the frame, the text is readable.
+3. For each narrated claim, look at the frame at that time: the control or result named is on screen.
+4. Every frame sampled is free of private data (VD-25).
+5. `narration.md` and the captions match the audio; times are in order.
+6. Silence longer than 4 seconds, or a clip cut off mid-word, is fixed.
+
+## Sources
+- W3C WAI, Making Audio and Video Media Accessible (captions, transcripts, descriptive transcripts):
+  https://www.w3.org/WAI/media/av/
+- NN/g, Video Usability (give control, say what is coming, text alternative, make every second
+  count): https://www.nngroup.com/articles/video-usability/
+- Our house rules for narration wording come from the owner's GUI house style (plain words).
+- Our own runs: a live capture with Kokoro voice (continuous capture felt right) against a slideshow
+  of stills (felt flat; no typing, pointer or menus visible).

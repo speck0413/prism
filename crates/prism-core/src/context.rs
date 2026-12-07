@@ -26,11 +26,12 @@ pub const RULES_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
 /// Built-in design guides: `(name, text)`; their manifest lines are `design_<name>` in
 /// `prompts/messages.md`.
-const DESIGN: [(&str, &str); 4] = [
+const DESIGN: [(&str, &str); 5] = [
     ("ui", include_str!("defaults/design/ui.md")),
     ("markdown", include_str!("defaults/design/markdown.md")),
     ("egui", include_str!("defaults/design/egui.md")),
     ("usability", include_str!("defaults/design/usability.md")),
+    ("video", include_str!("defaults/design/video.md")),
 ];
 
 /// The design guides and cards `prism init` writes to `.prism/design/`, where they can be

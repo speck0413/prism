@@ -9,6 +9,7 @@ design_ui: GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark
 design_markdown: markdown editing and display rules (MD-nn)
 design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
 design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
+design_video: narrated demo video rules (VD-nn): live capture, narration, captions, self-check
 mcp_enabled: mcp:{{name}} is now enabled
 run_locked: Another `prism flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
 budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in prism.toml). Raise the limit and run again, or take over.
