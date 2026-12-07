@@ -5,6 +5,10 @@ before recording. Recording is also a debug step: it is the first time the featu
 person uses it. Hand back only a video that shows it working with no issues. Tool names are examples; use what the machine has. Sources are at the end.
 
 ## Shape
+- VD-00 When the video proves a feature, it is the end-to-end acceptance test. Agree the requirements
+  with the user before building; write the demo script from them, one scene per requirement, before
+  the code; then drive the real app the way the user would and record it, as if demoing to them.
+  Every agreed requirement is shown working in the video; anything not shown is not accepted.
 - VD-01 Organise by what the viewer wants to do ("Start a chat", "Find an old conversation"), not by
   screen or menu.
 - VD-02 Each part: one sentence for the goal, do it live, then say what changed on screen and why it
@@ -82,7 +86,11 @@ Run each, fix, run again.
    length is within a second or two of the video.
 2. Extract a frame at the start of every chapter and a few in between (`ffmpeg -ss T -i v.mp4 -frames:v 1`).
    Open and look at them: none blank or black, the app fills the frame, the text is readable.
-3. For each narrated claim, look at the frame at that time: the control or result named is on screen.
+3. Sync: for each narrated sentence, look at the frames at its start and its end. At the start the
+   control it names is on screen and not yet used; by the end the action and its result are visible.
+   If the result appears before its sentence, or the sentence ends before the result, re-time.
+   Keep a 1 to 2 second hold on each result before the next sentence, and put waits (loading, a
+   model answering) where the narration says what is happening, never in the middle of a sentence.
 4. Every frame sampled is free of private data (VD-25).
 5. `narration.md` and the captions match the audio; times are in order.
 6. Silence longer than 4 seconds, or a clip cut off mid-word, is fixed.
