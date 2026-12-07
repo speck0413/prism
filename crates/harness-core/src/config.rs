@@ -63,11 +63,13 @@ pub struct TopicsConfig {
     pub input_usd_per_mtok: f64,
     /// Tokens a new thread starts with (the system prompt and tools).
     pub base_tokens: u64,
-    /// Optional command asked only when the detector is unsure: the prompt `prompts/topic-judge.md`
-    /// goes to its stdin, it answers SAME or CHANGED. Empty = none.
+    /// Asked only when the detector is unsure and the thread is big: `auto` (the default) or `claude`
+    /// is one minimal Haiku call (no tools, no settings; about $0.0002) that is skipped when Claude
+    /// is offline or not signed in; `off` or empty = rules only; anything else is a shell command
+    /// that reads the prompt `prompts/topic-judge.md` on stdin and answers SAME or CHANGED.
     pub judge: String,
-    /// Optional command that writes a topic's label once (prompt `prompts/topic-label.md` on stdin).
-    /// Empty = the label is the first message.
+    /// Writes a topic's label once (prompt `prompts/topic-label.md`): `claude` for the minimal call,
+    /// or a shell command. Empty = the label is the first message.
     pub label: String,
     /// Which topic files the agent is told to search: `chat` (this chat's, plus what was imported)
     /// or `all` (every chat of the workspace).
@@ -89,7 +91,7 @@ impl Default for TopicsConfig {
             idle_secs: 3600,
             input_usd_per_mtok: 3.0,
             base_tokens: 4000,
-            judge: String::new(),
+            judge: "auto".into(),
             label: String::new(),
             search: "chat".into(),
             brief: String::new(),

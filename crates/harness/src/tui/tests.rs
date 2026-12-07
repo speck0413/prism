@@ -64,7 +64,8 @@ case "$*" in
     else
       reply="echo $text"
     fi
-    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":5}}}'
+    cr=$(cat "$D/tokens" 2>/dev/null || echo 1000)
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":'$cr',"cache_creation_input_tokens":0,"output_tokens":5}}}'
     echo "result" >> "$D/order.log"
     echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
   done
@@ -155,6 +156,8 @@ impl T {
         // These tests are about the screens, not the sandbox: a CI host without bubblewrap must not
         // refuse the fake gates (the sandbox's own behaviour is covered in the CLI tests).
         let text = text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
+        // The topic judge is a real Haiku call; the tests keep to the rules.
+        let text = text.replace("judge = \"auto\"", "judge = \"off\"");
         std::fs::write(&cfg, text).unwrap();
         let ws = Workspace::find(&root).unwrap();
         // The dashboard reads a registry of this test, never the user's.
@@ -797,3 +800,58 @@ fn two_terminals_and_a_window_share_one_remote_session() {
 }
 
 // ---------------------------------------------------------------- parity: a remote workspace
+
+// ---------------------------------------------------------------- topics
+
+fn send(t: &mut T, line: &str) {
+    t.type_text(line);
+    t.key(KeyCode::Enter);
+}
+
+#[test]
+fn the_message_line_shows_the_topic_and_the_selector_lists_auto_first() {
+    let mut t = T::new();
+    send(&mut t, "let us research TVs");
+    t.wait_frame("echo let us research TVs");
+    t.wait_frame("Topic: Auto (let us research TVs) · Ctrl+O");
+    send(&mut t, "/topic");
+    t.wait_frame("Topic for your messages");
+    let frame = t.wait_frame("1. let us research TVs");
+    assert!(frame.contains("* auto. Auto"), "{frame}");
+    // Ctrl+O picks the first topic by hand; again goes back to Auto.
+    t.ctrl('o');
+    t.wait_frame("Topic: let us research TVs (chosen)");
+    t.ctrl('o');
+    t.wait_frame("Topic: Auto (");
+    t.shot("chat-topic-selector");
+}
+
+#[test]
+fn a_big_chat_offers_a_new_topic_and_enter_alone_answers() {
+    let mut t = T::new();
+    std::fs::write(t.path("t/tokens"), "50000").unwrap();
+    send(&mut t, "let us research TVs");
+    t.wait_frame("echo let us research TVs");
+    send(&mut t, "which audio mixer works with surround sound");
+    t.wait_frame("Enter = carry on | n = new topic");
+    t.wait_frame("Enter = suggested");
+    // n then Enter: a new topic, linked to the first, with its own session.
+    send(&mut t, "n");
+    t.wait_frame("New topic \"which audio mixer works with surround\"");
+    t.wait_frame("search them with grep");
+    send(&mut t, "I bought TV X");
+    t.wait_frame("This looks like \"let us research TVs\"");
+    // Enter on an empty line takes the suggestion: back to the first topic's session.
+    t.key(KeyCode::Enter);
+    t.wait_frame("Now on \"let us research TVs\"");
+    t.wait_frame("echo I bought TV X");
+    let args = std::fs::read_to_string(t.path("t/argv.live.3")).unwrap();
+    assert!(args.contains("--resume\0live-1"), "{args:?}");
+    let idx = std::fs::read_dir(t.ws.dir().join("chats"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let json = std::fs::read_to_string(idx.path().join("index.json")).unwrap();
+    assert!(json.contains("\"current\": \"t1\""), "{json}");
+}

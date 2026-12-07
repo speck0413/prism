@@ -73,7 +73,8 @@ while IFS= read -r line; do
   else
     reply="echo $text"
   fi
-  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":2000,"output_tokens":5}}}'
+  cr=$(cat "$D/tokens" 2>/dev/null || echo 0)
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":2000,"cache_read_input_tokens":'$cr',"output_tokens":5}}}'
   turns=$((turns+1))
   echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.0'$turns',"usage":{"input_tokens":2000,"output_tokens":5},"result":"x"}'
 done
@@ -163,6 +164,10 @@ impl Env {
 
     pub fn init_workspace(&self) {
         harness_core::init::init(&self.ws_root()).unwrap();
+        // The topic judge is a real Haiku call; the tests keep to the rules.
+        let cfg = self.ws_root().join(".harness/harness.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, text.replace("judge = \"auto\"", "judge = \"off\"")).unwrap();
     }
 
     pub fn sign_in(&self) {

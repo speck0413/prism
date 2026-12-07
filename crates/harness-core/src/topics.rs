@@ -31,6 +31,10 @@ const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_FILES: usize = 60;
 const LABEL_WORDS: usize = 6;
 const LABEL_CHARS: usize = 80;
+/// The one-line system prompts of the small-model calls (the task is in `prompts/topic-*.md`).
+const JUDGE_SYSTEM: &str = "Answer with one word.";
+const LABEL_SYSTEM: &str = "Answer with the label only.";
+const BRIEF_SYSTEM: &str = "Answer with the brief only.";
 
 /// One thread of a chat: a backend session with a subject.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -359,7 +363,7 @@ impl Detector for Overlap {
             known.extend(words(m));
         }
         let shared = subject.intersection(&known).count();
-        if !subject.is_empty() && shared * 4 >= subject.len() {
+        if !subject.is_empty() && shared * 5 >= subject.len() * 2 {
             return Verdict::Same;
         }
         let idle = o.now.saturating_sub(t.last_used) >= self.idle_secs;
@@ -386,16 +390,16 @@ pub fn decide(det: &dyn Detector, judge: Option<&dyn Judge>, o: &Observation) ->
     }
 }
 
-/// Run a configured command with `input` on stdin; its trimmed stdout, if it succeeded.
-fn run_command(cmd: &str, input: &str, dir: &std::path::Path) -> Option<String> {
-    #[cfg(unix)]
-    let mut c = std::process::Command::new("sh");
-    #[cfg(unix)]
-    c.arg("-c").arg(cmd);
-    #[cfg(not(unix))]
-    let mut c = std::process::Command::new("cmd");
-    #[cfg(not(unix))]
-    c.arg("/C").arg(cmd);
+/// How long a helper command may take before it counts as no answer.
+const HELPER_SECS: u64 = 20;
+
+/// Run `c` with `input` on stdin; its trimmed stdout when it succeeded in time. Offline, missing
+/// or slow means `None`, and the caller falls back to the rules.
+fn run_with_input(
+    mut c: std::process::Command,
+    input: &str,
+    dir: &std::path::Path,
+) -> Option<String> {
     let mut child = c
         .current_dir(dir)
         .stdin(std::process::Stdio::piped())
@@ -404,10 +408,74 @@ fn run_command(cmd: &str, input: &str, dir: &std::path::Path) -> Option<String> 
         .spawn()
         .ok()?;
     child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(HELPER_SECS)) {
+        Ok(Ok(out)) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(_) => None,
+        Err(_) => {
+            kill_pid(pid);
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .output();
+}
+
+#[cfg(not(unix))]
+fn kill_pid(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
+}
+
+/// One small-model call with the fewest flags that work (measured: about $0.0002 cold, $0.00003
+/// cached, 1-2 s; plain `claude -p` costs 23 times as much): no tools, no settings, no slash
+/// commands, no MCP, nothing saved. `None` when there is no Claude, no login or no network.
+fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<String> {
+    let bin = crate::claude::cli::resolve("latest").ok()?;
+    let mut c = std::process::Command::new(bin);
+    c.args([
+        "-p",
+        "--model",
+        "haiku",
+        "--tools",
+        "",
+        "--system-prompt",
+        system,
+    ])
+    .args(["--setting-sources", "", "--disable-slash-commands"])
+    .args(["--strict-mcp-config", "--no-session-persistence"])
+    .args(["--output-format", "text"])
+    .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    run_with_input(c, input, dir)
+}
+
+/// Run what `[topics] judge|brief|label` names: `claude` (or `auto`) is the minimal one-shot call,
+/// anything else a shell command that reads the prompt on stdin.
+fn run_command(cmd: &str, system: &str, input: &str, dir: &std::path::Path) -> Option<String> {
+    if cmd == "claude" || cmd == "auto" {
+        return claude_oneshot(system, input, dir);
+    }
+    #[cfg(unix)]
+    let mut c = std::process::Command::new("sh");
+    #[cfg(unix)]
+    c.arg("-c").arg(cmd);
+    #[cfg(not(unix))]
+    let mut c = std::process::Command::new("cmd");
+    #[cfg(not(unix))]
+    c.arg("/C").arg(cmd);
+    run_with_input(c, input, dir)
 }
 
 /// A judge that asks the configured command (`[topics] judge`).
@@ -427,7 +495,10 @@ impl Judge for CommandJudge {
                 ("message", message),
             ],
         );
-        let said = run_command(&self.cmd, &prompt, &self.ws.root)?.to_uppercase();
+        let said = run_command(&self.cmd, JUDGE_SYSTEM, &prompt, &self.ws.root)?
+            .lines()
+            .last()?
+            .to_uppercase();
         if said.contains("CHANGED") {
             Some(Verdict::Changed)
         } else if said.contains("SAME") {
@@ -587,6 +658,11 @@ pub struct Reply {
     pub attach: Option<String>,
     /// A line that was not an answer; handle it as a new input.
     pub again: Option<String>,
+    /// What the user typed, for a front end that shows the message (`send` may carry a line for the
+    /// agent in front of it).
+    pub shown: Option<String>,
+    /// The live session must restart (resuming) so its sandbox sees the new set of readable chats.
+    pub restart: bool,
 }
 
 /// A topic that can be made searchable: `<chat>/<thread>`.
@@ -653,12 +729,13 @@ impl Topics {
             }
         };
         index.save(ws)?;
-        let judge: Option<Box<dyn Judge>> = (!cfg.judge.is_empty()).then(|| {
-            Box::new(CommandJudge {
-                ws: ws.clone(),
-                cmd: cfg.judge.clone(),
-            }) as Box<dyn Judge>
-        });
+        let judge: Option<Box<dyn Judge>> =
+            (!cfg.judge.is_empty() && cfg.judge != "off").then(|| {
+                Box::new(CommandJudge {
+                    ws: ws.clone(),
+                    cmd: cfg.judge.clone(),
+                }) as Box<dyn Judge>
+            });
         Ok(Self {
             ws: ws.clone(),
             cfg: cfg.clone(),
@@ -702,7 +779,7 @@ impl Topics {
     fn label_for(&self, message: &str) -> String {
         if !self.cfg.label.is_empty() {
             let prompt = templates::text(Some(&self.ws), "topic-label", &[("message", message)]);
-            if let Some(l) = run_command(&self.cfg.label, &prompt, &self.ws.root) {
+            if let Some(l) = run_command(&self.cfg.label, LABEL_SYSTEM, &prompt, &self.ws.root) {
                 let l: String = l.lines().next().unwrap_or("").trim().to_string();
                 if !l.is_empty() {
                     return l.chars().take(LABEL_CHARS).collect();
@@ -776,7 +853,7 @@ impl Topics {
                     ("messages", &recent.join("\n")),
                 ],
             );
-            if let Some(out) = run_command(&self.cfg.brief, &prompt, &self.ws.root) {
+            if let Some(out) = run_command(&self.cfg.brief, BRIEF_SYSTEM, &prompt, &self.ws.root) {
                 let lines: Vec<&str> = out
                     .lines()
                     .map(str::trim)
@@ -886,7 +963,8 @@ impl Topics {
 
     /// A message the user typed (not a command).
     pub fn message(&mut self, text: &str, at: u64) -> Reply {
-        let r = self.message_inner(text, at);
+        let mut r = self.message_inner(text, at);
+        r.shown = r.send.as_ref().map(|_| text.to_string());
         self.with_notes(r)
     }
 
@@ -932,9 +1010,15 @@ impl Topics {
             };
         }
         let thread = self.index.current().clone();
+        // The small model is asked only where a clean start could pay (a big thread).
+        let judge = if thread.tokens >= self.cfg.offer_tokens {
+            self.judge.as_deref()
+        } else {
+            None
+        };
         let verdict = decide(
             self.detector.as_ref(),
-            self.judge.as_deref(),
+            judge,
             &Observation {
                 message: text,
                 thread: &thread,
@@ -1061,7 +1145,12 @@ impl Topics {
 
     /// The user's answer to the offer or the picker. `None` when nothing is waiting.
     pub fn answer(&mut self, line: &str) -> Option<Reply> {
-        let r = self.answer_inner(line)?;
+        let held = match &self.pending {
+            Some(Pending::Offer(t)) | Some(Pending::Route { text: t, .. }) => Some(t.clone()),
+            _ => None,
+        };
+        let mut r = self.answer_inner(line)?;
+        r.shown = r.send.as_ref().and(held);
         Some(self.with_notes(r))
     }
 
@@ -1118,6 +1207,7 @@ impl Topics {
                                     &[("count", &chosen.as_ref().map_or(0, Vec::len).to_string())],
                                 )],
                                 attach: Some(line),
+                                restart: true,
                                 ..Reply::default()
                             }
                         }
@@ -1136,6 +1226,51 @@ impl Topics {
             again,
             ..Reply::default()
         }
+    }
+
+    /// What the agent's sandbox must not let it read: every other chat's folder, except the topic
+    /// files imported here (then the folder's other files are hidden one by one). Nothing with
+    /// `search = "all"`. Absolute paths.
+    pub fn hide_paths(&self) -> Vec<std::path::PathBuf> {
+        if self.cfg.search == "all" {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(chats_dir(&self.ws)) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == self.index.chat || !e.path().is_dir() {
+                continue;
+            }
+            let keep: Vec<&str> = self
+                .index
+                .imported
+                .iter()
+                .filter_map(|r| r.split_once('/'))
+                .filter(|(c, _)| *c == name)
+                .map(|(_, t)| t)
+                .collect();
+            if keep.is_empty() {
+                out.push(e.path());
+                continue;
+            }
+            out.push(e.path().join("index.json"));
+            if let Ok(files) = std::fs::read_dir(e.path().join("topics")) {
+                for f in files.flatten() {
+                    let stem = f
+                        .path()
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned());
+                    if !stem.is_some_and(|s| keep.contains(&s.as_str())) {
+                        out.push(f.path());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Make topics of other chats searchable in this one.
@@ -1484,6 +1619,26 @@ impl Topics {
             ));
         }
         rows
+    }
+
+    /// The choices of the offer being asked, as `(answer, label)`; `None` when nothing is asked.
+    /// For front ends with buttons: the answer is what to pass to [`Self::answer`].
+    pub fn offer_choices(&self) -> Option<Vec<(String, String)>> {
+        let m = |k: &str| self.msg(k, &[]);
+        match self.pending.as_ref()? {
+            Pending::Offer(_) => Some(vec![
+                (String::new(), m("topic_btn_carry")),
+                ("n".into(), m("topic_btn_new")),
+                ("p".into(), m("topic_btn_bring")),
+            ]),
+            Pending::Route { .. } => Some(vec![
+                (String::new(), m("topic_btn_go")),
+                ("c".into(), m("topic_btn_here")),
+                ("n".into(), m("topic_btn_new")),
+                ("p".into(), m("topic_btn_bring")),
+            ]),
+            Pending::Pick { .. } => Some(Vec::new()),
+        }
     }
 
     /// Choose the topic the next messages go to (`None` = Auto). For front ends.
@@ -1884,5 +2039,40 @@ mod tests {
             file,
             format!("# first question here\nchat: {}\nbrief: first question here: first, question\nfiles touched: a.rs\n=====\n\n## user\nfirst question here\n\n## assistant\nthe answer\n", t.index.chat)
         );
+    }
+
+    #[test]
+    fn other_chats_are_hidden_whole_and_an_import_opens_one_topic_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        for chat in ["old", "older"] {
+            let dir = ws.dir().join("chats").join(chat).join("topics");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("t1.md"), "a").unwrap();
+            std::fs::write(dir.join("t2.md"), "b").unwrap();
+            std::fs::write(ws.dir().join("chats").join(chat).join("index.json"), "{}").unwrap();
+        }
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        let names = |t: &Topics| -> Vec<String> {
+            t.hide_paths()
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(ws.dir().join("chats"))
+                        .unwrap()
+                        .display()
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(names(&t), ["old", "older"]);
+        t.index.imported.push("old/t2".into());
+        assert_eq!(names(&t), ["old/index.json", "old/topics/t1.md", "older"]);
+        let all = TopicsConfig {
+            search: "all".into(),
+            ..TopicsConfig::default()
+        };
+        let t = Topics::open(&ws, &all, "claude", None).unwrap();
+        assert!(t.hide_paths().is_empty());
     }
 }

@@ -527,6 +527,14 @@ impl Env {
         env.bin = "fake-topics";
         env.init_plain();
         env.seed_fingerprint();
+        {
+            // The small-model judge is a real call to Claude; the tests keep to the rules.
+            let cfg = env.workspace().join(".harness/harness.toml");
+            let text = std::fs::read_to_string(&cfg).unwrap();
+            let off = text.replacen("judge = \"auto\"", "judge = \"off\"", 1);
+            assert_ne!(off, text, "template changed");
+            std::fs::write(&cfg, off).unwrap();
+        }
         if !enabled {
             let cfg = env.workspace().join(".harness/harness.toml");
             let text = std::fs::read_to_string(&cfg).unwrap();
@@ -5067,4 +5075,98 @@ fn topics_messages_can_be_moved_removed_and_split_and_stay_searchable() {
     assert_eq!(threads[0]["messages"].as_array().unwrap().len(), 0);
     assert_eq!(threads[1]["messages"].as_array().unwrap().len(), 3);
     assert_eq!(threads[2]["related"][0], "t1");
+}
+
+/// The `--settings` JSON of a start, parsed.
+fn settings_of(env: &Env, n: u32) -> serde_json::Value {
+    let argv = env.call_at(&format!("t/argv.{n}"));
+    let at = argv
+        .iter()
+        .position(|a| a == "--settings")
+        .expect("--settings");
+    serde_json::from_str(&argv[at + 1]).unwrap()
+}
+
+#[test]
+fn topics_other_chats_are_hidden_from_the_agent_unless_imported() {
+    let env = Env::topics(true);
+    let mut first = env.chat(&[]);
+    turn(&mut first, FIRST, "live-1");
+    first.send(OTHER);
+    first.wait_for("Enter = carry on");
+    first.send("n");
+    first.wait_for("session live-2");
+    first.finish();
+    let other = env.chat_indexes()[0]["chat"].as_str().unwrap().to_string();
+    let other_dir = env
+        .workspace()
+        .canonicalize()
+        .unwrap()
+        .join(format!(".harness/chats/{other}"));
+
+    // A second chat: the first chat's folder is mounted empty (sandbox) and its Read is denied.
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "Christmas lights", "live-3");
+    let denyread = settings_of(&env, 3)["sandbox"]["filesystem"]["denyRead"].clone();
+    assert!(
+        denyread
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap() == other_dir.display().to_string()),
+        "{denyread}"
+    );
+    let argv = env.read("t/argv.3");
+    assert!(
+        argv.contains(&format!("Read(./.harness/chats/{other}/**)")),
+        "{argv}"
+    );
+
+    // Importing one topic opens that file only (the session restarts to take it).
+    chat.send("/import-topic");
+    chat.wait_for("make searchable");
+    chat.send("1");
+    chat.wait_for("1 topic(s) are searchable now");
+    chat.wait_for("restarting the session");
+    chat.finish();
+    let hidden = settings_of(&env, 4)["sandbox"]["filesystem"]["denyRead"].clone();
+    let hidden: Vec<String> = hidden
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !hidden.iter().any(|p| p.ends_with("/topics/t1.md")),
+        "{hidden:?}"
+    );
+    assert!(
+        hidden.iter().any(|p| p.ends_with("/topics/t2.md")),
+        "{hidden:?}"
+    );
+    assert!(
+        hidden.iter().any(|p| p.ends_with("/index.json")),
+        "{hidden:?}"
+    );
+    assert!(!hidden.iter().any(|p| p.ends_with(&other)), "{hidden:?}");
+}
+
+#[test]
+fn topics_search_all_opens_every_chat_to_the_agent() {
+    let env = Env::topics(true);
+    let mut first = env.chat(&[]);
+    turn(&mut first, FIRST, "live-1");
+    first.finish();
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("search = \"chat\"", "search = \"all\"", 1),
+    )
+    .unwrap();
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "Christmas lights", "live-2");
+    chat.finish();
+    let argv = env.read("t/argv.2");
+    assert!(!argv.contains("Read(./.harness/chats"), "{argv}");
 }

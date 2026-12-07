@@ -94,6 +94,13 @@ pub struct ChatState {
     /// The kind of call the live session was started for, and the model it was given: a message
     /// that needs another restarts the session (and nothing else does).
     profile: Option<(Kind, Option<String>)>,
+    /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
+    topics: Option<harness_core::topics::Topics>,
+    /// What the agent said and the files it touched in the running turn (for the topic file).
+    turn_text: String,
+    turn_files: Vec<String>,
+    /// What to show for the next message (what was typed, without the access line).
+    shown: Option<String>,
 }
 
 impl ChatState {
@@ -264,8 +271,14 @@ impl App {
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("starting the assistant (live session)");
         let model = self.chat.model_override.clone();
-        std::thread::spawn(
-            move || match open(&ws, resume.as_deref(), model.as_deref(), kind) {
+        let hide = self
+            .chat
+            .topics
+            .as_ref()
+            .map(|t| t.hide_paths())
+            .unwrap_or_default();
+        std::thread::spawn(move || {
+            match open(&ws, resume.as_deref(), model.as_deref(), kind, &hide) {
                 Ok((started, events)) => {
                     bus.send(Msg::ChatStarted(gen, Ok(started)));
                     for e in events {
@@ -274,8 +287,8 @@ impl App {
                     bus.send(Msg::ChatEnded(gen));
                 }
                 Err(e) => bus.send(Msg::ChatStarted(gen, Err(format!("{e:#}")))),
-            },
-        );
+            }
+        });
     }
 
     pub(crate) fn on_chat_started(&mut self, gen: u64, r: Result<Started, String>) {
@@ -359,11 +372,20 @@ impl App {
                 }
                 c.busy = true;
             }
-            Event::Text { text } => c.items.push(Item::Assistant {
-                text,
-                when: clock(),
-            }),
+            Event::Text { text } => {
+                c.turn_text.push_str(&text);
+                c.turn_text.push('\n');
+                c.items.push(Item::Assistant {
+                    text,
+                    when: clock(),
+                })
+            }
             Event::ToolUse { id, name, input } => {
+                for k in ["file_path", "path"] {
+                    if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
+                        c.turn_files.push(p.to_string());
+                    }
+                }
                 let input = match &input {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
@@ -426,6 +448,23 @@ impl App {
                 c.cost = c.cost.max(d.cost_usd);
                 if !d.session_id.is_empty() {
                     c.session_id = d.session_id.clone();
+                }
+                if let Some(t) = c.topics.as_mut() {
+                    let u = &d.usage;
+                    let ctx = c
+                        .context_tokens
+                        .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+                    let (text, files) = (
+                        std::mem::take(&mut c.turn_text),
+                        std::mem::take(&mut c.turn_files),
+                    );
+                    t.turn_done(
+                        &d.session_id,
+                        ctx,
+                        &files,
+                        &text,
+                        harness_core::topics::now(),
+                    );
                 }
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
@@ -506,9 +545,80 @@ impl App {
 
     // ---- sending ----
 
+    /// Open this chat's topic index the first time it is needed (`[topics] enabled`, local only).
+    fn open_topics(&mut self) {
+        if self.chat.topics.is_some() || self.is_remote() {
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        if let Ok(cfg) = harness_core::config::Config::load(&ws) {
+            if cfg.topics.enabled {
+                self.chat.topics =
+                    harness_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None).ok();
+            }
+        }
+    }
+
+    /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
+    fn topics_line(&mut self, line: &str) -> bool {
+        let Some(t) = self.chat.topics.as_mut() else {
+            return false;
+        };
+        let reply = if t.waiting() {
+            t.answer(line)
+        } else if line.starts_with('/') {
+            t.command(line)
+        } else {
+            None
+        };
+        match reply {
+            Some(r) => {
+                self.topics_apply(r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Do what topics asked for: its lines as notices, the switch of thread, a restart that takes
+    /// new readable folders, text for the next message, and the message itself.
+    fn topics_apply(&mut self, reply: harness_core::topics::Reply) {
+        use harness_core::topics::Switch;
+        for l in &reply.say {
+            self.chat.notice(l.clone(), false);
+        }
+        if let Some(sw) = &reply.switch {
+            if let Conn::Ready(c) = &self.chat.conn {
+                c.close();
+            }
+            self.chat.conn = Conn::None;
+            self.chat.busy = false;
+            self.chat.session_id = match sw {
+                Switch::Resume(s) => s.clone(),
+                Switch::Fresh => String::new(),
+            };
+        }
+        if reply.restart {
+            self.restart_chat();
+        }
+        if let Some(text) = reply.attach {
+            self.chat.forced.push(("topics".into(), text));
+        }
+        if let Some(text) = reply.send {
+            self.chat.shown = reply.shown;
+            self.message(text, false);
+        }
+        if let Some(again) = reply.again {
+            self.chat.input = again;
+            self.submit_chat();
+        }
+    }
+
     pub(crate) fn submit_chat(&mut self) {
+        self.open_topics();
         let text = self.chat.input.trim().to_string();
-        if text.is_empty() {
+        let asked = self.chat.topics.as_ref().is_some_and(|t| t.waiting());
+        if text.is_empty() && !asked {
             return;
         }
         self.chat.input.clear();
@@ -522,8 +632,20 @@ impl App {
             }
             return;
         }
+        if self.topics_line(&text) {
+            return;
+        }
         if let Some(cmd) = text.strip_prefix('/') {
             self.slash(cmd);
+            return;
+        }
+        if let Some(r) = self
+            .chat
+            .topics
+            .as_mut()
+            .map(|t| t.message(&text, harness_core::topics::now()))
+        {
+            self.topics_apply(r);
             return;
         }
         self.message(text, false);
@@ -610,11 +732,13 @@ impl App {
     }
 
     fn send_text(&mut self, prompt: &str) {
-        let shown = prompt
-            .rsplit("</context>\n\n")
-            .next()
-            .unwrap_or(prompt)
-            .to_string();
+        let shown = self.chat.shown.take().unwrap_or_else(|| {
+            prompt
+                .rsplit("</context>\n\n")
+                .next()
+                .unwrap_or(prompt)
+                .to_string()
+        });
         match &self.chat.conn {
             Conn::Ready(_) => {
                 self.chat.items.push(Item::User {
@@ -849,8 +973,75 @@ impl App {
             });
     }
 
+    /// The topic selector (Auto first, then each topic) and, while an offer waits, its buttons.
+    fn topic_bar(&mut self, ui: &mut Ui) {
+        let Some(t) = self.chat.topics.as_ref() else {
+            return;
+        };
+        let rows = t.selector();
+        let choices = t.offer_choices();
+        let now = t.index.current().label.clone();
+        let mut line: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            let auto = rows.first().is_some_and(|r| r.3);
+            let shown = rows
+                .iter()
+                .find(|r| r.3)
+                .map(|r| r.1.clone())
+                .unwrap_or_default();
+            let text = if auto && !now.is_empty() {
+                format!("Topic: Auto ({now})")
+            } else {
+                format!("Topic: {shown}")
+            };
+            let r = egui::ComboBox::from_id_salt("topic_selector")
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    for (key, label, brief, on) in &rows {
+                        let r = ui.selectable_label(*on, label);
+                        let r = if brief.is_empty() || key == "auto" {
+                            r
+                        } else {
+                            r.on_hover_text(brief)
+                        };
+                        if r.clicked() {
+                            line = Some(if key == "auto" {
+                                "/topic auto".to_string()
+                            } else {
+                                format!("/topic {key}")
+                            });
+                        }
+                    }
+                });
+            accessible_name(ui.ctx(), &r.response, "Topic selector");
+            match &choices {
+                Some(c) if !c.is_empty() => {
+                    for (answer, label) in c {
+                        if ui.button(label).clicked() {
+                            line = Some(format!("\u{1}{answer}"));
+                        }
+                    }
+                }
+                Some(_) => help(ui, "Type the numbers (1,3), all or none."),
+                None => {}
+            }
+        });
+        if let Some(l) = line {
+            // A leading marker means an answer to the offer (it may be empty).
+            match l.strip_prefix('\u{1}') {
+                Some(answer) => {
+                    self.topics_line(answer);
+                }
+                None => {
+                    self.topics_line(&l);
+                }
+            }
+        }
+    }
+
     fn chat_input(&mut self, ui: &mut Ui, class: Width) {
         let t = *theme::current(ui.ctx());
+        self.topic_bar(ui);
         if !self.chat.forced.is_empty() {
             let names: Vec<&str> = self.chat.forced.iter().map(|(n, _)| n.as_str()).collect();
             help(
@@ -1414,10 +1605,19 @@ fn open(
     resume: Option<&str>,
     model: Option<&str>,
     kind: Kind,
+    hide: &[std::path::PathBuf],
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
     let backend = setup.backend(None)?;
-    let (_, req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    // The wall between chats: other chats' topic folders are hidden from the agent.
+    for p in hide {
+        let rel = p.strip_prefix(&ws.root).unwrap_or(p).display().to_string();
+        let rel = rel.replace('\\', "/");
+        req.spec.hide.push(p.display().to_string());
+        req.spec.deny.push(format!("Read(./{rel})"));
+        req.spec.deny.push(format!("Read(./{rel}/**)"));
+    }
     harness_core::backend::preflight(backend.as_ref(), &req.spec)?;
     let model = req.spec.model.clone();
     let limits = backend

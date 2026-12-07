@@ -92,6 +92,11 @@ topic_more: More: /topic (choose the topic), /topics help (manage topics).
 topic_now: "[topic: {{label}}]"
 topic_now_chosen: "[topic: {{label}}, chosen]"
 topic_removed: Removed {{count}} message(s) from this topic.
+topic_btn_carry: Carry on
+topic_btn_go: Go to that topic
+topic_btn_here: Carry on here
+topic_btn_new: New topic
+topic_btn_bring: Bring topics of other chats
 topic_here: " (you are here)"
 topic_row_other: {{n}}. {{label}} (chat "{{chat}}", {{messages}} messages, {{files}} files)
 topic_pick: Pick the topics to make searchable: numbers (1,3), all or none. Enter adds none.

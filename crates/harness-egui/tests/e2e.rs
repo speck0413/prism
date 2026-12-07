@@ -305,3 +305,40 @@ fn an_unreachable_remote_is_a_needs_you_card_with_a_reconnect_badge() {
 }
 
 // ---------------------------------------------------------------- the workflow setting
+
+fn send_msg(h: &mut egui_kittest::Harness<'static, harness_egui::App>, text: &str) {
+    type_into(h, "Message", text);
+    click(h, "Send");
+}
+
+#[test]
+fn the_topic_selector_shows_the_topic_and_the_offer_has_buttons() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    std::fs::write(env.path("t/tokens"), "50000").unwrap();
+    send_msg(&mut h, "let us research TVs");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("echo let us research TVs")
+            .is_some()
+    });
+    wait_until(&mut h, "selector", |h| has(h, "Topic selector"));
+    shot(&mut h, "30-chat-topic-selector");
+
+    // A different subject in a big chat: the offer is buttons; "New topic" starts a second session.
+    send_msg(&mut h, "which audio mixer works with surround sound");
+    wait_until(&mut h, "offer", |h| has(h, "New topic"));
+    shot(&mut h, "31-chat-topic-offer");
+    click(&mut h, "New topic");
+    wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("search them with grep").is_some()
+    });
+
+    // About the first topic again: the suggestion goes back to its session.
+    send_msg(&mut h, "I bought TV X");
+    wait_until(&mut h, "route offer", |h| has(h, "Go to that topic"));
+    click(&mut h, "Go to that topic");
+    wait_until(&mut h, "third start resumes the first", |_h| {
+        env.t("starts").trim() == "3" && env.t("argv.live.3").contains("--resume\0live-1")
+    });
+}

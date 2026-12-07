@@ -482,7 +482,7 @@ impl Chat {
         } else {
             self.resume.clone()
         };
-        let req = setup.session(
+        let mut req = setup.session(
             &self.ws,
             Overrides {
                 model: self.model_override.as_deref(),
@@ -491,6 +491,11 @@ impl Chat {
                 ..Overrides::default()
             },
         );
+        // The wall between chats is the sandbox's: other chats' topic folders are hidden from the
+        // agent (and from its Read tool) unless imported.
+        if let Some(t) = &self.topics {
+            hide_other_chats(&mut req.spec, &self.ws, t, setup.config.sandbox.enabled);
+        }
         backend::preflight(backend.as_ref(), &req.spec)?;
         self.model = req.spec.model.clone();
         self.family = req.spec.family.clone();
@@ -541,6 +546,10 @@ impl Chat {
             Some(topics::Switch::Fresh) => self.switch_to(None)?,
             Some(topics::Switch::Resume(s)) => self.switch_to(Some(s))?,
             None => {}
+        }
+        if reply.restart {
+            println!("restarting the session so the agent can read the topics you imported: it resumes, which costs one uncached turn");
+            self.restart()?;
         }
         if let Some(text) = reply.attach {
             forced.push(text);
@@ -630,6 +639,26 @@ impl Chat {
         let prompt = self.last_prompt.clone();
         self.control()?.send(&prompt)?;
         Ok(())
+    }
+}
+
+/// Hide `t.hide_paths()` from the session being started: the sandbox mounts them empty (bwrap,
+/// seatbelt, Claude's `denyRead`) and the Read tool is denied by rule.
+fn hide_other_chats(
+    spec: &mut harness_core::backend::CallSpec,
+    ws: &Workspace,
+    t: &Topics,
+    sandbox_on: bool,
+) {
+    for p in t.hide_paths() {
+        let rel = p.strip_prefix(&ws.root).unwrap_or(&p).display().to_string();
+        let rel = rel.replace('\\', "/");
+        spec.hide.push(p.display().to_string());
+        spec.deny.push(format!("Read(./{rel})"));
+        spec.deny.push(format!("Read(./{rel}/**)"));
+    }
+    if !spec.hide.is_empty() && !sandbox_on {
+        println!("warning: [sandbox] is off, so the wall between chats only stops the Read tool");
     }
 }
 

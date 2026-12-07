@@ -79,10 +79,10 @@ default = "add-fact"             # with auto = false: what Enter takes: add-fact
 enabled = true                   # false: no topics at all (/topics, /topic, /new-topic, /import-topic, /back and the offers when a message starts a different topic)
 offer_tokens = 40000             # the offer appears only when a changed topic would carry at least this much context
 warm_secs = 300                  # the prompt cache counts as warm this long after the last turn
-# judge = ""                     # optional command asked only when the detector is unsure (reads the prompt on stdin, answers SAME or CHANGED)
+judge = "auto"                   # asked only when the rules are unsure and the thread is big: one minimal Haiku call (about $0.0002, skipped offline); off = rules only; or a shell command (prompt on stdin, answers SAME or CHANGED)
 search = "chat"                  # chat: the agent searches this chat's topics (plus topics you import); all: every chat of the workspace
 # brief_every = 5               # a topic's brief is written again after this many new messages
-# brief = ""                    # optional command that writes the brief (reads the prompt on stdin); default: the topic's keywords
+# brief = ""                    # claude = a minimal Haiku call writes the brief; or a shell command (prompt on stdin); default: the topic's keywords
 # label = ""                     # optional command that writes a topic's label once; default: the first message
 
 [detached]                       # background sessions (`harness session`)

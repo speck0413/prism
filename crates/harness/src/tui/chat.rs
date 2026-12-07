@@ -11,6 +11,7 @@ use harness_core::reload::Item;
 use harness_core::session::{self, Delivery, SessionControl};
 use harness_core::setup::Overrides;
 use harness_core::stream::Event;
+use harness_core::topics::{self, Topics};
 use harness_core::words;
 use harness_core::{catalogue, context, memory};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -85,6 +86,13 @@ pub(super) struct Chat {
     pub attaching: bool,
     /// Messages typed in a remote chat before its session was attached.
     pub held: Vec<(String, harness_core::modes::SendOpts)>,
+    /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
+    pub(super) topics: Option<Topics>,
+    /// What the agent said and the files it touched in the turn that is running (for the topic file).
+    turn_text: String,
+    turn_files: Vec<String>,
+    /// The words to show for the next message (what the user typed, without the access line).
+    shown: Option<String>,
 }
 
 impl Chat {
@@ -117,6 +125,10 @@ impl Chat {
             last_route: None,
             attaching: false,
             held: Vec::new(),
+            topics: None,
+            turn_text: String::new(),
+            turn_files: Vec::new(),
+            shown: None,
         }
     }
 
@@ -214,6 +226,7 @@ impl App {
 
     /// Start (or restart) the session on the call profile of `kind`.
     fn chat_start(&mut self, kind: Kind) -> anyhow::Result<()> {
+        self.chat_open_topics();
         let setup = &self.rl.setup;
         let backend = setup.backend(None)?;
         let resume = if self.chat.succeeded && !self.chat.sid.is_empty() {
@@ -221,13 +234,27 @@ impl App {
         } else {
             None
         };
-        let (profile, req) = setup.chat_session(
+        let (profile, mut req) = setup.chat_session(
             &self.ws,
             kind,
             self.chat.model_override.as_deref(),
             resume.as_deref(),
             &self.chat.enabled,
         )?;
+        if let Some(t) = &self.chat.topics {
+            // The wall between chats: other chats' topic folders are hidden from the agent.
+            for p in t.hide_paths() {
+                let rel = p
+                    .strip_prefix(&self.ws.root)
+                    .unwrap_or(&p)
+                    .display()
+                    .to_string();
+                let rel = rel.replace('\\', "/");
+                req.spec.hide.push(p.display().to_string());
+                req.spec.deny.push(format!("Read(./{rel})"));
+                req.spec.deny.push(format!("Read(./{rel}/**)"));
+            }
+        }
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
         self.chat.profile = Some(profile);
@@ -245,6 +272,87 @@ impl App {
         });
         self.chat.live = Some(control);
         Ok(())
+    }
+
+    /// Open this chat's topic index the first time a local session starts (`[topics] enabled`).
+    fn chat_open_topics(&mut self) {
+        let cfg = &self.rl.setup.config;
+        if self.chat.topics.is_some() || self.api.is_remote() || !cfg.topics.enabled {
+            return;
+        }
+        match Topics::open(&self.ws, &cfg.topics, &cfg.backend, None) {
+            Ok(t) => self.chat.topics = Some(t),
+            Err(e) => self.chat_log(format!("topics are off for this chat: {e:#}")),
+        }
+    }
+
+    /// What the selector shows in the message line: the topic the next message goes to.
+    pub(super) fn topic_chip(&self) -> Option<String> {
+        let t = self.chat.topics.as_ref()?;
+        let rows = t.selector();
+        let auto = rows.first().is_some_and(|r| r.3);
+        let label = t.index.current().label.clone();
+        let label = if label.is_empty() {
+            "new".to_string()
+        } else {
+            label
+        };
+        Some(if t.waiting() {
+            "Enter = suggested · n = new topic · p = bring topics".to_string()
+        } else if auto {
+            format!("Topic: Auto ({label}) · Ctrl+O")
+        } else {
+            format!("Topic: {label} (chosen) · Ctrl+O")
+        })
+    }
+
+    /// Ctrl+O: Auto, then each topic in turn.
+    fn topic_cycle(&mut self) {
+        let Some(t) = self.chat.topics.as_mut() else {
+            return;
+        };
+        let rows = t.selector();
+        let at = rows.iter().position(|r| r.3).unwrap_or(0);
+        let next = &rows[(at + 1) % rows.len()].0;
+        let line = if next == "auto" {
+            "/topic auto".to_string()
+        } else {
+            format!("/topic {next}")
+        };
+        self.chat_submit(&line);
+    }
+
+    /// Do what topics asked for: its lines as notes, the thread switch, a restart that takes new
+    /// readable folders, text for the next message, and the message itself.
+    fn topics_apply(&mut self, reply: topics::Reply) {
+        for l in &reply.say {
+            self.chat_note(l.clone());
+        }
+        let switch = match reply.switch {
+            Some(topics::Switch::Fresh) => Some(None),
+            Some(topics::Switch::Resume(s)) => Some(Some(s)),
+            None => None,
+        };
+        if let Some(session) = switch {
+            if let Some(c) = self.chat.live.take() {
+                c.close();
+            }
+            self.chat.succeeded = session.is_some();
+            self.chat.sid = session.unwrap_or_default();
+        }
+        if reply.restart {
+            self.chat_restart();
+        }
+        if let Some(text) = reply.attach {
+            self.chat.forced.push(text);
+        }
+        if let Some(text) = reply.send {
+            self.chat.shown = reply.shown;
+            self.chat_message(&text, false);
+        }
+        if let Some(again) = reply.again {
+            self.chat_submit(&again);
+        }
     }
 
     /// The kind of call the live session runs now (ask when there is none).
@@ -331,6 +439,8 @@ impl App {
                 }
             }
             Event::Text { text } => {
+                self.chat.turn_text.push_str(&text);
+                self.chat.turn_text.push('\n');
                 self.chat.clear_queued();
                 self.chat.items.push(Entry::Assistant {
                     text,
@@ -338,6 +448,11 @@ impl App {
                 });
             }
             Event::ToolUse { id, name, input } => {
+                for k in ["file_path", "path"] {
+                    if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
+                        self.chat.turn_files.push(p.to_string());
+                    }
+                }
                 self.chat.items.push(Entry::Tool {
                     id,
                     name,
@@ -418,6 +533,18 @@ impl App {
             return;
         }
         self.chat.succeeded = true;
+        if let Some(t) = self.chat.topics.as_mut() {
+            let u = &d.usage;
+            let ctx = self
+                .chat
+                .ctx_tokens
+                .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+            let (text, files) = (
+                std::mem::take(&mut self.chat.turn_text),
+                std::mem::take(&mut self.chat.turn_files),
+            );
+            t.turn_done(&d.session_id, ctx, &files, &text, topics::now());
+        }
         let model = self.chat.model.clone();
         if catalogue::availability(&model) != Some(true) {
             catalogue::mark(&model, true);
@@ -510,7 +637,16 @@ impl App {
             }
             return;
         }
+        if k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('o') {
+            self.topic_cycle();
+            return;
+        }
         let empty = self.chat.input.is_empty();
+        let offered = self.chat.topics.as_ref().is_some_and(|t| t.waiting());
+        if empty && offered && k.code == KeyCode::Enter && k.modifiers.is_empty() {
+            self.chat_submit_topics("");
+            return;
+        }
         let has_tools = !self.chat.tools().is_empty();
         match k.code {
             // Esc never interrupts the agent.
@@ -580,7 +716,35 @@ impl App {
 
     // ------------------------------------------------------------ sending and commands
 
+    /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
+    fn chat_submit_topics(&mut self, line: &str) -> bool {
+        let Some(t) = self.chat.topics.as_mut() else {
+            return false;
+        };
+        let reply = if t.waiting() {
+            t.answer(line)
+        } else if line.starts_with('/') {
+            t.command(line)
+        } else {
+            None
+        };
+        match reply {
+            Some(r) => {
+                self.topics_apply(r);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn chat_submit(&mut self, line: &str) {
+        self.chat_open_topics();
+        if line.is_empty() && !self.chat.topics.as_ref().is_some_and(|t| t.waiting()) {
+            return;
+        }
+        if self.chat_submit_topics(line) {
+            return;
+        }
         if line.is_empty() {
             return;
         }
@@ -590,6 +754,13 @@ impl App {
         });
         if is_command {
             self.chat_command(line);
+        } else if let Some(r) = self
+            .chat
+            .topics
+            .as_mut()
+            .map(|t| t.message(line, topics::now()))
+        {
+            self.topics_apply(r);
         } else {
             self.chat_message(line, false);
         }
@@ -650,8 +821,9 @@ impl App {
         match sent {
             Some(Ok(d)) => {
                 self.chat.scroll = 0;
+                let shown = self.chat.shown.take();
                 self.chat.items.push(Entry::User {
-                    text: text.to_string(),
+                    text: shown.unwrap_or_else(|| text.to_string()),
                     queued: d == Delivery::Queued,
                     at: super::words::clock_now(),
                 });
@@ -716,6 +888,8 @@ impl App {
                     "/mcp:NAME",
                     "/model [NAME|auto]",
                     "/web QUESTION",
+                    "/topic",
+                    "/topics",
                     "/interrupt",
                     "/quit",
                 ]
@@ -947,10 +1121,14 @@ impl App {
             ));
         }
         // What the last message was treated as sits at the right end of the hairline: quiet.
-        let chip = self
+        let route = self
             .chat
             .last_route
             .map_or(String::new(), |k| format!(" {} ", words::kind(k)));
+        let chip = match self.topic_chip() {
+            Some(t) => format!(" {t} ·{route}"),
+            None => route,
+        };
         let chip_w = chip.chars().count();
         let fill = width.saturating_sub(title.chars().count() + chip_w + 3);
         f.render_widget(

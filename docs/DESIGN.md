@@ -756,8 +756,12 @@ commands run in the sandbox with `.harness/` read-only (tested with bubblewrap).
 first topic ("let's research TVs"). Every topic of a chat is searchable by default. A new chat
 knows nothing of any other: its agent is never told the other chats exist. Another chat's topics
 are reachable only by `/import-topic` (an explicit import, stored in the index) or by
-`[topics] search = "all"`. The wall is what the agent is *told*, not a sandbox: all of
-`.harness/chats/` is readable to it (a hard wall would need per-chat read denies).
+`[topics] search = "all"`. The wall is real: every other chat's folder is hidden from the agent
+by the sandbox when a session starts (Claude's `sandbox.filesystem.denyRead`, a tmpfs in bwrap, a
+seatbelt deny on macOS; the same mechanism as the blind folders) and its Read tool is denied by
+rule. An import hides that chat's files one by one except the imported topic's, and restarts the
+session (resuming) so the new view applies. If `[sandbox]` is off the wall only stops the Read tool,
+and `harness chat` says so. Not verified here: the macOS seatbelt path (untested on a Mac).
 
 **Access, not pasting.** The agent gets no topic text up front. One line of `prompts/topic-access.md`
 lists the chat's other topics as `label = file` (names and paths only) and says to grep them when
@@ -766,6 +770,16 @@ message, with a message that has an `@word` (such a message never triggers routi
 and the agent searches), and with the next message after an import. The harness does not parse
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
 pasting a log cost 4-7 times its path.)
+
+**Judge.** The classifier benchmark (topic-bench, 306 synthetic items) found rules alone at binary
+F1 0.71-0.79, a Haiku judge 0.905, and no gain from local embeddings or tiny local models, so none
+is shipped. `[topics] judge = "auto"` (default) asks one minimal Haiku call (`claude -p --model
+haiku --tools "" --system-prompt <one line> --setting-sources "" --disable-slash-commands
+--strict-mcp-config --no-session-persistence`: about $0.0002 cold, $0.00003 cached, 1-2 s; plain
+`claude -p` costs 23 times as much) only when the rules are unsure *and* the thread is at least
+`offer_tokens`. No Claude, no login, no network or 20 s without an answer means rules only. `off`
+turns it off. `brief = "claude"` and `label = "claude"` use the same call. Known weak spot of every
+method: a return to an old topic; the one-key override stays in the offer.
 
 **Detector** (`topics::Detector`, replaceable: a classifier chosen by the benchmark drops in). The
 default, `Overlap`, costs nothing: paths in the message against the files the thread touched,
@@ -802,7 +816,9 @@ an existing one, or a new one.
 - *Selector:* `/topic` shows Auto first (the router decides, the default) and then every topic with
   its brief; `/topic N` sends every message against topic N until `/topic auto`. Every message shows
   `[topic: ...]` (with `, chosen` when pinned). `Topics::selector()` and `Topics::pin()` are the API a
-  front end draws from; only the line-mode chat (`harness chat`) uses them so far.
+  front end draws from; the line-mode chat (`harness chat`), the terminal app (Ctrl+O cycles Auto and the topics; the
+  message line shows `Topic: Auto (X)`; Enter on an empty line answers an offer) and the desktop
+  window (a Topic dropdown above the message box and buttons for the offer) all use them.
 - *Briefs:* each topic has a label and a 1-3 line brief of what it is about overall (index and file
   header). It is the topic's top keywords unless `[topics] brief` names a small-model command, and is
   written again after `brief_every` (5) new messages. Shown by `/topics` and the selector.
