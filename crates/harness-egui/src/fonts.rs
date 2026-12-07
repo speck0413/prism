@@ -40,8 +40,12 @@ pub fn definitions() -> FontDefinitions {
         .unwrap_or_default();
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     prop.insert(0, "ui-regular".into());
+    // Last resort for symbols none of the above has: arrows such as "→" (agents write them in
+    // the needs-you reason) came out as boxes. Hack, the monospace face, has them.
+    prop.push("Hack".into());
     let mut semi = vec!["ui-bold".to_string(), "ui-regular".to_string()];
     semi.extend(fallback);
+    semi.push("Hack".into());
     fonts.families.insert(semibold(), semi);
     fonts
 }
@@ -63,5 +67,20 @@ mod tests {
         assert!(d.families[&FontFamily::Monospace]
             .iter()
             .any(|n| n.to_lowercase().contains("hack")));
+    }
+
+    #[test]
+    fn arrows_have_a_glyph_in_every_family() {
+        // Found by the demo video: "100→90" in a needs-you reason drew boxes for the arrows.
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        for family in [FontFamily::Proportional, semibold()] {
+            let id = egui::FontId::new(14.0, family.clone());
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyphs(&id, "→←↑↓")),
+                "{family:?} has no arrows"
+            );
+        }
     }
 }
