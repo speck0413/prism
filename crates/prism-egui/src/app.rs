@@ -4,7 +4,13 @@
 use crate::auth::{self, Login};
 use crate::persist::Settings;
 use crate::theme::{self, Look, Width};
-use crate::views::{chat::ChatState, context::ContextState, runs::RunsState, setup::SetupState};
+use crate::views::{
+    chat::ChatState,
+    context::ContextState,
+    plan::{PlanMsg, PlanState},
+    runs::RunsState,
+    setup::SetupState,
+};
 use prism_core::breakdown::Breakdown;
 use prism_core::events::WsEvent;
 use prism_core::workspace::Workspace;
@@ -85,6 +91,8 @@ pub(crate) enum Msg {
     RunLine(String),
     /// A run (started, or a stopped one answered) ended: how, and its log lines.
     RunAnswered(Result<(prism_core::run::Outcome, Vec<String>), String>),
+    /// A turn of "Plan it with me": a piece of the answer, or the whole of it.
+    Plan(u64, PlanMsg),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -125,6 +133,7 @@ pub(crate) enum Main {
     Dashboard,
     Chat,
     Runs,
+    Plan,
     Settings,
 }
 
@@ -235,6 +244,7 @@ pub struct App {
     /// The sidebar's chat tree: what is open inline under a row.
     pub(crate) tree: crate::tree::TreeState,
     pub(crate) runs: RunsState,
+    pub(crate) plan: PlanState,
     pub(crate) context: ContextState,
     pub(crate) setup: SetupState,
     pub(crate) hints: Vec<prism_core::advisor::Hint>,
@@ -301,6 +311,7 @@ impl App {
             chat: ChatState::default(),
             tree: Default::default(),
             runs: RunsState::default(),
+            plan: PlanState::default(),
             context: ContextState::default(),
             setup: SetupState::default(),
             hints: Vec::new(),
@@ -824,6 +835,7 @@ impl App {
                 Msg::ConnectProblem(d) => self.on_connect_problem(d),
                 Msg::RunAnswered(r) => self.on_run_answered(r),
                 Msg::RunLine(l) => self.on_run_line(l),
+                Msg::Plan(g, m) => self.on_plan_msg(g, m),
             }
         }
         self.toasts.retain(|t| t.expires > Instant::now());
@@ -956,6 +968,7 @@ impl App {
             Main::Dashboard => self.dash.dirty = true,
             Main::Chat => self.ensure_chat(),
             Main::Runs => self.runs.dirty = true,
+            Main::Plan => self.plan_shown(),
             Main::Settings => self.setup.dirty = true,
         }
     }
@@ -1121,6 +1134,11 @@ impl App {
     /// What is typed in the chat box now (tests read it).
     pub fn chat_input_text(&self) -> String {
         self.chat.input_text()
+    }
+
+    /// A turn of the plan interview is running (tests wait for its end).
+    pub fn plan_busy(&self) -> bool {
+        self.plan.is_busy()
     }
 
     /// A chat turn is running (tests wait for its end).

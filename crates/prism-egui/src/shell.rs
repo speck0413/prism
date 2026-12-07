@@ -557,6 +557,13 @@ impl App {
                 "Working",
                 "A run is working".to_string(),
             )
+        } else if self.plan.is_busy() {
+            (
+                t.running,
+                Icon::Running,
+                "Working",
+                format!("{who} is writing the next part of your plan"),
+            )
         } else {
             (t.waiting, Icon::Idle, "Idle", String::new())
         };
@@ -585,6 +592,7 @@ impl App {
                 .chat
                 .busy_since()
                 .or(self.runs.started)
+                .or(self.plan.busy_since)
                 .filter(|_| !signed_out && !waiting_run)
             {
                 ui.label(
@@ -998,6 +1006,14 @@ impl App {
                     .show(ui, |ui| {
                         self.banner_ui(ui);
                         self.runs_view(ui);
+                    });
+            }
+            Main::Plan => {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(pad, 12))
+                    .show(ui, |ui| {
+                        self.banner_ui(ui);
+                        self.plan_view(ui);
                     });
             }
             Main::Settings => {

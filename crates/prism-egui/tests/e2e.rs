@@ -1257,3 +1257,98 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
     assert!(!has(&h, "Claude needs you to sign in"));
     assert!(!has(&h, "Ask Claude about this project"));
 }
+
+// ---- Plan it with me -------------------------------------------------------------------------
+
+const PLAN_Q: &str = "Stage: areas\\nQ1. Do you want tags?\\nQ2. Do you want search?";
+const PLAN_DRAFT: &str = "Stage: drafts\\n## Area 1 of 2: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar under Tags. (assumed)\\n[3] Clicking a tag filters the notes. (assumed)\\nWhich lines are wrong?";
+const PLAN_DONE: &str = "DONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
+
+fn plan_reply(env: &Env, n: u32, text: &str) {
+    std::fs::write(env.path(&format!("t/reply.{n}")), text).unwrap();
+}
+
+#[test]
+fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    plan_reply(&env, 2, PLAN_DRAFT);
+    plan_reply(&env, 3, PLAN_DRAFT.replace("(assumed)", "").as_str());
+    plan_reply(&env, 4, PLAN_DONE);
+    // The fake prints replies inside JSON: real newlines are the two characters \n.
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    wait_until(&mut h, "start box", |h| has(h, "What do you want to build"));
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "questions", |h| {
+        h.query_by_label_contains("Q1. Do you want tags?").is_some()
+    });
+    assert_eq!(env.t("prompt.1"), "a notes app");
+    assert!(
+        env.t("argv.1").contains("You interview a person"),
+        "the interviewer prompt is the system prompt"
+    );
+    type_into(&mut h, "Your answer", "Q1: yes tags, Q2: yes search");
+    click(&mut h, "Send");
+    wait_until(&mut h, "draft", |h| has(h, "Confirm line 1"));
+    shot(&mut h, "70-plan-draft");
+    // Assumed lines show their own state until settled.
+    assert!(h
+        .query_by_label_contains("2 assumed, not settled")
+        .is_some());
+    assert!(h
+        .query_by_label_contains("Area 1 of 2 · 0 lines confirmed")
+        .is_some());
+    // Click one line, type another by number, leave 3 alone.
+    click(&mut h, "Confirm line 1");
+    assert!(h
+        .query_by_label_contains("Area 1 of 2 · 1 line confirmed")
+        .is_some());
+    type_into(&mut h, "Your answer", "2: the sidebar says Tags");
+    click(&mut h, "Send");
+    wait_until(&mut h, "next turn", |h| env_has(h, &env, "prompt.3"));
+    assert_eq!(env.t("prompt.3"), "1: ok\n2: the sidebar says Tags");
+    let id = prism_core::plan::Plan::all(&env.ws())[0].id.clone();
+    let p = prism_core::plan::Plan::load(&env.ws(), &id).unwrap();
+    assert_eq!(p.lines[&2].state, prism_core::plan::State::Changed);
+    // Numbers did not move when the agent wrote line 3 again without the marker.
+    assert_eq!(p.lines.len(), 3);
+    // Save and leave, then Resume brings the same plan back.
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    click(&mut h, "Save and leave");
+    wait_until(&mut h, "earlier", |h| has(h, "Resume a notes app"));
+    click(&mut h, "Resume a notes app");
+    wait_until(&mut h, "resumed", |h| has(h, "Confirm line 3"));
+    click(&mut h, "Your call line 3");
+    type_into(&mut h, "Your answer", "done?");
+    click(&mut h, "Send");
+    wait_until(&mut h, "done card", |h| {
+        h.query_by_label_contains("Plan done").is_some()
+    });
+    shot(&mut h, "71-plan-done");
+    let spec = std::fs::read_to_string(env.ws_root().join("plan/spec.md")).unwrap();
+    assert!(spec.contains("1. A tag is written #word."), "{spec}");
+    assert!(
+        spec.contains("2. A tag is written") || spec.contains("the sidebar says Tags"),
+        "{spec}"
+    );
+    assert!(spec.contains("3. Your call."), "{spec}");
+    let tickets: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(env.ws_root().join("plan/tickets.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tickets.as_array().unwrap().len(), 2);
+    assert_eq!(tickets[1]["spec"], "Your call.");
+    assert_eq!(tickets[0]["spec"], "A tag is written #word.");
+    assert!(env.ws_root().join("plan/tickets.md").exists());
+    assert!(
+        h.query_by_label_contains("no task list").is_some()
+            || h.query_by_label_contains("Prism has no task list")
+                .is_some()
+    );
+}
+
+fn env_has(_h: &egui_kittest::Harness<'static, prism_egui::App>, env: &Env, f: &str) -> bool {
+    env.path(&format!("t/{f}")).exists()
+}
