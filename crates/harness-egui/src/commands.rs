@@ -134,7 +134,7 @@ impl App {
             .into_iter()
             .flatten()
             .collect();
-        out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::FolderOpen));
+        out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::Keyboard));
         out.push(spec(Cmd::Connect, "Connect to a computer…", Icon::Cloud));
         if self.signed_in() == Some(false) {
             out.push(spec(Cmd::SignIn, "Sign in", Icon::Person));

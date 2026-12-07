@@ -70,6 +70,8 @@ pub enum Icon {
     Speed,
     ArrowUp,
     ArrowDown,
+    Edit,
+    Keyboard,
 }
 
 type Cache = Arc<Mutex<HashMap<(Icon, u32), TextureHandle>>>;
@@ -277,6 +279,8 @@ mod tests {
             Icon::Speed,
             Icon::ArrowUp,
             Icon::ArrowDown,
+            Icon::Edit,
+            Icon::Keyboard,
         ];
         for i in all {
             let img = raster(i, 32);

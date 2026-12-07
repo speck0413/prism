@@ -360,7 +360,7 @@ impl App {
                 pick = true;
                 ui.close();
             }
-            if menu_item(ui, None, "Type a folder path…", true).clicked() {
+            if menu_item(ui, Some(Icon::Keyboard), "Type a folder path…", true).clicked() {
                 path = true;
                 ui.close();
             }
