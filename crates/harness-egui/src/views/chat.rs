@@ -114,6 +114,8 @@ pub struct ChatState {
     card: Option<harness_core::topics::CardForm>,
     /// The chosen line of the command popup.
     slash_sel: usize,
+    /// The text the command popup was closed on with Esc; it stays closed until the text changes.
+    slash_closed: Option<String>,
     /// The topic the conversation shows now (a divider marks a change).
     shown_topic: Option<String>,
     /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
@@ -1888,9 +1890,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
         let mut send = false;
-        self.slash_popup(ui, id, focused);
-        let popup =
-            self.chat.input.starts_with('/') && !self.chat.input.contains(char::is_whitespace);
+        let popup = self.slash_popup(ui, id, focused);
         if focused {
             // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
             let plain_enter = ctx.input(|i| {
@@ -1936,6 +1936,20 @@ impl App {
             })
             .inner;
         accessible_name(&ctx, &r, "Message");
+        if popup && r.has_focus() {
+            // Esc closes the popup and the box keeps the keyboard (egui would let go of it).
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
         if self.chat.focus_input {
             r.request_focus();
             self.chat.focus_input = false;
@@ -2033,11 +2047,21 @@ impl App {
     /// The command popup: while the message starts with `/` and has no space yet, the commands
     /// grouped by category and filtered by what is typed. Up and Down choose, Tab or Enter
     /// completes (Enter sends a complete command that takes nothing), a click completes.
-    fn slash_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) {
+    /// The command popup over the box while a `/name` is typed. True when it shows.
+    fn slash_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) -> bool {
         let typed = self.chat.input.clone();
         if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
             self.chat.slash_sel = 0;
-            return;
+            self.chat.slash_closed = None;
+            return false;
+        }
+        if self.chat.slash_closed.as_ref() == Some(&typed) {
+            return false;
+        }
+        self.chat.slash_closed = None;
+        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.chat.slash_closed = Some(typed);
+            return false;
         }
         let cmds = harness_core::slash::all(self.ws());
         let list: Vec<harness_core::slash::Command> = harness_core::slash::matching(&cmds, &typed)
@@ -2045,7 +2069,7 @@ impl App {
             .cloned()
             .collect();
         if list.is_empty() {
-            return;
+            return false;
         }
         let n = list.len();
         self.chat.slash_sel = self.chat.slash_sel.min(n - 1);
@@ -2127,6 +2151,7 @@ impl App {
             // After the field is drawn (Tab would move the focus on otherwise).
             self.chat.focus_input = true;
         }
+        true
     }
 
     pub(crate) fn chat_dialogs(&mut self, ctx: &egui::Context) {

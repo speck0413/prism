@@ -683,7 +683,14 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     wait_until(&mut h, "popup", |h| has(h, "Command /topic:new"));
     assert!(has(&h, "Command /memory:add") && has(&h, "Command /help"));
     shot(&mut h, "26-slash-popup");
-    type_into_focused(&mut h, "tnew");
+    // Esc closes the popup and the box keeps the keyboard (found by the demo video).
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    assert!(!has(&h, "Command /topic:new"), "closed");
+    type_into_focused(&mut h, "t");
+    assert_eq!(h.state().chat_input_text(), "/t", "still typing in the box");
+    wait_until(&mut h, "popup again", |h| has(h, "Command /topic:new"));
+    type_into_focused(&mut h, "new");
     assert!(has(&h, "Command /topic:new") && !has(&h, "Command /memory:add"));
     h.key_press(egui::Key::Tab);
     h.run_ok();
