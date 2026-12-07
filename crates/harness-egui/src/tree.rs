@@ -35,6 +35,8 @@ pub(crate) struct TreeState {
     pub(crate) inline: Option<Inline>,
     /// The rename box takes the keyboard once when it opens.
     focus: bool,
+    /// The topic just made from the menu, whose name is being typed.
+    named_new: Option<String>,
 }
 
 /// An edit of topics or messages on disk.
@@ -394,7 +396,11 @@ impl App {
                 Self::tree_inline_box(
                     ui,
                     t,
-                    &format!("Delete \"{}\" and its {n} topic(s)?", i.name()),
+                    &format!(
+                        "Delete \"{}\" and its {}?",
+                        i.name(),
+                        harness_core::text::plural(n, "topic", "topics")
+                    ),
                     |ui, acts| {
                         if danger_button(ui, "Delete chat").clicked() {
                             acts.push(Act::Edit(Edit::DeleteChat(c.clone())));
@@ -445,7 +451,11 @@ impl App {
                 Self::tree_inline_box(
                     ui,
                     t,
-                    &format!("Delete \"{}\" and its {n} message(s)?", topic_name(th)),
+                    &format!(
+                        "Delete \"{}\" and its {}?",
+                        topic_name(th),
+                        harness_core::text::plural(n, "message", "messages")
+                    ),
                     |ui, acts| {
                         if danger_button(ui, "Delete topic").clicked() {
                             acts.push(Act::Edit(Edit::DeleteTopic(c.clone(), tp.clone())));
@@ -562,9 +572,17 @@ impl App {
             Edit::RenameChat(c, n) => ed
                 .rename_chat(&c, &n)
                 .map(|_| format!("Renamed to \"{}\".", n.trim())),
-            Edit::RenameTopic(c, tp, n) => ed
-                .rename_topic(&c, &tp, &n)
-                .map(|_| format!("Renamed to \"{}\".", n.trim())),
+            Edit::RenameTopic(c, tp, n) => {
+                // Naming a topic just made from the menu is part of making it.
+                let fresh = self.tree.named_new.take().as_deref() == Some(tp.as_str());
+                ed.rename_topic(&c, &tp, &n).map(|_| {
+                    if fresh {
+                        format!("New topic \"{}\".", n.trim())
+                    } else {
+                        format!("Renamed to \"{}\".", n.trim())
+                    }
+                })
+            }
             Edit::NewTopic(c) => ed.new_topic(&c, "New topic").map(|id| {
                 open = Some((c.clone(), id));
                 rename_after = true;
@@ -632,6 +650,7 @@ impl App {
             self.set_tree_open(&chat, true);
             self.open_saved_chat_at(&chat, Some(&topic));
             if rename_after {
+                self.tree.named_new = Some(topic.clone());
                 self.tree.inline = Some(Inline::Rename {
                     chat,
                     topic: Some(topic),

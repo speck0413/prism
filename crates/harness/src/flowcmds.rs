@@ -26,8 +26,8 @@ pub fn ui_check(paths: Vec<PathBuf>, theme: Option<PathBuf>, floor: f64) -> Resu
         eprintln!("{line}");
     }
     eprintln!(
-        "ui style check failed: {} finding(s). The rule ids are explained by `harness ctx load design:ui`.",
-        report.lines.len()
+        "ui style check failed: {}. The rule ids are explained by `harness ctx load design:ui`.",
+        harness_core::text::plural(report.lines.len(), "finding", "findings")
     );
     std::process::exit(1);
 }

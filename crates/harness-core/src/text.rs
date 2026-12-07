@@ -46,6 +46,11 @@ pub fn local_clock_now() -> String {
     local_iso(now).get(11..16).unwrap_or("").to_string()
 }
 
+/// A count with its noun: "1 message", "3 messages" (never "message(s)").
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 /// A cost for people, the same in every window: cents from one cent up (`$0.30`, `$12.40`),
 /// tenths of a cent below that (`$0.0045`, `$0.0003`), so a real call never reads `$0.00`;
 /// `<$0.0001` for less, `$0.00` only for nothing at all.

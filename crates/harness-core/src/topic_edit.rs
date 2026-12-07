@@ -82,7 +82,10 @@ impl TurnMeta {
     pub fn line(&self) -> String {
         let json = serde_json::to_string(self).unwrap_or_default();
         // `-->` can only sit inside a JSON string; `\u003e` keeps the comment whole.
-        format!("{META_OPEN}{}{META_CLOSE}", json.replace("-->", "--\\u003e"))
+        format!(
+            "{META_OPEN}{}{META_CLOSE}",
+            json.replace("-->", "--\\u003e")
+        )
     }
 
     /// A block's `meta` read back (`None`: none, or not readable).
@@ -1041,7 +1044,7 @@ mod tests {
         assert_eq!(r.say, ["1. tvs please", "2. mixer question"]);
         let r = t.command("/msg:move 2 to 2").unwrap();
         assert!(
-            r.say[0].starts_with("Moved 1 message(s) to \"Mixers\""),
+            r.say[0].starts_with("Moved 1 message to \"Mixers\""),
             "{:?}",
             r.say
         );

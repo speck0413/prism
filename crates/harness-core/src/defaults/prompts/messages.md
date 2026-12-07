@@ -114,7 +114,7 @@ topic_btn_bring: Bring topics of other chats
 topic_here: " (you are here)"
 topic_row_other: {{n}}. {{label}} (chat "{{chat}}", {{messages}} messages, {{files}} files)
 topic_pick: Pick the topics to make searchable: numbers (1,3), all or none. Enter adds none.
-topic_searchable: {{count}} topic(s) from other chats can now be searched here.
+topic_searchable: {{topics}} from other chats can now be searched here.
 topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
 topic_import_empty: No other topics to bring from.
@@ -135,9 +135,9 @@ topic_usage_extract: Usage: /topic:extract [number]
 topic_usage_delete: Usage: /topic:delete [number]
 msg_none: No such message in this topic (see /msg:list).
 msg_usage_move: Usage: /msg:move last|3|2-4|1,3 to N, new [name], newchat [name] or chat name
-msg_moved: Moved {{count}} message(s) to "{{place}}".
-msg_deleted: Deleted {{count}} message(s).
-msg_delete_confirm: This deletes {{count}} message(s). Type {{cmd}} to go on.
+msg_moved: Moved {{messages}} to "{{place}}".
+msg_deleted: Deleted {{messages}}.
+msg_delete_confirm: This deletes {{messages}}. Type {{cmd}} to go on.
 topic_note_moved_out: {{count}} {{what}} moved to "{{place}}"
 topic_note_moved_in: {{count}} {{what}} moved here from "{{place}}"
 topic_note_deleted: {{count}} {{what}} deleted

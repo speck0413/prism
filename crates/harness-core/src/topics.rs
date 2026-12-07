@@ -1447,7 +1447,17 @@ impl Topics {
                             Reply {
                                 say: vec![self.msg(
                                     "topic_searchable",
-                                    &[("count", &chosen.as_ref().map_or(0, Vec::len).to_string())],
+                                    &[
+                                        (
+                                            "topics",
+                                            &crate::text::plural(
+                                                chosen.as_ref().map_or(0, Vec::len),
+                                                "topic",
+                                                "topics",
+                                            ),
+                                        ),
+                                        ("count", &chosen.as_ref().map_or(0, Vec::len).to_string()),
+                                    ],
                                 )],
                                 attach: Some(line),
                                 restart: true,
@@ -1774,16 +1784,22 @@ impl Topics {
                 let Some(picked) = crate::topic_edit::parse_range(range, len) else {
                     return self.say("msg_none", &[]);
                 };
-                let count = picked.len().to_string();
+                // `count` too, for a messages.md written before `messages` was there.
+                let (count, n) = (
+                    crate::text::plural(picked.len(), "message", "messages"),
+                    picked.len().to_string(),
+                );
                 let cur = self.index.current.clone();
                 if cmd == "/msg:delete" {
                     if words.get(1) != Some(&"yes") {
                         let again = format!("/msg:delete {range} yes");
-                        return self
-                            .say("msg_delete_confirm", &[("count", &count), ("cmd", &again)]);
+                        return self.say(
+                            "msg_delete_confirm",
+                            &[("messages", &count), ("count", &n), ("cmd", &again)],
+                        );
                     }
                     ed.move_messages(&chat, &cur, &picked, crate::topic_edit::Target::Delete)
-                        .map(|_| self.say("msg_deleted", &[("count", &count)]))
+                        .map(|_| self.say("msg_deleted", &[("messages", &count), ("count", &n)]))
                 } else {
                     let rest: Vec<&str> = words
                         .iter()
@@ -1824,7 +1840,10 @@ impl Topics {
                                 t.filter(|l| !l.is_empty()).unwrap_or_else(|| i.name())
                             })
                             .unwrap_or_default();
-                        self.say("msg_moved", &[("count", &count), ("place", &place)])
+                        self.say(
+                            "msg_moved",
+                            &[("messages", &count), ("count", &n), ("place", &place)],
+                        )
                     })
                 }
             }

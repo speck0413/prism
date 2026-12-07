@@ -432,7 +432,8 @@ impl App {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
-                c.turn_tools.push((name.clone(), tool_summary(&name, &input)));
+                c.turn_tools
+                    .push((name.clone(), tool_summary(&name, &input)));
                 c.items.push(Item::Tool {
                     id,
                     name,
@@ -1358,25 +1359,36 @@ impl App {
             .filter(|th| th.id != topic && !th.label.is_empty())
             .map(|th| (th.id.clone(), th.label.clone()))
             .collect();
-        let chats: Vec<(String, String)> = self
+        let all = self
             .ws()
             .map(harness_core::topics::Index::all)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let chat_names: Vec<String> = all.iter().map(|i| i.name()).collect();
+        let topic_names: Vec<String> = tp.index.threads.iter().map(|th| th.label.clone()).collect();
+        let chats: Vec<(String, String)> = all
             .into_iter()
             .filter(|i| i.chat != chat && i.threads.iter().any(|th| !th.messages.is_empty()))
             .map(|i| (i.chat.clone(), i.name()))
             .collect();
-        // A name for a new topic or chat: the first ticked message's first words.
-        let first = tp
+        // A name for a new topic or chat: the first ticked message's first words, unless a
+        // chat or topic has that name already (the demo video showed two chats called "Let us
+        // research TVs"); then the next ticked message's, else the name with a number.
+        let users: Vec<String> = tp
             .blocks()
             .into_iter()
             .filter_map(|b| match b {
                 Block::Turn { user, .. } => Some(user),
                 Block::Note(_) => None,
             })
-            .nth(picked.first().copied().unwrap_or(0))
-            .unwrap_or_default();
-        let name = harness_core::topics::label_from(&first);
+            .collect();
+        let labels: Vec<String> = picked
+            .iter()
+            .filter_map(|&i| users.get(i))
+            .map(|u| harness_core::topics::label_from(u))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let topic_name = fresh_name(&labels, &topic_names);
+        let chat_name = fresh_name(&labels, &chat_names);
         let mut edit: Option<Target> = None;
         let mut ask_delete: Option<bool> = None;
         let n = picked.len();
@@ -1439,12 +1451,12 @@ impl App {
                         if button_compact(ui, "New topic from these", true).clicked() {
                             edit = Some(Target::NewTopic {
                                 chat: chat.clone(),
-                                label: name.clone(),
+                                label: topic_name.clone(),
                             });
                         }
                         if button_compact(ui, "New chat from these", true).clicked() {
                             edit = Some(Target::NewChat {
-                                label: name.clone(),
+                                label: chat_name.clone(),
                             });
                         }
                         if button_compact(ui, "Delete", true).clicked() {
@@ -2267,6 +2279,21 @@ pub(crate) fn context_name(item: &str) -> String {
     }
 }
 
+/// The first of `labels` that is not `taken`; else the first with the lowest free number
+/// ("Garden 2").
+fn fresh_name(labels: &[String], taken: &[String]) -> String {
+    if let Some(l) = labels.iter().find(|l| !taken.contains(l)) {
+        return l.clone();
+    }
+    let Some(base) = labels.first().cloned() else {
+        return String::new();
+    };
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|l| !taken.contains(l))
+        .unwrap_or(base)
+}
+
 fn clock() -> String {
     harness_core::text::local_clock_now()
 }
@@ -2332,11 +2359,9 @@ fn items_from_blocks(blocks: Vec<harness_core::topic_edit::Block>) -> Vec<Item> 
                         .unwrap_or("")
                         .to_string()
                 };
-                let (asked, at) = meta
-                    .as_ref()
-                    .map_or((String::new(), String::new()), |m| {
-                        (clock_at(m.asked), clock_at(m.at))
-                    });
+                let (asked, at) = meta.as_ref().map_or((String::new(), String::new()), |m| {
+                    (clock_at(m.asked), clock_at(m.at))
+                });
                 if !user.is_empty() {
                     out.push(Item::User {
                         text: user,
@@ -2353,7 +2378,10 @@ fn items_from_blocks(blocks: Vec<harness_core::topic_edit::Block>) -> Vec<Item> 
                     });
                 }
                 if !answer.is_empty() {
-                    out.push(Item::Assistant { text: answer, when: at });
+                    out.push(Item::Assistant {
+                        text: answer,
+                        when: at,
+                    });
                 }
                 if let Some(m) = meta.filter(|m| m.input_tokens + m.output_tokens > 0) {
                     out.push(Item::Cost {

@@ -181,14 +181,14 @@ pub fn clean(dry_run: bool, all_workspaces: bool) -> Result<()> {
     }
     if dry_run {
         println!(
-            "{} leftover item(s), {} in all. Run `harness clean` to remove them.",
-            found.len(),
+            "{} leftover, {} in all. Run `harness clean` to remove them.",
+            harness_core::text::plural(found.len(), "item", "items"),
             tmp::size_text(total)
         );
     } else {
         println!(
-            "Removed {} item(s), freeing {}.",
-            found.len(),
+            "Removed {}, freeing {}.",
+            harness_core::text::plural(found.len(), "item", "items"),
             tmp::size_text(total)
         );
     }
@@ -605,8 +605,12 @@ impl Chat {
         let how = if watched { "files changed: " } else { "" };
         if items.contains(&Item::Extensions) {
             println!(
-                "{how}reloaded {} extension file(s)",
-                self.rl.setup.ext.list().len()
+                "{how}reloaded {}",
+                harness_core::text::plural(
+                    self.rl.setup.ext.list().len(),
+                    "extension file",
+                    "extension files"
+                )
             );
         }
         for c in &report.changes {

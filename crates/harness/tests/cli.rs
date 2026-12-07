@@ -4793,7 +4793,7 @@ fn topics_tv_mixer_flow_routes_back_links_and_keeps_chats_apart() {
     two.wait_for("1. let's research TVs (chat \"let's research TVs\"");
     two.wait_for("make searchable");
     two.send("1");
-    two.wait_for("1 topic(s) from other chats can now be searched here");
+    two.wait_for("1 topic from other chats can now be searched here");
     two.send("@recall research");
     two.wait_for("found: # let's research TVs");
     two.finish();
@@ -4867,7 +4867,7 @@ fn topics_other_chats_are_searchable_only_when_imported_or_search_is_all() {
     assert!(row.contains("(chat \""), "{row}");
     chat.wait_for("make searchable");
     chat.send("1");
-    chat.wait_for("1 topic(s) from other chats can now be searched here");
+    chat.wait_for("1 topic from other chats can now be searched here");
     chat.send("@recall auth.rs");
     chat.wait_for("found: # edit src/auth.rs fix the login validation");
     chat.finish();
@@ -5059,7 +5059,7 @@ fn topics_other_chats_are_hidden_from_the_agent_unless_imported() {
     chat.send("/import-topic");
     chat.wait_for("make searchable");
     chat.send("1");
-    chat.wait_for("1 topic(s) from other chats can now be searched here");
+    chat.wait_for("1 topic from other chats can now be searched here");
     chat.wait_for("restarting the session");
     chat.finish();
     let hidden = settings_of(&env, 4)["sandbox"]["filesystem"]["denyRead"].clone();

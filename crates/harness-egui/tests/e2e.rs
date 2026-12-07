@@ -500,7 +500,8 @@ fn a_stopped_run_is_a_needs_you_card_with_its_options_on_runs() {
     // showed "Choose next step" twice on one card).
     click(&mut h, "Dashboard");
     wait_until(&mut h, "the card's badge", |h| {
-        h.query_by_label_contains(", Needs you, Run stopped").is_some()
+        h.query_by_label_contains(", Needs you, Run stopped")
+            .is_some()
     });
     click(&mut h, "Runs");
     click(&mut h, "Stop here");
@@ -938,6 +939,54 @@ fn selected_messages_move_to_another_topic_and_leave_a_note() {
     h.key_press(egui::Key::Escape);
     h.run_ok();
     wait_until(&mut h, "ended", |h| !has(h, "Select message 1"));
+}
+
+#[test]
+fn sidebar_edits_say_what_they_did_in_plain_words() {
+    // Found by the demo video: "its 1 message(s)", a new chat named as its source, and the
+    // toast "Renamed to" for a topic just made.
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    env.sign_in();
+    let mut h = env.harness(env.config(true));
+    wait_until(&mut h, "listed", |h| {
+        has(h, "Open chat let us plan the garden")
+    });
+    click(&mut h, "Expand let us plan the garden");
+    wait_until(&mut h, "topics", |h| has(h, "Open topic Mixers"));
+    click_secondary(&mut h, "Open topic Mixers");
+    click(&mut h, "Delete topic");
+    wait_until(&mut h, "asks", |h| {
+        h.query_by_label_contains("and its 1 message?").is_some()
+    });
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    // The first message makes a new chat; its name is not the source chat's.
+    click(&mut h, "Open topic let us plan the garden");
+    wait_until(&mut h, "conversation", |h| {
+        h.query_by_label_contains("A small Yamaha.").is_some()
+    });
+    click(&mut h, "Select");
+    wait_until(&mut h, "checkboxes", |h| has(h, "Select message 1"));
+    click(&mut h, "Select message 1");
+    click(&mut h, "New chat from these");
+    wait_until(&mut h, "the new chat", |h| {
+        has(h, "Open chat let us plan the garden 2")
+    });
+    assert!(has(&h, "Open chat let us plan the garden"));
+    // New topic from the chat's menu: the toast says a topic was made.
+    click_secondary(&mut h, "Open chat let us plan the garden");
+    click(&mut h, "New topic");
+    wait_until(&mut h, "name box", |h| has(h, "New name"));
+    type_into_focused(&mut h, "Wall mount");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "made", |h| {
+        h.query_by_label_contains("New topic \"Wall mount\".").is_some()
+    });
+    assert!(h.query_by_label_contains("Renamed to").is_none());
+    let idx = index_of(&env, &chat);
+    assert!(idx.threads.iter().any(|t| t.label == "Wall mount"));
 }
 
 /// A walk through every page at 1440 x 900, one PNG each (`tour-*`): what a reviewer looks at.
