@@ -132,6 +132,22 @@ fn runs_lists_dispatches_and_totals() {
 }
 
 #[test]
+fn a_chat_answer_on_runs_names_its_topic() {
+    // Found by the demo video: chat answers showed "–" in the Task column.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "plan the shed roof");
+    wait_until(&mut h, "answered", |h| {
+        h.query_by_label_contains("echo plan the shed roof").is_some() && !h.state().chat_busy()
+    });
+    click(&mut h, "Runs");
+    wait_until(&mut h, "the row", |h| has(h, "Chat answer"));
+    assert!(has(&h, "plan the shed roof"), "the topic's name as the task");
+    assert!(!has(&h, "–"));
+    shot(&mut h, "60b-runs-chat-row");
+}
+
+#[test]
 fn a_click_on_the_words_of_a_run_row_opens_its_details() {
     // Found by the demo video: the row's text took the click (selectable labels), so only a
     // click on the row's empty parts opened it. This clicks on the words themselves.

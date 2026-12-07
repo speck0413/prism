@@ -47,6 +47,8 @@ pub struct RunsState {
     /// How the last run ended: (it worked, the sentence).
     pub(crate) result: Option<(bool, String)>,
     pub(crate) pending_checked: Option<std::time::Instant>,
+    /// A chat answer's topic name, by session id: its Task cell (no request is on record).
+    pub(crate) chat_topics: std::collections::HashMap<String, String>,
 }
 
 impl RunsState {
@@ -144,6 +146,20 @@ impl App {
         match api.runs(None) {
             Ok(records) => {
                 let (rows, total) = stats::aggregate(&records, GroupBy::Model);
+                self.runs.chat_topics = self
+                    .ws()
+                    .map(harness_core::topics::Index::all)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .flat_map(|i| {
+                        let name = i.name();
+                        i.threads.into_iter().map(move |t| {
+                            let label = if t.label.is_empty() { name.clone() } else { t.label };
+                            (t.session, label)
+                        })
+                    })
+                    .filter(|(s, l)| !s.is_empty() && !l.is_empty())
+                    .collect();
                 self.runs.records = records;
                 self.runs.by_model = rows;
                 self.runs.total = total;
@@ -588,12 +604,15 @@ impl App {
                         rect.max.y - 0.5,
                         egui::Stroke::new(1.0, t.border_hairline),
                     );
-                    // R-01: what the call was for, in the person's words.
+                    // R-01: what the call was for, in the person's words. A chat answer has no
+                    // request on record: its topic's name says what the chat was about.
                     let task = r.label.clone().unwrap_or_else(|| {
                         r.task
                             .as_deref()
                             .and_then(|s| s.parse::<u32>().ok())
-                            .map_or_else(|| "–".to_string(), |id| format!("#{id}"))
+                            .map(|id| format!("#{id}"))
+                            .or_else(|| self.runs.chat_topics.get(&r.session_id).cloned())
+                            .unwrap_or_default()
                     });
                     let failed = r.is_error || r.guard_tripped.is_some();
                     // R-02: a result column with colour, edge and word.
