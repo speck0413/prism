@@ -85,6 +85,8 @@ pub(crate) fn own_group(_: &mut Command) {}
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub task: Option<String>,
+    /// What the call is for, in the person's words (a run's request), for the Runs list.
+    pub label: Option<String>,
     pub state: Option<String>,
     pub agent: Option<String>,
     /// Set when auto mode escalated the task: the family it was escalated from.
@@ -174,6 +176,9 @@ pub struct DispatchRecord {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// What the call was for, in the person's words (a run's request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,6 +898,7 @@ impl Recorder {
             session_id: id.clone(),
             backend: self.spec.backend.clone(),
             task: self.spec.meta.task.clone(),
+            label: self.spec.meta.label.clone(),
             state: self.spec.meta.state.clone(),
             agent: self.spec.meta.agent.clone(),
             escalated_from: self.spec.meta.escalated_from.clone(),

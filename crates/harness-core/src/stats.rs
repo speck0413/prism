@@ -138,6 +138,7 @@ mod tests {
             session_id: "s".into(),
             backend: "claude".into(),
             task: None,
+            label: None,
             state: Some("green".into()),
             agent: agent.map(String::from),
             model: model.into(),

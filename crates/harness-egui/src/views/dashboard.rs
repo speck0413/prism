@@ -615,7 +615,8 @@ fn workspace_card(
     }
     // Footer.
     let fy = rect.max.y - 12.0;
-    ui.painter().text(
+    // D-01: the last activity goes after the cost with a gap (they collided at four decimals).
+    let cost_rect = ui.painter().text(
         Pos2::new(left, fy),
         Align2::LEFT_BOTTOM,
         format!("{} today", crate::fmt::usd(s.cost_today_usd)),
@@ -662,9 +663,9 @@ fn workspace_card(
         t.accent_fg,
     );
     ui.painter().text(
-        Pos2::new(left + 78.0, fy),
+        Pos2::new(cost_rect.max.x + 12.0, fy),
         Align2::LEFT_BOTTOM,
-        when,
+        format!("· {when}"),
         FontId::new(12.0, egui::FontFamily::Proportional),
         t.text_secondary,
     );

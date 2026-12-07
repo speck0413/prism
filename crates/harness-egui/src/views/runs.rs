@@ -455,7 +455,7 @@ impl App {
         let n = self.runs.records.len();
         ui.label(
             RichText::new(format!(
-                "Total {} · {n} run{}",
+                "Total {} · {n} call{}",
                 fmt::usd(self.runs.total.cost_usd),
                 if n == 1 { "" } else { "s" }
             ))
@@ -471,6 +471,7 @@ impl App {
             ("When", 92.0, Some(SortBy::When), false),
             ("Task", 0.0, None, false),
             ("Step", 130.0, None, false),
+            ("Result", 80.0, None, false),
         ];
         if show_models {
             cols.push(("Model", 150.0, Some(SortBy::Model), false));
@@ -553,12 +554,24 @@ impl App {
                         rect.max.y - 0.5,
                         egui::Stroke::new(1.0, t.border_hairline),
                     );
-                    let task = r
-                        .task
-                        .as_deref()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .map_or_else(|| "–".to_string(), |id| format!("#{id}"));
-                    let mut cells: Vec<String> = vec![when(&r.ts, &today), task, step_of(r)];
+                    // R-01: what the call was for, in the person's words.
+                    let task = r.label.clone().unwrap_or_else(|| {
+                        r.task
+                            .as_deref()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .map_or_else(|| "–".to_string(), |id| format!("#{id}"))
+                    });
+                    let failed = r.is_error || r.guard_tripped.is_some();
+                    // R-02: a result column with colour, edge and word.
+                    let edge = if failed { t.error.solid } else { t.ok.solid };
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                        0,
+                        edge,
+                    );
+                    let result = if failed { "Failed" } else { "Done" }.to_string();
+                    let mut cells: Vec<String> =
+                        vec![when(&r.ts, &today), task, step_of(r), result];
                     if show_models {
                         cells.push(r.model.clone());
                     }
@@ -608,8 +621,13 @@ impl App {
     }
 }
 
+/// The step in plain words: a chat answer, a run, or the helper's name.
 fn step_of(r: &DispatchRecord) -> String {
-    r.agent.clone().unwrap_or_else(|| "Chat".into())
+    match r.agent.as_deref() {
+        None => "Chat answer".into(),
+        Some("run") => "Run".into(),
+        Some(a) => a.to_string(),
+    }
 }
 
 fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {

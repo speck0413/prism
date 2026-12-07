@@ -101,7 +101,7 @@ fn runs_lists_dispatches_and_totals() {
     )
     .unwrap();
     click(&mut h, "Runs");
-    wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 runs"));
+    wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 calls"));
     // No model names by default: totals only.
     assert!(!has(&h, "Total for claude-sonnet-9-1: $0.20"));
     shot_both(&mut h, "60-runs");
@@ -218,6 +218,9 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         has(h, "Sandbox commands (recommended)")
     });
     click(&mut h, "Sandbox commands (recommended)");
+    // S-02: turning it off asks first.
+    wait_until(&mut h, "confirm", |h| has(h, "Turn the sandbox off?"));
+    click(&mut h, "Turn off");
     wait_until(&mut h, "chip", |h| {
         h.state().status_text().contains("No sandbox")
     });
@@ -226,6 +229,12 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         toml.contains("[sandbox]") && toml.contains("enabled = false"),
         "{toml}"
     );
+    // S-01: the helpers Harness needs cannot be removed from the window.
+    click(&mut h, "Subagents section");
+    wait_until(&mut h, "helpers", |h| {
+        h.query_all_by_label_contains("Built in").next().is_some()
+    });
+    assert!(!has(&h, "Remove subagent run"));
 }
 
 #[test]

@@ -873,6 +873,10 @@ impl Topics {
             }
         };
         index.save(ws)?;
+        Ok(Self::from_index(ws, cfg, backend, index))
+    }
+
+    fn from_index(ws: &Workspace, cfg: &TopicsConfig, backend: &str, index: Index) -> Self {
         let judge: Option<Box<dyn Judge>> =
             (!cfg.judge.is_empty() && cfg.judge != "off").then(|| {
                 Box::new(CommandJudge {
@@ -880,7 +884,7 @@ impl Topics {
                     cmd: cfg.judge.clone(),
                 }) as Box<dyn Judge>
             });
-        Ok(Self {
+        Self {
             ws: ws.clone(),
             cfg: cfg.clone(),
             backend: backend.into(),
@@ -895,7 +899,7 @@ impl Topics {
             }),
             judge,
             told: Default::default(),
-        })
+        }
     }
 
     /// Open the saved chat `chat` (the chat list of a window); `None` when it has no index.
@@ -905,15 +909,7 @@ impl Topics {
         backend: &str,
         chat: &str,
     ) -> Option<Self> {
-        let index = Index::load(ws, chat)?;
-        let session = index.current().session.clone();
-        let mut t = Self::open(ws, cfg, backend, None).ok()?;
-        // `open` made a fresh index; take the saved one instead (and drop the fresh file).
-        let fresh = t.index.chat.clone();
-        let _ = std::fs::remove_dir_all(chats_dir(ws).join(&fresh));
-        t.index = index;
-        let _ = session;
-        Some(t)
+        Some(Self::from_index(ws, cfg, backend, Index::load(ws, chat)?))
     }
 
     /// The turns of the current thread's file, oldest first: `(true, text)` for the person,

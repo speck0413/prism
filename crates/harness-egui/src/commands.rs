@@ -76,6 +76,20 @@ impl Spec {
     }
 }
 
+/// The key of a command, shown in the palette and the ribbon's tooltips (F-04).
+pub(crate) fn shortcut(cmd: Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::ShowDashboard => "F1",
+        Cmd::ShowChat => "F2",
+        Cmd::ShowRuns => "F3",
+        Cmd::Go(_) => "F4",
+        Cmd::Panel(Drawer::Context) => "F6",
+        Cmd::Panel(Drawer::Logs) => "F7",
+        Cmd::NewChat => "Ctrl+N",
+        _ => return None,
+    })
+}
+
 pub(crate) struct Group {
     pub cmds: Vec<Spec>,
 }

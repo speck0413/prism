@@ -119,6 +119,9 @@ impl App {
         self.shell_overlays(&ctx);
     }
 
+    /// The window's keys (F-04, the terminal app's where they fit): Ctrl+K command search, F1
+    /// Dashboard, F2 Chat, F3 Runs, F4 Settings, F6 Context use, F7 Logs, F12 the bottom panel,
+    /// Ctrl+N new chat, Ctrl+L the message box.
     fn shortcuts(&mut self, ctx: &Context) {
         let open = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
@@ -126,6 +129,48 @@ impl App {
         });
         if open {
             self.palette = Some(Palette::default());
+        }
+        if self.palette.is_some() || self.ws.is_none() {
+            return;
+        }
+        let key = |k: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let ctrl = |k: egui::Key| {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, k)
+                    || i.consume_key(egui::Modifiers::CTRL, k)
+            })
+        };
+        let run = if key(egui::Key::F1) {
+            Some(Cmd::ShowDashboard)
+        } else if key(egui::Key::F2) {
+            Some(Cmd::ShowChat)
+        } else if key(egui::Key::F3) {
+            Some(Cmd::ShowRuns)
+        } else if key(egui::Key::F4) {
+            self.show_main(Main::Settings);
+            None
+        } else if key(egui::Key::F6) {
+            Some(Cmd::Panel(Drawer::Context))
+        } else if key(egui::Key::F7) {
+            Some(Cmd::Panel(Drawer::Logs))
+        } else if key(egui::Key::F12) {
+            self.drawer = if self.drawer.is_some() {
+                None
+            } else {
+                Some(Drawer::Context)
+            };
+            None
+        } else if ctrl(egui::Key::N) {
+            Some(Cmd::NewChat)
+        } else if ctrl(egui::Key::L) {
+            self.show_main(Main::Chat);
+            self.chat_focus();
+            None
+        } else {
+            None
+        };
+        if let Some(c) = run {
+            self.run_cmd(c);
         }
     }
 
@@ -503,10 +548,10 @@ impl App {
             }
         });
         let r = if c.enabled {
-            if labelled {
-                r
-            } else {
-                r.on_hover_text(c.label.as_str())
+            match (labelled, crate::commands::shortcut(c.cmd)) {
+                (_, Some(k)) => r.on_hover_text(format!("{} ({k})", c.label)),
+                (true, None) => r,
+                (false, None) => r.on_hover_text(c.label.as_str()),
             }
         } else {
             r.on_hover_text(c.why)
@@ -1318,6 +1363,15 @@ impl App {
                                 FontId::new(13.0, egui::FontFamily::Proportional),
                                 t.text_primary,
                             );
+                            if let Some(k) = crate::commands::shortcut(c.cmd) {
+                                ui.painter().text(
+                                    Pos2::new(rect.max.x - 12.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    k,
+                                    FontId::new(12.0, egui::FontFamily::Proportional),
+                                    t.text_secondary,
+                                );
+                            }
                             let name = format!("Run command {}", c.label);
                             r.widget_info(move || {
                                 egui::WidgetInfo::labeled(

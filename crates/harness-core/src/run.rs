@@ -407,6 +407,7 @@ pub fn run(
             extra_allow: gate.iter().map(|c| format!("Bash({c}:*)")).collect(),
             meta: Meta {
                 agent: Some("run".into()),
+                label: Some(request.chars().take(120).collect()),
                 ..Meta::default()
             },
             ..Call::default()

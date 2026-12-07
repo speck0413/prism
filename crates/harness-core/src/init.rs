@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = include_str!("defaults/harness.toml");
 const SYSTEM: &str = include_str!("defaults/system.md");
+/// Whether `name` is one of the helpers `harness init` writes (they keep runs and the council
+/// working, so the windows offer no Remove for them).
+pub fn is_builtin_agent(name: &str) -> bool {
+    AGENTS.iter().any(|(n, _)| *n == name)
+}
+
 pub(crate) const AGENTS: [(&str, &str); 6] = [
     ("run", include_str!("defaults/agents/run.md")),
     (

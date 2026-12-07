@@ -1012,6 +1012,11 @@ impl App {
         self.chat.topics.as_ref().map(|t| t.index.chat.clone())
     }
 
+    /// Put the keyboard in the message box.
+    pub(crate) fn chat_focus(&mut self) {
+        self.chat.focus_input = true;
+    }
+
     pub(crate) fn open_add_context(&mut self) {
         if let Some(api) = self.api() {
             let list = api

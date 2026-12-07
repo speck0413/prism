@@ -903,9 +903,11 @@ impl App {
             self.open_tabs.push(m);
         }
         self.main = m;
+        // F-01: the tab row follows the page.
         if m == Main::Settings {
             self.ribbon = Ribbon::Settings;
         } else {
+            self.ribbon = Ribbon::Home;
             self.last_view = m;
         }
         self.on_view_shown(m);

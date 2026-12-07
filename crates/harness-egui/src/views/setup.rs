@@ -119,6 +119,8 @@ pub struct SetupState {
     pub(crate) saved_at: Option<std::time::Instant>,
     /// The check command typed on Check setup.
     pub(crate) check_new: String,
+    /// "Turn the sandbox off?" is asked.
+    pub(crate) confirm_sandbox_off: bool,
     /// What the workspace (here or on the host) said last, through the one trait.
     pub(crate) data: Option<Settings>,
     preloading: bool,
@@ -304,11 +306,54 @@ impl App {
         }
     }
 
+    /// "Turn the sandbox off?": one sentence, a red Turn off, and Keep it on.
+    fn sandbox_off_dialog(&mut self, ctx: &egui::Context) {
+        if !self.setup.confirm_sandbox_off {
+            return;
+        }
+        let mut answer: Option<bool> = None;
+        let out = dialog(
+            ctx,
+            "sandbox_off_dialog",
+            420.0,
+            "Turn the sandbox off?",
+            |ui| {
+                help(
+                    ui,
+                    "Commands could then change files outside this project and reach any site.",
+                );
+            },
+            |ui| {
+                if danger_button(ui, "Turn off").clicked() {
+                    answer = Some(true);
+                }
+                if button(ui, "Keep it on").clicked() {
+                    answer = Some(false);
+                }
+            },
+        );
+        if out.closed && answer.is_none() {
+            answer = Some(false);
+        }
+        if let Some(off) = answer {
+            self.setup.confirm_sandbox_off = false;
+            if off {
+                self.change(
+                    "Sandbox turned off",
+                    |api| api.settings_set("sandbox", &false.into()),
+                    "The sandbox setting couldn't be saved.",
+                );
+            }
+        }
+    }
+
     /// Settings: a section nav on the left and the section's cards on the right.
     pub(crate) fn settings_view(&mut self, ui: &mut Ui) {
         if self.setup.dirty || self.setup.data.is_none() {
             self.refresh_setup();
         }
+        let ctx = ui.ctx().clone();
+        self.sandbox_off_dialog(&ctx);
         let t = *theme::current(ui.ctx());
         let sections = Section::all(self.show_models);
         if !Section::all(self.show_models).contains(&self.setup.section) {
@@ -602,11 +647,18 @@ impl App {
                 help(ui, "No subagents yet.");
             }
             for (name, desc) in list {
+                // S-01: the helpers Harness itself needs carry a tag and no Remove.
+                let builtin = harness_core::init::is_builtin_agent(name);
+                let detail = if builtin {
+                    format!("Built in · {}", fmt::clip(desc, 52))
+                } else {
+                    fmt::clip(desc, 60)
+                };
                 if list_row(
                     ui,
                     name,
-                    &fmt::clip(desc, 60),
-                    "Remove",
+                    &detail,
+                    if builtin { "" } else { "Remove" },
                     &format!("Remove subagent {name}"),
                 ) {
                     let n = name.clone();
@@ -985,11 +1037,16 @@ impl App {
                 .on_hover_text("Commands can only change files in this project and reach only the sites it needs.")
                 .changed()
             {
-                self.change(
-                    "Sandbox saved",
-                    |api| api.settings_set("sandbox", &on.into()),
-                    "The sandbox setting couldn't be saved.",
-                );
+                if on {
+                    self.change(
+                        "Commands now run in a sandbox",
+                        |api| api.settings_set("sandbox", &true.into()),
+                        "The sandbox setting couldn't be saved.",
+                    );
+                } else {
+                    // S-02: a safety switch asks first.
+                    self.setup.confirm_sandbox_off = true;
+                }
             }
             help(
                 ui,
