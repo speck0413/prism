@@ -229,9 +229,9 @@ pub struct App {
     pub(crate) toast_lift: f32,
     /// Changes seen on disk before this moment are the app's own.
     pub(crate) ignore_reload_until: Option<Instant>,
-    /// The app wrote the memory file itself (Remember, Forget) until this moment: that change is
-    /// not one made outside Harness.
-    pub(crate) own_memory_until: Option<Instant>,
+    /// Items the app wrote itself (Remember, Forget, the model-choices switch), each until a
+    /// moment: those changes are not ones made outside Harness.
+    pub(crate) own_writes: Vec<(&'static str, Instant)>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
     pub(crate) runs: RunsState,
@@ -296,7 +296,7 @@ impl App {
             main_rect: egui::Rect::NOTHING,
             toast_lift: 0.0,
             ignore_reload_until: None,
-            own_memory_until: None,
+            own_writes: Vec::new(),
             banner: None,
             chat: ChatState::default(),
             runs: RunsState::default(),
@@ -449,9 +449,15 @@ impl App {
         self.bus.ctx.request_repaint_after(self.cfg.toast_time);
     }
 
+    /// `item` (a reload item name) is about to be written by the app itself.
+    pub(crate) fn writing(&mut self, item: &'static str) {
+        self.own_writes
+            .push((item, Instant::now() + Duration::from_secs(3)));
+    }
+
     /// The memory file is about to be written by the app itself.
     pub(crate) fn writing_memory(&mut self) {
-        self.own_memory_until = Some(Instant::now() + Duration::from_secs(3));
+        self.writing("memory");
     }
 
     pub(crate) fn problem(&mut self, p: Problem) {
@@ -852,11 +858,12 @@ impl App {
             WsEvent::ReloadNeeded { .. }
                 if self.ignore_reload_until.is_some_and(|u| Instant::now() < u) => {}
             WsEvent::ReloadNeeded { items } => {
-                // The app's own Remember or Forget is not a change made outside (B-07).
-                let own = self.own_memory_until.is_some_and(|u| Instant::now() < u);
+                // The app's own writes are not changes made outside (B-07, B-08).
+                let now = Instant::now();
+                self.own_writes.retain(|(_, u)| now < *u);
                 let items: Vec<String> = items
                     .iter()
-                    .filter(|i| !(own && i.as_str() == "memory"))
+                    .filter(|i| !self.own_writes.iter().any(|(o, _)| o == i))
                     .cloned()
                     .collect();
                 if items.is_empty() {
@@ -1061,6 +1068,8 @@ impl App {
 
     pub(crate) fn toggle_show_models(&mut self, on: bool) {
         let Some(api) = self.api() else { return };
+        // A display switch only: nothing running needs reloading for it.
+        self.writing("config");
         match api.settings_set("show_models", &on.into()) {
             Ok(_) => self.show_models = on,
             Err(e) => self.problem(Problem::new("harness.toml couldn't be written.", e)),

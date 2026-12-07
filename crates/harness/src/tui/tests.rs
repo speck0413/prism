@@ -935,3 +935,26 @@ fn a_turn_with_nothing_back_for_long_says_so_with_the_way_out() {
     t.key(KeyCode::Char('y'));
     t.wait_frame("Stopped. Changes made so far stay.");
 }
+
+#[test]
+fn filter_steps_forward_and_back_and_search_finds_the_workspace() {
+    // B-12 (TUI): f three times, F three times, then / ws.
+    let mut t = T::new();
+    t.other_workspace("shop-ws", 10, |_| {});
+    t.app = App::with_registry(t.ws.clone(), t.registry.clone()).unwrap();
+    t.key(KeyCode::F(1));
+    for _ in 0..3 {
+        t.key(KeyCode::Char('f'));
+    }
+    assert_eq!(t.app.dash.filter, super::dashboard::Filter::Running);
+    for _ in 0..3 {
+        t.app
+            .on_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    }
+    assert_eq!(t.app.dash.filter, super::dashboard::Filter::All);
+    t.key(KeyCode::Char('/'));
+    t.type_text("shop");
+    let frame = t.draw();
+    assert!(frame.contains("shop-ws"), "{frame}");
+    assert!(!frame.contains("No workspace matches"), "{frame}");
+}

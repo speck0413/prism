@@ -434,3 +434,28 @@ fn without_a_folder_dialog_the_path_can_be_typed() {
     h.run_ok();
     wait_until(&mut h, "opened", |h| h.state().workspace_title().is_some());
 }
+
+#[test]
+fn the_models_page_opens_after_model_choices_are_turned_on() {
+    // B-08: in the take, clicking Models after the toggle left Options showing.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    click(&mut h, "Show model choices (advanced)");
+    wait_until(&mut h, "models section", |h| has(h, "Models section"));
+    click(&mut h, "Models section");
+    wait_until(&mut h, "models page", |h| has(h, "Settings · Models"));
+    // The app's own harness.toml write reaches the watcher later: the page stays.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < end {
+        h.run_ok();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(has(&h, "Settings · Models"), "the Models page stays open");
+    assert!(
+        h.state().reload_hint().is_none(),
+        "the app's own setting is not a change made outside: {:?}",
+        h.state().reload_hint()
+    );
+}

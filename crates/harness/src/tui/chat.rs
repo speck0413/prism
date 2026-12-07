@@ -854,13 +854,13 @@ impl App {
         match name {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
-            "remember" => match {
+            "remember" => {
                 self.writing_memory();
-                memory::add(&self.ws, args)
-            } {
-                Ok(()) => self.chat_note("Remembered.".into()),
-                Err(e) => self.chat_error(format!("{e:#}")),
-            },
+                match memory::add(&self.ws, args) {
+                    Ok(()) => self.chat_note("Remembered.".into()),
+                    Err(e) => self.chat_error(format!("{e:#}")),
+                }
+            }
             "reload" => match Item::parse_list(args) {
                 Some(items) => self.reload(&items),
                 None => self.chat_error(format!(

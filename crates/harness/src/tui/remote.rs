@@ -352,13 +352,13 @@ impl App {
                     self.chat_error(format!("no MCP server {server} on the host"));
                 }
             }
-            "remember" => match {
+            "remember" => {
                 self.writing_memory();
-                self.api.settings_add("memory", args)
-            } {
-                Ok(_) => self.chat_note("Remembered.".into()),
-                Err(e) => self.chat_error(format!("{e:#}")),
-            },
+                match self.api.settings_add("memory", args) {
+                    Ok(_) => self.chat_note("Remembered.".into()),
+                    Err(e) => self.chat_error(format!("{e:#}")),
+                }
+            }
             // Commands that ask for nothing from this machine (modes, /task, /web, /reload, the
             // context items) are the same ones a local chat has.
             "quit" | "web" | "task" | "mode" | "reload" | "memory" | "help" => return false,
