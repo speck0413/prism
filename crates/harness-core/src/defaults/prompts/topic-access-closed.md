@@ -1,0 +1,1 @@
+Earlier topics of this chat: {{topics}}. Their text is not in this conversation and you cannot open it. If the user refers to one (an @mention, or words like we discussed), say in one sentence that you cannot see that topic from here.

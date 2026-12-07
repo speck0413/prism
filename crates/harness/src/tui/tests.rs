@@ -859,7 +859,8 @@ fn a_big_chat_offers_a_new_topic_and_enter_alone_answers() {
     // n then Enter: a new topic, linked to the first, with its own session.
     send(&mut t, "n");
     t.wait_frame("New topic \"which audio mixer works with surround\"");
-    t.wait_frame("search them with grep");
+    // A plain chat turn has no reading tool: the agent is told the topics cannot be opened.
+    t.wait_frame("you cannot open it");
     send(&mut t, "I bought TV X");
     t.wait_frame("This looks like \"let us research TVs\"");
     // Enter on an empty line takes the suggestion: back to the first topic's session.
@@ -918,4 +919,19 @@ fn a_stopped_run_is_answered_on_the_runs_view() {
         + &std::fs::read_to_string(t.ws.root.join("AGENTS.md")).unwrap_or_default();
     assert!(rules.contains("SAVE10 is ten percent"), "{rules}");
     t.assert_not_frame("Needs you");
+}
+
+#[test]
+fn a_turn_with_nothing_back_for_long_says_so_with_the_way_out() {
+    // B-03: a turn sat in Working for 100 s with nothing shown.
+    let mut t = T::new();
+    t.type_text("slow");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Command  Running");
+    t.assert_not_frame("Nothing back for");
+    t.app.chat.last_event = Some(std::time::Instant::now() - Duration::from_secs(60));
+    t.assert_frame("Nothing back for 60 s; Ctrl+C stops this answer");
+    t.ctrl('c');
+    t.key(KeyCode::Char('y'));
+    t.wait_frame("Stopped. Changes made so far stay.");
 }

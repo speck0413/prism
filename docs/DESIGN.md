@@ -769,7 +769,12 @@ the user refers to something not in this conversation. The line rides with a thr
 message, with a message that has an `@word` (such a message never triggers routing: it stays put
 and the agent searches), and with the next message after an import. The harness does not parse
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
-pasting a log cost 4-7 times its path.)
+pasting a log cost 4-7 times its path.) A chat whose plain turns have no reading tool (the default
+`[modes] ask_tools = []`, in the window and the terminal app) gets `prompts/topic-access-closed.md`
+instead: the topics' labels and that they cannot be opened from here. Told to grep with no tool,
+Haiku wrote tool calls as text (`<invoke name="Read">`, fenced `grep` commands) in 5 of 5 live tries;
+with the closed line it answered in one sentence in 4 of 4. Whether plain turns get a reading tool
+by default, or `@` search goes, is open (owner's call).
 
 **Judge.** The classifier benchmark (topic-bench, 306 synthetic items) found rules alone at binary
 F1 0.71-0.79, a Haiku judge 0.905, and no gain from local embeddings or tiny local models, so none

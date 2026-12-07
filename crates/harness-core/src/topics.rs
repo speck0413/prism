@@ -702,6 +702,9 @@ pub struct Topics {
     pinned: Option<String>,
     detector: Box<dyn Detector>,
     judge: Option<Box<dyn Judge>>,
+    /// The chat's agent has a tool that reads files; without one it is told the topics exist but
+    /// cannot be opened (B-03: told to grep, a tool-less agent wrote tool calls as text).
+    can_read: bool,
 }
 
 fn k(tokens: u64) -> String {
@@ -751,7 +754,16 @@ impl Topics {
                 idle_secs: cfg.idle_secs,
             }),
             judge,
+            can_read: true,
         })
+    }
+
+    /// Whether the chat's agent can read files (`tools` of its call: Read, Grep or Bash).
+    pub fn with_tools(mut self, tools: &[String]) -> Self {
+        self.can_read = tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Bash"));
+        self
     }
 
     /// Replace the detector (a classifier chosen by the benchmark).
@@ -938,6 +950,14 @@ impl Topics {
         let known = self.known();
         if known.is_empty() {
             return String::new();
+        }
+        if !self.can_read {
+            let labels: Vec<&str> = known.iter().map(|(l, _)| l.as_str()).collect();
+            return templates::text(
+                Some(&self.ws),
+                "topic-access-closed",
+                &[("topics", &labels.join("; "))],
+            );
         }
         let list: Vec<String> = known.iter().map(|(l, p)| format!("{l} = {p}")).collect();
         templates::text(
@@ -2040,6 +2060,35 @@ mod tests {
             file,
             format!("# first question here\nchat: {}\nbrief: first question here: first, question\nfiles touched: a.rs\n=====\n\n## user\nfirst question here\n\n## assistant\nthe answer\n", t.index.chat)
         );
+    }
+
+    #[test]
+    fn an_agent_without_a_reading_tool_is_not_told_to_grep() {
+        // B-03: told to grep with no tool, the agent wrote tool calls as text.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None)
+            .unwrap()
+            .with_tools(&[]);
+        t.message("which audio mixer should I buy", 10);
+        t.turn_done("s1", 500, &[], "The MG10.", 11);
+        t.command("/new-topic soup");
+        let send = t.message("@we discussed the mixer?", 12).send.unwrap();
+        assert!(send.contains("which audio mixer should I buy"), "{send}");
+        assert!(send.contains("cannot open it"), "{send}");
+        assert!(
+            !send.contains("grep") && !send.contains(".harness/chats"),
+            "{send}"
+        );
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None)
+            .unwrap()
+            .with_tools(&["Read".to_string()]);
+        t.message("x", 13);
+        t.index.threads[0].messages.push("seen".into());
+        t.command("/new-topic y");
+        let send = t.message("@we discussed x?", 14).send.unwrap();
+        assert!(send.contains("search them with grep"), "{send}");
     }
 
     #[test]

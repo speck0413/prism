@@ -93,7 +93,12 @@ pub(super) struct Chat {
     turn_files: Vec<String>,
     /// The words to show for the next message (what the user typed, without the access line).
     shown: Option<String>,
+    /// When the running turn last showed a sign of life (a send or any event).
+    pub(super) last_event: Option<std::time::Instant>,
 }
+
+/// A turn with nothing back for this long says so in one plain sentence.
+pub(super) const QUIET_SECS: u64 = 45;
 
 impl Chat {
     pub fn new() -> Chat {
@@ -129,6 +134,7 @@ impl Chat {
             turn_text: String::new(),
             turn_files: Vec::new(),
             shown: None,
+            last_event: None,
         }
     }
 
@@ -281,7 +287,9 @@ impl App {
             return;
         }
         match Topics::open(&self.ws, &cfg.topics, &cfg.backend, None) {
-            Ok(t) => self.chat.topics = Some(t),
+            // A plain chat turn has the ask tools; without a reading tool the agent is told the
+            // earlier topics cannot be opened from here.
+            Ok(t) => self.chat.topics = Some(t.with_tools(&cfg.modes.ask_tools)),
             Err(e) => self.chat_log(format!("topics are off for this chat: {e:#}")),
         }
     }
@@ -431,6 +439,7 @@ impl App {
         if gen != self.chat.gen {
             return;
         }
+        self.chat.last_event = Some(std::time::Instant::now());
         match event {
             Event::Init { session_id, .. } => {
                 self.chat.sid = session_id;
@@ -818,6 +827,7 @@ impl App {
         self.chat.retried = false;
         self.chat.last_prompt = turn.prompt.clone();
         let sent = self.chat.live.as_ref().map(|c| c.send(&turn.prompt));
+        self.chat.last_event = Some(std::time::Instant::now());
         match sent {
             Some(Ok(d)) => {
                 self.chat.scroll = 0;
@@ -1112,7 +1122,11 @@ impl App {
         let first_row = (crow + 1)
             .saturating_sub(input_h as usize)
             .min(rows_all.len().saturating_sub(input_h as usize));
-        let mut title = if self.chat.busy() {
+        let quiet = self.chat.last_event.map_or(0, |t| t.elapsed().as_secs());
+        let mut title = if self.chat.busy() && quiet >= QUIET_SECS {
+            // B-03: a turn sat silent for 100 s; say so in one sentence, with the way out.
+            format!(" Message · Nothing back for {quiet} s; Ctrl+C stops this answer")
+        } else if self.chat.busy() {
             " Message · Claude is working; Enter queues your message".to_string()
         } else {
             " Message".to_string()

@@ -101,7 +101,13 @@ pub struct ChatState {
     turn_files: Vec<String>,
     /// What to show for the next message (what was typed, without the access line).
     shown: Option<String>,
+    /// When the running turn last showed a sign of life (a send or any event).
+    last_event: Option<std::time::Instant>,
 }
+
+/// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
+/// Working for 100 s with nothing shown).
+pub(crate) const QUIET_SECS: u64 = 45;
 
 impl ChatState {
     pub fn is_ready(&self) -> bool {
@@ -348,6 +354,7 @@ impl App {
             return;
         }
         let c = &mut self.chat;
+        c.last_event = Some(std::time::Instant::now());
         match e {
             Event::Init {
                 session_id, model, ..
@@ -553,8 +560,12 @@ impl App {
         let Some(ws) = self.ws().cloned() else { return };
         if let Ok(cfg) = harness_core::config::Config::load(&ws) {
             if cfg.topics.enabled {
+                // A plain chat turn has the ask tools: without a reading tool the agent is told
+                // the earlier topics cannot be opened from here.
                 self.chat.topics =
-                    harness_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None).ok();
+                    harness_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None)
+                        .ok()
+                        .map(|t| t.with_tools(&cfg.modes.ask_tools));
             }
         }
     }
@@ -788,6 +799,7 @@ impl App {
         match sent {
             Ok(d) => {
                 self.chat.busy = true;
+                self.chat.last_event = Some(std::time::Instant::now());
                 if d == Delivery::Queued {
                     if let Some(Item::User { queued, .. }) = self
                         .chat
@@ -1140,10 +1152,20 @@ impl App {
             self.submit_chat();
         }
         if self.chat.busy {
-            help(
-                ui,
-                "Claude is working. What you send is read at the next step.",
-            );
+            let quiet = self.chat.last_event.map_or(0, |t| t.elapsed().as_secs());
+            if quiet >= QUIET_SECS {
+                help(
+                    ui,
+                    &format!("Nothing back for {quiet} seconds. Claude may still be thinking; Stop ends this answer."),
+                );
+            } else {
+                help(
+                    ui,
+                    "Claude is working. What you send is read at the next step.",
+                );
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
         } else if !phone {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
