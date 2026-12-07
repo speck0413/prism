@@ -361,6 +361,16 @@ fn category(
     }
 }
 
+/// The context size a `[models.<name>]` entry states for `model` (its name or its wire name).
+pub fn configured_window(config: &crate::config::Config, model: &str) -> Option<u64> {
+    let entries = &config.models.entries;
+    entries
+        .get(model)
+        .or_else(|| entries.values().find(|e| !e.model.is_empty() && e.model == model))
+        .map(|e| e.context_window)
+        .filter(|c| *c > 0)
+}
+
 /// The breakdown of a session's context. Fails when there is no such session or it has no
 /// assistant message yet.
 pub fn breakdown(
@@ -380,11 +390,14 @@ pub fn breakdown(
         .clone()
         .unwrap_or_else(|| setup.resolve_model(&backend_name, &setup.config.model).id);
     let total_tokens = seen.context.unwrap_or(0);
-    let limit = backend
-        .provider()
-        .and_then(|p| setup.models.catalogue().find(p, &model))
-        .map(|m| m.context)
-        .filter(|c| *c > 0);
+    // The model's own settings come first; the online list is only a fallback.
+    let limit = configured_window(&setup.config, &model).or_else(|| {
+        backend
+            .provider()
+            .and_then(|p| setup.models.catalogue().find(p, &model))
+            .map(|m| m.context)
+            .filter(|c| *c > 0)
+    });
 
     let eff = setup.compaction_with(&backend_name, &model, None);
     let (setting, window) = match eff.compaction {
@@ -636,5 +649,15 @@ mod tests {
         assert_eq!(percent(1, Some(3)), Some(33.3));
         assert_eq!(percent(1, None), None);
         assert_eq!(percent(1, Some(0)), None);
+    }
+
+    #[test]
+    fn the_models_own_context_size_beats_the_online_list() {
+        let cfg = "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4-35b\"\ncontext_window = 131072\n\n[models.bare]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:2/v1\"\n";
+        let setup = crate::config::Config::parse(cfg).unwrap();
+        assert_eq!(configured_window(&setup, "qwen4"), Some(131_072));
+        assert_eq!(configured_window(&setup, "qwen4-35b"), Some(131_072));
+        assert_eq!(configured_window(&setup, "bare"), None);
+        assert_eq!(configured_window(&setup, "sonnet"), None);
     }
 }
