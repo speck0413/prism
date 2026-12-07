@@ -538,3 +538,53 @@ fn a_blocked_agent_leaves_answerable_options_and_the_dashboard_says_needs_you() 
     assert_eq!(env.calls(), 2);
     assert!(state(&env)["needs_you"].is_null());
 }
+
+#[test]
+fn the_agent_is_told_how_the_request_is_checked_by_kind_and_override() {
+    // A run check: run it once at the end.
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(1, "touch built");
+    env.ok(&["run", "fix the parser"]);
+    let p = env.stdin(1);
+    assert!(
+        p.contains("Check: run `test -f built` once at the end; if it passes, stop."),
+        "{p}"
+    );
+    assert!(!p.contains("end-to-end"), "{p}");
+    // The project says e2e: the change gets an end-to-end test.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("cmd = \"\"", "cmd = \"test -f built\"", 1)
+            .replacen("kind = \"run\"", "kind = \"e2e\"", 1),
+    )
+    .unwrap();
+    env.ok(&["run", "add the login page"]);
+    assert!(
+        env.stdin(2)
+            .contains("cover the request with an end-to-end test"),
+        "{}",
+        env.stdin(2)
+    );
+    // Per request: none (no check runs), write, and a command of its own.
+    env.ok(&["run", "/test:none tidy the readme"]);
+    let p = env.stdin(3);
+    assert!(
+        p.contains("\n\ntidy the readme") && !p.contains("/test:"),
+        "{p}"
+    );
+    assert!(p.contains("No check is set for this request"), "{p}");
+    env.ok(&["run", "/test:write cover the parser"]);
+    assert!(
+        env.stdin(4)
+            .contains("write new tests for the request first"),
+        "{}",
+        env.stdin(4)
+    );
+    env.ok(&["run", "/test:run \"test -f built\" quick fix"]);
+    let p = env.stdin(5);
+    assert!(p.contains("\n\nquick fix") && !p.contains("/test:"), "{p}");
+    assert!(p.contains("Check: run `test -f built` once"), "{p}");
+}

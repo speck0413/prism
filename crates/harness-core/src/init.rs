@@ -62,6 +62,27 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
 /// project keeps the Playwright defaults, which the user then edits.
 fn config_for(root: &Path) -> String {
     let mut text = checks_for(root);
+    // The check runs are judged by, found from the files (no model); the person confirms it in
+    // Check setup or edits it here.
+    if let Some(f) = crate::check::detect(root) {
+        text = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("cmd = \"\"") {
+                    l.replacen("cmd = \"\"", &format!("cmd = \"{}\"", f.cmd), 1)
+                } else if l.starts_with("kind = \"run\"") {
+                    l.replacen(
+                        "kind = \"run\"",
+                        &format!("kind = \"{}\"", f.kind.word()),
+                        1,
+                    )
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -173,6 +194,24 @@ fn write_new(path: &Path, text: &str, created: &mut Vec<PathBuf>) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn init_saves_the_check_it_found_and_its_kind() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Makefile"), "sim:\n\tiverilog top.sv\n").unwrap();
+        init(d.path()).unwrap();
+        let cfg = crate::config::Config::load(&Workspace::at(d.path())).unwrap();
+        assert_eq!(
+            (cfg.check.cmd.as_str(), cfg.check.kind.as_str()),
+            ("make sim", "run")
+        );
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("playwright.config.ts"), "").unwrap();
+        init(d.path()).unwrap();
+        let cfg = crate::config::Config::load(&Workspace::at(d.path())).unwrap();
+        assert_eq!(cfg.check.kind, "e2e");
+    }
+
     use super::*;
 
     #[test]

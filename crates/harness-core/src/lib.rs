@@ -8,6 +8,7 @@ pub mod backend;
 pub mod breakdown;
 pub mod canary;
 pub mod catalogue;
+pub mod check;
 pub mod checkup;
 pub mod claude;
 pub mod client;

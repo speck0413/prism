@@ -87,6 +87,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "topic-bring",
         include_str!("defaults/prompts/topic-bring.md"),
     ),
+    ("check-run", include_str!("defaults/prompts/check-run.md")),
+    ("check-e2e", include_str!("defaults/prompts/check-e2e.md")),
+    (
+        "check-write",
+        include_str!("defaults/prompts/check-write.md"),
+    ),
+    ("check-none", include_str!("defaults/prompts/check-none.md")),
     (
         "topic-brief",
         include_str!("defaults/prompts/topic-brief.md"),

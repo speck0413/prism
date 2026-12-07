@@ -59,29 +59,16 @@ pub fn check_command(root: &std::path::Path, cfg: &Config) -> Option<String> {
     {
         return Some(t.clone());
     }
-    let has = |f: &str| root.join(f).exists();
-    if has("Cargo.toml") {
-        return Some("cargo test".into());
+    crate::check::detect(root).map(|f| f.cmd)
+}
+
+/// The kind of the check runs use: `[check] kind` when `[check] cmd` is set, else what the
+/// project's files say, else `run`.
+pub fn check_kind(root: &std::path::Path, cfg: &Config) -> crate::check::Kind {
+    if !cfg.check.cmd.trim().is_empty() {
+        return crate::check::Kind::parse(&cfg.check.kind);
     }
-    if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        let t = v["scripts"]["test"].as_str().unwrap_or_default();
-        if !t.is_empty() && !t.contains("no test specified") {
-            return Some("npm test".into());
-        }
-    }
-    if has("go.mod") {
-        return Some("go test ./...".into());
-    }
-    if has("pytest.ini") || has("conftest.py") || has("tox.ini") {
-        return Some("pytest".into());
-    }
-    if std::fs::read_to_string(root.join("Makefile"))
-        .is_ok_and(|m| m.lines().any(|l| l.starts_with("test:")))
-    {
-        return Some("make test".into());
-    }
-    None
+    crate::check::detect(root).map_or(crate::check::Kind::Run, |f| f.kind)
 }
 
 /// What the caller asks of a run.
@@ -231,6 +218,9 @@ pub enum Outcome {
 /// The check that judges the run, and that the agent did not write: `[checks] e2e` when the owner
 /// changed it (the testbench gate), else the project's own test command.
 pub fn gate_command(root: &std::path::Path, cfg: &Config) -> Option<String> {
+    if !cfg.check.cmd.trim().is_empty() {
+        return Some(cfg.check.cmd.trim().to_string());
+    }
     // `harness init` writes a Playwright command as a placeholder: only a changed one counts.
     match cfg
         .checks
@@ -262,11 +252,32 @@ pub fn run(
     let _lock = RunLock::take(ws)?;
     let cfg = &setup.config;
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
-    let gate = opts
-        .check
-        .clone()
-        .filter(|c| !c.trim().is_empty())
-        .or_else(|| gate_command(&ws.root, cfg));
+    // A leading `/test:...` says how this request is checked (see check.rs).
+    let (ov, words) = crate::check::split_override(&opts.request);
+    let gate = match &ov {
+        crate::check::Override::None => None,
+        crate::check::Override::Run(c) => Some(c.clone()),
+        _ => opts
+            .check
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| gate_command(&ws.root, cfg)),
+    };
+    let check_line = {
+        use crate::check::{Kind, Override};
+        let cmd = gate.clone().unwrap_or_default();
+        let name = match (&ov, &gate) {
+            (_, None) => "check-none",
+            (Override::Write, _) => "check-write",
+            (Override::E2e, _) => "check-e2e",
+            (Override::Run(_), _) => "check-run",
+            _ if check_kind(&ws.root, cfg) == Kind::E2e => "check-e2e",
+            _ => "check-run",
+        };
+        templates::text(Some(ws), name, &[("cmd", &cmd)])
+            .trim()
+            .to_string()
+    };
     let rungs: Vec<Rung> = match opts
         .model
         .as_deref()
@@ -308,8 +319,12 @@ pub fn run(
         ..RunState::default()
     };
     let last = RunState::load(ws, 0, "run");
-    let mut request = opts.request.clone();
-    let mut prompt = request.clone();
+    let mut request = words;
+    let mut prompt = if check_line.is_empty() {
+        request.clone()
+    } else {
+        format!("{request}\n\n{check_line}")
+    };
     let mut resume = None;
     let mut ri = 0usize;
     let mut strikes = 0u32;

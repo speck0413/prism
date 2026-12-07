@@ -595,5 +595,5 @@ fn check_setup_lists_problems_with_one_action_each() {
             .is_some()
     });
     let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
-    assert!(toml.contains("test = \"npm test\""), "{toml}");
+    assert!(toml.contains("cmd = \"npm test\""), "{toml}");
 }

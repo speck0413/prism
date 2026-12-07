@@ -18,6 +18,7 @@ pub struct Config {
     pub allow: Vec<String>,
     pub tools: Vec<String>,
     pub checks: BTreeMap<String, String>,
+    pub check: CheckConfig,
     pub council: Option<Council>,
     pub context: ContextConfig,
     pub canary: CanaryConfig,
@@ -117,6 +118,25 @@ impl Default for EscalateConfig {
         Self {
             default: "add-fact".into(),
             auto: true,
+        }
+    }
+}
+
+/// `[check]`: the command a run is judged by and its kind (see `check.rs`). Empty `cmd`: the
+/// older `[checks]` keys, else what the project's files say.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CheckConfig {
+    pub cmd: String,
+    /// `run` (run it once at the end) or `e2e` (a change gets an end-to-end test).
+    pub kind: String,
+}
+
+impl Default for CheckConfig {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            kind: "run".into(),
         }
     }
 }
@@ -643,6 +663,7 @@ impl Default for Config {
             ]),
             tools: strings(&["Read", "Edit", "Write", "Bash"]),
             checks: BTreeMap::new(),
+            check: CheckConfig::default(),
             council: None,
             context: ContextConfig::default(),
             canary: CanaryConfig::default(),

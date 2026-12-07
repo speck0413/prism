@@ -1022,6 +1022,21 @@ orchestrator is a state machine; it reads only the check's exit code, the frozen
 agent's `SIGNAL:` line. A run starts on `[route] small` at low effort. `--continue` with words
 carries on the last session. `--unfrozen` turns the frozen-test check off for test authoring.
 
+### The check and its kind (`[check]`, `check.rs`)
+
+Not every project writes end-to-end tests. Measured (ladder-bench, SLOWDOWN.md): an unconditional
+"write at least one e2e test and run it yourself" line made Qwen spend 2-3 times the tokens after the
+fix already passed. So the check has a kind, found from the files with no model: Playwright set-up
+-> `npx playwright test` (e2e); `Cargo.toml` -> `cargo test`; a `package.json` test script ->
+`npm test`; `pytest.ini`/`conftest.py`/`tox.ini`/pytest in `pyproject.toml` -> `pytest`; `go.mod` ->
+`go test ./...`; a Makefile `test:`, `check:` or `sim:` target -> `make <target>` (all `run`).
+`harness init` saves it as `[check] cmd` and `kind` and says so in plain words; with nothing found
+it asks once (Check setup or `[check] cmd`). The run agent's line follows the kind
+(`prompts/check-run.md`: run it once at the end and stop when it passes; `check-e2e.md`: cover the
+request with an end-to-end test). One request may say otherwise with a leading `/test:run "<cmd>"`,
+`/test:e2e`, `/test:none` (no check; the agent says how it verified) or `/test:write` (new tests
+first). The old `[checks] test`/`e2e` keys still count when `[check] cmd` is empty.
+
 ### Escalation: automatic step-up by default, recommend mode opt-in
 
 Owner decision 2026-12-06: "Merge, auto on by default". `[escalate] auto = true` is the default: a

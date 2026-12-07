@@ -61,6 +61,8 @@ run_tests_changed: The agent changed tests that existed before the run ({{files}
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+init_check_found: Runs will be checked with `{{cmd}}` (found from {{from}}; kind: {{kind}}). Change it in Check setup or under [check] in .harness/harness.toml.
+init_check_none: No check was found for this project. Set one in Check setup, or as [check] cmd in .harness/harness.toml (for example "make sim" or "pytest").
 check_claude_ok: Claude Code is installed.
 check_claude_missing: Claude Code is not installed on this computer, so nothing can run yet.
 check_fix_install: How to install

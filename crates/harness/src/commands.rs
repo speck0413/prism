@@ -66,8 +66,22 @@ pub fn init() -> Result<()> {
     if created.is_empty() {
         println!("already initialised");
     }
-    for path in created {
+    for path in &created {
         println!("created {}", path.display());
+    }
+    if !created.is_empty() {
+        let ws = Workspace::at(&cwd);
+        let say = |k: &str, v: &[(&str, &str)]| harness_core::templates::message(Some(&ws), k, v);
+        match harness_core::check::detect(&cwd) {
+            Some(f) => println!(
+                "{}",
+                say(
+                    "init_check_found",
+                    &[("cmd", &f.cmd), ("from", &f.from), ("kind", f.kind.word())]
+                )
+            ),
+            None => println!("{}", say("init_check_none", &[])),
+        }
     }
     Ok(())
 }

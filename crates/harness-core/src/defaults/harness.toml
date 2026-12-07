@@ -13,6 +13,10 @@ mcp_list_timeout_secs = 5     # `harness breakdown` waits this long for an MCP s
 [canary]
 # headroom_tokens = 20000     # `harness canary --max` is capped at the model's context limit minus this
 
+[check]                          # the check a run is judged by; found by `harness init`, change it freely
+cmd = ""                         # e.g. "cargo test", "npm test", "pytest", "make sim"; empty: the [checks] keys below, else the project's files
+kind = "run"                     # run: run it once at the end, done when it passes; e2e: a change gets an end-to-end test
+
 [checks]
 test = "cargo test"              # the check `harness run` gates on
 e2e = "npx playwright test"      # end-to-end check
