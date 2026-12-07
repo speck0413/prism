@@ -5011,7 +5011,6 @@ fn topics_have_briefs_that_follow_the_topic_and_a_small_model_may_write_them() {
         .contains("brief: Fixing the login checks"));
 }
 
-
 /// The `--settings` JSON of a start, parsed.
 fn settings_of(env: &Env, n: u32) -> serde_json::Value {
     let argv = env.call_at(&format!("t/argv.{n}"));

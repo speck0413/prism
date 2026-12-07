@@ -4,7 +4,7 @@
 use crate::app::{App, Msg, Problem};
 use crate::fmt;
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, Width};
+use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{RichText, Ui};
 use harness_core::api;
@@ -226,12 +226,11 @@ impl App {
     }
 
     /// Settings: a section nav on the left and the section's cards on the right.
-    pub(crate) fn settings_view(&mut self, ui: &mut Ui, class: Width) {
+    pub(crate) fn settings_view(&mut self, ui: &mut Ui) {
         if self.setup.dirty || self.setup.data.is_none() {
             self.refresh_setup();
         }
         let t = *theme::current(ui.ctx());
-        let phone = class == Width::Phone;
         let sections = Section::all(self.show_models);
         if !Section::all(self.show_models).contains(&self.setup.section) {
             self.setup.section = Section::Options;
@@ -363,21 +362,7 @@ impl App {
         if !sections.is_empty() && !sections.contains(&self.setup.section) {
             self.setup.section = sections[0];
         }
-        if phone {
-            ui.add_space(6.0);
-            let r = text_field(ui, &mut self.setup.query, "Search settings");
-            accessible_name(ui.ctx(), &r, "Search settings");
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for s in &sections {
-                        let on = self.setup.section == *s;
-                        if ui.add(egui::Button::new(s.name()).selected(on)).clicked() {
-                            self.setup.section = *s;
-                        }
-                    }
-                });
-            });
-        } else {
+        {
             egui::Panel::left("settings_nav")
                 .exact_size(theme::SETTINGS_NAV)
                 .frame(

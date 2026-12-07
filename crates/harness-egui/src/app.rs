@@ -882,9 +882,9 @@ impl App {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
-        // Width class and touch decide sizes (UI-08, UI-33).
+        // Width class and touch decide sizes (UI-33).
         let class = theme::width_class(&ctx);
-        let touch = class == Width::Phone || ctx.input(|i| i.has_touch_screen());
+        let touch = ctx.input(|i| i.has_touch_screen());
         if self.last_class != Some(class) || touch != self.look.touch {
             self.last_class = Some(class);
             self.look.touch = touch;

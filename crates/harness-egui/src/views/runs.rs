@@ -3,7 +3,7 @@
 
 use crate::app::{App, Problem};
 use crate::fmt;
-use crate::theme::{self, Tokens, Width};
+use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui};
 use harness_core::engine::DispatchRecord;
@@ -269,7 +269,7 @@ impl App {
         }
     }
 
-    pub(crate) fn runs_view(&mut self, ui: &mut Ui, class: Width) {
+    pub(crate) fn runs_view(&mut self, ui: &mut Ui) {
         if self.runs.dirty || !self.runs.loaded {
             self.refresh_runs();
         }
@@ -300,30 +300,6 @@ impl App {
         let today = harness_core::engine::now_iso()[..10].to_string();
         let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
         let show_models = self.show_models;
-        if class == Width::Phone {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for r in &rows {
-                        card_frame(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(step_of(r)).text_style(theme::label()));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} · {}",
-                                    when(&r.ts, &today),
-                                    fmt::duration_ms(r.duration_ms),
-                                    fmt::usd(r.cost_usd)
-                                ))
-                                .size(12.0)
-                                .color(t.text_secondary),
-                            );
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
-            return;
-        }
         // Columns: (name, width or 0 = the rest, sort key, right aligned)
         let mut cols: Vec<(&str, f32, Option<SortBy>, bool)> = vec![
             ("When", 92.0, Some(SortBy::When), false),

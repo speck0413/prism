@@ -175,19 +175,16 @@ pub fn current(ctx: &egui::Context) -> &'static Tokens {
     tokens(ctx.theme())
 }
 
-/// Width classes (UI-08): phone below 600, medium to 1023, wide from 1024.
+/// Width classes: medium below 1024, wide from 1024. (A desktop app: no phone layout.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
-    Phone,
     Medium,
     Wide,
 }
 
 pub fn width_class(ctx: &egui::Context) -> Width {
     let w = ctx.content_rect().width();
-    if w < 600.0 {
-        Width::Phone
-    } else if w < 1024.0 {
+    if w < 1024.0 {
         Width::Medium
     } else {
         Width::Wide
@@ -254,7 +251,7 @@ pub fn input() -> TextStyle {
 fn text_styles(touch: bool) -> BTreeMap<TextStyle, FontId> {
     let p = FontFamily::Proportional;
     let b = crate::fonts::semibold();
-    // Touch and phone: every size +2 (the floor stays 12).
+    // Touch: every size +2 (the floor stays 12).
     let s = |size: f32| if touch { size + 2.0 } else { size };
     BTreeMap::from([
         (h1(), FontId::new(s(24.0), b.clone())),

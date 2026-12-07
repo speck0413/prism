@@ -1,7 +1,6 @@
 //! The window shell, PRISM's frame: a tab row (mark, folder switcher, ribbon tabs, command
 //! search, bell, theme), the ribbon's command row, the main-area tab strip, the status header,
 //! the sidebar, the main area, the detail panel, the bottom panel and the icon-first status bar.
-//! On a phone it is an app bar and a bottom bar instead.
 
 use crate::app::{App, Drawer, Main, Palette, Ribbon, Stage};
 use crate::commands::{Cmd, Spec};
@@ -30,14 +29,11 @@ impl App {
         self.shortcuts(&ctx);
         let stage = self.stage();
         self.toast_lift = 0.0;
-        let phone = class == Width::Phone;
-        if phone {
-            self.phone_bars(ui, &t);
-        } else {
+        {
             Panel::top("tab_row")
                 .exact_size(theme::TAB_ROW)
                 .frame(bar(t.surface_paper, Margin::symmetric(12, 0)))
-                .show(ui, |ui| self.tab_row(ui, &t, class));
+                .show(ui, |ui| self.tab_row(ui, &t));
             if !self.ribbon_collapsed {
                 let short = ctx.content_rect().width() < 820.0;
                 Panel::top("command_row")
@@ -63,7 +59,7 @@ impl App {
                 ))
                 .show(ui, |ui| self.status_header(ui, &t));
         }
-        if self.drawer.is_some() && !phone && self.ws.is_some() {
+        if self.drawer.is_some() && self.ws.is_some() {
             Panel::bottom("drawer")
                 .default_size(theme::DRAWER)
                 .min_size(120.0)
@@ -72,7 +68,7 @@ impl App {
                 .frame(bar(t.surface_paper, Margin::ZERO))
                 .show(ui, |ui| self.drawer_ui(ui, &t));
         }
-        if self.ws.is_none() && !phone {
+        if self.ws.is_none() {
             // The frame is always whole (HS-02): with nothing open the sidebar says so.
             Panel::left("sidebar")
                 .exact_size(if class == Width::Wide {
@@ -97,7 +93,7 @@ impl App {
                     });
                 });
         }
-        if self.ws.is_some() && !phone {
+        if self.ws.is_some() {
             Panel::left("sidebar")
                 .exact_size(if class == Width::Wide {
                     theme::SIDE_PANEL
@@ -113,7 +109,7 @@ impl App {
             .show(ui, |ui| {
                 self.main_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                self.main_area(ui, class, stage);
+                self.main_area(ui, stage);
             });
         self.dialogs(&ctx);
         self.shell_overlays(&ctx);
@@ -131,7 +127,7 @@ impl App {
 
     // ---- tab row ----
 
-    fn tab_row(&mut self, ui: &mut Ui, t: &Tokens, class: Width) {
+    fn tab_row(&mut self, ui: &mut Ui, t: &Tokens) {
         let mut run: Option<Cmd> = None;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -200,7 +196,7 @@ impl App {
                 }
                 // Ctrl+K search box.
                 let w = (ui.available_width() - 8.0).clamp(0.0, 300.0);
-                if class != Width::Phone && w > 120.0 {
+                if w > 120.0 {
                     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 28.0), Sense::click());
                     let hover = r.hovered();
                     ui.painter().rect(
@@ -1058,90 +1054,9 @@ impl App {
         }
     }
 
-    // ---- phone ----
-
-    fn phone_bars(&mut self, ui: &mut Ui, t: &Tokens) {
-        let title = match self.main {
-            Main::Dashboard => "Dashboard".to_string(),
-            Main::Chat => "Chat".into(),
-            Main::Runs => "Runs".into(),
-            Main::Settings => "Settings".into(),
-        };
-        Panel::top("phone_bar")
-            .exact_size(theme::PHONE_BAR_TOP)
-            .frame(bar(t.surface_paper, Margin::symmetric(12, 0)))
-            .show(ui, |ui| {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(RichText::new(title).text_style(theme::h3()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icons::icon_button_sized(ui, Icon::Search, "Search commands", 22.0, 44.0)
-                            .clicked()
-                        {
-                            self.palette = Some(Palette::default());
-                        }
-                    });
-                });
-            });
-        Panel::bottom("phone_bottom")
-            .exact_size(theme::PHONE_BAR_BOTTOM)
-            .frame(bar(t.surface_paper, Margin::symmetric(4, 0)))
-            .show(ui, |ui| {
-                let items: [(&str, Icon, Option<Main>); 4] = [
-                    ("Dashboard", Icon::Dashboard, Some(Main::Dashboard)),
-                    ("Chat", Icon::Chat, Some(Main::Chat)),
-                    ("Runs", Icon::Runs, Some(Main::Runs)),
-                    ("More", Icon::MoreHoriz, None),
-                ];
-                ui.columns(4, |cols| {
-                    for (col, (label, icon, main)) in cols.iter_mut().zip(items) {
-                        let sel = main == Some(self.main);
-                        let (rect, r) = col.allocate_exact_size(
-                            egui::vec2(col.available_width(), theme::PHONE_BAR_BOTTOM),
-                            Sense::click(),
-                        );
-                        let ink = if sel { t.accent_fg } else { t.text_secondary };
-                        icons::paint(
-                            col,
-                            icon,
-                            Rect::from_center_size(
-                                Pos2::new(rect.center().x, rect.min.y + 18.0),
-                                Vec2::splat(22.0),
-                            ),
-                            ink,
-                        );
-                        col.painter().text(
-                            Pos2::new(rect.center().x, rect.min.y + 40.0),
-                            Align2::CENTER_CENTER,
-                            label,
-                            FontId::new(12.0, egui::FontFamily::Proportional),
-                            ink,
-                        );
-                        let name = format!("{label} phone tab");
-                        r.widget_info(move || {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::Button,
-                                true,
-                                sel,
-                                name.clone(),
-                            )
-                        });
-                        if r.clicked() {
-                            match main {
-                                Some(m) if self.ws.is_some() || m == Main::Dashboard => {
-                                    self.show_main(m)
-                                }
-                                Some(_) => {}
-                                None => self.palette = Some(Palette::default()),
-                            }
-                        }
-                    }
-                });
-            });
-    }
-
     // ---- main area ----
 
-    fn main_area(&mut self, ui: &mut Ui, class: Width, stage: Stage) {
+    fn main_area(&mut self, ui: &mut Ui, stage: Stage) {
         let t = *theme::current(ui.ctx());
         let pad = 16;
         if self.ws.is_none() {
@@ -1149,7 +1064,7 @@ impl App {
                 .inner_margin(Margin::symmetric(pad, 12))
                 .show(ui, |ui| {
                     self.banner_ui(ui);
-                    self.dashboard_view(ui, class);
+                    self.dashboard_view(ui);
                 });
             return;
         }
@@ -1179,22 +1094,22 @@ impl App {
                     .inner_margin(Margin::symmetric(pad, 12))
                     .show(ui, |ui| {
                         self.banner_ui(ui);
-                        self.dashboard_view(ui, class);
+                        self.dashboard_view(ui);
                     });
             }
             Main::Chat => {
-                self.chat_view(ui, class);
+                self.chat_view(ui);
             }
             Main::Runs => {
                 Frame::new()
                     .inner_margin(Margin::symmetric(pad, 12))
                     .show(ui, |ui| {
                         self.banner_ui(ui);
-                        self.runs_view(ui, class);
+                        self.runs_view(ui);
                     });
             }
             Main::Settings => {
-                self.settings_view(ui, class);
+                self.settings_view(ui);
             }
         }
     }

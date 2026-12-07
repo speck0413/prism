@@ -5,7 +5,7 @@
 use crate::app::{App, Main, Msg};
 use crate::icons::{self, Icon};
 use crate::status;
-use crate::theme::{self, Tokens, Width};
+use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use harness_core::dashboard::{self, Colour, State, Summary};
@@ -154,23 +154,19 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(5));
     }
 
-    pub(crate) fn dashboard_view(&mut self, ui: &mut Ui, class: Width) {
+    pub(crate) fn dashboard_view(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.refresh_dashboard(&ctx);
         let t = *theme::current(&ctx);
-        let phone = class == Width::Phone;
         let have_ws = self.ws.is_some();
         // Header row.
         ui.horizontal(|ui| {
-            // One heading per screen: on a phone the app bar already says "Dashboard".
-            if !phone {
-                heading(ui, "Projects");
-            }
+            heading(ui, "Projects");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if have_ws && !phone && primary_button(ui, "New chat").clicked() {
+                if have_ws && primary_button(ui, "New chat").clicked() {
                     self.run_cmd(crate::commands::Cmd::NewChat);
                 }
-                if !phone && button(ui, "Connect to a computer…").clicked() {
+                if button(ui, "Connect to a computer…").clicked() {
                     self.open_connect_dialog();
                 }
             });
@@ -208,7 +204,7 @@ impl App {
                     .font(theme::input())
                     .margin(egui::Margin::symmetric(8, 6))
                     .min_size(egui::vec2(0.0, 32.0))
-                    .desired_width(if phone { ui.available_width() } else { 260.0 }),
+                    .desired_width(260.0),
             );
             accessible_name(ui.ctx(), &r, "Search projects");
             if !self.dash.query.trim().is_empty() {
@@ -236,11 +232,7 @@ impl App {
                 .iter()
                 .position(|f| *f == self.dash.filter)
                 .unwrap_or(0);
-            let w = if phone {
-                ui.available_width()
-            } else {
-                ui.available_width() - 240.0
-            };
+            let w = ui.available_width() - 240.0;
             egui::ScrollArea::horizontal()
                 .id_salt("chips")
                 .max_width(w.max(120.0))
@@ -255,21 +247,19 @@ impl App {
                 Source::Local => "Local only",
                 Source::Remote => "Remote only",
             };
-            if !phone {
-                // A dropdown with a chevron, not a button: it is a filter.
-                let cb = egui::ComboBox::from_id_salt("source_filter")
-                    .selected_text(format!("Where: {label}"))
-                    .show_ui(ui, |ui| {
-                        for (s, l) in [
-                            (Source::Both, "Local and remote"),
-                            (Source::Local, "Local only"),
-                            (Source::Remote, "Remote only"),
-                        ] {
-                            ui.selectable_value(&mut self.dash.source, s, l);
-                        }
-                    });
-                named(cb.response, "Source filter");
-            }
+            // A dropdown with a chevron, not a button: it is a filter.
+            let cb = egui::ComboBox::from_id_salt("source_filter")
+                .selected_text(format!("Where: {label}"))
+                .show_ui(ui, |ui| {
+                    for (s, l) in [
+                        (Source::Both, "Local and remote"),
+                        (Source::Local, "Local only"),
+                        (Source::Remote, "Remote only"),
+                    ] {
+                        ui.selectable_value(&mut self.dash.source, s, l);
+                    }
+                });
+            named(cb.response, "Source filter");
         });
         ui.add_space(4.0);
         let visible: Vec<Summary> = self.dash.visible().into_iter().cloned().collect();

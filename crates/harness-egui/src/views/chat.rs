@@ -4,7 +4,7 @@
 use crate::app::{App, Bus, Msg, Problem};
 use crate::fmt;
 use crate::icons::{self, Icon};
-use crate::theme::{self, Tokens, Width};
+use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{Align, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use harness_core::modes::{self, Kind, SendOpts};
@@ -916,7 +916,7 @@ impl App {
 
     // ---- drawing ----
 
-    pub(crate) fn chat_view(&mut self, ui: &mut Ui, class: Width) {
+    pub(crate) fn chat_view(&mut self, ui: &mut Ui) {
         self.ensure_chat();
         let t = *theme::current(ui.ctx());
         let composer = egui::Panel::bottom("chat_input")
@@ -926,7 +926,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show_separator_line(true)
-            .show(ui, |ui| self.chat_input(ui, class));
+            .show(ui, |ui| self.chat_input(ui));
         self.toast_lift = composer.response.rect.height();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
@@ -1312,7 +1312,7 @@ impl App {
         }
     }
 
-    fn chat_input(&mut self, ui: &mut Ui, class: Width) {
+    fn chat_input(&mut self, ui: &mut Ui) {
         let t = *theme::current(ui.ctx());
         self.topic_card(ui);
         self.topic_bar(ui);
@@ -1344,7 +1344,6 @@ impl App {
                 insert_newline(&ctx, id, &mut self.chat.input);
             }
         }
-        let phone = class == Width::Phone;
         let rows = self.chat.input.lines().count().clamp(2, 8);
         let frame_h = (rows as f32) * 18.0 + 16.0;
         let w = ui.available_width();
@@ -1427,7 +1426,7 @@ impl App {
             }
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(1));
-        } else if !phone {
+        } else {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
     }

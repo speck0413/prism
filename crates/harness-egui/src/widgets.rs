@@ -10,7 +10,7 @@ use egui::{
 };
 
 pub fn touch(ui: &Ui) -> bool {
-    ui.ctx().input(|i| i.has_touch_screen()) || theme::width_class(ui.ctx()) == theme::Width::Phone
+    ui.ctx().input(|i| i.has_touch_screen())
 }
 
 fn height(ui: &Ui, h: f32) -> f32 {
