@@ -23,8 +23,26 @@ set a check).
   Working (yellow, with Stop) or Idle. The status bar says the same in words.
 - Keys: Ctrl+K command search, F1 Dashboard, F2 Chat, F3 Runs, F4 Settings, F6 Context use,
   F7 Logs, F12 bottom panel, Ctrl+N new chat, Ctrl+L message box. Tab shows a focus ring.
+- Two tabs, Home and Settings (no View tab). The command row lists only what can run now;
+  Ctrl+K lists everything else: theme, text size, model choices, Context use, Logs, each Settings
+  section, "Type a folder path…", "Connect to a computer…". The moon/sun button switches the
+  theme; F6 and F7, or the status bar's right end, open the bottom panel.
+- The project name at the top left is the project switcher: Open project…, Type a folder path…,
+  Connect to a computer…, and the recent projects.
+- Dashboard: one row with search, the state filters and "Connect to a computer…"; each card has
+  a "…" (also right-click): Open, Open its runs, Copy path, Forget. With no project open it
+  shows "Open project…" and the recent ones.
+- Settings: the sections are in the side panel (Check setup, Memory, Extra tools, Helpers,
+  Skills, Add-ons, Options); Home goes back. "Extra tools" are MCP servers, "Helpers" are
+  subagents, "Add-ons" are extensions: the search box finds them by either word.
+- A question that loses something ("Stop Claude?", "Forget this project?", "Turn the sandbox
+  off?") starts on the safe answer: Enter keeps things as they are, Esc cancels.
 
 ## Chat
+- While Claude works, the status row counts the time ("Working · 12 s") and the send button is
+  Stop (it asks first). Type something and it is Send again: the message waits its turn.
+- The cost of an answer is under the answer. The conversation uses the window's width; long
+  lines of text wrap at a comfortable reading width.
 - Plain chat turns have read-only tools (Read, Grep, Glob): the agent can look through the project
   and this chat's topics, never edit or run anything. A folder set up before this change keeps
   `ask_tools = []` in `.harness/harness.toml`; set `ask_tools = ["Read", "Grep", "Glob"]` there.
@@ -46,25 +64,29 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
 - `@...`, "we discussed ..." and "we talked about ..." find earlier topics: the agent searches the
   topic files (`.harness/chats/<chat>/topics/`). Other chats stay hidden by the sandbox until you
   `/topic:import` (or `[topics] search = "all"`).
-- Choosing the topic: the window's Topic dropdown, the terminal app's Ctrl+O; `/topic:list`,
+- Choosing the topic: the window's Topic dropdown (it opens upward, each topic with its message
+  count and when it was last used; a chosen topic shows a lock and an x that goes back to Auto),
+  the terminal app's Ctrl+O; `/topic:list`,
   `/topic:pick`, `/topic:new`, `/topic:back`, `/topic:import`.
 - The classifier: rules, plus one cheap Haiku call (about $0.0002) only when the rules are unsure
   and the chat is big; `[topics] judge = "off"` turns it off.
 
 ## Topics in the sidebar
-- Each chat in the sidebar has an arrow: click it to list the chat's topics under it (name and
-  message count; the topic you are on is highlighted). The chat on screen starts open, others
-  closed; what you open stays open for this folder.
+- A chat with more than one topic has an arrow in the sidebar: click it to list the chat's
+  topics under it (name and message count; the topic you are on is highlighted). The chat on
+  screen starts open, others closed; what you open stays open for this project.
 - Click a topic to open the chat on that topic: its own conversation, and the next message
   resumes its session (the topic is chosen, as if picked in the Topic dropdown). Click the chat
   itself to open it on Auto, as before.
-- Right-click a chat: Rename, New topic, Import topic from another chat…, Delete chat.
-  Right-click a topic: Rename, Merge into…, Move to chat…, Extract to new chat, Delete topic.
+- Right-click a chat, or the "…" that shows at the row's right end under the pointer: Rename,
+  New topic, Import topic from another chat…, Delete chat.
+  The same on a topic: Rename, Merge into…, Move to chat…, Extract to new chat, Delete topic.
   Names, pickers and "Delete?" open in place under the row (Enter saves a name, Esc or Cancel
   backs out); nothing blocks the window.
 - Selecting messages: **Select** (next to the Topic dropdown), or right-click a message and
   "Select from here". Tick messages (Shift+click ticks a range); a bar offers Move to topic…,
-  Move to chat…, New topic from these, New chat from these, Delete (asks first). Esc ends.
+  Move to chat…, New topic from these, New chat from these, Delete (asks first). "Done selecting"
+  or Esc ends.
 - What a move does: Claude's own session history cannot be edited, so moves work on harness's
   topic files. The messages leave a one-line note ("2 messages moved to ...") and arrive after a
   "moved here from ..." note; the topic that got them tells its agent where they are (it finds
@@ -86,8 +108,15 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
   A `run` check is run once at the end; an `e2e` one asks for an end-to-end test. Nothing found:
   set one in Check setup. One request may say otherwise: `/test:none`, `/test:e2e`, `/test:write`
   or `/test:run "<cmd>"` in front of the words.
-- A run that stops for you shows a red Needs you card on Runs (and on the Dashboard card): one
-  button per option (add a fact, size up, split, stop); the terminal app takes f / u / s / x.
+- A run that stops for you shows a red "Choose next step" card on Runs, with its task (and Needs
+  you on the Dashboard card): one button per option (add a fact, size up, split, stop); the
+  terminal app takes f / u / s / x.
+- Click a row of the list to open what is known about that call under it: what it did, how many
+  steps, why it stopped, and "Open the full record".
+- Bottom panel: Context use says "Space used: 6,000 of 200,000 (3%)" with Details under it; Logs
+  has "Copy all" for reporting a problem.
+- Terminal app: the views are on the Home command row with their F-keys (the second row of tabs
+  is gone); Logs show app events only.
 
 ## Other things worth trying
 - Backends: `backend = "pi"` or a `[models.<name>]` entry with `base_url` for a local model such as
@@ -103,8 +132,8 @@ Topics work in the window, the terminal app and `harness chat`. On by default; o
   (`/rename-topic`, `/move-topic`, ...) answer with one line; the sidebar and `/topic:*`, `/msg:*`
   replace them.
 - The wall between chats needs `[sandbox] enabled = true`; with it off only the Read tool is stopped.
-- With no desktop folder dialog (no xdg portal), "Open folder…" asks for the path in a box;
-  "Type a folder path…" in the Open folder menu does the same. On Linux with no session bus at all
+- With no desktop folder dialog (no xdg portal), "Open project…" asks for the path in a box;
+  "Type a folder path…" in the project switcher (or Ctrl+K) does the same. On Linux with no session bus at all
   the folder dialog can hang: use "Type a folder path…".
 - Old slash names are aliases for now and will be removed later.
 - The phone (narrow) layout was removed: the window is for desktops.

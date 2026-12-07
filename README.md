@@ -89,7 +89,7 @@ harness-egui`; keep `harness-gui` and `harness` in the same folder (the agent's 
 commands are found next to the app). A "Details" switch in the status bar shows what the app is doing
 underneath.
 
-- **First run:** a welcome screen with "Open folder" (a native dialog through `rfd`'s desktop-portal
+- **First run:** a welcome screen with "Open project…" (a native dialog through `rfd`'s desktop-portal
   backend, so no system libraries are needed to build; recent folders are kept in the user config
   folder). Then sign in: the app checks `claude auth status --json` (only `loggedIn` is read). If
   nobody is signed in, "Sign in with your Claude account" runs `claude auth login` with piped input,
@@ -100,10 +100,10 @@ underneath.
 - **Chat** (live session; typing while the agent works says "Queued - will be read at the next step";
   tool calls are collapsible cards; Stop asks first), **Dashboard**, **Runs**, **Context**
   (Claude desktop style numbers from `context::breakdown`, with a per-model auto-compact override written
-  to `harness.toml`) and **Setup** (memory, MCP servers, subagents, skills, extensions with a trust
-  button, models, appearance, "Reload everything").
+  to `harness.toml`) and **Settings** (sections in the side panel: memory, extra tools (MCP servers), helpers
+  (subagents), skills, add-ons (extensions) with a trust button, options, "Reload everything").
 - Models are hidden until Settings > "Show model choices (advanced)".
-- Light and dark themes, keyboard and screen-reader names throughout, a bottom nav below 600 px width.
+- Light and dark themes, keyboard and screen-reader names throughout.
 
 Tests (`cargo test -p harness-egui`) drive the real app with `egui_kittest` against a fake `claude`
 and write one PNG per step to `target/egui-shots/` (software Vulkan, lavapipe, is enough).
