@@ -62,6 +62,7 @@ pub mod text;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod tmp;
+pub mod topic_edit;
 pub mod topics;
 pub mod trust;
 pub mod uicheck;

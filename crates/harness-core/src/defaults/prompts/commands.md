@@ -5,6 +5,14 @@ topic:pick | /topic | [number or auto] | Choose the topic your messages go to, o
 topic:new | /new-topic | [name] | Start a new topic
 topic:import | /import-topic | [other or chat name] | Let the agent search topics of other chats
 topic:back | /back | | Go back to the topic this one came from
+topic:rename | | [number] name | Rename a topic (this one when no number)
+topic:merge | | A into B | Move every message of topic A into topic B; A is gone
+topic:move | | [number] to chat name | Move a topic to another chat
+topic:extract | | [number] | Make a topic a chat of its own
+topic:delete | | [number] | Delete a topic and its messages (asks first)
+msg:list | | | Number this topic's messages
+msg:move | | which to N, new [name], newchat [name] or chat name | Move messages (last, 3, 2-4, 1,3) to another topic or chat
+msg:delete | | which | Delete messages of this topic (asks first)
 memory:add | /remember | fact | Remember a one-line fact for every new conversation
 context:memory | /memory | | Add the remembered facts to your next message
 model:auto | /model auto | | The next messages use the automatic model again

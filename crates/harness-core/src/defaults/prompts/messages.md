@@ -121,6 +121,27 @@ topic_import_empty: No other topics to bring from.
 topic_import_chat_none: No chat here is called {{chat}}.
 topic_goto_none: There is no topic number {{n}}.
 topic_goto: Now on "{{label}}".
+topic_renamed: Topic renamed to "{{label}}".
+topic_merged: "{{from}}" is now part of "{{into}}".
+topic_moved_chat: "{{label}}" moved to the chat "{{chat}}".
+topic_extracted: "{{label}}" is now a chat of its own.
+topic_deleted: "{{label}}" deleted.
+topic_delete_confirm: This deletes "{{label}}" and its {{count}} messages. Type {{cmd}} to go on.
+topic_edit_failed: That did not work: {{why}}.
+topic_usage_rename: Usage: /topic:rename [number] new name
+topic_usage_merge: Usage: /topic:merge 2 into 1 (numbers from /topic:list)
+topic_usage_move: Usage: /topic:move [number] to chat name (another chat of this project)
+topic_usage_extract: Usage: /topic:extract [number]
+topic_usage_delete: Usage: /topic:delete [number]
+msg_none: No such message in this topic (see /msg:list).
+msg_usage_move: Usage: /msg:move last|3|2-4|1,3 to N, new [name], newchat [name] or chat name
+msg_moved: Moved {{count}} message(s) to "{{place}}".
+msg_deleted: Deleted {{count}} message(s).
+msg_delete_confirm: This deletes {{count}} message(s). Type {{cmd}} to go on.
+topic_note_moved_out: {{count}} {{what}} moved to "{{place}}"
+topic_note_moved_in: {{count}} {{what}} moved here from "{{place}}"
+topic_note_deleted: {{count}} {{what}} deleted
+topic_access_self: {{label}} (this topic: messages moved in from elsewhere)
 ---
 One short line per message the harness puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave

@@ -1069,7 +1069,7 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     t.type_text("/");
     let frame = t.assert_frame("/topic:new [name]");
     assert!(
-        frame.contains("memory") && frame.contains("/memory:add fact"),
+        frame.contains("topic") && frame.contains("/topic:merge A into B"),
         "{frame}"
     );
     t.shot("chat-slash-popup");
@@ -1084,5 +1084,5 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     send(&mut t, "/back");
     t.wait_frame("/back is now called /topic:back.");
     send(&mut t, "/help");
-    t.wait_frame("/topic:new [name]  Start a new topic");
+    t.wait_frame("/msg:list  Number this topic's messages");
 }

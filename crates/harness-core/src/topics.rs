@@ -23,11 +23,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Write;
-const TURN_MARK: &str = "\n=====\n";
+pub(crate) const TURN_MARK: &str = "\n=====\n";
 use std::path::PathBuf;
 
-const MAX_MESSAGES: usize = 30;
-const MAX_MESSAGE_CHARS: usize = 4000;
+pub(crate) const MAX_MESSAGES: usize = 30;
+pub(crate) const MAX_MESSAGE_CHARS: usize = 4000;
 const MAX_FILES: usize = 60;
 const LABEL_WORDS: usize = 6;
 const LABEL_CHARS: usize = 80;
@@ -64,6 +64,9 @@ pub struct Thread {
     pub tokens: u64,
     /// Estimate: the last turn is younger than `[topics] warm_secs`.
     pub cache_warm: bool,
+    /// Messages were moved into this topic from elsewhere: its session never saw them, so its
+    /// own file is named in the access line (they reach the agent by search, not by replay).
+    pub moved_in: bool,
 }
 
 /// A chat's threads. Topics belong to this chat only: a new chat starts a new index.
@@ -80,8 +83,20 @@ pub struct Index {
     pub imported: Vec<String>,
 }
 
-fn chats_dir(ws: &Workspace) -> PathBuf {
+pub(crate) fn chats_dir(ws: &Workspace) -> PathBuf {
     ws.dir().join("chats")
+}
+
+/// A chat id no chat of the workspace has yet (two chats started in the same second differ).
+pub(crate) fn new_chat_id(ws: &Workspace) -> String {
+    let base = format!("c{}-{}", now(), std::process::id());
+    let mut id = base.clone();
+    let mut n = 1;
+    while chats_dir(ws).join(&id).exists() {
+        n += 1;
+        id = format!("{base}-{n}");
+    }
+    id
 }
 
 pub fn now() -> u64 {
@@ -544,14 +559,14 @@ pub fn topic_file_rel(chat: &str, thread: &str) -> String {
     format!(".harness/chats/{chat}/topics/{thread}.md")
 }
 
-fn topic_file(ws: &Workspace, chat: &str, thread: &str) -> PathBuf {
+pub(crate) fn topic_file(ws: &Workspace, chat: &str, thread: &str) -> PathBuf {
     chats_dir(ws)
         .join(chat)
         .join("topics")
         .join(format!("{thread}.md"))
 }
 
-fn header(chat: &str, t: &Thread) -> String {
+pub(crate) fn header(chat: &str, t: &Thread) -> String {
     let files = if t.files.is_empty() {
         "none yet".to_string()
     } else {
@@ -582,6 +597,37 @@ fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, out);
+}
+
+/// A topic's brief: the `[topics] brief` command's answer when one is set and answers, else the
+/// topic's top keywords.
+pub(crate) fn make_brief(ws: &Workspace, cfg: &TopicsConfig, t: &Thread) -> String {
+    let mut brief = String::new();
+    if !cfg.brief.is_empty() {
+        let recent: Vec<String> = t.messages.iter().rev().take(8).rev().cloned().collect();
+        let prompt = templates::text(
+            Some(ws),
+            "topic-brief",
+            &[
+                ("label", &t.label),
+                ("previous", &t.brief),
+                ("messages", &recent.join("\n")),
+            ],
+        );
+        if let Some(out) = run_command(&cfg.brief, BRIEF_SYSTEM, &prompt, &ws.root) {
+            let lines: Vec<&str> = out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .collect();
+            brief = lines.join("\n");
+        }
+    }
+    if brief.is_empty() {
+        brief = keyword_brief(t);
+    }
+    brief
 }
 
 /// The most frequent subject words of a topic, as a brief when no model writes one.
@@ -868,7 +914,7 @@ impl Topics {
         let index = match resume.and_then(|s| Index::find_by_session(ws, s)) {
             Some(i) => i,
             None => {
-                let chat = format!("c{}-{}", now(), std::process::id());
+                let chat = new_chat_id(ws);
                 Index::fresh(&chat, backend, resume.unwrap_or(""))
             }
         };
@@ -915,20 +961,45 @@ impl Topics {
     /// The turns of the current thread's file, oldest first: `(true, text)` for the person,
     /// `(false, text)` for the answer. For showing a reopened chat.
     pub fn transcript(&self) -> Vec<(bool, String)> {
-        let path = topic_file(&self.ws, &self.index.chat, &self.index.current);
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let body = text.split_once(TURN_MARK).map_or("", |(_, b)| b);
-        let mut out = Vec::new();
-        for part in body.split("\n## ").skip(1) {
-            let (who, rest) = part.split_once('\n').unwrap_or((part, ""));
-            let rest = rest.trim().to_string();
-            match who.trim() {
-                "user" if !rest.is_empty() => out.push((true, rest)),
-                "assistant" if !rest.is_empty() => out.push((false, rest)),
-                _ => {}
+        self.blocks()
+            .into_iter()
+            .flat_map(|b| match b {
+                crate::topic_edit::Block::Turn { user, answer } => {
+                    vec![(true, user), (false, answer)]
+                }
+                crate::topic_edit::Block::Note(_) => Vec::new(),
+            })
+            .filter(|(_, t)| !t.is_empty())
+            .collect()
+    }
+
+    /// The current topic's file as blocks: each message with its answer, and the one-line notes
+    /// where messages were moved in, moved away or deleted.
+    pub fn blocks(&self) -> Vec<crate::topic_edit::Block> {
+        crate::topic_edit::read_blocks(&self.ws, &self.index.chat, &self.index.current)
+    }
+
+    /// Read the index again after an edit made on disk (a move, merge, rename or delete). A chosen
+    /// topic that is gone means Auto again. False when the chat itself is gone.
+    pub fn reload(&mut self) -> bool {
+        let Some(index) = Index::load(&self.ws, &self.index.chat) else {
+            return false;
+        };
+        self.index = index;
+        if let Some(p) = &self.pinned {
+            if self.index.thread(p).is_none() {
+                self.pinned = None;
             }
         }
-        out
+        if self.index.thread(&self.index.current.clone()).is_none() {
+            self.index.current = self.index.threads[0].id.clone();
+        }
+        true
+    }
+
+    /// The topic chosen in the selector (`None`: Auto).
+    pub fn pinned(&self) -> Option<&str> {
+        self.pinned.as_deref()
     }
 
     /// Replace the detector (a classifier chosen by the benchmark).
@@ -1019,31 +1090,7 @@ impl Topics {
         if !due {
             return;
         }
-        let mut brief = String::new();
-        if !self.cfg.brief.is_empty() {
-            let recent: Vec<String> = t.messages.iter().rev().take(8).rev().cloned().collect();
-            let prompt = templates::text(
-                Some(&self.ws),
-                "topic-brief",
-                &[
-                    ("label", &t.label),
-                    ("previous", &t.brief),
-                    ("messages", &recent.join("\n")),
-                ],
-            );
-            if let Some(out) = run_command(&self.cfg.brief, BRIEF_SYSTEM, &prompt, &self.ws.root) {
-                let lines: Vec<&str> = out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(3)
-                    .collect();
-                brief = lines.join("\n");
-            }
-        }
-        if brief.is_empty() {
-            brief = keyword_brief(&t);
-        }
+        let brief = make_brief(&self.ws, &self.cfg, &t);
         let t = &mut self.index.threads[i];
         t.brief = brief;
         t.brief_at = t.turns;
@@ -1105,6 +1152,13 @@ impl Topics {
                     add(&idx, Some(id), None);
                 }
             }
+        }
+        let cur = self.index.current();
+        if cur.moved_in {
+            out.push((
+                self.msg("topic_access_self", &[("label", &cur.label)]),
+                topic_file_rel(&self.index.chat, &cur.id),
+            ));
         }
         out
     }
@@ -1533,12 +1587,259 @@ impl Topics {
                 }
             }
             "/import-topic" => self.import(arg),
+            "/topic:rename" | "/topic:merge" | "/topic:move" | "/topic:extract"
+            | "/topic:delete" | "/msg:list" | "/msg:move" | "/msg:delete" => {
+                self.edit_command(cmd, arg)
+            }
             // Removed (owner, 2026-12-07): one plain line instead.
             "/rename-topic" | "/merge-topic" | "/move-topic" | "/split-topic" | "/remove-topic" => {
                 self.say("topic_surgery_removed", &[])
             }
             _ => return None,
         })
+    }
+
+    // ---- topic and message edits (`/topic:*`, `/msg:*`; the window's menus call topic_edit) --
+
+    /// After an edit on disk: read the index again and switch the session when the current
+    /// topic is another one now (or has another session).
+    pub fn after_edit(&mut self, mut r: Reply) -> Reply {
+        let before = (
+            self.index.current.clone(),
+            self.index.current().session.clone(),
+        );
+        self.reload();
+        let now_on = self.index.current().clone();
+        if before != (now_on.id.clone(), now_on.session.clone()) {
+            r.switch = Some(resume_or_fresh(&now_on));
+        }
+        r
+    }
+
+    /// This topic's number in `/topics` when `arg` is empty, else `arg`'s.
+    fn nth_or_current(&self, arg: &str) -> Option<usize> {
+        if arg.is_empty() {
+            self.index
+                .threads
+                .iter()
+                .position(|t| t.id == self.index.current)
+        } else {
+            self.nth(arg)
+        }
+    }
+
+    /// A chat of this workspace (not this one) by its name: exact, else the only one that
+    /// starts with or holds the words.
+    fn chat_named(&self, name: &str) -> Option<Index> {
+        let want = name.trim().trim_matches('"').to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        let others: Vec<Index> = Index::all(&self.ws)
+            .into_iter()
+            .filter(|i| i.chat != self.index.chat)
+            .collect();
+        let by = |f: &dyn Fn(&str) -> bool| -> Vec<Index> {
+            others
+                .iter()
+                .filter(|i| f(&i.name().to_lowercase()) || f(&i.chat.to_lowercase()))
+                .cloned()
+                .collect()
+        };
+        for found in [
+            by(&|n| n == want),
+            by(&|n| n.starts_with(&want)),
+            by(&|n| n.contains(&want)),
+        ] {
+            if found.len() == 1 {
+                return found.into_iter().next();
+            }
+        }
+        None
+    }
+
+    fn edit_failed(&self, e: anyhow::Error) -> Reply {
+        self.say("topic_edit_failed", &[("why", &format!("{e:#}"))])
+    }
+
+    fn edit_command(&mut self, cmd: &str, arg: &str) -> Reply {
+        let cfg = self.cfg.clone();
+        let ws = self.ws.clone();
+        let ed = crate::topic_edit::Editor::new(&ws, &cfg);
+        let chat = self.index.chat.clone();
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        let label_of = |i: usize, s: &Self| s.index.threads[i].label.clone();
+        let id_of = |i: usize, s: &Self| s.index.threads[i].id.clone();
+        let result: anyhow::Result<Reply> = match cmd {
+            "/topic:rename" => {
+                let (n, label) = match arg.split_once(char::is_whitespace) {
+                    Some((n, rest)) if n.parse::<usize>().is_ok() => (n, rest.trim()),
+                    _ => ("", arg),
+                };
+                let Some(i) = self.nth_or_current(n).filter(|_| !label.is_empty()) else {
+                    return self.say("topic_usage_rename", &[]);
+                };
+                ed.rename_topic(&chat, &id_of(i, self), label)
+                    .map(|_| self.say("topic_renamed", &[("label", label)]))
+            }
+            "/topic:merge" => {
+                let nums: Vec<&str> = words.iter().copied().filter(|w| *w != "into").collect();
+                let (Some(a), Some(b)) = (
+                    nums.first().and_then(|n| self.nth(n)),
+                    nums.get(1).and_then(|n| self.nth(n)),
+                ) else {
+                    return self.say("topic_usage_merge", &[]);
+                };
+                if a == b || nums.len() != 2 {
+                    return self.say("topic_usage_merge", &[]);
+                }
+                let (from, into) = (label_of(a, self), label_of(b, self));
+                ed.merge_topic(&chat, &id_of(a, self), &id_of(b, self))
+                    .map(|_| self.say("topic_merged", &[("from", &from), ("into", &into)]))
+            }
+            "/topic:move" => {
+                let (n, rest) = match words.first() {
+                    Some(w) if self.nth(w).is_some() => (*w, &words[1..]),
+                    _ => ("", &words[..]),
+                };
+                let rest: Vec<&str> = rest.iter().copied().filter(|w| *w != "to").collect();
+                let (Some(i), Some(to)) =
+                    (self.nth_or_current(n), self.chat_named(&rest.join(" ")))
+                else {
+                    return self.say("topic_usage_move", &[]);
+                };
+                let label = label_of(i, self);
+                ed.move_topic(&chat, &id_of(i, self), &to.chat).map(|_| {
+                    self.say(
+                        "topic_moved_chat",
+                        &[("label", &label), ("chat", &to.name())],
+                    )
+                })
+            }
+            "/topic:extract" => {
+                let Some(i) = self.nth_or_current(arg) else {
+                    return self.say("topic_usage_extract", &[]);
+                };
+                let label = label_of(i, self);
+                ed.extract_topic(&chat, &id_of(i, self))
+                    .map(|_| self.say("topic_extracted", &[("label", &label)]))
+            }
+            "/topic:delete" => {
+                let yes = words.last() == Some(&"yes");
+                let n = words.first().copied().filter(|w| *w != "yes").unwrap_or("");
+                let Some(i) = self.nth_or_current(n) else {
+                    return self.say("topic_usage_delete", &[]);
+                };
+                let label = label_of(i, self);
+                if !yes {
+                    let count = crate::topic_edit::read_blocks(&ws, &chat, &id_of(i, self))
+                        .iter()
+                        .filter(|b| matches!(b, crate::topic_edit::Block::Turn { .. }))
+                        .count();
+                    let again = format!("/topic:delete {} yes", i + 1);
+                    return self.say(
+                        "topic_delete_confirm",
+                        &[
+                            ("label", &label),
+                            ("count", &count.to_string()),
+                            ("cmd", &again),
+                        ],
+                    );
+                }
+                ed.delete_topic(&chat, &id_of(i, self))
+                    .map(|_| self.say("topic_deleted", &[("label", &label)]))
+            }
+            "/msg:list" => return self.say_all(self.message_lines()),
+            "/msg:move" | "/msg:delete" => {
+                let len = self
+                    .blocks()
+                    .iter()
+                    .filter(|b| matches!(b, crate::topic_edit::Block::Turn { .. }))
+                    .count();
+                let range = words.first().copied().unwrap_or("last");
+                let Some(picked) = crate::topic_edit::parse_range(range, len) else {
+                    return self.say("msg_none", &[]);
+                };
+                let count = picked.len().to_string();
+                let cur = self.index.current.clone();
+                if cmd == "/msg:delete" {
+                    if words.get(1) != Some(&"yes") {
+                        let again = format!("/msg:delete {range} yes");
+                        return self
+                            .say("msg_delete_confirm", &[("count", &count), ("cmd", &again)]);
+                    }
+                    ed.move_messages(&chat, &cur, &picked, crate::topic_edit::Target::Delete)
+                        .map(|_| self.say("msg_deleted", &[("count", &count)]))
+                } else {
+                    let rest: Vec<&str> = words
+                        .iter()
+                        .skip(1)
+                        .copied()
+                        .filter(|w| *w != "to")
+                        .collect();
+                    use crate::topic_edit::Target;
+                    let target = match rest.first().copied() {
+                        Some("new") => Some(Target::NewTopic {
+                            chat: chat.clone(),
+                            label: rest[1..].join(" "),
+                        }),
+                        Some("newchat") => Some(Target::NewChat {
+                            label: rest[1..].join(" "),
+                        }),
+                        Some("chat") => {
+                            self.chat_named(&rest[1..].join(" "))
+                                .map(|i| Target::Topic {
+                                    topic: i.current().id.clone(),
+                                    chat: i.chat,
+                                })
+                        }
+                        Some(n) => self.nth(n).map(|i| Target::Topic {
+                            chat: chat.clone(),
+                            topic: id_of(i, self),
+                        }),
+                        None => None,
+                    };
+                    let Some(target) = target else {
+                        return self.say("msg_usage_move", &[]);
+                    };
+                    ed.move_messages(&chat, &cur, &picked, target).map(|d| {
+                        let place = Index::load(&ws, &d.chat)
+                            .map(|i| {
+                                let t = i.thread(&d.topic).map(|t| t.label.clone());
+                                t.filter(|l| !l.is_empty()).unwrap_or_else(|| i.name())
+                            })
+                            .unwrap_or_default();
+                        self.say("msg_moved", &[("count", &count), ("place", &place)])
+                    })
+                }
+            }
+            _ => return self.say("topic_usage_rename", &[]),
+        };
+        match result {
+            Ok(r) => self.after_edit(r),
+            Err(e) => self.edit_failed(e),
+        }
+    }
+
+    /// The current topic's messages, numbered for `/msg:move` and `/msg:delete`.
+    fn message_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut n = 0;
+        for b in self.blocks() {
+            if let crate::topic_edit::Block::Turn { user, answer } = b {
+                n += 1;
+                let first = if user.is_empty() { answer } else { user };
+                let first = first.lines().next().unwrap_or("").to_string();
+                out.push(format!(
+                    "{n}. {}",
+                    first.chars().take(80).collect::<String>()
+                ));
+            }
+        }
+        if out.is_empty() {
+            out.push(self.msg("msg_none", &[]));
+        }
+        out
     }
 
     /// A topic of this chat by its number in `/topics`.
