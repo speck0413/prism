@@ -101,7 +101,8 @@ fn run_check_in(
             anyhow::bail!("{w} fail_if_unavailable is set, so the check was not run.");
         }
     }
-    let mut command = crate::sandbox::gate_command(cfg, ws, mode, cmd);
+    let tmp = crate::tmp::CallTmp::new(ws);
+    let mut command = crate::sandbox::gate_command(cfg, ws, tmp.env_path(), mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.
     crate::engine::own_group(&mut command);
     let mut child = command

@@ -49,6 +49,7 @@ impl Rig {
     fn command(&self, state: &Path, args: &[&str]) -> Command {
         let mut c = self.t.cmd(&self.t.ws(), args);
         c.env("HARNESS_STATE_DIR", state);
+        c.env("HARNESS_LINK_DIR", state.join("links"));
         c
     }
 

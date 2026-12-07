@@ -125,6 +125,102 @@ pub fn tools(role: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// `harness clean`: remove the temp the harness made and left behind (marker files decide what
+/// is its own; a call that is still running is never touched).
+pub fn clean(dry_run: bool, all_workspaces: bool) -> Result<()> {
+    use harness_core::tmp;
+    let ws = workspace()?;
+    if let Ok(setup) = load_setup(&ws) {
+        tmp::configure(&setup.config.temp);
+    }
+    let mut bases = vec![tmp::base_dir(&ws)];
+    if all_workspaces {
+        for b in tmp::known_bases() {
+            if !bases.contains(&b) {
+                bases.push(b);
+            }
+        }
+    }
+    let links = tmp::link_root();
+    let found = tmp::find_stale(&bases, links.as_deref(), std::time::Duration::ZERO);
+    if found.is_empty() {
+        println!("Nothing to clean: the harness has no leftover temp files.");
+        return Ok(());
+    }
+    let total: u64 = found.iter().map(|s| s.bytes).sum();
+    for s in &found {
+        let what = if s.is_link {
+            "short link"
+        } else {
+            "call folder"
+        };
+        println!(
+            "{} {what} {} ({})",
+            if dry_run { "would remove" } else { "removing" },
+            s.path.display(),
+            tmp::size_text(s.bytes)
+        );
+        if !dry_run {
+            tmp::remove(s);
+        }
+    }
+    if dry_run {
+        println!(
+            "{} leftover item(s), {} in all. Run `harness clean` to remove them.",
+            found.len(),
+            tmp::size_text(total)
+        );
+    } else {
+        println!(
+            "Removed {} item(s), freeing {}.",
+            found.len(),
+            tmp::size_text(total)
+        );
+    }
+    Ok(())
+}
+
+/// The system temp folder's used bytes and the machine's memory, where they can be read.
+#[cfg(unix)]
+fn temp_usage(dir: &std::path::Path) -> Option<(String, u64, u64)> {
+    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    let out = std::process::Command::new("df")
+        .args(["-Pk"])
+        .arg(dir)
+        .output()
+        .ok()?;
+    let used_kb: u64 = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()?;
+    let ram_kb: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some((mounts, used_kb * 1024, ram_kb * 1024))
+}
+
+fn temp_warning(warn_mb: u64) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir();
+        let (mounts, used, ram) = temp_usage(&dir)?;
+        harness_core::tmp::ram_warning(&mounts, &dir, used, ram, warn_mb)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = warn_mb;
+        None
+    }
+}
+
 pub fn doctor() -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
@@ -211,6 +307,9 @@ pub fn doctor() -> Result<()> {
             r.input_total, r.model, r.label, r.cli_version
         );
     }
+    if let Some(w) = temp_warning(setup.config.temp.warn_mb) {
+        println!("{w}");
+    }
     println!("workspace: {}", ws.root.display());
     println!(
         "system prompt: {} chars",
@@ -253,6 +352,8 @@ fn print_list(title: &str, items: impl Iterator<Item = String>) {
 }
 
 pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Result<()> {
+    // Ctrl+C or a termination signal stops the call and removes its temp folder.
+    harness_core::stop::install();
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
     let backend = setup.backend(None)?;

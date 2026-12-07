@@ -62,6 +62,7 @@ fn setup() -> Setup {
     host.set_env();
     // The app's own per-user state is not the pretend host's.
     std::env::set_var("HARNESS_STATE_DIR", env.path("state"));
+    std::env::set_var("HARNESS_LINK_DIR", env.path("links"));
     let path = host.proj().display().to_string();
     Setup { env, host, path }
 }

@@ -149,6 +149,7 @@ impl T {
             .env("FAKE_REMOTE_HOME", self.p("rhome"))
             .env("FAKE_REMOTE_BIN", self.p("rbin"))
             .env("HARNESS_STATE_DIR", self.p("state"))
+            .env("HARNESS_LINK_DIR", self.p("links"))
             .env("HARNESS_TRUST_DIR", self.p("trust"))
             .env(
                 "HARNESS_CATALOGUE_URL",

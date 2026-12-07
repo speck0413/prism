@@ -824,11 +824,18 @@ leave), `sandbox.filesystem.allowWrite|denyWrite` (absolute or `~/` paths; deny 
 
 Writes: the workspace, `.harness/tmp` and `[sandbox] allow_write` (tool caches; `deny_write`
 keeps `~/.cargo/bin` read-only). Network: the registries of the project's own tooling (npm, crates,
-PyPI, Go, found from its files) plus `allow_network`. Every owned call gets `TMPDIR` (and `TEMP`,
-`TMP` on Windows) set to `<workspace>/.harness/tmp`, created on demand with its own `.gitignore`.
-A unix socket path holds at most 107 bytes and Claude's sandbox binds sockets under `TMPDIR`, so when
-that path is longer than 40 bytes (deep run folders) `TMPDIR` is a short link to it in
-`$XDG_RUNTIME_DIR` or `/tmp`; otherwise the sandbox failed to start and the CLI went on without it.
+PyPI, Go, found from its files) plus `allow_network`. Every owned call and every gate gets its own temp folder `<workspace>/.harness/tmp/<call-id>/`
+(or under `[temp] dir`; never the system's temp, which is RAM on many hosts), with `TMPDIR` (and
+`TEMP`, `TMP` on Windows) pointing at it, and the base folder has its own `.gitignore`. The folder
+holds a `.harness-call` marker with the owner's pid and is removed when the call ends (a drop guard;
+on Ctrl+C or a termination signal the stop handler removes it). A unix socket path holds at most 107
+bytes and Claude's sandbox binds sockets under `TMPDIR`, so when that path is longer than 40 bytes
+(deep run folders) `TMPDIR` is a short link to it in `~/.harness-t` (on disk), or `$XDG_RUNTIME_DIR`
+only when that cannot be made; otherwise the sandbox failed to start and the CLI went on without it.
+At startup the harness removes marked folders (and links) whose owner is gone and that are older than
+`[temp] max_age_hours` (24); `harness clean [--dry-run] [--all-workspaces]` removes them at once, only
+by marker and never anything else; `harness doctor` warns when the system temp is tmpfs and holds more
+than `[temp] warn_mb` (5120) or 10% of RAM.
 `fail_if_unavailable` defaults to true (not on native Windows) and is always sent as true where the
 probe found the sandbox usable, so a failed start refuses commands instead of running them free.
 

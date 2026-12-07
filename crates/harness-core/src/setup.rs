@@ -47,6 +47,8 @@ impl Setup {
     pub fn load(ws: &Workspace) -> Result<Self> {
         let gates = Gates::take(ws);
         let config = Config::load(ws)?;
+        crate::tmp::configure(&config.temp);
+        crate::tmp::sweep(ws);
         let agents: Vec<Agent> = agents::list(ws)?
             .into_iter()
             .filter(|a| a.subagent)

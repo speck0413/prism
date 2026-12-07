@@ -62,6 +62,7 @@ fn stop_now(signal: i32) -> ! {
     for g in held(&GROUPS).clone() {
         crate::engine::kill_group(g);
     }
+    crate::tmp::remove_live();
     if let Some(path) = held(&LOCK).take() {
         let mine = std::process::id().to_string();
         if crate::text::read(&path).is_ok_and(|t| t.trim() == mine) {

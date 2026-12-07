@@ -80,7 +80,7 @@ fn allow(reason: &str) -> String {
     .to_string()
 }
 
-/// True when `path` is the short `TMPDIR` link outside the workspace (see `sandbox::tmp_env`) or
+/// True when `path` is the short `TMPDIR` link outside the workspace (the call's `TMPDIR`, see `tmp`) or
 /// lies below it, and really ends up inside the workspace's scratch folder: Claude's file tools
 /// refuse a path outside the workspace, which kept the agent from reading its own screenshots.
 /// Links made inside the scratch folder that lead elsewhere do not widen this.
@@ -91,7 +91,9 @@ fn in_scratch_link(path: &str) -> bool {
     else {
         return false;
     };
-    let link = crate::sandbox::tmp_env(&ws);
+    let Some(link) = std::env::var_os("TMPDIR").map(std::path::PathBuf::from) else {
+        return false;
+    };
     let real = crate::sandbox::tmp_dir(&ws);
     scratch_path_ok(std::path::Path::new(path), &link, &real)
 }

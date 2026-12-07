@@ -75,6 +75,11 @@ effort_large = "high"
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale
 
+[temp]                           # temp files of calls and gates: one folder per call, removed when it ends
+dir = ""                         # where they go; empty = .harness/tmp in the workspace (never the system temp)
+max_age_hours = 24               # leftovers of a stopped harness are cleared at start once this old
+warn_mb = 5120                   # `harness doctor` warns when the system temp is in memory and holds more
+
 [compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
 default = "off"                  # off (the CLI's own window, like stock) | a token count
 

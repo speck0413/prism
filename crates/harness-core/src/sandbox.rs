@@ -395,8 +395,8 @@ pub fn seatbelt_profile(r: &GateRules) -> String {
 /// The environment a gate command gets: the harness's own, like the agent's shell, with
 /// `TMPDIR` as the agent has it and the harness's and Claude's own variables removed (the agent's
 /// shell does not see them). Returns (variables to set, names to remove).
-pub fn gate_env(ws: &Workspace) -> (Vec<(String, String)>, Vec<String>) {
-    let tmp = tmp_dir(ws).display().to_string();
+pub fn gate_env(tmp: &Path) -> (Vec<(String, String)>, Vec<String>) {
+    let tmp = tmp.display().to_string();
     let names: &[&str] = if cfg!(windows) {
         &["TMPDIR", "TEMP", "TMP"]
     } else {
@@ -412,7 +412,13 @@ pub fn gate_env(ws: &Workspace) -> (Vec<(String, String)>, Vec<String>) {
 
 /// The command that runs `cmd` as a gate: wrapped for `mode`, in the workspace root, with
 /// [`gate_env`]. For [`GateMode::Off`] and [`GateMode::Bare`] it is plain `sh -c`.
-pub fn gate_command(cfg: &SandboxConfig, ws: &Workspace, mode: &GateMode, cmd: &str) -> Command {
+pub fn gate_command(
+    cfg: &SandboxConfig,
+    ws: &Workspace,
+    tmp: &Path,
+    mode: &GateMode,
+    cmd: &str,
+) -> Command {
     let mut c = match mode {
         GateMode::Bwrap => {
             let mut c = Command::new("bwrap");
@@ -432,7 +438,7 @@ pub fn gate_command(cfg: &SandboxConfig, ws: &Workspace, mode: &GateMode, cmd: &
             c
         }
     };
-    let (set, remove) = gate_env(ws);
+    let (set, remove) = gate_env(tmp);
     for k in remove {
         c.env_remove(k);
     }
@@ -533,53 +539,10 @@ fn secret_paths(root: &Path) -> Vec<PathBuf> {
     existing(out)
 }
 
-/// The folder commands may use for scratch files, inside the workspace.
+/// The folder the call folders are made in (see [`crate::tmp`]), inside the workspace unless
+/// `[temp] dir` says otherwise. The sandbox lets commands write here.
 pub fn tmp_dir(ws: &Workspace) -> PathBuf {
-    ws.dir().join("tmp")
-}
-
-/// Longest scratch path (bytes) used as `TMPDIR` as it is. Claude's sandbox binds unix sockets
-/// named `<TMPDIR>/claude-host-<uid>/<id>.sock` and a unix socket path holds at most 107 bytes
-/// (`sun_path`), so a deep run folder made the sandbox fail to start ("Failed to create bridge
-/// sockets") and the CLI went on without it.
-#[cfg(unix)]
-const MAX_TMP_PATH: usize = 40;
-
-/// The `TMPDIR` a call gets: [`tmp_dir`] itself when it is short, else a short link to it (in
-/// `$XDG_RUNTIME_DIR` or `/tmp`) so socket paths stay under the limit. Writes through the link
-/// land in [`tmp_dir`], which the sandbox plan allows. Falls back to the real folder if the link
-/// cannot be made.
-pub fn tmp_env(ws: &Workspace) -> PathBuf {
-    let real = ensure_tmp(ws);
-    #[cfg(unix)]
-    {
-        if real.as_os_str().len() > MAX_TMP_PATH {
-            if let Some(link) = short_link(&real) {
-                return link;
-            }
-        }
-    }
-    real
-}
-
-#[cfg(unix)]
-fn short_link(real: &Path) -> Option<PathBuf> {
-    // FNV-1a: the same name for the same folder in every process.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in real.as_os_str().as_encoded_bytes() {
-        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
-    }
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let link = base.join(format!("hx{:08x}", h as u32));
-    if std::fs::read_link(&link).is_ok_and(|t| t == real) {
-        return Some(link);
-    }
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(real, &link).ok()?;
-    (link.as_os_str().len() <= MAX_TMP_PATH).then_some(link)
+    crate::tmp::base_dir(ws)
 }
 
 /// Create the scratch folder on demand, ignored by git (it holds its own `.gitignore`).
@@ -901,18 +864,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_deep_workspace_gets_a_short_tmpdir_that_leads_to_its_scratch_folder() {
+    fn a_deep_workspace_gets_a_short_tmpdir_that_leads_to_its_call_folder() {
         let dir = tempfile::tempdir().unwrap();
         let deep = dir.path().join("a".repeat(30)).join("b".repeat(30));
         std::fs::create_dir_all(&deep).unwrap();
         let ws = Workspace::at(&deep);
-        let t = tmp_env(&ws);
-        assert!(t.as_os_str().len() <= MAX_TMP_PATH, "{t:?}");
-        std::fs::write(t.join("f"), "x").unwrap();
-        assert!(tmp_dir(&ws).join("f").exists());
-        assert_eq!(tmp_env(&ws), t, "stable");
-        let short = Workspace::at("/w");
-        assert_eq!(tmp_env(&short), tmp_dir(&short));
+        let t = crate::tmp::CallTmp::new(&ws);
+        let env = t.env_path().to_path_buf();
+        assert!(env.as_os_str().len() <= 40, "{env:?}");
+        std::fs::write(env.join("f"), "x").unwrap();
+        assert!(t.dir().join("f").exists() && t.dir().starts_with(tmp_dir(&ws)));
+        drop(t);
+        assert!(std::fs::symlink_metadata(&env).is_err(), "link left behind");
     }
 
     #[test]
@@ -1087,7 +1050,7 @@ mod tests {
         let ws = Workspace::at(tmp.path());
         std::env::set_var("HARNESS_GATE_TEST_X", "1");
         std::env::set_var("CLAUDE_GATE_TEST_X", "1");
-        let (set, remove) = gate_env(&ws);
+        let (set, remove) = gate_env(&ws.dir().join("tmp"));
         assert!(remove.contains(&"HARNESS_GATE_TEST_X".to_string()));
         assert!(remove.contains(&"CLAUDE_GATE_TEST_X".to_string()));
         assert!(!remove.contains(&"PATH".to_string()));
@@ -1117,16 +1080,17 @@ mod tests {
         let log = ws_dir.join("log.txt");
         let t = Duration::from_secs(20);
         let run = |cmd: &str| run_check(&ws, &cfg, cmd, &log, t).unwrap();
-        let inside = run("echo x > inside.txt && echo y > \"$TMPDIR/t.txt\"");
+        let inside = run(
+            "echo x > inside.txt && echo y > \"$TMPDIR/t.txt\" && cp \"$TMPDIR/t.txt\" copied.txt",
+        );
         assert!(
             inside == CheckResult::Exit(0),
             "{inside:?}: {}",
             std::fs::read_to_string(&log).unwrap()
         );
-        assert!(
-            ws_dir.join("inside.txt").exists() && ws_dir.join(".harness/tmp/t.txt").exists()
-                || ws.dir().join("tmp/t.txt").exists()
-        );
+        // The gate's temp folder was writable, and it is gone with the gate.
+        assert!(ws_dir.join("inside.txt").exists() && ws_dir.join("copied.txt").exists());
+        assert!(!ws_dir.join(".harness/tmp/t.txt").exists());
         let bad = run(&format!("echo x > {}/evil.txt", outside.display()));
         assert_ne!(bad, CheckResult::Exit(0));
         assert!(!outside.join("evil.txt").exists());

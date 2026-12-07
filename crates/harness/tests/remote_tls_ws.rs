@@ -40,6 +40,7 @@ fn serve(t: &T, listen: &str) -> Server {
     let mut child = t
         .cmd(&t.ws(), &["serve", "--listen", listen])
         .env("HARNESS_STATE_DIR", t.p("sstate"))
+        .env("HARNESS_LINK_DIR", t.p("slinks"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -90,6 +90,7 @@ impl Env {
             .env("HARNESS_CLAUDE_BIN", self.path("fake"))
             .env("HARNESS_TEST_DIR", self.path("t"))
             .env("HARNESS_STATE_DIR", self.path("state"))
+            .env("HARNESS_LINK_DIR", self.path("links"))
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env("HARNESS_CLAUDE_VERSIONS", self.path("versions"))
             .env(

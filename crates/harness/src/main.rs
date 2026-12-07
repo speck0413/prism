@@ -45,6 +45,15 @@ enum Command {
     },
     /// Show the workspace, the Claude call and what it would load
     Doctor,
+    /// Remove temp files that a stopped harness left behind (only what the harness made)
+    Clean {
+        /// Only list what would be removed
+        #[arg(long)]
+        dry_run: bool,
+        /// Also clean the other workspaces you have opened on this machine
+        #[arg(long)]
+        all_workspaces: bool,
+    },
     /// Print what a role may run without asking: its tools and allow and deny rules (calls nothing)
     Tools {
         /// An agent file's name, e.g. run; leave out for a call without a role
@@ -444,6 +453,10 @@ fn main() -> Result<()> {
             unfrozen,
         }) => runcmd::run(&request, model, blind, cont, unfrozen),
         Some(Command::Doctor) => commands::doctor(),
+        Some(Command::Clean {
+            dry_run,
+            all_workspaces,
+        }) => commands::clean(dry_run, all_workspaces),
         Some(Command::Tools { role }) => commands::tools(role.as_deref()),
         Some(Command::Ask {
             prompt,
