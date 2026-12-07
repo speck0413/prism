@@ -7,57 +7,68 @@ Quick start for the `topics` branch (the whole app: main plus topics).
 git fetch && git checkout topics
 cargo build --release            # needs Rust (rustup.rs); builds harness and harness-gui
 cd /path/to/your/project
-/full/path/to/target/release/harness init        # writes .harness/ (settings, prompts, agents)
-/full/path/to/target/release/harness doctor      # shows the workspace, the Claude call, the sandbox
+/full/path/to/target/release/harness init        # writes .harness/ and says which check it found
+/full/path/to/target/release/harness doctor      # the CLI version of Settings > Check setup
 ```
-`harness` alone opens the terminal app (topics included); `harness-gui` is the desktop window;
+`harness` alone opens the terminal app; `harness-gui` is the desktop window;
 `packaging/macos/build-app.sh` makes Harness.app (unsigned: right-click, Open).
-Claude Code (`claude`) must be installed and signed in.
+Claude Code (`claude`) must be installed and signed in. In the window, Settings > **Check setup**
+says what works and offers one button per problem (install, sign in, set up the folder, sandbox,
+set a check).
 
-## Chat with topics
-Topics work in the terminal app (`harness`), the desktop window (`harness-gui`) and `harness chat`.
-- On by default. Turn off: `.harness/harness.toml`, `[topics]`, `enabled = false`.
-- Type normally. When a message starts a different subject and the chat is big, one line shows the
-  cost and asks: Enter = carry on, `n` = new topic, `p` = bring topics of other chats. When a
-  message belongs to an earlier topic: Enter = go there, `c` = carry on here. The desktop window
-  shows the same as buttons. The weak spot of every detector is a return to an old topic: use the
-  one-key override.
-- Choosing the topic: the terminal app shows `Topic: Auto (X)` on the message line, Ctrl+O cycles
-  Auto and the topics, `/topic` lists them with briefs; the window has a Topic dropdown above the
-  message box. Auto lets the router decide.
-- Also in all three: `/topics` (with briefs), `/topic`, `/back`, `/new-topic`, `/import-topic`.
-- The classifier: deterministic rules, plus one cheap Haiku call (about $0.0002) only when the
-  rules are unsure and the chat is big; no Claude login or offline means rules only. `judge = "off"`
-  under `[topics]` turns the call off.
-- Each topic is a plain file under `.harness/chats/<chat>/topics/`; in `harness chat` (which has
-  tools) the agent greps them when you say `@...` or "we discussed ...". The window and the
-  terminal app run plain turns with no tools (`[modes] ask_tools = []`), so there the agent says it
-  cannot see that topic from here (see Known limits). A new chat knows nothing of other chats: their
-  folders are hidden from the agent by the sandbox until you `/import-topic` (then only that topic's file).
+## Chat
+- Plain chat turns have read-only tools (Read, Grep, Glob): the agent can look through the project
+  and this chat's topics, never edit or run anything. A folder set up before this change keeps
+  `ask_tools = []` in `.harness/harness.toml`; set `ask_tools = ["Read", "Grep", "Glob"]` there.
+- Type `/` for the command popup: commands are grouped (`/topic:new`, `/memory:add`,
+  `/run:start`, `/model:auto`, ...), filtered as you type; Up/Down choose, Tab or Enter completes.
+  Old names (`/new-topic`, `/remember`) still work and say their new name. `/help` lists them.
+
+## Topics
+Topics work in the window, the terminal app and `harness chat`. On by default; off:
+`[topics] enabled = false`.
+- When a message looks like a different subject (or like an earlier topic), a small card shows
+  under the conversation with your message and numbered choices: 1 Keep it in "<this topic>",
+  2 Move it to "<the topic it matched>" (when one matched), 3 Start a new topic (name prefilled,
+  editable) with a "Bring along" checklist of this chat's topics, 4 Other topic (any topic).
+  Numbers or arrows choose, Space ticks, Enter goes on, Esc keeps it here; mouse works in the window.
+  The keys are the card's only while the message box is empty: just typing a new message keeps the
+  waiting one in the current topic. The cost difference is a small hint.
+  Clip: harness-demo/topic-card.mp4.
+- `@...`, "we discussed ..." and "we talked about ..." find earlier topics: the agent searches the
+  topic files (`.harness/chats/<chat>/topics/`). Other chats stay hidden by the sandbox until you
+  `/topic:import` (or `[topics] search = "all"`).
+- Choosing the topic: the window's Topic dropdown, the terminal app's Ctrl+O; `/topic:list`,
+  `/topic:pick`, `/topic:new`, `/topic:back`, `/topic:import`.
+- The classifier: rules, plus one cheap Haiku call (about $0.0002) only when the rules are unsure
+  and the chat is big; `[topics] judge = "off"` turns it off.
+
+## Runs
+- Window: Runs > "Start a run": what it should do, an optional check command, Enter. A yellow line
+  shows its progress; then Done or Needs you, with the cost. Terminal app: `n` on Runs (Tab to the
+  check). Also `/run:start <words>` in chat, or `harness run "<words>"`.
+- The check: `harness init` finds it from the files (Playwright -> e2e test; `cargo test`,
+  `npm test`, `pytest`, `go test`, `make test|check|sim`) and saves it as `[check] cmd` and `kind`.
+  A `run` check is run once at the end; an `e2e` one asks for an end-to-end test. Nothing found:
+  set one in Check setup. One request may say otherwise: `/test:none`, `/test:e2e`, `/test:write`
+  or `/test:run "<cmd>"` in front of the words.
+- A run that stops for you shows a red Needs you card on Runs (and on the Dashboard card): one
+  button per option (add a fact, size up, split, stop); the terminal app takes f / u / s / x.
 
 ## Other things worth trying
 - Backends: `backend = "pi"` or a `[models.<name>]` entry with `base_url` for a local model such as
-  Qwen (see docs/DESIGN.md, "Named models and mixed backends"); Claude Code against a compatible
-  server with `backend = "claude"` plus `base_url`.
-- Runs: `harness run "your words"`. A failed check steps up a size by itself; `[escalate] auto =
-  false` stops after two failures and shows options instead.
-- Safety: the sandbox (`sandbox-exec` on macOS) wraps commands; `harness doctor` says whether it
-  can start. `harness clean` removes temp files a stopped run left; `harness doctor` warns about big
-  temp folders.
+  Qwen (see docs/DESIGN.md, "Named models and mixed backends").
+- Safety: the sandbox (`sandbox-exec` on macOS) wraps commands; Check setup says whether it can
+  start. `harness clean` removes temp files a stopped run left.
 
 ## Known limits
-- `@...` / "we discussed" search of earlier topics works only where the chat agent can read files
-  (`harness chat`, or `ask_tools = ["Read"]`). With the default `ask_tools = []` the window and the
-  terminal app say the topic cannot be seen from here; read tools on by default vs removing `@`
-  search is the owner's open decision.
-- A stopped run (needs you) is answered on Runs: the window has a button per option (a field for a
-  fact or a smaller step), the terminal app takes f / u / s / x (Enter = suggested). Starting a run
-  is still `harness run` in a terminal.
-- In the terminal app a topic offer's `n` / `p` / `c` is typed, then Enter (a bare key is not taken
-  yet; left as is until topics pass their benchmark).
-- With no desktop folder dialog (no xdg portal) "Open folder…" asks for the path in a box;
-  "Type a folder path…" in the Open folder menu does the same.
-- Importing the last check's output is not built; topics hold your messages, replies and files.
-- Not benchmarked: whether topics beat one long thread is untested; do not merge on feel.
+- Built and tested on Linux, and on Windows for the unit and CLI tests; macOS paths and the
+  `sandbox-exec` sandbox are untried here.
+- Not benchmarked: whether topics beat one long thread. The topic-surgery commands (rename, move,
+  split, merge, remove) were removed and answer with one line.
 - The wall between chats needs `[sandbox] enabled = true`; with it off only the Read tool is stopped.
-- Built and tested on Linux; macOS paths and the sandbox are untried here.
+- With no desktop folder dialog (no xdg portal), "Open folder…" asks for the path in a box;
+  "Type a folder path…" in the Open folder menu does the same. On Linux with no session bus at all
+  the folder dialog can hang: use "Type a folder path…".
+- Old slash names are aliases for now and will be removed later.
+- The phone (narrow) layout was removed: the window is for desktops.
