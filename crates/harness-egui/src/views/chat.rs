@@ -100,6 +100,9 @@ pub struct ChatState {
     pub(crate) topics: Option<harness_core::topics::Topics>,
     /// What the agent said and the files it touched in the running turn (for the topic file).
     turn_text: String,
+    /// The answer so far while it is written (C-13): shown under the conversation, replaced by
+    /// the whole answer when it comes.
+    partial: String,
     turn_files: Vec<String>,
     /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
     turn_asked: u64,
@@ -416,7 +419,9 @@ impl App {
                 }
                 c.busy = true;
             }
+            Event::TextDelta { text } => c.partial.push_str(&text),
             Event::Text { text } => {
+                c.partial.clear();
                 c.turn_text.push_str(&text);
                 c.turn_text.push('\n');
                 c.items.push(Item::Assistant {
@@ -469,6 +474,7 @@ impl App {
             }
             Event::Done(d) => {
                 c.busy = false;
+                c.partial.clear();
                 // A tool call still open when the turn ends is finished.
                 for it in &mut c.items {
                     if let Item::Tool { result, .. } = it {
@@ -563,6 +569,7 @@ impl App {
             }
             Event::Error { message } => {
                 c.busy = false;
+                c.partial.clear();
                 c.notice(
                     "Something went wrong while talking to Claude. It may help to try again.",
                     true,
@@ -1203,6 +1210,13 @@ impl App {
                                     ui.close();
                                 }
                             });
+                        }
+                        if !self.chat.partial.is_empty() {
+                            let item = Item::Assistant {
+                                text: self.chat.partial.clone(),
+                                when: clock(),
+                            };
+                            chat_item(ui, &item, &t, &self.chat.open_tools, &mut link);
                         }
                         if let Some((mine, text)) = select_from {
                             self.select_from(mine, &text);
@@ -2731,6 +2745,8 @@ fn open(
     let setup = Setup::load(ws)?;
     let backend = setup.backend(None)?;
     let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    // The answer shows while it is written.
+    req.spec.meta.partial_text = true;
     // The wall between chats: other chats' topic folders are hidden from the agent.
     for p in hide {
         let rel = p.strip_prefix(&ws.root).unwrap_or(p).display().to_string();

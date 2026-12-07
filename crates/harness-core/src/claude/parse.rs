@@ -21,8 +21,21 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         Some("user") => tool_results(&v),
         Some("rate_limit_event") => vec![rate_limit(&v)],
         Some("result") => result(&v),
+        Some("stream_event") => text_delta(&v).into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// A piece of the answer's text (`--include-partial-messages`); other stream events are not used.
+fn text_delta(v: &Value) -> Option<Event> {
+    let e = &v["event"];
+    if e["type"] != "content_block_delta" || e["delta"]["type"] != "text_delta" {
+        return None;
+    }
+    let text = e["delta"]["text"].as_str()?;
+    (!text.is_empty()).then(|| Event::TextDelta {
+        text: text.to_string(),
+    })
 }
 
 /// The result of a call: Claude's own spend or turn limit also raises a guard event first.
@@ -332,6 +345,10 @@ mod tests {
     fn garbage_and_unknown_lines_are_ignored() {
         assert!(parse_line("not json").is_empty());
         assert!(parse_line(r#"{"type":"stream_event"}"#).is_empty());
+        let start = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0}}"#;
+        assert!(parse_line(start).is_empty());
+        let piece = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hal"}}}"#;
+        assert_eq!(parse_line(piece), [Event::TextDelta { text: "Hal".into() }]);
         assert!(parse_line(r#"{"type":"system","subtype":"other"}"#).is_empty());
     }
 

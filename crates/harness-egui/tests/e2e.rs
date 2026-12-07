@@ -48,6 +48,40 @@ fn stop_asks_before_it_interrupts() {
 }
 
 #[test]
+fn a_long_answer_shows_its_text_while_it_is_written() {
+    // Found by the demo video: only "Working" and the time showed until the answer was done.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "stream");
+    wait_until(&mut h, "the piece so far", |h| {
+        h.query_by_label_contains("Half an answer").is_some()
+    });
+    assert!(h.state().chat_busy());
+    assert!(env
+        .t("argv.live.1")
+        .contains("--include-partial-messages\0"));
+    shot(&mut h, "22b-chat-streaming");
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    wait_until(&mut h, "the whole answer", |h| {
+        h.query_by_label_contains("Half an answer, and the rest.")
+            .is_some()
+            && !h.state().chat_busy()
+    });
+    // The piece is gone: the answer shows once.
+    assert_eq!(h.query_all_by_label_contains("Half an answer").count(), 1);
+    // And the transcript keeps the whole answer, not its pieces.
+    let dir = env.ws_root().join(".harness/runs/transcripts");
+    let all: String = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        all.contains("and the rest") && !all.contains("stream_event"),
+        "{all}"
+    );
+}
+
+#[test]
 fn the_context_panel_shows_the_session_numbers() {
     let env = Env::new();
     let mut h = open_main(&env);
@@ -138,11 +172,16 @@ fn a_chat_answer_on_runs_names_its_topic() {
     let mut h = open_main(&env);
     send_msg(&mut h, "plan the shed roof");
     wait_until(&mut h, "answered", |h| {
-        h.query_by_label_contains("echo plan the shed roof").is_some() && !h.state().chat_busy()
+        h.query_by_label_contains("echo plan the shed roof")
+            .is_some()
+            && !h.state().chat_busy()
     });
     click(&mut h, "Runs");
     wait_until(&mut h, "the row", |h| has(h, "Chat answer"));
-    assert!(has(&h, "plan the shed roof"), "the topic's name as the task");
+    assert!(
+        has(&h, "plan the shed roof"),
+        "the topic's name as the task"
+    );
     assert!(!has(&h, "–"));
     shot(&mut h, "60b-runs-chat-row");
 }
@@ -1005,7 +1044,8 @@ fn sidebar_edits_say_what_they_did_in_plain_words() {
     h.key_press(egui::Key::Enter);
     h.run_ok();
     wait_until(&mut h, "made", |h| {
-        h.query_by_label_contains("New topic \"Wall mount\".").is_some()
+        h.query_by_label_contains("New topic \"Wall mount\".")
+            .is_some()
     });
     assert!(h.query_by_label_contains("Renamed to").is_none());
     let idx = index_of(&env, &chat);

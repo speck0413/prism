@@ -76,6 +76,11 @@ pub enum Event {
     Text {
         text: String,
     },
+    /// A piece of the answer while it is written, before its `Text` (only when the caller asked
+    /// for them with `Meta::partial_text`; the `Text` that follows carries the whole of it).
+    TextDelta {
+        text: String,
+    },
     ToolUse {
         id: String,
         name: String,

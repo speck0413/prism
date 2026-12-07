@@ -59,7 +59,13 @@ while IFS= read -r line; do
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
     inited=1
   fi
-  if [ "$text" = slow ]; then
+  if [ "$text" = stream ]; then
+    # A piece of the answer first (asked for with --include-partial-messages), the rest once
+    # the test has looked (it creates "$D/go-on").
+    echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Half an answer"}}}'
+    while [ ! -f "$D/go-on" ]; do sleep 0.05; done
+    reply="Half an answer, and the rest."
+  elif [ "$text" = slow ]; then
     echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":2000,"output_tokens":5}}}'
     echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"file-a file-b"}]}}'
     if IFS= read -r -t 20 more; then

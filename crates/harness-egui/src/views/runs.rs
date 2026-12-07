@@ -154,7 +154,11 @@ impl App {
                     .flat_map(|i| {
                         let name = i.name();
                         i.threads.into_iter().map(move |t| {
-                            let label = if t.label.is_empty() { name.clone() } else { t.label };
+                            let label = if t.label.is_empty() {
+                                name.clone()
+                            } else {
+                                t.label
+                            };
                             (t.session, label)
                         })
                     })

@@ -53,6 +53,7 @@ fallback (mid-turn messages become the next turn).
 ```json
 {"type":"init","session_id":"s1","model":"m","tools":["Read"],"mcp_servers":[]}
 {"type":"text","text":"hello"}
+{"type":"text_delta","text":"hel"}
 {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.txt"}}
 {"type":"usage","input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0}
 {"type":"tool_result","id":"t1","is_error":false,"preview":"first 400 chars"}
@@ -64,7 +65,8 @@ fallback (mid-turn messages become the next turn).
 {"type":"guard_tripped","rule":"max_budget_usd_per_call","message":"..."}
 {"type":"error","message":"something failed"}
 ```
-A turn ends with exactly one `done` (or an `error`).
+A turn ends with exactly one `done` (or an `error`). `text_delta` pieces come before their `text`
+only when the caller sets `Meta::partial_text` (the desktop window's chat does).
 
 ## jsonl-adapter (reserved, not implemented yet)
 `kind = "jsonl-adapter"` resolves but every call fails with "not implemented yet". The planned

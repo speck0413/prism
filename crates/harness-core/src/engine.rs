@@ -103,6 +103,8 @@ pub struct Meta {
     pub own_tools: bool,
     /// Where the call's compaction setting came from (`Effective::source`).
     pub compaction_source: Option<String>,
+    /// A live session sends the answer's text as it is written (`Event::TextDelta`).
+    pub partial_text: bool,
 }
 
 /// What a model costs, US dollars per million input and output tokens.
@@ -747,7 +749,14 @@ impl Recorder {
                 _ => {}
             }
         }
-        self.write_line(line)?;
+        // The pieces of an answer (`--include-partial-messages`) stay out of the transcript:
+        // the whole answer follows.
+        let piece = line.contains("\"stream_event\"")
+            && serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|v| v["type"] == "stream_event");
+        if !piece {
+            self.write_line(line)?;
+        }
         match done {
             Some(d) if self.one_shot => {
                 self.hold(d);

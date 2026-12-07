@@ -407,6 +407,9 @@ fn argv_with(
     a.extend([s("--output-format"), s("stream-json")]);
     if live {
         a.extend([s("--input-format"), s("stream-json")]);
+        if spec.meta.partial_text {
+            a.push(s("--include-partial-messages"));
+        }
     }
     a.extend([s("--verbose"), s("--model"), spec.model.clone()]);
     match &spec.meta.append_system {
@@ -808,6 +811,12 @@ mod tests {
             ]
         );
         assert!(!argv.contains(&"hi".to_string()));
+        assert!(!argv.contains(&"--include-partial-messages".to_string()));
+        // The window asks for the answer's pieces as they are written; a one-shot call can't.
+        let mut s = spec();
+        s.meta.partial_text = true;
+        assert!(super::argv(&s, true).contains(&"--include-partial-messages".to_string()));
+        assert!(!super::argv(&s, false).contains(&"--include-partial-messages".to_string()));
     }
 
     #[test]

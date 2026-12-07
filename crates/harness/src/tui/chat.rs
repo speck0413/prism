@@ -475,6 +475,8 @@ impl App {
         }
         self.chat.last_event = Some(std::time::Instant::now());
         match event {
+            // The TUI does not ask for the pieces of an answer; the whole answer follows.
+            Event::TextDelta { .. } => {}
             Event::Init { session_id, .. } => {
                 self.chat.sid = session_id;
                 if !self.api.is_remote() {
