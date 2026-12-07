@@ -1120,6 +1120,7 @@ impl App {
     // ---- drawing ----
 
     pub(crate) fn chat_view(&mut self, ui: &mut Ui) {
+        let who = self.answering();
         self.ensure_chat();
         if self.chat.select.is_some()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1163,7 +1164,7 @@ impl App {
                             empty_state(
                                 ui,
                                 Icon::Chat,
-                                "Ask Claude about this project",
+                                &format!("Ask {who} about this project"),
                                 "Type below and press Enter.",
                                 None,
                             );
@@ -1179,7 +1180,7 @@ impl App {
                         for (n, item) in self.chat.items.iter().enumerate() {
                             let top = ui.cursor().min.y;
                             if let Some(id) =
-                                chat_item(ui, item, &t, &self.chat.open_tools, &mut link)
+                                chat_item(ui, item, &t, &self.chat.open_tools, &mut link, &who)
                             {
                                 toggle = Some(id);
                             }
@@ -1211,7 +1212,7 @@ impl App {
                                 text: self.chat.partial.clone(),
                                 when: clock(),
                             };
-                            chat_item(ui, &item, &t, &self.chat.open_tools, &mut link);
+                            chat_item(ui, &item, &t, &self.chat.open_tools, &mut link, &who);
                         }
                         if let Some((mine, text)) = select_from {
                             self.select_from(mine, &text);
@@ -1260,6 +1261,7 @@ impl App {
 
     /// The topic's messages with a checkbox each (Shift+click ticks a range).
     fn select_view(&mut self, ui: &mut Ui, t: &Tokens) {
+        let who = self.answering();
         use prism_core::topic_edit::Block;
         let Some(blocks) = self.chat.topics.as_ref().map(|tp| tp.blocks()) else {
             return;
@@ -1301,14 +1303,14 @@ impl App {
                                         queued: false,
                                         when: String::new(),
                                     };
-                                    chat_item(ui, &item, t, &none, &mut link);
+                                    chat_item(ui, &item, t, &none, &mut link, &who);
                                 }
                                 if !answer.is_empty() {
                                     let item = Item::Assistant {
                                         text: answer,
                                         when: String::new(),
                                     };
-                                    chat_item(ui, &item, t, &none, &mut link);
+                                    chat_item(ui, &item, t, &none, &mut link, &who);
                                 }
                             });
                         });
@@ -1322,6 +1324,7 @@ impl App {
                         t,
                         &none,
                         &mut link,
+                        &who,
                     );
                 }
             }
@@ -1889,6 +1892,7 @@ impl App {
     }
 
     fn chat_input(&mut self, ui: &mut Ui) {
+        let who = self.answering();
         let t = *theme::current(ui.ctx());
         self.topic_card(ui);
         if self.chat.select.is_some() {
@@ -1928,7 +1932,7 @@ impl App {
                         .id(id)
                         // While the command popup is open, Tab completes instead of moving on.
                         .lock_focus(popup)
-                        .hint_text("Ask something, or type / for commands")
+                        .hint_text(format!("Ask {who}, or type / for commands"))
                         .font(theme::input())
                         .margin(egui::Margin {
                             left: 8,
@@ -2014,14 +2018,14 @@ impl App {
                 t.text_disabled
             },
         );
-        let name = if stop { "Stop Claude" } else { "Send" };
+        let name = if stop { format!("Stop {who}") } else { "Send".to_string() };
         br.widget_info(move || {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name)
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name.clone())
         });
         let br = br.on_hover_text(if stop {
-            "Stop Claude…"
+            format!("Stop {who}…")
         } else {
-            "Send (Enter)"
+            "Send (Enter)".to_string()
         });
         if br.clicked() {
             if stop {
@@ -2038,12 +2042,12 @@ impl App {
             if quiet >= QUIET_SECS {
                 help(
                     ui,
-                    &format!("Nothing back for {quiet} seconds. Claude may still be thinking; Stop ends this answer."),
+                    &format!("Nothing back for {quiet} seconds. {who} may still be thinking; Stop ends this answer."),
                 );
             } else {
                 help(
                     ui,
-                    "Claude is working. What you send is read at the next step.",
+                    &format!("{who} is working. What you send is read at the next step."),
                 );
             }
             ui.ctx()
@@ -2440,6 +2444,7 @@ fn chat_item(
     t: &Tokens,
     open: &HashSet<String>,
     link: &mut Option<String>,
+    who: &str,
 ) -> Option<String> {
     match item {
         Item::User { text, queued, when } => {
@@ -2497,7 +2502,7 @@ fn chat_item(
                 ui.add_space(8.0);
                 icons::icon_colored(ui, Icon::Robot, 14.0, t.text_secondary);
                 ui.label(
-                    RichText::new("Claude")
+                    RichText::new(who)
                         .size(12.0)
                         .family(crate::fonts::semibold())
                         .color(t.text_secondary),

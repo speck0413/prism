@@ -331,7 +331,9 @@ impl App {
         if matches!(self.sign_in, SignIn::Done) {
             return Stage::SignIn;
         }
-        let signed_in = matches!(self.auth, Some(auth::Status::SignedIn));
+        // Another backend (a local model) has nothing to sign in to.
+        let signed_in =
+            matches!(self.auth, Some(auth::Status::SignedIn)) || !self.claude_active();
         if self.auth.is_none() {
             return Stage::Checking;
         }
@@ -1060,6 +1062,26 @@ impl App {
     }
     pub(crate) fn skip_sign_in_flag(&mut self) {
         self.skipped_sign_in = true;
+    }
+
+    /// Who answers the chat, for labels: the model of your own, another backend, or Claude.
+    pub(crate) fn answering(&self) -> String {
+        self.setup
+            .data
+            .as_ref()
+            .map(|d| d.answering.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Claude".to_string())
+    }
+
+    /// The active backend is Claude, so Claude's sign-in matters (true until Settings are read).
+    pub(crate) fn claude_active(&self) -> bool {
+        !self.setup.data.as_ref().is_some_and(|d| d.other_backend)
+    }
+
+    /// Claude is the active backend and it is signed out.
+    pub(crate) fn claude_signed_out(&self) -> bool {
+        self.claude_active() && self.signed_in() == Some(false)
     }
 
     /// Whether Claude is signed in, once that is known.

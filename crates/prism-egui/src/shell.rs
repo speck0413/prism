@@ -524,7 +524,8 @@ impl App {
     /// The status row: Needs you (red, the reason and its one action), Working (yellow, Stop), or
     /// Idle (grey). The money shows only while a turn runs.
     fn status_header(&mut self, ui: &mut Ui, t: &Tokens) {
-        let signed_out = self.signed_in() == Some(false);
+        let signed_out = self.claude_signed_out();
+        let who = self.answering();
         let waiting_run = self.runs.pending.is_some();
         let busy = self.chat.is_busy();
         let run_busy = self.runs.started.is_some() || self.runs.answering;
@@ -533,26 +534,26 @@ impl App {
                 t.error,
                 Icon::Person,
                 "Needs you",
-                "Claude needs you to sign in",
+                "Claude needs you to sign in".to_string(),
             )
         } else if waiting_run {
             (
                 t.error,
                 Icon::Person,
                 "Needs you",
-                "A run stopped and waits for your choice",
+                "A run stopped and waits for your choice".to_string(),
             )
         } else if busy {
             (
                 t.running,
                 Icon::Running,
                 "Working",
-                "Claude is answering your message",
+                format!("{who} is answering your message"),
             )
         } else if run_busy {
-            (t.running, Icon::Running, "Working", "A run is working")
+            (t.running, Icon::Running, "Working", "A run is working".to_string())
         } else {
-            (t.waiting, Icon::Idle, "Idle", "")
+            (t.waiting, Icon::Idle, "Idle", String::new())
         };
         let mut sign_in = false;
         let mut choose = false;

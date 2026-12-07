@@ -123,7 +123,7 @@ impl App {
             self.dash.inflight = true;
             let (registry, signed_in, bus) = (
                 self.cfg.registry.clone(),
-                self.signed_in(),
+                self.signed_in().filter(|_| self.claude_active()),
                 self.bus.clone(),
             );
             // The open remote workspace answers over its own connection; while that is down its

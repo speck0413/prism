@@ -64,6 +64,11 @@ pub struct Settings {
     pub config: Value,
     pub show_models: bool,
     pub model: String,
+    /// Who answers a chat (the name for people), and whether that is Claude. Empty from an old host.
+    #[serde(default)]
+    pub answering: String,
+    #[serde(default)]
+    pub other_backend: bool,
     pub mcp: Vec<Named>,
     pub agents: Vec<AgentRow>,
     pub skills: Vec<Named>,
@@ -122,10 +127,13 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
         .ok()
         .and_then(|v| serde_json::to_value(v).ok())
         .unwrap_or(Value::Null);
+    let answering = crate::words::answering(&config);
     let mut s = Settings {
         config: structured,
         show_models: config.show_models(),
         model: config.model.clone(),
+        answering: answering.0,
+        other_backend: !answering.1,
         safety: Safety::of(&config),
         ..Settings::default()
     };

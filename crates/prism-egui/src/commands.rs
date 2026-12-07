@@ -74,7 +74,7 @@ pub(crate) fn shortcut(cmd: Cmd) -> Option<&'static str> {
 impl App {
     /// What needs the person: a missing sign-in, a run that waits for a choice (N-01).
     pub(crate) fn needs_you_count(&self) -> usize {
-        usize::from(self.signed_in() == Some(false)) + usize::from(self.runs.pending.is_some())
+        usize::from(self.claude_signed_out()) + usize::from(self.runs.pending.is_some())
     }
 
     fn folder_ready(&self) -> bool {
@@ -136,7 +136,7 @@ impl App {
             .collect();
         out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::Keyboard));
         out.push(spec(Cmd::Connect, "Connect to a computer…", Icon::Cloud));
-        if self.signed_in() == Some(false) {
+        if self.claude_signed_out() {
             out.push(spec(Cmd::SignIn, "Sign in", Icon::Person));
         }
         if self.ws.is_some() {
