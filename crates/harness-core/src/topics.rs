@@ -702,9 +702,9 @@ pub struct Topics {
     pinned: Option<String>,
     detector: Box<dyn Detector>,
     judge: Option<Box<dyn Judge>>,
-    /// The chat's agent has a tool that reads files; without one it is told the topics exist but
-    /// cannot be opened (B-03: told to grep, a tool-less agent wrote tool calls as text).
-    can_read: bool,
+    /// The access line each thread's session last got: a changed one rides again, so the agent
+    /// always knows the topics it may search ("we talked about ..." needs no `@`).
+    told: std::collections::BTreeMap<String, String>,
 }
 
 fn k(tokens: u64) -> String {
@@ -754,16 +754,8 @@ impl Topics {
                 idle_secs: cfg.idle_secs,
             }),
             judge,
-            can_read: true,
+            told: Default::default(),
         })
-    }
-
-    /// Whether the chat's agent can read files (`tools` of its call: Read, Grep or Bash).
-    pub fn with_tools(mut self, tools: &[String]) -> Self {
-        self.can_read = tools
-            .iter()
-            .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Bash"));
-        self
     }
 
     /// Replace the detector (a classifier chosen by the benchmark).
@@ -951,15 +943,11 @@ impl Topics {
         if known.is_empty() {
             return String::new();
         }
-        if !self.can_read {
-            let labels: Vec<&str> = known.iter().map(|(l, _)| l.as_str()).collect();
-            return templates::text(
-                Some(&self.ws),
-                "topic-access-closed",
-                &[("topics", &labels.join("; "))],
-            );
-        }
-        let list: Vec<String> = known.iter().map(|(l, p)| format!("{l} = {p}")).collect();
+        // Full paths: Claude Code's Read takes absolute paths only.
+        let list: Vec<String> = known
+            .iter()
+            .map(|(l, p)| format!("{l} = {}", self.ws.root.join(p).display()))
+            .collect();
         templates::text(
             Some(&self.ws),
             "topic-access",
@@ -967,19 +955,17 @@ impl Topics {
         )
     }
 
-    /// `text` with the access line in front when it is a thread's first message or names an `@`.
-    fn with_access(&self, text: &str, first_of_thread: bool) -> String {
-        let at = has_at_ref(text);
-        let line = if first_of_thread || at {
-            self.access_line()
-        } else {
-            String::new()
-        };
-        if line.is_empty() {
-            text.to_string()
-        } else {
-            format!("{line}\n\n{text}")
+    /// `text` with the access line in front when it is a thread's first message, names an `@`, or
+    /// the known topics changed since the thread's session was last told.
+    fn with_access(&mut self, text: &str, first_of_thread: bool) -> String {
+        let line = self.access_line();
+        let cur = self.index.current.clone();
+        let changed = self.told.get(&cur) != Some(&line);
+        if line.is_empty() || !(first_of_thread || has_at_ref(text) || changed) {
+            return text.to_string();
         }
+        self.told.insert(cur, line.clone());
+        format!("{line}\n\n{text}")
     }
 
     /// A message the user typed (not a command).
@@ -2063,32 +2049,25 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_without_a_reading_tool_is_not_told_to_grep() {
-        // B-03: told to grep with no tool, the agent wrote tool calls as text.
+    fn the_agent_is_told_the_topics_by_full_path_again_when_they_change() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
-        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None)
-            .unwrap()
-            .with_tools(&[]);
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
         t.message("which audio mixer should I buy", 10);
         t.turn_done("s1", 500, &[], "The MG10.", 11);
         t.command("/new-topic soup");
-        let send = t.message("@we discussed the mixer?", 12).send.unwrap();
-        assert!(send.contains("which audio mixer should I buy"), "{send}");
-        assert!(send.contains("cannot open it"), "{send}");
-        assert!(
-            !send.contains("grep") && !send.contains(".harness/chats"),
-            "{send}"
-        );
-        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None)
-            .unwrap()
-            .with_tools(&["Read".to_string()]);
-        t.message("x", 13);
-        t.index.threads[0].messages.push("seen".into());
-        t.command("/new-topic y");
-        let send = t.message("@we discussed x?", 14).send.unwrap();
-        assert!(send.contains("search them with grep"), "{send}");
+        let first = t.message("tomato soup", 12).send.unwrap();
+        let file = tmp.path().join(topic_file_rel(&t.index.chat, "t1"));
+        assert!(first.contains(&file.display().to_string()), "{first}");
+        assert!(first.contains("search them with grep"), "{first}");
+        t.turn_done("s2", 500, &[], "ok", 13);
+        // Nothing new: the session has the line already.
+        assert_eq!(t.message("more salt?", 14).send.unwrap(), "more salt?");
+        t.turn_done("s2", 500, &[], "ok", 15);
+        // "we talked about" needs no @: the line is in the session; an @ brings it again.
+        let at = t.message("@mixer what did we say?", 16).send.unwrap();
+        assert!(at.contains("which audio mixer"), "{at}");
     }
 
     #[test]

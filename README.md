@@ -26,7 +26,7 @@ probe reports when an update changes the per-call input, `/reload` and `chat --w
 workspace without a restart, and `harness advise` recommends changes from the recorded runs. See
 `docs/DESIGN.md` (Models, Claude CLI pinning, Reload, Advisor).
 
-Chat turns are plain questions by default (no tools, no subagents, the project rules left in the manifest);
+Chat turns are plain questions by default (read-only tools Read, Grep and Glob; no subagents, the project rules left in the manifest);
 `/web QUESTION` runs a research turn with Claude Code's `WebSearch` and `WebFetch` plus `Read` (and the servers
 in `[modes] research_mcp`, for that turn only), with web content treated as data. `model = "auto"` means
 the small model of `[route]`. A change of profile between messages restarts the live session with `--resume`

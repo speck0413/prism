@@ -769,12 +769,15 @@ the user refers to something not in this conversation. The line rides with a thr
 message, with a message that has an `@word` (such a message never triggers routing: it stays put
 and the agent searches), and with the next message after an import. The harness does not parse
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
-pasting a log cost 4-7 times its path.) A chat whose plain turns have no reading tool (the default
-`[modes] ask_tools = []`, in the window and the terminal app) gets `prompts/topic-access-closed.md`
-instead: the topics' labels and that they cannot be opened from here. Told to grep with no tool,
-Haiku wrote tool calls as text (`<invoke name="Read">`, fenced `grep` commands) in 5 of 5 live tries;
-with the closed line it answered in one sentence in 4 of 4. Whether plain turns get a reading tool
-by default, or `@` search goes, is open (owner's call).
+pasting a log cost 4-7 times its path.) Plain chat turns have the read-only tools by default (`[modes] ask_tools = ["Read", "Grep",
+"Glob"]`, owner's decision 2026-12-07): the agent can search the workspace and this chat's topic
+files, never edit or run anything; other chats stay hidden by the sandbox wall unless imported or
+`search = "all"`. The line gives full paths (Claude Code's Read takes absolute paths only; with
+relative ones Haiku failed to open the file) and rides again whenever the known topics changed since
+the thread's session was told, so "we talked about ..." works without an `@`. Live check (Haiku,
+2026-12-07): `@we discussed the mixer` and "we talked about a mixer earlier" both found the answer
+($0.012 each). Without tools (`ask_tools = []`) the old failure returns: told to grep, Haiku wrote
+tool calls as text.
 
 **Judge.** The classifier benchmark (topic-bench, 306 synthetic items) found rules alone at binary
 F1 0.71-0.79, a Haiku judge 0.905, and no gain from local embeddings or tiny local models, so none

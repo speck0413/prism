@@ -560,12 +560,8 @@ impl App {
         let Some(ws) = self.ws().cloned() else { return };
         if let Ok(cfg) = harness_core::config::Config::load(&ws) {
             if cfg.topics.enabled {
-                // A plain chat turn has the ask tools: without a reading tool the agent is told
-                // the earlier topics cannot be opened from here.
                 self.chat.topics =
-                    harness_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None)
-                        .ok()
-                        .map(|t| t.with_tools(&cfg.modes.ask_tools));
+                    harness_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None).ok();
             }
         }
     }

@@ -331,7 +331,7 @@ fn the_topic_selector_shows_the_topic_and_the_offer_has_buttons() {
     click(&mut h, "New topic");
     wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
     wait_until(&mut h, "reply", |h| {
-        h.query_by_label_contains("you cannot open it").is_some()
+        h.query_by_label_contains("Topics of this chat").is_some()
     });
 
     // About the first topic again: the suggestion goes back to its session.

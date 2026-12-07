@@ -157,7 +157,8 @@ fn an_ask_call_has_no_tools_no_subagents_and_does_not_inline_the_rules() {
         .unwrap();
     env.run(&setup, &req);
     let argv = env.argv(1);
-    assert_eq!(flag(&argv, "--tools"), Some(""), "{argv:?}");
+    // Read-only tools by default: the chat can search the workspace and its topics.
+    assert_eq!(flag(&argv, "--tools"), Some("Read,Grep,Glob"), "{argv:?}");
     assert!(!argv.contains(&"--agents".to_string()), "no subagents");
     assert!(!argv.contains(&"--mcp-config".to_string()), "no servers");
     let sys = flag(&argv, "--system-prompt").unwrap();
@@ -185,9 +186,10 @@ fn an_ask_call_can_be_given_read_in_the_config() {
     let env = Env::new();
     // The modes table is already in the written config; replace its value.
     let path = env.ws.config_path();
-    let text = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("ask_tools = []", "ask_tools = [\"Read\"]");
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "ask_tools = [\"Read\", \"Grep\", \"Glob\"]",
+        "ask_tools = [\"Read\"]",
+    );
     std::fs::write(&path, text).unwrap();
     let setup = Setup::load(&env.ws).unwrap();
     let (_, req) = setup

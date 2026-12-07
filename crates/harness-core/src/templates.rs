@@ -84,10 +84,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/topic-access.md"),
     ),
     (
-        "topic-access-closed",
-        include_str!("defaults/prompts/topic-access-closed.md"),
-    ),
-    (
         "topic-brief",
         include_str!("defaults/prompts/topic-brief.md"),
     ),

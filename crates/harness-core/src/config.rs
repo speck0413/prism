@@ -144,7 +144,7 @@ impl Default for RunConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ModesConfig {
-    /// Tools of an ask turn: none, or just `Read`.
+    /// Tools of an ask turn: the read-only ones (Read, Grep, Glob) by default; `[]` for none.
     pub ask_tools: Vec<String>,
     /// Tools of a research turn: Claude Code's web tools, plus `Read`.
     pub research_tools: Vec<String>,
@@ -156,7 +156,7 @@ impl Default for ModesConfig {
     fn default() -> Self {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
         Self {
-            ask_tools: Vec::new(),
+            ask_tools: strings(&["Read", "Grep", "Glob"]),
             research_tools: strings(&["WebSearch", "WebFetch", "Read"]),
             research_mcp: Vec::new(),
         }

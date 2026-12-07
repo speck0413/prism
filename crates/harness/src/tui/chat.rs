@@ -287,9 +287,7 @@ impl App {
             return;
         }
         match Topics::open(&self.ws, &cfg.topics, &cfg.backend, None) {
-            // A plain chat turn has the ask tools; without a reading tool the agent is told the
-            // earlier topics cannot be opened from here.
-            Ok(t) => self.chat.topics = Some(t.with_tools(&cfg.modes.ask_tools)),
+            Ok(t) => self.chat.topics = Some(t),
             Err(e) => self.chat_log(format!("topics are off for this chat: {e:#}")),
         }
     }

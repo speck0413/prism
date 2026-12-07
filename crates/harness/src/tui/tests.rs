@@ -61,6 +61,13 @@ case "$*" in
       else
         reply="handled slow"
       fi
+    elif printf '%s' "$text" | grep -q -e '\\n\\n@' -e '^@'; then
+      # A search of the topic files the agent was told about: a Grep call, then what it found.
+      f=$(printf '%s' "$text" | sed 's/.* = \([^);]*\.md\).*/\1/')
+      found=$(grep -i -m1 mixer "$f" | tr -d '"')
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"mixer","path":"'"$f"'"}}],"usage":{}}}'
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g1","content":"'"$found"'"}]}}'
+      reply="found: $found"
     else
       reply="echo $text"
     fi
@@ -860,13 +867,14 @@ fn a_big_chat_offers_a_new_topic_and_enter_alone_answers() {
     send(&mut t, "n");
     t.wait_frame("New topic \"which audio mixer works with surround\"");
     // A plain chat turn has no reading tool: the agent is told the topics cannot be opened.
-    t.wait_frame("you cannot open it");
+    t.wait_frame("Topics of this chat");
     send(&mut t, "I bought TV X");
     t.wait_frame("This looks like \"let us research TVs\"");
     // Enter on an empty line takes the suggestion: back to the first topic's session.
     t.key(KeyCode::Enter);
     t.wait_frame("Now on \"let us research TVs\"");
-    t.wait_frame("echo I bought TV X");
+    // The reply echoes the message after the topics line (the topics changed for this session).
+    t.wait_frame("\n  I bought TV X");
     let args = std::fs::read_to_string(t.path("t/argv.live.3")).unwrap();
     assert!(args.contains("--resume\0live-1"), "{args:?}");
     let idx = std::fs::read_dir(t.ws.dir().join("chats"))
@@ -957,4 +965,20 @@ fn filter_steps_forward_and_back_and_search_finds_the_workspace() {
     let frame = t.draw();
     assert!(frame.contains("shop-ws"), "{frame}");
     assert!(!frame.contains("No workspace matches"), "{frame}");
+}
+
+#[test]
+fn a_plain_turn_can_search_the_topics_of_this_chat() {
+    // B-03, owner's decision: read-only tools are on in chat, so `@...` finds an earlier topic.
+    let mut t = T::new();
+    send(&mut t, "which audio mixer for a studio");
+    t.wait_frame("echo which audio mixer for a studio");
+    send(&mut t, "/new-topic soup");
+    t.wait_frame("New topic");
+    send(&mut t, "tomato soup");
+    t.wait_frame("echo");
+    send(&mut t, "@we discussed the mixer, what was it?");
+    t.wait_frame("found: # which audio mixer for a studio");
+    let args = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
+    assert!(args.contains("--tools\0Read,Grep,Glob\0"), "{args:?}");
 }

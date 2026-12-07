@@ -4710,7 +4710,8 @@ fn topics_p_brings_topics_of_other_chats_as_access_not_text() {
     // The agent is told the names and the files of this chat's topics and the imported one.
     assert!(sent.contains(&format!("{id}/topics/t1.md")), "{sent}");
     assert!(
-        sent.contains("plan the holiday itinerary booking = .harness/chats/"),
+        sent.contains("plan the holiday itinerary booking = /")
+            && sent.contains("/.harness/chats/"),
         "{sent}"
     );
     assert!(!sent.contains("## user"), "{sent}");

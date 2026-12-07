@@ -25,7 +25,7 @@ tail_lines = 40                  # how many last lines of a failed check's outpu
 default_check_timeout_secs = 600 # a check without its own timeout gets this many seconds
 
 [modes]                          # what a chat message may use, (a plain chat turn, or `/web` research)
-ask_tools = []                   # an ask turn (a question): no tools, or ["Read"]; no subagents, rules not inlined
+ask_tools = ["Read", "Grep", "Glob"]   # an ask turn (a question): read-only tools (it can search the workspace and this chat's topics, never edit or run); [] for none; no subagents, rules not inlined
 research_tools = ["WebSearch", "WebFetch", "Read"]   # a research turn: Claude Code's web tools plus Read
 research_mcp = []                # mcp.json servers attached for a research turn only; other servers stay lazy
 
