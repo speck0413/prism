@@ -454,7 +454,8 @@ impl App {
                         *queued = false;
                     }
                 }
-                c.cost = c.cost.max(d.cost_usd);
+                // Each Done carries its own turn's cost (a live session's running total is split).
+                c.cost += d.cost_usd;
                 if !d.session_id.is_empty() {
                     c.session_id = d.session_id.clone();
                 }
@@ -1086,6 +1087,10 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(&card.why).text_style(theme::label()));
+                ui.label(
+                    RichText::new(format!("Your message: {}", crate::fmt::clip(&card.message, 120)))
+                        .color(t.text_secondary),
+                );
                 let mut n = 0;
                 for (i, row) in rows.iter().enumerate() {
                     let on = ui_state.sel == i;

@@ -844,6 +844,10 @@ impl App {
             format!("{top}{}┐", "─".repeat(pad)),
             th.fg(Tok::Accent),
         ));
+        out.push(Line::from(vec![
+            Span::styled("│ ", th.fg(Tok::Accent)),
+            Span::styled(fit(format!("Your message: {}", card.message)), th.dim()),
+        ]));
         let rows = form.rows(&card);
         let mut n = 0;
         for (i, row) in rows.iter().enumerate() {

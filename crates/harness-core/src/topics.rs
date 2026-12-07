@@ -245,14 +245,16 @@ pub fn label_from(message: &str) -> String {
 // ---- detection ----------------------------------------------------------------------------
 
 const STOP: &[&str] = &[
-    "about", "after", "again", "also", "and", "any", "are", "because", "before", "being", "but",
-    "can", "could", "did", "does", "doing", "done", "for", "from", "get", "got", "had", "has",
-    "have", "her", "here", "him", "his", "how", "into", "its", "just", "let", "like", "make",
-    "more", "need", "not", "now", "one", "only", "other", "our", "out", "please", "really", "say",
-    "see", "she", "should", "some", "still", "than", "that", "the", "their", "them", "then",
-    "there", "these", "they", "this", "those", "too", "very", "was", "want", "were", "what",
-    "when", "where", "which", "while", "who", "why", "will", "with", "would", "yes", "you", "your",
-    "yours",
+    // Two-letter fillers: without them "at" or "or" counted as a subject word.
+    "am", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "me", "my", "no", "of", "ok",
+    "on", "or", "so", "to", "up", "we", "about", "after", "again", "also", "and", "any", "are",
+    "because", "before", "being", "but", "can", "could", "did", "does", "doing", "done", "for",
+    "from", "get", "got", "had", "has", "have", "her", "here", "him", "his", "how", "into", "its",
+    "just", "let", "like", "make", "more", "need", "not", "now", "one", "only", "other", "our",
+    "out", "please", "really", "say", "see", "she", "should", "some", "still", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "too", "very",
+    "was", "want", "were", "what", "when", "where", "which", "while", "who", "why", "will", "with",
+    "would", "yes", "you", "your", "yours",
 ];
 
 /// The subject words of a text: lowercase, two letters or more, no filler, a plural `s` dropped,
@@ -673,6 +675,8 @@ pub struct Reply {
 pub struct Card {
     /// One plain line of why ("This looks like a different subject from ...").
     pub why: String,
+    /// The message that waits (not sent yet).
+    pub message: String,
     /// The current topic's label.
     pub current: String,
     /// The existing topic the message seems to belong to: `(id, label)`.
@@ -1864,6 +1868,7 @@ impl Topics {
             None => self.msg("topic_card_why", &[("label", &cur.label)]),
         };
         Some(Card {
+            message: text.clone(),
             why,
             current: cur.label.clone(),
             default_move: matched.is_some(),
@@ -2418,6 +2423,38 @@ mod tests {
         assert_eq!(r.switch, Some(Switch::Resume("s1".into())));
         assert_eq!(r.shown.as_deref(), Some("I bought the TV"));
         assert!(t.card().is_none());
+    }
+
+    #[test]
+    fn a_message_about_an_earlier_topic_offers_to_move_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let cfg = TopicsConfig {
+            judge: "off".into(),
+            min_tokens: 100,
+            offer_tokens: 100,
+            ..TopicsConfig::default()
+        };
+        let mut t = Topics::open(&ws, &cfg, "claude", None).unwrap();
+        t.message(
+            "Which TV size suits a 3 metre viewing distance? One sentence.",
+            10,
+        );
+        t.turn_done("s1", 3684, &[], "ok", 11);
+        t.message("Recommend an audio mixer for a home recording studio.", 12);
+        let c = t.card().expect("offer");
+        let r = t
+            .choose(CardChoice::New {
+                name: c.suggested,
+                bring: vec![],
+            })
+            .unwrap();
+        assert!(r.send.is_some());
+        t.turn_done("s2", 3880, &[], "ok", 13);
+        t.message("For the TV at that 3 metre distance: OLED or LED?", 14);
+        let c = t.card().expect("a move card");
+        assert!(c.default_move, "{c:?}");
     }
 
     #[test]
