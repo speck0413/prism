@@ -31,7 +31,7 @@ pub fn state_icon(s: State) -> Icon {
         State::NeedsYou => Icon::Person,
         State::Failed => Icon::Error,
         State::Running => Icon::Running,
-        State::Idle => Icon::Pause,
+        State::Idle => Icon::Idle,
         State::Unknown => Icon::Info,
     }
 }

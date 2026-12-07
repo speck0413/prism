@@ -1,5 +1,5 @@
-//! One registry of commands. The ribbon draws them in groups and Ctrl+K searches them. A command
-//! that cannot run stays visible with the reason as its tooltip.
+//! One registry of commands. The ribbon draws them in groups and Ctrl+K searches them all. A
+//! command that cannot run now is not listed.
 
 use crate::app::{App, Drawer, Main, Ribbon};
 use crate::icons::Icon;
@@ -8,16 +8,17 @@ use crate::views::setup::Section;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cmd {
     OpenFolder,
+    TypePath,
+    Connect,
+    SignIn,
     Reload,
     NewChat,
-    Commands,
     Remember,
     AddContext,
     ShowDashboard,
     ShowChat,
     ShowRuns,
     Panel(Drawer),
-    ThemeMenu,
     SetTheme(egui::ThemePreference),
     Smaller,
     Larger,
@@ -30,13 +31,8 @@ pub(crate) struct Spec {
     pub cmd: Cmd,
     pub label: String,
     pub icon: Icon,
-    pub enabled: bool,
-    pub why: &'static str,
     pub pressed: bool,
-    pub menu: bool,
     pub badge: u32,
-    /// Shown as an icon only in the ribbon (PRISM's Settings "Go to" group).
-    pub icon_only: bool,
 }
 
 fn spec(cmd: Cmd, label: &str, icon: Icon) -> Spec {
@@ -44,23 +40,12 @@ fn spec(cmd: Cmd, label: &str, icon: Icon) -> Spec {
         cmd,
         label: label.to_string(),
         icon,
-        enabled: true,
-        why: "",
         pressed: false,
-        menu: false,
         badge: 0,
-        icon_only: false,
     }
 }
 
 impl Spec {
-    fn when(mut self, ok: bool, why: &'static str) -> Self {
-        if !ok {
-            self.enabled = false;
-            self.why = why;
-        }
-        self
-    }
     fn badge(mut self, n: u32) -> Self {
         self.badge = n;
         self
@@ -68,10 +53,6 @@ impl Spec {
 
     fn pressed(mut self, on: bool) -> Self {
         self.pressed = on;
-        self
-    }
-    fn menu(mut self) -> Self {
-        self.menu = true;
         self
     }
 }
@@ -82,16 +63,12 @@ pub(crate) fn shortcut(cmd: Cmd) -> Option<&'static str> {
         Cmd::ShowDashboard => "F1",
         Cmd::ShowChat => "F2",
         Cmd::ShowRuns => "F3",
-        Cmd::Go(_) => "F4",
+        Cmd::Go(Section::Checkup) => "F4",
         Cmd::Panel(Drawer::Context) => "F6",
         Cmd::Panel(Drawer::Logs) => "F7",
         Cmd::NewChat => "Ctrl+N",
         _ => return None,
     })
-}
-
-pub(crate) struct Group {
-    pub cmds: Vec<Spec>,
 }
 
 impl App {
@@ -104,116 +81,113 @@ impl App {
         self.ws.as_ref().is_some_and(|w| w.initialised)
     }
 
-    pub(crate) fn ribbon_groups(&self, tab: Ribbon) -> Vec<Group> {
+    /// The ribbon of a tab, in groups. Only what can run now is listed (W-05): with no project
+    /// open the row is short instead of grey.
+    pub(crate) fn ribbon_groups(&self, tab: Ribbon) -> Vec<Vec<Spec>> {
         let open = self.folder_ready();
-        let first = "Open a folder first";
-        match tab {
-            Ribbon::Home => vec![
-                Group {
-                    cmds: vec![
-                        spec(Cmd::OpenFolder, "Open folder…", Icon::FolderOpen).menu(),
-                        spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first),
-                    ],
-                },
-                Group {
-                    cmds: vec![
-                        spec(Cmd::NewChat, "New chat", Icon::Add).when(open, first),
-                        spec(Cmd::Commands, "Commands…", Icon::List)
-                            .menu()
-                            .when(open, first),
-                        spec(Cmd::AddContext, "Add context…", Icon::NoteAdd).when(open, first),
-                    ],
-                },
-                Group {
-                    cmds: vec![
-                        spec(Cmd::ShowDashboard, "Dashboard", Icon::Dashboard)
-                            .pressed(self.main == Main::Dashboard),
-                        spec(Cmd::ShowChat, "Chat", Icon::Chat)
-                            .pressed(self.main == Main::Chat)
-                            .when(open, first),
+        let reload = spec(Cmd::Reload, "Reload everything", Icon::Refresh);
+        let mut groups = match tab {
+            Ribbon::Home => {
+                let mut first = vec![spec(Cmd::OpenFolder, "Open project…", Icon::FolderOpen)];
+                let mut pages = vec![spec(Cmd::ShowDashboard, "Dashboard", Icon::Dashboard)
+                    .pressed(self.main == Main::Dashboard)];
+                let mut chat = Vec::new();
+                if open {
+                    first.push(reload);
+                    chat = vec![
+                        spec(Cmd::NewChat, "New chat", Icon::Add),
+                        spec(Cmd::Remember, "Remember…", Icon::Lightbulb),
+                        spec(Cmd::AddContext, "Add context…", Icon::NoteAdd),
+                    ];
+                    pages.push(
+                        spec(Cmd::ShowChat, "Chat", Icon::Chat).pressed(self.main == Main::Chat),
+                    );
+                    pages.push(
                         spec(Cmd::ShowRuns, "Runs", Icon::Runs)
                             .pressed(self.main == Main::Runs)
-                            .badge(u32::from(self.runs.pending.is_some()))
-                            .when(open, first),
-                    ],
-                },
-            ],
-            Ribbon::View => vec![
-                Group {
-                    cmds: vec![
-                        spec(Cmd::Panel(Drawer::Context), "Context use", Icon::Speed)
-                            .pressed(self.drawer == Some(Drawer::Context))
-                            .when(open, first),
-                        spec(Cmd::Panel(Drawer::Logs), "Logs", Icon::Terminal)
-                            .pressed(self.drawer == Some(Drawer::Logs)),
-                    ],
-                },
-                Group {
-                    cmds: vec![
-                        spec(Cmd::ThemeMenu, "Theme", Icon::LightMode).menu(),
-                        spec(Cmd::Smaller, "Smaller text", Icon::Minus),
-                        spec(Cmd::Larger, "Larger text", Icon::Add),
-                    ],
-                },
-                Group {
-                    cmds: vec![spec(Cmd::ShowModels, "Show model choices", Icon::Robot)
-                        .pressed(self.show_models)
-                        .when(open, first)],
-                },
-            ],
-            // One entry point to Settings (the app-bar tab); its own nav lives on the page.
-            Ribbon::Settings => vec![Group {
-                cmds: vec![
-                    spec(Cmd::Go(Section::Checkup), "Check setup", Icon::CheckCircle),
-                    spec(Cmd::Reload, "Reload everything", Icon::Refresh).when(open, first),
-                ],
-            }],
-        }
+                            .badge(u32::from(self.runs.pending.is_some())),
+                    );
+                }
+                vec![first, chat, pages]
+            }
+            Ribbon::Settings => {
+                let mut v = vec![spec(
+                    Cmd::Go(Section::Checkup),
+                    "Check setup",
+                    Icon::CheckCircle,
+                )];
+                if open {
+                    v.push(reload);
+                }
+                vec![v]
+            }
+        };
+        groups.retain(|g| !g.is_empty());
+        groups
     }
 
-    /// Everything Ctrl+K can run: every ribbon command that works now, plus the items of the
-    /// menus (remember, themes).
+    /// Everything Ctrl+K can run now (F-05): the ribbon's commands, the panels, every settings
+    /// page, the look, and the things that otherwise sit in a menu.
     pub(crate) fn palette_commands(&self) -> Vec<Spec> {
-        let mut out: Vec<Spec> = Vec::new();
-        for tab in [Ribbon::Home, Ribbon::View, Ribbon::Settings] {
-            for g in self.ribbon_groups(tab) {
-                for c in g.cmds {
-                    if c.enabled && !matches!(c.cmd, Cmd::Commands | Cmd::ThemeMenu) {
-                        out.push(c);
-                    }
-                }
-            }
+        let mut out: Vec<Spec> = self
+            .ribbon_groups(Ribbon::Home)
+            .into_iter()
+            .flatten()
+            .collect();
+        out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::FolderOpen));
+        out.push(spec(Cmd::Connect, "Connect to a computer…", Icon::Cloud));
+        if self.signed_in() == Some(false) {
+            out.push(spec(Cmd::SignIn, "Sign in", Icon::Person));
+        }
+        if self.ws.is_some() {
+            out.push(spec(
+                Cmd::Panel(Drawer::Context),
+                "Context use",
+                Icon::Speed,
+            ));
+            out.push(spec(Cmd::Panel(Drawer::Logs), "Logs", Icon::Terminal));
         }
         if self.folder_ready() {
             for s in Section::all(self.show_models) {
                 out.push(spec(
                     Cmd::Go(s),
-                    &format!("Open settings: {}", s.name()),
+                    &format!("Settings: {}", s.name()),
                     s.icon(),
                 ));
             }
-            out.push(spec(Cmd::Remember, "Remember something…", Icon::Lightbulb));
+            out.push(spec(
+                Cmd::ShowModels,
+                if self.show_models {
+                    "Hide model choices"
+                } else {
+                    "Show model choices"
+                },
+                Icon::Robot,
+            ));
         }
         for (label, p) in [
             ("Light theme", egui::ThemePreference::Light),
             ("Dark theme", egui::ThemePreference::Dark),
-            ("Match my computer", egui::ThemePreference::System),
+            ("Theme: match my computer", egui::ThemePreference::System),
         ] {
             out.push(spec(Cmd::SetTheme(p), label, Icon::LightMode));
         }
-        out.dedup_by(|a, b| a.cmd == b.cmd);
+        out.push(spec(Cmd::Smaller, "Smaller text", Icon::Minus));
+        out.push(spec(Cmd::Larger, "Larger text", Icon::Add));
         out
     }
 
     pub(crate) fn run_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::OpenFolder => self.pick_folder(),
+            Cmd::TypePath => self.type_folder_path(),
+            Cmd::Connect => self.open_connect_dialog(),
+            Cmd::SignIn => self.sign_in_open = true,
             Cmd::Reload => self.reload_everything(),
             Cmd::NewChat => {
                 self.new_chat();
                 self.show_main(Main::Chat);
             }
-            Cmd::Commands | Cmd::ThemeMenu => {}
             Cmd::Remember => {
                 self.chat.dialog = crate::views::chat::ChatDialog::Remember(String::new())
             }

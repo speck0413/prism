@@ -28,7 +28,7 @@ pub enum Icon {
     Error,
     Person,
     Schedule,
-    Pause,
+    Idle,
     Hourglass,
     Bell,
     Search,
@@ -176,9 +176,9 @@ pub fn icon_colored(ui: &mut Ui, icon: Icon, size: f32, tint: Color32) -> Respon
     r
 }
 
-/// A quiet 24 x 24 icon button with a tooltip and an accessible name (the tooltip text).
+/// A quiet 28 x 28 icon button with a tooltip and an accessible name (the tooltip text).
 pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str) -> Response {
-    icon_button_sized(ui, icon, name, 16.0, 24.0)
+    icon_button_sized(ui, icon, name, 16.0, 28.0)
 }
 
 pub fn icon_button_sized(ui: &mut Ui, icon: Icon, name: &str, glyph: f32, hit: f32) -> Response {
@@ -236,7 +236,7 @@ mod tests {
             Icon::Error,
             Icon::Person,
             Icon::Schedule,
-            Icon::Pause,
+            Icon::Idle,
             Icon::Hourglass,
             Icon::Bell,
             Icon::Search,

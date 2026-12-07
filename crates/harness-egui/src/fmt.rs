@@ -42,6 +42,15 @@ pub fn folder_name(path: &std::path::Path) -> String {
     )
 }
 
+/// A path as a person writes it: the home folder as `~` (W-03).
+pub fn home_path(path: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(|p| p.to_path_buf())) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// A message of one line for a status line: cut at `max` characters.
 pub fn clip(text: &str, max: usize) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");

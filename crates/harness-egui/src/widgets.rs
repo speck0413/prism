@@ -143,11 +143,6 @@ pub fn quiet_button_enabled(ui: &mut Ui, text: &str, enabled: bool) -> Response 
     .inner
 }
 
-/// Page title 18/600 (Settings, "Your workspaces"): never a header over every view.
-pub fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).text_style(theme::page()));
-}
-
 /// A 13/600 label.
 pub fn label_text(ui: &mut Ui, text: &str) -> Response {
     ui.label(RichText::new(text).text_style(theme::label()))
@@ -375,6 +370,75 @@ pub fn error_text(ui: &mut Ui, text: &str) {
     );
 }
 
+/// The one dropdown button (F-09): 28 high, outlined, regular weight, a thin chevron. `pinned`
+/// draws it as a mode that is on (accent border and text). Hang a `Popup::menu` on the response.
+pub fn dropdown(ui: &mut Ui, icon: Option<Icon>, text: &str, name: &str, pinned: bool) -> Response {
+    let t = *theme::current(ui.ctx());
+    let ink = if pinned { t.accent_fg } else { t.text_primary };
+    let room = (ui.available_width() - 60.0).max(80.0);
+    let g = text_rows(ui, text, theme::dense().resolve(ui.style()), ink, room, 1);
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let w = 8.0 + icon_w + g.size().x + 6.0 + 14.0 + 6.0;
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, height(ui, 28.0)), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if r.hovered() {
+            t.action_hover
+        } else if pinned {
+            t.accent_soft
+        } else {
+            t.surface_paper
+        };
+        let edge = if pinned { t.accent_fg } else { t.border_strong };
+        ui.painter().rect(
+            rect,
+            4,
+            fill,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.min.x + 8.0;
+        if let Some(i) = icon {
+            icons::paint(
+                ui,
+                i,
+                egui::Rect::from_center_size(
+                    egui::pos2(x + 8.0, rect.center().y),
+                    Vec2::splat(16.0),
+                ),
+                ink,
+            );
+            x += icon_w;
+        }
+        let gw = g.size().x;
+        ui.painter()
+            .galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, ink);
+        icons::paint(
+            ui,
+            Icon::ExpandMore,
+            egui::Rect::from_center_size(
+                egui::pos2(x + gw + 6.0 + 7.0, rect.center().y),
+                Vec2::splat(14.0),
+            ),
+            t.text_secondary,
+        );
+    }
+    let name = name.to_string();
+    r.widget_info(move || WidgetInfo::labeled(WidgetType::Button, true, name.clone()));
+    r
+}
+
+/// The fill of a selected row: the selected colour plus a 2 px accent edge on the left, so the
+/// row does not differ from a hovered one by a faint tint alone (A-02).
+pub fn selected_row(ui: &Ui, rect: egui::Rect, t: &theme::Tokens) {
+    ui.painter().rect_filled(rect, 4, t.action_selected);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()))
+            .shrink2(egui::vec2(0.0, 4.0)),
+        1,
+        t.accent_fg,
+    );
+}
+
 /// A hairline across the available width.
 pub fn hairline(ui: &mut Ui) {
     let t = theme::current(ui.ctx());
@@ -475,7 +539,7 @@ pub fn menu_item(ui: &mut Ui, icon: Option<Icon>, label: &str, enabled: bool) ->
     menu_item_key(ui, icon, label, "", enabled)
 }
 
-/// A menu item with its shortcut right-aligned in caption grey. Menus are 220 to 280 wide.
+/// A menu item with its shortcut right-aligned in caption grey. Menus are 220 to 320 wide.
 pub fn menu_item_key(
     ui: &mut Ui,
     icon: Option<Icon>,
@@ -485,7 +549,7 @@ pub fn menu_item_key(
 ) -> Response {
     let t = *theme::current(ui.ctx());
     let h = height(ui, 32.0);
-    let w = ui.available_width().clamp(220.0, 280.0);
+    let w = ui.available_width().clamp(220.0, 320.0);
     ui.set_min_width(220.0);
     let sense = if enabled {
         Sense::click()
@@ -513,22 +577,24 @@ pub fn menu_item_key(
                 ink,
             );
         }
-        ui.painter().text(
-            egui::pos2(rect.min.x + 32.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            theme::dense().resolve(ui.style()),
-            ink,
-        );
+        // The key first, so a long label is cut before it instead of running under it.
+        let mut room = rect.width() - 32.0 - 10.0;
         if !key.is_empty() {
-            ui.painter().text(
+            let k = ui.painter().text(
                 egui::pos2(rect.max.x - 10.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 key,
                 egui::FontId::new(12.0, egui::FontFamily::Proportional),
                 t.text_secondary,
             );
+            room -= k.width() + 12.0;
         }
+        let g = text_rows(ui, label, theme::dense().resolve(ui.style()), ink, room, 1);
+        ui.painter().galley(
+            egui::pos2(rect.min.x + 32.0, rect.center().y - g.size().y / 2.0),
+            g,
+            ink,
+        );
     }
     let name = label.to_string();
     r.widget_info(move || WidgetInfo::labeled(WidgetType::Button, enabled, name.clone()));

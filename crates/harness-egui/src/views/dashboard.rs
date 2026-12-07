@@ -8,7 +8,7 @@ use crate::status;
 use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use harness_core::dashboard::{self, Colour, Reason, State, Summary};
+use harness_core::dashboard::{self, Reason, State, Summary};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -102,6 +102,8 @@ impl DashState {
 /// What a card's "..." menu or click asked for.
 enum Pick {
     Open(Summary),
+    Runs(Summary),
+    CopyPath(Summary),
     Forget(Summary),
 }
 
@@ -158,32 +160,26 @@ impl App {
         let ctx = ui.ctx().clone();
         self.refresh_dashboard(&ctx);
         let t = *theme::current(&ctx);
-        let have_ws = self.ws.is_some();
-        // Header row.
-        ui.horizontal(|ui| {
-            heading(ui, "Projects");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if have_ws && primary_button(ui, "New chat").clicked() {
-                    self.run_cmd(crate::commands::Cmd::NewChat);
-                }
-                if button(ui, "Connect to a computer…").clicked() {
-                    self.open_connect_dialog();
-                }
-            });
-        });
         let known = self.dash.list.as_ref().map_or(0, Vec::len);
         // Nothing known yet: the welcome empty state (3.8).
         if self.dash.list.is_some() && known == 0 {
-            ui.add_space(ui.available_height() * 0.25);
+            ui.add_space(ui.available_height() * 0.22);
             let open = empty_state(
                 ui,
                 Icon::FolderOpen,
-                "Open a project folder",
-                "Harness keeps its notes in that folder.",
-                Some("Open folder…"),
+                "Open a project",
+                "Pick the folder that holds your work. Harness adds a hidden .harness folder and changes nothing else.",
+                Some("Open project…"),
             );
             if open {
                 self.pick_folder();
+            }
+            let mut connect = false;
+            ui.vertical_centered(|ui| {
+                connect = quiet_button(ui, "Connect to a computer…").clicked();
+            });
+            if connect {
+                self.open_connect_dialog();
             }
             self.recent_list(ui, &t);
             self.dash.painted.clear();
@@ -194,17 +190,17 @@ impl App {
             self.dash.painted.clear();
             return;
         }
-        // Filter row.
-        ui.add_space(4.0);
+        // One row: search, the filter chips, where, and Connect at the far end.
+        let mut connect = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.dash.query)
                     .hint_text("Search projects")
                     .font(theme::input())
-                    .margin(egui::Margin::symmetric(8, 6))
-                    .min_size(egui::vec2(0.0, 32.0))
-                    .desired_width(260.0),
+                    .margin(egui::Margin::symmetric(8, 4))
+                    .min_size(egui::vec2(0.0, 28.0))
+                    .desired_width(220.0),
             );
             accessible_name(ui.ctx(), &r, "Search projects");
             if !self.dash.query.trim().is_empty() {
@@ -216,51 +212,45 @@ impl App {
                         .color(t.text_secondary),
                 );
             }
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let opts: Vec<(String, String)> = Filter::ALL
-                .iter()
-                .map(|f| {
-                    (
-                        format!("{} {}", f.name(), self.dash.count(*f)),
-                        format!("Filter {}", f.name()),
-                    )
-                })
-                .collect();
-            let sel = Filter::ALL
-                .iter()
-                .position(|f| *f == self.dash.filter)
-                .unwrap_or(0);
-            let w = ui.available_width() - 240.0;
-            egui::ScrollArea::horizontal()
-                .id_salt("chips")
-                .max_width(w.max(120.0))
-                .auto_shrink([true, true])
-                .show(ui, |ui| {
-                    if let Some(i) = segmented(ui, &opts, sel) {
-                        self.dash.filter = Filter::ALL[i];
+            for f in Filter::ALL {
+                if filter_chip(ui, f, self.dash.count(f), self.dash.filter == f, &t) {
+                    self.dash.filter = f;
+                }
+            }
+            // D-04: "where" matters only once a project on another computer is known.
+            let remote = self.dash.list.iter().flatten().any(|s| s.host.is_some());
+            if !remote {
+                self.dash.source = Source::Both;
+            } else {
+                let all = [
+                    (Source::Both, "Here and on other computers"),
+                    (Source::Local, "On this computer"),
+                    (Source::Remote, "On other computers"),
+                ];
+                let label = all
+                    .iter()
+                    .find(|a| a.0 == self.dash.source)
+                    .map_or("", |a| a.1);
+                let r = dropdown(ui, None, label, "Source filter", false);
+                egui::Popup::menu(&r).show(|ui| {
+                    for (s, l) in all {
+                        let icon = (s == self.dash.source).then_some(Icon::Check);
+                        if menu_item(ui, icon, l, true).clicked() {
+                            self.dash.source = s;
+                            ui.close();
+                        }
                     }
                 });
-            let label = match self.dash.source {
-                Source::Both => "Local and remote",
-                Source::Local => "Local only",
-                Source::Remote => "Remote only",
-            };
-            // A dropdown with a chevron, not a button: it is a filter.
-            let cb = egui::ComboBox::from_id_salt("source_filter")
-                .selected_text(format!("Where: {label}"))
-                .show_ui(ui, |ui| {
-                    for (s, l) in [
-                        (Source::Both, "Local and remote"),
-                        (Source::Local, "Local only"),
-                        (Source::Remote, "Remote only"),
-                    ] {
-                        ui.selectable_value(&mut self.dash.source, s, l);
-                    }
-                });
-            named(cb.response, "Source filter");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button_compact(ui, "Connect to a computer…", true).clicked() {
+                    connect = true;
+                }
+            });
         });
+        if connect {
+            self.open_connect_dialog();
+        }
         ui.add_space(4.0);
         let visible: Vec<Summary> = self.dash.visible().into_iter().cloned().collect();
         self.dash.painted = visible
@@ -279,6 +269,8 @@ impl App {
             return;
         }
         let now = harness_core::detached::now();
+        // The project that is open now, as a card names it (host, path).
+        let open_key = self.api().map(|a| (a.host(), a.path()));
         let mut pick: Option<Pick> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -287,12 +279,21 @@ impl App {
                 let cols = (((w + 8.0) / 328.0).floor() as usize).max(1);
                 let cw = ((w - 8.0 * (cols as f32 - 1.0)) / cols as f32).floor();
                 for chunk in visible.chunks(cols) {
+                    // One height per row: the tallest card's (D-03: no dead gap inside).
+                    let h = chunk
+                        .iter()
+                        .map(|s| card_height(ui, s, cw, &t))
+                        .fold(0.0, f32::max);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for s in chunk {
-                            if let Some(p) =
-                                workspace_card(ui, s, cw, now, &t, self.reduced_motion())
-                            {
+                            let look = CardLook {
+                                size: egui::vec2(cw, h),
+                                now,
+                                open_now: open_key == Some((s.host.clone(), s.path.clone())),
+                                reduced_motion: self.reduced_motion(),
+                            };
+                            if let Some(p) = workspace_card(ui, s, &look, &t) {
                                 pick = Some(p);
                             }
                         }
@@ -302,6 +303,16 @@ impl App {
             });
         match pick {
             Some(Pick::Open(s)) => self.open_summary(&s),
+            Some(Pick::Runs(s)) => {
+                self.open_summary(&s);
+                if self.ws.is_some() {
+                    self.show_main(Main::Runs);
+                }
+            }
+            Some(Pick::CopyPath(s)) => {
+                ctx.copy_text(s.path.clone());
+                self.toast("Path copied");
+            }
             Some(Pick::Forget(s)) => {
                 self.forget_confirm = Some(if let Some(h) = &s.host {
                     harness_core::registry::spec(h, &s.path)
@@ -324,33 +335,66 @@ impl App {
         if recent.is_empty() {
             return;
         }
-        ui.add_space(12.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Recent").size(12.0).color(t.text_secondary));
-        });
+        ui.add_space(16.0);
+        // W-03: rows, not centred text: a folder icon, the name, where it is (home as ~).
+        let w = ui.available_width().min(440.0);
+        let x = ui.max_rect().center().x - w / 2.0;
+        let caption = ui
+            .allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover())
+            .0;
+        ui.painter().text(
+            Pos2::new(x + 8.0, caption.center().y),
+            Align2::LEFT_CENTER,
+            "Recent",
+            FontId::new(12.0, egui::FontFamily::Proportional),
+            t.text_secondary,
+        );
         for p in recent {
             let name = crate::fmt::folder_name(&p);
-            // The row is drawn centred, so the click area is centred with it (B-01).
-            let (row, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width().min(420.0), 28.0),
-                Sense::hover(),
-            );
-            let rect = Rect::from_center_size(
-                Pos2::new(ui.max_rect().center().x, row.center().y),
-                row.size(),
-            );
+            let (row, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+            let rect = Rect::from_min_size(Pos2::new(x, row.min.y), egui::vec2(w, 28.0));
             let r = ui.interact(rect, ui.id().with(("recent", &p)), Sense::click());
             if r.hovered() {
                 ui.painter().rect_filled(rect, 4, t.action_hover);
             }
-            ui.painter().text(
-                Pos2::new(rect.min.x + 8.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("{name}   {}", p.display()),
+            icons::paint(
+                ui,
+                Icon::FolderOpen,
+                Rect::from_center_size(
+                    Pos2::new(rect.min.x + 16.0, rect.center().y),
+                    Vec2::splat(16.0),
+                ),
+                t.text_secondary,
+            );
+            let ng = ui.painter().layout_no_wrap(
+                name.clone(),
                 FontId::new(13.0, egui::FontFamily::Proportional),
                 t.text_primary,
             );
-            let nm = format!("Open recent folder {name}");
+            let nw = ng.size().x;
+            ui.painter().galley(
+                Pos2::new(rect.min.x + 32.0, rect.center().y - ng.size().y / 2.0),
+                ng,
+                t.text_primary,
+            );
+            let pg = text_rows(
+                ui,
+                &crate::fmt::home_path(&p),
+                FontId::new(12.0, egui::FontFamily::Proportional),
+                t.text_secondary,
+                (w - 32.0 - nw - 20.0).max(40.0),
+                1,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    rect.min.x + 32.0 + nw + 12.0,
+                    rect.center().y - pg.size().y / 2.0,
+                ),
+                pg,
+                t.text_secondary,
+            );
+            let nm = format!("Open recent project {name}");
             r.widget_info(move || {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, nm.clone())
             });
@@ -392,6 +436,53 @@ impl App {
     }
 }
 
+/// A filter chip (D-04): 28 high, its count; a count above zero in the state's colour, zero dim.
+fn filter_chip(ui: &mut Ui, f: Filter, n: usize, on: bool, t: &Tokens) -> bool {
+    let sc = match f {
+        Filter::NeedsYou | Filter::Failed if n > 0 => Some(t.error),
+        Filter::Running if n > 0 => Some(t.running),
+        _ => None,
+    };
+    let ink = match sc {
+        Some(c) => c.fg,
+        None if n == 0 && !on => t.text_disabled,
+        None => t.text_primary,
+    };
+    let font = if on {
+        crate::fonts::semibold()
+    } else {
+        egui::FontFamily::Proportional
+    };
+    let g = ui
+        .painter()
+        .layout_no_wrap(format!("{} {n}", f.name()), FontId::new(13.0, font), ink);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(g.size().x + 20.0, 28.0), Sense::click());
+    let fill = match sc {
+        Some(c) => c.bg,
+        None if on => t.action_selected,
+        None if r.hovered() => t.action_hover,
+        None => Color32::TRANSPARENT,
+    };
+    let edge = if on { t.accent_fg } else { t.border_hairline };
+    ui.painter().rect(
+        rect,
+        14,
+        fill,
+        Stroke::new(if on { 1.5 } else { 1.0 }, edge),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.min.x + 10.0, rect.center().y - g.size().y / 2.0),
+        g,
+        ink,
+    );
+    let name = format!("Filter {}", f.name());
+    r.widget_info(move || {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name.clone())
+    });
+    r.clicked()
+}
+
 fn skeleton_cards(ui: &mut Ui, t: &Tokens) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -409,25 +500,59 @@ fn state_colors(t: &Tokens, s: &Summary) -> crate::theme::StatusColors {
     }
 }
 
-/// One workspace card: a 3 px edge in the state colour, name, state, now line, progress,
-/// context and footer. The whole card opens the workspace; "..." has Open and Forget.
-fn workspace_card(
-    ui: &mut Ui,
-    s: &Summary,
-    width: f32,
+/// What a card needs besides its project.
+struct CardLook {
+    size: Vec2,
     now: u64,
-    t: &Tokens,
+    /// This project is the one open in the window.
+    open_now: bool,
     reduced_motion: bool,
-) -> Option<Pick> {
+}
+
+/// The sentence under a card's state, when there is one to say (N-02: no backticks).
+fn card_text(s: &Summary) -> String {
+    match s.state {
+        State::Unknown | State::NeedsYou | State::Running if s.detail.is_some() => {
+            s.detail.as_deref().unwrap_or("").replace('`', "")
+        }
+        State::NeedsYou if s.needs_you_reason == Some(Reason::SignIn) => {
+            "Claude needs you to sign in".to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+fn card_text_galley(ui: &Ui, s: &Summary, width: f32, t: &Tokens) -> std::sync::Arc<egui::Galley> {
+    text_rows(
+        ui,
+        &card_text(s),
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        t.text_primary,
+        width - 30.0,
+        3,
+    )
+}
+
+/// As tall as its content: name, where, state, the sentence (if any), context (if measured),
+/// footer.
+fn card_height(ui: &Ui, s: &Summary, width: f32, t: &Tokens) -> f32 {
+    let text = if card_text(s).is_empty() {
+        0.0
+    } else {
+        card_text_galley(ui, s, width, t).size().y + 4.0
+    };
+    let context = if s.context_pct.is_some() { 26.0 } else { 0.0 };
+    12.0 + 20.0 + 18.0 + 22.0 + text + context + 6.0 + 24.0 + 10.0
+}
+
+/// One project card (D-02, D-03, D-05): a 3 px edge in the state colour, name, where it is in
+/// plain words, state, the reason when it needs someone, context once measured, and a footer
+/// with cost today, last activity and the one action. A click opens the project; the "…" button
+/// and a right-click open the same menu.
+fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Option<Pick> {
     let needs = s.state == State::NeedsYou;
     let sc = state_colors(t, s);
-    // The context row appears once it has been measured (an empty bar says nothing).
-    let height = if s.context_pct.is_some() {
-        200.0
-    } else {
-        178.0
-    };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(look.size, Sense::click());
     let hover = resp.hovered();
     let p = ui.painter();
     let fill = if needs { t.error.bg } else { t.surface_raised };
@@ -468,10 +593,10 @@ fn workspace_card(
     let left = rect.min.x + 12.0 + 3.0;
     let right = rect.max.x - 12.0;
     let mut y = rect.min.y + 12.0;
-    // The "..." button and the attention badge sit top right.
+    // The "…" button (28 px to hit) and the attention badge sit top right.
     let more = Rect::from_min_size(
-        Pos2::new(right - 24.0 + 4.0, rect.min.y + 8.0),
-        Vec2::splat(24.0),
+        Pos2::new(rect.max.x - 6.0 - 28.0, rect.min.y + 6.0),
+        Vec2::splat(28.0),
     );
     let mut badge_w = 0.0;
     if needs {
@@ -508,7 +633,7 @@ fn workspace_card(
             badge_w += 4.0;
         }
     }
-    // Name and where it lives.
+    // Name, then where it lives in plain words (the path is in the tooltip and the menu).
     let name_w = (right - left - 28.0 - badge_w).max(40.0);
     let name = text_rows(
         ui,
@@ -521,20 +646,18 @@ fn workspace_card(
     ui.painter()
         .galley(Pos2::new(left, y), name, t.text_primary);
     y += 20.0;
-    let host = match &s.host {
-        Some(h) => harness_core::registry::spec(h, &s.path),
-        None => {
-            if s.path.is_empty() {
-                "local".to_string()
-            } else {
-                format!("local · {}", s.path)
-            }
-        }
+    let place = match &s.host {
+        Some(h) => format!("On {h}"),
+        None => "On this computer".to_string(),
     };
-    let hg = middle_ellipsis(ui, &host, right - left - 8.0);
-    ui.painter()
-        .galley(Pos2::new(left, y), hg, t.text_secondary);
-    y += 20.0;
+    ui.painter().text(
+        Pos2::new(left, y),
+        Align2::LEFT_TOP,
+        place,
+        FontId::new(12.0, egui::FontFamily::Proportional),
+        t.text_secondary,
+    );
+    y += 18.0;
     // State line.
     let word = status::state_word(s.state);
     let word = if s.state == State::Unknown
@@ -546,13 +669,8 @@ fn workspace_card(
     } else {
         word
     };
-    let ic = if s.state == State::Unknown {
-        Icon::Info
-    } else {
-        status::state_icon(s.state)
-    };
     let ic_c = if needs { t.error.fg } else { sc.fg };
-    if needs && !reduced_motion {
+    if needs && !look.reduced_motion {
         let time = ui.ctx().input(|i| i.time);
         let k = ((time * std::f64::consts::PI).sin() * 0.5 + 0.5) as f32;
         ui.painter().circle_filled(
@@ -564,7 +682,7 @@ fn workspace_card(
     }
     icons::paint(
         ui,
-        ic,
+        status::state_icon(s.state),
         Rect::from_min_size(Pos2::new(left, y), Vec2::splat(16.0)),
         ic_c,
     );
@@ -576,29 +694,12 @@ fn workspace_card(
         ic_c,
     );
     y += 22.0;
-    // Now line.
-    // N-02: the reason in full words (no backticks), three lines; the sign-in case says so.
-    let now_text = match s.state {
-        State::Unknown | State::NeedsYou | State::Running if s.detail.is_some() => {
-            s.detail.as_deref().unwrap_or("").replace('`', "")
-        }
-        State::NeedsYou if s.needs_you_reason == Some(Reason::SignIn) => {
-            "Claude needs you to sign in".to_string()
-        }
-        State::Running => "Working".to_string(),
-        _ => "Nothing running".to_string(),
-    };
-    let ng = text_rows(
-        ui,
-        &now_text,
-        FontId::new(13.0, egui::FontFamily::Proportional),
-        t.text_primary,
-        right - left,
-        3,
-    );
-    let nh = ng.size().y;
-    ui.painter().galley(Pos2::new(left, y), ng, t.text_primary);
-    y += 38.0f32.max(nh) + 2.0;
+    if !card_text(s).is_empty() {
+        let ng = card_text_galley(ui, s, look.size.x, t);
+        let nh = ng.size().y;
+        ui.painter().galley(Pos2::new(left, y), ng, t.text_primary);
+        y += nh + 4.0;
+    }
     // Context, only once it has been measured.
     if let Some(p) = s.context_pct {
         ui.painter().text(
@@ -608,25 +709,16 @@ fn workspace_card(
             FontId::new(12.0, egui::FontFamily::Proportional),
             t.text_secondary,
         );
-        y += 17.0;
         bar_at(
             ui,
-            Rect::from_min_size(Pos2::new(left, y), egui::vec2(right - left, 4.0)),
+            Rect::from_min_size(Pos2::new(left, y + 17.0), egui::vec2(right - left, 4.0)),
             f32::from(p) / 100.0,
             context_colour(t, f64::from(p)),
             t,
         );
     }
-    // Footer.
-    let fy = rect.max.y - 12.0;
-    // D-01: the last activity goes after the cost with a gap (they collided at four decimals).
-    let cost_rect = ui.painter().text(
-        Pos2::new(left, fy),
-        Align2::LEFT_BOTTOM,
-        format!("{} today", crate::fmt::usd(s.cost_today_usd)),
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        t.text_secondary,
-    );
+    // Footer: cost today and last activity on the left, the one action on the right.
+    let fy = rect.max.y - 10.0;
     let when = s
         .last_activity
         .as_deref()
@@ -634,52 +726,56 @@ fn workspace_card(
         .map_or_else(
             || {
                 if crate::fmt::is_real_time(s.last_opened) {
-                    format!("opened {}", crate::fmt::ago(now, s.last_opened))
+                    format!("opened {}", crate::fmt::ago(look.now, s.last_opened))
                 } else {
-                    "—".to_string()
+                    "not opened yet".to_string()
                 }
             },
-            |u| crate::fmt::ago(now, u),
+            |u| crate::fmt::ago(look.now, u),
         );
-    // A quiet "Open" at the bottom right; the whole card opens too.
-    // The button says what it does (N-02).
+    ui.painter().text(
+        Pos2::new(left, fy - 12.0),
+        Align2::LEFT_CENTER,
+        format!("{} today · {when}", crate::fmt::usd(s.cost_today_usd)),
+        FontId::new(12.0, egui::FontFamily::Proportional),
+        t.text_secondary,
+    );
+    // The button says what it does (N-02); the project already on screen says so instead.
+    let (action, tag) = match s.needs_you_reason {
+        Some(Reason::Choose) => ("Choose next step", false),
+        Some(Reason::SignIn) => ("Sign in", false),
+        Some(Reason::ConnectionLost) => ("Reconnect", false),
+        None if look.open_now => ("Open now", true),
+        None => ("Open", false),
+    };
+    let ink = if tag { t.text_secondary } else { t.accent_fg };
     let og = ui.painter().layout_no_wrap(
-        match s.needs_you_reason {
-            Some(Reason::Choose) => "Choose next step",
-            Some(Reason::SignIn) => "Sign in",
-            _ => "Open",
-        }
-        .to_string(),
+        action.to_string(),
         FontId::new(12.0, crate::fonts::semibold()),
-        t.accent_fg,
+        ink,
     );
     let open_rect = Rect::from_min_size(
-        Pos2::new(right - og.size().x - 16.0, fy - 22.0),
-        egui::vec2(og.size().x + 16.0, 22.0),
+        Pos2::new(right - og.size().x - 16.0, fy - 24.0),
+        egui::vec2(og.size().x + 16.0, 24.0),
     );
-    ui.painter().rect(
-        open_rect,
-        4,
-        Color32::TRANSPARENT,
-        Stroke::new(1.0, t.border_strong),
-        egui::StrokeKind::Inside,
-    );
+    if !tag {
+        ui.painter().rect(
+            open_rect,
+            4,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, t.border_strong),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().galley(
         Pos2::new(
             open_rect.min.x + 8.0,
             open_rect.center().y - og.size().y / 2.0,
         ),
         og,
-        t.accent_fg,
+        ink,
     );
-    ui.painter().text(
-        Pos2::new(cost_rect.max.x + 12.0, fy),
-        Align2::LEFT_BOTTOM,
-        format!("· {when}"),
-        FontId::new(12.0, egui::FontFamily::Proportional),
-        t.text_secondary,
-    );
-    // The "..." button.
+    // The "…" button.
     let mid = ui.id().with(("card-more", &s.path, &s.host));
     let mr = ui.interact(more, mid, Sense::click());
     if mr.hovered() {
@@ -696,23 +792,41 @@ fn workspace_card(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, mname.clone())
     });
     let mut pick = None;
-    egui::Popup::menu(&mr).show(|ui| {
-        if menu_item(
-            ui,
-            Some(Icon::FolderOpen),
-            &format!("Open {}", s.name),
-            true,
-        )
-        .clicked()
-        {
-            pick = Some(Pick::Open(s.clone()));
-            ui.close();
+    let mut menu = |ui: &mut Ui| {
+        for (icon, label, p) in [
+            (
+                Icon::FolderOpen,
+                format!("Open {}", s.name),
+                Pick::Open(s.clone()),
+            ),
+            (
+                Icon::Runs,
+                "Open its runs".to_string(),
+                Pick::Runs(s.clone()),
+            ),
+            (
+                Icon::File,
+                "Copy path".to_string(),
+                Pick::CopyPath(s.clone()),
+            ),
+            (
+                Icon::Close,
+                format!("Forget {}", s.name),
+                Pick::Forget(s.clone()),
+            ),
+        ] {
+            // Runs are read from a folder on this computer.
+            if matches!(p, Pick::Runs(_)) && s.host.is_some() {
+                continue;
+            }
+            if menu_item(ui, Some(icon), &label, true).clicked() {
+                pick = Some(p);
+                ui.close();
+            }
         }
-        if menu_item(ui, Some(Icon::Close), &format!("Forget {}", s.name), true).clicked() {
-            pick = Some(Pick::Forget(s.clone()));
-            ui.close();
-        }
-    });
+    };
+    egui::Popup::menu(&mr).show(&mut menu);
+    egui::Popup::context_menu(&resp).show(&mut menu);
     let cname = format!("Open project {}, {}", s.name, word);
     resp.widget_info(move || {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cname.clone())
@@ -720,11 +834,10 @@ fn workspace_card(
     if pick.is_none() && resp.clicked() && !mr.hovered() {
         pick = Some(Pick::Open(s.clone()));
     }
-    // The full path on hover; the card shows it cut in the middle.
-    let _ = resp.on_hover_text(if s.path.is_empty() {
-        s.name.as_str()
-    } else {
-        s.path.as_str()
+    // Where it is, in full, on hover.
+    let _ = resp.on_hover_text(match &s.host {
+        Some(h) => harness_core::registry::spec(h, &s.path),
+        None => s.path.clone(),
     });
     pick
 }
@@ -741,36 +854,3 @@ fn bar_at(ui: &Ui, rect: Rect, frac: f32, fill: Color32, t: &Tokens) {
         );
     }
 }
-
-/// `host:/very/long/…/path` cut in the middle so both ends show.
-fn middle_ellipsis(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Galley> {
-    let font = FontId::new(12.0, egui::FontFamily::Proportional);
-    let col = theme::current(ui.ctx()).text_secondary;
-    let fits = |s: &str| {
-        ui.painter()
-            .layout_no_wrap(s.to_string(), font.clone(), col)
-            .size()
-            .x
-            <= width
-    };
-    if fits(text) {
-        return ui.painter().layout_no_wrap(text.to_string(), font, col);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    for keep in (4..chars.len()).rev() {
-        let head = keep / 2;
-        let tail = keep - head;
-        let s: String = chars[..head]
-            .iter()
-            .chain(['…'].iter())
-            .chain(chars[chars.len() - tail..].iter())
-            .collect();
-        if fits(&s) {
-            return ui.painter().layout_no_wrap(s, font, col);
-        }
-    }
-    ui.painter().layout_no_wrap("…".to_string(), font, col)
-}
-
-#[allow(dead_code)]
-fn _unused(_: Colour) {}

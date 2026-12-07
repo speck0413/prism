@@ -1658,24 +1658,26 @@ impl App {
                                     .as_ref()
                                     .and_then(|id| card.topics.iter().find(|t| &t.id == id))
                                     .map_or("Choose…".to_string(), |t| t.label.clone());
-                                let cb = egui::ComboBox::from_id_salt("topic_card_other")
-                                    .selected_text(shown)
-                                    .show_ui(ui, |ui| {
-                                        for o in CardForm::others(&card) {
-                                            let is = ui_state.other.as_deref() == Some(&o.id);
-                                            let r = ui.selectable_label(is, &o.label);
-                                            accessible_name(
-                                                ui.ctx(),
-                                                &r,
-                                                &format!("Pick topic {}", o.label),
-                                            );
-                                            if r.clicked() {
-                                                ui_state.other = Some(o.id.clone());
-                                                ui_state.sel = i;
-                                            }
+                                let cb = dropdown(ui, None, &shown, "Other topic", false);
+                                egui::Popup::menu(&cb).show(|ui| {
+                                    for o in CardForm::others(&card) {
+                                        let is = ui_state.other.as_deref() == Some(&o.id);
+                                        let r = menu_item(ui, is.then_some(Icon::Check), &o.label, true);
+                                        let name = format!("Pick topic {}", o.label);
+                                        r.widget_info(move || {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                name.clone(),
+                                            )
+                                        });
+                                        if r.clicked() {
+                                            ui_state.other = Some(o.id.clone());
+                                            ui_state.sel = i;
+                                            ui.close();
                                         }
-                                    });
-                                accessible_name(ui.ctx(), &cb.response, "Other topic");
+                                    }
+                                });
                                 r
                             })
                             .inner
@@ -1723,6 +1725,27 @@ impl App {
         let now = t.index.current().label.clone();
         let mut line: Option<String> = None;
         let mut select_toggle = false;
+        // What each topic holds, for the rows: "4 messages · 2 h ago".
+        let now_s = harness_core::detached::now();
+        let details: Vec<String> = t
+            .index
+            .threads
+            .iter()
+            .map(|th| {
+                let n = th.turns.max(th.messages.len());
+                format!(
+                    "{n} message{} · {}",
+                    if n == 1 { "" } else { "s" },
+                    crate::fmt::ago(now_s, th.last_used)
+                )
+            })
+            .collect();
+        let also: Vec<String> = self
+            .chat
+            .forced
+            .iter()
+            .map(|(n, _)| context_name(n))
+            .collect();
         ui.horizontal_wrapped(|ui| {
             let auto = rows.first().is_some_and(|r| r.3);
             let shown = rows
@@ -1730,31 +1753,47 @@ impl App {
                 .find(|r| r.3)
                 .map(|r| r.1.clone())
                 .unwrap_or_default();
-            let text = if auto && !now.is_empty() {
-                format!("Topic: Auto ({now})")
-            } else {
+            let text = if !auto {
                 format!("Topic: {shown}")
+            } else if now.is_empty() {
+                "Topic: Auto".to_string()
+            } else {
+                format!("Topic: Auto ({now})")
             };
-            let r = egui::ComboBox::from_id_salt("topic_selector")
-                .selected_text(text)
-                .show_ui(ui, |ui| {
-                    for (key, label, brief, on) in &rows {
-                        let r = ui.selectable_label(*on, label);
-                        let r = if brief.is_empty() || key == "auto" {
-                            r
-                        } else {
-                            r.on_hover_text(brief)
-                        };
-                        if r.clicked() {
-                            line = Some(if key == "auto" {
-                                "/topic auto".to_string()
-                            } else {
-                                format!("/topic {key}")
-                            });
+            // T-05: a chosen topic is a mode, so it looks like one (lock, accent) and has its
+            // way back next to it; the list opens upward, clear of the status bar.
+            let r = dropdown(
+                ui,
+                (!auto).then_some(Icon::Lock),
+                &text,
+                "Topic selector",
+                !auto,
+            );
+            egui::Popup::menu(&r)
+                .align(egui::RectAlign::TOP_START)
+                .width(320.0)
+                .show(|ui| {
+                    ui.set_min_width(320.0);
+                    for (key, label, _, on) in &rows {
+                        let detail = key
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| details.get(n - 1))
+                            .map_or("", String::as_str);
+                        let icon = on.then_some(Icon::Check);
+                        if menu_item_key(ui, icon, label, detail, true).clicked() {
+                            line = Some(format!("/topic {key}"));
+                            ui.close();
                         }
                     }
                 });
-            accessible_name(ui.ctx(), &r.response, "Topic selector");
+            if !auto
+                && icons::icon_button_sized(ui, Icon::Close, "Back to Auto", 14.0, 28.0)
+                    .on_hover_text("Back to Auto: Harness picks the topic for each message")
+                    .clicked()
+            {
+                line = Some("/topic auto".to_string());
+            }
             let selecting = self.chat.select.is_some();
             let can = !self.chat.busy
                 && t.blocks()
@@ -1774,13 +1813,21 @@ impl App {
             match &choices {
                 Some(c) if !c.is_empty() => {
                     for (answer, label) in c {
-                        if ui.button(label).clicked() {
+                        if button_compact(ui, label, true).clicked() {
                             line = Some(format!("\u{1}{answer}"));
                         }
                     }
                 }
                 Some(_) => help(ui, "Type the numbers (1,3), all or none."),
                 None => {}
+            }
+            // In the row, so the message box does not jump when something is added (C-07).
+            if !also.is_empty() {
+                ui.label(
+                    RichText::new(format!("Claude will also read: {}", also.join(", ")))
+                        .size(12.0)
+                        .color(theme::current(ui.ctx()).text_secondary),
+                );
             }
         });
         if select_toggle {
@@ -1809,20 +1856,6 @@ impl App {
             self.select_bar(ui, &t);
         }
         self.topic_bar(ui);
-        if !self.chat.forced.is_empty() {
-            let names: Vec<&str> = self.chat.forced.iter().map(|(n, _)| n.as_str()).collect();
-            help(
-                ui,
-                &format!(
-                    "Claude will also read: {}",
-                    names
-                        .iter()
-                        .map(|n| context_name(n))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            );
-        }
         let id = ui.id().with("chat_input_field");
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));

@@ -133,7 +133,6 @@ pub(crate) enum Main {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ribbon {
     Home,
-    View,
     Settings,
 }
 
@@ -212,8 +211,6 @@ pub struct App {
     pub(crate) main: Main,
     /// The last view that was not Settings (where leaving Settings goes back to).
     pub(crate) last_view: Main,
-    pub(crate) open_tabs: Vec<Main>,
-    pub(crate) ribbon: Ribbon,
     pub(crate) ribbon_collapsed: bool,
     pub(crate) drawer: Option<Drawer>,
     pub(crate) palette: Option<Palette>,
@@ -286,8 +283,6 @@ impl App {
             skipped_sign_in: false,
             main: Main::Dashboard,
             last_view: Main::Dashboard,
-            open_tabs: Vec::new(),
-            ribbon: Ribbon::Home,
             ribbon_collapsed: false,
             drawer: None,
             palette: None,
@@ -680,7 +675,6 @@ impl App {
         self.setup = SetupState::default();
         self.hints.clear();
         self.banner = None;
-        self.open_tabs.clear();
         self.drawer = None;
         self.dash.dirty = true;
         // Dashboard first when several workspaces are known; otherwise straight to Chat.
@@ -740,7 +734,6 @@ impl App {
         self.setup = SetupState::default();
         self.hints.clear();
         self.banner = None;
-        self.open_tabs.clear();
         self.drawer = None;
         self.dash.dirty = true;
         self.link_down = false;
@@ -945,34 +938,19 @@ impl App {
 
     /// Show a main-area tab (opening it first when it is a closable one).
     pub(crate) fn show_main(&mut self, m: Main) {
-        if m == Main::Settings && !self.open_tabs.contains(&m) {
-            self.open_tabs.push(m);
-        }
         self.main = m;
-        // F-01: the tab row follows the page.
-        if m == Main::Settings {
-            self.ribbon = Ribbon::Settings;
-        } else {
-            self.ribbon = Ribbon::Home;
+        if m != Main::Settings {
             self.last_view = m;
         }
         self.on_view_shown(m);
     }
 
-    pub(crate) fn close_main(&mut self, m: Main) {
-        self.open_tabs.retain(|t| *t != m);
-        if m == Main::Settings && self.ribbon == Ribbon::Settings {
-            self.ribbon = Ribbon::Home;
-        }
-        if self.main == m {
-            self.main = if m == Main::Settings && self.last_view != Main::Settings {
-                self.last_view
-            } else if self.ws.is_some() {
-                Main::Chat
-            } else {
-                Main::Dashboard
-            };
-            self.on_view_shown(self.main);
+    /// The tab that owns the page on screen (F-01): the tab row always follows the page.
+    pub(crate) fn ribbon(&self) -> Ribbon {
+        if self.main == Main::Settings {
+            Ribbon::Settings
+        } else {
+            Ribbon::Home
         }
     }
 

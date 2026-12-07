@@ -74,9 +74,6 @@ impl App {
                                 .text_style(theme::dense())
                                 .color(t.text_secondary),
                         );
-                        if button(ui, "Open folder…").clicked() {
-                            self.pick_folder();
-                        }
                     });
                 });
         }
@@ -88,7 +85,13 @@ impl App {
                     theme::SIDE_PANEL_NARROW
                 })
                 .frame(bar(t.surface_paper, Margin::symmetric(8, 8)))
-                .show(ui, |ui| self.sidebar(ui, &t));
+                .show(ui, |ui| {
+                    if self.main == Main::Settings && stage == Stage::Main {
+                        self.settings_nav(ui, &t);
+                    } else {
+                        self.sidebar(ui, &t);
+                    }
+                });
         }
         let main_fill = t.surface_app;
         egui::CentralPanel::default()
@@ -194,25 +197,20 @@ impl App {
             ui.add_space(2.0);
             self.folder_switcher(ui, t);
             ui.add_space(6.0);
-            let tabs: &[(Ribbon, &str)] = &[
-                (Ribbon::Home, "Home"),
-                (Ribbon::View, "View"),
-                (Ribbon::Settings, "Settings"),
-            ];
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (tab, label) in tabs {
-                if ribbon_tab(ui, label, self.ribbon == *tab, false, t).clicked() {
-                    self.ribbon = *tab;
-                    self.ribbon_collapsed = false;
-                    if *tab == Ribbon::Settings && self.ws.is_some() {
-                        self.show_main(Main::Settings);
-                    }
-                    if *tab != Ribbon::Settings && self.main == Main::Settings {
-                        // Leaving the Settings tab leaves the Settings page.
-                        let back = self.last_view;
-                        self.show_main(back);
-                    }
+            // The tab is the page's owner (F-01); Settings needs a project (W-05).
+            let on = self.ribbon();
+            if ribbon_tab(ui, "Home", on == Ribbon::Home, t).clicked() {
+                self.ribbon_collapsed = false;
+                if on != Ribbon::Home {
+                    let back = self.last_view;
+                    self.show_main(back);
                 }
+            }
+            if self.ws.is_some() && ribbon_tab(ui, "Settings", on == Ribbon::Settings, t).clicked()
+            {
+                self.ribbon_collapsed = false;
+                self.show_main(Main::Settings);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -339,13 +337,13 @@ impl App {
             t.text_secondary,
         );
         r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Folder switcher")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Project switcher")
         });
-        let r = r.on_hover_text("Switch folder");
-        self.folder_menu(&r);
+        let r = r.on_hover_text("Switch project");
+        self.folder_menu(&r, t);
     }
 
-    fn folder_menu(&mut self, r: &Response) {
+    fn folder_menu(&mut self, r: &Response, t: &Tokens) {
         let mut open: Option<std::path::PathBuf> = None;
         let mut pick = false;
         let mut connect = false;
@@ -356,10 +354,14 @@ impl App {
             .filter(|p| p.is_dir())
             .cloned()
             .collect();
-        egui::Popup::menu(r).show(|ui| {
-            ui.set_min_width(260.0);
-            if menu_item(ui, Some(Icon::FolderOpen), "Open folder…", true).clicked() {
+        let mut path = false;
+        egui::Popup::menu(r).width(280.0).show(|ui| {
+            if menu_item(ui, Some(Icon::FolderOpen), "Open project…", true).clicked() {
                 pick = true;
+                ui.close();
+            }
+            if menu_item(ui, None, "Type a folder path…", true).clicked() {
+                path = true;
                 ui.close();
             }
             if menu_item(ui, Some(Icon::Cloud), "Connect to a computer…", true).clicked() {
@@ -368,29 +370,27 @@ impl App {
             }
             if !recent.is_empty() {
                 ui.add_space(4.0);
-                hairline(ui);
+                let (line, _) = ui.allocate_exact_size(egui::vec2(280.0, 1.0), Sense::hover());
+                ui.painter().rect_filled(line, 0, t.border_hairline);
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Recent")
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
+                ui.label(RichText::new("  Recent").size(12.0).color(t.text_secondary));
             }
             for p in &recent {
                 let name = crate::fmt::folder_name(p);
-                if menu_item(
-                    ui,
-                    Some(Icon::Home),
-                    &format!("Open recent folder {name}"),
-                    true,
-                )
-                .clicked()
-                {
+                let r = menu_item(ui, Some(Icon::FolderOpen), &name, true);
+                let label = format!("Open recent project {name}");
+                r.widget_info(move || {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+                });
+                if r.on_hover_text(crate::fmt::home_path(p)).clicked() {
                     open = Some(p.clone());
                     ui.close();
                 }
             }
         });
+        if path {
+            self.type_folder_path();
+        }
         if pick {
             self.pick_folder();
         }
@@ -405,8 +405,7 @@ impl App {
     // ---- ribbon ----
 
     fn command_row(&mut self, ui: &mut Ui, t: &Tokens, short: bool) {
-        let tab = self.ribbon;
-        let groups = self.ribbon_groups(tab);
+        let groups = self.ribbon_groups(self.ribbon());
         let mut run: Option<Cmd> = None;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
@@ -417,8 +416,8 @@ impl App {
             let n_groups = groups.len();
             for (gi, g) in groups.iter().enumerate() {
                 let mut shown: Vec<&Spec> = Vec::new();
-                for c in &g.cmds {
-                    let w = command_width(ui, c, !short && !c.icon_only);
+                for c in g {
+                    let w = command_width(ui, c, !short);
                     if used + w <= avail {
                         used += w + 2.0;
                         shown.push(c);
@@ -430,8 +429,7 @@ impl App {
                     continue;
                 }
                 for c in &shown {
-                    let labelled = !short && !c.icon_only;
-                    if let Some(cmd) = self.ribbon_command(ui, c, labelled, t) {
+                    if let Some(cmd) = ribbon_command(ui, c, !short, t) {
                         run = Some(cmd);
                     }
                 }
@@ -450,7 +448,7 @@ impl App {
                 let r = icons::icon_button_sized(ui, Icon::MoreHoriz, "More commands", 18.0, 28.0);
                 egui::Popup::menu(&r).show(|ui| {
                     for c in &overflow {
-                        if menu_item(ui, Some(c.icon), &c.label, c.enabled).clicked() {
+                        if menu_item(ui, Some(c.icon), &c.label, true).clicked() {
                             run = Some(c.cmd);
                             ui.close();
                         }
@@ -458,183 +456,6 @@ impl App {
                 });
             }
         });
-        if let Some(c) = run {
-            self.run_cmd(c);
-        }
-    }
-
-    /// One ribbon command. Returns the command when it should run now (menu commands run their
-    /// items themselves).
-    fn ribbon_command(&mut self, ui: &mut Ui, c: &Spec, labelled: bool, t: &Tokens) -> Option<Cmd> {
-        let w = command_width(ui, c, labelled);
-        let sense = if c.enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), sense);
-        if ui.is_rect_visible(rect) {
-            if c.pressed {
-                ui.painter().rect(
-                    rect,
-                    4,
-                    t.action_selected,
-                    Stroke::new(1.0, t.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-            } else if c.enabled && r.hovered() {
-                ui.painter().rect_filled(rect, 4, t.action_hover);
-            }
-            let ink = if c.enabled {
-                t.text_primary
-            } else {
-                t.text_disabled
-            };
-            let mut x = rect.min.x + 8.0;
-            icons::paint(
-                ui,
-                c.icon,
-                Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)),
-                ink,
-            );
-            x += 16.0;
-            if labelled {
-                x += 6.0;
-                let g = ui.painter().layout_no_wrap(
-                    c.label.clone(),
-                    FontId::new(13.0, egui::FontFamily::Proportional),
-                    ink,
-                );
-                let gh = g.size().y;
-                let gw = g.size().x;
-                ui.painter()
-                    .galley(Pos2::new(x, rect.center().y - gh / 2.0), g, ink);
-                x += gw;
-            }
-            if c.menu {
-                icons::paint(
-                    ui,
-                    Icon::ExpandMore,
-                    Rect::from_center_size(
-                        Pos2::new(x + 7.0 + 2.0, rect.center().y),
-                        Vec2::splat(14.0),
-                    ),
-                    ink.gamma_multiply(0.7),
-                );
-            }
-            if c.badge > 0 {
-                let center = Pos2::new(x + 6.0 + 9.0, rect.center().y);
-                ui.painter().circle_filled(center, 9.0, t.error.solid);
-                ui.painter().text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    c.badge.min(99).to_string(),
-                    FontId::new(12.0, crate::fonts::semibold()),
-                    t.error.on_solid,
-                );
-            }
-        }
-        let name = if c.menu {
-            format!("{} menu", c.label.trim_end_matches('…'))
-        } else {
-            c.label.clone()
-        };
-        let (enabled, pressed) = (c.enabled, c.pressed);
-        r.widget_info(move || {
-            if pressed {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, true, name.clone())
-            } else {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name.clone())
-            }
-        });
-        let r = if c.enabled {
-            match (labelled, crate::commands::shortcut(c.cmd)) {
-                (_, Some(k)) => r.on_hover_text(format!("{} ({k})", c.label)),
-                (true, None) => r,
-                (false, None) => r.on_hover_text(c.label.as_str()),
-            }
-        } else {
-            r.on_hover_text(c.why)
-        };
-        if !c.enabled {
-            return None;
-        }
-        if c.menu {
-            self.ribbon_menu(c.cmd, &r);
-            None
-        } else if r.clicked() {
-            Some(c.cmd)
-        } else {
-            None
-        }
-    }
-
-    fn ribbon_menu(&mut self, cmd: Cmd, r: &Response) {
-        let mut run: Option<Cmd> = None;
-        let recent: Vec<std::path::PathBuf> = self
-            .settings
-            .recent
-            .iter()
-            .filter(|p| p.is_dir())
-            .cloned()
-            .collect();
-        let mut open: Option<std::path::PathBuf> = None;
-        egui::Popup::menu(r).show(|ui| match cmd {
-            Cmd::OpenFolder => {
-                if menu_item(ui, Some(Icon::FolderOpen), "Open folder…", true).clicked() {
-                    run = Some(Cmd::OpenFolder);
-                    ui.close();
-                }
-                if menu_item(ui, Some(Icon::FolderOpen), "Type a folder path…", true).clicked() {
-                    self.type_folder_path();
-                    ui.close();
-                }
-                for p in &recent {
-                    let name = crate::fmt::folder_name(p);
-                    if menu_item(
-                        ui,
-                        Some(Icon::Home),
-                        &format!("Open recent folder {name}"),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        open = Some(p.clone());
-                        ui.close();
-                    }
-                }
-            }
-            Cmd::Commands => {
-                if menu_item(ui, Some(Icon::Lightbulb), "Remember…", true).clicked() {
-                    run = Some(Cmd::Remember);
-                    ui.close();
-                }
-                if menu_item(ui, Some(Icon::Refresh), "Reload", true).clicked() {
-                    run = Some(Cmd::Reload);
-                    ui.close();
-                }
-                if menu_item(ui, Some(Icon::NoteAdd), "Add context…", true).clicked() {
-                    run = Some(Cmd::AddContext);
-                    ui.close();
-                }
-            }
-            Cmd::ThemeMenu => {
-                for (label, p) in [
-                    ("Light", egui::ThemePreference::Light),
-                    ("Dark", egui::ThemePreference::Dark),
-                    ("Match my computer", egui::ThemePreference::System),
-                ] {
-                    if menu_item(ui, None, label, true).clicked() {
-                        run = Some(Cmd::SetTheme(p));
-                        ui.close();
-                    }
-                }
-            }
-            _ => {}
-        });
-        if let Some(p) = open {
-            self.open_workspace(&p);
-        }
         if let Some(c) = run {
             self.run_cmd(c);
         }
@@ -772,7 +593,7 @@ impl App {
                 "Claude is answering your message",
             )
         } else {
-            (t.waiting, Icon::Pause, "Idle", "")
+            (t.waiting, Icon::Idle, "Idle", "")
         };
         let mut sign_in = false;
         let mut choose = false;
@@ -1298,8 +1119,13 @@ impl App {
             .stroke(Stroke::new(1.0, t.border_hairline))
             .corner_radius(theme::RADIUS_PANEL)
             .shadow(t.shadow_dialog);
+        // F-05: it drops from the search field, top right, not into the middle of the page.
         let m = egui::Modal::new(egui::Id::new("palette"))
-            .backdrop_color(t.scrim)
+            .area(
+                egui::Modal::default_area(egui::Id::new("palette"))
+                    .anchor(Align2::RIGHT_TOP, egui::vec2(-12.0, 5.0)),
+            )
+            .backdrop_color(Color32::TRANSPARENT)
             .frame(frame)
             .show(ctx, |ui| {
                 let w = 520.0f32.min(ctx.content_rect().width() - 24.0);
@@ -1313,7 +1139,8 @@ impl App {
                 });
                 hairline(ui);
                 egui::ScrollArea::vertical()
-                    .max_height(320.0)
+                    .max_height((ctx.content_rect().height() - 120.0).min(520.0))
+                    .min_scrolled_height(520.0)
                     .show(ui, |ui| {
                         ui.set_width(w);
                         ui.add_space(4.0);
@@ -1327,6 +1154,9 @@ impl App {
                         for (i, c) in rows.iter().enumerate() {
                             let (rect, r) =
                                 ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
+                            if i == p.selected {
+                                r.scroll_to_me(None);
+                            }
                             if i == p.selected || r.hovered() {
                                 ui.painter().rect_filled(
                                     rect.shrink2(egui::vec2(4.0, 0.0)),
@@ -1388,6 +1218,71 @@ impl App {
     }
 }
 
+/// One ribbon command: icon, label, a pressed state for the page shown, a red count when
+/// something there needs the person. Returns the command when clicked.
+fn ribbon_command(ui: &mut Ui, c: &Spec, labelled: bool, t: &Tokens) -> Option<Cmd> {
+    let w = command_width(ui, c, labelled);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if c.pressed {
+            ui.painter().rect(
+                rect,
+                4,
+                t.action_selected,
+                Stroke::new(1.0, t.border_strong),
+                egui::StrokeKind::Inside,
+            );
+        } else if r.hovered() {
+            ui.painter().rect_filled(rect, 4, t.action_hover);
+        }
+        let mut x = rect.min.x + 8.0;
+        icons::paint(
+            ui,
+            c.icon,
+            Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+            t.text_primary,
+        );
+        x += 16.0;
+        if labelled {
+            x += 6.0;
+            let g = ui.painter().layout_no_wrap(
+                c.label.clone(),
+                FontId::new(13.0, egui::FontFamily::Proportional),
+                t.text_primary,
+            );
+            let (gw, gh) = (g.size().x, g.size().y);
+            ui.painter()
+                .galley(Pos2::new(x, rect.center().y - gh / 2.0), g, t.text_primary);
+            x += gw;
+        }
+        if c.badge > 0 {
+            let center = Pos2::new(x + 6.0 + 9.0, rect.center().y);
+            ui.painter().circle_filled(center, 9.0, t.error.solid);
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                c.badge.min(99).to_string(),
+                FontId::new(12.0, crate::fonts::semibold()),
+                t.error.on_solid,
+            );
+        }
+    }
+    let (name, pressed) = (c.label.clone(), c.pressed);
+    r.widget_info(move || {
+        if pressed {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, true, name.clone())
+        } else {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone())
+        }
+    });
+    let r = match (labelled, crate::commands::shortcut(c.cmd)) {
+        (_, Some(k)) => r.on_hover_text(format!("{} ({k})", c.label)),
+        (true, None) => r,
+        (false, None) => r.on_hover_text(c.label.as_str()),
+    };
+    r.clicked().then_some(c.cmd)
+}
+
 /// The width of one ribbon command.
 fn command_width(ui: &Ui, c: &Spec, labelled: bool) -> f32 {
     let mut w = 8.0 + 16.0 + 8.0;
@@ -1399,9 +1294,6 @@ fn command_width(ui: &Ui, c: &Spec, labelled: bool) -> f32 {
         );
         w += 6.0 + g.size().x;
     }
-    if c.menu {
-        w += 18.0;
-    }
     if c.badge > 0 {
         w += 24.0;
     }
@@ -1409,7 +1301,7 @@ fn command_width(ui: &Ui, c: &Spec, labelled: bool) -> f32 {
 }
 
 /// A ribbon tab: 34 high, bottom-aligned in the 40 row.
-fn ribbon_tab(ui: &mut Ui, label: &str, selected: bool, contextual: bool, t: &Tokens) -> Response {
+fn ribbon_tab(ui: &mut Ui, label: &str, selected: bool, t: &Tokens) -> Response {
     let g = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::new(13.0, crate::fonts::semibold()),
@@ -1424,22 +1316,20 @@ fn ribbon_tab(ui: &mut Ui, label: &str, selected: bool, contextual: bool, t: &To
         sw: 0,
         se: 0,
     };
-    let (fill, ink, underline) = if contextual {
-        (t.usage.bg, t.usage.fg, t.usage.solid)
-    } else if selected {
-        (t.surface_app, t.text_primary, t.accent_fg)
+    let ink = if selected {
+        t.text_primary
     } else {
-        (Color32::TRANSPARENT, t.text_secondary, t.accent_fg)
+        t.text_secondary
     };
-    if selected || contextual {
-        ui.painter().rect_filled(tab, round, fill);
+    if selected {
+        ui.painter().rect_filled(tab, round, t.surface_app);
         ui.painter().rect_filled(
             Rect::from_min_size(
                 Pos2::new(tab.min.x + 10.0, tab.max.y - 6.0),
                 egui::vec2(tab.width() - 20.0, 2.0),
             ),
             0,
-            underline,
+            t.accent_fg,
         );
     } else if r.hovered() {
         ui.painter().rect_filled(tab, round, t.action_hover);

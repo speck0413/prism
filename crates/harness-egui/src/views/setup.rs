@@ -116,7 +116,8 @@ pub struct SetupState {
     pub(crate) section: Section,
     /// The Settings search box (UX-08).
     pub(crate) query: String,
-    pub(crate) saved_at: Option<std::time::Instant>,
+    /// The sections the search leaves, for the side panel.
+    pub(crate) shown: Vec<Section>,
     /// The check command typed on Check setup.
     pub(crate) check_new: String,
     /// "Turn the sandbox off?" is asked.
@@ -225,7 +226,6 @@ impl App {
             Ok(_) => {
                 self.toast(ok.to_string());
                 self.setup.dirty = true;
-                self.setup.saved_at = Some(std::time::Instant::now());
                 true
             }
             Err(e) => {
@@ -347,7 +347,24 @@ impl App {
         }
     }
 
-    /// Settings: a section nav on the left and the section's cards on the right.
+    /// The side panel while Settings shows (S-03): the search box and the sections, in the
+    /// place of the chat list.
+    pub(crate) fn settings_nav(&mut self, ui: &mut Ui, t: &Tokens) {
+        let r = text_field(ui, &mut self.setup.query, "Search settings");
+        accessible_name(ui.ctx(), &r, "Search settings");
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if self.setup.shown.is_empty() {
+            help(ui, "No setting matches.");
+        }
+        for s in self.setup.shown.clone() {
+            if nav_row(ui, s, self.setup.section == s, t).clicked() {
+                self.setup.section = s;
+            }
+        }
+    }
+
+    /// Settings: the section's cards. The sections are in the side panel (`settings_nav`).
     pub(crate) fn settings_view(&mut self, ui: &mut Ui) {
         if self.setup.dirty || self.setup.data.is_none() {
             self.refresh_setup();
@@ -356,48 +373,9 @@ impl App {
         self.sandbox_off_dialog(&ctx);
         let t = *theme::current(ui.ctx());
         let sections = Section::all(self.show_models);
+        self.setup.shown.clone_from(&sections);
         if !Section::all(self.show_models).contains(&self.setup.section) {
             self.setup.section = Section::Options;
-        }
-        let mut close = false;
-        // Page header, 40 high.
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(16, 0))
-            .show(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 40.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        // One caption-sized title row: no big heading over the page (HS-01).
-                        ui.label(
-                            RichText::new(format!("Settings · {}", self.setup.section.name()))
-                                .text_style(theme::title()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if button_compact(ui, "Close", true).clicked() {
-                                close = true;
-                            }
-                            if self
-                                .setup
-                                .saved_at
-                                .is_some_and(|s| s.elapsed() < std::time::Duration::from_secs(4))
-                            {
-                                ui.label(
-                                    RichText::new("Settings saved")
-                                        .text_style(theme::label())
-                                        .color(t.ok.fg),
-                                );
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_secs(4));
-                            }
-                        });
-                    },
-                );
-            });
-        hairline(ui);
-        if close {
-            self.close_main(crate::app::Main::Settings);
-            return;
         }
         let Some(d) = self.setup.data.as_ref() else {
             return;
@@ -487,30 +465,7 @@ impl App {
         if !sections.is_empty() && !sections.contains(&self.setup.section) {
             self.setup.section = sections[0];
         }
-        {
-            egui::Panel::left("settings_nav")
-                .exact_size(theme::SETTINGS_NAV)
-                .frame(
-                    egui::Frame::new()
-                        .fill(t.surface_paper)
-                        .inner_margin(egui::Margin::symmetric(8, 8)),
-                )
-                .show(ui, |ui| {
-                    let r = text_field(ui, &mut self.setup.query, "Search settings");
-                    accessible_name(ui.ctx(), &r, "Search settings");
-                    ui.add_space(4.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if sections.is_empty() {
-                        help(ui, "No setting matches.");
-                    }
-                    for s in &sections {
-                        let on = self.setup.section == *s;
-                        if nav_row(ui, *s, on, &t).clicked() {
-                            self.setup.section = *s;
-                        }
-                    }
-                });
-        }
+        self.setup.shown = sections;
         let cur = self.setup.section;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1105,9 +1060,9 @@ impl App {
 
 fn nav_row(ui: &mut Ui, s: Section, on: bool, t: &Tokens) -> egui::Response {
     let (rect, r) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 37.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
     if on {
-        ui.painter().rect_filled(rect, 4, t.action_selected);
+        selected_row(ui, rect, t);
     } else if r.hovered() {
         ui.painter().rect_filled(rect, 4, t.action_hover);
     }

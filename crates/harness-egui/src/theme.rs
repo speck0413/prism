@@ -206,19 +206,14 @@ pub const RADIUS_DIALOG: u8 = 12;
 
 pub const SIDE_PANEL: f32 = 240.0;
 pub const SIDE_PANEL_NARROW: f32 = 200.0;
-pub const DETAIL_PANEL: f32 = 340.0;
 pub const STATUS_BAR: f32 = 22.0;
 pub const TAB_ROW: f32 = 40.0;
 /// App bar 40 + command row 44 = 84 (UI-02).
 pub const COMMAND_ROW: f32 = 44.0;
-pub const FILE_TABS: f32 = 30.0;
 pub const STATUS_HEADER: f32 = 32.0;
 pub const DRAWER_TABS: f32 = 34.0;
 pub const DRAWER: f32 = 260.0;
-pub const SETTINGS_NAV: f32 = 216.0;
 pub const READING_WIDTH: f32 = 760.0;
-pub const PHONE_BAR_TOP: f32 = 48.0;
-pub const PHONE_BAR_BOTTOM: f32 = 56.0;
 
 fn h(name: &str) -> TextStyle {
     TextStyle::Name(name.into())

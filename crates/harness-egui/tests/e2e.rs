@@ -52,9 +52,9 @@ fn the_context_panel_shows_the_session_numbers() {
         dispatch_line("claude-haiku-9-1", 0.01, None).replace("s-claude-haiku-9-1", "ctx1"),
     )
     .unwrap();
-    // Context use is a tab of the bottom panel, opened from the View ribbon.
-    click(&mut h, "View");
-    click(&mut h, "Context use");
+    // Context use is a tab of the bottom panel: F6, the gauge in the status bar, or Ctrl+K.
+    h.key_press(egui::Key::F6);
+    h.run_ok();
     wait_until(&mut h, "numbers", |h| {
         h.query_by_label_contains("6,000 / 200,000 tokens (3%)")
             .is_some()
@@ -467,7 +467,6 @@ fn remember_saves_on_enter_and_is_not_a_change_made_outside() {
     // "changed outside Harness" banner; a real outside change still does.
     let env = Env::new();
     let mut h = open_main(&env);
-    click(&mut h, "Commands menu");
     click(&mut h, "Remember…");
     wait_until(&mut h, "dialog", |h| has(h, "Remember something"));
     type_into(&mut h, "What to remember", "we use tabs");
@@ -494,8 +493,8 @@ fn without_a_folder_dialog_the_path_can_be_typed() {
     env.init_workspace();
     env.sign_in();
     let mut h = env.harness(env.config(false));
-    wait_until(&mut h, "welcome", |h| has(h, "Open a project folder"));
-    click(&mut h, "Open folder…");
+    wait_until(&mut h, "welcome", |h| has(h, "Open a project"));
+    click(&mut h, "Open project…");
     wait_until(&mut h, "path box", |h| {
         has(
             h,
@@ -519,14 +518,17 @@ fn the_models_page_opens_after_model_choices_are_turned_on() {
     click(&mut h, "Show model choices (advanced)");
     wait_until(&mut h, "models section", |h| has(h, "Models section"));
     click(&mut h, "Models section");
-    wait_until(&mut h, "models page", |h| has(h, "Settings · Models"));
+    let on_models = |h: &egui_kittest::Harness<'static, harness_egui::App>| {
+        h.query_by_label_contains("Default model:").is_some()
+    };
+    wait_until(&mut h, "models page", on_models);
     // The app's own harness.toml write reaches the watcher later: the page stays.
     let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < end {
         h.run_ok();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert!(has(&h, "Settings · Models"), "the Models page stays open");
+    assert!(on_models(&h), "the Models page stays open");
     assert!(
         h.state().reload_hint().is_none(),
         "the app's own setting is not a change made outside: {:?}",
@@ -817,4 +819,145 @@ fn selected_messages_move_to_another_topic_and_leave_a_note() {
     h.key_press(egui::Key::Escape);
     h.run_ok();
     wait_until(&mut h, "ended", |h| !has(h, "Select message 1"));
+}
+
+/// A walk through every page at 1440 x 900, one PNG each (`tour-*`): what a reviewer looks at.
+#[test]
+fn a_tour_of_every_page_leaves_a_picture_of_each() {
+    let env = Env::new();
+    // Welcome, signed out, nothing known.
+    let mut h = env.sized(env.config(false), (1440.0, 900.0));
+    wait_until(&mut h, "welcome", |h| has(h, "Open a project"));
+    shot(&mut h, "tour-01-welcome-signed-out");
+    drop(h);
+    // A project with an earlier two-topic chat and three calls on record.
+    two_topic_chat(&env);
+    env.sign_in();
+    std::fs::create_dir_all(env.ws_root().join(".harness/runs")).unwrap();
+    std::fs::write(
+        env.ws_root().join(".harness/runs/dispatches.jsonl"),
+        format!(
+            "{}{}{}",
+            dispatch_line("claude-haiku-9-1", 0.0042, None),
+            dispatch_line("claude-sonnet-9-1", 0.20, None).replace("1500", "771"),
+            dispatch_line("claude-sonnet-9-1", 0.31, None)
+                .replace("1500", "95000")
+                .replace("\"is_error\":false", "\"is_error\":true"),
+        ),
+    )
+    .unwrap();
+    let mut h = env.sized(env.config(true), (1440.0, 900.0));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    click(&mut h, "Dashboard");
+    wait_until(&mut h, "card", |h| h.state().dashboard_cards().len() == 1);
+    shot_both(&mut h, "tour-02-dashboard");
+    click(&mut h, "Chat");
+    wait_until(&mut h, "chat", |h| has(h, "Message"));
+    shot(&mut h, "tour-03-chat-empty");
+    send_msg(&mut h, "hello there");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("echo hello there").is_some()
+    });
+    wait_until(&mut h, "idle", |h| !h.state().chat_busy());
+    shot_both(&mut h, "tour-04-chat-answered");
+    send_msg(&mut h, "slow");
+    wait_until(&mut h, "working", |h| has(h, "Ran a command: ls"));
+    shot(&mut h, "tour-05-chat-working");
+    send_msg(&mut h, "go on");
+    wait_until(&mut h, "idle", |h| !h.state().chat_busy());
+    click(&mut h, "Runs");
+    wait_until(&mut h, "runs", |h| has(h, "Start a run"));
+    shot_both(&mut h, "tour-06-runs");
+    h.key_press(egui::Key::F4);
+    h.run_ok();
+    for s in [
+        "Check setup",
+        "Memory",
+        "MCP servers",
+        "Subagents",
+        "Skills",
+        "Extensions",
+        "Options",
+    ] {
+        let label = format!("{s} section");
+        if has(&h, &label) {
+            click(&mut h, &label);
+            shot(
+                &mut h,
+                &format!("tour-07-settings-{}", s.to_lowercase().replace(' ', "-")),
+            );
+        }
+    }
+    h.ctx.set_theme(egui::Theme::Dark);
+    h.run_ok();
+    shot(&mut h, "tour-07-settings-options-dark");
+    h.ctx.set_theme(egui::Theme::Light);
+    h.key_press(egui::Key::F2);
+    h.run_ok();
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    wait_until(&mut h, "palette", |h| has(h, "Command search"));
+    shot(&mut h, "tour-08-palette");
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    h.key_press(egui::Key::F7);
+    h.run_ok();
+    shot(&mut h, "tour-09-logs");
+    h.key_press(egui::Key::F6);
+    h.run_ok();
+    shot(&mut h, "tour-10-context");
+    h.key_press(egui::Key::F12);
+    h.run_ok();
+    click(&mut h, "Project switcher");
+    shot(&mut h, "tour-11-folder-menu");
+}
+
+#[test]
+fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
+    // W-05, F-06, F-10, F-05.
+    let env = Env::new();
+    env.init_workspace();
+    let mut h = env.harness(env.config(false));
+    wait_until(&mut h, "welcome", |h| has(h, "Open a project"));
+    // No project: nothing grey in the ribbon, no Settings tab, no View tab anywhere.
+    for gone in [
+        "New chat",
+        "Chat",
+        "Runs",
+        "Settings",
+        "View",
+        "Commands menu",
+    ] {
+        assert!(!has(&h, gone), "{gone} is not offered without a project");
+    }
+    assert!(has(&h, "Dashboard") && has(&h, "Open project…"));
+    // Signed out: the palette offers Sign in.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    wait_until(&mut h, "palette", |h| has(h, "Run command Sign in"));
+    assert!(has(&h, "Run command Connect to a computer…"));
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    drop(h);
+    env.sign_in();
+    let mut h = env.harness(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    assert!(has(&h, "New chat") && has(&h, "Remember…") && has(&h, "Settings"));
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    wait_until(&mut h, "palette", |h| has(h, "Run command Logs"));
+    for all in [
+        "Settings: Options",
+        "Context use",
+        "Dark theme",
+        "Larger text",
+        "Show model choices",
+        "Type a folder path…",
+    ] {
+        assert!(has(&h, &format!("Run command {all}")), "{all}");
+    }
+    assert!(!has(&h, "Run command Sign in"));
+    // The palette runs what is chosen, and the tab follows the page.
+    click(&mut h, "Run command Settings: Options");
+    wait_until(&mut h, "options", |h| has(h, "Reduce motion"));
 }
