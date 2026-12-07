@@ -59,6 +59,49 @@ esc_need_text: That option needs a line of text: add --text "...".
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
+topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+topic_cache_warm: cache warm
+topic_cache_cold: cache cold
+topic_widened: Carrying on. The topic is now "{{label}}".
+topic_started: New topic "{{label}}". /back returns to "{{parent}}".
+topic_started_bare: New topic. Your next message names it.
+topic_back: Back on "{{label}}".
+topic_back_none: There is no earlier topic to go back to.
+topic_none: No topics yet.
+topic_header: Topics in this chat:
+topic_row: {{n}}. {{label}} ({{messages}} messages, {{files}} files){{related}}{{here}}
+topic_related: ", linked to {{labels}}"
+topic_route: This looks like "{{label}}" ({{tokens}}k, {{cache}}, about ${{carry}} to carry on there). Enter = go there | c = carry on here | n = new topic | p = bring topics of other chats
+topic_chat_named: This chat is called "{{name}}".
+topic_usage_rename: Usage: /rename-topic [number] new label
+topic_usage_merge: Usage: /merge-topic 2 into 1 (numbers from /topics)
+topic_usage_move: Usage: /move-topic [last|3|2-4] to 2 (numbers from /topics messages and /topics)
+topic_usage_split: Usage: /split-topic [last|3|2-4] label (those messages become a new topic)
+topic_renamed: Topic renamed to "{{label}}".
+topic_merged: "{{from}}" is now part of "{{into}}".
+topic_moved: Moved {{count}} message(s) to "{{label}}".
+topic_move_none: No such message in this topic (see /topics messages).
+topic_split: Those messages are now their own topic, "{{label}}", linked to this one.
+topic_auto: Auto: the topic is chosen for each message.
+topic_auto_label: Auto
+topic_auto_brief: the topic is chosen for each message
+topic_chosen: Using "{{label}}" for every message until you choose Auto (/topic auto).
+topic_selector_header: Topic for your messages (/topic auto or /topic N):
+topic_brief_line: "     {{brief}}"
+topic_more: More: /topic (choose the topic), /topics help (manage topics).
+topic_now: "[topic: {{label}}]"
+topic_now_chosen: "[topic: {{label}}, chosen]"
+topic_removed: Removed {{count}} message(s) from this topic.
+topic_here: " (you are here)"
+topic_row_other: {{n}}. {{label}} (chat "{{chat}}", {{messages}} messages, {{files}} files)
+topic_pick: Pick the topics to make searchable: numbers (1,3), all or none. Enter adds none.
+topic_searchable: {{count}} topic(s) are searchable now; the agent is told with your next message.
+topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
+topic_import_none: Nothing to bring.
+topic_import_empty: No other topics to bring from.
+topic_import_chat_none: No chat here is called {{chat}}.
+topic_goto_none: There is no topic number {{n}}.
+topic_goto: Now on "{{label}}".
 ---
 One short line per message the harness puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the harness fills in. A key you delete or leave

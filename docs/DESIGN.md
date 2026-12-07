@@ -731,6 +731,106 @@ in the two front ends. The guard test `crates/harness-core/tests/hardcoded_promp
 words, capital, sentence punctuation) or start `You `, `Reply`, `Owner feedback`, and fails with
 `file:line`. `tests/prose-allowlist.txt` lists the exceptions, with the reason; a stale line fails too.
 
+## Topics (on branch `topics`; on by default there; needs blind benchmark + owner approval to merge)
+
+Status: built on branch `topics`. **On by default** on that branch (`[topics] enabled = false` turns
+it all off; nothing is written then). Per the owner it is to be tried first; it is not to be merged
+to main until the blind benchmark below has been run and the owner approves.
+
+**Idea.** A chat can run for days. Inside it, a *topic* is a thread (one backend session, Claude Code
+or pi). The chat keeps a plain, greppable transcript of every topic, so nobody has to think about
+"clear" or "new" or fear losing context: when the user refers to something that is not in the
+current thread (`@we discussed the retry limit`), the agent searches the other topics' files. Like
+channels in a chat tool: related but separate context. Topics belong to one chat only; a new chat
+starts with none (a topic of another chat is reachable only by `/import-topic` or `search = "all"`).
+
+**Files.** `.harness/chats/<chat>/index.json`: the threads, each with its backend session id, label,
+files touched, the user's recent messages, last used, approximate context tokens and a cache-warm
+estimate. `.harness/chats/<chat>/topics/<thread>.md`: label, files touched, then the turns as text
+(`## user`, `## assistant`; no tool calls or results), updated as the thread runs. No model writes
+either. The folder is gitignored (`chats/`). It sits under `.harness/`, so the agent can read it and
+never write it: Claude's edit tools are denied on `.harness/chats/**` (`GUARDED`), and pi and
+commands run in the sandbox with `.harness/` read-only (tested with bubblewrap).
+
+**Chats are walled off from each other; topics inside a chat are not.** A chat is named by its
+first topic ("let's research TVs"). Every topic of a chat is searchable by default. A new chat
+knows nothing of any other: its agent is never told the other chats exist. Another chat's topics
+are reachable only by `/import-topic` (an explicit import, stored in the index) or by
+`[topics] search = "all"`. The wall is what the agent is *told*, not a sandbox: all of
+`.harness/chats/` is readable to it (a hard wall would need per-chat read denies).
+
+**Access, not pasting.** The agent gets no topic text up front. One line of `prompts/topic-access.md`
+lists the chat's other topics as `label = file` (names and paths only) and says to grep them when
+the user refers to something not in this conversation. The line rides with a thread's first
+message, with a message that has an `@word` (such a message never triggers routing: it stays put
+and the agent searches), and with the next message after an import. The harness does not parse
+prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
+pasting a log cost 4-7 times its path.)
+
+**Detector** (`topics::Detector`, replaceable: a classifier chosen by the benchmark drops in). The
+default, `Overlap`, costs nothing: paths in the message against the files the thread touched,
+subject words against the label and the last three messages, the idle gap, and the thread's size
+(under `min_tokens` it says *same*). It returns same, changed or unsure. Only on *unsure*, and only
+when `[topics] judge` names a command (prompt `prompts/topic-judge.md` on stdin, answer `SAME` or
+`CHANGED`), a `Judge` is asked; otherwise unsure means carry on. The label is the first words of the
+thread's first message; `[topics] label` may name a one-shot command instead
+(`prompts/topic-label.md`).
+
+**Behaviour.** The detector answers "which topic does this message belong to": the current one,
+an existing one, or a new one.
+- *Current:* send. *New* below `offer_tokens` of carried context: send, and widen the label with the
+  new subject words (continuing is cheap, even for an unrelated topic).
+- *New* at or above it, once per session, one line with dollars (token counts, `warm_secs` for the
+  cache, `input_usd_per_mtok` for price; a warm cache reads at a tenth of the input price, a cold one
+  writes at a quarter more):
+  `72k carried, cache cold: about $0.27 to carry on, $0.02 for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats`.
+  Enter carries on and widens the label; `n` starts a new thread, linked to this one (parent and
+  related links in the index); `p` offers topics of other chats to make searchable (access only),
+  then starts the new thread. Any other line carries on and is then handled normally.
+- *Existing* (the message shares clearly more with another topic than with this one: "I bought TV X"
+  after a mixer topic): offered at any size, every time: `This looks like "TVs" (...). Enter = go
+  there | c = carry on here | n = new topic | p = ...`. Enter resumes that topic's session and sends
+  the message there. Example: "let's research TVs" names the chat and the first topic; "what mixer
+  goes with surround sound" offers a new topic "Mixer" linked to TVs; "I bought TV X" offers to go
+  back to TVs; a new chat "Christmas lights" knows nothing of the first.
+- Commands: `/topics` (list, with links; `/topics N` goes to topic N), `/new-topic [label]`,
+  `/import-topic [other|<chat>]`, `/back` (resume the parent's session), and, minimal, `/rename-topic
+  [N] label`, `/merge-topic A into B` (B takes A's messages, files and turns; A is removed),
+  `/move-topic last to N` (the last message and its answer), `/split-topic label` (the last message
+  becomes a new linked topic). A switch ends the live session and resumes or starts another; the old
+  one stays resumable.
+- *Selector:* `/topic` shows Auto first (the router decides, the default) and then every topic with
+  its brief; `/topic N` sends every message against topic N until `/topic auto`. Every message shows
+  `[topic: ...]` (with `, chosen` when pinned). `Topics::selector()` and `Topics::pin()` are the API a
+  front end draws from; only the line-mode chat (`harness chat`) uses them so far.
+- *Briefs:* each topic has a label and a 1-3 line brief of what it is about overall (index and file
+  header). It is the topic's top keywords unless `[topics] brief` names a small-model command, and is
+  written again after `brief_every` (5) new messages. Shown by `/topics` and the selector.
+- *Prune and migrate:* `/topics messages` numbers the topic's messages; `/move-topic [last|3|2-4] to
+  N`, `/remove-topic [range]`, `/split-topic [range] label`, `/merge-topic A into B`, `/rename-topic`.
+  The topic files are the source of truth: moved messages (with their answers) are rewritten into
+  the target's file, so they are searchable there, and the index follows. A session's own memory
+  is not edited (an agent that already read a message still has it in that session).
+  These are advanced: `/topics` ends with a hint and `/topics help` lists them; nothing asks for them.
+- Off (`enabled = false`): none of this runs, nothing is written, and `/topics` is an ordinary message.
+
+**Code.** `harness-core/src/topics.rs` (index, files, detector, judge, cost, the `Topics` state
+machine that takes lines and returns what to print and do), glue in `harness/src/commands.rs`
+(plain `harness chat`; the TUI and the egui front end do not use it yet). Words: `topic_*` in
+`prompts/messages.md`, `topic-access.md`, `topic-judge.md`, `topic-label.md`.
+
+**Benchmark (before any merge; blind, arms fixed in advance).**
+*Stage 0, free:* replay existing transcripts (`.harness/runs/transcripts`) through the detector with
+no model: how often it fires, at what context size, with what idle gap and path overlap. If it
+rarely fires above `offer_tokens`, stop.
+*Stage 1:* replay multi-topic sessions (topic A, then B, then C where C needs a fact stated only in
+A, half the sequences where C needs nothing from earlier). Arms: (1) one long thread; (2) topic
+threads with searchable history (this design); (3) topic threads without it. Hidden checks on the
+fact from the earlier topic. Measure tokens and dollars per task, the check's pass rate, how often
+the agent searched, and how often it searched when it should not. Expect the cost difference to be
+clear and the pass rate difference to need more runs. The blind rule applies: the agent is never
+told which checks exist.
+
 ## Out of scope (fork or later)
 Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets, planning
 from a brief, project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`).

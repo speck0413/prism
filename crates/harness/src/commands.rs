@@ -9,6 +9,7 @@ use harness_core::reload::{Item, Reloadable};
 use harness_core::setup::{Overrides, Setup};
 use harness_core::stats::{self, GroupBy, Row};
 use harness_core::stream::{Done, Event};
+use harness_core::topics::{self, Topics};
 use harness_core::workspace::Workspace;
 use harness_core::{
     advisor, agents, catalogue, context, council, fingerprint, init as core_init, mcp, memory,
@@ -431,6 +432,9 @@ enum Msg {
     Rejected(String),
     /// These workspace items changed on disk (`--watch`).
     Watch(Vec<Item>),
+    /// A turn finished (topics only): its session, the context it ended with and the files it
+    /// touched, and what the agent said in text.
+    Turn(String, u64, Vec<String>, String),
 }
 
 /// A running session plus the thread printing its events.
@@ -463,6 +467,8 @@ struct Chat {
     /// A fallback model was already tried for the last message.
     retried: bool,
     hints_seen: Arc<Mutex<HashSet<String>>>,
+    /// `[topics] enabled`: the chat's index and the offer in front of it.
+    topics: Option<Topics>,
 }
 
 impl Chat {
@@ -498,10 +504,63 @@ impl Chat {
             sid: self.sid.clone(),
             succeeded: self.succeeded.clone(),
             hints_seen: self.hints_seen.clone(),
+            topics: self.topics.is_some(),
         };
         let printer = std::thread::spawn(move || printer.run(events));
         self.live = Some(Live { control, printer });
         Ok(())
+    }
+
+    /// Send one message: the extensions may edit it, and what the user forced (`/skill:` ...)
+    /// goes in front. Model and tools of a running session cannot change; only the prompt is.
+    fn send_message(&mut self, line: &str, forced: &mut Vec<String>) -> Result<()> {
+        let mut turn = Turn {
+            prompt: line.to_string(),
+            model: self.model.clone(),
+            tools: self.tools.clone(),
+        };
+        self.rl.setup.ext.fire_before_turn(&mut turn);
+        if !forced.is_empty() {
+            forced.push(std::mem::take(&mut turn.prompt));
+            turn.prompt = std::mem::take(forced).join("\n\n");
+        }
+        self.retried = false;
+        self.last_prompt = turn.prompt.clone();
+        if self.control()?.send(&turn.prompt)? == session::Delivery::Queued {
+            println!("[queued]");
+        }
+        Ok(())
+    }
+
+    /// Do what topics asked: show its lines, change thread, keep text for the next message, send.
+    fn apply(&mut self, reply: topics::Reply, forced: &mut Vec<String>) -> Result<()> {
+        for l in &reply.say {
+            println!("{l}");
+        }
+        match reply.switch {
+            Some(topics::Switch::Fresh) => self.switch_to(None)?,
+            Some(topics::Switch::Resume(s)) => self.switch_to(Some(s))?,
+            None => {}
+        }
+        if let Some(text) = reply.attach {
+            forced.push(text);
+        }
+        if let Some(text) = reply.send {
+            self.send_message(&text, forced)?;
+        }
+        Ok(())
+    }
+
+    /// End this thread's session and start another: a new one, or `session` resumed.
+    fn switch_to(&mut self, session: Option<String>) -> Result<()> {
+        if let Some(live) = self.live.take() {
+            live.control.close();
+            let _ = live.printer.join();
+        }
+        self.succeeded.store(false, Ordering::SeqCst);
+        *self.sid.lock().unwrap() = String::new();
+        self.resume = session;
+        self.start()
     }
 
     /// End the running session and start a new one that resumes it.
@@ -583,12 +642,44 @@ struct Printer {
     sid: SessionId,
     succeeded: Arc<AtomicBool>,
     hints_seen: Arc<Mutex<HashSet<String>>>,
+    topics: bool,
 }
 
 impl Printer {
     fn run(self, events: std::sync::mpsc::Receiver<Event>) {
         let models = harness_core::models::Models::new(&self.config);
+        let mut files: Vec<String> = Vec::new();
+        let mut context = 0;
+        let mut said = String::new();
         for event in events {
+            if self.topics {
+                match &event {
+                    Event::ToolUse { input, .. } => files.extend(
+                        ["file_path", "path"]
+                            .iter()
+                            .filter_map(|k| input.get(*k)?.as_str().map(String::from)),
+                    ),
+                    Event::Text { text } => {
+                        said.push_str(text);
+                        said.push('\n');
+                    }
+                    Event::Usage(u) => {
+                        context = u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                    }
+                    Event::Done(d) => {
+                        let u = &d.usage;
+                        let total = u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens;
+                        let _ = self.tx.send(Msg::Turn(
+                            d.session_id.clone(),
+                            if context > 0 { context } else { total },
+                            std::mem::take(&mut files),
+                            std::mem::take(&mut said),
+                        ));
+                        context = 0;
+                    }
+                    _ => {}
+                }
+            }
             match &event {
                 Event::Init { session_id, .. } => *self.sid.lock().unwrap() = session_id.clone(),
                 Event::Done(d) if d.model_rejected => {
@@ -662,7 +753,16 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         last_prompt: String::new(),
         retried: false,
         hints_seen: Arc::new(Mutex::new(HashSet::new())),
+        topics: None,
     };
+    if chat.rl.setup.config.topics.enabled {
+        chat.topics = Some(Topics::open(
+            &ws,
+            &chat.rl.setup.config.topics,
+            &chat.rl.setup.config.backend,
+            chat.resume.as_deref(),
+        )?);
+    }
     chat.start()?;
     let lines = tx.clone();
     // On a terminal, the line editor (Enter sends, Shift+Enter or Ctrl+J adds a line); otherwise
@@ -722,9 +822,40 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 chat.reload(&items, true)?;
                 continue;
             }
+            Msg::Turn(session, tokens, files, said) => {
+                if let Some(t) = chat.topics.as_mut() {
+                    t.turn_done(&session, tokens, &files, &said, topics::now());
+                }
+                continue;
+            }
             Msg::Line(line) => line,
         };
-        let line = line.trim();
+        let mut line = line.trim().to_string();
+        // Topics: an answer to the offer or the picker, then the topic commands.
+        let mut handled = false;
+        while let Some(t) = chat.topics.as_mut() {
+            let reply = if t.waiting() {
+                t.answer(&line)
+            } else if line.starts_with('/') {
+                t.command(&line)
+            } else {
+                None
+            };
+            let Some(reply) = reply else { break };
+            let again = reply.again.clone();
+            chat.apply(reply, &mut forced)?;
+            match again {
+                Some(next) => line = next.trim().to_string(),
+                None => {
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            continue;
+        }
+        let line = line.as_str();
         if line == "/quit" {
             break;
         } else if line == "/interrupt" {
@@ -772,21 +903,12 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
                 Err(e) => println!("error: {e:#}"),
             }
         } else if !line.is_empty() {
-            // Model and tools of a running session cannot change; only the prompt is edited.
-            let mut turn = Turn {
-                prompt: line.to_string(),
-                model: chat.model.clone(),
-                tools: chat.tools.clone(),
-            };
-            chat.rl.setup.ext.fire_before_turn(&mut turn);
-            if !forced.is_empty() {
-                forced.push(std::mem::take(&mut turn.prompt));
-                turn.prompt = std::mem::take(&mut forced).join("\n\n");
-            }
-            chat.retried = false;
-            chat.last_prompt = turn.prompt.clone();
-            if chat.control()?.send(&turn.prompt)? == session::Delivery::Queued {
-                println!("[queued]");
+            match chat.topics.as_mut() {
+                Some(t) if !line.starts_with('/') => {
+                    let reply = t.message(line, topics::now());
+                    chat.apply(reply, &mut forced)?;
+                }
+                _ => chat.send_message(line, &mut forced)?,
             }
         }
     }

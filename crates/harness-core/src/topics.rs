@@ -1,0 +1,1888 @@
+//! Topics in a long-running chat. Behind `[topics] enabled`; see DESIGN.md, "Topics".
+//!
+//! Every thread is also a plain text file (`.harness/chats/<chat>/topics/<thread>.md`: its label,
+//! the files it touched, then the turns as text), kept up to date as the thread runs. Importing a
+//! topic gives the agent access to such files, never their text: one short line says where they
+//! are and to search them when the user refers to something not in the current thread. The files
+//! sit in `.harness/`, which the agent can read and never write.
+//!
+//! A chat keeps an index (`.harness/chats/<chat>/index.json`): its threads, each one a session of
+//! the backend (Claude Code or pi) with a label, the files it touched, the user's messages, its
+//! size and when it was last used. A [`Detector`] says whether the next message carries on the
+//! thread's subject; only a changed subject, with enough context behind it to cost something, is
+//! offered a new thread. No model writes a summary; the files are the history.
+//!
+//! The words a person reads are in `prompts/messages.md` (`topic_*`), the words a model reads in
+//! `prompts/topic-*.md`. [`Topics`] does no terminal or process work: it takes lines and says what
+//! to print and what the chat must do ([`Reply`]).
+
+use crate::config::TopicsConfig;
+use crate::templates;
+use crate::workspace::Workspace;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::Write;
+const TURN_MARK: &str = "\n=====\n";
+use std::path::PathBuf;
+
+const MAX_MESSAGES: usize = 30;
+const MAX_MESSAGE_CHARS: usize = 4000;
+const MAX_FILES: usize = 60;
+const LABEL_WORDS: usize = 6;
+const LABEL_CHARS: usize = 80;
+
+/// One thread of a chat: a backend session with a subject.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Thread {
+    pub id: String,
+    /// The backend's session id (empty until its first turn finished).
+    pub session: String,
+    pub backend: String,
+    pub label: String,
+    /// The thread this one branched from (`/back` returns to it).
+    pub parent: Option<String>,
+    /// Topics linked to this one (the one it branched from, and the ones branched from it).
+    pub related: Vec<String>,
+    /// One to three lines on what the topic is about overall, kept up to date as it grows.
+    pub brief: String,
+    /// How many messages the topic had when the brief was last written.
+    pub brief_at: usize,
+    /// Messages the user has sent in this topic, ever.
+    pub turns: usize,
+    pub files: Vec<String>,
+    /// The user's messages in this thread, as written (the most recent ones).
+    pub messages: Vec<String>,
+    /// Unix seconds of the last finished turn.
+    pub last_used: u64,
+    /// Approximate context of the last turn (input, cache reads and cache writes).
+    pub tokens: u64,
+    /// Estimate: the last turn is younger than `[topics] warm_secs`.
+    pub cache_warm: bool,
+}
+
+/// A chat's threads. Topics belong to this chat only: a new chat starts a new index.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Index {
+    pub chat: String,
+    /// What the chat is called: its first topic's label.
+    pub name: String,
+    pub current: String,
+    pub threads: Vec<Thread>,
+    /// Topics of other chats the user imported (`<chat>/<thread>`): searchable, like this chat's
+    /// own. Nothing of another chat is known without it.
+    pub imported: Vec<String>,
+}
+
+fn chats_dir(ws: &Workspace) -> PathBuf {
+    ws.dir().join("chats")
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Index {
+    pub fn path(ws: &Workspace, chat: &str) -> PathBuf {
+        chats_dir(ws).join(chat).join("index.json")
+    }
+
+    /// A fresh chat with one empty thread.
+    pub fn fresh(chat: &str, backend: &str, session: &str) -> Self {
+        Self {
+            chat: chat.into(),
+            name: String::new(),
+            current: "t1".into(),
+            threads: vec![Thread {
+                id: "t1".into(),
+                session: session.into(),
+                backend: backend.into(),
+                ..Thread::default()
+            }],
+            imported: Vec::new(),
+        }
+    }
+
+    pub fn load(ws: &Workspace, chat: &str) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path(ws, chat)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save(&self, ws: &Workspace) -> Result<()> {
+        let path = Self::path(ws, &self.chat);
+        std::fs::create_dir_all(path.parent().context("no folder")?)?;
+        std::fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Every chat of the workspace, most recently used first.
+    pub fn all(ws: &Workspace) -> Vec<Index> {
+        let mut out: Vec<Index> = std::fs::read_dir(chats_dir(ws))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| Self::load(ws, e.file_name().to_str()?))
+            .collect();
+        out.sort_by_key(|i| std::cmp::Reverse(i.last_used()));
+        out
+    }
+
+    /// The chat that has a thread running this session (what `--resume` finds).
+    pub fn find_by_session(ws: &Workspace, session: &str) -> Option<Index> {
+        Self::all(ws)
+            .into_iter()
+            .find(|i| i.threads.iter().any(|t| t.session == session))
+    }
+
+    pub fn last_used(&self) -> u64 {
+        self.threads.iter().map(|t| t.last_used).max().unwrap_or(0)
+    }
+
+    pub fn thread(&self, id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.id == id)
+    }
+
+    pub fn current(&self) -> &Thread {
+        self.thread(&self.current)
+            .or(self.threads.first())
+            .expect("an index always has a thread")
+    }
+
+    fn current_mut(&mut self) -> &mut Thread {
+        let at = self
+            .threads
+            .iter()
+            .position(|t| t.id == self.current)
+            .unwrap_or(0);
+        &mut self.threads[at]
+    }
+
+    /// What the chat is called to a person: its first topic.
+    pub fn name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        let first = self.threads.iter().find(|t| !t.label.is_empty());
+        first.map_or_else(|| self.chat.clone(), |t| t.label.clone())
+    }
+
+    /// Start a thread below the current one and make it current.
+    pub fn branch(&mut self, label: &str, backend: &str) -> String {
+        let next = self
+            .threads
+            .iter()
+            .filter_map(|t| t.id.strip_prefix('t')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = format!("t{next}");
+        let parent = self.current.clone();
+        if let Some(p) = self.threads.iter_mut().find(|t| t.id == parent) {
+            p.related.push(id.clone());
+        }
+        self.threads.push(Thread {
+            id: id.clone(),
+            backend: backend.into(),
+            label: label.into(),
+            related: vec![parent.clone()],
+            parent: Some(parent),
+            ..Thread::default()
+        });
+        self.current = id.clone();
+        id
+    }
+
+    /// Record the user's message in the current thread; the first one names an unnamed thread.
+    fn record_message(&mut self, text: &str, label: impl FnOnce() -> String) {
+        let unnamed = self.current().label.is_empty();
+        let name = unnamed.then(label);
+        let t = self.current_mut();
+        if let Some(n) = name {
+            t.label = n;
+        }
+        t.turns += 1;
+        t.messages
+            .push(text.chars().take(MAX_MESSAGE_CHARS).collect());
+        let extra = t.messages.len().saturating_sub(MAX_MESSAGES);
+        t.messages.drain(..extra);
+    }
+
+    /// Add the new message's subject words to the label (the topic grew, it did not branch).
+    /// Returns whether the label changed.
+    fn widen(&mut self, text: &str) -> bool {
+        let t = self.current_mut();
+        let have = words(&t.label);
+        let fresh: Vec<String> = ordered_words(text)
+            .into_iter()
+            .filter(|w| !have.contains(w))
+            .take(2)
+            .collect();
+        if fresh.is_empty() || t.label.chars().count() >= LABEL_CHARS {
+            return false;
+        }
+        t.label = format!("{}, {}", t.label, fresh.join(" "));
+        true
+    }
+}
+
+/// A label with no model: the first line of the message, a few words long.
+pub fn label_from(message: &str) -> String {
+    let line = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let label: Vec<&str> = line.split_whitespace().take(LABEL_WORDS).collect();
+    let label = label.join(" ");
+    label.chars().take(LABEL_CHARS).collect()
+}
+
+// ---- detection ----------------------------------------------------------------------------
+
+const STOP: &[&str] = &[
+    "about", "after", "again", "also", "and", "any", "are", "because", "before", "being", "but",
+    "can", "could", "did", "does", "doing", "done", "for", "from", "get", "got", "had", "has",
+    "have", "her", "here", "him", "his", "how", "into", "its", "just", "let", "like", "make",
+    "more", "need", "not", "now", "one", "only", "other", "our", "out", "please", "really", "say",
+    "see", "she", "should", "some", "still", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "too", "very", "was", "want", "were", "what",
+    "when", "where", "which", "while", "who", "why", "will", "with", "would", "yes", "you", "your",
+    "yours",
+];
+
+/// The subject words of a text: lowercase, two letters or more, no filler, a plural `s` dropped,
+/// in order of first appearance.
+fn ordered_words(text: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map(str::to_lowercase)
+        .filter(|w| {
+            w.chars().count() >= 2
+                && !STOP.contains(&w.as_str())
+                && !w.chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|w| match w.strip_suffix('s') {
+            Some(stem) if w.len() >= 3 && !w.ends_with("ss") && !w.ends_with("us") => {
+                stem.to_string()
+            }
+            _ => w,
+        })
+        .filter(|w| seen.insert(w.clone()))
+        .collect()
+}
+
+fn words(text: &str) -> BTreeSet<String> {
+    ordered_words(text).into_iter().collect()
+}
+
+/// Things in a message that look like file paths.
+fn paths(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| "\"'`()[],;:<>".contains(c))
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .filter(|w| !w.contains("://") && w.len() > 2)
+        .filter(|w| {
+            w.contains('/')
+                || w.rsplit_once('.').is_some_and(|(stem, ext)| {
+                    !stem.is_empty()
+                        && (1..=5).contains(&ext.len())
+                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                        && ext.chars().any(|c| c.is_ascii_alphabetic())
+                })
+        })
+        .collect()
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    a == b || a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The message carries on the thread's subject.
+    Same,
+    /// It starts a different subject.
+    Changed,
+    /// The detector cannot tell.
+    Unsure,
+}
+
+/// What a detector sees: the new message and the thread it would go to.
+pub struct Observation<'a> {
+    pub message: &'a str,
+    pub thread: &'a Thread,
+    pub now: u64,
+}
+
+/// Decides whether a message is still about the thread's subject. The default is
+/// [`Overlap`]; another one (a classifier) can replace it without touching the rest.
+pub trait Detector: Send {
+    fn detect(&self, o: &Observation) -> Verdict;
+}
+
+/// Asked only when the detector is unsure, and only when one is configured. `None` = no answer.
+pub trait Judge: Send {
+    fn judge(&self, label: &str, recent: &[String], message: &str) -> Option<Verdict>;
+}
+
+/// The default detector: no model, no cost. Paths the message names against the files the thread
+/// touched, subject words against the label and the last messages, the idle gap and the size.
+pub struct Overlap {
+    pub min_tokens: u64,
+    pub idle_secs: u64,
+}
+
+impl Detector for Overlap {
+    fn detect(&self, o: &Observation) -> Verdict {
+        let t = o.thread;
+        if t.tokens < self.min_tokens || t.messages.is_empty() {
+            return Verdict::Same;
+        }
+        let named = paths(o.message);
+        if named
+            .iter()
+            .any(|p| t.files.iter().any(|f| same_file(p, f)))
+        {
+            return Verdict::Same;
+        }
+        let subject = words(o.message);
+        if subject.len() < 3 && named.is_empty() {
+            return Verdict::Same;
+        }
+        let mut known = words(&t.label);
+        for m in t.messages.iter().rev().take(3) {
+            known.extend(words(m));
+        }
+        let shared = subject.intersection(&known).count();
+        if !subject.is_empty() && shared * 4 >= subject.len() {
+            return Verdict::Same;
+        }
+        let idle = o.now.saturating_sub(t.last_used) >= self.idle_secs;
+        let new_files = !named.is_empty() && !t.files.is_empty();
+        if shared == 0 && (subject.len() >= 4 || new_files || idle) {
+            Verdict::Changed
+        } else {
+            Verdict::Unsure
+        }
+    }
+}
+
+/// The detector's verdict, with the judge asked when it is unsure. Without a judge, unsure
+/// means carry on.
+pub fn decide(det: &dyn Detector, judge: Option<&dyn Judge>, o: &Observation) -> Verdict {
+    match det.detect(o) {
+        Verdict::Unsure => {
+            let recent: Vec<String> = o.thread.messages.iter().rev().take(3).cloned().collect();
+            judge
+                .and_then(|j| j.judge(&o.thread.label, &recent, o.message))
+                .unwrap_or(Verdict::Unsure)
+        }
+        v => v,
+    }
+}
+
+/// Run a configured command with `input` on stdin; its trimmed stdout, if it succeeded.
+fn run_command(cmd: &str, input: &str, dir: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    let mut c = std::process::Command::new("sh");
+    #[cfg(unix)]
+    c.arg("-c").arg(cmd);
+    #[cfg(not(unix))]
+    let mut c = std::process::Command::new("cmd");
+    #[cfg(not(unix))]
+    c.arg("/C").arg(cmd);
+    let mut child = c
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A judge that asks the configured command (`[topics] judge`).
+pub struct CommandJudge {
+    pub ws: Workspace,
+    pub cmd: String,
+}
+
+impl Judge for CommandJudge {
+    fn judge(&self, label: &str, recent: &[String], message: &str) -> Option<Verdict> {
+        let prompt = templates::text(
+            Some(&self.ws),
+            "topic-judge",
+            &[
+                ("label", label),
+                ("recent", &recent.join("\n")),
+                ("message", message),
+            ],
+        );
+        let said = run_command(&self.cmd, &prompt, &self.ws.root)?.to_uppercase();
+        if said.contains("CHANGED") {
+            Some(Verdict::Changed)
+        } else if said.contains("SAME") {
+            Some(Verdict::Same)
+        } else {
+            None
+        }
+    }
+}
+
+// ---- cost ---------------------------------------------------------------------------------
+
+/// Dollars to send one more turn on a thread of `tokens`: a warm cache reads at a tenth of the
+/// input price, a cold one writes at a quarter more.
+pub fn carry_cost(cfg: &TopicsConfig, tokens: u64, warm: bool) -> f64 {
+    tokens as f64 / 1e6 * cfg.input_usd_per_mtok * if warm { 0.1 } else { 1.25 }
+}
+
+/// Dollars to send the first turn of a new thread.
+pub fn fresh_cost(cfg: &TopicsConfig) -> f64 {
+    cfg.base_tokens as f64 / 1e6 * cfg.input_usd_per_mtok * 1.25
+}
+
+// ---- topic files ----------------------------------------------------------------------------
+
+/// The workspace-relative path of a thread's transcript file (what the agent is told).
+pub fn topic_file_rel(chat: &str, thread: &str) -> String {
+    format!(".harness/chats/{chat}/topics/{thread}.md")
+}
+
+fn topic_file(ws: &Workspace, chat: &str, thread: &str) -> PathBuf {
+    chats_dir(ws)
+        .join(chat)
+        .join("topics")
+        .join(format!("{thread}.md"))
+}
+
+fn header(chat: &str, t: &Thread) -> String {
+    let files = if t.files.is_empty() {
+        "none yet".to_string()
+    } else {
+        t.files.join(", ")
+    };
+    let brief = if t.brief.is_empty() {
+        String::new()
+    } else {
+        format!("brief: {}\n", t.brief.replace('\n', " / "))
+    };
+    format!(
+        "# {}\nchat: {chat}\n{brief}files touched: {files}{TURN_MARK}",
+        t.label
+    )
+}
+
+/// Add one turn (`who` is `user` or `assistant`) to the thread's file and refresh its header
+/// (label, files). Plain text only: no tool calls or results.
+fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
+    let path = topic_file(ws, chat, &t.id);
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let body = old.split_once(TURN_MARK).map_or("", |(_, b)| b);
+    let mut out = format!("{}{body}", header(chat, t));
+    if !text.trim().is_empty() {
+        out.push_str(&format!("\n## {who}\n{}\n", text.trim_end()));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, out);
+}
+
+/// The turns of a thread's file (everything after the header).
+fn read_body(ws: &Workspace, chat: &str, id: &str) -> String {
+    let text = std::fs::read_to_string(topic_file(ws, chat, id)).unwrap_or_default();
+    text.split_once(TURN_MARK)
+        .map_or(String::new(), |(_, b)| b.to_string())
+}
+
+fn write_body(ws: &Workspace, chat: &str, t: &Thread, body: &str) {
+    let path = topic_file(ws, chat, &t.id);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("{}{body}", header(chat, t)));
+}
+
+/// The turns of a body, each as the text after its `## user` heading (the answer included).
+fn parse_turns(body: &str) -> Vec<String> {
+    body.split("\n## user\n")
+        .skip(1)
+        .map(String::from)
+        .collect()
+}
+
+fn join_turns(turns: &[String]) -> String {
+    turns.iter().map(|t| format!("\n## user\n{t}")).collect()
+}
+
+fn user_text(turn: &str) -> String {
+    turn.split("\n## assistant\n")
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_string()
+}
+
+/// "last", "3" or "2-4" as zero-based inclusive positions among `len` turns.
+fn parse_range(word: &str, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    if word == "last" {
+        return Some((len - 1, len - 1));
+    }
+    let (a, b) = word.split_once('-').unwrap_or((word, word));
+    let (a, b): (usize, usize) = (a.parse().ok()?, b.parse().ok()?);
+    (a >= 1 && a <= b && b <= len).then_some((a - 1, b - 1))
+}
+
+fn looks_like_range(word: &str) -> bool {
+    word == "last" || (!word.is_empty() && word.chars().all(|c| c.is_ascii_digit() || c == '-'))
+}
+
+/// The most frequent subject words of a topic, as a brief when no model writes one.
+fn keyword_brief(t: &Thread) -> String {
+    let mut count: std::collections::BTreeMap<String, usize> = Default::default();
+    for text in std::iter::once(&t.label).chain(t.messages.iter()) {
+        for w in ordered_words(text) {
+            *count.entry(w).or_default() += 1;
+        }
+    }
+    let mut by: Vec<(String, usize)> = count.into_iter().collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let top: Vec<String> = by.into_iter().take(6).map(|(w, _)| w).collect();
+    let line = format!("{}: {}", t.label, top.join(", "));
+    line.chars().take(160).collect()
+}
+
+// ---- the chat's side ------------------------------------------------------------------------
+
+/// What the chat does besides printing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Switch {
+    /// A new session, no resume.
+    Fresh,
+    /// Resume this session.
+    Resume(String),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Reply {
+    /// Lines to show.
+    pub say: Vec<String>,
+    pub switch: Option<Switch>,
+    /// A message to send (after the switch).
+    pub send: Option<String>,
+    /// A line for the agent that rides with the user's next message.
+    pub attach: Option<String>,
+    /// A line that was not an answer; handle it as a new input.
+    pub again: Option<String>,
+}
+
+/// A topic that can be made searchable: `<chat>/<thread>`.
+type Ref = String;
+
+#[derive(Debug)]
+enum Then {
+    NewThread(String),
+    Attach,
+}
+
+#[derive(Debug)]
+enum Pending {
+    /// The message looks like a new subject.
+    Offer(String),
+    /// The message looks like it belongs to this other, existing topic.
+    Route {
+        text: String,
+        target: String,
+    },
+    Pick {
+        entries: Vec<Ref>,
+        then: Then,
+    },
+}
+
+pub struct Topics {
+    ws: Workspace,
+    cfg: TopicsConfig,
+    backend: String,
+    pub index: Index,
+    pending: Option<Pending>,
+    /// Lines the next reply starts with (the chat got its name).
+    notes: Vec<String>,
+    offered: bool,
+    /// The topic the user chose in the selector; `None` is Auto (the router decides).
+    pinned: Option<String>,
+    detector: Box<dyn Detector>,
+    judge: Option<Box<dyn Judge>>,
+}
+
+fn k(tokens: u64) -> String {
+    ((tokens + 500) / 1000).to_string()
+}
+
+fn usd(v: f64) -> String {
+    format!("{v:.2}")
+}
+
+impl Topics {
+    /// Open the chat's index: the chat that holds `resume`'s session, or a new chat (and a new
+    /// index) when there is none.
+    pub fn open(
+        ws: &Workspace,
+        cfg: &TopicsConfig,
+        backend: &str,
+        resume: Option<&str>,
+    ) -> Result<Self> {
+        let index = match resume.and_then(|s| Index::find_by_session(ws, s)) {
+            Some(i) => i,
+            None => {
+                let chat = format!("c{}-{}", now(), std::process::id());
+                Index::fresh(&chat, backend, resume.unwrap_or(""))
+            }
+        };
+        index.save(ws)?;
+        let judge: Option<Box<dyn Judge>> = (!cfg.judge.is_empty()).then(|| {
+            Box::new(CommandJudge {
+                ws: ws.clone(),
+                cmd: cfg.judge.clone(),
+            }) as Box<dyn Judge>
+        });
+        Ok(Self {
+            ws: ws.clone(),
+            cfg: cfg.clone(),
+            backend: backend.into(),
+            index,
+            pending: None,
+            notes: Vec::new(),
+            offered: false,
+            pinned: None,
+            detector: Box::new(Overlap {
+                min_tokens: cfg.min_tokens,
+                idle_secs: cfg.idle_secs,
+            }),
+            judge,
+        })
+    }
+
+    /// Replace the detector (a classifier chosen by the benchmark).
+    pub fn with_detector(mut self, d: Box<dyn Detector>) -> Self {
+        self.detector = d;
+        self
+    }
+
+    pub fn with_judge(mut self, j: Option<Box<dyn Judge>>) -> Self {
+        self.judge = j;
+        self
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn msg(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        templates::message(Some(&self.ws), key, vars)
+    }
+
+    fn save(&self) {
+        let _ = self.index.save(&self.ws);
+    }
+
+    fn label_for(&self, message: &str) -> String {
+        if !self.cfg.label.is_empty() {
+            let prompt = templates::text(Some(&self.ws), "topic-label", &[("message", message)]);
+            if let Some(l) = run_command(&self.cfg.label, &prompt, &self.ws.root) {
+                let l: String = l.lines().next().unwrap_or("").trim().to_string();
+                if !l.is_empty() {
+                    return l.chars().take(LABEL_CHARS).collect();
+                }
+            }
+        }
+        label_from(message)
+    }
+
+    /// A finished turn of `session` with `tokens` of context that touched `files` and answered
+    /// `reply` (text only).
+    pub fn turn_done(
+        &mut self,
+        session: &str,
+        tokens: u64,
+        files: &[String],
+        reply: &str,
+        at: u64,
+    ) {
+        let at_session = (!session.is_empty())
+            .then(|| self.index.threads.iter().position(|t| t.session == session))
+            .flatten();
+        let pos = at_session.unwrap_or_else(|| {
+            self.index
+                .threads
+                .iter()
+                .position(|t| t.id == self.index.current)
+                .unwrap_or(0)
+        });
+        let warm_secs = self.cfg.warm_secs;
+        let t = &mut self.index.threads[pos];
+        if !session.is_empty() {
+            t.session = session.into();
+        }
+        t.tokens = tokens;
+        t.last_used = at;
+        t.cache_warm = warm_secs > 0;
+        for f in files {
+            if !t.files.contains(f) {
+                t.files.push(f.clone());
+            }
+        }
+        let extra = t.files.len().saturating_sub(MAX_FILES);
+        t.files.drain(..extra);
+        self.refresh_brief(pos);
+        let t = self.index.threads[pos].clone();
+        write_turn(&self.ws, &self.index.chat, &t, "assistant", reply);
+        self.save();
+    }
+
+    /// Write the topic's brief again when it has none or has grown by `brief_every` messages: a
+    /// small-model command when `[topics] brief` names one, else the topic's top keywords.
+    fn refresh_brief(&mut self, i: usize) {
+        let t = self.index.threads[i].clone();
+        if t.messages.is_empty() {
+            return;
+        }
+        let due = t.brief.is_empty() || t.turns >= t.brief_at + self.cfg.brief_every.max(1);
+        if !due {
+            return;
+        }
+        let mut brief = String::new();
+        if !self.cfg.brief.is_empty() {
+            let recent: Vec<String> = t.messages.iter().rev().take(8).rev().cloned().collect();
+            let prompt = templates::text(
+                Some(&self.ws),
+                "topic-brief",
+                &[
+                    ("label", &t.label),
+                    ("previous", &t.brief),
+                    ("messages", &recent.join("\n")),
+                ],
+            );
+            if let Some(out) = run_command(&self.cfg.brief, &prompt, &self.ws.root) {
+                let lines: Vec<&str> = out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                    .collect();
+                brief = lines.join("\n");
+            }
+        }
+        if brief.is_empty() {
+            brief = keyword_brief(&t);
+        }
+        let t = &mut self.index.threads[i];
+        t.brief = brief;
+        t.brief_at = t.turns;
+    }
+
+    /// Record the user's message in the current thread (the first one names it), in its file
+    /// too, and save.
+    fn record(&mut self, text: &str) {
+        let label = if self.index.current().label.is_empty() {
+            self.label_for(text)
+        } else {
+            String::new()
+        };
+        self.index.record_message(text, || label);
+        if self.index.name.is_empty() && !self.index.current().label.is_empty() {
+            self.index.name = self.index.current().label.clone();
+            self.notes
+                .push(self.msg("topic_chat_named", &[("name", &self.index.name)]));
+        }
+        let at = self
+            .index
+            .threads
+            .iter()
+            .position(|t| t.id == self.index.current)
+            .unwrap_or(0);
+        self.refresh_brief(at);
+        let t = self.index.current().clone();
+        write_turn(&self.ws, &self.index.chat, &t, "user", text);
+        self.save();
+    }
+
+    /// The topics the agent is told about, as `(label, workspace-relative file)`: every other topic
+    /// of this chat, the topics imported from other chats, and (`search = "all"`) every topic of
+    /// every chat. Other chats are unknown without an import.
+    fn known(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut add = |idx: &Index, only: Option<&str>, skip: Option<&str>| {
+            for t in &idx.threads {
+                let wanted = only.is_none_or(|o| o == t.id) && skip != Some(t.id.as_str());
+                if wanted && !t.messages.is_empty() {
+                    out.push((t.label.clone(), topic_file_rel(&idx.chat, &t.id)));
+                }
+            }
+        };
+        if self.cfg.search == "all" {
+            for idx in Index::all(&self.ws) {
+                if idx.chat == self.index.chat {
+                    add(&self.index, None, Some(&self.index.current));
+                } else {
+                    add(&idx, None, None);
+                }
+            }
+            return out;
+        }
+        add(&self.index, None, Some(&self.index.current));
+        for r in &self.index.imported {
+            if let Some((chat, id)) = r.split_once('/') {
+                if let Some(idx) = Index::load(&self.ws, chat) {
+                    add(&idx, Some(id), None);
+                }
+            }
+        }
+        out
+    }
+
+    /// The one line that tells the agent which earlier topics exist (names and files, no
+    /// content), or empty when there are none.
+    fn access_line(&self) -> String {
+        let known = self.known();
+        if known.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = known.iter().map(|(l, p)| format!("{l} = {p}")).collect();
+        templates::text(
+            Some(&self.ws),
+            "topic-access",
+            &[("topics", &list.join("; "))],
+        )
+    }
+
+    /// `text` with the access line in front when it is a thread's first message or names an `@`.
+    fn with_access(&self, text: &str, first_of_thread: bool) -> String {
+        let at = has_at_ref(text);
+        let line = if first_of_thread || at {
+            self.access_line()
+        } else {
+            String::new()
+        };
+        if line.is_empty() {
+            text.to_string()
+        } else {
+            format!("{line}\n\n{text}")
+        }
+    }
+
+    /// A message the user typed (not a command).
+    pub fn message(&mut self, text: &str, at: u64) -> Reply {
+        let r = self.message_inner(text, at);
+        self.with_notes(r)
+    }
+
+    fn with_notes(&mut self, mut r: Reply) -> Reply {
+        let mut say: Vec<String> = std::mem::take(&mut self.notes);
+        say.append(&mut r.say);
+        // Every message shows which topic it goes to.
+        if r.send.is_some() {
+            let key = if self.pinned.is_some() {
+                "topic_now_chosen"
+            } else {
+                "topic_now"
+            };
+            say.push(self.msg(key, &[("label", &self.index.current().label)]));
+        }
+        r.say = say;
+        r
+    }
+
+    fn message_inner(&mut self, text: &str, at: u64) -> Reply {
+        // A message that points at an earlier topic (`@...`) stays where it is: the agent
+        // searches the topic files for what it points at.
+        if let Some(id) = self.pinned.clone() {
+            if self.index.thread(&id).is_some() {
+                if id != self.index.current {
+                    return self.go_to(&id, text);
+                }
+                let first = self.index.current().messages.is_empty();
+                self.record(text);
+                return Reply {
+                    send: Some(self.with_access(text, first)),
+                    ..Reply::default()
+                };
+            }
+            self.pinned = None;
+        }
+        if has_at_ref(text) {
+            let first = self.index.current().messages.is_empty();
+            self.record(text);
+            return Reply {
+                send: Some(self.with_access(text, first)),
+                ..Reply::default()
+            };
+        }
+        let thread = self.index.current().clone();
+        let verdict = decide(
+            self.detector.as_ref(),
+            self.judge.as_deref(),
+            &Observation {
+                message: text,
+                thread: &thread,
+                now: at,
+            },
+        );
+        let mut reply = Reply::default();
+        if let Some(target) = self.route_existing(text, &thread) {
+            let warm =
+                target.cache_warm && at.saturating_sub(target.last_used) < self.cfg.warm_secs;
+            let cache = self.msg(
+                if warm {
+                    "topic_cache_warm"
+                } else {
+                    "topic_cache_cold"
+                },
+                &[],
+            );
+            reply.say.push(self.msg(
+                "topic_route",
+                &[
+                    ("label", &target.label),
+                    ("tokens", &k(target.tokens)),
+                    ("cache", &cache),
+                    ("carry", &usd(carry_cost(&self.cfg, target.tokens, warm))),
+                ],
+            ));
+            self.pending = Some(Pending::Route {
+                text: text.to_string(),
+                target: target.id,
+            });
+            return reply;
+        }
+        if verdict == Verdict::Changed {
+            if thread.tokens >= self.cfg.offer_tokens && !self.offered {
+                self.offered = true;
+                let warm =
+                    thread.cache_warm && at.saturating_sub(thread.last_used) < self.cfg.warm_secs;
+                let cache = self.msg(
+                    if warm {
+                        "topic_cache_warm"
+                    } else {
+                        "topic_cache_cold"
+                    },
+                    &[],
+                );
+                reply.say.push(self.msg(
+                    "topic_offer",
+                    &[
+                        ("tokens", &k(thread.tokens)),
+                        ("cache", &cache),
+                        ("carry", &usd(carry_cost(&self.cfg, thread.tokens, warm))),
+                        ("fresh", &usd(fresh_cost(&self.cfg))),
+                    ],
+                ));
+                self.pending = Some(Pending::Offer(text.to_string()));
+                return reply;
+            }
+            reply.say.extend(self.carry_on(text));
+        } else {
+            self.record(text);
+        }
+        reply.send = Some(self.with_access(text, thread.messages.is_empty()));
+        reply
+    }
+
+    /// The existing topic (not the current one) this message belongs to, when one shares clearly
+    /// more with it than the current topic does. No model.
+    fn route_existing(&self, text: &str, cur: &Thread) -> Option<Thread> {
+        if cur.tokens < self.cfg.min_tokens || cur.messages.is_empty() {
+            return None;
+        }
+        let subject = words(text);
+        let named = paths(text);
+        let affinity = |t: &Thread| -> usize {
+            let mut known = words(&t.label);
+            for m in t.messages.iter().rev().take(3) {
+                known.extend(words(m));
+            }
+            let hits = named
+                .iter()
+                .filter(|p| t.files.iter().any(|f| same_file(p, f)))
+                .count();
+            subject.intersection(&known).count() + 2 * hits
+        };
+        let here = affinity(cur);
+        let best = self
+            .index
+            .threads
+            .iter()
+            .filter(|t| t.id != cur.id && !t.messages.is_empty())
+            .map(|t| (affinity(t), t))
+            .max_by_key(|(a, _)| *a)?;
+        let (score, t) = best;
+        (score > here && score >= 1 && score * 2 >= subject.len().max(1)).then(|| t.clone())
+    }
+
+    /// Stay on the thread: record the message and widen the label with its subject.
+    fn carry_on(&mut self, text: &str) -> Vec<String> {
+        self.record(text);
+        let mut say = Vec::new();
+        if self.index.widen(text) {
+            let t = self.index.current().clone();
+            write_turn(&self.ws, &self.index.chat, &t, "user", "");
+            say.push(self.msg("topic_widened", &[("label", &t.label)]));
+        }
+        self.save();
+        say
+    }
+
+    /// Branch to a new thread whose first message is `text`.
+    fn branch(&mut self, text: &str) -> Reply {
+        let parent = self.index.current().label.clone();
+        self.index.branch("", &self.backend);
+        self.record(text);
+        let label = self.index.current().label.clone();
+        Reply {
+            say: vec![self.msg("topic_started", &[("label", &label), ("parent", &parent)])],
+            switch: Some(Switch::Fresh),
+            send: Some(self.with_access(text, true)),
+            ..Reply::default()
+        }
+    }
+
+    /// The user's answer to the offer or the picker. `None` when nothing is waiting.
+    pub fn answer(&mut self, line: &str) -> Option<Reply> {
+        let r = self.answer_inner(line)?;
+        Some(self.with_notes(r))
+    }
+
+    fn answer_inner(&mut self, line: &str) -> Option<Reply> {
+        let pending = self.pending.take()?;
+        let word = line.trim().to_lowercase();
+        Some(match pending {
+            Pending::Offer(text) => match word.as_str() {
+                "" => self.carry_reply(text, None),
+                "n" => self.branch(&text),
+                "p" => self.pick_for_new(text),
+                _ => self.carry_reply(text, Some(line.to_string())),
+            },
+            Pending::Route { text, target } => match word.as_str() {
+                "" => self.go_to(&target, &text),
+                "c" => self.carry_reply(text, None),
+                "n" => self.branch(&text),
+                "p" => self.pick_for_new(text),
+                _ => self.carry_reply(text, Some(line.to_string())),
+            },
+            Pending::Pick { entries, then } => {
+                let chosen = if word.is_empty() {
+                    None
+                } else {
+                    match parse_pick(&word, entries.len()) {
+                        Some(c) => Some(c),
+                        None => {
+                            let said = self.msg("topic_pick_unknown", &[("word", line.trim())]);
+                            self.pending = Some(Pending::Pick { entries, then });
+                            return Some(Reply {
+                                say: vec![said],
+                                ..Reply::default()
+                            });
+                        }
+                    }
+                };
+                if let Some(c) = &chosen {
+                    let picked: Vec<Ref> = c.iter().map(|i| entries[*i].clone()).collect();
+                    self.import_refs(picked);
+                }
+                match then {
+                    Then::NewThread(text) => self.branch(&text),
+                    Then::Attach => {
+                        let line = self.access_line();
+                        if chosen.as_ref().is_none_or(Vec::is_empty) || line.is_empty() {
+                            Reply {
+                                say: vec![self.msg("topic_import_none", &[])],
+                                ..Reply::default()
+                            }
+                        } else {
+                            Reply {
+                                say: vec![self.msg(
+                                    "topic_searchable",
+                                    &[("count", &chosen.as_ref().map_or(0, Vec::len).to_string())],
+                                )],
+                                attach: Some(line),
+                                ..Reply::default()
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn carry_reply(&mut self, text: String, again: Option<String>) -> Reply {
+        let first = self.index.current().messages.is_empty();
+        let say = self.carry_on(&text);
+        Reply {
+            say,
+            send: Some(self.with_access(&text, first)),
+            again,
+            ..Reply::default()
+        }
+    }
+
+    /// Make topics of other chats searchable in this one.
+    fn import_refs(&mut self, picked: Vec<Ref>) {
+        for p in picked {
+            if !self.index.imported.contains(&p) {
+                self.index.imported.push(p);
+            }
+        }
+        self.save();
+    }
+
+    /// `p` on an offer: pick topics of other chats to bring (access only), then start the thread.
+    fn pick_for_new(&mut self, text: String) -> Reply {
+        let entries = self.entries(Scope::OtherChats);
+        if entries.is_empty() {
+            let mut r = self.branch(&text);
+            r.say.insert(0, self.msg("topic_import_empty", &[]));
+            return r;
+        }
+        self.pick(entries, Then::NewThread(text))
+    }
+
+    /// Route `text` to the existing topic `target`: switch to its session and send it there.
+    fn go_to(&mut self, target: &str, text: &str) -> Reply {
+        self.index.current = target.to_string();
+        self.record(text);
+        let t = self.index.current().clone();
+        Reply {
+            say: vec![self.msg("topic_goto", &[("label", &t.label)])],
+            switch: Some(resume_or_fresh(&t)),
+            send: Some(self.with_access(text, false)),
+            ..Reply::default()
+        }
+    }
+
+    /// Slash commands of topics; `None` for any other line.
+    pub fn command(&mut self, line: &str) -> Option<Reply> {
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        let say = |s: Vec<String>| Reply {
+            say: s,
+            ..Reply::default()
+        };
+        Some(match cmd {
+            "/topics" if arg.is_empty() => say(self.list()),
+            "/topics" if arg == "help" => {
+                say(vec![templates::text(Some(&self.ws), "topic-help", &[])])
+            }
+            "/topics" if arg == "messages" => say(self.message_lines()),
+            "/topics" => self.goto(arg),
+            "/topic" => self.select(arg),
+            "/remove-topic" => self.remove(arg),
+            "/new-topic" => {
+                let parent = self.index.current().label.clone();
+                self.index.branch(arg, &self.backend);
+                self.save();
+                let said = if arg.is_empty() {
+                    self.msg("topic_started_bare", &[])
+                } else {
+                    self.msg("topic_started", &[("label", arg), ("parent", &parent)])
+                };
+                Reply {
+                    say: vec![said],
+                    switch: Some(Switch::Fresh),
+                    ..Reply::default()
+                }
+            }
+            "/back" => {
+                let parent = self
+                    .index
+                    .current()
+                    .parent
+                    .as_deref()
+                    .and_then(|p| self.index.thread(p))
+                    .cloned();
+                match parent {
+                    Some(p) => {
+                        self.index.current = p.id.clone();
+                        self.save();
+                        Reply {
+                            say: vec![self.msg("topic_back", &[("label", &p.label)])],
+                            switch: Some(resume_or_fresh(&p)),
+                            ..Reply::default()
+                        }
+                    }
+                    None => say(vec![self.msg("topic_back_none", &[])]),
+                }
+            }
+            "/import-topic" => self.import(arg),
+            "/rename-topic" => self.rename(arg),
+            "/merge-topic" => self.merge(arg),
+            "/move-topic" => self.move_last(arg),
+            "/split-topic" => self.split(arg),
+            _ => return None,
+        })
+    }
+
+    /// A topic of this chat by its number in `/topics`.
+    fn nth(&self, n: &str) -> Option<usize> {
+        let i = n.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        (i < self.index.threads.len()).then_some(i)
+    }
+
+    fn say(&self, key: &str, vars: &[(&str, &str)]) -> Reply {
+        Reply {
+            say: vec![self.msg(key, vars)],
+            ..Reply::default()
+        }
+    }
+
+    /// Rewrite the file of thread `i` from its current label and files (turns kept).
+    fn refresh_file(&self, i: usize) {
+        let t = self.index.threads[i].clone();
+        write_turn(&self.ws, &self.index.chat, &t, "user", "");
+    }
+
+    /// `/rename-topic [N] <label>`: N defaults to the current topic.
+    fn rename(&mut self, arg: &str) -> Reply {
+        let (n, label) = match arg.split_once(char::is_whitespace) {
+            Some((n, rest)) if n.parse::<usize>().is_ok() => (Some(n), rest.trim()),
+            _ => (None, arg),
+        };
+        let at = match n {
+            Some(n) => self.nth(n),
+            None => self
+                .index
+                .threads
+                .iter()
+                .position(|t| t.id == self.index.current),
+        };
+        let Some(i) = at.filter(|_| !label.is_empty()) else {
+            return self.say("topic_usage_rename", &[]);
+        };
+        self.index.threads[i].label = label.to_string();
+        self.refresh_file(i);
+        self.save();
+        self.say("topic_renamed", &[("label", label)])
+    }
+
+    /// The turns of thread `i`, from its file.
+    fn turns_of(&self, i: usize) -> Vec<String> {
+        parse_turns(&read_body(
+            &self.ws,
+            &self.index.chat,
+            &self.index.threads[i].id,
+        ))
+    }
+
+    /// Replace thread `i`'s turns: the file and the index's messages stay in step.
+    fn set_turns(&mut self, i: usize, turns: &[String]) {
+        let mut msgs: Vec<String> = turns.iter().map(|t| user_text(t)).collect();
+        let extra = msgs.len().saturating_sub(MAX_MESSAGES);
+        msgs.drain(..extra);
+        self.index.threads[i].messages = msgs;
+        self.index.threads[i].brief.clear();
+        self.refresh_brief(i);
+        let t = self.index.threads[i].clone();
+        write_body(&self.ws, &self.index.chat, &t, &join_turns(turns));
+    }
+
+    /// `/merge-topic A into B`: B takes A's messages, files and turns; A is gone.
+    fn merge(&mut self, arg: &str) -> Reply {
+        let parts: Vec<&str> = arg.split_whitespace().filter(|w| *w != "into").collect();
+        let (Some(a), Some(b)) = (
+            parts.first().and_then(|n| self.nth(n)),
+            parts.get(1).and_then(|n| self.nth(n)),
+        ) else {
+            return self.say("topic_usage_merge", &[]);
+        };
+        if a == b || parts.len() != 2 {
+            return self.say("topic_usage_merge", &[]);
+        }
+        let from = self.index.threads[a].clone();
+        let into_id = self.index.threads[b].id.clone();
+        let mut turns = self.turns_of(b);
+        turns.extend(self.turns_of(a));
+        for f in &from.files {
+            if !self.index.threads[b].files.contains(f) {
+                self.index.threads[b].files.push(f.clone());
+            }
+        }
+        self.set_turns(b, &turns);
+        let _ = std::fs::remove_file(topic_file(&self.ws, &self.index.chat, &from.id));
+        let was_current = self.index.current == from.id;
+        self.index.threads.remove(a);
+        if self.pinned.as_deref() == Some(from.id.as_str()) {
+            self.pinned = Some(into_id.clone());
+        }
+        for t in &mut self.index.threads {
+            if t.parent.as_deref() == Some(from.id.as_str()) {
+                t.parent = Some(into_id.clone());
+            }
+            t.related.retain(|r| *r != from.id);
+            if t.id != into_id && from.related.contains(&t.id) && !t.related.contains(&into_id) {
+                t.related.push(into_id.clone());
+            }
+        }
+        let into_label = self
+            .index
+            .thread(&into_id)
+            .map(|t| t.label.clone())
+            .unwrap_or_default();
+        let mut reply = self.say(
+            "topic_merged",
+            &[("from", &from.label), ("into", &into_label)],
+        );
+        if was_current {
+            self.index.current = into_id.clone();
+            let t = self.index.thread(&into_id).cloned().unwrap_or_default();
+            reply.switch = Some(resume_or_fresh(&t));
+        }
+        self.save();
+        reply
+    }
+
+    fn current_pos(&self) -> Option<usize> {
+        self.index
+            .threads
+            .iter()
+            .position(|t| t.id == self.index.current)
+    }
+
+    /// `/move-topic [range] to N`: messages (and their answers) of this topic go to topic N.
+    /// A range is `last` (the default), `3` or `2-4`, numbered as `/topics messages` shows.
+    fn move_last(&mut self, arg: &str) -> Reply {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        let Some(to) = words.iter().rev().find_map(|w| self.nth(w)) else {
+            return self.say("topic_usage_move", &[]);
+        };
+        let range = words
+            .first()
+            .copied()
+            .filter(|w| looks_like_range(w))
+            .unwrap_or("last");
+        let range = if words.len() == 1 { "last" } else { range };
+        self.move_range(range, Some(to))
+    }
+
+    /// `/remove-topic [range]`: take messages out of this topic (nothing is sent anywhere).
+    fn remove(&mut self, arg: &str) -> Reply {
+        let range = arg.split_whitespace().next().unwrap_or("last");
+        self.move_range(range, None)
+    }
+
+    /// Move (`Some(to)`) or drop (`None`) the range of turns of the current topic.
+    fn move_range(&mut self, range: &str, to: Option<usize>) -> Reply {
+        let Some(from) = self.current_pos() else {
+            return self.say("topic_move_none", &[]);
+        };
+        if to == Some(from) {
+            return self.say("topic_usage_move", &[]);
+        }
+        let mut turns = self.turns_of(from);
+        let Some((a, b)) = parse_range(range, turns.len()) else {
+            return self.say("topic_move_none", &[]);
+        };
+        let taken: Vec<String> = turns.drain(a..=b).collect();
+        let count = taken.len().to_string();
+        self.set_turns(from, &turns);
+        let reply = match to {
+            Some(to) => {
+                let mut into = self.turns_of(to);
+                into.extend(taken);
+                self.set_turns(to, &into);
+                let label = self.index.threads[to].label.clone();
+                self.say("topic_moved", &[("label", &label), ("count", &count)])
+            }
+            None => self.say("topic_removed", &[("count", &count)]),
+        };
+        self.save();
+        reply
+    }
+
+    /// `/split-topic [range] label`: those messages (default the last) start a new topic linked to
+    /// this one.
+    fn split(&mut self, arg: &str) -> Reply {
+        let (range, label) = match arg.split_once(char::is_whitespace) {
+            Some((r, rest)) if looks_like_range(r) => (r, rest.trim()),
+            _ => ("last", arg),
+        };
+        let Some(from) = self.current_pos().filter(|_| !label.is_empty()) else {
+            return self.say("topic_usage_split", &[]);
+        };
+        if parse_range(range, self.turns_of(from).len()).is_none() {
+            return self.say("topic_usage_split", &[]);
+        }
+        let parent = self.index.threads[from].id.clone();
+        self.index.branch(label, &self.backend);
+        let to = self.index.threads.len() - 1;
+        self.index.current = parent;
+        let mut r = self.move_range(range, Some(to));
+        r.say = vec![self.msg("topic_split", &[("label", label)])];
+        r
+    }
+
+    /// `/topic [auto|N]`: the selector. Auto lets the router decide; a number sends the next
+    /// messages against that topic until Auto is chosen again.
+    fn select(&mut self, arg: &str) -> Reply {
+        if arg.is_empty() {
+            return self.say_all(self.selector_lines());
+        }
+        if arg == "auto" {
+            self.pinned = None;
+            return self.say("topic_auto", &[]);
+        }
+        let Some(i) = self.nth(arg) else {
+            return self.say("topic_goto_none", &[("n", arg)]);
+        };
+        self.pinned = Some(self.index.threads[i].id.clone());
+        let mut r = self.goto(arg);
+        r.say = vec![self.msg(
+            "topic_chosen",
+            &[("label", &self.index.threads[i].label.clone())],
+        )];
+        r
+    }
+
+    fn say_all(&self, say: Vec<String>) -> Reply {
+        Reply {
+            say,
+            ..Reply::default()
+        }
+    }
+
+    /// The selector as rows `(key, label, brief, selected)`: Auto first, then every topic of the
+    /// chat. Front ends draw it; the line chat prints it for `/topic`.
+    pub fn selector(&self) -> Vec<(String, String, String, bool)> {
+        let mut rows = vec![(
+            "auto".to_string(),
+            self.msg("topic_auto_label", &[]),
+            self.msg("topic_auto_brief", &[]),
+            self.pinned.is_none(),
+        )];
+        for (n, t) in self.index.threads.iter().enumerate() {
+            if t.label.is_empty() {
+                continue;
+            }
+            rows.push((
+                (n + 1).to_string(),
+                t.label.clone(),
+                t.brief.clone(),
+                self.pinned.as_deref() == Some(t.id.as_str()),
+            ));
+        }
+        rows
+    }
+
+    /// Choose the topic the next messages go to (`None` = Auto). For front ends.
+    pub fn pin(&mut self, id: Option<&str>) {
+        self.pinned = id.map(String::from);
+    }
+
+    fn selector_lines(&self) -> Vec<String> {
+        let mut out = vec![self.msg("topic_selector_header", &[])];
+        for (key, label, brief, on) in self.selector() {
+            let mark = if on { "*" } else { " " };
+            out.push(format!("{mark} {key}. {label}"));
+            if key != "auto" && !brief.is_empty() {
+                out.push(self.msg("topic_brief_line", &[("brief", &brief)]));
+            }
+        }
+        out
+    }
+
+    /// The current topic's messages, numbered for `/move-topic` and `/remove-topic`.
+    fn message_lines(&self) -> Vec<String> {
+        let Some(i) = self.current_pos() else {
+            return vec![self.msg("topic_move_none", &[])];
+        };
+        let turns = self.turns_of(i);
+        if turns.is_empty() {
+            return vec![self.msg("topic_move_none", &[])];
+        }
+        turns
+            .iter()
+            .enumerate()
+            .map(|(n, t)| {
+                let first = user_text(t);
+                let first = first.lines().next().unwrap_or("");
+                format!("{}. {}", n + 1, first.chars().take(80).collect::<String>())
+            })
+            .collect()
+    }
+
+    fn list(&self) -> Vec<String> {
+        if self.index.threads.iter().all(|t| t.label.is_empty()) {
+            return vec![self.msg("topic_none", &[])];
+        }
+        let mut out = vec![self.msg("topic_header", &[])];
+        for (n, t) in self.index.threads.iter().enumerate() {
+            if t.label.is_empty() {
+                continue;
+            }
+            out.push(self.row(&(n + 1).to_string(), &self.index.chat, t));
+            if !t.brief.is_empty() {
+                out.push(self.msg("topic_brief_line", &[("brief", &t.brief)]));
+            }
+        }
+        out.push(self.msg("topic_more", &[]));
+        out
+    }
+
+    fn row(&self, n: &str, chat: &str, t: &Thread) -> String {
+        let (key, chat_name) = if chat == self.index.chat {
+            ("topic_row", String::new())
+        } else {
+            let name = Index::load(&self.ws, chat).map_or_else(|| chat.to_string(), |i| i.name());
+            ("topic_row_other", name)
+        };
+        let related: Vec<String> = t
+            .related
+            .iter()
+            .filter(|_| chat == self.index.chat)
+            .filter_map(|r| self.index.thread(r))
+            .map(|r| r.label.clone())
+            .collect();
+        let related = if related.is_empty() {
+            String::new()
+        } else {
+            self.msg("topic_related", &[("labels", &related.join(", "))])
+        };
+        let here = if chat == self.index.chat && t.id == self.index.current {
+            self.msg("topic_here", &[])
+        } else {
+            String::new()
+        };
+        self.msg(
+            key,
+            &[
+                ("n", n),
+                ("label", &t.label),
+                ("chat", &chat_name),
+                ("messages", &t.messages.len().to_string()),
+                ("files", &t.files.len().to_string()),
+                ("related", &related),
+                ("here", &here),
+            ],
+        )
+    }
+
+    fn goto(&mut self, arg: &str) -> Reply {
+        let at = arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let Some(t) = at.and_then(|i| self.index.threads.get(i)).cloned() else {
+            return Reply {
+                say: vec![self.msg("topic_goto_none", &[("n", arg)])],
+                ..Reply::default()
+            };
+        };
+        self.index.current = t.id.clone();
+        self.save();
+        Reply {
+            say: vec![self.msg("topic_goto", &[("label", &t.label)])],
+            switch: Some(resume_or_fresh(&t)),
+            ..Reply::default()
+        }
+    }
+
+    /// `/import-topic [other|<chat>]`: make topics of other chats searchable.
+    fn import(&mut self, arg: &str) -> Reply {
+        let scope = match arg {
+            "" | "other" | "others" => Scope::OtherChats,
+            chat => Scope::Chat(chat.to_string()),
+        };
+        let entries = self.entries(scope.clone());
+        if entries.is_empty() {
+            let key = match scope {
+                Scope::Chat(_) => "topic_import_chat_none",
+                _ => "topic_import_empty",
+            };
+            return Reply {
+                say: vec![self.msg(key, &[("chat", arg)])],
+                ..Reply::default()
+            };
+        }
+        self.pick(entries, Then::Attach)
+    }
+
+    /// The topics (as `<chat>/<thread>`) in `scope` that have said something.
+    fn entries(&self, scope: Scope) -> Vec<Ref> {
+        let mut out = Vec::new();
+        let mut add = |idx: &Index| {
+            for t in &idx.threads {
+                if !t.messages.is_empty() {
+                    out.push(format!("{}/{}", idx.chat, t.id));
+                }
+            }
+        };
+        match &scope {
+            Scope::OtherChats => {
+                for idx in Index::all(&self.ws) {
+                    if idx.chat != self.index.chat {
+                        add(&idx);
+                    }
+                }
+            }
+            Scope::Chat(name) => {
+                if let Some(idx) = Index::load(&self.ws, name) {
+                    add(&idx);
+                }
+            }
+        }
+        out
+    }
+
+    fn thread_of(&self, r: &str) -> Option<(String, Thread)> {
+        let (chat, id) = r.split_once('/')?;
+        let idx = if chat == self.index.chat {
+            self.index.clone()
+        } else {
+            Index::load(&self.ws, chat)?
+        };
+        Some((chat.to_string(), idx.thread(id)?.clone()))
+    }
+
+    /// Show the numbered list and wait for the pick.
+    fn pick(&mut self, entries: Vec<Ref>, then: Then) -> Reply {
+        let mut say = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if let Some((chat, t)) = self.thread_of(e) {
+                say.push(self.row(&(i + 1).to_string(), &chat, &t));
+            }
+        }
+        say.push(self.msg("topic_pick", &[]));
+        self.pending = Some(Pending::Pick { entries, then });
+        Reply {
+            say,
+            ..Reply::default()
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Scope {
+    OtherChats,
+    Chat(String),
+}
+
+/// The message has an `@word` in it.
+fn has_at_ref(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|w| w.starts_with('@') && w.len() > 1)
+}
+
+fn resume_or_fresh(t: &Thread) -> Switch {
+    if t.session.is_empty() {
+        Switch::Fresh
+    } else {
+        Switch::Resume(t.session.clone())
+    }
+}
+
+/// "1,3", "1 3", "all", "none": the chosen entries, zero-based; `None` for anything else.
+fn parse_pick(word: &str, count: usize) -> Option<Vec<usize>> {
+    match word {
+        "none" | "no" => return Some(Vec::new()),
+        "all" => return Some((0..count).collect()),
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for part in word
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+    {
+        let n: usize = part.parse().ok()?;
+        if n == 0 || n > count {
+            return None;
+        }
+        if !out.contains(&(n - 1)) {
+            out.push(n - 1);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(label: &str, msgs: &[&str], files: &[&str], tokens: u64) -> Thread {
+        Thread {
+            id: "t1".into(),
+            label: label.into(),
+            messages: msgs.iter().map(|m| m.to_string()).collect(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            tokens,
+            last_used: 1000,
+            ..Thread::default()
+        }
+    }
+
+    fn det(t: &Thread, msg: &str, now: u64) -> Verdict {
+        Overlap {
+            min_tokens: 2000,
+            idle_secs: 3600,
+        }
+        .detect(&Observation {
+            message: msg,
+            thread: t,
+            now,
+        })
+    }
+
+    #[test]
+    fn the_detector_uses_paths_words_idle_gap_and_size() {
+        let t = thread(
+            "fix login validation",
+            &["fix the login validation in src/auth.rs"],
+            &["/w/src/auth.rs"],
+            50_000,
+        );
+        assert_eq!(
+            det(&t, "now look at src/auth.rs again", 1100),
+            Verdict::Same
+        );
+        assert_eq!(
+            det(&t, "does the login validation reject empty passwords", 1100),
+            Verdict::Same
+        );
+        assert_eq!(det(&t, "ok do that", 1100), Verdict::Same);
+        assert_eq!(
+            det(&t, "write the quarterly billing report spreadsheet", 1100),
+            Verdict::Changed
+        );
+        assert_eq!(det(&t, "open docs/guide.md", 1100), Verdict::Changed);
+        // One shared word out of five is not enough to call it the same, nor different.
+        assert_eq!(
+            det(&t, "login page colours fonts spacing layout", 1100),
+            Verdict::Unsure
+        );
+        // A young thread has nothing to separate.
+        let young = thread("x", &["y"], &[], 500);
+        assert_eq!(
+            det(
+                &young,
+                "write the quarterly billing report spreadsheet",
+                1100
+            ),
+            Verdict::Same
+        );
+        // Idle for hours and sharing nothing: a new subject even for a short message.
+        assert_eq!(
+            det(&t, "weekend plans friends", 1000 + 7200),
+            Verdict::Changed
+        );
+    }
+
+    struct Always(Option<Verdict>);
+    impl Judge for Always {
+        fn judge(&self, _: &str, _: &[String], _: &str) -> Option<Verdict> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_judge_is_asked_only_when_the_detector_is_unsure() {
+        let t = thread(
+            "fix login validation",
+            &["fix the login validation"],
+            &[],
+            50_000,
+        );
+        let o = |m| Observation {
+            message: m,
+            thread: &t,
+            now: 1100,
+        };
+        let d = Overlap {
+            min_tokens: 2000,
+            idle_secs: 3600,
+        };
+        let j = Always(Some(Verdict::Changed));
+        assert_eq!(
+            decide(&d, Some(&j), &o("login page colours fonts spacing layout")),
+            Verdict::Changed
+        );
+        assert_eq!(
+            decide(&d, None, &o("login page colours fonts spacing layout")),
+            Verdict::Unsure
+        );
+        assert_eq!(
+            decide(
+                &d,
+                Some(&j),
+                &o("does the login validation reject empty passwords")
+            ),
+            Verdict::Same
+        );
+        assert_eq!(
+            decide(
+                &d,
+                Some(&Always(None)),
+                &o("login page colours fonts spacing layout")
+            ),
+            Verdict::Unsure
+        );
+    }
+
+    #[test]
+    fn a_cold_cache_costs_more_to_carry_and_a_new_thread_is_cheap() {
+        let cfg = TopicsConfig::default();
+        let warm = carry_cost(&cfg, 100_000, true);
+        let cold = carry_cost(&cfg, 100_000, false);
+        assert!((warm - 0.03).abs() < 1e-9 && (cold - 0.375).abs() < 1e-9);
+        assert!(fresh_cost(&cfg) < warm);
+    }
+
+    #[test]
+    fn picks_parse_numbers_all_and_none() {
+        assert_eq!(parse_pick("1,3", 3), Some(vec![0, 2]));
+        assert_eq!(parse_pick("2 2", 3), Some(vec![1]));
+        assert_eq!(parse_pick("all", 2), Some(vec![0, 1]));
+        assert_eq!(parse_pick("none", 2), Some(vec![]));
+        assert_eq!(parse_pick("4", 3), None);
+        assert_eq!(parse_pick("x", 3), None);
+    }
+
+    #[test]
+    fn the_label_is_the_first_words_and_widens_with_new_subject_words() {
+        assert_eq!(
+            label_from("\n  fix the login validation in src/auth.rs please"),
+            "fix the login validation in src/auth.rs"
+        );
+        let mut i = Index::fresh("c", "claude", "");
+        i.record_message("fix login validation", || {
+            label_from("fix login validation")
+        });
+        assert!(i.widen("write quarterly billing report"));
+        assert_eq!(i.current().label, "fix login validation, write quarterly");
+    }
+
+    #[test]
+    fn a_topic_is_a_plain_file_with_a_brief() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        let r = t.message("first question here", 10);
+        assert_eq!(r.send.as_deref(), Some("first question here"));
+        t.turn_done("s1", 5000, &["a.rs".into()], "the answer", 11);
+        let file =
+            std::fs::read_to_string(tmp.path().join(topic_file_rel(&t.index.chat, "t1"))).unwrap();
+        assert_eq!(
+            file,
+            format!("# first question here\nchat: {}\nbrief: first question here: first, question\nfiles touched: a.rs\n=====\n\n## user\nfirst question here\n\n## assistant\nthe answer\n", t.index.chat)
+        );
+    }
+}

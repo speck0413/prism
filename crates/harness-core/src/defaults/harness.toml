@@ -75,6 +75,16 @@ effort_large = "high"
 auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
 default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop
 
+[topics]                         # long-running chats: topics inside a chat (see docs/DESIGN.md)
+enabled = true                   # false: no topics at all (/topics, /topic, /new-topic, /import-topic, /back and the offers when a message starts a different topic)
+offer_tokens = 40000             # the offer appears only when a changed topic would carry at least this much context
+warm_secs = 300                  # the prompt cache counts as warm this long after the last turn
+# judge = ""                     # optional command asked only when the detector is unsure (reads the prompt on stdin, answers SAME or CHANGED)
+search = "chat"                  # chat: the agent searches this chat's topics (plus topics you import); all: every chat of the workspace
+# brief_every = 5               # a topic's brief is written again after this many new messages
+# brief = ""                    # optional command that writes the brief (reads the prompt on stdin); default: the topic's keywords
+# label = ""                     # optional command that writes a topic's label once; default: the first message
+
 [detached]                       # background sessions (`harness session`)
 heartbeat_secs = 2               # a session refreshes its heartbeat this often
 stale_secs = 10                  # a session whose heartbeat is older than this is stale

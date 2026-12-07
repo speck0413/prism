@@ -1,0 +1,1 @@
+Topics of this chat (plain text files you can only read; names and files: {{topics}}). When the user refers to something that is not in this conversation (an @mention, or words like we discussed), search them with grep before you ask.

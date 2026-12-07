@@ -1232,10 +1232,13 @@ mod tests {
         let ws = Workspace::at(tmp.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
         std::fs::write(ws.dir().join("harness.toml"), "x").unwrap();
+        std::fs::create_dir_all(ws.dir().join("chats/c1/topics")).unwrap();
+        std::fs::write(ws.dir().join("chats/c1/topics/t1.md"), "topic").unwrap();
         let sb =
             AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[]).unwrap();
+        // Topic files can be read (to search them) but not written or added to.
         let script =
-            "echo a > made.txt && ! echo b > .harness/harness.toml && ! echo d > .harness/new.txt && echo c > .harness/tmp/s.txt";
+            "echo a > made.txt && ! echo b > .harness/harness.toml && ! echo d > .harness/new.txt && echo c > .harness/tmp/s.txt && grep -q topic .harness/chats/c1/topics/t1.md && ! echo x >> .harness/chats/c1/topics/t1.md && ! echo y > .harness/chats/c1/topics/t2.md";
         let (bin, args) = sb.wrap("sh", &["-c".into(), script.into()]);
         let status = Command::new(bin)
             .args(args)

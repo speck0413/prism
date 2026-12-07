@@ -35,10 +35,11 @@ const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
 /// What the harness keeps in `.harness/` besides the scratch folder `tmp`: the files that judge
 /// and permit the agent. Claude's rules have no "all but", so the deny rules are listed per entry.
-const GUARDED: [&str; 12] = [
+const GUARDED: [&str; 13] = [
     ".gitignore",
     "agents",
     "brief.md",
+    "chats",
     "design",
     "extensions",
     "harness.toml",
@@ -591,6 +592,9 @@ mod tests {
             "Edit(.harness/harness.toml)",
             "Write(.harness/agents/**)",
             "Edit(.harness/newthing/**)",
+            // The topic files of a chat: read by the agent, never written (even before they exist).
+            "Write(.harness/chats/**)",
+            "Edit(.harness/chats)",
         ] {
             assert!(rules.contains(&want.to_string()), "{want} in {rules:?}");
         }

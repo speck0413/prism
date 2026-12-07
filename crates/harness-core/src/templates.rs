@@ -79,6 +79,23 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "company/benchmark-from-records",
         include_str!("defaults/prompts/company/benchmark-from-records.md"),
     ),
+    (
+        "topic-access",
+        include_str!("defaults/prompts/topic-access.md"),
+    ),
+    (
+        "topic-brief",
+        include_str!("defaults/prompts/topic-brief.md"),
+    ),
+    ("topic-help", include_str!("defaults/prompts/topic-help.md")),
+    (
+        "topic-judge",
+        include_str!("defaults/prompts/topic-judge.md"),
+    ),
+    (
+        "topic-label",
+        include_str!("defaults/prompts/topic-label.md"),
+    ),
     ("probe", include_str!("defaults/prompts/probe.md")),
     (
         "scaffold-agent",

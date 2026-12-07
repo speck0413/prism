@@ -24,7 +24,7 @@ pub(crate) const AGENTS: [(&str, &str); 6] = [
     ("explorer", include_str!("defaults/agents/explorer.md")),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
-const GITIGNORE: &str = "runs/\n";
+const GITIGNORE: &str = "runs/\nchats/\n";
 const EMPTY_DIRS: [&str; 3] = ["skills", "agents", "retros"];
 
 /// Create the `.harness/` tree under `root`; returns the paths that were newly created.
@@ -185,7 +185,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(h.join(".gitignore")).unwrap(),
-            "runs/\n"
+            "runs/\nchats/\n"
         );
         assert_eq!(
             std::fs::read_to_string(h.join("mcp.json")).unwrap().trim(),

@@ -39,6 +39,63 @@ pub struct Config {
     pub testbench: TestbenchConfig,
     pub route: RouteConfig,
     pub escalate: EscalateConfig,
+    pub topics: TopicsConfig,
+}
+
+/// `[topics]`: topics in a long chat (see DESIGN.md, "Topics"). On by default; `enabled = false`
+/// turns it all off.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct TopicsConfig {
+    pub enabled: bool,
+    /// Below this many tokens of context the detector stays quiet: a young thread has nothing worth
+    /// separating.
+    pub min_tokens: u64,
+    /// The one-line offer is made only at or above this much carried context (continuing is cheap
+    /// below it, even for an unrelated topic).
+    pub offer_tokens: u64,
+    /// The prompt cache counts as warm this many seconds after the last turn.
+    pub warm_secs: u64,
+    /// After this long idle, a message that shares nothing with the thread is a new topic.
+    pub idle_secs: u64,
+    /// Price of one million uncached input tokens, in dollars, for the cost figure. A cache read
+    /// costs a tenth of it, a cache write a quarter more.
+    pub input_usd_per_mtok: f64,
+    /// Tokens a new thread starts with (the system prompt and tools).
+    pub base_tokens: u64,
+    /// Optional command asked only when the detector is unsure: the prompt `prompts/topic-judge.md`
+    /// goes to its stdin, it answers SAME or CHANGED. Empty = none.
+    pub judge: String,
+    /// Optional command that writes a topic's label once (prompt `prompts/topic-label.md` on stdin).
+    /// Empty = the label is the first message.
+    pub label: String,
+    /// Which topic files the agent is told to search: `chat` (this chat's, plus what was imported)
+    /// or `all` (every chat of the workspace).
+    pub search: String,
+    /// Optional command that writes a topic's brief (1-3 lines; prompt `prompts/topic-brief.md` on
+    /// stdin). Empty = the topic's top keywords.
+    pub brief: String,
+    /// The brief is written again after this many new messages.
+    pub brief_every: usize,
+}
+
+impl Default for TopicsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_tokens: 2000,
+            offer_tokens: 40_000,
+            warm_secs: 300,
+            idle_secs: 3600,
+            input_usd_per_mtok: 3.0,
+            base_tokens: 4000,
+            judge: String::new(),
+            label: String::new(),
+            search: "chat".into(),
+            brief: String::new(),
+            brief_every: 5,
+        }
+    }
 }
 
 /// `[escalate]`: what happens when the check fails. By default the run steps up a size by itself;
@@ -605,6 +662,7 @@ impl Default for Config {
             testbench: TestbenchConfig::default(),
             route: RouteConfig::default(),
             escalate: EscalateConfig::default(),
+            topics: TopicsConfig::default(),
         }
     }
 }

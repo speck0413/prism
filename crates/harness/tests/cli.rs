@@ -363,6 +363,46 @@ while IFS= read -r line; do
 done
 "#;
 
+/// A fake claude for topics: live sessions whose context size (`t/tokens`, default 50000) shows in
+/// every result, an `edit <file>` message touches that file, a resumed session keeps its id.
+/// Logs argv per start (`argv.N`) and every line it receives (`raw.log`).
+const TOPICS_FAKE: &str = r#"#!/bin/bash
+D="$HARNESS_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/starts"
+printf '%s\0' "$@" > "$D/argv.$n"
+sid="live-$n"; prev=""
+for a in "$@"; do [ "$prev" = "--resume" ] && sid="$a"; prev="$a"; done
+inited=0
+content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+while IFS= read -r line; do
+  text=$(content "$line")
+  echo "$line" >> "$D/raw.log"
+  if [ $inited = 0 ]; then
+    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+    inited=1
+  fi
+  case "$text" in edit\ *)
+    f=${text#edit }; f=${f%% *}
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"'$f'"}}],"usage":{}}}';;
+  esac
+  reply="echo $text"
+  case "$text" in *"@recall "*)
+    # The agent searches the topic files it was told about (never the whole workspace).
+    word=${text##*@recall }; word=${word%% *}
+    paths=$(printf '%s' "$text" | grep -o '\.harness/chats/[^ ,;)\\]*' | head -5 | tr '\n' ' ')
+    found="nothing"
+    [ -n "$paths" ] && found=$(grep -rh --include=*.md -- "$word" $paths 2>/dev/null | grep -v '@recall' | head -1)
+    [ -z "$found" ] && found="nothing"
+    reply="found: $found";;
+  esac
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
+  tokens=$(cat "$D/tokens" 2>/dev/null || echo 50000)
+  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":5,"output_tokens":5,"cache_read_input_tokens":'$tokens',"cache_creation_input_tokens":0},"result":"x"}'
+done
+"#;
+
 /// A fake claude for auto mode in chat: live sessions (`--input-format`) go to `fake-live`; any
 /// other call is the router: it logs its stdin and argv (`router-stdin`, `router-argv`), counts
 /// itself in `routes` and answers `t/router-reply` (default `MODEL: haiku`).
@@ -407,6 +447,7 @@ impl Env {
             ("fake-flow", FLOW_FAKE),
             ("fake-leftover", LEFTOVER_FAKE),
             ("fake-live", LIVE_FAKE),
+            ("fake-topics", TOPICS_FAKE),
             ("fake-full", FULL_FAKE),
             ("fake-guard", GUARD_FAKE),
             ("fake-compact", COMPACT_FAKE),
@@ -478,6 +519,42 @@ impl Env {
             "{\"label\":\"Claude Code\",\"cli_version\":\"9.9.9\",\"model\":\"seed\",\"input_total\":1,\"ts\":\"t\"}\n",
         )
         .unwrap();
+    }
+
+    /// A workspace whose claude is the topics fake; `[topics]` is on when `enabled`.
+    fn topics(enabled: bool) -> Self {
+        let mut env = Self::new();
+        env.bin = "fake-topics";
+        env.init_plain();
+        env.seed_fingerprint();
+        if !enabled {
+            let cfg = env.workspace().join(".harness/harness.toml");
+            let text = std::fs::read_to_string(&cfg).unwrap();
+            let off = text.replacen(
+                "enabled = true                   # false: no topics",
+                "enabled = false # false: no topics",
+                1,
+            );
+            assert_ne!(off, text, "template changed");
+            std::fs::write(&cfg, off).unwrap();
+        }
+        env
+    }
+
+    /// The chat indexes of the workspace, as JSON.
+    fn chat_indexes(&self) -> Vec<serde_json::Value> {
+        let dir = self.workspace().join(".harness/chats");
+        let mut out: Vec<serde_json::Value> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                serde_json::from_str(&std::fs::read_to_string(e.path().join("index.json")).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        out.sort_by_key(|v| v["chat"].as_str().unwrap().to_string());
+        out
     }
 
     /// An initialised workspace whose claude is the live-session fake.
@@ -4473,4 +4550,521 @@ fn doctor_reports_the_sandbox_and_warns_when_commands_run_freely_without_one() {
     std::fs::write(&cfg, text.replacen("enabled = true", "enabled = false", 1)).unwrap();
     let off = line(&env.ok(&["doctor"]));
     assert!(off.contains("Commands run without a sandbox"), "{off}");
+}
+
+// ---- topics -------------------------------------------------------------------------------
+
+const FIRST: &str = "edit src/auth.rs fix the login validation";
+const SAME: &str = "the login validation still fails, see src/auth.rs";
+const OTHER: &str = "write the quarterly billing report spreadsheet export";
+
+/// Send a line and wait until its turn is over (the summary line names the session).
+fn turn(chat: &mut Chat, line: &str, session: &str) {
+    chat.send(line);
+    chat.wait_for(&format!("session {session}"));
+}
+
+#[test]
+fn topics_off_changes_nothing() {
+    let env = Env::topics(false);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    chat.wait_for("echo write the quarterly");
+    chat.send("/topics");
+    chat.wait_for("echo /topics");
+    let out = chat.finish();
+    assert!(!out.contains("Enter = carry on"), "{out}");
+    assert!(!env.workspace().join(".harness/chats").exists());
+    assert_eq!(env.read("t/starts").trim(), "1");
+}
+
+#[test]
+fn topics_same_subject_carries_on_and_the_index_records_the_thread() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(SAME);
+    chat.wait_for("echo the login validation");
+    let out = chat.finish();
+    assert!(!out.contains("Enter = carry on"), "{out}");
+    let idx = env.chat_indexes();
+    assert_eq!(idx.len(), 1);
+    let t = &idx[0]["threads"][0];
+    assert_eq!(t["session"], "live-1");
+    assert_eq!(t["files"][0], "src/auth.rs");
+    assert_eq!(t["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(t["tokens"], 50005);
+    assert_eq!(t["label"], "edit src/auth.rs fix the login validation");
+    assert_eq!(t["cache_warm"], true);
+    assert_eq!(env.read("t/starts").trim(), "1");
+}
+
+#[test]
+fn topics_changed_subject_offers_once_with_dollars_and_enter_widens_the_label() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    let offer = chat.wait_for("Enter = carry on");
+    assert!(
+        offer.contains("50k carried") && offer.contains("$"),
+        "{offer}"
+    );
+    assert!(
+        offer.contains("n = new topic | p = bring topics of other chats"),
+        "{offer}"
+    );
+    chat.send("");
+    chat.wait_for("The topic is now");
+    chat.wait_for("echo write the quarterly");
+    // The offer comes once per session: a second change just widens the label.
+    turn(&mut chat, "plan the holiday itinerary booking", "live-1");
+    let out = chat.finish();
+    assert_eq!(out.matches("Enter = carry on").count(), 1, "{out}");
+    let idx = env.chat_indexes();
+    assert_eq!(idx[0]["threads"].as_array().unwrap().len(), 1);
+    assert!(idx[0]["threads"][0]["label"]
+        .as_str()
+        .unwrap()
+        .contains("quarterly"));
+    assert_eq!(env.read("t/starts").trim(), "1");
+}
+
+#[test]
+fn topics_n_starts_a_new_thread_and_back_resumes_the_parent() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("New topic \"write the quarterly billing report");
+    chat.wait_for("session live-2");
+    chat.send("/topics");
+    let listed = chat.wait_for("2. write the quarterly");
+    assert!(listed.contains("(you are here)"), "{listed}");
+    chat.send("/back");
+    chat.wait_for("Back on \"edit src/auth.rs");
+    turn(&mut chat, "and the login tests", "live-1");
+    chat.finish();
+    assert_eq!(env.read("t/starts").trim(), "3");
+    assert!(!env.read("t/argv.2").contains("--resume"));
+    assert!(
+        env.read("t/argv.3").contains("--resume\0live-1"),
+        "{}",
+        env.read("t/argv.3")
+    );
+    let idx = env.chat_indexes();
+    let threads = idx[0]["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[1]["parent"], "t1");
+    assert_eq!(threads[1]["session"], "live-2");
+    assert_eq!(idx[0]["current"], "t1");
+}
+
+#[test]
+fn topics_p_brings_topics_of_other_chats_as_access_not_text() {
+    let env = Env::topics(true);
+    let mut a = env.chat(&[]);
+    turn(&mut a, FIRST, "live-1");
+    a.finish();
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "plan the holiday itinerary booking", "live-2");
+    chat.send(OTHER);
+    chat.wait_for("Enter = carry on");
+    chat.send("p");
+    let row = chat.wait_for("1. edit src/auth.rs fix the login");
+    assert!(row.contains("(chat \""), "{row}");
+    chat.wait_for("make searchable");
+    chat.send("7");
+    chat.wait_for("Not a pick: 7");
+    chat.send("1");
+    chat.wait_for("New topic");
+    chat.wait_for("session live-3");
+    chat.finish();
+    let idx = env.chat_indexes();
+    let other = idx
+        .iter()
+        .find(|i| {
+            i["threads"][0]["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("edit src")
+        })
+        .unwrap();
+    let id = other["chat"].as_str().unwrap();
+    let raw = env.read("t/raw.log");
+    let sent = raw.lines().last().unwrap();
+    // The agent is told the names and the files of this chat's topics and the imported one.
+    assert!(sent.contains(&format!("{id}/topics/t1.md")), "{sent}");
+    assert!(
+        sent.contains("plan the holiday itinerary booking = .harness/chats/"),
+        "{sent}"
+    );
+    assert!(!sent.contains("## user"), "{sent}");
+    assert!(
+        sent.contains("write the quarterly billing report"),
+        "{sent}"
+    );
+    // The topic is a plain file: label, files, then the turns as text.
+    let file = env.ws_file(&format!(".harness/chats/{id}/topics/t1.md"));
+    assert!(
+        file.starts_with("# edit src/auth.rs fix the login validation\n"),
+        "{file}"
+    );
+    assert!(file.contains("files touched: src/auth.rs"), "{file}");
+    assert!(
+        file.contains("## user\nedit src/auth.rs fix the login validation"),
+        "{file}"
+    );
+    assert!(
+        file.contains("## assistant\necho edit src/auth.rs"),
+        "{file}"
+    );
+    assert!(!file.contains("file_path"), "no tool noise: {file}");
+}
+
+#[test]
+fn topics_tv_mixer_flow_routes_back_links_and_keeps_chats_apart() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    chat.send("let's research TVs");
+    chat.wait_for("This chat is called \"let's research TVs\"");
+    chat.wait_for("session live-1");
+    // A different subject: a new topic, linked to the one it came from.
+    chat.send("which audio mixer works with surround sound");
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("New topic \"which audio mixer works");
+    chat.wait_for("session live-2");
+    // About the first topic again: the offer is to go back there.
+    chat.send("I bought TV X");
+    let offer = chat.wait_for("This looks like \"let's research TVs\"");
+    assert!(
+        offer.contains("Enter = go there | c = carry on here"),
+        "{offer}"
+    );
+    chat.send("");
+    chat.wait_for("Now on \"let's research TVs\"");
+    chat.wait_for("session live-1");
+    chat.send("/topics");
+    chat.wait_for("1. let's research TVs (2 messages, 0 files), linked to which audio mixer");
+    chat.wait_for(
+        "2. which audio mixer works with surround (1 messages, 0 files), linked to let's research TVs",
+    );
+    chat.finish();
+    assert_eq!(env.read("t/starts").trim(), "3");
+    assert!(
+        env.read("t/argv.3").contains("--resume\0live-1"),
+        "{}",
+        env.read("t/argv.3")
+    );
+    let idx = env.chat_indexes();
+    assert_eq!(idx.len(), 1);
+    assert_eq!(idx[0]["name"], "let's research TVs");
+    assert_eq!(idx[0]["current"], "t1");
+    let t = idx[0]["threads"].as_array().unwrap();
+    assert_eq!(t[0]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(t[1]["parent"], "t1");
+    assert_eq!(t[1]["related"][0], "t1");
+    assert_eq!(t[0]["related"][0], "t2");
+
+    // A new chat is named by its own first topic and knows nothing of the first one.
+    let mut two = env.chat(&[]);
+    two.send("Christmas lights");
+    two.wait_for("This chat is called \"Christmas lights\"");
+    two.wait_for("session live-4");
+    two.send("@recall TVs");
+    two.wait_for("found: nothing");
+    // Only an import opens the other chat's topics to the agent.
+    two.send("/import-topic");
+    two.wait_for("1. let's research TVs (chat \"let's research TVs\"");
+    two.wait_for("make searchable");
+    two.send("1");
+    two.wait_for("1 topic(s) are searchable now");
+    two.send("@recall research");
+    two.wait_for("found: # let's research TVs");
+    two.finish();
+    let names: Vec<String> = env
+        .chat_indexes()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"Christmas lights".to_string()));
+}
+
+#[test]
+fn topics_can_be_renamed_moved_split_and_merged() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, "let's research TVs", "live-1");
+    chat.send("which audio mixer works with surround sound");
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("session live-2");
+    chat.send("/rename-topic Mixers");
+    chat.wait_for("Topic renamed to \"Mixers\"");
+    chat.send("/move-topic last to 1");
+    chat.wait_for("Moved 1 message(s) to \"let's research TVs\"");
+    chat.send("/split-topic");
+    chat.wait_for("Usage: /split-topic");
+    chat.send("/merge-topic 2 into 1");
+    chat.wait_for("\"Mixers\" is now part of \"let's research TVs\"");
+    chat.send("/topics");
+    chat.wait_for("1. let's research TVs (2 messages");
+    chat.finish();
+    let idx = env.chat_indexes();
+    assert_eq!(idx[0]["threads"].as_array().unwrap().len(), 1);
+    let id = idx[0]["chat"].as_str().unwrap();
+    let file = env.ws_file(&format!(".harness/chats/{id}/topics/t1.md"));
+    assert!(file.contains("which audio mixer works"), "{file}");
+    assert!(!env
+        .workspace()
+        .join(format!(".harness/chats/{id}/topics/t2.md"))
+        .exists());
+}
+
+#[test]
+fn topics_agent_finds_what_was_discussed_in_another_topic_with_a_search() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("session live-2");
+    // Not in this thread: the fake agent greps the topic files it was told about.
+    chat.send("@recall auth.rs");
+    chat.wait_for("found: # edit src/auth.rs fix the login validation");
+    chat.finish();
+    let raw = env.read("t/raw.log");
+    let last = raw.lines().last().unwrap();
+    assert!(
+        last.contains(".harness/chats/") && last.contains("/topics/"),
+        "{last}"
+    );
+    // Nothing was pasted into the second thread besides the one line and the message.
+    assert!(!last.contains("## user"), "{last}");
+}
+
+#[test]
+fn topics_other_chats_are_searchable_only_when_imported_or_search_is_all() {
+    let env = Env::topics(true);
+    let mut first = env.chat(&[]);
+    turn(&mut first, FIRST, "live-1");
+    first.finish();
+
+    // A new chat has no topics of its own, and cannot see the other chat's by default.
+    let mut chat = env.chat(&[]);
+    chat.send("/topics");
+    chat.wait_for("No topics yet.");
+    turn(&mut chat, "hello there good morning", "live-2");
+    chat.send("@recall auth.rs");
+    chat.wait_for("found: nothing");
+    // Importing makes that chat's topic searchable (access, no text).
+    chat.send("/import-topic");
+    let row = chat.wait_for("1. edit src/auth.rs fix the login");
+    assert!(row.contains("(chat \""), "{row}");
+    chat.wait_for("make searchable");
+    chat.send("1");
+    chat.wait_for("1 topic(s) are searchable now");
+    chat.send("@recall auth.rs");
+    chat.wait_for("found: # edit src/auth.rs fix the login validation");
+    chat.finish();
+    let idx = env.chat_indexes();
+    assert_eq!(idx.len(), 2);
+    assert!(idx
+        .iter()
+        .all(|i| i["threads"].as_array().unwrap().len() == 1));
+
+    // `search = "all"`: every chat of the workspace, with no import.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("search = \"chat\"", "search = \"all\"", 1),
+    )
+    .unwrap();
+    let mut all = env.chat(&[]);
+    all.send("@recall auth.rs");
+    all.wait_for("found: # edit src/auth.rs fix the login validation");
+    all.finish();
+}
+
+#[test]
+fn topics_files_are_denied_to_the_agents_edit_tools() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.finish();
+    let argv = env.read("t/argv.1");
+    // The chat's topic folder is among the denied edit paths of the session.
+    assert!(argv.contains("Write(.harness/chats/**)"), "{argv:?}");
+}
+
+#[test]
+fn topics_resume_finds_the_chat_and_new_topic_names_itself_from_its_first_message() {
+    let env = Env::topics(true);
+    let mut first = env.chat(&[]);
+    turn(&mut first, FIRST, "live-1");
+    first.finish();
+    let mut chat = env.chat(&["--resume", "live-1"]);
+    chat.send("/new-topic");
+    chat.wait_for("Your next message names it.");
+    turn(&mut chat, OTHER, "live-3");
+    chat.send("/topics");
+    chat.wait_for("2. write the quarterly");
+    chat.finish();
+    let idx = env.chat_indexes();
+    assert_eq!(idx.len(), 1, "one chat");
+    assert_eq!(idx[0]["threads"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn topics_are_on_by_default_and_help_lists_the_advanced_commands() {
+    let env = Env::topics(true);
+    let toml = env.ws_file(".harness/harness.toml");
+    assert!(
+        toml.contains("enabled = true                   # false: no topics"),
+        "{toml}"
+    );
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send("/topics");
+    chat.wait_for("More: /topic (choose the topic), /topics help");
+    chat.send("/topics help");
+    chat.wait_for("advanced");
+    chat.wait_for("/merge-topic A into B");
+    chat.finish();
+}
+
+#[test]
+fn topics_selector_pins_a_topic_until_auto_and_every_message_shows_its_topic() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("[topic: write the quarterly billing report");
+    chat.wait_for("session live-2");
+    chat.send("/topic");
+    chat.wait_for("Topic for your messages");
+    chat.wait_for("* auto. Auto");
+    chat.wait_for("1. edit src/auth.rs fix the login validation");
+    chat.wait_for("2. write the quarterly billing report");
+    // Chosen by hand: the next message goes to topic 1 whatever the router would say.
+    chat.send("/topic 1");
+    chat.wait_for("Using \"edit src/auth.rs fix the login validation\"");
+    chat.send("plan the holiday itinerary booking");
+    chat.wait_for("[topic: edit src/auth.rs fix the login validation, chosen]");
+    chat.wait_for("session live-1");
+    chat.send("/topic auto");
+    chat.wait_for("Auto: the topic is chosen for each message.");
+    chat.finish();
+    let idx = env.chat_indexes();
+    let t = idx[0]["threads"].as_array().unwrap();
+    assert_eq!(t[0]["messages"].as_array().unwrap().len(), 2, "{t:?}");
+    assert_eq!(t[1]["messages"].as_array().unwrap().len(), 1);
+    assert!(env.read("t/argv.3").contains("--resume\0live-1"));
+}
+
+#[test]
+fn topics_have_briefs_that_follow_the_topic_and_a_small_model_may_write_them() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send("/topics");
+    chat.wait_for("1. edit src/auth.rs fix the login validation");
+    // No model: the brief is the topic's keywords.
+    let brief = chat.wait_for("edit src/auth.rs fix the login validation:");
+    assert!(brief.contains("login"), "{brief}");
+    chat.finish();
+
+    // With a command configured, its first lines are the brief, refreshed every message here.
+    let cfg = env.workspace().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let text = text
+        .replacen(
+            "# brief = \"\"",
+            "brief = \"cat >/dev/null; echo Fixing the login checks\"",
+            1,
+        )
+        .replacen("# brief_every = 5", "brief_every = 1", 1);
+    std::fs::write(&cfg, text).unwrap();
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-2");
+    chat.send("/topics");
+    chat.wait_for("Fixing the login checks");
+    chat.finish();
+    let idx = env.chat_indexes();
+    assert!(idx
+        .iter()
+        .any(|i| i["threads"][0]["brief"] == "Fixing the login checks"));
+    let id = idx
+        .iter()
+        .find(|i| i["threads"][0]["brief"] == "Fixing the login checks")
+        .unwrap()["chat"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(env
+        .ws_file(&format!(".harness/chats/{id}/topics/t1.md"))
+        .contains("brief: Fixing the login checks"));
+}
+
+#[test]
+fn topics_messages_can_be_moved_removed_and_split_and_stay_searchable() {
+    let env = Env::topics(true);
+    let mut chat = env.chat(&[]);
+    turn(&mut chat, FIRST, "live-1");
+    chat.send(OTHER);
+    chat.wait_for("Enter = carry on");
+    chat.send("n");
+    chat.wait_for("session live-2");
+    // Back on topic 1, with two more messages that belong elsewhere.
+    chat.send("/back");
+    chat.wait_for("Back on");
+    turn(
+        &mut chat,
+        "the login validation needs a retry limit",
+        "live-1",
+    );
+    turn(
+        &mut chat,
+        "the login validation retry limit is five",
+        "live-1",
+    );
+    chat.send("/topics messages");
+    chat.wait_for("1. edit src/auth.rs fix the login validation");
+    chat.wait_for("3. the login validation retry limit is five");
+    // Move messages 2-3 to topic 2; they are searchable there.
+    chat.send("/move-topic 2-3 to 2");
+    chat.wait_for("Moved 2 message(s) to \"write the quarterly billing report");
+    chat.send("/remove-topic 9");
+    chat.wait_for("No such message in this topic");
+    chat.send("/split-topic 1 Auth work");
+    chat.wait_for("their own topic, \"Auth work\"");
+    chat.send("/remove-topic last");
+    chat.wait_for("No such message in this topic");
+    chat.finish();
+    let idx = env.chat_indexes();
+    let id = idx[0]["chat"].as_str().unwrap();
+    let t2 = env.ws_file(&format!(".harness/chats/{id}/topics/t2.md"));
+    assert!(t2.contains("retry limit is five"), "{t2}");
+    assert!(t2.contains("write the quarterly billing report"), "{t2}");
+    let t3 = env.ws_file(&format!(".harness/chats/{id}/topics/t3.md"));
+    assert!(t3.starts_with("# Auth work\n"), "{t3}");
+    assert!(
+        t3.contains("edit src/auth.rs fix the login validation"),
+        "{t3}"
+    );
+    let t1 = env.ws_file(&format!(".harness/chats/{id}/topics/t1.md"));
+    assert!(!t1.contains("retry limit"), "{t1}");
+    let threads = idx[0]["threads"].as_array().unwrap();
+    assert_eq!(threads[0]["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(threads[1]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(threads[2]["related"][0], "t1");
 }
