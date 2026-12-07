@@ -3,6 +3,7 @@
 mod chatinput;
 mod commands;
 mod flowcmds;
+mod plancmd;
 mod remote;
 mod rpc;
 mod runcmd;
@@ -78,6 +79,20 @@ enum Command {
         /// Continue an earlier session
         #[arg(long)]
         resume: Option<String>,
+        /// Override the configured model
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Plan it with me: start from one line, answer by line number, end with a spec and tickets
+    Plan {
+        /// What you want to build, in one line
+        idea: Option<String>,
+        /// Carry on a saved plan (see --list)
+        #[arg(long)]
+        resume: Option<String>,
+        /// List the saved plans
+        #[arg(long)]
+        list: bool,
         /// Override the configured model
         #[arg(long)]
         model: Option<String>,
@@ -490,6 +505,12 @@ fn main() -> Result<()> {
             resume,
             model,
         }) => commands::ask(&prompt, resume, model),
+        Some(Command::Plan {
+            idea,
+            resume,
+            list,
+            model,
+        }) => plancmd::run(idea, resume, list, model),
         Some(Command::Chat {
             resume,
             model,

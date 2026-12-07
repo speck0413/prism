@@ -1,0 +1,160 @@
+//! `prism plan` in a terminal, on a fake Claude and on a fake pi (a local model: no resume, so
+//! the whole conversation goes with each turn).
+#![cfg(unix)]
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const CLAUDE: &str = r##"#!/bin/bash
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
+n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
+cat > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
+text=$(cat "$D/reply.$n")
+echo '{"type":"system","subtype":"init","session_id":"s'$n'","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{"input_tokens":3,"output_tokens":4}}}'
+echo '{"type":"result","session_id":"s'$n'","is_error":false,"total_cost_usd":0.001,"num_turns":1,"duration_ms":1,"usage":{"input_tokens":3,"output_tokens":4},"result":"x"}'
+"##;
+
+const PI: &str = r##"#!/bin/bash
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
+cat > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
+text=$(cat "$D/reply.$n")
+echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$text"'"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"##;
+
+const DRAFT: &str = "Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)";
+const DONE: &str = "DONE\\nReason: covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":10},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"List\\\",\\\"acceptance\\\":\\\"b\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":10}]\\n```";
+
+fn setup(dir: &Path, local: bool) -> std::path::PathBuf {
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(dir.join("t")).unwrap();
+    for (n, t) in [("claude", CLAUDE), ("pi", PI)] {
+        let p = dir.join(n);
+        std::fs::write(&p, t).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = cmd(dir, &ws).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    let cfg = ws.join(".prism/prism.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text = text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
+    // The fakes live in a temp folder the sandbox would hide.
+    text = text.replacen("enabled = true ", "enabled = false", 1);
+    if local {
+        text = text.replacen("model = \"auto\"", "model = \"qwen\"", 1);
+        text = text.replacen("backend = \"claude\"", "backend = \"qwen\"", 1);
+        text.push_str("\n[models.qwen]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen-test\"\n");
+    } else {
+        text = text.replacen("model = \"auto\"", "model = \"sonnet\"", 1);
+    }
+    std::fs::write(&cfg, text).unwrap();
+    ws
+}
+
+fn cmd(dir: &Path, ws: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_prism"));
+    c.current_dir(ws)
+        .env("PRISM_CLAUDE_BIN", dir.join("claude"))
+        .env("PRISM_PI_BIN", dir.join("pi"))
+        .env("PRISM_TEST_DIR", dir.join("t"))
+        .env("PRISM_STATE_DIR", dir.join("state"))
+        .env("PRISM_LINK_DIR", dir.join("links"))
+        .env("PRISM_CATALOGUE_URL", "file:///nonexistent")
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("PRISM_TRUST_DIR", dir.join("trust"));
+    c
+}
+
+fn plan(dir: &Path, ws: &Path, args: &[&str], stdin: &str) -> String {
+    let mut child = cmd(dir, ws)
+        .arg("plan")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn reply(dir: &Path, n: u32, text: &str) {
+    std::fs::write(dir.join(format!("t/reply.{n}")), text).unwrap();
+}
+
+fn flow(local: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, local);
+    reply(dir, 1, DRAFT);
+    reply(dir, 2, DRAFT);
+    reply(dir, 3, DONE);
+    // Leave after the first draft (typed answers are kept), then resume.
+    let out = plan(dir, &ws, &["a notes app"], "1: ok\n/leave\n");
+    assert!(out.contains("Area 1 of 1: Tags"), "{out}");
+    assert!(
+        out.contains("2. Tags list in the sidebar.  [assumed]"),
+        "{out}"
+    );
+    assert!(out.contains("Area 1 of 1 · 0 lines confirmed"), "{out}");
+    let listed = plan(dir, &ws, &["--list"], "");
+    assert!(listed.contains("a notes app"), "{listed}");
+    assert!(listed.contains("1 line confirmed"), "{listed}");
+    let id = listed.split_whitespace().next().unwrap().to_string();
+    // Resume: the agent says where it stopped; the answers go by number, a blank line sends.
+    let out = plan(dir, &ws, &["--resume", &id], "2: your call\n\n");
+    assert!(out.contains("Plan done: 2 tickets"), "{out}");
+    assert!(out.contains("no task list"), "{out}");
+    let spec = std::fs::read_to_string(ws.join("plan/spec.md")).unwrap();
+    assert!(spec.contains("1. A tag is written #word."), "{spec}");
+    assert!(spec.contains("2. Your call."), "{spec}");
+    let tickets = std::fs::read_to_string(ws.join("plan/tickets.json")).unwrap();
+    assert!(tickets.contains("\"spec\": \"Your call.\""), "{tickets}");
+    let p3 = std::fs::read_to_string(dir.join("t/prompt.3")).unwrap();
+    assert!(p3.contains("1: ok\n2: your call"), "{p3}");
+    if local {
+        // pi cannot resume a session: the conversation so far travels with the message.
+        assert!(
+            p3.contains("a notes app") && p3.contains("[1] A tag is written"),
+            "{p3}"
+        );
+    } else {
+        assert_eq!(p3, "1: ok\n2: your call");
+    }
+}
+
+#[test]
+fn plan_in_a_terminal_on_claude() {
+    flow(false);
+}
+
+#[test]
+fn plan_in_a_terminal_on_a_local_model() {
+    flow(true);
+}
