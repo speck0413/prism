@@ -949,7 +949,11 @@ mod tests {
         let r = t.command("/msg:list").unwrap();
         assert_eq!(r.say, ["1. tvs please", "2. mixer question"]);
         let r = t.command("/msg:move 2 to 2").unwrap();
-        assert!(r.say[0].starts_with("Moved 1 message(s) to \"Mixers\""), "{:?}", r.say);
+        assert!(
+            r.say[0].starts_with("Moved 1 message(s) to \"Mixers\""),
+            "{:?}",
+            r.say
+        );
         assert_eq!(t.index.thread("t2").unwrap().messages.len(), 2, "reloaded");
         let r = t.command("/topic:delete 2").unwrap();
         assert!(r.say[0].contains("/topic:delete 2 yes"), "{:?}", r.say);

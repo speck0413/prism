@@ -236,6 +236,8 @@ pub struct App {
     pub(crate) own_writes: Vec<(&'static str, Instant)>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
+    /// The sidebar's chat tree: what is open inline under a row.
+    pub(crate) tree: crate::tree::TreeState,
     pub(crate) runs: RunsState,
     pub(crate) context: ContextState,
     pub(crate) setup: SetupState,
@@ -303,6 +305,7 @@ impl App {
             own_writes: Vec::new(),
             banner: None,
             chat: ChatState::default(),
+            tree: Default::default(),
             runs: RunsState::default(),
             context: ContextState::default(),
             setup: SetupState::default(),

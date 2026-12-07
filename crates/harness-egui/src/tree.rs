@@ -1,0 +1,711 @@
+//! The sidebar's chat tree: every chat with a disclosure arrow and its topics under it, right-click
+//! menus on both, and the edits they start (rename, new topic, import, merge, move, extract,
+//! delete). Nothing here is modal: renames, pickers and delete confirmations open inline under
+//! the row. Every edit goes through `harness_core::topic_edit`.
+
+use crate::app::App;
+use crate::icons::{self, Icon};
+use crate::theme::Tokens;
+use crate::widgets::*;
+use egui::{FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use harness_core::topic_edit::{Editor, Target};
+use harness_core::topics::{Index, Thread};
+
+/// What opens inline under a row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Inline {
+    /// A name being typed (`topic` None: the chat's own name).
+    Rename {
+        chat: String,
+        topic: Option<String>,
+        text: String,
+    },
+    DeleteChat(String),
+    DeleteTopic(String, String),
+    /// Pick the topic of this chat to merge into.
+    MergeInto(String, String),
+    /// Pick the chat to move the topic to.
+    MoveToChat(String, String),
+    /// Pick a topic of another chat to import into this one.
+    ImportInto(String),
+}
+
+#[derive(Default)]
+pub(crate) struct TreeState {
+    pub(crate) inline: Option<Inline>,
+    /// The rename box takes the keyboard once when it opens.
+    focus: bool,
+}
+
+/// An edit of topics or messages on disk.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Edit {
+    RenameChat(String, String),
+    RenameTopic(String, String, String),
+    NewTopic(String),
+    Import {
+        into: String,
+        from: String,
+        topic: String,
+    },
+    DeleteChat(String),
+    Merge {
+        chat: String,
+        from: String,
+        into: String,
+    },
+    MoveTopic {
+        chat: String,
+        topic: String,
+        to: String,
+    },
+    Extract(String, String),
+    DeleteTopic(String, String),
+    Messages {
+        chat: String,
+        topic: String,
+        picked: Vec<usize>,
+        to: Target,
+    },
+}
+
+enum Act {
+    Toggle(String, bool),
+    OpenChat(String),
+    OpenTopic(String, String),
+    Inline(Inline),
+    Cancel,
+    Edit(Edit),
+}
+
+/// The topics a chat shows under it: those with a name or a message.
+fn shown_topics(i: &Index) -> Vec<&Thread> {
+    i.threads
+        .iter()
+        .filter(|t| !t.label.is_empty() || !t.messages.is_empty())
+        .collect()
+}
+
+fn topic_name(t: &Thread) -> String {
+    if t.label.is_empty() {
+        "Untitled topic".into()
+    } else {
+        t.label.clone()
+    }
+}
+
+impl App {
+    fn ws_key(&self) -> String {
+        self.ws()
+            .map(|w| w.root.display().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Open in the tree: what the person chose, else open only for the chat on screen.
+    fn tree_open(&self, chat: &str, on_screen: bool) -> bool {
+        self.settings
+            .expanded
+            .get(&self.ws_key())
+            .and_then(|m| m.get(chat))
+            .copied()
+            .unwrap_or(on_screen)
+    }
+
+    fn set_tree_open(&mut self, chat: &str, open: bool) {
+        let key = self.ws_key();
+        self.settings
+            .expanded
+            .entry(key)
+            .or_default()
+            .insert(chat.to_string(), open);
+        self.settings.save(&self.cfg.config_dir);
+    }
+
+    /// The saved chats as a tree (newest first; chats older than a week under a closed
+    /// "Earlier"): a chat row with its arrow, its topics when open, and whatever is inline.
+    pub(crate) fn chat_tree(&mut self, ui: &mut Ui, t: &Tokens, saved: &[Index]) {
+        let now = harness_core::detached::now();
+        let current = self.current_chat_id();
+        let current_topic = self.chat.topics.as_ref().map(|tp| tp.index.current.clone());
+        let mut acts: Vec<Act> = Vec::new();
+        let week = 7 * 24 * 3600;
+        let (recent, earlier): (Vec<&Index>, Vec<&Index>) = saved
+            .iter()
+            .partition(|i| now.saturating_sub(i.last_used()) < week);
+        for i in recent {
+            self.tree_chat(ui, t, i, saved, now, &current, &current_topic, &mut acts);
+        }
+        if !earlier.is_empty() {
+            egui::CollapsingHeader::new(format!("Earlier ({})", earlier.len()))
+                .id_salt("earlier_chats")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for i in earlier {
+                        self.tree_chat(ui, t, i, saved, now, &current, &current_topic, &mut acts);
+                    }
+                });
+        }
+        for a in acts {
+            self.tree_act(a, &current);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_chat(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        i: &Index,
+        all: &[Index],
+        now: u64,
+        current: &Option<String>,
+        current_topic: &Option<String>,
+        acts: &mut Vec<Act>,
+    ) {
+        let on_screen = current.as_deref() == Some(i.chat.as_str());
+        let open = self.tree_open(&i.chat, on_screen);
+        let topics = shown_topics(i);
+        let name = i.name();
+        let renaming = matches!(&self.tree.inline,
+            Some(Inline::Rename { chat, topic: None, .. }) if *chat == i.chat);
+        if renaming {
+            self.tree_rename_box(ui, acts);
+        } else {
+            let on = on_screen && self.main == crate::app::Main::Chat;
+            let row = tree_row(
+                ui,
+                t,
+                &RowLook {
+                    title: &name,
+                    when: &crate::fmt::ago(now, i.last_used()),
+                    on,
+                    indent: 0.0,
+                    arrow: (!topics.is_empty()).then_some(open),
+                    icon: Icon::ChatBubble,
+                    name: format!("Open chat {name}"),
+                },
+            );
+            if row.arrow_clicked {
+                acts.push(Act::Toggle(i.chat.clone(), !open));
+            } else if row.r.clicked() {
+                acts.push(Act::OpenChat(i.chat.clone()));
+            }
+            row.r.context_menu(|ui| {
+                if menu_item(ui, None, "Rename", true).clicked() {
+                    acts.push(Act::Inline(Inline::Rename {
+                        chat: i.chat.clone(),
+                        topic: None,
+                        text: name.clone(),
+                    }));
+                    ui.close();
+                }
+                if menu_item(ui, Some(Icon::Add), "New topic", true).clicked() {
+                    acts.push(Act::Edit(Edit::NewTopic(i.chat.clone())));
+                    ui.close();
+                }
+                let others = all.iter().any(|o| o.chat != i.chat);
+                if menu_item(
+                    ui,
+                    Some(Icon::NoteAdd),
+                    "Import topic from another chat…",
+                    others,
+                )
+                .clicked()
+                {
+                    acts.push(Act::Inline(Inline::ImportInto(i.chat.clone())));
+                    ui.close();
+                }
+                if menu_item(ui, Some(Icon::Close), "Delete chat", true).clicked() {
+                    acts.push(Act::Inline(Inline::DeleteChat(i.chat.clone())));
+                    ui.close();
+                }
+            });
+        }
+        self.tree_inline_for_chat(ui, t, i, all, acts);
+        if !open {
+            return;
+        }
+        for th in topics {
+            let renaming = matches!(&self.tree.inline,
+                Some(Inline::Rename { chat, topic: Some(tp), .. }) if *chat == i.chat && *tp == th.id);
+            if renaming {
+                self.tree_rename_box(ui, acts);
+                continue;
+            }
+            let label = topic_name(th);
+            let on = on_screen
+                && current_topic.as_deref() == Some(th.id.as_str())
+                && self.main == crate::app::Main::Chat;
+            let count = th.turns.max(th.messages.len());
+            let row = tree_row(
+                ui,
+                t,
+                &RowLook {
+                    title: &label,
+                    when: &count.to_string(),
+                    on,
+                    indent: 20.0,
+                    arrow: None,
+                    icon: Icon::Chat,
+                    name: format!("Open topic {label}"),
+                },
+            );
+            let row_r = row.r.on_hover_text(format!(
+                "{count} messages · {}",
+                crate::fmt::ago(now, th.last_used)
+            ));
+            if row_r.clicked() {
+                acts.push(Act::OpenTopic(i.chat.clone(), th.id.clone()));
+            }
+            let several = shown_topics(i).len() > 1;
+            row_r.context_menu(|ui| {
+                if menu_item(ui, None, "Rename", true).clicked() {
+                    acts.push(Act::Inline(Inline::Rename {
+                        chat: i.chat.clone(),
+                        topic: Some(th.id.clone()),
+                        text: th.label.clone(),
+                    }));
+                    ui.close();
+                }
+                if menu_item(ui, Some(Icon::Workflow), "Merge into…", several).clicked() {
+                    acts.push(Act::Inline(Inline::MergeInto(
+                        i.chat.clone(),
+                        th.id.clone(),
+                    )));
+                    ui.close();
+                }
+                let others = all.iter().any(|o| o.chat != i.chat);
+                if menu_item(ui, Some(Icon::Send), "Move to chat…", others).clicked() {
+                    acts.push(Act::Inline(Inline::MoveToChat(
+                        i.chat.clone(),
+                        th.id.clone(),
+                    )));
+                    ui.close();
+                }
+                if menu_item(ui, Some(Icon::NewFolder), "Extract to new chat", true).clicked() {
+                    acts.push(Act::Edit(Edit::Extract(i.chat.clone(), th.id.clone())));
+                    ui.close();
+                }
+                if menu_item(ui, Some(Icon::Close), "Delete topic", true).clicked() {
+                    acts.push(Act::Inline(Inline::DeleteTopic(
+                        i.chat.clone(),
+                        th.id.clone(),
+                    )));
+                    ui.close();
+                }
+            });
+            self.tree_inline_for_topic(ui, t, i, all, th, acts);
+        }
+    }
+
+    fn tree_rename_box(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let Some(Inline::Rename { chat, topic, text }) = self.tree.inline.as_mut() else {
+            return;
+        };
+        let r = ui.add(
+            egui::TextEdit::singleline(text)
+                .desired_width(ui.available_width())
+                .hint_text("New name"),
+        );
+        accessible_name(ui.ctx(), &r, "New name");
+        if std::mem::take(&mut self.tree.focus) {
+            r.request_focus();
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut save = enter;
+        let mut cancel = esc;
+        ui.horizontal(|ui| {
+            save |= button_compact(ui, "Save", true).clicked();
+            cancel |= button_compact(ui, "Cancel", true).clicked();
+        });
+        if save && !text.trim().is_empty() {
+            acts.push(Act::Edit(match topic {
+                None => Edit::RenameChat(chat.clone(), text.clone()),
+                Some(tp) => Edit::RenameTopic(chat.clone(), tp.clone(), text.clone()),
+            }));
+        } else if cancel {
+            acts.push(Act::Cancel);
+        }
+    }
+
+    /// A plain sentence, then one button per choice and Cancel (inline, under the row).
+    fn tree_inline_box(
+        ui: &mut Ui,
+        t: &Tokens,
+        say: &str,
+        body: impl FnOnce(&mut Ui, &mut Vec<Act>),
+        acts: &mut Vec<Act>,
+    ) {
+        egui::Frame::new()
+            .fill(t.surface_app)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .corner_radius(4)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(say).size(12.0).color(t.text_secondary));
+                body(ui, acts);
+                if button_compact(ui, "Cancel", true).clicked() {
+                    acts.push(Act::Cancel);
+                }
+            });
+    }
+
+    fn tree_inline_for_chat(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        i: &Index,
+        all: &[Index],
+        acts: &mut Vec<Act>,
+    ) {
+        match self.tree.inline.clone() {
+            Some(Inline::DeleteChat(c)) if c == i.chat => {
+                let n = shown_topics(i).len();
+                Self::tree_inline_box(
+                    ui,
+                    t,
+                    &format!("Delete \"{}\" and its {n} topic(s)?", i.name()),
+                    |ui, acts| {
+                        if danger_button(ui, "Delete chat").clicked() {
+                            acts.push(Act::Edit(Edit::DeleteChat(c.clone())));
+                        }
+                    },
+                    acts,
+                );
+            }
+            Some(Inline::ImportInto(c)) if c == i.chat => {
+                Self::tree_inline_box(
+                    ui,
+                    t,
+                    "Let this chat search a topic of another chat:",
+                    |ui, acts| {
+                        for o in all.iter().filter(|o| o.chat != c) {
+                            for th in shown_topics(o) {
+                                let what = format!("{} / {}", o.name(), topic_name(th));
+                                if quiet_button(ui, &format!("Import {what}")).clicked() {
+                                    acts.push(Act::Edit(Edit::Import {
+                                        into: c.clone(),
+                                        from: o.chat.clone(),
+                                        topic: th.id.clone(),
+                                    }));
+                                }
+                            }
+                        }
+                    },
+                    acts,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn tree_inline_for_topic(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        i: &Index,
+        all: &[Index],
+        th: &Thread,
+        acts: &mut Vec<Act>,
+    ) {
+        let here = |c: &str, tp: &str| c == i.chat && tp == th.id;
+        match self.tree.inline.clone() {
+            Some(Inline::DeleteTopic(c, tp)) if here(&c, &tp) => {
+                let n = th.turns.max(th.messages.len());
+                Self::tree_inline_box(
+                    ui,
+                    t,
+                    &format!("Delete \"{}\" and its {n} message(s)?", topic_name(th)),
+                    |ui, acts| {
+                        if danger_button(ui, "Delete topic").clicked() {
+                            acts.push(Act::Edit(Edit::DeleteTopic(c.clone(), tp.clone())));
+                        }
+                    },
+                    acts,
+                );
+            }
+            Some(Inline::MergeInto(c, tp)) if here(&c, &tp) => {
+                Self::tree_inline_box(
+                    ui,
+                    t,
+                    &format!("Merge \"{}\" into:", topic_name(th)),
+                    |ui, acts| {
+                        for o in shown_topics(i).into_iter().filter(|o| o.id != tp) {
+                            let label = topic_name(o);
+                            if quiet_button(ui, &format!("Merge into {label}")).clicked() {
+                                acts.push(Act::Edit(Edit::Merge {
+                                    chat: c.clone(),
+                                    from: tp.clone(),
+                                    into: o.id.clone(),
+                                }));
+                            }
+                        }
+                    },
+                    acts,
+                );
+            }
+            Some(Inline::MoveToChat(c, tp)) if here(&c, &tp) => {
+                Self::tree_inline_box(
+                    ui,
+                    t,
+                    &format!("Move \"{}\" to the chat:", topic_name(th)),
+                    |ui, acts| {
+                        for o in all.iter().filter(|o| o.chat != c) {
+                            if quiet_button(ui, &format!("Move to {}", o.name())).clicked() {
+                                acts.push(Act::Edit(Edit::MoveTopic {
+                                    chat: c.clone(),
+                                    topic: tp.clone(),
+                                    to: o.chat.clone(),
+                                }));
+                            }
+                        }
+                    },
+                    acts,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn tree_act(&mut self, a: Act, current: &Option<String>) {
+        match a {
+            Act::Toggle(chat, open) => self.set_tree_open(&chat, open),
+            Act::OpenChat(chat) => {
+                if current.as_deref() == Some(chat.as_str()) {
+                    self.show_main(crate::app::Main::Chat);
+                } else {
+                    self.open_saved_chat(&chat);
+                }
+            }
+            Act::OpenTopic(chat, topic) => {
+                let same = current.as_deref() == Some(chat.as_str())
+                    && self.chat.topics.as_ref().map(|t| t.index.current.as_str())
+                        == Some(topic.as_str())
+                    && self.chat.topics.as_ref().and_then(|t| t.pinned()) == Some(topic.as_str());
+                if same {
+                    self.show_main(crate::app::Main::Chat);
+                } else if self.chat.is_busy() && current.as_deref() == Some(chat.as_str()) {
+                    self.toast("Wait until the answer is finished, then switch topics.");
+                } else {
+                    self.open_saved_chat_at(&chat, Some(&topic));
+                }
+            }
+            Act::Inline(i) => {
+                self.tree.focus = matches!(i, Inline::Rename { .. });
+                self.tree.inline = Some(i);
+            }
+            Act::Cancel => self.tree.inline = None,
+            Act::Edit(e) => {
+                self.tree.inline = None;
+                self.topic_edit(e);
+            }
+        }
+    }
+
+    /// Do one edit on disk, say what happened, and bring the open chat in step.
+    pub(crate) fn topic_edit(&mut self, e: Edit) {
+        if self.chat.is_busy() {
+            self.toast("Wait until the answer is finished, then try again.");
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        let Ok(cfg) = harness_core::config::Config::load(&ws) else {
+            return;
+        };
+        let ed = Editor::new(&ws, &cfg.topics);
+        let name_of = |chat: &str| Index::load(&ws, chat).map(|i| i.name()).unwrap_or_default();
+        let label_of = |chat: &str, topic: &str| {
+            Index::load(&ws, chat)
+                .and_then(|i| i.thread(topic).map(topic_name))
+                .unwrap_or_default()
+        };
+        // What to open afterwards, and what to say.
+        let mut open: Option<(String, String)> = None;
+        let mut rename_after = false;
+        let said: anyhow::Result<String> = match e {
+            Edit::RenameChat(c, n) => ed
+                .rename_chat(&c, &n)
+                .map(|_| format!("Renamed to \"{}\".", n.trim())),
+            Edit::RenameTopic(c, tp, n) => ed
+                .rename_topic(&c, &tp, &n)
+                .map(|_| format!("Renamed to \"{}\".", n.trim())),
+            Edit::NewTopic(c) => ed.new_topic(&c, "New topic").map(|id| {
+                open = Some((c.clone(), id));
+                rename_after = true;
+                "New topic. Type its name.".to_string()
+            }),
+            Edit::Import { into, from, topic } => {
+                let what = label_of(&from, &topic);
+                ed.import_topic(&into, &from, &topic)
+                    .map(|_| format!("\"{what}\" can now be searched in this chat."))
+            }
+            Edit::DeleteChat(c) => {
+                let n = name_of(&c);
+                ed.delete_chat(&c).map(|_| format!("Deleted \"{n}\"."))
+            }
+            Edit::Merge { chat, from, into } => {
+                let (a, b) = (label_of(&chat, &from), label_of(&chat, &into));
+                ed.merge_topic(&chat, &from, &into)
+                    .map(|_| format!("\"{a}\" is now part of \"{b}\"."))
+            }
+            Edit::MoveTopic { chat, topic, to } => {
+                let (a, b) = (label_of(&chat, &topic), name_of(&to));
+                ed.move_topic(&chat, &topic, &to)
+                    .map(|_| format!("\"{a}\" moved to \"{b}\"."))
+            }
+            Edit::Extract(chat, topic) => {
+                let a = label_of(&chat, &topic);
+                ed.extract_topic(&chat, &topic).map(|d| {
+                    open = Some((d.chat, d.topic));
+                    format!("\"{a}\" is now a chat of its own.")
+                })
+            }
+            Edit::DeleteTopic(chat, topic) => {
+                let a = label_of(&chat, &topic);
+                ed.delete_topic(&chat, &topic)
+                    .map(|_| format!("Deleted \"{a}\"."))
+            }
+            Edit::Messages {
+                chat,
+                topic,
+                picked,
+                to,
+            } => ed.move_messages(&chat, &topic, &picked, to).map(|d| {
+                let n = d.count;
+                let what = if n == 1 { "message" } else { "messages" };
+                if d.chat.is_empty() {
+                    format!("Deleted {n} {what}.")
+                } else {
+                    let place = label_of(&d.chat, &d.topic);
+                    format!("Moved {n} {what} to \"{place}\".")
+                }
+            }),
+        };
+        match said {
+            Ok(s) => {
+                self.log(s.clone());
+                self.toast(s);
+            }
+            Err(err) => {
+                self.log(format!("topic edit failed: {err:#}"));
+                self.toast("That did not work. Try again.");
+            }
+        }
+        self.chat_after_edit();
+        if let Some((chat, topic)) = open {
+            self.set_tree_open(&chat, true);
+            self.open_saved_chat_at(&chat, Some(&topic));
+            if rename_after {
+                self.tree.inline = Some(Inline::Rename {
+                    chat,
+                    topic: Some(topic),
+                    text: String::new(),
+                });
+                self.tree.focus = true;
+            }
+        }
+    }
+}
+
+struct RowLook<'a> {
+    title: &'a str,
+    when: &'a str,
+    on: bool,
+    indent: f32,
+    /// A disclosure arrow, open or closed (`None`: no arrow).
+    arrow: Option<bool>,
+    icon: Icon,
+    /// The row's accessible name.
+    name: String,
+}
+
+struct Row {
+    r: egui::Response,
+    arrow_clicked: bool,
+}
+
+/// One dense row: an optional arrow, an icon, the title elided to the room the right-hand
+/// text leaves, that text in caption grey. 28 px for a chat, 24 px for a topic.
+fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
+    let h = if look.indent > 0.0 { 24.0 } else { 28.0 };
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
+    if r.hovered() || look.on {
+        ui.painter().rect_filled(
+            rect,
+            4,
+            if look.on {
+                t.action_selected
+            } else {
+                t.action_hover
+            },
+        );
+    }
+    let x0 = rect.min.x + look.indent;
+    let mut arrow_clicked = false;
+    if let Some(open) = look.arrow {
+        let ar = Rect::from_min_size(Pos2::new(x0, rect.min.y), Vec2::new(18.0, h));
+        let a = ui.interact(ar, r.id.with("arrow"), Sense::click());
+        icons::paint(
+            ui,
+            if open {
+                Icon::ExpandMore
+            } else {
+                Icon::ChevronRight
+            },
+            Rect::from_center_size(ar.center(), Vec2::splat(14.0)),
+            if a.hovered() {
+                t.text_primary
+            } else {
+                t.text_secondary
+            },
+        );
+        let name = format!(
+            "{} {}",
+            if open { "Collapse" } else { "Expand" },
+            look.title
+        );
+        a.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone())
+        });
+        arrow_clicked = a.clicked();
+    }
+    let icon_x = x0 + 18.0 + 8.0;
+    icons::paint(
+        ui,
+        look.icon,
+        Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(14.0)),
+        t.text_secondary,
+    );
+    let time = ui.painter().layout_no_wrap(
+        look.when.to_string(),
+        FontId::new(12.0, egui::FontFamily::Proportional),
+        t.text_secondary,
+    );
+    let time_w = time.size().x;
+    ui.painter().galley(
+        Pos2::new(
+            rect.max.x - 6.0 - time_w,
+            rect.center().y - time.size().y / 2.0,
+        ),
+        time,
+        t.text_secondary,
+    );
+    let text_x = icon_x + 14.0;
+    let room = (rect.max.x - text_x - time_w - 14.0).max(20.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        look.title.to_string(),
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        t.text_primary,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(
+        Pos2::new(text_x, rect.center().y - g.size().y / 2.0),
+        g,
+        t.text_primary,
+    );
+    let name = look.name.clone();
+    r.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone()));
+    Row { r, arrow_clicked }
+}

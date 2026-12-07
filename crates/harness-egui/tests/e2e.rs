@@ -686,3 +686,125 @@ fn tab_moves_a_visible_focus_and_f_keys_switch_pages() {
     h.run_ok();
     wait_until(&mut h, "chat", |h| has(h, "Message"));
 }
+
+/// A saved chat with two topics (garden, then mixers), each with messages and answers.
+fn two_topic_chat(env: &Env) -> String {
+    env.init_workspace();
+    let ws = harness_core::workspace::Workspace::at(env.ws_root());
+    let cfg = harness_core::config::Config::load(&ws).unwrap();
+    let mut t = harness_core::topics::Topics::open(&ws, &cfg.topics, "claude", None).unwrap();
+    let now = harness_core::detached::now();
+    let cur = t.index.current.clone();
+    t.pin(Some(&cur));
+    t.message("let us plan the garden", now - 60);
+    t.turn_done("live-old", 500, &[], "Plant tulips in autumn.", now - 59);
+    t.message("which mixer for the shed speakers", now - 50);
+    t.turn_done("live-old", 500, &[], "A small Yamaha.", now - 49);
+    t.command("/new-topic Mixers").unwrap();
+    let cur = t.index.current.clone();
+    t.pin(Some(&cur));
+    t.message("mixers with eight channels", now - 40);
+    t.turn_done("live-mix", 500, &[], "Eight is plenty.", now - 39);
+    t.index.chat.clone()
+}
+
+fn index_of(env: &Env, chat: &str) -> harness_core::topics::Index {
+    harness_core::topics::Index::load(&env.ws(), chat).unwrap()
+}
+
+#[test]
+fn the_sidebar_shows_topics_under_a_chat_and_a_topic_opens_on_its_own() {
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    env.sign_in();
+    let mut h = env.harness(env.config(true));
+    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    // Closed by default (it is not the chat on screen).
+    assert!(!has(&h, "Open topic Mixers"));
+    click(&mut h, "Expand let us plan the garden");
+    wait_until(&mut h, "topics", |h| has(h, "Open topic Mixers"));
+    shot(&mut h, "09-chat-tree");
+    // The open state is kept for this folder.
+    let saved = std::fs::read_to_string(env.path("config/settings.json")).unwrap();
+    assert!(saved.contains(&chat) && saved.contains("true"), "{saved}");
+    click(&mut h, "Open topic Mixers");
+    wait_until(&mut h, "its conversation", |h| {
+        h.query_by_label_contains("Eight is plenty.").is_some()
+    });
+    assert!(h.query_by_label_contains("Plant tulips").is_none());
+    // The topic is chosen: the next message resumes its session.
+    send_msg(&mut h, "and twelve?");
+    wait_until(&mut h, "resumed the topic's session", |_h| {
+        (1..4).any(|n| {
+            env.t(&format!("argv.live.{n}"))
+                .contains("--resume\0live-mix")
+        })
+    });
+    click(&mut h, "Collapse let us plan the garden");
+    wait_until(&mut h, "closed", |h| !has(h, "Open topic Mixers"));
+}
+
+#[test]
+fn right_click_on_a_topic_merges_it_into_another() {
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    env.sign_in();
+    let mut h = env.harness(env.config(true));
+    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    click(&mut h, "Expand let us plan the garden");
+    wait_until(&mut h, "topics", |h| has(h, "Open topic Mixers"));
+    click_secondary(&mut h, "Open topic Mixers");
+    wait_until(&mut h, "menu", |h| has(h, "Merge into…"));
+    assert!(has(&h, "Extract to new chat") && has(&h, "Delete topic"));
+    shot(&mut h, "09b-topic-menu");
+    click(&mut h, "Merge into…");
+    wait_until(&mut h, "picker", |h| has(h, "Merge into let us plan the garden"));
+    click(&mut h, "Merge into let us plan the garden");
+    wait_until(&mut h, "merged", |h| !has(h, "Open topic Mixers"));
+    let idx = index_of(&env, &chat);
+    assert_eq!(idx.threads.len(), 1);
+    assert_eq!(idx.threads[0].messages.len(), 3);
+    // Delete asks inline first.
+    click_secondary(&mut h, "Open chat let us plan the garden");
+    click(&mut h, "Delete chat");
+    wait_until(&mut h, "asks", |h| has(h, "Delete chat"));
+    assert!(harness_core::topics::Index::load(&env.ws(), &chat).is_some());
+    click(&mut h, "Delete chat");
+    wait_until(&mut h, "gone", |h| !has(h, "Open chat let us plan the garden"));
+    assert!(harness_core::topics::Index::load(&env.ws(), &chat).is_none());
+}
+
+#[test]
+fn selected_messages_move_to_another_topic_and_leave_a_note() {
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    env.sign_in();
+    let mut h = env.harness(env.config(true));
+    wait_until(&mut h, "listed", |h| has(h, "Open chat let us plan the garden"));
+    click(&mut h, "Expand let us plan the garden");
+    click(&mut h, "Open topic let us plan the garden");
+    wait_until(&mut h, "conversation", |h| {
+        h.query_by_label_contains("A small Yamaha.").is_some()
+    });
+    click(&mut h, "Select");
+    wait_until(&mut h, "checkboxes", |h| has(h, "Select message 2"));
+    click(&mut h, "Select message 2");
+    wait_until(&mut h, "bar", |h| has(h, "1 message selected"));
+    shot(&mut h, "09c-select-messages");
+    click(&mut h, "Move to topic…");
+    click(&mut h, "Mixers");
+    wait_until(&mut h, "moved", |h| {
+        h.query_by_label_contains("1 message moved to").is_some()
+    });
+    assert!(h.query_by_label_contains("A small Yamaha.").is_none());
+    let idx = index_of(&env, &chat);
+    let mix = idx.threads.iter().find(|t| t.label == "Mixers").unwrap();
+    assert_eq!(mix.messages.len(), 2);
+    assert!(mix.moved_in);
+    // Esc ends a selection without doing anything.
+    click(&mut h, "Select");
+    wait_until(&mut h, "checkboxes", |h| has(h, "Select message 1"));
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    wait_until(&mut h, "ended", |h| !has(h, "Select message 1"));
+}

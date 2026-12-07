@@ -651,10 +651,10 @@ impl App {
             });
     }
 
-    /// The chats of this project, newest first (C-01): the one on screen, then every saved chat;
-    /// chats older than a week sit under a closed "Earlier". A click reopens a chat.
+    /// The chats of this project, newest first (C-01): the one on screen, then every saved chat
+    /// as a tree with its topics (`tree.rs`); chats older than a week sit under a closed
+    /// "Earlier". A click reopens a chat, a topic opens the chat on that topic.
     fn sidebar_chats_list(&mut self, ui: &mut Ui, t: &Tokens) {
-        let now = harness_core::detached::now();
         let current = self.current_chat_id();
         let saved: Vec<harness_core::topics::Index> = self
             .ws()
@@ -663,7 +663,6 @@ impl App {
             .into_iter()
             .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
             .collect();
-        let mut open: Option<String> = None;
         // The chat on screen first when it is not saved yet (a new chat).
         if current
             .as_ref()
@@ -677,37 +676,7 @@ impl App {
                 self.show_main(Main::Chat);
             }
         }
-        let week = 7 * 24 * 3600;
-        let (recent, earlier): (Vec<_>, Vec<_>) = saved
-            .iter()
-            .partition(|i| now.saturating_sub(i.last_used()) < week);
-        for i in recent {
-            let on = current.as_deref() == Some(i.chat.as_str()) && self.main == Main::Chat;
-            if self.chat_row(ui, t, &i.name(), &crate::fmt::ago(now, i.last_used()), on) {
-                open = Some(i.chat.clone());
-            }
-        }
-        if !earlier.is_empty() {
-            egui::CollapsingHeader::new(format!("Earlier ({})", earlier.len()))
-                .id_salt("earlier_chats")
-                .default_open(false)
-                .show(ui, |ui| {
-                    for i in earlier {
-                        let on = current.as_deref() == Some(i.chat.as_str());
-                        if self.chat_row(ui, t, &i.name(), &crate::fmt::ago(now, i.last_used()), on)
-                        {
-                            open = Some(i.chat.clone());
-                        }
-                    }
-                });
-        }
-        if let Some(chat) = open {
-            if current.as_deref() == Some(chat.as_str()) {
-                self.show_main(Main::Chat);
-            } else {
-                self.open_saved_chat(&chat);
-            }
-        }
+        self.chat_tree(ui, t, &saved);
     }
 
     /// One 28 px chat row: icon, title elided to the width the time leaves (C-02), the time.

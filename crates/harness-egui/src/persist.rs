@@ -2,6 +2,7 @@
 //! look settings. Nothing about sign-in is ever stored here.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const MAX_RECENT: usize = 8;
@@ -13,6 +14,8 @@ pub struct Settings {
     pub theme: String,
     pub reduced_motion: bool,
     pub zoom: f32,
+    /// The sidebar's open and closed chats, per project folder: folder -> chat id -> open.
+    pub expanded: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
 impl Default for Settings {
@@ -22,6 +25,7 @@ impl Default for Settings {
             theme: "system".into(),
             reduced_motion: false,
             zoom: 1.0,
+            expanded: BTreeMap::new(),
         }
     }
 }
@@ -51,6 +55,7 @@ impl Settings {
             zoom: v["zoom"]
                 .as_f64()
                 .map_or(d.zoom, |z| (z as f32).clamp(0.5, 3.0)),
+            expanded: serde_json::from_value(v["expanded"].clone()).unwrap_or_default(),
         }
     }
 
@@ -61,6 +66,7 @@ impl Settings {
             "theme": self.theme,
             "reduced_motion": self.reduced_motion,
             "zoom": self.zoom,
+            "expanded": self.expanded,
         });
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(

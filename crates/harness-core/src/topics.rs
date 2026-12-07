@@ -1786,11 +1786,12 @@ impl Topics {
                         Some("newchat") => Some(Target::NewChat {
                             label: rest[1..].join(" "),
                         }),
+                        // Their own topic there, named as this one.
                         Some("chat") => {
                             self.chat_named(&rest[1..].join(" "))
-                                .map(|i| Target::Topic {
-                                    topic: i.current().id.clone(),
+                                .map(|i| Target::NewTopic {
                                     chat: i.chat,
+                                    label: self.index.current().label.clone(),
                                 })
                         }
                         Some(n) => self.nth(n).map(|i| Target::Topic {

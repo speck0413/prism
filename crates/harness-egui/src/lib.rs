@@ -13,6 +13,7 @@ pub mod persist;
 mod shell;
 mod status;
 pub mod theme;
+mod tree;
 mod views;
 mod widgets;
 

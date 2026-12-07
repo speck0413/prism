@@ -97,7 +97,7 @@ pub struct ChatState {
     /// that needs another restarts the session (and nothing else does).
     profile: Option<(Kind, Option<String>)>,
     /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
-    topics: Option<harness_core::topics::Topics>,
+    pub(crate) topics: Option<harness_core::topics::Topics>,
     /// What the agent said and the files it touched in the running turn (for the topic file).
     turn_text: String,
     turn_files: Vec<String>,
@@ -111,6 +111,19 @@ pub struct ChatState {
     slash_sel: usize,
     /// The topic the conversation shows now (a divider marks a change).
     shown_topic: Option<String>,
+    /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
+    /// messages and an action bar.
+    pub(crate) select: Option<Selection>,
+}
+
+/// Picked messages, by position among the topic's messages (from 0).
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) picked: std::collections::BTreeSet<usize>,
+    /// Where the last plain click was (Shift+click selects up to here).
+    anchor: Option<usize>,
+    /// Delete was pressed once: the bar asks before it deletes.
+    confirm_delete: bool,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
@@ -970,16 +983,27 @@ impl App {
     /// Reopen a saved chat (C-01): its topics, its conversation so far from the topic file, and
     /// its session, resumed with the next message.
     pub(crate) fn open_saved_chat(&mut self, chat: &str) {
+        self.open_saved_chat_at(chat, None);
+    }
+
+    /// Reopen a saved chat on one topic (`None`: as it was, on Auto). A topic is chosen for the
+    /// next messages, and the conversation shown is that topic's.
+    pub(crate) fn open_saved_chat_at(&mut self, chat: &str, topic: Option<&str>) {
         let Some(ws) = self.ws().cloned() else { return };
         let Ok(cfg) = harness_core::config::Config::load(&ws) else {
             return;
         };
-        let Some(topics) =
+        let Some(mut topics) =
             harness_core::topics::Topics::open_chat(&ws, &cfg.topics, &cfg.backend, chat)
         else {
             self.toast("That chat could not be opened.");
             return;
         };
+        if let Some(id) = topic.filter(|id| topics.index.thread(id).is_some()) {
+            topics.index.current = id.to_string();
+            topics.pin(Some(id));
+            let _ = topics.index.save(&ws);
+        }
         if let Conn::Ready(c) = &self.chat.conn {
             c.close();
         }
@@ -988,26 +1012,42 @@ impl App {
             gen: self.chat.gen,
             ..ChatState::default()
         };
-        for (mine, text) in topics.transcript() {
-            self.chat.items.push(if mine {
-                Item::User {
-                    text,
-                    queued: false,
-                    when: String::new(),
-                }
-            } else {
-                Item::Assistant {
-                    text,
-                    when: String::new(),
-                }
-            });
-        }
+        self.chat.items = items_from_blocks(topics.blocks());
         self.chat.session_id = topics.index.current().session.clone();
+        self.chat.shown_topic = Some(topics.index.current().label.clone());
         self.chat.topics = Some(topics);
         // The session resumes with the next message.
         self.chat.started_once = true;
         self.log(format!("reopened chat {chat}"));
         self.show_main(crate::app::Main::Chat);
+    }
+
+    /// After a topic edit on disk: the open chat reads its index again; when its topic is
+    /// another one now the session switches; the conversation is shown again from the file.
+    /// A deleted open chat becomes a new chat.
+    pub(crate) fn chat_after_edit(&mut self) {
+        let Some(t) = self.chat.topics.as_mut() else {
+            return;
+        };
+        let before = (t.index.current.clone(), t.index.current().session.clone());
+        if !t.reload() {
+            self.new_chat();
+            return;
+        }
+        let now_on = (t.index.current.clone(), t.index.current().session.clone());
+        let blocks = t.blocks();
+        let label = t.index.current().label.clone();
+        if before != now_on {
+            if let Conn::Ready(c) = &self.chat.conn {
+                c.close();
+            }
+            self.chat.conn = Conn::None;
+            self.chat.busy = false;
+            self.chat.session_id = now_on.1;
+        }
+        self.chat.items = items_from_blocks(blocks);
+        self.chat.shown_topic = Some(label);
+        self.chat.select = None;
     }
 
     /// The chat on screen, as the chat list knows it (`None`: not saved yet).
@@ -1037,6 +1077,11 @@ impl App {
 
     pub(crate) fn chat_view(&mut self, ui: &mut Ui) {
         self.ensure_chat();
+        if self.chat.select.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.chat.select = None;
+        }
         let t = *theme::current(ui.ctx());
         let composer = egui::Panel::bottom("chat_input")
             .frame(
@@ -1083,14 +1128,46 @@ impl App {
                                 None,
                             );
                         }
+                        if self.chat.select.is_some() {
+                            self.select_view(ui, &t);
+                            return;
+                        }
                         let mut toggle: Option<String> = None;
                         let mut link: Option<String> = None;
-                        for item in self.chat.items.iter() {
+                        let mut select_from: Option<(bool, String)> = None;
+                        let selectable = self.chat.topics.is_some() && !self.chat.busy;
+                        for (n, item) in self.chat.items.iter().enumerate() {
+                            let top = ui.cursor().min.y;
                             if let Some(id) =
                                 chat_item(ui, item, &t, &self.chat.open_tools, &mut link)
                             {
                                 toggle = Some(id);
                             }
+                            // Right-click on a message: "Select from here". The area sits on the
+                            // person's message (no links there) and on an answer's header line.
+                            let (mine, text) = match item {
+                                Item::User { text, .. } => (true, text),
+                                Item::Assistant { text, .. } => (false, text),
+                                _ => continue,
+                            };
+                            if !selectable {
+                                continue;
+                            }
+                            let x = ui.min_rect().x_range();
+                            let bottom = if mine { ui.cursor().min.y } else { top + 30.0 };
+                            let rect = Rect::from_x_y_ranges(x, top..=bottom);
+                            let r = ui.interact(rect, ui.id().with(("msg", n)), Sense::click());
+                            r.context_menu(|ui| {
+                                if menu_item(ui, Some(Icon::Check), "Select from here", true)
+                                    .clicked()
+                                {
+                                    select_from = Some((mine, text.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if let Some((mine, text)) = select_from {
+                            self.select_from(mine, &text);
                         }
                         if let Some(url) = link {
                             (self.cfg.open_url)(&url);
@@ -1102,6 +1179,265 @@ impl App {
                         }
                     });
             });
+    }
+
+    /// Start selecting at the message whose text this is (the last one that matches), through
+    /// the end of the topic.
+    fn select_from(&mut self, mine: bool, text: &str) {
+        use harness_core::topic_edit::Block;
+        let Some(t) = self.chat.topics.as_ref() else {
+            return;
+        };
+        let turns: Vec<Block> = t
+            .blocks()
+            .into_iter()
+            .filter(|b| matches!(b, Block::Turn { .. }))
+            .collect();
+        let at = turns.iter().rposition(|b| match b {
+            Block::Turn { user, answer } => {
+                if mine {
+                    user.trim() == text.trim()
+                } else {
+                    answer.contains(text.trim())
+                }
+            }
+            Block::Note(_) => false,
+        });
+        let mut sel = Selection::default();
+        if let Some(at) = at {
+            sel.picked = (at..turns.len()).collect();
+            sel.anchor = Some(at);
+        }
+        self.chat.select = Some(sel);
+    }
+
+    /// The topic's messages with a checkbox each (Shift+click ticks a range).
+    fn select_view(&mut self, ui: &mut Ui, t: &Tokens) {
+        use harness_core::topic_edit::Block;
+        let Some(blocks) = self.chat.topics.as_ref().map(|tp| tp.blocks()) else {
+            return;
+        };
+        let shift = ui.input(|i| i.modifiers.shift);
+        let mut clicked: Option<usize> = None;
+        let mut link: Option<String> = None;
+        let none = HashSet::new();
+        let mut n = 0;
+        for b in blocks {
+            match b {
+                Block::Turn { user, answer } => {
+                    let on = self
+                        .chat
+                        .select
+                        .as_ref()
+                        .is_some_and(|s| s.picked.contains(&n));
+                    let frame = egui::Frame::new()
+                        .fill(if on {
+                            t.action_selected
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(4, 2));
+                    frame.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            let mut v = on;
+                            let r = ui.checkbox(&mut v, "");
+                            accessible_name(ui.ctx(), &r, &format!("Select message {}", n + 1));
+                            if r.clicked() {
+                                clicked = Some(n);
+                            }
+                            ui.vertical(|ui| {
+                                if !user.is_empty() {
+                                    let item = Item::User {
+                                        text: user,
+                                        queued: false,
+                                        when: String::new(),
+                                    };
+                                    chat_item(ui, &item, t, &none, &mut link);
+                                }
+                                if !answer.is_empty() {
+                                    let item = Item::Assistant {
+                                        text: answer,
+                                        when: String::new(),
+                                    };
+                                    chat_item(ui, &item, t, &none, &mut link);
+                                }
+                            });
+                        });
+                    });
+                    n += 1;
+                }
+                Block::Note(text) => {
+                    chat_item(
+                        ui,
+                        &Item::Notice { text, error: false },
+                        t,
+                        &none,
+                        &mut link,
+                    );
+                }
+            }
+        }
+        if let Some(url) = link {
+            (self.cfg.open_url)(&url);
+        }
+        if let (Some(c), Some(sel)) = (clicked, self.chat.select.as_mut()) {
+            sel.confirm_delete = false;
+            match sel.anchor.filter(|_| shift) {
+                Some(a) => {
+                    for i in a.min(c)..=a.max(c) {
+                        sel.picked.insert(i);
+                    }
+                }
+                None => {
+                    if !sel.picked.remove(&c) {
+                        sel.picked.insert(c);
+                    }
+                }
+            }
+            sel.anchor = Some(c);
+        }
+    }
+
+    /// Above the message box while selecting: how many are ticked and what to do with them.
+    fn select_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+        use crate::tree::Edit;
+        use harness_core::topic_edit::{Block, Target};
+        let Some(tp) = self.chat.topics.as_ref() else {
+            self.chat.select = None;
+            return;
+        };
+        let Some(sel) = self.chat.select.as_ref() else {
+            return;
+        };
+        let picked: Vec<usize> = sel.picked.iter().copied().collect();
+        let confirm = sel.confirm_delete;
+        let chat = tp.index.chat.clone();
+        let topic = tp.index.current.clone();
+        let here = tp.index.current().label.clone();
+        let topics: Vec<(String, String)> = tp
+            .index
+            .threads
+            .iter()
+            .filter(|th| th.id != topic && !th.label.is_empty())
+            .map(|th| (th.id.clone(), th.label.clone()))
+            .collect();
+        let chats: Vec<(String, String)> = self
+            .ws()
+            .map(harness_core::topics::Index::all)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.chat != chat && i.threads.iter().any(|th| !th.messages.is_empty()))
+            .map(|i| (i.chat.clone(), i.name()))
+            .collect();
+        // A name for a new topic or chat: the first ticked message's first words.
+        let first = tp
+            .blocks()
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Turn { user, .. } => Some(user),
+                Block::Note(_) => None,
+            })
+            .nth(picked.first().copied().unwrap_or(0))
+            .unwrap_or_default();
+        let name = harness_core::topics::label_from(&first);
+        let mut edit: Option<Target> = None;
+        let mut end = false;
+        let mut ask_delete: Option<bool> = None;
+        let n = picked.len();
+        let what = if n == 1 { "message" } else { "messages" };
+        egui::Frame::new()
+            .fill(t.surface_app)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if n == 0 {
+                        ui.label(
+                            RichText::new("Tick messages to move or delete them. Shift+click ticks a range; Esc ends.")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
+                    } else if confirm {
+                        ui.label(
+                            RichText::new(format!("Delete {n} {what}? They leave this topic's file."))
+                                .text_style(theme::dense())
+                                .color(t.text_primary),
+                        );
+                        if danger_button(ui, "Delete messages").clicked() {
+                            edit = Some(Target::Delete);
+                        }
+                        if button_compact(ui, "Keep them", true).clicked() {
+                            ask_delete = Some(false);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{n} {what} selected"))
+                                .text_style(theme::dense())
+                                .family(crate::fonts::semibold()),
+                        );
+                        let r = button_compact(ui, "Move to topic…", !topics.is_empty());
+                        egui::Popup::menu(&r).show(|ui| {
+                            for (id, label) in &topics {
+                                if menu_item(ui, None, label, true).clicked() {
+                                    edit = Some(Target::Topic {
+                                        chat: chat.clone(),
+                                        topic: id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        let r = button_compact(ui, "Move to chat…", !chats.is_empty());
+                        egui::Popup::menu(&r).show(|ui| {
+                            for (id, label) in &chats {
+                                if menu_item(ui, None, label, true).clicked() {
+                                    edit = Some(Target::NewTopic {
+                                        chat: id.clone(),
+                                        label: here.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if button_compact(ui, "New topic from these", true).clicked() {
+                            edit = Some(Target::NewTopic {
+                                chat: chat.clone(),
+                                label: name.clone(),
+                            });
+                        }
+                        if button_compact(ui, "New chat from these", true).clicked() {
+                            edit = Some(Target::NewChat {
+                                label: name.clone(),
+                            });
+                        }
+                        if button_compact(ui, "Delete", true).clicked() {
+                            ask_delete = Some(true);
+                        }
+                    }
+                    if button_compact(ui, "Cancel", true).clicked() {
+                        end = true;
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        if let (Some(a), Some(sel)) = (ask_delete, self.chat.select.as_mut()) {
+            sel.confirm_delete = a;
+        }
+        if end {
+            self.chat.select = None;
+        }
+        if let Some(to) = edit {
+            self.chat.select = None;
+            self.topic_edit(Edit::Messages {
+                chat,
+                topic,
+                picked,
+                to,
+            });
+        }
     }
 
     /// Apply the card's answer.
@@ -1374,6 +1710,7 @@ impl App {
         let choices = t.offer_choices().filter(|_| t.card().is_none());
         let now = t.index.current().label.clone();
         let mut line: Option<String> = None;
+        let mut select_toggle = false;
         ui.horizontal_wrapped(|ui| {
             let auto = rows.first().is_some_and(|r| r.3);
             let shown = rows
@@ -1406,6 +1743,22 @@ impl App {
                     }
                 });
             accessible_name(ui.ctx(), &r.response, "Topic selector");
+            let selecting = self.chat.select.is_some();
+            let can = !self.chat.busy
+                && t.blocks()
+                    .iter()
+                    .any(|b| matches!(b, harness_core::topic_edit::Block::Turn { .. }));
+            let label = if selecting {
+                "Done selecting"
+            } else {
+                "Select"
+            };
+            let r = button_compact(ui, label, can || selecting).on_hover_text(
+                "Tick messages to move them to another topic or chat, or delete them",
+            );
+            if r.clicked() {
+                select_toggle = true;
+            }
             match &choices {
                 Some(c) if !c.is_empty() => {
                     for (answer, label) in c {
@@ -1418,6 +1771,12 @@ impl App {
                 None => {}
             }
         });
+        if select_toggle {
+            self.chat.select = match self.chat.select {
+                Some(_) => None,
+                None => Some(Selection::default()),
+            };
+        }
         if let Some(l) = line {
             // A leading marker means an answer to the offer (it may be empty).
             match l.strip_prefix('\u{1}') {
@@ -1434,6 +1793,9 @@ impl App {
     fn chat_input(&mut self, ui: &mut Ui) {
         let t = *theme::current(ui.ctx());
         self.topic_card(ui);
+        if self.chat.select.is_some() {
+            self.select_bar(ui, &t);
+        }
         self.topic_bar(ui);
         if !self.chat.forced.is_empty() {
             let names: Vec<&str> = self.chat.forced.iter().map(|(n, _)| n.as_str()).collect();
@@ -1852,6 +2214,34 @@ fn text_for_router(prompt: &str) -> String {
 }
 
 /// One row of the transcript. Returns a tool id when its row was clicked (open/close).
+/// A topic file's blocks as the conversation shows them: messages, answers, and the one-line
+/// notes where messages moved or were deleted.
+fn items_from_blocks(blocks: Vec<harness_core::topic_edit::Block>) -> Vec<Item> {
+    use harness_core::topic_edit::Block;
+    let mut out = Vec::new();
+    for b in blocks {
+        match b {
+            Block::Turn { user, answer } => {
+                if !user.is_empty() {
+                    out.push(Item::User {
+                        text: user,
+                        queued: false,
+                        when: String::new(),
+                    });
+                }
+                if !answer.is_empty() {
+                    out.push(Item::Assistant {
+                        text: answer,
+                        when: String::new(),
+                    });
+                }
+            }
+            Block::Note(text) => out.push(Item::Notice { text, error: false }),
+        }
+    }
+    out
+}
+
 fn chat_item(
     ui: &mut Ui,
     item: &Item,
