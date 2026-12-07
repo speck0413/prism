@@ -224,6 +224,9 @@ pub struct App {
     pub(crate) toast_lift: f32,
     /// Changes seen on disk before this moment are the app's own.
     pub(crate) ignore_reload_until: Option<Instant>,
+    /// The app wrote the memory file itself (Remember, Forget) until this moment: that change is
+    /// not one made outside Harness.
+    pub(crate) own_memory_until: Option<Instant>,
     pub(crate) banner: Option<Problem>,
     pub(crate) chat: ChatState,
     pub(crate) runs: RunsState,
@@ -287,6 +290,7 @@ impl App {
             main_rect: egui::Rect::NOTHING,
             toast_lift: 0.0,
             ignore_reload_until: None,
+            own_memory_until: None,
             banner: None,
             chat: ChatState::default(),
             runs: RunsState::default(),
@@ -437,6 +441,11 @@ impl App {
             expires,
         });
         self.bus.ctx.request_repaint_after(self.cfg.toast_time);
+    }
+
+    /// The memory file is about to be written by the app itself.
+    pub(crate) fn writing_memory(&mut self) {
+        self.own_memory_until = Some(Instant::now() + Duration::from_secs(3));
     }
 
     pub(crate) fn problem(&mut self, p: Problem) {
@@ -761,7 +770,17 @@ impl App {
             WsEvent::ReloadNeeded { .. }
                 if self.ignore_reload_until.is_some_and(|u| Instant::now() < u) => {}
             WsEvent::ReloadNeeded { items } => {
-                self.chat.reload_hint = Some(items.clone());
+                // The app's own Remember or Forget is not a change made outside (B-07).
+                let own = self.own_memory_until.is_some_and(|u| Instant::now() < u);
+                let items: Vec<String> = items
+                    .iter()
+                    .filter(|i| !(own && i.as_str() == "memory"))
+                    .cloned()
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.chat.reload_hint = Some(items);
                 self.refresh_show_models();
                 self.setup.dirty = true;
             }
@@ -970,5 +989,10 @@ impl App {
     /// What is typed in the chat box now (tests read it).
     pub fn chat_input_text(&self) -> String {
         self.chat.input_text()
+    }
+
+    /// The items the "changed outside Harness" banner is about, when it shows (tests read it).
+    pub fn reload_hint(&self) -> Option<Vec<String>> {
+        self.chat.reload_hint.clone()
     }
 }

@@ -844,7 +844,10 @@ impl App {
         match name {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
-            "remember" => match memory::add(&self.ws, args) {
+            "remember" => match {
+                self.writing_memory();
+                memory::add(&self.ws, args)
+            } {
                 Ok(()) => self.chat_note("Remembered.".into()),
                 Err(e) => self.chat_error(format!("{e:#}")),
             },

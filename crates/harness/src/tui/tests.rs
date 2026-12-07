@@ -533,6 +533,27 @@ fn the_status_line_shows_the_reload_indicator_when_files_change() {
     t.assert_not_frame("Settings changed");
 }
 
+#[test]
+fn the_apps_own_remember_is_not_a_change_made_outside() {
+    // B-14: /remember wrote the memory file and the status line then asked for a reload.
+    let mut t = T::new();
+    t.type_text("/remember we use tabs");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Remembered.");
+    // A change made outside right after: only that one asks for a reload.
+    std::fs::write(t.ws.dir().join("harness.toml"), {
+        let c = std::fs::read_to_string(t.ws.dir().join("harness.toml")).unwrap();
+        c + "\n"
+    })
+    .unwrap();
+    t.wait("the outside change", |a| !a.pending_reload.is_empty());
+    assert!(
+        !t.app.pending_reload.contains("memory"),
+        "{:?}",
+        t.app.pending_reload
+    );
+}
+
 // ---------------------------------------------------------------- sign-in
 
 #[test]

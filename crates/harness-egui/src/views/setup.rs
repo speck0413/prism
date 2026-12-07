@@ -446,6 +446,7 @@ impl App {
                     "Forget",
                     &format!("Forget memory {}", i + 1),
                 ) {
+                    self.writing_memory();
                     self.change(
                         "Forgotten",
                         |api| api.settings_remove("memory", &(i + 1).to_string()),
@@ -469,6 +470,7 @@ impl App {
             .clicked()
             {
                 let fact = std::mem::take(&mut self.setup.memory_new);
+                self.writing_memory();
                 self.change(
                     "Remembered",
                     |api| api.settings_add("memory", &fact),

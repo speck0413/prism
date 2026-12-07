@@ -234,6 +234,8 @@ pub struct App {
     pub(super) effect: Option<Effect>,
     /// Reloadable items whose files changed since they were last loaded.
     pub(super) pending_reload: BTreeSet<String>,
+    /// The app wrote the memory file itself until this moment (B-14): not an outside change.
+    pub(super) own_memory_until: Option<std::time::Instant>,
     pub(super) chat: Chat,
     pub(super) runs: RunsState,
     pub(super) context: ContextState,
@@ -320,6 +322,7 @@ impl App {
             flash: None,
             effect: None,
             pending_reload: BTreeSet::new(),
+            own_memory_until: None,
             quit: false,
         };
         app.refresh_model();
@@ -391,6 +394,11 @@ impl App {
         self.setup_select(s);
     }
 
+    /// The memory file is about to be written by the app itself.
+    pub(super) fn writing_memory(&mut self) {
+        self.own_memory_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+    }
+
     pub(super) fn set_flash(&mut self, text: impl Into<String>, error: bool) {
         self.flash = Some(Flash {
             text: text.into(),
@@ -449,7 +457,11 @@ impl App {
             }
             WsEvent::SessionEvent { .. } => {}
             WsEvent::ReloadNeeded { items } => {
-                self.pending_reload.extend(items);
+                let own = self
+                    .own_memory_until
+                    .is_some_and(|u| std::time::Instant::now() < u);
+                self.pending_reload
+                    .extend(items.into_iter().filter(|i| !(own && i == "memory")));
                 self.setup.refresh(&*self.api);
             }
             WsEvent::ContextChanged => {

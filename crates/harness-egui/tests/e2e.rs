@@ -386,3 +386,28 @@ fn a_stopped_run_is_a_needs_you_card_with_its_options_on_runs() {
     });
     assert!(harness_core::run::pending(&ws).is_none());
 }
+
+#[test]
+fn remember_saves_on_enter_and_is_not_a_change_made_outside() {
+    // B-06: Enter in the Remember dialog saves. B-07: the app's own save shows no
+    // "changed outside Harness" banner; a real outside change still does.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Commands menu");
+    click(&mut h, "Remember…");
+    wait_until(&mut h, "dialog", |h| has(h, "Remember something"));
+    type_into(&mut h, "What to remember", "we use tabs");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "saved", |h| !has(h, "Remember something"));
+    let mem = std::fs::read_to_string(env.ws_root().join(".harness/memory.md")).unwrap_or_default();
+    assert!(mem.contains("we use tabs"), "{mem}");
+    let cfg = env.ws_root().join(".harness/harness.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text + "\n").unwrap();
+    wait_until(&mut h, "outside change", |h| {
+        h.state().reload_hint().is_some()
+    });
+    let items = h.state().reload_hint().unwrap();
+    assert!(!items.contains(&"memory".to_string()), "{items:?}");
+}

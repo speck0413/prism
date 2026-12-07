@@ -394,6 +394,9 @@ impl App {
         }
         let name = text.split('|').next().unwrap_or(text).trim().to_string();
         let section = self.setup.section;
+        if section == Section::Memory {
+            self.writing_memory();
+        }
         let r = self.api.settings_add(section_name(section), text);
         let added = r.is_ok();
         self.setup_done(r);
@@ -408,6 +411,9 @@ impl App {
     }
 
     fn setup_remove(&mut self, key: &str) {
+        if self.setup.section == Section::Memory {
+            self.writing_memory();
+        }
         let r = self
             .api
             .settings_remove(section_name(self.setup.section), key);

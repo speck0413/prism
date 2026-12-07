@@ -352,7 +352,10 @@ impl App {
                     self.chat_error(format!("no MCP server {server} on the host"));
                 }
             }
-            "remember" => match self.api.settings_add("memory", args) {
+            "remember" => match {
+                self.writing_memory();
+                self.api.settings_add("memory", args)
+            } {
                 Ok(_) => self.chat_note("Remembered.".into()),
                 Err(e) => self.chat_error(format!("{e:#}")),
             },

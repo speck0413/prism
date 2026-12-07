@@ -832,6 +832,7 @@ impl App {
 
     pub(crate) fn remember(&mut self, fact: &str) {
         let Some(api) = self.api() else { return };
+        self.writing_memory();
         match api.settings_add("memory", fact) {
             Ok(_) => {
                 self.toast("Remembered");
@@ -1199,6 +1200,12 @@ impl App {
                                 text,
                                 "For example: we use tabs, not spaces",
                             );
+                            // Enter saves (B-06), as the button does.
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter && (r.lost_focus() || r.has_focus()) && !text.trim().is_empty()
+                            {
+                                choice = Some(true);
+                            }
                             r.request_focus();
                         } else {
                             if primary_button_enabled(ui, "Remember", !text.trim().is_empty())
@@ -1212,7 +1219,9 @@ impl App {
                         }
                     },
                 );
-                if out.closed {
+                // A stray click behind the dialog keeps what was typed; Esc and Cancel close it.
+                let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if out.closed && choice.is_none() && (esc || text.trim().is_empty()) {
                     choice = Some(false);
                 }
                 if let Some(ok) = choice {
