@@ -128,6 +128,39 @@ impl Choice {
     }
 }
 
+/// The run that stopped for the user, with the options to answer it; `None` when nothing waits.
+pub fn pending(ws: &Workspace) -> Option<Recommendation> {
+    RunState::load(ws, 0, "run").and_then(|s| s.needs_you)
+}
+
+/// Answer the stopped run with option `id` (`text` for add-fact and split) and run on, as
+/// `harness run --continue --option id --text text` does; for the windows of the app.
+pub fn answer(
+    ws: &Workspace,
+    id: &str,
+    text: Option<&str>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    let choice = Choice::from_id(id, text).with_context(|| {
+        templates::message(
+            Some(ws),
+            if matches!(id, "add-fact" | "split") {
+                "esc_need_text"
+            } else {
+                "esc_bad_option"
+            },
+            &[],
+        )
+    })?;
+    let setup = Setup::load(ws)?;
+    let opts = Opts {
+        cont: true,
+        choice: Some(choice),
+        ..Opts::default()
+    };
+    run(ws, &setup, &opts, log)
+}
+
 /// The option id a typed answer means: empty takes the default; a number, a letter (a, b, ...) or
 /// an id picks that option.
 pub fn pick(rec: &Recommendation, line: &str) -> Option<String> {
@@ -340,6 +373,9 @@ pub fn run(
             },
             ..Call::default()
         };
+        // Saved before the call too, so the dashboard can say what is running.
+        state.needs_you = None;
+        state.save(ws);
         let out = dispatch(ws, setup, call)?;
         state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
         state.session_id = out.session_id.clone();
@@ -354,10 +390,25 @@ pub fn run(
                 ),
             });
         }
+        // A stop after a call keeps the options in the run-state file, so every front end shows
+        // it as needs-you and can answer it (`harness run --continue --option ...`).
+        let mut held = |why: String, tried: &str| -> Result<Outcome> {
+            let mut rec = recommend(
+                ws,
+                setup,
+                ri,
+                rungs.len(),
+                gate.as_deref().unwrap_or(""),
+                "",
+                tried,
+            );
+            rec.why = why.clone();
+            state.needs_you = Some(rec);
+            state.save(ws);
+            Ok(Outcome::NeedsYou { why })
+        };
         if let Some(rule) = &out.guard_tripped {
-            return Ok(Outcome::NeedsYou {
-                why: format!("guard tripped: {rule}"),
-            });
+            return held(format!("guard tripped: {rule}"), "");
         }
         if let Some(e) =
             out.error
@@ -370,26 +421,23 @@ pub fn run(
                 log(&say("run_escalated", &[("model", &rungs[ri].model)]));
                 continue;
             }
-            return Ok(Outcome::NeedsYou {
-                why: format!("the call failed: {e}"),
-            });
+            return held(format!("the call failed: {e}"), "");
         }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
             let bad = changed(&before, &trust::hash_matching(&ws.root, &freeze));
             if !bad.is_empty() {
-                return Ok(Outcome::NeedsYou {
-                    why: say("run_tests_changed", &[("files", &bad.join(", "))]),
-                });
+                return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
             }
         }
         if signal == Signal::Blocked {
-            return Ok(Outcome::NeedsYou {
-                why: say(
+            return held(
+                say(
                     "stalled_blocked",
                     &[("model", &rung.model), ("note", &note)],
                 ),
-            });
+                &note,
+            );
         }
         let Some(cmd) = &gate else {
             // Nothing the agent did not write to judge by: the agent's word stands, and says so.

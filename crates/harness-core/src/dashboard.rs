@@ -294,6 +294,13 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         s.detail = Some(n.why);
         s.set(State::NeedsYou, Some(Reason::Choose));
     } else if live {
+        // What the run is working on (B-09: a Running card said "Nothing running").
+        let request = crate::runstate::RunState::load(&ws, 0, "run")
+            .map(|r| r.request)
+            .filter(|r| crate::runstate::RunLock::held(&ws) && !r.trim().is_empty());
+        s.detail = request.map(|r| {
+            crate::templates::message(Some(&ws), "dash_run_now", &[("request", r.trim())])
+        });
         s.set(State::Running, None);
     } else {
         s.set(State::Idle, None);

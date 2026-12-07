@@ -79,6 +79,8 @@ pub(crate) enum Msg {
         >,
     ),
     ConnectProblem(harness_core::remote::Diagnosis),
+    /// A stopped run was answered and ran on: how it ended and its log lines.
+    RunAnswered(Result<(harness_core::run::Outcome, Vec<String>), String>),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -725,6 +727,7 @@ impl App {
                 Msg::Dashboard(list) => self.dash.on_list(list),
                 Msg::Connected(r) => self.on_connected(r),
                 Msg::ConnectProblem(d) => self.on_connect_problem(d),
+                Msg::RunAnswered(r) => self.on_run_answered(r),
             }
         }
         self.toasts.retain(|t| t.expires > Instant::now());

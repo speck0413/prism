@@ -340,14 +340,16 @@ impl App {
         });
         for p in recent {
             let name = crate::fmt::folder_name(&p);
-            let (rect, r) = ui.allocate_exact_size(
+            // The row is drawn centred, so the click area is centred with it (B-01).
+            let (row, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width().min(420.0), 28.0),
-                Sense::click(),
+                Sense::hover(),
             );
             let rect = Rect::from_center_size(
-                Pos2::new(ui.max_rect().center().x, rect.center().y),
-                rect.size(),
+                Pos2::new(ui.max_rect().center().x, row.center().y),
+                row.size(),
             );
+            let r = ui.interact(rect, ui.id().with(("recent", &p)), Sense::click());
             if r.hovered() {
                 ui.painter().rect_filled(rect, 4, t.action_hover);
             }
@@ -388,7 +390,12 @@ impl App {
         let p = std::path::PathBuf::from(&s.path);
         if p.is_dir() {
             self.open_workspace(&p);
-            self.show_main(Main::Chat);
+            // A run waiting for a choice is answered on Runs.
+            if s.needs_you_reason == Some(harness_core::dashboard::Reason::Choose) {
+                self.show_main(Main::Runs);
+            } else {
+                self.show_main(Main::Chat);
+            }
         } else {
             self.toast("That folder wasn't found any more.");
         }
@@ -581,9 +588,10 @@ fn workspace_card(
     y += 22.0;
     // Now line.
     let now_text = match s.state {
-        State::Unknown | State::NeedsYou if s.detail.is_some() => {
+        State::Unknown | State::NeedsYou | State::Running if s.detail.is_some() => {
             crate::fmt::clip(s.detail.as_deref().unwrap_or(""), 80)
         }
+        State::Running => "Working".to_string(),
         _ => "Nothing running".to_string(),
     };
     let ng = text_rows(

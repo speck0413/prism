@@ -15,7 +15,8 @@ budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget
 run_stopped: Stopped (signal {{signal}}): the session was ended and the run's state kept. Run the same command again to carry on.
 evidence_beginning: the beginning
 attempt_started: {{state}} attempt {{attempt}}
-stalled_blocked: {{model}} gave up: {{note}}. Take over from the files as they are now.
+stalled_blocked: The agent gave up: {{note}}.
+dash_run_now: Working on: {{request}}
 tool_Read: Read file contents
 tool_Bash: Execute bash commands (ls, grep, find, etc.)
 tool_Edit: Make surgical edits to files (find exact text and replace)

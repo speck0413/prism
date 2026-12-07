@@ -486,3 +486,55 @@ fn set_toml(text: &str, section: &str, key: &str, value: &str) -> String {
     }
     lines.join("\n") + "\n"
 }
+
+#[test]
+fn a_blocked_agent_leaves_answerable_options_and_the_dashboard_says_needs_you() {
+    // B-05: SIGNAL: blocked stopped the run, but the run-state kept no options, so the
+    // dashboard said Idle and nothing could answer it.
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    std::fs::write(
+        env.path("t/reply.1"),
+        "SIGNAL: blocked need the discount code rates",
+    )
+    .unwrap();
+    env.hook(2, "touch built");
+    let out = env.with(&["run", "price the basket"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("discount code rates"), "{}", text(&out));
+    let s = state(&env);
+    let n = &s["needs_you"];
+    assert!(
+        n["why"].as_str().unwrap().contains("discount code rates"),
+        "{s}"
+    );
+    assert_eq!(n["tried"], "need the discount code rates");
+    assert_eq!(n["default"], "add-fact");
+    let ids: Vec<&str> = n["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"add-fact") && ids.contains(&"stop"),
+        "{ids:?}"
+    );
+    let dash = env.ok(&["dashboard", "--json"]);
+    assert!(dash.contains("\"needs_you\""), "{dash}");
+    // The fact answers it: a new call with the fact in the rules file.
+    let out = env.with(
+        &[
+            "run",
+            "--continue",
+            "--option",
+            "add-fact",
+            "--text",
+            "SAVE10 takes 10 percent off",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 2);
+    assert!(state(&env)["needs_you"].is_null());
+}

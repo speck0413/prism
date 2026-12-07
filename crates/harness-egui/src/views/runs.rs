@@ -27,6 +27,13 @@ pub struct RunsState {
     loaded: bool,
     sort: SortBy,
     ascending: bool,
+    /// The run that stopped for the person, with its options (a folder on this machine only).
+    pub(crate) pending: Option<harness_core::runstate::Recommendation>,
+    /// The option picked that needs a line of text, and that line.
+    pub(crate) picked: Option<String>,
+    pub(crate) answer_text: String,
+    /// An answer is running (the run goes on in the background).
+    pub(crate) answering: bool,
 }
 
 impl RunsState {
@@ -111,8 +118,155 @@ impl App {
             )),
             Err(e) => self.log(format!("runs could not be read just now: {e:#}")),
         }
+        self.runs.pending = self.ws().and_then(harness_core::run::pending);
         self.runs.loaded = true;
         self.runs.dirty = false;
+    }
+
+    /// Answer the stopped run with option `id` on a worker thread; the run goes on there.
+    fn answer_run(&mut self, id: String, text: Option<String>) {
+        let Some(ws) = self.ws().cloned() else { return };
+        self.runs.answering = true;
+        self.runs.picked = None;
+        self.runs.answer_text.clear();
+        self.log(format!("answering the stopped run: {id}"));
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            let r = harness_core::run::answer(&ws, &id, text.as_deref(), &mut |l| {
+                lines.push(l.to_string())
+            });
+            let r = match r {
+                Ok(o) => Ok((o, lines)),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            bus.send(crate::app::Msg::RunAnswered(r));
+        });
+    }
+
+    pub(crate) fn on_run_answered(
+        &mut self,
+        r: Result<(harness_core::run::Outcome, Vec<String>), String>,
+    ) {
+        use harness_core::run::Outcome;
+        self.runs.answering = false;
+        self.runs.dirty = true;
+        self.dash.dirty = true;
+        match r {
+            Ok((o, lines)) => {
+                for l in lines {
+                    self.log(l);
+                }
+                match o {
+                    Outcome::Done => self.toast("The run finished and its check passed"),
+                    Outcome::Left => self.toast("Stopped. Your files stay as they are"),
+                    Outcome::NeedsYou { why } => {
+                        self.toast(format!("The run needs you again: {why}"))
+                    }
+                    Outcome::Choose(_) => self.toast("The run needs you again"),
+                }
+            }
+            Err(e) => self.problem(Problem::new("The answer could not be used.", e)),
+        }
+    }
+
+    /// The red card of a run that waits for the person: what happened and one button per option
+    /// (add-fact and split ask for a line first).
+    fn needs_you_card(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some(rec) = self.runs.pending.clone() else {
+            return;
+        };
+        let c = t.error;
+        let mut picked = None;
+        let card = egui::Frame::new()
+            .fill(c.bg)
+            .stroke(egui::Stroke::new(1.0, c.border))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(theme::S3 as i8)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(crate::icons::Icon::Person), "Needs you", &c);
+                    ui.label(
+                        RichText::new("A run stopped and waits for your choice")
+                            .text_style(theme::label())
+                            .color(c.fg),
+                    );
+                });
+                ui.label(RichText::new(&rec.why).color(t.text_primary));
+                if !rec.tried.is_empty() {
+                    ui.label(
+                        RichText::new(format!("The agent said: {}", rec.tried))
+                            .color(t.text_secondary),
+                    );
+                }
+                if !rec.tail.trim().is_empty() {
+                    egui::CollapsingHeader::new("Details")
+                        .id_salt("needs-you-details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&rec.tail).monospace().size(12.0));
+                        });
+                }
+                ui.add_space(4.0);
+                let busy = self.runs.answering;
+                if let Some(id) = self.runs.picked.clone() {
+                    let hint = if id == "split" {
+                        "The smaller first step, in your words"
+                    } else {
+                        "The fact the agent was missing"
+                    };
+                    let field = named(text_field(ui, &mut self.runs.answer_text, hint), hint);
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        let ok = !self.runs.answer_text.trim().is_empty() && !busy;
+                        if primary_button_enabled(ui, "Go on", ok).clicked() || (enter && ok) {
+                            picked = Some((id.clone(), Some(self.runs.answer_text.clone())));
+                        }
+                        if quiet_button(ui, "Cancel").clicked() {
+                            self.runs.picked = None;
+                        }
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for o in &rec.options {
+                            let label = if o.id == rec.default {
+                                format!("{} (suggested)", o.title)
+                            } else {
+                                o.title.clone()
+                            };
+                            let b = if o.id == rec.default {
+                                primary_button_enabled(ui, &label, !busy)
+                            } else {
+                                button_enabled(ui, &label, !busy)
+                            };
+                            let b = b.on_hover_text(format!("{} Cost: {}.", o.reason, o.cost));
+                            if b.clicked() {
+                                if o.needs_text {
+                                    self.runs.picked = Some(o.id.clone());
+                                } else {
+                                    picked = Some((o.id.clone(), None));
+                                }
+                            }
+                        }
+                    });
+                }
+                if busy {
+                    ui.label(RichText::new("Working on your answer…").color(t.running.fg));
+                }
+            })
+            .response
+            .rect;
+        // A 4 px left edge, an icon and a word: colour is never the only cue.
+        ui.painter().rect_filled(
+            Rect::from_min_max(card.min, Pos2::new(card.min.x + 4.0, card.max.y)),
+            0.0,
+            c.solid,
+        );
+        ui.add_space(8.0);
+        if let Some((id, text)) = picked {
+            self.answer_run(id, text);
+        }
     }
 
     pub(crate) fn runs_view(&mut self, ui: &mut Ui, class: Width) {
@@ -120,6 +274,7 @@ impl App {
             self.refresh_runs();
         }
         let t = *theme::current(ui.ctx());
+        self.needs_you_card(ui, &t);
         if self.runs.records.is_empty() {
             ui.add_space(ui.available_height() * 0.25);
             empty_state(

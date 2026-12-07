@@ -342,3 +342,47 @@ fn the_topic_selector_shows_the_topic_and_the_offer_has_buttons() {
         env.t("starts").trim() == "3" && env.t("argv.live.3").contains("--resume\0live-1")
     });
 }
+
+#[test]
+fn a_stopped_run_is_a_needs_you_card_with_its_options_on_runs() {
+    // B-05/B-10: a run that waits for the person can be answered in the window.
+    let env = Env::new();
+    let mut h = open_main(&env);
+    let ws = harness_core::workspace::Workspace::at(env.ws_root());
+    harness_core::runstate::RunState {
+        state: "run".into(),
+        request: "price the basket".into(),
+        needs_you: Some(harness_core::runstate::Recommendation {
+            why: "The agent gave up: need the discount rates.".into(),
+            options: [("add-fact", "Add the missing fact"), ("stop", "Stop here")]
+                .iter()
+                .map(|(id, title)| harness_core::runstate::EscalateOption {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    needs_text: *id == "add-fact",
+                    ..Default::default()
+                })
+                .collect(),
+            default: "add-fact".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .save(&ws);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "card", |h| {
+        has(h, "The agent gave up: need the discount rates.")
+    });
+    assert!(has(&h, "Needs you"));
+    shot(&mut h, "62-runs-needs-you");
+    click(&mut h, "Add the missing fact (suggested)");
+    wait_until(&mut h, "fact field", |h| {
+        has(h, "The fact the agent was missing")
+    });
+    click(&mut h, "Cancel");
+    click(&mut h, "Stop here");
+    wait_until(&mut h, "stopped", |h| {
+        !has(h, "The agent gave up: need the discount rates.")
+    });
+    assert!(harness_core::run::pending(&ws).is_none());
+}

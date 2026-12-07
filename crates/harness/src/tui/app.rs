@@ -207,6 +207,8 @@ pub enum Msg {
     Hints(Vec<(String, String)>),
     /// The chat on a remote host attached (an empty error: no session is running there).
     Attached(u64, Result<Attached, String>),
+    /// A stopped run was answered and ran on: how it ended.
+    RunAnswered(Result<harness_core::run::Outcome, String>),
 }
 
 pub(super) struct Flash {
@@ -434,6 +436,7 @@ impl App {
             Msg::Context(id, r) => self.context.arrived(id, r),
             Msg::Hints(h) => self.chat_hints(h),
             Msg::Attached(gen, r) => self.on_attached(gen, r),
+            Msg::RunAnswered(r) => self.on_run_answered(r),
         }
     }
 
@@ -657,7 +660,7 @@ impl App {
             View::Chat => self.chat.confirm_interrupt,
             View::Settings => self.setup.modal(),
             View::Dashboard => self.dash.searching,
-            View::Runs => false,
+            View::Runs => self.runs.picked.is_some(),
         }
     }
 

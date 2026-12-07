@@ -855,3 +855,46 @@ fn a_big_chat_offers_a_new_topic_and_enter_alone_answers() {
     let json = std::fs::read_to_string(idx.path().join("index.json")).unwrap();
     assert!(json.contains("\"current\": \"t1\""), "{json}");
 }
+
+#[test]
+fn a_stopped_run_is_answered_on_the_runs_view() {
+    // B-10: the options of a run that waits for the person can be picked in the app.
+    let mut t = T::new();
+    let rec = harness_core::runstate::Recommendation {
+        why: "The agent gave up: need the discount rates.".into(),
+        tried: "need the discount rates".into(),
+        options: ["add-fact", "split", "stop"]
+            .iter()
+            .map(|id| harness_core::runstate::EscalateOption {
+                id: id.to_string(),
+                title: format!("title {id}"),
+                needs_text: *id != "stop",
+                ..Default::default()
+            })
+            .collect(),
+        default: "add-fact".into(),
+        ..Default::default()
+    };
+    harness_core::runstate::RunState {
+        state: "run".into(),
+        request: "price the basket".into(),
+        needs_you: Some(rec),
+        ..Default::default()
+    }
+    .save(&t.ws);
+    std::fs::write(t.path("t/hook.1"), "touch built").unwrap();
+    t.key(KeyCode::F(3));
+    t.assert_frame("Needs you");
+    t.assert_frame("need the discount rates");
+    t.assert_frame("f  title add-fact (Enter)");
+    t.assert_frame("x  title stop");
+    t.key(KeyCode::Char('f'));
+    t.assert_frame("The fact the agent was missing");
+    t.type_text("SAVE10 is ten percent");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The run finished and its check passed");
+    let rules = std::fs::read_to_string(t.ws.root.join("CLAUDE.md")).unwrap_or_default()
+        + &std::fs::read_to_string(t.ws.root.join("AGENTS.md")).unwrap_or_default();
+    assert!(rules.contains("SAVE10 is ten percent"), "{rules}");
+    t.assert_not_frame("Needs you");
+}
