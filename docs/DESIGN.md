@@ -434,7 +434,7 @@ pi reports its own cost (0 for a model without a price in its file); `price_in`/
 override it.
 
 *Sandbox.* pi has no pre-tool hooks, so the whole process runs in the gate sandbox (bubblewrap on
-Linux and WSL2, `sandbox-exec` on macOS): the machine read-only, writes only in the workspace,
+Linux, `sandbox-exec` on macOS): the machine read-only, writes only in the workspace,
 `.prism/tmp` and `allow_write`, and everything the prism keeps in `.prism/` (tasks, prompts,
 `prism.toml`, runs, ...) read-only. The network stays open because pi must reach its model server
 (the sandbox cannot filter to one address); `allow_network` does not apply. Like gates, when no
@@ -963,7 +963,7 @@ frozen-test hashes, the gate files, the runaway guard and the budget limit.
 ### Sandbox: what makes the open permissions safe
 
 `[sandbox] enabled = true` (default) passes Claude Code's own sandbox (bubblewrap and socat on
-Linux and WSL2, Seatbelt on macOS) to every owned call in `--settings`. Setting names, checked
+Linux, Seatbelt on macOS) to every owned call in `--settings`. Setting names, checked
 against claude 2.1.333: `sandbox.enabled`, `sandbox.failIfUnavailable`,
 `sandbox.autoAllowBashIfSandboxed` (sent as false: the permission rules alone say what may run), `sandbox.allowUnsandboxedCommands` (sent as false: a command cannot ask to
 leave), `sandbox.filesystem.allowWrite|denyWrite` (absolute or `~/` paths; deny beats allow),
@@ -1002,7 +1002,7 @@ it on, `false` opts out; `gates_network = false` (default) means no network at a
 loopback works (a dev server and its e2e test can talk), but there is no per-domain filter, since
 that needs Claude's proxy, which the prism does not run. Rules: the same as the agent's (writes
 only in the workspace, `.prism/tmp` and `allow_write`; `deny_write` stays read-only). Linux and
-WSL2: `bwrap --ro-bind / /` with `--bind` for the writable folders, `--unshare-user --unshare-pid
+Linux: `bwrap --ro-bind / /` with `--bind` for the writable folders, `--unshare-user --unshare-pid
 --unshare-ipc --unshare-net --new-session --die-with-parent` (`sandbox::bwrap_args`, pure, unit
 tested); gates need only bwrap, not socat, and not the nested user namespace Claude's socket
 filter needs, so Ubuntu's AppArmor restriction does not stop them (verified on this machine, where

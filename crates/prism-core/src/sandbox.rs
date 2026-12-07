@@ -1,4 +1,4 @@
-//! Claude Code's built-in sandbox (bubblewrap on Linux and WSL2, Seatbelt on macOS): what the
+//! Claude Code's built-in sandbox (bubblewrap on Linux, Seatbelt on macOS): what the
 //! prism asks of it, and whether it can run on this machine. The sandbox is what makes the
 //! open command permissions safe: commands may write only in the workspace and its scratch folder,
 //! and reach only the listed network domains.
@@ -47,14 +47,14 @@ pub struct Facts {
     pub sandbox_exec: bool,
 }
 
-/// The one sentence a person is given when commands run without a sandbox, with what to do.
-const ADVICE: &str = "Use WSL2.";
+/// What still protects the folder when commands run without a sandbox (writeguard, trust, hooks).
+const ADVICE: &str = "Still active: Prism stops shell commands that write outside this folder, keeps the agent out of its own settings and prompt files, and checks every command before it runs. This guards against mistakes; it is not a sandbox.";
 
 /// Decide from the facts.
 pub fn judge(f: &Facts) -> Availability {
     let off = |why: &str| Availability::Unavailable(format!("{why} {ADVICE}"));
     if f.windows {
-        return off("Commands run without a sandbox here (native Windows has none).");
+        return off("Commands run without a sandbox here (native Windows has none, so there is no agent CLI sandbox).");
     }
     if f.macos {
         return Availability::Active {
@@ -156,7 +156,7 @@ pub fn doctor_line(cfg: &SandboxConfig, avail: &Availability) -> String {
 pub enum GateMode {
     /// Opted out (`[sandbox] gates = false` or `enabled = false`): by the owner's choice.
     Off,
-    /// bubblewrap (Linux, WSL2).
+    /// bubblewrap (Linux).
     Bwrap,
     /// `sandbox-exec` with a generated profile (macOS). Not exercised on the machine this was
     /// written on; only CI on macOS runs it.
@@ -562,7 +562,7 @@ pub fn ensure_tmp(ws: &Workspace) -> PathBuf {
     dir
 }
 
-/// What Claude's sandbox leaves in the working directory (Linux/WSL2): it holds a write denial on
+/// What Claude's sandbox leaves in the working directory (Linux): it holds a write denial on
 /// protected files that do not exist by making 0-byte read-only placeholders while a command
 /// runs, and removes them afterwards; a killed call leaves them. `.claude/.cc-writes` stays too.
 const PLACEHOLDERS: [&str; 12] = [
@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_missing_tools_and_blocked_bwrap_say_one_plain_sentence_with_advice() {
+    fn windows_missing_tools_and_blocked_bwrap_say_what_still_protects() {
         let cases = [
             Facts {
                 windows: true,
@@ -786,7 +786,7 @@ mod tests {
                 why.starts_with("Commands run without a sandbox here"),
                 "{why}"
             );
-            assert!(why.ends_with("Use WSL2."), "{why}");
+            assert!(why.contains("Still active: Prism stops shell commands"), "{why}");
         }
     }
 
@@ -1305,5 +1305,19 @@ mod tests {
                 .unwrap();
             assert!(out.stdout.is_empty());
         }
+    }
+
+    #[test]
+    fn native_windows_says_plainly_what_runs_unprotected_and_what_still_holds() {
+        let Availability::Unavailable(why) = judge(&Facts {
+            windows: true,
+            ..Facts::default()
+        }) else {
+            panic!("native Windows has no sandbox");
+        };
+        assert!(why.starts_with("Commands run without a sandbox here"), "{why}");
+        assert!(why.contains("agent CLI sandbox"), "{why}");
+        assert!(why.contains("outside this folder"), "{why}");
+        assert!(why.contains("not a sandbox"), "{why}");
     }
 }

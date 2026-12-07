@@ -77,7 +77,7 @@ check_fix_set_up: Set up this folder
 check_sandbox_ok: Commands run in the sandbox: files stay in this folder.
 check_sandbox_off: Commands run without a sandbox: they can change files outside this folder.
 check_fix_sandbox: Turn the sandbox on
-check_sandbox_unavailable: The sandbox can't start on this computer ({{why}}).
+check_sandbox_unavailable: {{why}}.
 check_check_ok: Runs are checked with: {{cmd}}
 check_check_missing: No check is set, so a run can't tell whether it worked.
 check_fix_check: Set a check

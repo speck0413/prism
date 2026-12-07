@@ -42,7 +42,7 @@ deny = [                         # refused whatever else is allowed; the first r
   "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
 ]
 
-[sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux, WSL2 and macOS)
+[sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux and macOS)
 enabled = true                   # commands write only in the project and its .prism/tmp, and reach only the sites listed here and the registries your tooling needs
 fail_if_unavailable = true       # true (not on native Windows): stop when the sandbox cannot start; false: warn and run without it
 gates = true                     # the prism's own check commands (e2e, ui) run in the same kind of sandbox; false: they run unsandboxed
