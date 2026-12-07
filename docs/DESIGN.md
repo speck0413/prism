@@ -686,6 +686,15 @@ cost), **Runs** (live dispatch table, totals by model),
   (the URL and any pasted code stay in memory and are never logged). Tokens, type and status colours
   follow `design/egui.md` in `theme.rs`; tests find widgets by accessible name.
 
+- Both: **Runs** starts a run (the window's "Start a run" box; `n` in the terminal app) and answers
+  a stopped one (the needs-you card); **Settings > Check setup** is `harness doctor` in plain words
+  with one action per problem (`checkup.rs`). The topic offer is a numbered card (`Topics::card`,
+  `CardForm`). **Slash commands** are named `category:command` (`/topic:new`, `/memory:add`,
+  `/run:start`, `/test:none`, ...) in `prompts/commands.md`; typing `/` opens a popup grouped by
+  category and filtered as you type (Up/Down, Tab or Enter completes); `slash::resolve` turns a new
+  name into the old line the chat runs, and an old name still works with a one-line "now called"
+  hint (aliases to be removed later); `/help` lists the groups. The phone layout is gone (desktop).
+
 ## Everything is external
 The owner's rule: every word a model sees comes from an editable file under `.harness/`, as in
 PRISM. The built-in defaults are embedded in the binary (`defaults/prompts/`), written once by

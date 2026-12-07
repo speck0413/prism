@@ -151,7 +151,7 @@ impl App {
     }
 
     /// The run box: start `harness run` with the request and the check (empty: the project's).
-    fn start_run(&mut self) {
+    pub(crate) fn start_run(&mut self) {
         let Some(ws) = self.ws().cloned() else { return };
         let request = self.runs.request.trim().to_string();
         if request.is_empty() || self.runs.started.is_some() {

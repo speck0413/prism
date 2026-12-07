@@ -597,3 +597,35 @@ fn check_setup_lists_problems_with_one_action_each() {
     let toml = std::fs::read_to_string(env.ws_root().join(".harness/harness.toml")).unwrap();
     assert!(toml.contains("cmd = \"npm test\""), "{toml}");
 }
+
+#[test]
+fn slash_opens_the_command_popup_which_filters_and_completes() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    type_into(&mut h, "Message", "/");
+    wait_until(&mut h, "popup", |h| has(h, "Command /topic:new"));
+    assert!(has(&h, "Command /memory:add") && has(&h, "Command /help"));
+    shot(&mut h, "26-slash-popup");
+    type_into_focused(&mut h, "tnew");
+    assert!(has(&h, "Command /topic:new") && !has(&h, "Command /memory:add"));
+    h.key_press(egui::Key::Tab);
+    h.run_ok();
+    assert_eq!(h.state().chat_input_text(), "/topic:new ");
+    type_into_focused(&mut h, "gear");
+    assert_eq!(h.state().chat_input_text(), "/topic:new gear");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "new topic", |h| {
+        h.query_by_label_contains("New topic \"gear\"").is_some()
+    });
+    // An old name still works and says the new one.
+    send_msg(&mut h, "/back");
+    wait_until(&mut h, "hint", |h| {
+        h.query_by_label_contains("/back is now called /topic:back.")
+            .is_some()
+    });
+    send_msg(&mut h, "/help");
+    wait_until(&mut h, "help", |h| {
+        h.query_by_label_contains("/topic:new [name]").is_some()
+    });
+}

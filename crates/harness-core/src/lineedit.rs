@@ -93,7 +93,8 @@ impl Editor {
         self.lines.len() == 1 && self.lines[0].is_empty()
     }
 
-    fn set_text(&mut self, text: &str) {
+    /// Replace the buffer; the cursor goes to its end.
+    pub fn set_text(&mut self, text: &str) {
         self.lines = text.split('\n').map(|l| l.chars().collect()).collect();
         self.row = self.lines.len() - 1;
         self.col = self.lines[self.row].len();

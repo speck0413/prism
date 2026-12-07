@@ -1,0 +1,21 @@
+# Slash commands: one per line, `name | old names | arguments | what it does`. The first old name
+# is what the chat itself runs; typed, an old name still works and says the new one.
+topic:list | /topics | [number] | List this chat's topics with their briefs; a number goes to that topic
+topic:pick | /topic | [number or auto] | Choose the topic your messages go to, or Auto
+topic:new | /new-topic | [name] | Start a new topic
+topic:import | /import-topic | [other or chat name] | Let the agent search topics of other chats
+topic:back | /back | | Go back to the topic this one came from
+memory:add | /remember | fact | Remember a one-line fact for every new conversation
+context:memory | /memory | | Add the remembered facts to your next message
+model:auto | /model auto | | The next messages use the automatic model again
+model:show | /model | | Say which model the chat uses
+web:ask | /web | question | Ask with a web search
+run:start | | words | Start a run with these words (a /test:... in front says how it is checked)
+run:answer | | | Show the run that waits for your choice
+test:run | | "command" | In front of a run: check it with this command
+test:e2e | | | In front of a run: cover it with an end-to-end test
+test:none | | | In front of a run: no check
+test:write | | | In front of a run: write new tests first
+chat:stop | /interrupt | | Stop the answer that is running
+settings:reload | /reload | [item or all] | Read the settings files again
+help | /help | | List the commands

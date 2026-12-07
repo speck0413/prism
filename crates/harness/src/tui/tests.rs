@@ -905,8 +905,11 @@ fn the_topic_card_names_a_new_topic_and_then_moves_back() {
     t.assert_frame("› 2. Move it to \"let us research TVs\"");
     t.key(KeyCode::Enter);
     t.wait_frame("Now on \"let us research TVs\"");
-    let args = std::fs::read_to_string(t.path("t/argv.live.3")).unwrap();
-    assert!(args.contains("--resume\0live-1"), "{args:?}");
+    // The third session writes its arguments when it starts.
+    let argv = t.path("t/argv.live.3");
+    t.wait("the third start", |_| {
+        std::fs::read_to_string(&argv).is_ok_and(|a| a.contains("--resume\0live-1"))
+    });
 }
 
 #[test]
@@ -1058,4 +1061,28 @@ fn check_setup_lists_the_folder_and_sets_a_check() {
     t.type_text("npm test");
     t.key(KeyCode::Enter);
     t.wait_frame("Runs are checked with: npm test");
+}
+
+#[test]
+fn slash_opens_the_command_popup_which_filters_and_completes() {
+    let mut t = T::new();
+    t.type_text("/");
+    let frame = t.assert_frame("/topic:new [name]");
+    assert!(
+        frame.contains("memory") && frame.contains("/memory:add fact"),
+        "{frame}"
+    );
+    t.shot("chat-slash-popup");
+    t.type_text("tnew");
+    let frame = t.assert_frame("› /topic:new");
+    assert!(!frame.contains("/memory:add"), "{frame}");
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app.chat_input(), "/topic:new ");
+    t.type_text("gear");
+    t.key(KeyCode::Enter);
+    t.wait_frame("New topic \"gear\"");
+    send(&mut t, "/back");
+    t.wait_frame("/back is now called /topic:back.");
+    send(&mut t, "/help");
+    t.wait_frame("/topic:new [name]  Start a new topic");
 }

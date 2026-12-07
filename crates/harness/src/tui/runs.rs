@@ -117,7 +117,7 @@ impl App {
     }
 
     /// Start a run from the run box on a worker thread.
-    fn start_run(&mut self, request: String, check: String) {
+    pub(super) fn start_run(&mut self, request: String, check: String) {
         if request.trim().is_empty() || self.runs.started.is_some() {
             return;
         }

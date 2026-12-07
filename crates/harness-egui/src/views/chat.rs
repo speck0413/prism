@@ -105,6 +105,8 @@ pub struct ChatState {
     last_event: Option<std::time::Instant>,
     /// The topic card's own state (which line is chosen, the new name, what to bring).
     card: Option<harness_core::topics::CardForm>,
+    /// The chosen line of the command popup.
+    slash_sel: usize,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
@@ -633,6 +635,15 @@ impl App {
         }
         self.chat.input.clear();
         self.chat.focus_input = true;
+        // `category:command` names run as the old lines; an old name says its new one.
+        let r = harness_core::slash::resolve(self.ws(), &text);
+        if let Some(h) = &r.hint {
+            self.chat.notice(h.clone(), false);
+        }
+        let text = r.line;
+        if self.front_end_command(&text) {
+            return;
+        }
         if let Some(q) = modes::web_question(&text) {
             if q.is_empty() {
                 self.chat.notice("Type your question after /web.", false);
@@ -820,9 +831,46 @@ impl App {
         }
     }
 
+    /// The commands the window runs itself: runs, help, test prefixes alone. False: not one.
+    fn front_end_command(&mut self, text: &str) -> bool {
+        let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        match name {
+            "/run:start" => {
+                if arg.trim().is_empty() {
+                    self.chat
+                        .notice("Type what the run should do after /run:start.", false);
+                } else {
+                    self.runs.request = arg.trim().to_string();
+                    self.show_main(crate::app::Main::Runs);
+                    self.start_run();
+                }
+            }
+            "/run:answer" => self.show_main(crate::app::Main::Runs),
+            "/help" => {
+                let lines = harness_core::slash::help_lines(self.ws());
+                self.chat.notice(lines.join("\n"), false);
+            }
+            n if n.starts_with("/test:") => self.chat.notice(
+                "Put it in front of a run: /run:start /test:none tidy the readme",
+                false,
+            ),
+            _ => return false,
+        }
+        true
+    }
+
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
         match name {
+            "interrupt" => self.stop_chat(),
+            "model" if arg.trim().is_empty() => {
+                let m = if self.show_models {
+                    self.chat.model_label()
+                } else {
+                    "Auto".to_string()
+                };
+                self.chat.notice(format!("Model: {m}"), false);
+            }
             "remember" => self.remember(arg),
             "reload" => self.reload_everything(),
             "model" if arg.trim() == "auto" => {
@@ -1327,6 +1375,9 @@ impl App {
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
         let mut send = false;
+        self.slash_popup(ui, id, focused);
+        let popup =
+            self.chat.input.starts_with('/') && !self.chat.input.contains(char::is_whitespace);
         if focused {
             // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
             let plain_enter = ctx.input(|i| {
@@ -1353,6 +1404,8 @@ impl App {
                     [w, frame_h],
                     egui::TextEdit::multiline(&mut self.chat.input)
                         .id(id)
+                        // While the command popup is open, Tab completes instead of moving on.
+                        .lock_focus(popup)
                         .hint_text("Ask something, or type / for commands")
                         .font(theme::input())
                         .margin(egui::Margin {
@@ -1428,6 +1481,105 @@ impl App {
                 .request_repaint_after(std::time::Duration::from_secs(1));
         } else {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
+        }
+    }
+
+    /// The command popup: while the message starts with `/` and has no space yet, the commands
+    /// grouped by category and filtered by what is typed. Up and Down choose, Tab or Enter
+    /// completes (Enter sends a complete command that takes nothing), a click completes.
+    fn slash_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) {
+        let typed = self.chat.input.clone();
+        if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+            self.chat.slash_sel = 0;
+            return;
+        }
+        let cmds = harness_core::slash::all(self.ws());
+        let list: Vec<harness_core::slash::Command> = harness_core::slash::matching(&cmds, &typed)
+            .into_iter()
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let n = list.len();
+        self.chat.slash_sel = self.chat.slash_sel.min(n - 1);
+        let mut pick: Option<usize> = None;
+        if focused {
+            let exact = list
+                .iter()
+                .any(|c| typed == format!("/{}", c.name) && c.args.is_empty())
+            // An old name typed in full is sent as it is.
+            || harness_core::slash::all(None)
+                .iter()
+                .any(|c| c.old.contains(&typed));
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    self.chat.slash_sel = (self.chat.slash_sel + 1).min(n - 1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    self.chat.slash_sel = self.chat.slash_sel.saturating_sub(1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                    || (!exact && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    pick = Some(self.chat.slash_sel);
+                }
+            });
+        }
+        let t = *theme::current(ui.ctx());
+        egui::Frame::new()
+            .fill(t.surface_raised)
+            .stroke(egui::Stroke::new(1.0, t.border_strong))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        let mut last = String::new();
+                        for (i, c) in list.iter().enumerate() {
+                            let cat = c.category().to_string();
+                            if cat != last && !cat.is_empty() {
+                                ui.label(RichText::new(&cat).size(12.0).color(t.text_secondary));
+                                last = cat;
+                            }
+                            let args = if c.args.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", c.args)
+                            };
+                            let on = i == self.chat.slash_sel;
+                            let r =
+                                ui.selectable_label(on, format!("/{}{args}   {}", c.name, c.about));
+                            accessible_name(ui.ctx(), &r, &format!("Command /{}", c.name));
+                            if on {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new("Up and Down choose · Tab or Enter completes")
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+            });
+        if let Some(i) = pick {
+            self.chat.input = harness_core::slash::completion(&list[i]);
+            self.chat.slash_sel = 0;
+            // The caret goes to the end of the completed name.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.chat.input.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), id);
+            // After the field is drawn (Tab would move the focus on otherwise).
+            self.chat.focus_input = true;
         }
     }
 

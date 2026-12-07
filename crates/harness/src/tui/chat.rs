@@ -98,6 +98,8 @@ pub(super) struct Chat {
     /// The topic card's form while an offer waits, and whether its name is being typed.
     pub(super) card: Option<topics::CardForm>,
     pub(super) card_naming: bool,
+    /// The chosen line of the command popup.
+    pub(super) slash_sel: usize,
 }
 
 /// A turn with nothing back for this long says so in one plain sentence.
@@ -140,6 +142,7 @@ impl Chat {
             last_event: None,
             card: None,
             card_naming: false,
+            slash_sel: 0,
         }
     }
 
@@ -655,7 +658,7 @@ impl App {
             self.topic_cycle();
             return;
         }
-        if self.topic_card_key(k) {
+        if self.slash_key(k) || self.topic_card_key(k) {
             return;
         }
         let empty = self.chat.input.is_empty();
@@ -732,6 +735,104 @@ impl App {
     }
 
     // ------------------------------------------------------------ sending and commands
+
+    /// The commands the popup shows for what is typed: the line starts with `/` and has no space.
+    fn slash_list(&self) -> Vec<harness_core::slash::Command> {
+        let typed = self.chat.input.text();
+        if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let cmds = harness_core::slash::all(Some(&self.ws));
+        harness_core::slash::matching(&cmds, &typed)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Keys of the command popup: Up and Down choose, Tab completes, Enter completes (or sends
+    /// a complete command that takes nothing). False: not a key of the popup.
+    fn slash_key(&mut self, k: KeyEvent) -> bool {
+        let list = self.slash_list();
+        if list.is_empty() {
+            self.chat.slash_sel = 0;
+            return false;
+        }
+        let n = list.len();
+        let typed = self.chat.input.text();
+        let exact = list
+            .iter()
+            .any(|c| typed == format!("/{}", c.name) && c.args.is_empty())
+            // An old name typed in full is sent as it is.
+            || harness_core::slash::all(None)
+                .iter()
+                .any(|c| c.old.contains(&typed));
+        let plain = k.modifiers.is_empty();
+        match k.code {
+            KeyCode::Down if plain => self.chat.slash_sel = (self.chat.slash_sel + 1).min(n - 1),
+            KeyCode::Up if plain => self.chat.slash_sel = self.chat.slash_sel.saturating_sub(1),
+            KeyCode::Tab => self.slash_complete(&list),
+            KeyCode::Enter if plain && !exact => self.slash_complete(&list),
+            _ => return false,
+        }
+        true
+    }
+
+    fn slash_complete(&mut self, list: &[harness_core::slash::Command]) {
+        if let Some(c) = list.get(self.chat.slash_sel.min(list.len() - 1)) {
+            self.chat
+                .input
+                .set_text(&harness_core::slash::completion(c));
+        }
+        self.chat.slash_sel = 0;
+    }
+
+    /// The popup's lines, grouped by category, the chosen one marked.
+    fn slash_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let th = self.theme;
+        let list = self.slash_list();
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let sel = self.chat.slash_sel.min(list.len() - 1);
+        // At most 10 lines, scrolled so the chosen one shows.
+        let start = sel.saturating_sub(9);
+        let mut out = vec![Line::styled(
+            "┌ Commands · ↑↓ choose · Tab or Enter completes",
+            th.fg(Tok::Accent),
+        )];
+        let mut last = String::new();
+        for (i, c) in list.iter().enumerate().skip(start).take(10) {
+            let cat = c.category().to_string();
+            if cat != last && !cat.is_empty() {
+                out.push(Line::styled(format!("│ {cat}"), th.dim()));
+                last = cat;
+            }
+            let args = if c.args.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", c.args)
+            };
+            let text = super::widgets::trunc(
+                &format!(
+                    "{} /{}{args}  {}",
+                    if i == sel { "›" } else { " " },
+                    c.name,
+                    c.about
+                ),
+                width.saturating_sub(3),
+            );
+            let style = if i == sel {
+                th.bold(Tok::Accent)
+            } else {
+                th.text()
+            };
+            out.push(Line::from(vec![
+                Span::styled("│", th.fg(Tok::Accent)),
+                Span::styled(text, style),
+            ]));
+        }
+        out
+    }
 
     /// The card's form for the waiting offer (a new offer starts a new form).
     fn card_form(&mut self) -> Option<topics::Card> {
@@ -948,6 +1049,29 @@ impl App {
     }
 
     fn chat_submit(&mut self, line: &str) {
+        // `category:command` names run as the old lines; an old name says its new one.
+        let r = harness_core::slash::resolve(Some(&self.ws), line);
+        if let Some(h) = r.hint {
+            self.chat_note(h);
+        }
+        let line = r.line.as_str();
+        let (name, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        match name {
+            "/run:start" if arg.trim().is_empty() => {
+                return self.chat_note("Type what the run should do after /run:start.".into())
+            }
+            "/run:start" => {
+                self.switch(super::app::View::Runs);
+                return self.start_run(arg.trim().to_string(), String::new());
+            }
+            "/run:answer" => return self.switch(super::app::View::Runs),
+            n if n.starts_with("/test:") => {
+                return self.chat_note(
+                    "Put it in front of a run: /run:start /test:none tidy the readme".into(),
+                )
+            }
+            _ => {}
+        }
         self.chat_open_topics();
         if line.is_empty() && !self.chat.topics.as_ref().is_some_and(|t| t.waiting()) {
             return;
@@ -1092,32 +1216,21 @@ impl App {
             }
             "memory" => self.chat_force("memory"),
             "help" => {
-                let mut cmds: Vec<String> = [
-                    "/remember FACT",
-                    "/reload [item|all]",
-                    "/skill:NAME",
-                    "/rules:FILE",
-                    "/design:NAME",
-                    "/memory",
-                    "/mcp:NAME",
-                    "/model [NAME|auto]",
-                    "/web QUESTION",
-                    "/topic",
-                    "/topics",
-                    "/interrupt",
-                    "/quit",
-                ]
-                .map(String::from)
-                .to_vec();
-                cmds.extend(
-                    self.rl
-                        .setup
-                        .ext
-                        .commands()
-                        .into_iter()
-                        .map(|c| format!("/{} (extension)", c.name)),
-                );
-                self.chat_note(format!("commands: {}", cmds.join("  ")));
+                for l in harness_core::slash::help_lines(Some(&self.ws)) {
+                    self.chat_note(l);
+                }
+                let ext: Vec<String> = self
+                    .rl
+                    .setup
+                    .ext
+                    .commands()
+                    .into_iter()
+                    .map(|c| format!("/{}", c.name))
+                    .collect();
+                if !ext.is_empty() {
+                    self.chat_note(format!("Extensions: {}", ext.join("  ")));
+                }
+                self.chat_note("Context: /skill:NAME  /rules:FILE  /design:NAME  /mcp:NAME".into());
             }
             _ if name.starts_with("mcp:") => {
                 let server = name.trim_start_matches("mcp:");
@@ -1283,7 +1396,10 @@ impl App {
         let text_w = width.saturating_sub(2).max(1);
         let (rows_all, (crow, ccol)) = input_rows(&self.chat.input, text_w);
         let input_h = rows_all.len().min(INPUT_MAX) as u16;
-        let card = self.card_lines(width);
+        let mut card = self.slash_lines(width);
+        if card.is_empty() {
+            card = self.card_lines(width);
+        }
         let card_h = (card.len() as u16).min(area.height / 2);
         let split = Layout::vertical([Constraint::Min(2), Constraint::Length(card_h)]).split(area);
         if card_h > 0 {
