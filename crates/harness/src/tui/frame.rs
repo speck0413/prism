@@ -1,5 +1,5 @@
 //! The PRISM-like frame, adapted to a terminal: a tab row with a ribbon-like set of tabs and the
-//! Ctrl+K search, a command row, the main tabs, a status header while something needs a look, the
+//! Ctrl+K search, a command row (the views with their F-keys are on Home), a status header while something needs a look, the
 //! main view, a bottom panel (Context use, Logs) and a status bar.
 //!
 //! No box is drawn around columns or lists: dense rows, one-cell separators and bars of the
@@ -37,7 +37,6 @@ impl App {
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(1),
             Constraint::Length(u16::from(header.is_some())),
             Constraint::Min(3),
             Constraint::Length(panel_h),
@@ -46,14 +45,13 @@ impl App {
         .split(area);
         self.draw_tabbar(f, rows[0]);
         self.draw_ribbon(f, rows[1]);
-        self.draw_main_tabs(f, rows[2]);
         if let Some(spans) = header {
             f.render_widget(
                 Paragraph::new(Line::from(spans)).style(th.on(Tok::Text, Tok::Paper)),
-                rows[3],
+                rows[2],
             );
         }
-        let body = rows[4];
+        let body = rows[3];
         let main = body;
         match self.view {
             View::Dashboard => self.draw_dashboard(f, main),
@@ -62,9 +60,9 @@ impl App {
             View::Settings => self.draw_setup(f, main),
         }
         if panel_h > 0 {
-            self.draw_panel(f, rows[5]);
+            self.draw_panel(f, rows[4]);
         }
-        self.draw_status(f, rows[6]);
+        self.draw_status(f, rows[5]);
         if self.palette.is_some() {
             self.draw_palette(f, area);
         }
@@ -179,36 +177,6 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn draw_main_tabs(&mut self, f: &mut Frame, area: Rect) {
-        let th = self.theme;
-        let mut spans: Vec<Span> = vec![Span::raw(" ")];
-        let mut x = area.x + 1;
-        let tabs = View::ALL
-            .iter()
-            .filter(|v| **v != View::Settings || self.view == View::Settings);
-        for (i, v) in tabs.enumerate() {
-            if i > 0 {
-                spans.push(Span::styled(" │ ", th.fg(Tok::Hairline)));
-                x += 3;
-            }
-            let label = v.title();
-            let style = if *v == self.view {
-                th.bold(Tok::Accent).add_modifier(Modifier::UNDERLINED)
-            } else {
-                th.dim()
-            };
-            spans.push(Span::styled(label, style));
-            let w = label.chars().count() as u16;
-            self.hits.push((Rect::new(x, area.y, w, 1), Hit::View(*v)));
-            x += w;
-        }
-        let hint = "F1-F4 switch · F12 panel · Ctrl+Q quits";
-        let gap = (area.width as usize).saturating_sub(width_of(&spans) + hint.chars().count() + 1);
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(hint, th.dim()));
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
     /// How many things wait for the person: a missing sign-in.
     pub(super) fn needs_you(&self) -> usize {
         usize::from(self.signed_in == Some(false))
@@ -311,11 +279,9 @@ impl App {
         let mut lines: Vec<Line> = Vec::new();
         for item in &self.chat.items {
             match item {
-                Entry::Note(t) | Entry::Log(t) => {
-                    lines.push(Line::styled(format!(" · {t}"), th.dim()))
-                }
+                // App events only: the chat's own notices are already in the chat above (U-05).
+                Entry::Log(t) => lines.push(Line::styled(format!(" · {t}"), th.dim())),
                 Entry::Error(t) => lines.push(Line::styled(format!(" ✗ {t}"), th.fg(Tok::Error))),
-                Entry::Summary(t) => lines.push(Line::styled(format!(" — {t}"), th.text())),
                 _ => {}
             }
         }

@@ -37,15 +37,6 @@ pub enum View {
 impl View {
     pub const ALL: [View; 4] = [View::Dashboard, View::Chat, View::Runs, View::Settings];
 
-    pub fn title(self) -> &'static str {
-        match self {
-            View::Dashboard => "Dashboard",
-            View::Chat => "Chat",
-            View::Runs => "Runs",
-            View::Settings => "Settings",
-        }
-    }
-
     fn index(self) -> usize {
         Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
     }
@@ -110,7 +101,6 @@ pub enum Cmd {
 pub(super) enum Hit {
     Ribbon(Ribbon),
     Cmd(Cmd),
-    View(View),
     Panel(Panel),
 }
 
@@ -839,7 +829,6 @@ impl App {
                         }
                     }
                     Hit::Cmd(c) => self.run_cmd(c),
-                    Hit::View(v) => self.switch(v),
                     Hit::Panel(p) => self.show_panel(p),
                 }
                 return;

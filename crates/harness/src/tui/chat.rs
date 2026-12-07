@@ -321,15 +321,17 @@ impl App {
         let rows = t.selector();
         let auto = rows.first().is_some_and(|r| r.3);
         let label = t.index.current().label.clone();
+        // Cut with "…" before the frame's edge cuts it without (U-04).
         let label = if label.is_empty() {
             "new".to_string()
         } else {
-            label
+            super::widgets::trunc(&label, 32)
         };
         Some(if t.card().is_some() {
             "Topic card: Enter goes on · Esc keeps it here".to_string()
         } else if t.waiting() {
-            "Enter = suggested · n = new topic · p = bring topics".to_string()
+            "Enter = suggested · type n, Enter = new topic · type p, Enter = bring topics"
+                .to_string()
         } else if auto {
             format!("Topic: Auto ({label}) · Ctrl+O · Ctrl+L chats")
         } else {

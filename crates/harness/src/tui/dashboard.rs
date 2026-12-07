@@ -236,7 +236,7 @@ fn now_text(s: &Summary) -> String {
     }
 }
 
-/// `ctx █░░░░ 38%`, green below 65, yellow 65-84, red from 85.
+/// `Context █░░░░ 38%`, green below 65, yellow 65-84, red from 85.
 fn ctx_spans(pct: Option<u8>, th: &Theme, bg: Option<Tok>) -> Vec<Span<'static>> {
     let on = |t: Tok| {
         let s = th.fg(t);
@@ -246,7 +246,7 @@ fn ctx_spans(pct: Option<u8>, th: &Theme, bg: Option<Tok>) -> Vec<Span<'static>>
         }
     };
     let Some(p) = pct else {
-        return vec![Span::styled(pad("ctx -", 14), on(Tok::Secondary))];
+        return vec![Span::styled(pad("Context -", 18), on(Tok::Secondary))];
     };
     let bar_style = |t: Tok| match bg {
         Some(b) => th.fg(t).bg(th.c(b)),
@@ -259,7 +259,7 @@ fn ctx_spans(pct: Option<u8>, th: &Theme, bg: Option<Tok>) -> Vec<Span<'static>>
         _ => Tok::Error,
     };
     vec![
-        Span::styled("ctx ", on(Tok::Secondary)),
+        Span::styled("Context ", on(Tok::Secondary)),
         Span::styled("█".repeat(filled), on(tok)),
         Span::styled("░".repeat(5 - filled), bar_style(Tok::Secondary)),
         Span::styled(format!(" {:>3}%", p), on(Tok::Secondary)),
@@ -366,7 +366,7 @@ impl App {
         let w = area.width as usize;
         // Title row.
         let hint = "/ search  f filter  Enter open";
-        let title = " Your workspaces";
+        let title = " Your projects";
         let gap = w.saturating_sub(title.chars().count() + hint.chars().count() + 1);
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -412,7 +412,7 @@ impl App {
         let show_ctx = w >= 104;
         let show_host = w >= 84;
         let (name_w, host_w, state_w) = (14usize, 8usize, 15usize);
-        let tail_w = 8 + 6 + if show_ctx { 15 } else { 0 };
+        let tail_w = 8 + 6 + if show_ctx { 19 } else { 0 };
         let fixed = 1 + state_w + name_w + if show_host { host_w + 1 } else { 0 } + tail_w + 3;
         let now_w = w.saturating_sub(fixed).max(8);
         let head = format!(
