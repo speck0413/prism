@@ -1017,3 +1017,45 @@ fn a_plain_turn_can_search_the_topics_of_this_chat() {
     let args = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
     assert!(args.contains("--tools\0Read,Grep,Glob\0"), "{args:?}");
 }
+
+#[test]
+fn a_run_starts_from_the_runs_view() {
+    let mut t = T::new();
+    std::fs::write(t.path("t/hook.1"), "touch built").unwrap();
+    t.key(KeyCode::F(3));
+    t.assert_frame("n starts a run");
+    t.key(KeyCode::Char('n'));
+    t.type_text("make it build");
+    t.key(KeyCode::Tab);
+    t.type_text("test -f built");
+    t.assert_frame("Check: test -f built");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The run finished and its check passed.");
+    let prompt = std::fs::read_to_string(t.path("t/prompt.1")).unwrap();
+    assert!(prompt.contains("make it build"), "{prompt}");
+}
+
+#[test]
+fn check_setup_lists_the_folder_and_sets_a_check() {
+    let mut t = T::new();
+    // No check of the project's own: the placeholder again.
+    let cfg = t.ws.config_path();
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replace("\"test -f built\"", "\"npx playwright test\""),
+    )
+    .unwrap();
+    t.key(KeyCode::F(4));
+    t.app.select_section(Section::Checkup);
+    let frame = t.assert_frame("This folder is set up for Harness.");
+    assert!(frame.contains("No check is set"), "{frame}");
+    // The problem lines come first; the first one here is the missing check.
+    let at = frame.find("No check is set").unwrap();
+    assert!(at < frame.find("This folder is set up").unwrap(), "{frame}");
+    // The problem is the first line: Enter takes its action (a field for the command).
+    t.key(KeyCode::Enter);
+    t.type_text("npm test");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Runs are checked with: npm test");
+}

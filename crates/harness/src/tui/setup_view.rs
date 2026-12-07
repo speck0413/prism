@@ -16,7 +16,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 /// The order of the ribbon and of the desktop app: Memory first.
-const SECTIONS: [(Section, &str); 7] = [
+const SECTIONS: [(Section, &str); 8] = [
+    (Section::Checkup, "Check setup"),
     (Section::Memory, "Memory"),
     (Section::Mcp, "MCP servers"),
     (Section::Agents, "Subagents"),
@@ -50,6 +51,8 @@ pub struct SetupState {
     confirm: Option<String>,
     /// What the workspace (here or on the host) said last.
     pub settings: Option<Settings>,
+    /// The lines of Check setup (a folder here only).
+    pub checkup: Vec<harness_core::checkup::Line>,
 }
 
 impl Default for SetupState {
@@ -62,6 +65,7 @@ impl Default for SetupState {
             prompt: None,
             confirm: None,
             settings: None,
+            checkup: Vec::new(),
         }
     }
 }
@@ -88,6 +92,28 @@ impl SetupState {
     /// The rows of the selected list from the last settings.
     fn rebuild(&mut self) {
         self.rows = match &self.settings {
+            _ if self.section == Section::Checkup => self
+                .checkup
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    use harness_core::checkup::Level;
+                    let word = match l.level {
+                        Level::Problem => "Needs you",
+                        Level::Warn => "Note",
+                        Level::Ok => "OK",
+                    };
+                    let detail = match &l.fix {
+                        Some((_, label)) => format!("{}  (Enter: {label})", l.text),
+                        None => l.text.clone(),
+                    };
+                    Row {
+                        label: word.to_string(),
+                        detail,
+                        key: i.to_string(),
+                    }
+                })
+                .collect(),
             Some(s) => rows(s, self.section),
             None => Vec::new(),
         };
@@ -123,6 +149,8 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
         key: key.to_string(),
     };
     match section {
+        // Built from harness_core::checkup by the app (it needs the folder).
+        Section::Checkup => Vec::new(),
         Section::Mcp => st
             .mcp
             .iter()
@@ -235,6 +263,7 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
 /// The name the settings methods know a list by.
 fn section_name(s: Section) -> &'static str {
     match s {
+        Section::Checkup => "checkup",
         Section::Mcp => "mcp",
         Section::Agents => "agents",
         Section::Skills => "skills",
@@ -253,6 +282,7 @@ fn add_hint(s: Section) -> Option<&'static str> {
         Section::Skills => "Add skill: NAME | description",
         Section::Extensions => "Add extension: NAME (it stays untrusted until you press t)",
         Section::Memory => "Remember: a one-line fact",
+        Section::Checkup => "Check command (for example: npm test)",
         Section::Models | Section::Options => return None,
     })
 }
@@ -305,6 +335,7 @@ impl App {
             KeyCode::Char('p') if s.section == Section::Models => self.setup_pin(true),
             KeyCode::Char('u') if s.section == Section::Models => self.setup_pin(false),
             KeyCode::Char('R') => self.reload(&Item::ALL),
+            KeyCode::Enter if s.section == Section::Checkup => self.checkup_fix(),
             KeyCode::Enter | KeyCode::Char(' ') if s.section == Section::Options => {
                 match s.selected().map(|r| r.key.clone()).as_deref() {
                     Some("theme") => self.run_cmd(super::app::Cmd::ToggleTheme),
@@ -394,6 +425,12 @@ impl App {
         }
         let name = text.split('|').next().unwrap_or(text).trim().to_string();
         let section = self.setup.section;
+        if section == Section::Checkup {
+            self.setup_set("check", text.into());
+            self.checkup_refresh();
+            self.setup.refresh(&*self.api);
+            return;
+        }
         if section == Section::Memory {
             self.writing_memory();
         }
@@ -612,6 +649,53 @@ impl App {
     pub(super) fn setup_select(&mut self, s: Section) {
         self.setup.section = s;
         self.setup.sel = 0;
+        self.checkup_refresh();
+        self.setup.refresh(&*self.api);
+    }
+
+    /// Check setup's lines, problems first (a folder on this machine only).
+    fn checkup_refresh(&mut self) {
+        use harness_core::checkup::Level;
+        if self.setup.section != Section::Checkup || self.api.is_remote() {
+            self.setup.checkup.clear();
+            return;
+        }
+        let installed = harness_core::claude::cli::resolve("latest").is_ok();
+        let mut lines = harness_core::checkup::run(&self.ws, installed, self.signed_in);
+        lines.sort_by_key(|l| match l.level {
+            Level::Problem => 0,
+            Level::Warn => 1,
+            Level::Ok => 2,
+        });
+        self.setup.checkup = lines;
+    }
+
+    /// Enter on a Check setup line: its one action.
+    fn checkup_fix(&mut self) {
+        use harness_core::checkup::Fix;
+        let fix = self
+            .setup
+            .checkup
+            .get(self.setup.sel)
+            .and_then(|l| l.fix.as_ref().map(|f| f.0));
+        match fix {
+            Some(Fix::InstallClaude) => self.set_flash(
+                format!(
+                    "Install Claude Code: {}",
+                    harness_core::checkup::INSTALL_URL
+                ),
+                false,
+            ),
+            Some(Fix::SignIn) => self.effect = Some(super::app::Effect::SignIn),
+            Some(Fix::SetUpFolder) => match harness_core::init::init(&self.ws.root) {
+                Ok(_) => self.set_flash("This folder is ready", false),
+                Err(e) => self.set_flash(format!("The folder could not be set up: {e:#}"), true),
+            },
+            Some(Fix::TurnSandboxOn) => self.setup_set("sandbox", true.into()),
+            Some(Fix::SetCheck) => self.setup.prompt = Some(Input::default()),
+            None => {}
+        }
+        self.checkup_refresh();
         self.setup.refresh(&*self.api);
     }
 }

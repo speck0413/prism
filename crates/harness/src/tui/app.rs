@@ -159,6 +159,8 @@ impl PItem {
 /// The lists of the Setup view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
+    /// "Check setup": what works and the one thing to do about each problem.
+    Checkup,
     Mcp,
     Agents,
     Skills,
@@ -207,7 +209,9 @@ pub enum Msg {
     Hints(Vec<(String, String)>),
     /// The chat on a remote host attached (an empty error: no session is running there).
     Attached(u64, Result<Attached, String>),
-    /// A stopped run was answered and ran on: how it ended.
+    /// A line of a run going on in the background.
+    RunLine(String),
+    /// A run (started, or a stopped one answered) ended: how.
     RunAnswered(Result<harness_core::run::Outcome, String>),
 }
 
@@ -445,6 +449,7 @@ impl App {
             Msg::Hints(h) => self.chat_hints(h),
             Msg::Attached(gen, r) => self.on_attached(gen, r),
             Msg::RunAnswered(r) => self.on_run_answered(r),
+            Msg::RunLine(l) => self.on_run_line(l),
         }
     }
 
@@ -672,7 +677,7 @@ impl App {
             View::Chat => self.chat.confirm_interrupt,
             View::Settings => self.setup.modal(),
             View::Dashboard => self.dash.searching,
-            View::Runs => self.runs.picked.is_some(),
+            View::Runs => self.runs.picked.is_some() || self.runs.form.is_some(),
         }
     }
 

@@ -29,6 +29,13 @@ pub struct RunsState {
     pub(super) input: Input,
     /// An answer is running in the background.
     pub(super) answering: bool,
+    /// The run box (n): what to do, the check, which of the two is typed in.
+    pub(super) form: Option<(Input, Input, bool)>,
+    pub(super) started: Option<std::time::Instant>,
+    started_cost: f64,
+    pub(super) progress: Vec<String>,
+    /// How the last run ended: (it worked, the sentence).
+    pub(super) result: Option<(bool, String)>,
 }
 
 impl RunsState {
@@ -97,30 +104,167 @@ impl App {
         self.runs.answering = true;
         self.runs.picked = None;
         self.runs.input.take();
+        self.run_begins();
         let (ws, tx) = (self.ws.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let r = harness_core::run::answer(&ws, &id, text.as_deref(), &mut |_| {})
-                .map_err(|e| format!("{e:#}"));
+            let lines = tx.clone();
+            let r = harness_core::run::answer(&ws, &id, text.as_deref(), &mut |l| {
+                let _ = lines.send(super::app::Msg::RunLine(l.to_string()));
+            })
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(super::app::Msg::RunAnswered(r));
         });
+    }
+
+    /// Start a run from the run box on a worker thread.
+    fn start_run(&mut self, request: String, check: String) {
+        if request.trim().is_empty() || self.runs.started.is_some() {
+            return;
+        }
+        self.run_begins();
+        let (ws, tx) = (self.ws.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let lines = tx.clone();
+            let check = Some(check.trim().to_string()).filter(|c| !c.is_empty());
+            let r = harness_core::run::start(&ws, request.trim(), check.as_deref(), &mut |l| {
+                let _ = lines.send(super::app::Msg::RunLine(l.to_string()));
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(super::app::Msg::RunAnswered(r));
+        });
+    }
+
+    fn run_begins(&mut self) {
+        self.runs.started = Some(std::time::Instant::now());
+        self.runs.started_cost = self.runs.cost();
+        self.runs.progress.clear();
+        self.runs.result = None;
+    }
+
+    pub(super) fn on_run_line(&mut self, line: String) {
+        self.runs.progress.push(line);
+    }
+
+    /// Keys of the run box: n opens it; Tab moves between what to do and the check; Enter
+    /// starts; Esc closes. False: not a key of the box.
+    fn run_box_key(&mut self, k: KeyEvent) -> bool {
+        if let Some((req, check, on_check)) = self.runs.form.as_mut() {
+            match k.code {
+                KeyCode::Esc => self.runs.form = None,
+                KeyCode::Tab | KeyCode::BackTab => *on_check = !*on_check,
+                KeyCode::Enter => {
+                    let (r, c) = (req.text.clone(), check.text.clone());
+                    if !r.trim().is_empty() {
+                        self.runs.form = None;
+                        self.start_run(r, c);
+                    }
+                }
+                _ => {
+                    if *on_check {
+                        check.edit(k);
+                    } else {
+                        req.edit(k);
+                    }
+                }
+            }
+            return true;
+        }
+        if k.code == KeyCode::Char('n') && k.modifiers.is_empty() && self.runs.started.is_none() {
+            self.runs.form = Some((Input::default(), Input::default(), false));
+            return true;
+        }
+        false
+    }
+
+    /// The run box's lines: the form, the run going on (yellow), or how the last one ended.
+    fn run_box_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let th = self.theme;
+        let w = width.saturating_sub(4) as usize;
+        let mut out = Vec::new();
+        if let Some((req, check, on_check)) = &self.runs.form {
+            let found = harness_core::config::Config::load(&self.ws)
+                .ok()
+                .and_then(|cfg| harness_core::run::gate_command(&self.ws.root, &cfg))
+                .unwrap_or_else(|| "none found".into());
+            let caret = |on: bool| if on { "▏" } else { "" };
+            out.push(Line::styled(" Start a run", th.bold(Tok::Text)));
+            out.push(Line::styled(
+                trunc(
+                    &format!(" What should it do? {}{}", req.text, caret(!on_check)),
+                    w,
+                ),
+                th.text(),
+            ));
+            let shown = if check.text.is_empty() && !on_check {
+                format!(" Check: {found} (Tab to change)")
+            } else {
+                format!(" Check: {}{}", check.text, caret(*on_check))
+            };
+            out.push(Line::styled(trunc(&shown, w), th.text()));
+            out.push(Line::styled(
+                " Enter starts · Tab moves · Esc closes",
+                th.dim(),
+            ));
+        } else if let Some(at) = self.runs.started {
+            let last = self
+                .runs
+                .progress
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "Starting".into());
+            out.push(Line::from(vec![
+                Span::styled(" ● Running ", th.bold(Tok::Running)),
+                Span::styled(
+                    trunc(&format!("{last} · {} s", at.elapsed().as_secs()), w),
+                    th.fg(Tok::Running),
+                ),
+            ]));
+        } else if let Some((ok, text)) = &self.runs.result {
+            let (tok, word) = if *ok {
+                (Tok::Ok, " ✓ Done ")
+            } else {
+                (Tok::Error, " ● Needs you ")
+            };
+            out.push(Line::from(vec![
+                Span::styled(word, th.bold(tok)),
+                Span::styled(trunc(text, w), th.text()),
+            ]));
+        } else {
+            out.push(Line::styled(" n starts a run", th.dim()));
+        }
+        out.push(Line::raw(""));
+        out
     }
 
     pub(super) fn on_run_answered(&mut self, r: Result<harness_core::run::Outcome, String>) {
         use harness_core::run::Outcome;
         self.runs.answering = false;
+        self.runs.started = None;
         self.runs.refresh(&*self.api);
         self.refresh_pending(true);
         self.dash
             .refresh(&self.registry, &*self.api, self.signed_in);
-        match r {
-            Ok(Outcome::Done) => self.set_flash("The run finished and its check passed", false),
-            Ok(Outcome::Left) => self.set_flash("Stopped. Your files stay as they are", false),
+        let cost = super::words::money((self.runs.cost() - self.runs.started_cost).max(0.0));
+        let (ok, text) = match r {
+            Ok(Outcome::Done) => (
+                true,
+                format!("The run finished and its check passed. Cost {cost}."),
+            ),
+            Ok(Outcome::Left) => (
+                true,
+                format!("Stopped. Your files stay as they are. Cost {cost}."),
+            ),
             Ok(Outcome::NeedsYou { why }) => {
-                self.set_flash(format!("The run needs you again: {why}"), true)
+                (false, format!("The run needs you: {why} Cost {cost}."))
             }
-            Ok(Outcome::Choose(_)) => self.set_flash("The run needs you again", true),
-            Err(e) => self.set_flash(format!("The answer could not be used: {e}"), true),
-        }
+            Ok(Outcome::Choose(_)) => (
+                false,
+                format!("The run needs you: pick the next step. Cost {cost}."),
+            ),
+            Err(e) => (false, format!("The run could not start or go on: {e}")),
+        };
+        self.set_flash(text.clone(), !ok);
+        self.runs.result = Some((ok, text));
     }
 
     /// Keys of a stopped run: f, u, s, x pick an option, Enter the suggested one; an option that
@@ -214,7 +358,7 @@ impl App {
     }
 
     pub(super) fn runs_key(&mut self, k: KeyEvent) {
-        if self.needs_you_key(k) {
+        if self.needs_you_key(k) || self.run_box_key(k) {
             return;
         }
         let r = &mut self.runs;
@@ -234,7 +378,8 @@ impl App {
 
     pub(super) fn draw_runs(&mut self, f: &mut Frame, area: Rect) {
         self.refresh_pending(false);
-        let card = self.needs_you_lines(area.width);
+        let mut card = self.needs_you_lines(area.width);
+        card.extend(self.run_box_lines(area.width));
         let area = if card.is_empty() {
             area
         } else {
