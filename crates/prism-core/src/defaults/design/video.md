@@ -1,7 +1,8 @@
 # Demo video guide (VD-nn)
 
 For a narrated walkthrough that shows a feature working: a screen recording with a voice. Load it
-before recording. Tool names are examples; use what the machine has. Sources are at the end.
+before recording. Recording is also a debug step: it is the first time the feature is used like a
+person uses it. Hand back only a video that shows it working with no issues. Tool names are examples; use what the machine has. Sources are at the end.
 
 ## Shape
 - VD-01 Organise by what the viewer wants to do ("Start a chat", "Find an old conversation"), not by
@@ -10,7 +11,9 @@ before recording. Tool names are examples; use what the machine has. Sources are
   matters. One thing at a time; let each action finish before talking about the next.
 - VD-03 Open with the first launch (or the state the viewer starts from). End with a recap of the three
   or four things to try first.
-- VD-04 Show what really happens. A failure or a slow step stays in; log it. Do not cut it out.
+- VD-04 Never hide or edit out a problem. When recording shows a bug, a wrong label, a confusing step or
+  a slow response, stop, fix the cause in the code, and record again. Repeat until a take shows no
+  issues. A take with a problem in it is a bug report, not a deliverable.
 
 ## Narration
 - VD-10 Say "you". Plain spoken English, short sentences, one idea each, contractions are fine, like
@@ -64,7 +67,8 @@ before recording. Tool names are examples; use what the machine has. Sources are
   kept beside the video, so no one has to watch it to find a step.
 - VD-52 List the chapters with start times (in `narration.md`, and in the video as chapter marks if
   the player supports them).
-- VD-53 Bugs found while recording go in a bugs file next to the video, not into the video edit.
+- VD-53 Keep `issues.md` next to the video: each problem recording found, its fix, and the take that
+  shows it fixed. An issue you cannot fix stops the hand-back: report it instead of sending a video.
 
 ## Check before you hand it back
 Run each, fix, run again.
