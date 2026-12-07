@@ -213,7 +213,7 @@ pub const COMMAND_ROW: f32 = 44.0;
 pub const STATUS_HEADER: f32 = 32.0;
 pub const DRAWER_TABS: f32 = 34.0;
 pub const DRAWER: f32 = 260.0;
-pub const READING_WIDTH: f32 = 760.0;
+pub const READING_WIDTH: f32 = 720.0;
 
 fn h(name: &str) -> TextStyle {
     TextStyle::Name(name.into())

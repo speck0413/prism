@@ -23,14 +23,22 @@ pub fn percent(p: f64) -> String {
     format!("{p:.1}%")
 }
 
-/// `1500` ms -> `1.5 s`.
+/// How long a call took, in one unit down the column (R-04): `771` ms -> `0.8 s`, a minute and
+/// more as `1 min 35 s`.
 pub fn duration_ms(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else if ms < 60_000 {
+    if ms < 59_950 {
         format!("{:.1} s", ms as f64 / 1000.0)
     } else {
-        format!("{} min {} s", ms / 60_000, (ms % 60_000) / 1000)
+        elapsed((ms + 500) / 1000)
+    }
+}
+
+/// Whole seconds while something runs: `12 s`, `1 min 5 s`.
+pub fn elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min {} s", secs / 60, secs % 60)
     }
 }
 
@@ -77,6 +85,11 @@ mod tests {
         assert_eq!(usd(0.3), "$0.30");
         assert_eq!(percent(3.0), "3.0%");
         assert_eq!(duration_ms(1500), "1.5 s");
+        assert_eq!(duration_ms(771), "0.8 s");
+        assert_eq!(duration_ms(1), "0.0 s");
+        assert_eq!(duration_ms(95_000), "1 min 35 s");
+        assert_eq!(elapsed(12), "12 s");
+        assert_eq!(elapsed(65), "1 min 5 s");
         assert_eq!(clip("a  b\nc", 10), "a b c");
         assert_eq!(clip("abcdefghij", 5), "abcd…");
     }

@@ -30,6 +30,14 @@ fn stop_asks_before_it_interrupts() {
     shot(&mut h, "23-chat-stop-asks");
     click(&mut h, "Keep going");
     wait_until(&mut h, "dialog closed", |h| !has(h, "Stop Claude?"));
+    // C-07: with nothing typed, the send button is Stop while Claude works, and asks the same.
+    assert!(!has(&h, "Send"));
+    click(&mut h, "Stop Claude");
+    wait_until(&mut h, "dialog", |h| has(h, "Stop Claude?"));
+    click(&mut h, "Keep going");
+    // With text it sends again (the message is queued).
+    type_into(&mut h, "Message", "more");
+    assert!(has(&h, "Send") && !has(&h, "Stop Claude"));
 }
 
 #[test]
@@ -656,6 +664,8 @@ fn an_earlier_chat_is_listed_and_reopens_with_its_conversation() {
     wait_until(&mut h, "listed", |h| {
         has(h, "Open chat let us plan the garden")
     });
+    // A chat with one topic has no arrow: the topic would repeat the chat's title.
+    assert!(!has(&h, "Expand let us plan the garden"));
     shot(&mut h, "07-chat-list");
     click(&mut h, "Open chat let us plan the garden");
     wait_until(&mut h, "its conversation", |h| {
@@ -744,6 +754,11 @@ fn the_sidebar_shows_topics_under_a_chat_and_a_topic_opens_on_its_own() {
                 .contains("--resume\0live-mix")
         })
     });
+    // The row's "…" opens the same menu as a right-click.
+    click(&mut h, "More actions for Mixers");
+    wait_until(&mut h, "menu", |h| has(h, "Extract to new chat"));
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
     click(&mut h, "Collapse let us plan the garden");
     wait_until(&mut h, "closed", |h| !has(h, "Open topic Mixers"));
 }

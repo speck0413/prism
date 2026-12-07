@@ -165,13 +165,16 @@ impl App {
         let on_screen = current.as_deref() == Some(i.chat.as_str());
         let open = self.tree_open(&i.chat, on_screen);
         let topics = shown_topics(i);
+        let several = topics.len() > 1;
         let name = i.name();
         let renaming = matches!(&self.tree.inline,
             Some(Inline::Rename { chat, topic: None, .. }) if *chat == i.chat);
         if renaming {
             self.tree_rename_box(ui, acts);
         } else {
-            let on = on_screen && self.main == crate::app::Main::Chat;
+            // Topics are listed only when there is more than one: a single topic repeats the
+            // chat's own title. When they are listed, the topic row carries the highlight.
+            let on = on_screen && self.main == crate::app::Main::Chat && !(open && several);
             let row = tree_row(
                 ui,
                 t,
@@ -180,9 +183,10 @@ impl App {
                     when: &crate::fmt::ago(now, i.last_used()),
                     on,
                     indent: 0.0,
-                    arrow: (!topics.is_empty()).then_some(open),
+                    arrow: several.then_some(open),
                     icon: Icon::ChatBubble,
                     name: format!("Open chat {name}"),
+                    menu: true,
                 },
             );
             if row.arrow_clicked {
@@ -190,7 +194,7 @@ impl App {
             } else if row.r.clicked() {
                 acts.push(Act::OpenChat(i.chat.clone()));
             }
-            row.r.context_menu(|ui| {
+            let mut menu = |ui: &mut Ui| {
                 if menu_item(ui, None, "Rename", true).clicked() {
                     acts.push(Act::Inline(Inline::Rename {
                         chat: i.chat.clone(),
@@ -219,10 +223,13 @@ impl App {
                     acts.push(Act::Inline(Inline::DeleteChat(i.chat.clone())));
                     ui.close();
                 }
-            });
+            };
+            // The same menu on right-click and on the row's "…" (house style: both).
+            egui::Popup::context_menu(&row.r).show(&mut menu);
+            egui::Popup::menu(&row.more).show(&mut menu);
         }
         self.tree_inline_for_chat(ui, t, i, all, acts);
-        if !open {
+        if !open || !several {
             return;
         }
         for th in topics {
@@ -248,6 +255,7 @@ impl App {
                     arrow: None,
                     icon: Icon::Chat,
                     name: format!("Open topic {label}"),
+                    menu: true,
                 },
             );
             let row_r = row.r.on_hover_text(format!(
@@ -257,8 +265,7 @@ impl App {
             if row_r.clicked() {
                 acts.push(Act::OpenTopic(i.chat.clone(), th.id.clone()));
             }
-            let several = shown_topics(i).len() > 1;
-            row_r.context_menu(|ui| {
+            let mut menu = |ui: &mut Ui| {
                 if menu_item(ui, None, "Rename", true).clicked() {
                     acts.push(Act::Inline(Inline::Rename {
                         chat: i.chat.clone(),
@@ -293,7 +300,9 @@ impl App {
                     )));
                     ui.close();
                 }
-            });
+            };
+            egui::Popup::context_menu(&row_r).show(&mut menu);
+            egui::Popup::menu(&row.more).show(&mut menu);
             self.tree_inline_for_topic(ui, t, i, all, th, acts);
         }
     }
@@ -608,39 +617,49 @@ impl App {
     }
 }
 
-struct RowLook<'a> {
-    title: &'a str,
-    when: &'a str,
-    on: bool,
-    indent: f32,
+pub(crate) struct RowLook<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) when: &'a str,
+    pub(crate) on: bool,
+    pub(crate) indent: f32,
     /// A disclosure arrow, open or closed (`None`: no arrow).
-    arrow: Option<bool>,
-    icon: Icon,
+    pub(crate) arrow: Option<bool>,
+    pub(crate) icon: Icon,
     /// The row's accessible name.
-    name: String,
+    pub(crate) name: String,
+    /// The row has a menu: show its "…".
+    pub(crate) menu: bool,
 }
 
-struct Row {
-    r: egui::Response,
+pub(crate) struct Row {
+    pub(crate) r: egui::Response,
+    /// The row's "…" button: it shows in place of the right-hand text while the pointer is on
+    /// the row, and opens the row's menu.
+    pub(crate) more: egui::Response,
     arrow_clicked: bool,
 }
 
 /// One dense row: an optional arrow, an icon, the title elided to the room the right-hand
 /// text leaves, that text in caption grey. 28 px for a chat, 24 px for a topic.
-fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
+pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     let h = if look.indent > 0.0 { 24.0 } else { 28.0 };
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
-    if r.hovered() || look.on {
-        ui.painter().rect_filled(
-            rect,
-            4,
-            if look.on {
-                t.action_selected
-            } else {
-                t.action_hover
-            },
-        );
+    // The "…" at the right end, 24 px wide; drawn only while the pointer is on the row.
+    let more_rect = Rect::from_min_max(Pos2::new(rect.max.x - 24.0, rect.min.y), rect.max);
+    let more = ui.interact(more_rect, r.id.with("more"), Sense::click());
+    let hot = look.menu
+        && (r.hovered()
+            || more.hovered()
+            || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more)));
+    if look.on {
+        crate::widgets::selected_row(ui, rect, t);
+    } else if hot {
+        ui.painter().rect_filled(rect, 4, t.action_hover);
     }
+    let name = format!("More actions for {}", look.title);
+    more.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone())
+    });
     let x0 = rect.min.x + look.indent;
     let mut arrow_clicked = false;
     if let Some(open) = look.arrow {
@@ -682,15 +701,28 @@ fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
         FontId::new(12.0, egui::FontFamily::Proportional),
         t.text_secondary,
     );
-    let time_w = time.size().x;
-    ui.painter().galley(
-        Pos2::new(
-            rect.max.x - 6.0 - time_w,
-            rect.center().y - time.size().y / 2.0,
-        ),
-        time,
-        t.text_secondary,
-    );
+    let time_w = time.size().x.max(if hot { 18.0 } else { 0.0 });
+    if hot {
+        if more.hovered() {
+            ui.painter()
+                .rect_filled(more_rect.shrink(2.0), 4, t.border_hairline);
+        }
+        icons::paint(
+            ui,
+            Icon::MoreHoriz,
+            Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)),
+            t.text_secondary,
+        );
+    } else {
+        ui.painter().galley(
+            Pos2::new(
+                rect.max.x - 6.0 - time.size().x,
+                rect.center().y - time.size().y / 2.0,
+            ),
+            time,
+            t.text_secondary,
+        );
+    }
     let text_x = icon_x + 14.0;
     let room = (rect.max.x - text_x - time_w - 14.0).max(20.0);
     let mut job = egui::text::LayoutJob::simple_singleline(
@@ -707,5 +739,9 @@ fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     );
     let name = look.name.clone();
     r.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone()));
-    Row { r, arrow_clicked }
+    Row {
+        r,
+        more,
+        arrow_clicked,
+    }
 }

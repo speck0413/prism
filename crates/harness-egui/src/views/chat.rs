@@ -105,6 +105,8 @@ pub struct ChatState {
     shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
     last_event: Option<std::time::Instant>,
+    /// When the work that is running now began (the status row counts from here).
+    busy_from: Option<std::time::Instant>,
     /// The topic card's own state (which line is chosen, the new name, what to bring).
     card: Option<harness_core::topics::CardForm>,
     /// The chosen line of the command popup.
@@ -138,6 +140,11 @@ impl ChatState {
     /// The model part of the status line: only while models are shown.
     pub fn model_text(&self, show_models: bool) -> Option<String> {
         show_models.then(|| format!("Model: {}", self.model_label()))
+    }
+
+    /// Since when Claude has been working, while it is.
+    pub(crate) fn busy_since(&self) -> Option<std::time::Instant> {
+        self.busy_from.filter(|_| self.busy)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -397,6 +404,9 @@ impl App {
                         queued: false,
                         when: clock(),
                     });
+                }
+                if !c.busy {
+                    c.busy_from = Some(std::time::Instant::now());
                 }
                 c.busy = true;
             }
@@ -848,6 +858,9 @@ impl App {
         };
         match sent {
             Ok(d) => {
+                if !self.chat.busy {
+                    self.chat.busy_from = Some(std::time::Instant::now());
+                }
                 self.chat.busy = true;
                 self.chat.last_event = Some(std::time::Instant::now());
                 if d == Delivery::Queued {
@@ -1128,7 +1141,8 @@ impl App {
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(theme::READING_WIDTH);
+                        // C-06: the conversation spans the view; only running text wraps at
+                        // the reading width (in `chat_item` and `markdown`).
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if self.chat.items.is_empty() {
                             ui.add_space(ui.available_height() * 0.25);
@@ -1355,7 +1369,6 @@ impl App {
             .unwrap_or_default();
         let name = harness_core::topics::label_from(&first);
         let mut edit: Option<Target> = None;
-        let mut end = false;
         let mut ask_delete: Option<bool> = None;
         let n = picked.len();
         let what = if n == 1 { "message" } else { "messages" };
@@ -1368,7 +1381,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if n == 0 {
                         ui.label(
-                            RichText::new("Tick messages to move or delete them. Shift+click ticks a range; Esc ends.")
+                            RichText::new("Tick messages to move or delete them. Shift+click ticks a range. Esc or Done selecting ends.")
                                 .size(12.0)
                                 .color(t.text_secondary),
                         );
@@ -1429,17 +1442,11 @@ impl App {
                             ask_delete = Some(true);
                         }
                     }
-                    if button_compact(ui, "Cancel", true).clicked() {
-                        end = true;
-                    }
                 });
             });
         ui.add_space(4.0);
         if let (Some(a), Some(sel)) = (ask_delete, self.chat.select.as_mut()) {
             sel.confirm_delete = a;
-        }
-        if end {
-            self.chat.select = None;
         }
         if let Some(to) = edit {
             self.chat.select = None;
@@ -1917,34 +1924,67 @@ impl App {
             Pos2::new(r.rect.max.x - 40.0, r.rect.max.y - 40.0),
             Vec2::splat(32.0),
         );
+        // C-07: while Claude works and nothing is typed, the button is Stop (the same question
+        // as the status row's Stop); with text it sends, and the message is queued.
         let can = !self.chat.input.trim().is_empty();
+        let stop = self.chat.busy && !can;
         let br = ui.interact(
             btn,
             id.with("send"),
-            if can { Sense::click() } else { Sense::hover() },
+            if can || stop {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        let fill = if !can {
-            t.border_strong
-        } else if br.hovered() {
-            t.primary_hover
+        if can {
+            let fill = if br.hovered() {
+                t.primary_hover
+            } else {
+                t.primary
+            };
+            ui.painter().rect_filled(btn, 4, fill);
         } else {
-            t.primary
-        };
-        ui.painter().rect_filled(btn, 4, fill);
+            let fill = if stop && br.hovered() {
+                t.action_hover
+            } else {
+                t.surface_paper
+            };
+            ui.painter().rect(
+                btn,
+                4,
+                fill,
+                egui::Stroke::new(1.0, t.border_strong),
+                egui::StrokeKind::Inside,
+            );
+        }
         icons::paint(
             ui,
-            Icon::Send,
+            if stop { Icon::Stop } else { Icon::Send },
             Rect::from_center_size(btn.center(), Vec2::splat(18.0)),
             if can {
                 t.primary_contrast
+            } else if stop {
+                t.text_primary
             } else {
-                t.text_secondary
+                t.text_disabled
             },
         );
-        br.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, can, "Send"));
-        let br = br.on_hover_text("Send (Enter)");
+        let name = if stop { "Stop Claude" } else { "Send" };
+        br.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name)
+        });
+        let br = br.on_hover_text(if stop {
+            "Stop Claude…"
+        } else {
+            "Send (Enter)"
+        });
         if br.clicked() {
-            send = true;
+            if stop {
+                self.chat.dialog = ChatDialog::Stop;
+            } else {
+                send = true;
+            }
         }
         if send {
             self.submit_chat();
@@ -2240,10 +2280,18 @@ fn insert_newline(ctx: &egui::Context, id: egui::Id, text: &mut String) {
     state.store(ctx, id);
 }
 
+/// A notice across the view (X-04): neutral, since yellow means "running"; it takes its own
+/// height, so nothing sits under it.
 fn theme_banner(ui: &mut Ui, t: &theme::Tokens, text: &str, buttons: impl FnOnce(&mut Ui)) {
-    crate::app::theme_frame(&t.running).show(ui, |ui| {
+    crate::app::theme_frame(&t.waiting).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(text).color(t.running.fg));
+            icons::icon_colored(ui, Icon::Info, 16.0, t.text_secondary);
+            ui.label(
+                RichText::new(text)
+                    .text_style(theme::dense())
+                    .color(t.text_primary),
+            );
             buttons(ui);
         });
     });
@@ -2313,10 +2361,13 @@ fn chat_item(
             });
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(RichText::new(text.as_str()).text_style(theme::dense()))
-                        .wrap(),
-                );
+                ui.vertical(|ui| {
+                    ui.set_max_width(theme::READING_WIDTH);
+                    ui.add(
+                        egui::Label::new(RichText::new(text.as_str()).text_style(theme::dense()))
+                            .wrap(),
+                    );
+                });
             });
             if *queued {
                 ui.horizontal(|ui| {
@@ -2366,15 +2417,13 @@ fn chat_item(
             None
         }
         Item::Cost { cost, detail } => {
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 18.0),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.label(RichText::new(cost).size(12.0).color(t.text_secondary))
-                        .on_hover_text(detail.as_str());
-                },
-            );
-            ui.add_space(4.0);
+            // Under the answer it belongs to, not at the far edge of a wide window.
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(cost).size(12.0).color(t.text_secondary))
+                    .on_hover_text(detail.as_str());
+            });
+            ui.add_space(6.0);
             None
         }
         Item::Tool {

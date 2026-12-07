@@ -436,7 +436,8 @@ fn inline(
         let mut job = LayoutJob::default();
         // In a table cell the text never wraps; elsewhere it wraps at the column.
         if ui.wrap_mode() == egui::TextWrapMode::Wrap {
-            job.wrap.max_width = ui.available_width();
+            // Running text wraps at the reading width; code and tables use the room there is.
+            job.wrap.max_width = ui.available_width().min(crate::theme::READING_WIDTH);
         }
         for s in spans {
             job.append(&s.text, 0.0, format_for(s, t, size, heading));
@@ -445,6 +446,9 @@ fn inline(
         return;
     }
     ui.horizontal_wrapped(|ui| {
+        if ui.wrap_mode() == egui::TextWrapMode::Wrap {
+            ui.set_max_width(ui.available_width().min(crate::theme::READING_WIDTH));
+        }
         ui.spacing_mut().item_spacing.x = 0.0;
         for s in spans {
             let mut job = LayoutJob::default();

@@ -493,69 +493,25 @@ impl App {
                 .chat
                 .first_message()
                 .unwrap_or_else(|| "New chat".into());
-            if self.chat_row(ui, t, &title, "now", self.main == Main::Chat) {
+            let row = crate::tree::tree_row(
+                ui,
+                t,
+                &crate::tree::RowLook {
+                    title: &title,
+                    when: "now",
+                    on: self.main == Main::Chat,
+                    indent: 0.0,
+                    arrow: None,
+                    icon: Icon::ChatBubble,
+                    name: format!("Open chat {title}"),
+                    menu: false,
+                },
+            );
+            if row.r.clicked() || row.more.clicked() {
                 self.show_main(Main::Chat);
             }
         }
         self.chat_tree(ui, t, &saved);
-    }
-
-    /// One 28 px chat row: icon, title elided to the width the time leaves (C-02), the time.
-    fn chat_row(&mut self, ui: &mut Ui, t: &Tokens, title: &str, when: &str, on: bool) -> bool {
-        let (rect, r) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
-        if r.hovered() || on {
-            ui.painter().rect_filled(
-                rect,
-                4,
-                if on {
-                    t.action_selected
-                } else {
-                    t.action_hover
-                },
-            );
-        }
-        icons::paint(
-            ui,
-            Icon::ChatBubble,
-            Rect::from_center_size(
-                Pos2::new(rect.min.x + 14.0, rect.center().y),
-                Vec2::splat(14.0),
-            ),
-            t.text_secondary,
-        );
-        let time = ui.painter().layout_no_wrap(
-            when.to_string(),
-            FontId::new(12.0, egui::FontFamily::Proportional),
-            t.text_secondary,
-        );
-        let time_w = time.size().x;
-        ui.painter().galley(
-            Pos2::new(
-                rect.max.x - 6.0 - time_w,
-                rect.center().y - time.size().y / 2.0,
-            ),
-            time,
-            t.text_secondary,
-        );
-        let room = (rect.width() - 28.0 - time_w - 14.0).max(20.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            title.to_string(),
-            FontId::new(13.0, egui::FontFamily::Proportional),
-            t.text_primary,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-        let g = ui.painter().layout_job(job);
-        ui.painter().galley(
-            Pos2::new(rect.min.x + 28.0, rect.center().y - g.size().y / 2.0),
-            g,
-            t.text_primary,
-        );
-        let name = format!("Open chat {title}");
-        r.widget_info(move || {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name.clone())
-        });
-        r.clicked()
     }
 
     // ---- status header ----
@@ -614,15 +570,20 @@ impl App {
             if !sub.is_empty() {
                 ui.label(RichText::new(sub).size(13.0).color(t.text_primary));
             }
-            if busy && !signed_out && !waiting_run {
-                let spent = self.spent();
-                if spent > 0.0 {
-                    ui.label(
-                        RichText::new(format!("{} so far", crate::fmt::usd(spent)))
-                            .size(12.0)
-                            .color(t.text_secondary),
-                    );
-                }
+            // C-08: how long this answer has taken, from the first second (a long turn is not
+            // a hang). The cost shows when the turn ends, under the answer.
+            if let Some(since) = self
+                .chat
+                .busy_since()
+                .filter(|_| !signed_out && !waiting_run)
+            {
+                ui.label(
+                    RichText::new(crate::fmt::elapsed(since.elapsed().as_secs()))
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if signed_out && primary_button(ui, "Sign in").clicked() {
@@ -1157,11 +1118,13 @@ impl App {
                             if i == p.selected {
                                 r.scroll_to_me(None);
                             }
-                            if i == p.selected || r.hovered() {
+                            if i == p.selected {
+                                selected_row(ui, rect.shrink2(egui::vec2(4.0, 0.0)), &t);
+                            } else if r.hovered() {
                                 ui.painter().rect_filled(
                                     rect.shrink2(egui::vec2(4.0, 0.0)),
                                     4,
-                                    t.action_selected,
+                                    t.action_hover,
                                 );
                             }
                             icons::paint(
