@@ -87,6 +87,9 @@ enum Command {
     Plan {
         /// What you want to build, in one line
         idea: Option<String>,
+        /// What to plan: new (an app from one line), feature or bug (in this project)
+        #[arg(long, default_value = "new")]
+        mode: String,
         /// Carry on a saved plan (see --list)
         #[arg(long)]
         resume: Option<String>,
@@ -507,10 +510,11 @@ fn main() -> Result<()> {
         }) => commands::ask(&prompt, resume, model),
         Some(Command::Plan {
             idea,
+            mode,
             resume,
             list,
             model,
-        }) => plancmd::run(idea, resume, list, model),
+        }) => plancmd::run(idea, &mode, resume, list, model),
         Some(Command::Chat {
             resume,
             model,

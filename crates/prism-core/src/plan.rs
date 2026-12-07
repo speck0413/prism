@@ -192,9 +192,54 @@ pub struct Finished {
     pub note: String,
 }
 
+/// What is being planned; each mode is its own editable prompt sharing one line format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// A new app from one line: no files to read.
+    #[default]
+    New,
+    /// A feature in the project that is open: the agent reads the repo first.
+    Feature,
+    /// A bug fix in the project that is open.
+    Bug,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::New, Mode::Feature, Mode::Bug];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::New => "New app",
+            Mode::Feature => "Add a feature",
+            Mode::Bug => "Fix a bug",
+        }
+    }
+
+    pub fn template(self) -> &'static str {
+        match self {
+            Mode::New => "plan-interviewer",
+            Mode::Feature => "plan-feature",
+            Mode::Bug => "plan-bugfix",
+        }
+    }
+
+    /// `new`, `feature` or `bug`.
+    pub fn parse(w: &str) -> Option<Mode> {
+        match w.trim().to_ascii_lowercase().as_str() {
+            "new" | "app" => Some(Mode::New),
+            "feature" => Some(Mode::Feature),
+            "bug" | "fix" | "bugfix" => Some(Mode::Bug),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Plan {
     pub id: String,
+    #[serde(default)]
+    pub mode: Mode,
     pub idea: String,
     pub created: u64,
     pub updated: u64,
@@ -253,6 +298,13 @@ pub fn plans_dir(ws: &Workspace) -> PathBuf {
 }
 
 impl Plan {
+    pub fn with_mode(idea: &str, mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Self::new(idea)
+        }
+    }
+
     pub fn new(idea: &str) -> Self {
         let at = crate::topics::now();
         Self {
@@ -575,8 +627,13 @@ fn ask(
         resume.then_some(plan.session.as_str()),
         &[],
     )?;
-    req.spec.system_prompt = templates::text(Some(ws), "plan-interviewer", &[]);
-    req.spec.tools.clear();
+    let format = templates::text(Some(ws), "plan-format", &[]);
+    req.spec.system_prompt =
+        templates::text(Some(ws), plan.mode.template(), &[("format", &format)]);
+    // A new app has nothing to read; a plan for an existing project reads it (never edits).
+    if plan.mode == Mode::New {
+        req.spec.tools.clear();
+    }
     // The backend a model of your own brings (a local model on pi) is the one that runs it.
     let backend = setup.backend(Some(&req.spec.backend)).unwrap_or(backend);
     let resume = resume && backend.capabilities().resume;
@@ -679,6 +736,15 @@ pub fn tickets_markdown(tickets: &[Ticket]) -> String {
     s
 }
 
+/// The acceptance test plan: one observable check per ticket.
+pub fn acceptance_markdown(tickets: &[Ticket]) -> String {
+    let mut s = String::from("# Acceptance test plan\n\n");
+    for t in tickets {
+        s.push_str(&format!("- {} {}: {}\n", t.id, t.title, t.acceptance));
+    }
+    s
+}
+
 /// Save the spec and the tickets in the project, and say where the tickets went.
 fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -> Result<()> {
     let tickets: Vec<Ticket> = tickets.iter().map(|t| ticket_with_calls(t, plan)).collect();
@@ -688,6 +754,7 @@ fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -
         ("spec.md", spec_markdown(plan)),
         ("tickets.json", serde_json::to_string_pretty(&tickets)?),
         ("tickets.md", tickets_markdown(&tickets)),
+        ("acceptance.md", acceptance_markdown(&tickets)),
     ];
     let mut names = Vec::new();
     for (n, body) in files {
@@ -807,6 +874,19 @@ mod tests {
             ..Ticket::default()
         };
         assert_eq!(ticket_with_calls(&t, &p).spec, "tags");
+    }
+
+    #[test]
+    fn modes_have_their_own_prompt_and_share_the_format() {
+        for m in Mode::ALL {
+            let t = templates::default_text(m.template()).unwrap();
+            assert!(t.contains("{{format}}"), "{}", m.template());
+        }
+        assert!(templates::default_text("plan-format")
+            .unwrap()
+            .contains("[<N>] "));
+        assert_eq!(Mode::parse("bug"), Some(Mode::Bug));
+        assert!(acceptance_markdown(&[Ticket::default()]).contains("Acceptance"));
     }
 
     #[test]

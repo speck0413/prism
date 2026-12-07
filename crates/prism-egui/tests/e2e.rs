@@ -1352,3 +1352,21 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
 fn env_has(_h: &egui_kittest::Harness<'static, prism_egui::App>, env: &Env, f: &str) -> bool {
     env.path(&format!("t/{f}")).exists()
 }
+
+#[test]
+fn plan_it_with_me_picks_new_app_feature_or_bug() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    wait_until(&mut h, "mode choice", |h| has(h, "Plan mode: Fix a bug"));
+    click(&mut h, "Plan mode: Fix a bug");
+    type_into(&mut h, "What goes wrong", "save loses the last line");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("Q1.").is_some()
+    });
+    assert!(env.t("argv.1").contains("plan the fix of a bug"));
+    let p = &prism_core::plan::Plan::all(&env.ws())[0];
+    assert_eq!(p.mode, prism_core::plan::Mode::Bug);
+}

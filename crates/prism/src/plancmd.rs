@@ -48,6 +48,7 @@ fn show(p: &Plan, blocks: &[Block], out: &mut dyn Write) -> Result<()> {
 
 pub fn run(
     idea: Option<String>,
+    mode: &str,
     resume: Option<String>,
     list: bool,
     model: Option<String>,
@@ -60,6 +61,9 @@ pub fn run(
         }
         return Ok(());
     }
+    let Some(mode) = plan::Mode::parse(mode) else {
+        bail!("--mode is new, feature or bug");
+    };
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut out = std::io::stdout();
@@ -74,7 +78,7 @@ pub fn run(
             message = prism_core::templates::text(Some(&ws), "plan-resume", &[]);
         }
         (None, Some(idea)) => {
-            p = Plan::new(&idea);
+            p = Plan::with_mode(&idea, mode);
             message = idea;
         }
         (None, None) => {
@@ -85,7 +89,7 @@ pub fn run(
             if l.trim().is_empty() {
                 bail!("say what you want to build, or use --resume");
             }
-            p = Plan::new(&l);
+            p = Plan::with_mode(&l, mode);
             message = l.trim().to_string();
         }
     }

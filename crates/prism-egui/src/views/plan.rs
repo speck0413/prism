@@ -17,6 +17,7 @@ pub struct PlanState {
     pub(crate) earlier: Vec<Plan>,
     loaded: bool,
     pub(crate) idea: String,
+    pub(crate) mode: plan::Mode,
     pub(crate) input: String,
     focus: bool,
     pub(crate) busy_since: Option<std::time::Instant>,
@@ -114,7 +115,7 @@ impl App {
             return;
         }
         self.plan.idea.clear();
-        let p = Plan::new(&idea);
+        let p = Plan::with_mode(&idea, self.plan.mode);
         self.plan_send(p, idea);
     }
 
@@ -175,10 +176,27 @@ impl App {
             "Say what you want to build in one line. Prism asks about it area by area, shows a numbered draft of each, and ends with a spec and a list of tickets.",
         );
         ui.add_space(8.0);
+        let modes: Vec<(String, String)> = plan::Mode::ALL
+            .iter()
+            .map(|m| (m.label().to_string(), format!("Plan mode: {}", m.label())))
+            .collect();
+        let sel = plan::Mode::ALL
+            .iter()
+            .position(|m| *m == self.plan.mode)
+            .unwrap_or(0);
+        if let Some(i) = segmented(ui, &modes, sel) {
+            self.plan.mode = plan::Mode::ALL[i];
+        }
+        ui.add_space(6.0);
+        let hint = match self.plan.mode {
+            plan::Mode::New => "What do you want to build?",
+            plan::Mode::Feature => "Which feature should it get?",
+            plan::Mode::Bug => "What goes wrong?",
+        };
         let id = ui.id().with("plan_idea");
-        let r = text_field(ui, &mut self.plan.idea, "What do you want to build?");
+        let r = text_field(ui, &mut self.plan.idea, hint);
         let r = r.interact(egui::Sense::click());
-        accessible_name(ui.ctx(), &r, "What do you want to build");
+        accessible_name(ui.ctx(), &r, hint.trim_end_matches('?'));
         let _ = id;
         if self.plan.focus {
             r.request_focus();

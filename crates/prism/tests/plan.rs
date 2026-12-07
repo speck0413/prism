@@ -160,3 +160,29 @@ fn plan_in_a_terminal_on_claude() {
 fn plan_in_a_terminal_on_a_local_model() {
     flow(true);
 }
+
+#[test]
+fn a_bug_plan_uses_its_own_prompt_and_may_read_the_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    reply(dir, 1, DRAFT);
+    plan(
+        dir,
+        &ws,
+        &["--mode", "bug", "save loses the last line"],
+        "/leave\n",
+    );
+    let argv = std::fs::read_to_string(dir.join("t/argv.1")).unwrap();
+    assert!(argv.contains("plan the fix of a bug"), "{argv}");
+    assert!(
+        argv.contains("[<N>] "),
+        "the shared line format is in every mode"
+    );
+    assert!(
+        argv.contains("Read"),
+        "an existing project can be read: {argv}"
+    );
+    let listed = plan(dir, &ws, &["--list"], "");
+    assert!(listed.contains("save loses the last line"));
+}
