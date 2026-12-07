@@ -19,7 +19,8 @@ person uses it. Hand back only a video that shows it working with no issues. Too
 - VD-10 Say "you". Plain spoken English, short sentences, one idea each, contractions are fine, like
   a colleague at their desk.
 - VD-11 Say what to do, then why: "Click New chat. Each chat keeps its own history."
-- VD-12 Name controls exactly as labelled on screen. No internal ids, paths or enum names.
+- VD-12 Name controls exactly as labelled on screen. No internal ids, paths, enum names or words that
+  are not visible ("the Memory section" when the screen says "Memory").
 - VD-13 A shortcut once per control, after the click: "Click Settings, or press F4."
 - VD-14 No marketing words (seamless, powerful, effortlessly, unlock). No filler openers ("Now let's go
   ahead and", "As you can see"). Do not read out every field; skip the obvious.
@@ -33,9 +34,12 @@ person uses it. Hand back only a video that shows it working with no issues. Too
   virtual display such as Xvfb when there is no screen.
 - VD-21 Mouse first: click buttons, tabs and menus, open right-click menus. Use keys for the shortcut
   you are teaching or for typing text. Drive it with xdotool, AutoHotkey or cliclick.
-- VD-22 Move the pointer in steps at a human speed (about half a second to cross the screen), and
-  pause briefly before each click. Make the pointer visible; if the app draws it badly, say so in the
+- VD-22 Glide the pointer in many small steps at a human speed (about half a second to cross the
+  screen; a jump from place to place is wrong), and pause briefly before each click. Make the pointer visible; if the app draws it badly, say so in the
   log, do not fake it.
+- VD-27 Do not change the app to make recording easier (no debug hooks, no test-only builds).
+  Find controls the way a person does: by what is on screen, or through the platform's
+  accessibility tree.
 - VD-23 Size the app window to fill the frame (1280x720 or 1920x1080, 15 to 30 fps). Text must be
   readable at a quarter of the size. Raise the font size rather than zooming the video.
 - VD-24 Wait for each result (poll the screen or the app, do not guess with fixed sleeps) and hold
@@ -55,9 +59,11 @@ person uses it. Hand back only a video that shows it working with no issues. Too
 ## Audio
 - VD-40 Use a local text to speech voice, one voice for the whole video (example: Kokoro, voice
   af_heart, speed 1.0). Never a cloud voice that needs a key or sends the text away.
-- VD-41 Make one audio clip per line. Place each clip at the moment its action ends (record the
-  time of every action in an offsets file), so voice and picture match. Do not stretch the video to
-  the voice.
+- VD-41 Pace the actions to the voice, not the other way round: make one audio clip per sentence
+  first, then drive the app so each action starts as its sentence is spoken, and wait for the clip
+  to end before the next action. Record every action's time in an offsets file. One audio block per
+  chapter with the actions run as fast as the script allows is wrong: the screen races ahead.
+  Do not stretch the video to the voice.
 - VD-42 Even loudness, no clipping, no music under the voice.
 
 ## Files that go with the video
