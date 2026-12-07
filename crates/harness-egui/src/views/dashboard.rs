@@ -8,7 +8,7 @@ use crate::status;
 use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use harness_core::dashboard::{self, Colour, State, Summary};
+use harness_core::dashboard::{self, Colour, Reason, State, Summary};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -577,9 +577,13 @@ fn workspace_card(
     );
     y += 22.0;
     // Now line.
+    // N-02: the reason in full words (no backticks), three lines; the sign-in case says so.
     let now_text = match s.state {
         State::Unknown | State::NeedsYou | State::Running if s.detail.is_some() => {
-            crate::fmt::clip(s.detail.as_deref().unwrap_or(""), 80)
+            s.detail.as_deref().unwrap_or("").replace('`', "")
+        }
+        State::NeedsYou if s.needs_you_reason == Some(Reason::SignIn) => {
+            "Claude needs you to sign in".to_string()
         }
         State::Running => "Working".to_string(),
         _ => "Nothing running".to_string(),
@@ -590,7 +594,7 @@ fn workspace_card(
         FontId::new(13.0, egui::FontFamily::Proportional),
         t.text_primary,
         right - left,
-        2,
+        3,
     );
     let nh = ng.size().y;
     ui.painter().galley(Pos2::new(left, y), ng, t.text_primary);
@@ -638,8 +642,14 @@ fn workspace_card(
             |u| crate::fmt::ago(now, u),
         );
     // A quiet "Open" at the bottom right; the whole card opens too.
+    // The button says what it does (N-02).
     let og = ui.painter().layout_no_wrap(
-        "Open".to_string(),
+        match s.needs_you_reason {
+            Some(Reason::Choose) => "Choose next step",
+            Some(Reason::SignIn) => "Sign in",
+            _ => "Open",
+        }
+        .to_string(),
         FontId::new(12.0, crate::fonts::semibold()),
         t.accent_fg,
     );

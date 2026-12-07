@@ -668,3 +668,21 @@ fn an_earlier_chat_is_listed_and_reopens_with_its_conversation() {
         })
     });
 }
+
+#[test]
+fn tab_moves_a_visible_focus_and_f_keys_switch_pages() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    for _ in 0..3 {
+        h.key_press(egui::Key::Tab);
+        h.run_ok();
+    }
+    assert!(h.ctx.memory(|m| m.focused()).is_some());
+    shot(&mut h, "08-keyboard-focus");
+    h.key_press(egui::Key::F3);
+    h.run_ok();
+    wait_until(&mut h, "runs", |h| has(h, "Start a run"));
+    h.key_press(egui::Key::F2);
+    h.run_ok();
+    wait_until(&mut h, "chat", |h| has(h, "Message"));
+}

@@ -255,7 +255,10 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
             .memory
             .iter()
             .enumerate()
-            .map(|(i, l)| row(&format!("{}", i + 1), l.clone(), &format!("{}", i + 1)))
+            .map(|(i, l)| {
+                let fact = l.trim_start_matches("- ").to_string();
+                row(&format!("{}", i + 1), fact, &format!("{}", i + 1))
+            })
             .collect(),
     }
 }
@@ -604,7 +607,13 @@ impl App {
                 } else {
                     18
                 };
-                format!(" {:<lw$} {}", trunc(&r.label, lw), r.detail)
+                // U-01: a value and its help are two columns, not one run-on line.
+                let sep = if s.section == Section::Options {
+                    " — "
+                } else {
+                    " "
+                };
+                format!(" {:<lw$}{sep}{}", trunc(&r.label, lw), r.detail)
             };
             lines.push(Line::styled(pad(&trunc(&text, w), w), style));
         }
@@ -623,7 +632,8 @@ impl App {
                 Paragraph::new(format!(" Remove {key}? (y/n)")).style(th.bold(Tok::Error)),
                 one,
             );
-        } else {
+        } else if s.prompt.is_none() {
+            // U-01: the key hints give way to the input while it is open.
             f.render_widget(
                 Paragraph::new(format!(" ←→ list  {keys}")).style(th.dim()),
                 one,

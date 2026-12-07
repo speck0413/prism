@@ -245,6 +245,8 @@ pub struct App {
     pub(crate) connect: Option<crate::views::connect::ConnectState>,
     /// The connection to the open remote workspace was lost and is being made again.
     pub(crate) link_down: bool,
+    /// The keyboard is moving the focus (Tab), so the focused control shows a ring.
+    pub(crate) keyboard_nav: bool,
 }
 
 impl App {
@@ -308,6 +310,7 @@ impl App {
             show_hints: false,
             connect: None,
             link_down: false,
+            keyboard_nav: false,
             settings,
             cfg,
         };
@@ -893,8 +896,48 @@ impl App {
             self.look.touch = touch;
             theme::apply(&ctx, self.look);
         }
+        // A-01: Tab starts keyboard navigation, a pointer press ends it.
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        ..
+                    } => self.keyboard_nav = true,
+                    egui::Event::PointerButton { pressed: true, .. } => self.keyboard_nav = false,
+                    _ => {}
+                }
+            }
+        });
         self.shell(ui, class);
         self.toasts_ui(&ctx);
+        self.focus_ring(&ctx);
+    }
+
+    /// A-01: while the keyboard moves the focus, a 2 px accent ring around the focused control,
+    /// whatever kind of widget it is (the custom-painted ones drew none).
+    fn focus_ring(&self, ctx: &egui::Context) {
+        if !self.keyboard_nav {
+            return;
+        }
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        let Some(r) = ctx.read_response(id) else {
+            return;
+        };
+        let t = theme::current(ctx);
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("focus_ring"),
+        ))
+        .rect_stroke(
+            r.rect.expand(2.0),
+            4,
+            egui::Stroke::new(2.0, t.accent_fg),
+            egui::StrokeKind::Outside,
+        );
     }
 
     /// Show a main-area tab (opening it first when it is a closable one).
@@ -973,22 +1016,16 @@ impl App {
         let mut close = None;
         egui::Area::new(egui::Id::new("toasts"))
             .order(egui::Order::Tooltip)
-            .anchor(egui::Align2::LEFT_BOTTOM, {
+            // X-03: bottom right, just above the status bar, clear of the message box and the
+            // transcript's left column.
+            .anchor(egui::Align2::RIGHT_BOTTOM, {
                 let screen = ctx.content_rect();
                 let below_main = if self.main_rect.is_positive() {
                     (screen.max.y - self.main_rect.max.y).max(0.0)
                 } else {
                     theme::STATUS_BAR
                 };
-                let left = if self.main_rect.is_positive() {
-                    self.main_rect.min.x
-                } else {
-                    0.0
-                };
-                egui::vec2(
-                    left + theme::S4,
-                    -(below_main + self.toast_lift + theme::S2),
-                )
+                egui::vec2(-theme::S4, -(below_main + self.toast_lift + theme::S2))
             })
             .show(ctx, |ui| {
                 for (i, toast) in self.toasts.iter().enumerate() {
