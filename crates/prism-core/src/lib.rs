@@ -30,6 +30,7 @@ pub mod fingerprint;
 pub mod frontmatter;
 pub mod gate;
 // Its only users are the Unix-only probe golden tests.
+pub mod cards;
 #[cfg(all(test, unix))]
 mod golden;
 pub mod guard;
@@ -41,7 +42,6 @@ pub mod memory;
 pub mod models;
 pub mod modes;
 pub mod pi;
-pub mod cards;
 pub mod plan;
 pub mod profile;
 pub mod prompt;
@@ -55,6 +55,7 @@ pub mod sandbox;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod shell;
 pub mod shim;
 pub mod skills;
 pub mod slash;

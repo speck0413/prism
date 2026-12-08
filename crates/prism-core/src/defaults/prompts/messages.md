@@ -11,6 +11,7 @@ design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
 design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
 design_video: narrated demo video rules (VD-nn): live capture, narration, captions, self-check
 mcp_enabled: mcp:{{name}} is now enabled
+check_needs_bash: Prism needs Git for Windows' bash to run this project's check.
 run_locked: Another `prism flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
 budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in prism.toml). Raise the limit and run again, or take over.
 run_stopped: Stopped (signal {{signal}}): the session was ended and the run's state kept. Run the same command again to carry on.

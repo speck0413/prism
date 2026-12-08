@@ -122,11 +122,23 @@ fn run_check_in(
             anyhow::bail!("{w} fail_if_unavailable is set, so the check was not run.");
         }
     }
+    if crate::shell::posix_shell().is_none() {
+        anyhow::bail!(
+            "{}",
+            crate::templates::entry(Some(ws), "messages", "check_needs_bash", &[])
+        );
+    }
     let tmp = crate::tmp::CallTmp::new(ws);
     let mut command = crate::sandbox::gate_command(cfg, ws, tmp.env_path(), mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.
     crate::engine::own_group(&mut command);
     for (k, v) in env {
+        // Git bash on Windows takes forward slashes in a path it is handed.
+        let v = if cfg!(windows) {
+            crate::shell::posix_path(v)
+        } else {
+            v.clone()
+        };
         command.env(k, v);
     }
     let mut child = command
@@ -202,6 +214,48 @@ mod tests {
         let env = [("PRISM_TESTS", file.display().to_string())];
         let r = run_check_in(&ws, &cfg, &GateMode::Off, cmd, &log, t, &env).unwrap();
         assert!(matches!(r, CheckResult::Exit(0)));
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"ran\":3"));
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"ran\":3"));
+    }
+}
+
+/// A real check script run through the same path as a card's check, on every OS: it writes the
+/// report to `$PRISM_TESTS`, and the run reads it back.
+#[cfg(test)]
+mod check_script_tests {
+    use super::*;
+
+    #[test]
+    fn a_check_script_runs_and_reports_on_every_os() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::write(
+            tmp.path().join("prism-check.sh"),
+            "echo '{\"ran\": 2, \"skipped\": 0}' > \"$PRISM_TESTS\"\n",
+        )
+        .unwrap();
+        let log = tmp.path().join("gate.log");
+        let report = crate::run::report_path(&ws);
+        let env = [("PRISM_TESTS", report.display().to_string())];
+        let cfg = crate::config::SandboxConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let r = run_check_env(
+            &ws,
+            &cfg,
+            "sh prism-check.sh",
+            &log,
+            Duration::from_secs(60),
+            &env,
+        );
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(matches!(r, Ok(CheckResult::Exit(0))), "{r:?} {log_text}");
+        assert_eq!(
+            crate::run::read_report(&ws).map(|r| r.ran),
+            Some(2),
+            "{log_text}"
+        );
     }
 }

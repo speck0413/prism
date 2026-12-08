@@ -438,7 +438,7 @@ pub fn gate_command(
             c
         }
         GateMode::Off | GateMode::Bare(_) => {
-            let mut c = Command::new("sh");
+            let mut c = Command::new(crate::shell::posix_shell().unwrap_or_else(|| "sh".into()));
             c.args(["-c", cmd]);
             c
         }
