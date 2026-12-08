@@ -528,13 +528,13 @@ impl Runner for RealRunner {
             FINAL_ID => Tests::Final,
             _ => Tests::Card,
         };
-        // A card un-skips its own test (the card's prompt says so), so the tests it was given may
-        // change; the final card may not touch them, and a test still skipped never counts.
-        let unfrozen = tests == Tests::Card;
+        // A card may change only its own test file (named for its id, T00 makes them) and add new
+        // ones; the setup card writes the tests, the final card touches none.
+        let own = if tests == Tests::Card { card.id.clone() } else { String::new() };
         let mut opts = Opts {
             request: card_request(card),
             tests,
-            unfrozen,
+            own: own.clone(),
             ..Opts::default()
         };
         let mut log = |_: &str| {};
@@ -563,7 +563,7 @@ impl Runner for RealRunner {
                     return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
                 }
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
-                Outcome::NoTests { why } => return Ok(Verdict::Red(why)),
+                Outcome::NoTests { why } | Outcome::Install { why } => return Ok(Verdict::Red(why)),
                 Outcome::NeedsYou { why } => {
                     return Ok(Verdict::RedBecause {
                         why: say("build_red_stopped"),
@@ -575,7 +575,7 @@ impl Runner for RealRunner {
                         opts = Opts {
                             choice: Some(Choice::SizeUp),
                             tests,
-                            unfrozen,
+                                            own: own.clone(),
                             ..Opts::default()
                         };
                     } else {

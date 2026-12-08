@@ -15,6 +15,8 @@ pub enum Signal {
     /// A reviewer wants changes; the task goes to `on_fail` with the note.
     ChangesNeeded,
     Blocked,
+    /// `install_failed <package>`: a package the agent needed would not install.
+    InstallFailed,
     /// The final message had no usable signal; the task blocks, with the reason as its note.
     Malformed,
 }
@@ -42,6 +44,7 @@ pub fn parse_signal(text: &str) -> (Signal, String) {
             "done" | "pass" => Signal::Done,
             "changes_needed" | "fail" => Signal::ChangesNeeded,
             "blocked" => Signal::Blocked,
+            "install_failed" => Signal::InstallFailed,
             _ => {
                 return (
                     Signal::Malformed,

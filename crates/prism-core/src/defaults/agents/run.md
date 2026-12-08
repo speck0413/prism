@@ -6,4 +6,5 @@ tools: Read,Edit,Write,Bash
 subagent: false
 ---
 Do what the request asks, with the smallest change that does it. Read the repo's own facts and rules first, reuse what exists, never delete or weaken a test, never write secrets. Before finishing, search the codebase for the same pattern and fix or report every matching site.
-End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>
+End your reply with one line: SIGNAL: done|changes_needed|blocked <short note>|install_failed <package>
+Use the standard library and packages already present; add no dependency the project cannot install, and if a package you need will not install, end with install_failed and its name.

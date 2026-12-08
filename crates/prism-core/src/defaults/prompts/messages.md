@@ -59,6 +59,7 @@ esc_left: Left as it is. Nothing more runs.
 esc_no_pending: Nothing is waiting for a choice. Give your words: prism run "...".
 esc_bad_option: That option is not on offer here.
 esc_need_text: That option needs a line of text: add --text "...".
+run_install_failed: The agent couldn't install a package it needed ({{name}}). Reopen with a note to say what to use instead.
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
 route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.

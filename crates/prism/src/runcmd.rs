@@ -86,6 +86,7 @@ pub fn run(a: Args) -> Result<()> {
         blind: a.blind,
         cont: a.cont,
         unfrozen: a.unfrozen,
+        own: String::new(),
         choice,
         check: None,
         tests: Default::default(),
@@ -116,7 +117,7 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{}", say("esc_left", &[]));
                 return Ok(());
             }
-            Outcome::NeedsYou { why } | Outcome::NoTests { why } => {
+            Outcome::NeedsYou { why } | Outcome::NoTests { why } | Outcome::Install { why } => {
                 println!("needs you: {why}");
                 std::process::exit(2);
             }

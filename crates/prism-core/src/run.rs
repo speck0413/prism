@@ -164,6 +164,9 @@ pub struct Opts {
     pub cont: bool,
     /// Tests may change (test authoring): the frozen-test check is off.
     pub unfrozen: bool,
+    /// A build card's id: tests that existed before may not change, except files named for this
+    /// id (its own acceptance test). Empty: no such exception.
+    pub own: String,
     /// The user's pick for a run that stopped and asked (`prism run --continue`).
     pub choice: Option<Choice>,
     /// A check command for this run only (the window's run box); `None`: the project's.
@@ -288,6 +291,8 @@ pub enum Outcome {
     Done,
     /// Needs a person: why.
     NeedsYou { why: String },
+    /// The agent signalled that a package it needed would not install: the plain line.
+    Install { why: String },
     /// The user chose to stop: nothing more runs, the files stay as they are.
     Left,
     /// The check failed twice: stopped, with ranked options to choose from (also in the
@@ -314,12 +319,24 @@ pub fn gate_command(root: &std::path::Path, cfg: &Config) -> Option<String> {
     }
 }
 
+/// Does the file's name carry the card id (`tests/test_T01.py`, not `test_T010.py`)?
+pub fn carries_id(path: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let id = id.to_lowercase();
+    name.match_indices(&id)
+        .any(|(i, _)| !name[i + id.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 fn changed(
     old: &std::collections::BTreeMap<String, String>,
     now: &std::collections::BTreeMap<String, String>,
+    own: &str,
 ) -> Vec<String> {
     old.iter()
-        .filter(|(k, h)| now.get(*k) != Some(*h))
+        .filter(|(k, h)| now.get(*k) != Some(*h) && !carries_id(k, own))
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -551,10 +568,14 @@ pub fn run(
         }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
-            let bad = changed(&before, &trust::hash_matching(&ws.root, &freeze));
+            let bad = changed(&before, &trust::hash_matching(&ws.root, &freeze), &opts.own);
             if !bad.is_empty() {
                 return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
             }
+        }
+        if signal == Signal::InstallFailed {
+            let why = say("run_install_failed", &[("name", &note)]);
+            return held(why.clone(), &note).map(|_| Outcome::Install { why });
         }
         if signal == Signal::Blocked {
             return held(
@@ -751,6 +772,39 @@ mod tests {
         // Skipped acceptance tests are fine on the way, not at the end.
         assert_eq!(judge(Tests::Card, true, rep(3, 2)), Judged::Pass);
         assert_eq!(judge(Tests::Final, true, rep(3, 2)), Judged::Skipped);
+    }
+
+    #[test]
+    fn a_card_may_change_only_its_own_test_file() {
+        assert!(carries_id("tests/test_T01.py", "T01"));
+        assert!(carries_id("tests/t01_test.go", "T01"));
+        assert!(!carries_id("tests/test_T02.py", "T01"));
+        assert!(!carries_id("tests/test_T010.py", "T01"));
+        assert!(!carries_id("tests/T01/test_other.py", "T01"), "the folder does not count");
+        assert!(!carries_id("tests/test_T01.py", ""));
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("tests/__pycache__")).unwrap();
+        std::fs::write(r.join(".gitignore"), "ignored_test.py\n").unwrap();
+        std::fs::write(r.join("tests/test_T01.py"), "a").unwrap();
+        std::fs::write(r.join("tests/test_T02.py"), "a").unwrap();
+        let before = trust::hash_matching(r, "tests/**");
+        assert_eq!(before.len(), 2, "pycache is never a test");
+        std::fs::write(r.join("tests/test_T01.py"), "b").unwrap();
+        std::fs::write(r.join("tests/test_new.py"), "b").unwrap();
+        std::fs::write(r.join("tests/__pycache__/x.pyc"), "b").unwrap();
+        let now = trust::hash_matching(r, "tests/**");
+        assert!(changed(&before, &now, "T01").is_empty(), "own file and a new file are fine");
+        std::fs::write(r.join("tests/test_T02.py"), "b").unwrap();
+        let now = trust::hash_matching(r, "tests/**");
+        assert_eq!(changed(&before, &now, "T01"), ["tests/test_T02.py"]);
+        assert_eq!(changed(&before, &now, ""), ["tests/test_T01.py", "tests/test_T02.py"], "no id: all frozen");
+    }
+
+    #[test]
+    fn an_install_failure_is_an_explicit_signal() {
+        let (s, n) = parse_signal("done thinking\nSIGNAL: install_failed numpy");
+        assert_eq!((s, n.as_str()), (Signal::InstallFailed, "numpy"));
     }
 
     #[test]

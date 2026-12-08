@@ -179,3 +179,39 @@ fn a_red_card_leaves_done_cards_alone_and_pycache_is_not_a_changed_test() {
     }
     assert!(p.build_cost > 0.0);
 }
+
+/// Python project, tests in `tests/`, one file per card named for its id: each card un-skips its
+/// own test and the build goes green with no "changed tests". `PRISM_SMOKE_WS=<project>`
+#[test]
+#[ignore]
+fn a_card_unskips_its_own_test_file_and_stays_green() {
+    use prism_core::cards::Status;
+    let ws = Workspace::at(std::env::var("PRISM_SMOKE_WS").expect("PRISM_SMOKE_WS"));
+    let mut p = Plan::new("greeting helpers");
+    let t = |id: &str, title: &str, spec: &str, acc: &str, deps: &[&str]| Ticket {
+        id: id.into(),
+        title: title.into(),
+        spec: spec.into(),
+        acceptance: acc.into(),
+        depends: deps.iter().map(|s| s.to_string()).collect(),
+        ..Ticket::default()
+    };
+    p.tickets = vec![
+        t("T01", "greet function", "In greet.py add greet(name) returning 'Hello, <name>!'.", "greet('Ann') == 'Hello, Ann!'", &[]),
+        t("T02", "shout function", "In greet.py add shout(name) returning greet(name) in upper case.", "shout('Ann') == 'HELLO, ANN!'", &["T01"]),
+    ];
+    p.save(&ws).unwrap();
+    let mut r = RealRunner::new(&ws).unwrap();
+    let end = build::build(&ws, &p.id, &mut r, &Ctl::quiet(), 300).unwrap();
+    let p = Plan::load(&ws, &p.id).unwrap();
+    for t in &p.tickets {
+        let c = p.card(&t.id);
+        println!("{} {:?} reason={} evidence={}", t.id, c.status, c.reason, c.evidence);
+    }
+    println!("END {end:?} building={}", p.build_cost);
+    for c in ["T00", "T01", "T02"] {
+        assert_eq!(p.card(c).status, Status::Done, "{c}");
+    }
+    let files: Vec<_> = std::fs::read_dir(ws.root.join("tests")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    println!("TESTS {files:?}");
+}
