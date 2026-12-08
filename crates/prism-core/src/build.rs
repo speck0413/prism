@@ -397,6 +397,28 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
     })
 }
 
+/// Throw away what a card changed in the project. Never a `reset --hard` of the whole tree: a
+/// project may track `.prism/` (the plan file holds every card's state), and a reset would take
+/// the cards that are done back to waiting.
+fn discard_changes(root: &std::path::Path) -> Result<()> {
+    let git = |args: &[&str]| -> Result<bool> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .context("git could not be started")?;
+        if !out.status.success() && args[0] != "rev-parse" {
+            bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.status.success())
+    };
+    if git(&["rev-parse", "--verify", "-q", "HEAD"])? {
+        git(&["reset", "-q"])?;
+        git(&["checkout", "-q", "--", ".", ":(exclude).prism", ":(exclude)plan"])?;
+    }
+    git(&["clean", "-fdq", "--", ".", ":(exclude).prism", ":(exclude)plan"]).map(|_| ())
+}
+
 // ---- the real runner --------------------------------------------------------------------
 
 /// The words of a card's run: what to build, and how a tester looks at it.
@@ -588,11 +610,7 @@ impl Runner for RealRunner {
 
     fn discard(&mut self) -> Result<()> {
         crate::runstate::RunState::clear(&self.ws);
-        if self.ok(&["rev-parse", "--verify", "-q", "HEAD"]) {
-            self.git(&["reset", "-q", "--hard"])?;
-        }
-        self.git(&["clean", "-fdq", "--", ".", ":(exclude).prism", ":(exclude)plan"])
-            .map(|_| ())
+        discard_changes(&self.ws.root)
     }
 
     fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>> {
@@ -738,6 +756,31 @@ mod tests {
     }
 
     #[test]
+    fn discarding_a_red_card_leaves_a_tracked_plan_file_alone() {
+        let d = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let r = d.path();
+        let g = |a: &[&str]| {
+            let o = std::process::Command::new("git").args(a).current_dir(r).output().unwrap();
+            assert!(o.status.success(), "{a:?}");
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.name", "t"]);
+        g(&["config", "user.email", "t@t"]);
+        std::fs::create_dir_all(r.join(".prism/plans")).unwrap();
+        std::fs::write(r.join(".prism/plans/plan.json"), "all waiting").unwrap();
+        std::fs::write(r.join("a.py"), "1").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "x"]);
+        std::fs::write(r.join(".prism/plans/plan.json"), "T00 done, T01 done").unwrap();
+        std::fs::write(r.join("a.py"), "2").unwrap();
+        std::fs::write(r.join("new.py"), "n").unwrap();
+        discard_changes(r).unwrap();
+        assert_eq!(std::fs::read_to_string(r.join(".prism/plans/plan.json")).unwrap(), "T00 done, T01 done");
+        assert_eq!(std::fs::read_to_string(r.join("a.py")).unwrap(), "1");
+        assert!(!r.join("new.py").exists());
+    }
+
+    #[test]
     fn cards_run_one_at_a_time_in_list_order_one_commit_each_then_the_final_check() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
         let mut r = ScriptRunner::default();
@@ -828,6 +871,19 @@ mod tests {
         assert_eq!(p.card("T04").status, Status::NotStarted);
         r.verdicts.clear();
         assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+    }
+
+    #[test]
+    fn done_cards_do_not_run_again_after_a_red_card_is_retried() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
+        let mut r = ScriptRunner::default();
+        r.verdicts.insert("T02".into(), vec![Verdict::Red("no".into())]);
+        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
+        edit(&ws, &id, |p| p.stop_card("T02")).unwrap();
+        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+        let ran = |c: &str| r.log.iter().filter(|l| **l == format!("run {c}")).count();
+        assert_eq!((ran("T00"), ran("T01"), ran("T03")), (1, 1, 1));
+        assert_eq!(ran("T02"), 2);
     }
 
     #[test]

@@ -189,7 +189,7 @@ pub fn hash_matching(root: &Path, patterns: &str) -> BTreeMap<String, String> {
             let path = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                if ![".git", ".prism", "node_modules", "target"].contains(&name.as_str()) {
+                if ![".git", ".prism", "node_modules", "target", "__pycache__"].contains(&name.as_str()) {
                     walk(root, &path, pats, out);
                 }
             } else if let Ok(rel) = path.strip_prefix(root) {
@@ -206,8 +206,35 @@ pub fn hash_matching(root: &Path, patterns: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if !pats.is_empty() {
         walk(root, root, &pats, &mut out);
+        drop_ignored(root, &mut out);
     }
     out
+}
+
+/// Build artefacts are never tests: drop files git ignores (tracked files are never "ignored").
+/// Outside a git repo, or when git is missing, nothing is dropped.
+fn drop_ignored(root: &Path, out: &mut BTreeMap<String, String>) {
+    use std::io::Write;
+    if out.is_empty() {
+        return;
+    }
+    let child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return };
+    let input: String = out.keys().map(|k| format!("{k}\0")).collect();
+    if let Some(mut si) = child.stdin.take() {
+        let _ = si.write_all(input.as_bytes());
+    }
+    let Ok(o) = child.wait_with_output() else { return };
+    for name in String::from_utf8_lossy(&o.stdout).split('\0') {
+        out.remove(name);
+    }
 }
 
 /// The user's trust store folder: `$PRISM_TRUST_DIR`, else `$XDG_DATA_HOME/prism/trust`,
@@ -314,6 +341,23 @@ mod tests {
         }
         let got = hash_matching(tmp.path(), "tests/** **/*.spec");
         assert_eq!(got.keys().collect::<Vec<_>>(), ["tests/a.spec"]);
+    }
+
+    #[test]
+    fn hash_matching_ignores_git_ignored_build_artefacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        let git = |a: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(r).args(a).output().unwrap();
+        };
+        git(&["init", "-q"]);
+        std::fs::write(r.join(".gitignore"), "*.cache\n").unwrap();
+        std::fs::create_dir_all(r.join("tests/__pycache__")).unwrap();
+        for f in ["tests/test_a.py", "tests/x.cache", "tests/__pycache__/t.pyc"] {
+            std::fs::write(r.join(f), "x").unwrap();
+        }
+        let got = hash_matching(r, "tests/**");
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["tests/test_a.py"]);
     }
 
     #[test]
