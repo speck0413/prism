@@ -1070,7 +1070,11 @@ impl App {
         hint: &str,
     ) -> Option<usize> {
         const ROW: f32 = 24.0;
-        let h = labels.len() as f32 * ROW + 8.0;
+        // The height it had last frame (a guess for the first one).
+        let hid = egui::Id::new("plan_type_ahead_h");
+        let h = ctx
+            .data(|d| d.get_temp::<f32>(hid))
+            .unwrap_or(labels.len() as f32 * (ROW + 6.0) + 12.0);
         let screen = ctx.content_rect();
         let below = cursor.bottom() + 2.0 + h <= screen.bottom();
         let (pos, pivot) = if below {
@@ -1085,7 +1089,7 @@ impl App {
             )
         };
         let mut clicked = None;
-        egui::Area::new(egui::Id::new("plan_type_ahead"))
+        let shown = egui::Area::new(egui::Id::new("plan_type_ahead"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .pivot(pivot)
@@ -1111,6 +1115,7 @@ impl App {
                         }
                     });
             });
+        ctx.data_mut(|d| d.insert_temp(hid, shown.response.rect.height()));
         let _ = t;
         clicked
     }
