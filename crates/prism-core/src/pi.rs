@@ -60,6 +60,11 @@ impl PiCli {
             if !out.contains(&name) {
                 out.push(name);
             }
+            // find needs the `fd` program, which a sealed host may lack; `ls` needs nothing, so
+            // listing a folder always works.
+            if name == "find" && !out.contains(&"ls") {
+                out.push("ls");
+            }
         }
         out
     }
