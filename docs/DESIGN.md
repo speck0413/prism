@@ -1010,12 +1010,90 @@ filter needs, so Ubuntu's AppArmor restriction does not stop them (verified on t
 with a warning). macOS: `sandbox-exec -p` with a generated profile (`sandbox::seatbelt_profile`:
 deny file writes, allow the same folders, deny network except loopback). The macOS path is
 **untested**: it was written without a Mac, only the profile text is unit tested, and only macOS CI
-can exercise it. Native Windows has no sandbox: gates run bare, `prism doctor` prints a red
-"WARNING: gates run without a sandbox", the check log starts with the same line and each check
-record carries `sandbox: "none"` and `sandbox_warning`; `fail_if_unavailable`
-refuses to run the check instead. Environment: the gate gets the prism's own environment (the
+can exercise it. Native Windows: Prism's own sandbox (below); where it cannot start, gates run
+bare, `prism doctor` prints a red "WARNING: gates run without a sandbox", the check log starts with
+the same line and each check record carries `sandbox: "none"` and `sandbox_warning`;
+`fail_if_unavailable` refuses to run the check instead. Environment: the gate gets the prism's own environment (the
 same PATH and HOME as the agent's shell) with `TMPDIR` (and `TEMP`/`TMP` on Windows) set to
 `.prism/tmp` as for the agent, and `PRISM_*`, `CLAUDE_*` and `CLAUDECODE` removed.
+
+### The Windows sandbox (Prism's own)
+
+Claude Code has no sandbox on native Windows, and pi has none anywhere, so on Windows Prism brings
+its own. It wraps the pi agent and the prism's own checks (`GateMode::LowIl`, label `lowil`);
+Claude Code itself still runs outside it on Windows for now, and Check setup says so. Linux and
+macOS keep bubblewrap and Seatbelt as above.
+
+How it works (`crates/prism-core/src/sandbox/windows.rs`, `labels.rs`, `launch.rs`):
+
+- **Low integrity level.** The agent runs with a copy of the user's token cut down to what a normal
+  user has (Administrators deny-only, no privileges beyond traversing folders) at **low**
+  integrity. Windows does not let a low-integrity process write anything labelled medium, which is
+  every file and registry key of the user by default. No admin rights, no new account.
+- **Labels.** While a workspace uses the sandbox, the user folder (`%USERPROFILE%`) carries a
+  medium label with no-read-up and no-write-up for everything inside it, so the sandbox can neither
+  read nor write there. On top of it, explicit labels open what the agent needs: the workspace,
+  Prism's cache (`%LOCALAPPDATA%\Prism\cache`), the backend's profile folder and the granted
+  folders are low (read and write); `.prism/` is readable but not writable (its `tmp/` is open);
+  a blind run's tests are shut; toolchain folders inside the user folder are readable: the folders
+  on PATH that lie inside it, `%LOCALAPPDATA%\Programs`, `%APPDATA%\npm`, `~/.rustup` and
+  `[sandbox] read_folders`. Each folder between the user folder and an open one has a label for
+  its children only, so tools can walk through it (they see its list of names, not what is in
+  it). Labels are set with `SetNamedSecurityInfoW` (Windows passes them down the tree itself), at
+  the first sandboxed call; the user folder takes about 30 s the first time (176,000 files on the
+  test VM) and as long to undo. Files are not copied or moved.
+- **Undo.** Every label Prism sets is listed in a marker before it is set: `.prism/sandbox-labels.json`
+  for the workspace's paths, `%LOCALAPPDATA%\Prism\sandbox-labels.json` for the user-wide ones
+  (both unreadable and unwritable to the sandbox). Each call compares what it needs with the marker
+  and takes back what is no longer needed (a revoked grant, a call that crashed). Switching the
+  sandbox off, removing the workspace from Prism, or `prism sandbox --undo` takes the workspace's
+  labels back, and the user-wide ones once no workspace uses them.
+- **Job object.** The launcher, a hidden subcommand of both binaries (`prism __sandbox-run` and
+  `prism-gui __sandbox-run`, so nothing else ships), starts the agent suspended inside a job
+  object with kill-on-close and no breakaway, then waits for it and for Prism. When the launcher
+  is killed (Stop's `taskkill /T`) or Prism ends in any way, the job closes and every process the
+  agent started ends with it.
+- **Temp and caches.** `TMP`, `TEMP` and `TMPDIR` follow the call's own temp folder; npm's cache,
+  `CARGO_HOME`, `PIP_CACHE_DIR` and `XDG_CACHE_HOME` move into Prism's cache, since the user's own
+  are shut. On Windows `allow_write`/`deny_write` are not used; `[sandbox] folders` (the
+  workspace's grants) are.
+- **Grants** (`sandbox::grants`): a folder may be granted for this turn (the next agent call),
+  this session (until Prism closes) or this workspace (`[sandbox] folders` in `prism.toml`). It
+  must exist; a drive root, the user folder, a folder that holds it, or a system folder needs a
+  second confirmation. A removed grant ends at the next call start.
+- **Start failure.** When the sandbox cannot start and `fail_if_unavailable` is set (the
+  default), the call is not run: `start_turn` returns `sandbox::Unavailable` ("The sandbox could
+  not start: why."). `sandbox::allow_bare_once` lets the next call of that workspace run without
+  it ("Run without it this once").
+- **Check setup** shows "Sandbox: on" with a Try the sandbox button (`sandbox::self_test`: a write
+  in the workspace must work; a write to and a read of the Documents folder must be blocked) and
+  lists the readable toolchain folders. `prism sandbox` prints the same and runs the self-test.
+- **pi on Windows**: `npm install -g` makes `pi.cmd`, which cannot carry pi's multi-line
+  arguments, so the prism runs the `node` script the shim names instead.
+
+What it does **not** do, in plain words:
+
+- **Reads outside your user folder are open**: other drives, `C:\Windows`, `Program Files` and any
+  folder outside `%USERPROFILE%` can be read. Other users' folders stay closed by their own
+  permissions.
+- **The network is open**, loopback included.
+- **Low integrity has holes of its own**: `AppData\LocalLow` and the registry key
+  `HKCU\Software\AppDataLow` stay writable, and any other low-integrity program on the computer
+  can write the folders that are open to the sandbox while they are labelled. Workspaces used
+  earlier stay open to the sandbox until removed from Prism or switched off. Programs of your own
+  that run at low integrity (rare) can no longer read your user folder while the sandbox labels are
+  in place.
+- **Brokers**: services that act for a caller (Task Scheduler, COM servers, WMI, the installer
+  service) could do things the sandbox cannot. `schtasks /create` was refused from inside; the
+  others are untested from a desktop logon. Only a separate sandbox account closes these (a later
+  stage, which needs one elevated setup).
+- **Denied writes are not reported** by Windows; the agent sees the error and says so.
+- Two calls in the same workspace at once share one set of labels: a blind run's hidden tests
+  open again when a check of the same workspace starts.
+
+Smoke suite: `crates/prism/tests/winsandbox.rs` (`#[ignore]`, Windows only), run in the VM with
+`scripts/vm-sandbox-smoke.sh`. The design and the Codex code it adapts are credited in
+`crates/prism-core/NOTICE`.
 
 ## Trust boundary
 The agent runs with Edit, Write and Bash in the workspace, so it could rewrite the files that judge
