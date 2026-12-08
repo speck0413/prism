@@ -180,7 +180,7 @@ pub struct Line {
 }
 
 impl Line {
-    /// Settled lines are in the spec as the person's; the rest become "Your call.".
+    /// Settled lines are in the spec as the person's; the rest become "Agent's call.".
     pub fn settled(&self) -> bool {
         matches!(self.state, State::Confirmed | State::Changed)
     }
@@ -992,7 +992,7 @@ fn join_words(w: &[&str]) -> String {
 // ---- the output -------------------------------------------------------------------------
 
 /// What a ticket asks for: the person's own lines, word for word (their wording where they
-/// changed one), so a ticket never carries a paraphrase of what was agreed. "Your call." for a
+/// changed one), so a ticket never carries a paraphrase of what was agreed. "Agent's call." for a
 /// ticket whose every line is still unsettled. A ticket that names no known line keeps the
 /// agent's own text.
 fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
@@ -1002,7 +1002,7 @@ fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
         return t;
     }
     if known.iter().all(|l| !l.settled()) {
-        t.spec = "Your call.".to_string();
+        t.spec = "Agent's call.".to_string();
         return t;
     }
     t.spec = known
@@ -1018,7 +1018,7 @@ fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
 }
 
 /// The spec as a file: the lines by area, the person's wording where they changed it, and
-/// "Your call." where nothing was settled.
+/// "Agent's call." where nothing was settled.
 pub fn spec_markdown(plan: &Plan) -> String {
     let mut s = format!("# Spec\n\n{}\n", plan.idea);
     let mut area: Option<(u32, String)> = None;
@@ -1037,7 +1037,7 @@ pub fn spec_markdown(plan: &Plan) -> String {
         let body = match l.state {
             State::Changed => format!("{} (you changed it to: {})", l.text, l.answer),
             State::Confirmed => l.text.clone(),
-            State::Open | State::YourCall => "Your call.".to_string(),
+            State::Open | State::YourCall => "Agent's call.".to_string(),
         };
         s.push_str(&format!("{}. {}\n", l.id, body));
     }
@@ -1239,13 +1239,13 @@ mod tests {
         p.answer_line(5, State::Confirmed, "");
         let md = spec_markdown(&p);
         assert!(md.contains("5. A tag is `#word`."), "{md}");
-        assert!(md.contains("6. Your call."), "{md}");
+        assert!(md.contains("6. Agent's call."), "{md}");
         let t = Ticket {
             spec: "tags".into(),
             lines: vec![6],
             ..Ticket::default()
         };
-        assert_eq!(ticket_with_calls(&t, &p).spec, "Your call.");
+        assert_eq!(ticket_with_calls(&t, &p).spec, "Agent's call.");
         let t = Ticket {
             spec: "tags".into(),
             lines: vec![5, 6],

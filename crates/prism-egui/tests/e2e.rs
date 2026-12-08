@@ -1324,7 +1324,7 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
     wait_until(&mut h, "earlier", |h| has(h, "Resume a notes app"));
     click(&mut h, "Resume a notes app");
     wait_until(&mut h, "resumed", |h| has(h, "Confirm line 3"));
-    click(&mut h, "Your call line 3");
+    click(&mut h, "Agent's call line 3");
     type_into(&mut h, "Your answer", "done?");
     click(&mut h, "Send");
     wait_until(&mut h, "done card", |h| {
@@ -1337,13 +1337,13 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
         spec.contains("2. A tag is written") || spec.contains("the sidebar says Tags"),
         "{spec}"
     );
-    assert!(spec.contains("3. Your call."), "{spec}");
+    assert!(spec.contains("3. Agent's call."), "{spec}");
     let tickets: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(env.ws_root().join("plan/tickets.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(tickets.as_array().unwrap().len(), 2);
-    assert_eq!(tickets[1]["spec"], "Your call.");
+    assert_eq!(tickets[1]["spec"], "Agent's call.");
     assert_eq!(tickets[0]["spec"], "A tag is written #word.");
     assert!(env.ws_root().join("plan/tickets.md").exists());
     assert!(
@@ -1456,4 +1456,303 @@ fn a_done_without_a_readable_ticket_list_is_asked_for_once_more_and_then_said_pl
     });
     let p = &prism_core::plan::Plan::all(&env.ws())[0];
     assert_eq!(p.messages.len(), 6);
+}
+
+// ---- Plan it with me, rework 2: the answer box ----------------------------------------------
+
+fn start_plan(h: &mut egui_kittest::Harness<'static, prism_egui::App>, wait_for: &str) {
+    click(h, "Plan it with me");
+    wait_until(h, "start box", |h| has(h, "What do you want to build"));
+    type_into(h, "What do you want to build", "a notes app");
+    click(h, "Start planning");
+    let w = wait_for.to_string();
+    wait_until(h, "first message", move |h| has(h, &w));
+}
+
+fn input_text(h: &egui_kittest::Harness<'static, prism_egui::App>) -> String {
+    h.state().plan_input_text()
+}
+
+#[test]
+fn typing_a_number_focuses_that_line_and_tab_takes_suggestions() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_DRAFT);
+    let mut h = open_main(&env);
+    start_plan(&mut h, "Confirm line 1");
+    // An empty box offers the next open number.
+    click(&mut h, "Your answer");
+    h.run_ok();
+    assert!(has(&h, "Next: 1."), "the next open number is offered");
+    h.key_press(egui::Key::Tab);
+    h.run_ok();
+    assert_eq!(input_text(&h), "1. ");
+    // "N." names the item and shows the three suggestions.
+    for _ in 0..3 {
+        h.key_press(egui::Key::Backspace);
+        h.run_ok();
+    }
+    type_into_focused(&mut h, "2.");
+    assert_eq!(input_text(&h), "2.");
+    assert_eq!(h.state().plan_focus(), Some((2, false)));
+    assert!(has(&h, "Answering line 2"), "named beside the box");
+    for c in ["Suggestion Confirm", "Suggestion Agent's call", "Suggestion Manual"] {
+        assert!(has(&h, c), "{c}");
+    }
+    // Tab takes Confirm and starts the next open line.
+    h.key_press(egui::Key::Tab);
+    h.run_ok();
+    assert_eq!(input_text(&h), "2. Confirm\n1. ");
+    assert_eq!(h.state().plan_focus(), Some((1, false)));
+    // Manual leaves "1. " for the person's own words, with no suggestions.
+    click(&mut h, "Suggestion Manual");
+    assert_eq!(input_text(&h), "2. Confirm\n1. ");
+    assert!(!has(&h, "Suggestion Confirm"), "type-ahead hides after Manual");
+    type_into_focused(&mut h, "the sidebar says Tags");
+    assert!(!has(&h, "Suggestion Confirm"));
+    shot(&mut h, "73-plan-answer-box");
+}
+
+#[test]
+fn a_question_is_answered_by_its_plain_number() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    plan_reply(&env, 2, PLAN_Q);
+    let mut h = open_main(&env);
+    start_plan(&mut h, "Q1. Do you want tags?");
+    click(&mut h, "Your answer");
+    type_into_focused(&mut h, "1.");
+    assert_eq!(h.state().plan_focus(), Some((1, false)));
+    assert!(has(&h, "Answering question 1"));
+    click(&mut h, "Suggestion Agent's call");
+    assert_eq!(input_text(&h), "1. Agent's call\n2. ");
+    type_into_focused(&mut h, "yes, search");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    // The answer waits with an Undo; Undo puts it back.
+    assert!(has(&h, "Undo"), "an Undo shows after Enter");
+    assert_eq!(input_text(&h), "");
+    click(&mut h, "Undo");
+    assert_eq!(input_text(&h), "1. Agent's call\n2. yes, search");
+    assert!(!env_has(&h, &env, "prompt.2"), "nothing was sent");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "sent", |h| env_has(h, &env, "prompt.2"));
+    assert_eq!(env.t("prompt.2"), "Q1: your call\nQ2: yes, search");
+}
+
+#[test]
+fn shift_enter_and_ctrl_enter_add_a_line_and_ctrl_z_undoes_a_send() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    let mut h = open_main(&env);
+    start_plan(&mut h, "Q1. Do you want tags?");
+    click(&mut h, "Your answer");
+    type_into_focused(&mut h, "one");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Enter);
+    h.run_ok();
+    type_into_focused(&mut h, "two");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_ok();
+    type_into_focused(&mut h, "three");
+    assert_eq!(input_text(&h), "one\ntwo\nthree");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    assert_eq!(input_text(&h), "");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_ok();
+    assert_eq!(input_text(&h), "one\ntwo\nthree");
+}
+
+// ---- Plan it with me, rework 2: the list of cards ------------------------------------------
+
+const PLAN_DONE_BIG: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Sidebar\\\",\\\"acceptance\\\":\\\"open the sidebar\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":420},{\\\"id\\\":\\\"T03\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
+
+/// A plan with three cards, done, open on the Cards list.
+fn finished_plan(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
+    plan_reply(env, 1, PLAN_DRAFT);
+    plan_reply(env, 2, PLAN_DONE_BIG);
+    let mut h = open_main(env);
+    start_plan(&mut h, "Confirm line 1");
+    click(&mut h, "Confirm all open lines");
+    click(&mut h, "Send");
+    wait_until(&mut h, "done", |h| has(h, "Card T01 Tags"));
+    h
+}
+
+fn plan_of(env: &Env) -> prism_core::plan::Plan {
+    prism_core::plan::Plan::all(&env.ws()).remove(0)
+}
+
+fn card_ids(env: &Env) -> Vec<String> {
+    plan_of(env).tickets.iter().map(|t| t.id.clone()).collect()
+}
+
+#[test]
+fn a_finished_plan_lists_areas_and_cards_that_not_started_cards_can_edit_and_comment() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    shot(&mut h, "74-plan-cards");
+    assert!(has(&h, "Area Tags"));
+    assert!(has(&h, "Drag T01"), "a card not started has a grip");
+    // Comment: queued, with a badge, until a run reads it.
+    click_secondary(&mut h, "Card T01 Tags");
+    assert!(has(&h, "Edit") && has(&h, "Do next") && has(&h, "Hold") && has(&h, "Drop"));
+    assert!(!has(&h, "Show evidence") && !has(&h, "Reopen") && !has(&h, "Stop"));
+    click(&mut h, "Comment");
+    type_into(&mut h, "Your comment", "also show a count");
+    click(&mut h, "Leave comment");
+    wait_until(&mut h, "badge", |h| has(h, "1 comment waiting"));
+    assert_eq!(plan_of(&env).queued("T01"), 1);
+    // Edit changes the card and the ticket file.
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Edit");
+    click(&mut h, "Title");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_ok();
+    type_into_focused(&mut h, "Tags in notes");
+    click(&mut h, "Save changes");
+    wait_until(&mut h, "renamed", |h| has(h, "Card T01 Tags in notes"));
+    let f = std::fs::read_to_string(env.ws_root().join("plan/tickets.json")).unwrap();
+    assert!(f.contains("Tags in notes"), "{f}");
+}
+
+#[test]
+fn cards_move_hold_drop_and_split_only_big_ones() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    assert_eq!(card_ids(&env), ["T01", "T02", "T03"]);
+    // T01 and T02 are in area 1? Lines 1, 2, 3 are all in "Tags": one area.
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Move down");
+    assert_eq!(card_ids(&env), ["T02", "T01", "T03"]);
+    click_secondary(&mut h, "Card T03 Filter");
+    click(&mut h, "Do next");
+    assert_eq!(card_ids(&env), ["T03", "T02", "T01"]);
+    assert!(has(&h, "Next"));
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Hold");
+    wait_until(&mut h, "held", |h| has(h, "On hold"));
+    let f = std::fs::read_to_string(env.ws_root().join("plan/tickets.json")).unwrap();
+    assert!(!f.contains("\"T01\""), "a held card is not in the build list");
+    click_secondary(&mut h, "Card T03 Filter");
+    // A small card cannot be split; the reason is on screen.
+    assert!(has(&h, "Split"));
+    assert!(h.query_by_label_contains("over about 300").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click_secondary(&mut h, "Card T02 Sidebar");
+    assert!(h.query_by_label_contains("over about 300").is_none(), "T02 is big enough");
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click_secondary(&mut h, "Card T03 Filter");
+    click(&mut h, "Drop");
+    wait_until(&mut h, "dropped", |h| has(h, "Dropped"));
+    assert!(plan_of(&env).card("T03").dropped);
+}
+
+#[test]
+fn a_done_card_shows_evidence_disabled_reopens_and_archives() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Mark done (I did it myself)");
+    wait_until(&mut h, "done chip", |h| has(h, "Done"));
+    click_secondary(&mut h, "Card T01 Tags");
+    assert!(has(&h, "Show evidence") && has(&h, "Reopen") && has(&h, "Archive"));
+    assert!(!has(&h, "Edit") || h.query_by_label_contains("has started").is_some());
+    assert!(h.query_by_label_contains("Nothing has built this card yet").is_some());
+    click(&mut h, "Reopen");
+    type_into(&mut h, "What is wrong", "tags have no colour");
+    click(&mut h, "Reopen as a fix");
+    wait_until(&mut h, "fix", |h| has(h, "Card T01 Fix: Tags"));
+    assert_eq!(plan_of(&env).card("T01").fix_of, "tags have no colour");
+    // Done, then archive: it leaves the list and Show archived brings it back.
+    click_secondary(&mut h, "Card T01 Fix: Tags");
+    click(&mut h, "Mark done (I did it myself)");
+    click_secondary(&mut h, "Card T01 Fix: Tags");
+    click(&mut h, "Archive");
+    wait_until(&mut h, "archived", |h| !has(h, "Card T01 Fix: Tags"));
+    click(&mut h, "Show archived");
+    wait_until(&mut h, "shown", |h| has(h, "Card T01 Fix: Tags"));
+}
+
+#[test]
+fn a_card_in_progress_offers_stop_disabled_and_no_edit() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    // Prism has no run for these tickets: put a card in progress as a run would.
+    let mut p = plan_of(&env);
+    p.cards.entry("T01".into()).or_default().status = prism_core::cards::Status::InProgress;
+    p.save(&env.ws()).unwrap();
+    click(&mut h, "Save and leave");
+    wait_until(&mut h, "earlier", |h| has(h, "Resume a notes app"));
+    click(&mut h, "Resume a notes app");
+    wait_until(&mut h, "cards", |h| has(h, "Card T01 Tags"));
+    assert!(!has(&h, "Drag T01"), "a started card has no grip");
+    assert!(has(&h, "Drag T02"));
+    click_secondary(&mut h, "Card T01 Tags");
+    assert!(has(&h, "Stop"));
+    assert!(h.query_by_label_contains("Nothing is running").is_some());
+    assert!(!has(&h, "Do next") && !has(&h, "Hold"));
+    assert!(h.query_by_label_contains("has started").is_some());
+}
+
+#[test]
+fn ask_why_and_add_card_use_the_agent_and_change_nothing_until_agreed() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    plan_reply(&env, 3, "Because line 1 asks for tags.");
+    plan_reply(&env, 4, "I would add one card.\\n```json\\n[{\\\"id\\\":\\\"\\\",\\\"title\\\":\\\"Rename tag\\\",\\\"acceptance\\\":\\\"rename a tag\\\",\\\"spec\\\":\\\"renames\\\",\\\"lines\\\":[1],\\\"est_lines\\\":20}]\\n```");
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Ask why");
+    click(&mut h, "Ask");
+    wait_until(&mut h, "answer", |h| h.query_by_label_contains("Because line 1").is_some());
+    assert_eq!(card_ids(&env).len(), 3);
+    click(&mut h, "Close");
+    wait_until(&mut h, "closed", |h| !has(h, "Ask again"));
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Add card here");
+    type_into(&mut h, "What should be added", "renaming a tag");
+    click(&mut h, "Propose a card");
+    wait_until(&mut h, "proposal", |h| h.query_by_label_contains("New card: Rename tag").is_some());
+    assert_eq!(card_ids(&env).len(), 3, "nothing is added until the person agrees");
+    click(&mut h, "Add the card");
+    wait_until(&mut h, "added", |h| has(h, "Card T04 Rename tag"));
+    assert_eq!(card_ids(&env), ["T01", "T02", "T03", "T04"]);
+    assert!(env.t("prompt.3").contains("Why is this card here?"));
+}
+
+#[test]
+fn dragging_the_grip_moves_a_card_not_started() {
+    let env = Env::new();
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    let from = h.get_by_label("Drag T01").rect().center();
+    let to = h.get_by_label("Card T03 Filter").rect();
+    let to = egui::pos2(to.center().x, to.max.y - 4.0);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.run_ok();
+    h.event(button(from, true));
+    h.run_ok();
+    // A human drags in small steps.
+    for i in 1..=10 {
+        let f = i as f32 / 10.0;
+        h.event(egui::Event::PointerMoved(from + (to - from) * f));
+        h.run_ok();
+    }
+    shot(&mut h, "75-plan-drag");
+    h.event(button(to, false));
+    h.run_ok();
+    wait_until(&mut h, "moved", |_| card_ids(&env) == ["T02", "T03", "T01"]);
+    // A card that is done has no grip and cannot be dragged.
+    click_secondary(&mut h, "Card T02 Sidebar");
+    click(&mut h, "Mark done (I did it myself)");
+    wait_until(&mut h, "done", |h| !has(h, "Drag T02"));
 }

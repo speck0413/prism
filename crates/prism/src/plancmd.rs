@@ -12,7 +12,7 @@ fn chip(l: &plan::Line) -> &'static str {
         (State::Open, false) => "",
         (State::Confirmed, _) => "  [confirmed]",
         (State::Changed, _) => "  [changed]",
-        (State::YourCall, _) => "  [your call]",
+        (State::YourCall, _) => "  [agent's call]",
     }
 }
 

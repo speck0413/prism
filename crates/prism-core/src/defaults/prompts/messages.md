@@ -148,7 +148,7 @@ card_started: This card has started, so it cannot be edited. Leave a comment ins
 plan_budget: (Prism's count: the spec has {{n}} numbered lines so far. A new app's spec stays under about 190 lines, so write new lines only where they are needed.)
 plan_empty: The model sent back nothing. Send your message again.
 plan_no_task_list: Prism has no task list yet, so the tickets are saved as files in the plan folder.
-plan_cli_help: Answer lines by number (4: ok, 7: your wording, 9: your call), or type text. `all` confirms the open lines. A blank line sends; /leave saves and quits.
+plan_cli_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call), or type text. `all` confirms the open lines. A blank line sends; /leave saves and quits.
 plan_cli_saved: Saved. Resume with: prism plan --resume {{id}}
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The

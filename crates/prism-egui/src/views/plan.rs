@@ -1,6 +1,6 @@
 //! Plan it with me: an interview that starts from one line and ends in a spec and a ticket list.
 //! The agent's messages are read by the small format in `prism_core::plan`; a message without it
-//! shows as plain text. Each numbered line has Confirm, Change and Your call; a line the agent
+//! shows as plain text. Each numbered line has Confirm, Change and Agent's call; a line the agent
 //! assumed has its own chip until it is settled.
 
 use crate::app::{theme_frame, App, Bus, Msg};
@@ -9,6 +9,10 @@ use crate::widgets::*;
 use egui::{Align, Layout, RichText, Ui};
 use prism_core::plan::{self, Block, Plan, State};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+/// How long a sent answer waits, with Undo, before it goes to the agent.
+pub(crate) const UNDO_SECS: f32 = 4.0;
 
 #[derive(Default)]
 pub struct PlanState {
@@ -29,9 +33,23 @@ pub struct PlanState {
     /// Areas shown open in the list of all lines.
     open_areas: HashSet<u32>,
     pub(crate) gen: u64,
+    pub(crate) cards: super::cards::CardsState,
+    /// The number the person is answering now, and whether it is a question (typed with the Q,
+    /// or the agent's message holds questions only).
+    pub(crate) focus_item: Option<(u32, bool)>,
+    scroll_focus: bool,
+    /// The sent answer, until its Undo time has passed.
+    pending: Option<(String, Instant)>,
+    /// Which suggestion Tab takes.
+    sugg: usize,
+    /// The number of a line the person chose Manual for: no suggestions until they type.
+    manual_for: Option<u32>,
+    /// Put the caret at the end of the box next frame.
+    caret_end: bool,
 }
 
 pub(crate) enum PlanMsg {
+    Card(Result<(prism_core::cards::Proposal, f64), String>),
     Partial(String),
     Done(Result<Box<Plan>, String>),
 }
@@ -52,10 +70,17 @@ impl App {
     }
 
     pub(crate) fn on_plan_msg(&mut self, gen: u64, m: PlanMsg) {
+        if let PlanMsg::Card(r) = m {
+            if gen == self.plan.gen {
+                self.on_card_answer(r);
+            }
+            return;
+        }
         if gen != self.plan.gen {
             return;
         }
         match m {
+            PlanMsg::Card(_) => {}
             PlanMsg::Partial(s) => self.plan.partial.push_str(&s),
             PlanMsg::Done(r) => {
                 self.plan.busy_since = None;
@@ -129,19 +154,41 @@ impl App {
         self.plan_send(p, idea);
     }
 
+    /// Enter: the answer waits for its Undo time, then goes.
     fn plan_submit(&mut self) {
-        let Some(mut p) = self.plan.plan.clone() else {
+        let Some(p) = self.plan.plan.as_ref() else {
             return;
         };
-        if self.plan.is_busy() {
+        if self.plan.is_busy() || self.plan.pending.is_some() {
             return;
         }
         let typed = std::mem::take(&mut self.plan.input);
         if typed.trim().is_empty() && !p.has_unsent() {
             return;
         }
+        self.plan.pending = Some((typed, Instant::now()));
+        self.plan.manual_for = None;
+    }
+
+    /// The Undo time has passed: send what was typed.
+    fn plan_send_pending(&mut self) {
+        let Some((typed, _)) = self.plan.pending.take() else {
+            return;
+        };
+        let Some(mut p) = self.plan.plan.clone() else {
+            return;
+        };
         let message = p.compose(&typed);
         self.plan_send(p, message);
+    }
+
+    /// Undo: the text is back in the box, nothing was sent.
+    fn plan_undo(&mut self) {
+        if let Some((typed, _)) = self.plan.pending.take() {
+            self.plan.input = typed;
+            self.plan.focus = true;
+            self.plan.caret_end = true;
+        }
     }
 
     pub(crate) fn plan_view(&mut self, ui: &mut Ui) {
@@ -165,12 +212,25 @@ impl App {
             return;
         }
         self.plan_header(ui, &t);
-        egui::Panel::right("plan_lines")
-            .resizable(false)
-            .exact_size(340.0)
-            .show(ui, |ui| self.plan_all_lines(ui, &t));
+        let finished = self.plan.plan.as_ref().is_some_and(|p| p.finished.is_some());
+        if finished {
+            ui.add_space(2.0);
+            if !self.plan.cards.conversation {
+                egui::CentralPanel::default().show(ui, |ui| self.plan_cards_view(ui, &t));
+                return;
+            }
+        }
+        if !finished {
+            egui::Panel::right("plan_lines")
+                .resizable(false)
+                .exact_size(340.0)
+                .show(ui, |ui| self.plan_all_lines(ui, &t));
+        }
         egui::Panel::bottom("plan_input").show(ui, |ui| self.plan_input(ui, &t));
         egui::CentralPanel::default().show(ui, |ui| {
+            if finished {
+                self.plan_tabs_only(ui);
+            }
             egui::ScrollArea::vertical()
                 .id_salt("plan_messages")
                 .stick_to_bottom(true)
@@ -313,6 +373,9 @@ impl App {
         };
         let last_agent = p.messages.iter().rposition(|m| m.agent);
         let mut action: Option<(u32, State, String)> = None;
+        // The item being answered, as the chat above shows it.
+        let focus = self.plan.focus_item.map(|(n, q)| (n, q || p.phase() == plan::Phase::Questions));
+        let mut scrolled = false;
         for (i, m) in p.messages.iter().enumerate() {
             if !m.agent {
                 ui.add_space(4.0);
@@ -345,15 +408,54 @@ impl App {
                     }
                     Block::Line { id, .. } => {
                         if let Some(l) = p.lines.get(&id) {
-                            if let Some(a) = self.line_row(ui, t, l, live) {
+                            let on = Some(i) == last_agent
+                                && matches!(focus, Some((n, false)) if n == id);
+                            let (a, rect) = self.line_row(ui, t, l, live, on);
+                            if on && self.plan.scroll_focus && !scrolled {
+                                ui.scroll_to_rect(rect, Some(Align::Center));
+                                scrolled = true;
+                            }
+                            if let Some(a) = a {
                                 action = Some(a);
                             }
                         }
                     }
                     Block::Prose(s) => {
-                        ui.add(
-                            egui::Label::new(RichText::new(s).text_style(theme::dense())).wrap(),
-                        );
+                        let f = if Some(i) == last_agent {
+                            focus.filter(|(_, q)| *q).map(|(n, _)| n)
+                        } else {
+                            None
+                        };
+                        for l in s.lines() {
+                            let hit = f.is_some()
+                                && plan::questions_in(l).first().map(|q| q.n) == f;
+                            if hit {
+                                let r = egui::Frame::new()
+                                    .fill(t.action_selected)
+                                    .stroke(egui::Stroke::new(1.0, t.primary))
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(l).text_style(theme::dense()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    })
+                                    .response;
+                                if self.plan.scroll_focus && !scrolled {
+                                    ui.scroll_to_rect(r.rect, Some(Align::Center));
+                                    scrolled = true;
+                                }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(RichText::new(l).text_style(theme::dense()))
+                                        .wrap(),
+                                );
+                            }
+                        }
                     }
                     Block::Done { reason, tickets } => {
                         ui.label(RichText::new("DONE").text_style(theme::label()));
@@ -378,6 +480,9 @@ impl App {
                 .wrap(),
             );
         }
+        if scrolled {
+            self.plan.scroll_focus = false;
+        }
         if let Some((id, state, text)) = action {
             if let Some(p) = &mut self.plan.plan {
                 p.answer_line(id, state, &text);
@@ -394,7 +499,8 @@ impl App {
         t: &Tokens,
         l: &plan::Line,
         controls: bool,
-    ) -> Option<(u32, State, String)> {
+        focused: bool,
+    ) -> (Option<(u32, State, String)>, egui::Rect) {
         let mut out = None;
         let busy = self.plan.is_busy();
         let tint = match (l.state, l.assumed) {
@@ -403,6 +509,11 @@ impl App {
             _ => None,
         };
         let frame = match tint {
+            _ if focused => egui::Frame::new()
+                .fill(t.action_selected)
+                .stroke(egui::Stroke::new(2.0, t.primary))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(8, 4)),
             Some(c) => egui::Frame::new()
                 .fill(c.bg)
                 .stroke(egui::Stroke::new(1.0, c.border))
@@ -413,7 +524,7 @@ impl App {
                 .corner_radius(4)
                 .inner_margin(egui::Margin::symmetric(8, 4)),
         };
-        frame.show(ui, |ui| {
+        let shown = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("{}.", l.id)).monospace().strong());
@@ -426,7 +537,7 @@ impl App {
                     (State::Changed, _) => {
                         chip_icon(ui, Some(crate::icons::Icon::Edit), "changed", &t.ok)
                     }
-                    (State::YourCall, _) => chip_icon(ui, None, "your call", &t.waiting),
+                    (State::YourCall, _) => chip_icon(ui, None, "agent's call", &t.waiting),
                     _ => {}
                 }
             });
@@ -445,8 +556,8 @@ impl App {
                         self.plan.changing = Some((l.id, l.answer.clone()));
                         self.plan.focus_change = true;
                     }
-                    let c = button_compact(ui, "Your call", on);
-                    if named(c, &format!("Your call line {}", l.id)).clicked() {
+                    let c = button_compact(ui, "Agent's call", on);
+                    if named(c, &format!("Agent's call line {}", l.id)).clicked() {
                         out = Some((l.id, State::YourCall, String::new()));
                     }
                 });
@@ -488,7 +599,7 @@ impl App {
                 }
             }
         });
-        out
+        (out, shown.response.rect)
     }
 
     /// Every line so far, by area, each area collapsible.
@@ -537,7 +648,7 @@ impl App {
                                     (State::Open, false) => "open",
                                     (State::Confirmed, _) => "confirmed",
                                     (State::Changed, _) => "changed",
-                                    (State::YourCall, _) => "your call",
+                                    (State::YourCall, _) => "agent's call",
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -568,6 +679,37 @@ impl App {
         if done {
             return;
         }
+        let ctx = ui.ctx().clone();
+        let waiting = self.plan.pending.is_some();
+        // Undo: the answer waits a few seconds before it goes.
+        if let Some((text, at)) = self.plan.pending.clone() {
+            let left = UNDO_SECS - at.elapsed().as_secs_f32();
+            let mut undo = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                chip_icon(
+                    ui,
+                    Some(crate::icons::Icon::Running),
+                    &format!("Sending in {} s", left.ceil().max(0.0) as u32),
+                    &t.running,
+                );
+                undo |= button_compact(ui, "Undo", true).clicked();
+                ui.label(
+                    RichText::new("Undo puts your text back in the box (or press Ctrl+Z).")
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
+            });
+            if undo {
+                self.plan_undo();
+            } else if left <= 0.0 {
+                self.plan_send_pending();
+                return;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                let _ = text;
+            }
+        }
         let open = self.plan.plan.as_ref().is_some_and(|p| {
             p.last_message_lines()
                 .iter()
@@ -575,7 +717,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if open && button_compact(ui, "Confirm all open lines", !busy).clicked() {
+            if open && button_compact(ui, "Confirm all open lines", !busy && !waiting).clicked() {
                 if let Some(p) = &mut self.plan.plan {
                     p.confirm_open_in_last();
                 }
@@ -598,8 +740,181 @@ impl App {
             }
         });
         let id = ui.id().with("plan_input_field");
-        let ctx = ui.ctx().clone();
-        let focused = ctx.memory(|m| m.has_focus(id));
+        let focused = ctx.memory(|m| m.has_focus(id)) && !busy && !waiting;
+        // What the box says now: the number being answered, and what Tab would take.
+        let (items, phase) = self
+            .plan
+            .plan
+            .as_ref()
+            .map_or((Vec::new(), plan::Phase::Questions), |p| (p.items(), p.phase()));
+        let line_open = |n: u32| {
+            self.plan
+                .plan
+                .as_ref()
+                .and_then(|p| p.lines.get(&n))
+                .is_none_or(|l| l.state == State::Open)
+        };
+        let typed: HashSet<u32> = self
+            .plan
+            .input
+            .lines()
+            .filter_map(|l| plan::typed_item(l).filter(|(_, q, _)| !*q).map(|(n, _, _)| n))
+            .collect();
+        let next_open = |extra: Option<u32>| {
+            items
+                .iter()
+                .find(|i| {
+                    !typed.contains(&i.n)
+                        && Some(i.n) != extra
+                        && (!i.line || line_open(i.n))
+                })
+                .map(|i| i.n)
+        };
+        let cur: String = self.plan.input.rsplit('\n').next().unwrap_or("").to_string();
+        let cur_item = plan::typed_item(&cur);
+        if let Some((n, q, _)) = cur_item {
+            let now = Some((n, q));
+            if self.plan.focus_item != now {
+                self.plan.focus_item = now;
+                self.plan.scroll_focus = true;
+            }
+        }
+        if self.plan.manual_for.is_some() && cur_item.map(|(n, _, _)| n) != self.plan.manual_for {
+            self.plan.manual_for = None;
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Sugg {
+            Next(u32),
+            Respond,
+        }
+        let sugg = if busy || waiting {
+            None
+        } else if cur.trim().is_empty() {
+            next_open(None).map(Sugg::Next)
+        } else if matches!(cur_item, Some((n, _, "")) if self.plan.manual_for != Some(n)) {
+            Some(Sugg::Respond)
+        } else {
+            None
+        };
+        const CHOICES: [&str; 3] = ["Confirm", "Agent's call", "Manual"];
+        if !matches!(sugg, Some(Sugg::Respond)) {
+            self.plan.sugg = 0;
+        }
+        // The item being answered, named beside the box.
+        if let Some((n, q)) = self.plan.focus_item {
+            let question = q || phase == plan::Phase::Questions;
+            let found = items.iter().find(|i| i.n == n && i.line != question);
+            ui.horizontal(|ui| match found {
+                Some(i) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Answering {} {n}",
+                            if question { "question" } else { "line" }
+                        ))
+                        .text_style(theme::label())
+                        .color(t.accent_fg),
+                    );
+                    ui.label(
+                        RichText::new(short(&i.text, 90))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new(format!(
+                            "There is no {} {n} in the last message",
+                            if question { "question" } else { "line" }
+                        ))
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                    );
+                }
+            });
+        }
+        // Suggestions: the chips, then the keys that take them.
+        let mut take: Option<usize> = None;
+        match sugg {
+            Some(Sugg::Next(n)) => {
+                ui.horizontal(|ui| {
+                    if button_compact(ui, &format!("Next: {n}."), true).clicked() {
+                        take = Some(0);
+                    }
+                    ui.label(
+                        RichText::new("Press Tab to start with it")
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                });
+            }
+            Some(Sugg::Respond) => {
+                ui.horizontal(|ui| {
+                    for (i, c) in CHOICES.iter().enumerate() {
+                        let b = if i == self.plan.sugg {
+                            primary_compact(ui, c, true)
+                        } else {
+                            button_compact(ui, c, true)
+                        };
+                        if named(b, &format!("Suggestion {c}")).clicked() {
+                            take = Some(i);
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Press Tab to take the marked one; Up and Down choose")
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                });
+            }
+            None => {}
+        }
+        if focused {
+            // The box keeps Tab (lock_focus) so a suggestion can take it; with nothing to take,
+            // Tab moves on as everywhere else.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                if sugg.is_some() {
+                    take = Some(if sugg == Some(Sugg::Respond) { self.plan.sugg } else { 0 });
+                } else {
+                    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+                }
+            }
+            if sugg == Some(Sugg::Respond) {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    self.plan.sugg = (self.plan.sugg + 1) % 3;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    self.plan.sugg = (self.plan.sugg + 2) % 3;
+                }
+            }
+        }
+        if let (Some(k), Some(sg)) = (take, sugg) {
+            let head = &self.plan.input[..self.plan.input.len() - cur.len()];
+            match sg {
+                Sugg::Next(n) => {
+                    self.plan.input = format!("{head}{n}. ");
+                }
+                Sugg::Respond => {
+                    let n = cur_item.map_or(0, |(n, _, _)| n);
+                    let q = cur_item.is_some_and(|(_, q, _)| q);
+                    let prefix = if q { format!("Q{n}") } else { n.to_string() };
+                    match k {
+                        2 => {
+                            self.plan.input = format!("{head}{prefix}. ");
+                            self.plan.manual_for = Some(n);
+                        }
+                        _ => {
+                            let mut line = format!("{head}{prefix}. {}", CHOICES[k]);
+                            if let Some(m) = next_open(Some(n)) {
+                                line.push_str(&format!("\n{m}. "));
+                            }
+                            self.plan.input = line;
+                        }
+                    }
+                }
+            }
+            self.plan.caret_end = true;
+            self.plan.focus = true;
+        }
         let mut send = false;
         if focused {
             let plain_enter = ctx.input(|i| {
@@ -613,34 +928,88 @@ impl App {
             {
                 send = true;
             }
+            // Ctrl+Enter is a new line, like Shift+Enter.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                let at = egui::TextEdit::load_state(&ctx, id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map_or(self.plan.input.chars().count(), |r| r.primary.index.into());
+                let byte = self
+                    .plan
+                    .input
+                    .char_indices()
+                    .nth(at)
+                    .map_or(self.plan.input.len(), |(b, _)| b);
+                self.plan.input.insert(byte, '\n');
+                if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(at + 1),
+                    )));
+                    st.store(&ctx, id);
+                }
+            }
         }
-        let rows = self.plan.input.lines().count().clamp(2, 8);
-        let r = ui.add_sized(
-            [ui.available_width(), rows as f32 * 18.0 + 16.0],
-            egui::TextEdit::multiline(&mut self.plan.input)
-                .id(id)
-                .interactive(!busy)
-                .hint_text(
-                    "Type your answer. To answer a line, start with its number: 4: your wording",
-                )
-                .font(theme::input())
-                .margin(egui::Margin::same(8))
-                .desired_rows(2)
-                .return_key(Some(egui::KeyboardShortcut::new(
-                    egui::Modifiers::SHIFT,
-                    egui::Key::Enter,
-                ))),
-        );
-        accessible_name(&ctx, &r, "Your answer");
-        if self.plan.focus && !busy {
-            r.request_focus();
+        // The box has a most height; longer text scrolls inside it.
+        let mut shown = match &self.plan.pending {
+            Some((t, _)) => t.clone(),
+            None => String::new(),
+        };
+        let editing = self.plan.pending.is_none();
+        let r = egui::ScrollArea::vertical()
+            .id_salt("plan_input_scroll")
+            .max_height(112.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let text: &mut String = if editing {
+                    &mut self.plan.input
+                } else {
+                    &mut shown
+                };
+                egui::TextEdit::multiline(text)
+                    .id(id)
+                    .interactive(!busy && editing)
+                    .hint_text(
+                        "Type your answer. To answer one, start with its number: 4. your wording",
+                    )
+                    .font(theme::input())
+                    .margin(egui::Margin::same(8))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .lock_focus(true)
+                    .return_key(Some(egui::KeyboardShortcut::new(
+                        egui::Modifiers::SHIFT,
+                        egui::Key::Enter,
+                    )))
+                    .show(ui)
+            })
+            .inner;
+        accessible_name(&ctx, &r.response, "Your answer");
+        if r.response.changed() {
+            // The suggestions and the focus read the new text next frame.
+            ctx.request_repaint();
+        }
+        if std::mem::take(&mut self.plan.caret_end) {
+            let mut st = r.state.clone();
+            let n = self.plan.input.chars().count();
+            st.cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(n))));
+            st.store(&ctx, id);
+        }
+        if self.plan.focus && !busy && editing {
+            r.response.request_focus();
             self.plan.focus = false;
         }
         ui.horizontal(|ui| {
-            let can = !busy && (!self.plan.input.trim().is_empty() || unsent);
+            let can = !busy && editing && (!self.plan.input.trim().is_empty() || unsent);
             if primary_button_enabled(ui, "Send", can).clicked() {
                 send = true;
             }
+            ui.label(
+                RichText::new(
+                    "Enter sends. Shift+Enter or Ctrl+Enter adds a line. Tab takes a suggestion.",
+                )
+                .text_style(theme::dense())
+                .color(t.text_secondary),
+            );
         });
         if send && !busy {
             self.plan_submit();

@@ -1,3 +1,4 @@
+pub mod cards;
 pub mod chat;
 pub mod connect;
 pub mod context;

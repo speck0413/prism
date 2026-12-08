@@ -1,0 +1,915 @@
+//! The finished plan as a list: areas, and under each area its cards (the tickets), coloured by
+//! where they are (grey not started, yellow in progress, red needs you, green done). Areas
+//! expand; done cards can be archived; cards not started can be dragged by their grip; every
+//! card has a right-click menu (and a "…") with the actions its state allows.
+//!
+//! Prism has no build run for these tickets yet. Stop, Show evidence and the reading of comments
+//! at a break need one: they show, disabled, with the reason in plain words.
+
+use crate::app::{Bus, Msg};
+use crate::icons::{self, Icon};
+use crate::theme::{self, StatusColors, Tokens};
+use crate::views::plan::PlanMsg;
+use crate::widgets::*;
+use crate::app::App;
+use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
+use prism_core::cards::{area_target, Aside, Proposal, Status, SPLIT_OVER};
+use std::collections::{HashMap, HashSet};
+
+/// A thing the person is doing to a card or area in a dialog.
+pub(crate) enum Dlg {
+    Edit {
+        id: String,
+        title: String,
+        acceptance: String,
+        spec: String,
+    },
+    Comment {
+        target: String,
+        label: String,
+        text: String,
+    },
+    Reopen {
+        id: String,
+        text: String,
+    },
+    Why {
+        card: Option<String>,
+        area: u32,
+        label: String,
+        text: String,
+        answer: Option<Result<Proposal, String>>,
+        busy: bool,
+    },
+    Add {
+        area: u32,
+        label: String,
+        text: String,
+        proposal: Option<Result<Proposal, String>>,
+        busy: bool,
+    },
+    Split {
+        id: String,
+        proposal: Option<Result<Proposal, String>>,
+        busy: bool,
+    },
+}
+
+#[derive(Default)]
+pub struct CardsState {
+    /// The conversation shows instead of the cards.
+    pub(crate) conversation: bool,
+    pub(crate) show_archived: bool,
+    /// Areas the person opened or closed; the rest open unless every card in them is done.
+    area_open: HashMap<u32, bool>,
+    open_card: HashSet<String>,
+    pub(crate) dlg: Option<Dlg>,
+    drag: Option<String>,
+    /// Last frame's places of areas and cards, for dropping a dragged card.
+    rects: Vec<Slot>,
+    /// A plain sentence about what the last action did.
+    pub(crate) notice: Option<String>,
+}
+
+#[derive(Clone)]
+struct Slot {
+    /// A card id, or empty for an area header.
+    card: String,
+    area: u32,
+    rect: Rect,
+}
+
+enum Act {
+    Dialog(Dlg),
+    DoNext(String),
+    Move(String, i32),
+    Hold(String, bool),
+    Drop(String),
+    MarkDone(String),
+    Archive(String, bool),
+    ArchiveArea(u32),
+    DragTo(String, u32, Option<String>),
+    ToggleCard(String),
+    ToggleArea(u32, bool),
+}
+
+fn grey(t: &Tokens) -> StatusColors {
+    t.waiting
+}
+
+fn colours(t: &Tokens, s: Status) -> StatusColors {
+    match s {
+        Status::NotStarted => grey(t),
+        Status::InProgress => t.running,
+        Status::NeedsAttention => t.needs_you,
+        Status::Done => t.ok,
+    }
+}
+
+fn icon_of(s: Status) -> Icon {
+    match s {
+        Status::NotStarted => Icon::Idle,
+        Status::InProgress => Icon::PlayArrow,
+        Status::NeedsAttention => Icon::Flag,
+        Status::Done => Icon::CheckCircle,
+    }
+}
+
+/// The reason Show evidence, Stop and the rolling in of comments are off.
+const NO_RUN: &str = "Nothing has built this card yet, so there is no result to show.";
+const NO_STOP: &str = "Nothing is running on this card.";
+
+impl App {
+    /// The switch between the cards and the conversation.
+    pub(crate) fn plan_tabs_only(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| self.plan_tabs(ui));
+    }
+
+    fn plan_tabs(&mut self, ui: &mut Ui) {
+        let opts = vec![
+            ("Cards".to_string(), "Show the cards".to_string()),
+            (
+                "Conversation".to_string(),
+                "Show the conversation".to_string(),
+            ),
+        ];
+        let sel = usize::from(self.plan.cards.conversation);
+        if let Some(i) = segmented(ui, &opts, sel) {
+            self.plan.cards.conversation = i == 1;
+        }
+    }
+
+    /// The list view: a switch between the cards and the conversation, then the areas.
+    pub(crate) fn plan_cards_view(&mut self, ui: &mut Ui, t: &Tokens) {
+        ui.horizontal(|ui| {
+            self.plan_tabs(ui);
+            if !self.plan.cards.conversation {
+                let archived = self.plan.cards.show_archived;
+                let has_archived = self
+                    .plan
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| p.cards.values().any(|c| c.archived));
+                if has_archived || archived {
+                    let label = if archived {
+                        "Hide archived"
+                    } else {
+                        "Show archived"
+                    };
+                    if button_compact(ui, label, true).clicked() {
+                        self.plan.cards.show_archived = !archived;
+                    }
+                }
+            }
+            if let Some(n) = &self.plan.cards.notice {
+                ui.label(
+                    RichText::new(n)
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
+            }
+        });
+        ui.add_space(4.0);
+        self.cards_dialog(ui.ctx());
+        let Some(p) = self.plan.plan.clone() else {
+            return;
+        };
+        let archived = self.plan.cards.show_archived;
+        let areas = p.areas_with_cards(archived);
+        let mut acts: Vec<Act> = Vec::new();
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut dropped: Option<(String, Pos2)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("plan_cards")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if areas.is_empty() {
+                    help(ui, "No cards. Everything is archived, or the plan has no tickets.");
+                }
+                for a in &areas {
+                    let done = a
+                        .cards
+                        .iter()
+                        .filter(|c| p.card(c).status == Status::Done)
+                        .count();
+                    let all_done = p.area_done(a.n);
+                    let open = self
+                        .plan
+                        .cards
+                        .area_open
+                        .get(&a.n)
+                        .copied()
+                        .unwrap_or(!all_done);
+                    self.area_row(ui, t, &p, a, done, open, &mut acts, &mut slots);
+                    if !open {
+                        continue;
+                    }
+                    for id in &a.cards {
+                        if let Some(d) = self.card_row(ui, t, &p, id, a.n, &mut acts, &mut slots) {
+                            dropped = Some(d);
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        // A dragged card: the line where it would land, and a label at the pointer.
+        if let Some(id) = self.plan.cards.drag.clone() {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("plan_drag"));
+                let painter = ui.ctx().layer_painter(layer);
+                if let Some((rect, _, _)) = drop_place(&self.plan.cards.rects, pos) {
+                    painter.hline(rect.x_range(), rect.center().y, egui::Stroke::new(2.0, t.primary));
+                }
+                let title = p.ticket(&id).map(|x| x.title.clone()).unwrap_or_default();
+                let g = painter.layout_no_wrap(
+                    format!("{id}  {title}"),
+                    egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                    t.text_primary,
+                );
+                let r = Rect::from_min_size(pos + Vec2::new(12.0, 6.0), g.size() + Vec2::new(12.0, 6.0));
+                painter.rect(r, 4, t.surface_raised, egui::Stroke::new(1.0, t.primary), egui::StrokeKind::Inside);
+                painter.galley(r.min + Vec2::new(6.0, 3.0), g, t.text_primary);
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some((id, pos)) = dropped {
+            self.plan.cards.drag = None;
+            if let Some((_, area, before)) = drop_place(&self.plan.cards.rects, pos) {
+                acts.push(Act::DragTo(id, area, before));
+            }
+        }
+        self.plan.cards.rects = slots;
+        for a in acts {
+            self.card_act(a);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn area_row(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        p: &prism_core::plan::Plan,
+        a: &prism_core::cards::AreaView,
+        done: usize,
+        open: bool,
+        acts: &mut Vec<Act>,
+        slots: &mut Vec<Slot>,
+    ) {
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+        let more_rect = Rect::from_min_max(Pos2::new(rect.max.x - 24.0, rect.min.y), rect.max);
+        let more = ui.interact(more_rect, r.id.with("more"), Sense::click());
+        if r.hovered() || more.hovered() {
+            ui.painter().rect_filled(rect, 4, t.action_hover);
+        }
+        let status = area_status(p, a);
+        let c = colours(t, status);
+        ui.painter()
+            .rect_filled(Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())), 1, c.solid);
+        icons::paint(
+            ui,
+            if open { Icon::ExpandMore } else { Icon::ChevronRight },
+            Rect::from_center_size(Pos2::new(rect.min.x + 18.0, rect.center().y), Vec2::splat(14.0)),
+            t.text_secondary,
+        );
+        let queued = p.queued(&area_target(a.n));
+        let mut right = rect.max.x - 30.0;
+        if queued > 0 {
+            right = paint_chip(ui, right, rect.center().y, &format!("{queued} comment{} waiting", if queued == 1 { "" } else { "s" }), &t.waiting);
+        }
+        right = paint_chip(ui, right, rect.center().y, status.label(), &c);
+        let name = format!("Area {}", a.name);
+        let text = format!("{}   {} of {} done", a.name, done, a.cards.len());
+        let g = ui.painter().layout_no_wrap(
+            text,
+            egui::FontId::new(13.0, crate::fonts::semibold()),
+            t.text_primary,
+        );
+        ui.painter().galley(
+            Pos2::new(rect.min.x + 32.0, rect.center().y - g.size().y / 2.0),
+            g,
+            t.text_primary,
+        );
+        let _ = right;
+        if more.hovered() {
+            ui.painter().rect_filled(more_rect.shrink(2.0), 4, t.border_hairline);
+        }
+        icons::paint(ui, Icon::MoreHoriz, Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)), t.text_secondary);
+        more.widget_info({
+            let n = format!("Area actions {}", a.name);
+            move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
+        });
+        r.widget_info({
+            let n = name.clone();
+            move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
+        });
+        slots.push(Slot { card: String::new(), area: a.n, rect });
+        if r.clicked() {
+            acts.push(Act::ToggleArea(a.n, !open));
+        }
+        let mut menu = |ui: &mut Ui| {
+            if menu_item(ui, Some(Icon::Add), "Add card here", true).clicked() {
+                acts.push(Act::Dialog(Dlg::Add { area: a.n, label: a.name.clone(), text: String::new(), proposal: None, busy: false }));
+                ui.close();
+            }
+            if menu_item(ui, Some(Icon::NoteAdd), "Comment", true).clicked() {
+                acts.push(Act::Dialog(Dlg::Comment { target: area_target(a.n), label: a.name.clone(), text: String::new() }));
+                ui.close();
+            }
+            if menu_item(ui, Some(Icon::Info), "Ask why", true).clicked() {
+                acts.push(Act::Dialog(Dlg::Why { card: None, area: a.n, label: a.name.clone(), text: "Why is this area here?".into(), answer: None, busy: false }));
+                ui.close();
+            }
+            let any_done = a.cards.iter().any(|c| p.card(c).status == Status::Done && !p.card(c).archived);
+            if menu_item(ui, Some(Icon::Block), "Archive the done cards", any_done).clicked() {
+                acts.push(Act::ArchiveArea(a.n));
+                ui.close();
+            }
+            if !any_done {
+                help(ui, "No card in this area is done yet.");
+            }
+        };
+        egui::Popup::context_menu(&r).show(&mut menu);
+        egui::Popup::menu(&more).show(&mut menu);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn card_row(
+        &mut self,
+        ui: &mut Ui,
+        t: &Tokens,
+        p: &prism_core::plan::Plan,
+        id: &str,
+        area: u32,
+        acts: &mut Vec<Act>,
+        slots: &mut Vec<Slot>,
+    ) -> Option<(String, Pos2)> {
+        let tk = p.ticket(id)?;
+        let card = p.card(id);
+        let status = card.status;
+        let c = if card.dropped || card.held { grey(t) } else { colours(t, status) };
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
+        let more_rect = Rect::from_min_max(Pos2::new(rect.max.x - 24.0, rect.min.y), rect.max);
+        let more = ui.interact(more_rect, r.id.with("more"), Sense::click());
+        let can_drag = status == Status::NotStarted && !card.dropped;
+        let grip_rect = Rect::from_min_size(Pos2::new(rect.min.x + 8.0, rect.min.y), Vec2::new(20.0, rect.height()));
+        let grip = ui.interact(grip_rect, r.id.with("grip"), if can_drag { Sense::drag() } else { Sense::hover() });
+        let dragging = self.plan.cards.drag.as_deref() == Some(id);
+        ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 4, if dragging { t.action_selected } else { t.surface_raised });
+        if r.hovered() || more.hovered() {
+            ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 1.0)), 4, t.action_hover);
+        }
+        ui.painter().rect_stroke(rect.shrink2(Vec2::new(0.0, 1.0)), 4, egui::Stroke::new(1.0, t.border_hairline), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height())), 1, c.solid);
+        if can_drag {
+            paint_grip(ui, grip_rect, if grip.hovered() || dragging { t.text_primary } else { t.text_secondary });
+            grip.widget_info({
+                let n = format!("Drag {id}");
+                move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
+            });
+            if grip.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        let mut out = None;
+        if can_drag && grip.drag_started() {
+            self.plan.cards.drag = Some(id.to_string());
+        }
+        if dragging && grip.drag_stopped() {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                out = Some((id.to_string(), pos));
+            } else {
+                self.plan.cards.drag = None;
+            }
+        }
+        icons::paint(ui, icon_of(status), Rect::from_center_size(Pos2::new(rect.min.x + 42.0, rect.center().y), Vec2::splat(14.0)), c.fg);
+        let mut right = rect.max.x - 30.0;
+        let words = if card.dropped {
+            "Dropped"
+        } else if card.held {
+            "On hold"
+        } else {
+            status.label()
+        };
+        right = paint_chip(ui, right, rect.center().y, words, &c);
+        if p.next_card == id {
+            right = paint_chip(ui, right, rect.center().y, "Next", &t.ok);
+        }
+        let queued = p.queued(id);
+        if queued > 0 {
+            right = paint_chip(ui, right, rect.center().y, &format!("{queued} comment{} waiting", if queued == 1 { "" } else { "s" }), &t.waiting);
+        }
+        if !card.fix_of.is_empty() {
+            right = paint_chip(ui, right, rect.center().y, "Fix", &t.needs_you);
+        }
+        let idg = ui.painter().layout_no_wrap(id.to_string(), egui::FontId::monospace(12.0), t.text_secondary);
+        ui.painter().galley(Pos2::new(rect.min.x + 56.0, rect.center().y - idg.size().y / 2.0), idg.clone(), t.text_secondary);
+        let tx = rect.min.x + 56.0 + 36.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            tk.title.clone(),
+            egui::FontId::new(13.0, egui::FontFamily::Proportional),
+            if card.dropped { t.text_disabled } else { t.text_primary },
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - tx - 8.0).max(20.0));
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(Pos2::new(tx, rect.center().y - g.size().y / 2.0), g, t.text_primary);
+        if r.hovered() || more.hovered() {
+            icons::paint(ui, Icon::MoreHoriz, Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)), t.text_secondary);
+        }
+        more.widget_info({
+            let n = format!("Card actions {id}");
+            move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
+        });
+        r.widget_info({
+            let n = format!("Card {id} {}", tk.title);
+            move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
+        });
+        slots.push(Slot { card: id.to_string(), area, rect });
+        let open = self.plan.cards.open_card.contains(id);
+        if r.clicked() && !grip.dragged() {
+            acts.push(Act::ToggleCard(id.to_string()));
+        }
+        if open {
+            card_details(ui, t, p, id);
+        }
+        let mut menu = |ui: &mut Ui| card_menu(ui, p, id, area, acts);
+        egui::Popup::context_menu(&r).show(&mut menu);
+        egui::Popup::menu(&more).show(&mut menu);
+        out
+    }
+
+    fn card_act(&mut self, a: Act) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let mut changed = true;
+        let mut say: Option<String> = None;
+        if let Act::Dialog(d) = a {
+            // The agent's own turn starts at once for Split.
+            let split = matches!(d, Dlg::Split { .. });
+            self.plan.cards.dlg = Some(d);
+            if split {
+                self.card_ask();
+            }
+            return;
+        }
+        {
+            let Some(p) = self.plan.plan.as_mut() else { return };
+            match a {
+                Act::Dialog(_) => {}
+                Act::DoNext(id) => {
+                    p.do_next(&id);
+                    say = Some(format!("{id} will be done next."));
+                }
+                Act::Move(id, step) => {
+                    p.move_card(&id, step);
+                }
+                Act::Hold(id, on) => {
+                    p.hold(&id, on);
+                    say = Some(if on { format!("{id} is on hold; the build skips it.") } else { format!("{id} is back in the build.") });
+                }
+                Act::Drop(id) => {
+                    p.drop_card(&id);
+                    say = Some(format!("{id} is dropped; the build skips it."));
+                }
+                Act::MarkDone(id) => {
+                    p.mark_done(&id);
+                    say = Some(format!("{id} is marked done."));
+                }
+                Act::Archive(id, on) => {
+                    p.archive(&id, on);
+                    say = Some(if on { format!("{id} is archived. Show archived brings it back.") } else { format!("{id} is back in the list.") });
+                }
+                Act::ArchiveArea(n) => {
+                    let k = p.archive_area(n);
+                    say = Some(format!("{k} done card{} archived.", if k == 1 { "" } else { "s" }));
+                }
+                Act::DragTo(id, area, before) => {
+                    if p.move_to(&id, area, before.as_deref()) {
+                        say = Some(format!("{id} moved."));
+                    }
+                }
+                Act::ToggleCard(id) => {
+                    changed = false;
+                    if !self.plan.cards.open_card.remove(&id) {
+                        self.plan.cards.open_card.insert(id);
+                    }
+                }
+                Act::ToggleArea(n, on) => {
+                    changed = false;
+                    self.plan.cards.area_open.insert(n, on);
+                }
+            }
+        }
+        if changed {
+            self.plan.cards.notice = say;
+            self.card_save(&ws);
+        }
+    }
+
+    fn card_save(&mut self, ws: &prism_core::workspace::Workspace) {
+        if let Some(p) = &self.plan.plan {
+            let _ = p.save(ws);
+            let _ = p.write_outputs(ws);
+        }
+    }
+
+    /// Send the open dialog's question to the agent, on a thread.
+    fn card_ask(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let Some(plan) = self.plan.plan.clone() else { return };
+        let (kind, card, area, said) = match &mut self.plan.cards.dlg {
+            Some(Dlg::Why { card, area, text, busy, answer, .. }) => {
+                *busy = true;
+                *answer = None;
+                (Aside::Why, card.clone(), *area, text.clone())
+            }
+            Some(Dlg::Add { area, text, busy, proposal, .. }) => {
+                *busy = true;
+                *proposal = None;
+                (Aside::Add, None, *area, text.clone())
+            }
+            Some(Dlg::Split { id, busy, proposal }) => {
+                *busy = true;
+                *proposal = None;
+                (Aside::Split, Some(id.clone()), 0, "Split this card.".to_string())
+            }
+            _ => return,
+        };
+        self.plan.gen += 1;
+        let (gen, bus): (u64, Bus) = (self.plan.gen, self.bus.clone());
+        std::thread::spawn(move || {
+            let mut p = plan;
+            let before = p.cost;
+            let r = p
+                .card_turn(&ws, kind, card.as_deref(), area, &said)
+                .map(|x| (x, p.cost - before))
+                .map_err(|e| format!("{e:#}"));
+            bus.send(Msg::Plan(gen, PlanMsg::Card(r)));
+        });
+    }
+
+    pub(crate) fn on_card_answer(&mut self, r: Result<(Proposal, f64), String>) {
+        let r = match r {
+            Ok((p, cost)) => {
+                if let Some(pl) = self.plan.plan.as_mut() {
+                    pl.cost += cost;
+                }
+                Ok(p)
+            }
+            Err(e) => Err(e),
+        };
+        match &mut self.plan.cards.dlg {
+            Some(Dlg::Why { answer, busy, .. }) => {
+                *answer = Some(r);
+                *busy = false;
+            }
+            Some(Dlg::Add { proposal, busy, .. }) | Some(Dlg::Split { proposal, busy, .. }) => {
+                *proposal = Some(r);
+                *busy = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn cards_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.plan.cards.dlg.as_mut() else { return };
+        let mut close = false;
+        let mut apply = false;
+        let mut ask = false;
+        let out = match dlg {
+            Dlg::Edit { id, title, acceptance, spec } => {
+                let id = id.clone();
+                dialog_with(ctx, "card_edit", 520.0, &format!("Edit {id}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "This card has not started, so you can change it directly.");
+                        field(ui, "Title", title, "");
+                        label_text(ui, "What a tester checks");
+                        ui.add(egui::TextEdit::multiline(acceptance).desired_rows(3).desired_width(f32::INFINITY).font(theme::input()));
+                        label_text(ui, "What it builds");
+                        ui.add(egui::TextEdit::multiline(spec).desired_rows(3).desired_width(f32::INFINITY).font(theme::input()));
+                    } else {
+                        apply |= primary_button_enabled(ui, "Save changes", !title.trim().is_empty()).clicked();
+                        close |= button(ui, "Cancel").clicked();
+                    }
+                })
+            }
+            Dlg::Comment { label, text, .. } => {
+                let label = label.clone();
+                dialog_with(ctx, "card_comment", 480.0, &format!("Comment on {label}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "Say what you want changed or kept in mind. It waits and is read at the next natural break in the work; it never interrupts.");
+                        let r = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY).font(theme::input()).hint_text("Your comment"));
+                        accessible_name(ui.ctx(), &r, "Your comment");
+                        r.request_focus();
+                    } else {
+                        apply |= primary_button_enabled(ui, "Leave comment", !text.trim().is_empty()).clicked();
+                        close |= button(ui, "Cancel").clicked();
+                    }
+                })
+            }
+            Dlg::Reopen { id, text } => {
+                let id = id.clone();
+                dialog_with(ctx, "card_reopen", 480.0, &format!("Reopen {id}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "Say what is wrong. The card goes back to not started as a fix, and the fix gets its own check when it is built.");
+                        let r = ui.add(egui::TextEdit::multiline(text).desired_rows(4).desired_width(f32::INFINITY).font(theme::input()).hint_text("What is wrong"));
+                        accessible_name(ui.ctx(), &r, "What is wrong");
+                        r.request_focus();
+                    } else {
+                        apply |= primary_button_enabled(ui, "Reopen as a fix", !text.trim().is_empty()).clicked();
+                        close |= button(ui, "Cancel").clicked();
+                    }
+                })
+            }
+            Dlg::Why { label, text, answer, busy, .. } => {
+                let label = label.clone();
+                let (b, has) = (*busy, answer.is_some());
+                dialog_with(ctx, "card_why", 560.0, &format!("Ask about {label}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "A question only: nothing in the plan changes.");
+                        let r = ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY).font(theme::input()));
+                        accessible_name(ui.ctx(), &r, "Your question");
+                        match answer {
+                            Some(Ok(a)) => {
+                                ui.add(egui::Label::new(RichText::new(&a.text).text_style(theme::dense())).wrap());
+                            }
+                            Some(Err(e)) => error_text(ui, e),
+                            None if b => {
+                                help(ui, "Waiting for the answer.");
+                            }
+                            None => {}
+                        }
+                    } else {
+                        ask |= primary_button_enabled(ui, if has { "Ask again" } else { "Ask" }, !b && !text.trim().is_empty()).clicked();
+                        close |= button(ui, "Close").clicked();
+                    }
+                })
+            }
+            Dlg::Add { label, text, proposal, busy, .. } => {
+                let label = label.clone();
+                let b = *busy;
+                let can_add = matches!(proposal, Some(Ok(p)) if !p.cards.is_empty());
+                dialog_with(ctx, "card_add", 560.0, &format!("Add a card to {label}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "Say what to add. Prism asks for the card, shows it, and adds it only when you agree.");
+                        let r = ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).font(theme::input()).hint_text("What should be added?"));
+                        accessible_name(ui.ctx(), &r, "What should be added");
+                        match proposal {
+                            Some(Ok(p)) => {
+                                ui.add(egui::Label::new(RichText::new(&p.text).text_style(theme::dense())).wrap());
+                                for c in &p.cards {
+                                    ui.label(RichText::new(format!("New card: {}", c.title)).text_style(theme::label()));
+                                    help(ui, &c.acceptance);
+                                }
+                            }
+                            Some(Err(e)) => error_text(ui, e),
+                            None if b => {
+                                help(ui, "Waiting for the proposal.");
+                            }
+                            None => {}
+                        }
+                    } else {
+                        apply |= primary_button_enabled(ui, "Add the card", can_add).clicked();
+                        ask |= button_enabled(ui, if proposal.is_some() { "Propose again" } else { "Propose a card" }, !b && !text.trim().is_empty()).clicked();
+                        close |= button(ui, "Cancel").clicked();
+                    }
+                })
+            }
+            Dlg::Split { id, proposal, busy } => {
+                let id = id.clone();
+                let b = *busy;
+                let can = matches!(proposal, Some(Ok(p)) if p.cards.len() >= 2);
+                dialog_with(ctx, "card_split", 560.0, &format!("Split {id}"), |ui, part| {
+                    if part == Part::Body {
+                        help(ui, "The card is too big to review in one go. Prism asks for smaller pieces and splits it only when you agree.");
+                        match proposal {
+                            Some(Ok(p)) => {
+                                ui.add(egui::Label::new(RichText::new(&p.text).text_style(theme::dense())).wrap());
+                                for c in &p.cards {
+                                    ui.label(RichText::new(format!("Piece: {}", c.title)).text_style(theme::label()));
+                                    help(ui, &c.acceptance);
+                                }
+                            }
+                            Some(Err(e)) => error_text(ui, e),
+                            None if b => {
+                                help(ui, "Waiting for the pieces.");
+                            }
+                            None => {}
+                        }
+                    } else {
+                        apply |= primary_button_enabled(ui, "Split into these pieces", can).clicked();
+                        close |= button(ui, "Cancel").clicked();
+                    }
+                })
+            }
+        };
+        if out.closed && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if ask {
+            self.card_ask();
+        }
+        if apply {
+            self.card_apply();
+        } else if close {
+            self.plan.cards.dlg = None;
+        }
+    }
+
+    /// The dialog's Save, Leave comment, Reopen, Add or Split button.
+    fn card_apply(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let Some(dlg) = self.plan.cards.dlg.take() else { return };
+        let Some(p) = self.plan.plan.as_mut() else { return };
+        let mut say = None;
+        match dlg {
+            Dlg::Edit { id, title, acceptance, spec } => match p.edit_card(&id, &title, &acceptance, &spec) {
+                Ok(()) => say = Some(format!("{id} changed.")),
+                Err(e) => say = Some(e.to_string()),
+            },
+            Dlg::Comment { target, label, text } => {
+                p.comment(&target, &text);
+                say = Some(format!("Comment on {label} is waiting for a natural break in the work."));
+            }
+            Dlg::Reopen { id, text } => {
+                if p.reopen(&id, &text) {
+                    say = Some(format!("{id} is reopened as a fix."));
+                }
+            }
+            Dlg::Add { area, proposal: Some(Ok(pr)), .. } => {
+                let ids = p.add_cards(area, pr.cards);
+                say = Some(format!("Added {}.", ids.join(", ")));
+            }
+            Dlg::Split { id, proposal: Some(Ok(pr)), .. } => {
+                let ids = p.split(&id, pr.cards);
+                say = Some(format!("{id} is now {}.", ids.join(", ")));
+            }
+            _ => {}
+        }
+        self.plan.cards.notice = say;
+        self.card_save(&ws);
+    }
+}
+
+/// Where a dragged card would land: the line's rectangle, the area, the card it goes before.
+fn drop_place(slots: &[Slot], pos: Pos2) -> Option<(Rect, u32, Option<String>)> {
+    let i = slots.iter().position(|s| s.rect.contains(pos))?;
+    let s = &slots[i];
+    if s.card.is_empty() {
+        // On an area header: last in that area.
+        let last = slots.iter().rposition(|o| o.area == s.area).unwrap_or(i);
+        let r = slots[last].rect;
+        return Some((Rect::from_min_max(Pos2::new(r.min.x, r.max.y), r.max), s.area, None));
+    }
+    if pos.y < s.rect.center().y {
+        Some((Rect::from_min_max(s.rect.min, Pos2::new(s.rect.max.x, s.rect.min.y)), s.area, Some(s.card.clone())))
+    } else {
+        let next = slots[i + 1..].iter().find(|o| o.area == s.area && !o.card.is_empty());
+        Some((Rect::from_min_max(Pos2::new(s.rect.min.x, s.rect.max.y), s.rect.max), s.area, next.map(|n| n.card.clone())))
+    }
+}
+
+fn area_status(p: &prism_core::plan::Plan, a: &prism_core::cards::AreaView) -> Status {
+    let live: Vec<Status> = a
+        .cards
+        .iter()
+        .filter(|c| !p.card(c).dropped)
+        .map(|c| p.card(c).status)
+        .collect();
+    if live.contains(&Status::NeedsAttention) {
+        Status::NeedsAttention
+    } else if live.contains(&Status::InProgress) {
+        Status::InProgress
+    } else if !live.is_empty() && live.iter().all(|s| *s == Status::Done) {
+        Status::Done
+    } else {
+        Status::NotStarted
+    }
+}
+
+/// A small rounded label ending at `right`; returns where the next one ends.
+fn paint_chip(ui: &Ui, right: f32, y: f32, text: &str, c: &StatusColors) -> f32 {
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::new(12.0, egui::FontFamily::Proportional), c.fg);
+    let r = Rect::from_center_size(Pos2::new(right - (g.size().x + 14.0) / 2.0, y), Vec2::new(g.size().x + 14.0, 20.0));
+    ui.painter().rect(r, 255, c.bg, egui::Stroke::new(1.0, c.border), egui::StrokeKind::Inside);
+    ui.painter().galley(Pos2::new(r.min.x + 7.0, y - g.size().y / 2.0), g, c.fg);
+    let label = text.to_string();
+    ui.interact(r, ui.id().with(("chip", text, r.min.x as i32, r.min.y as i32)), Sense::hover())
+        .widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label.clone()));
+    r.min.x - 6.0
+}
+
+/// Six dots, two by three: the grip of a card that can be dragged.
+fn paint_grip(ui: &Ui, rect: Rect, colour: egui::Color32) {
+    let c = rect.center();
+    for dx in [-3.0, 3.0] {
+        for dy in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(c + Vec2::new(dx, dy), 1.5, colour);
+        }
+    }
+}
+
+/// What a card holds, under its row.
+fn card_details(ui: &mut Ui, t: &Tokens, p: &prism_core::plan::Plan, id: &str) {
+    let Some(tk) = p.ticket(id) else { return };
+    egui::Frame::new().inner_margin(egui::Margin { left: 56, right: 8, top: 2, bottom: 4 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let line = |ui: &mut Ui, k: &str, v: &str| {
+            if !v.trim().is_empty() {
+                ui.add(egui::Label::new(RichText::new(format!("{k}: {v}")).text_style(theme::dense()).color(t.text_secondary)).wrap());
+            }
+        };
+        line(ui, "A tester", &tk.acceptance);
+        line(ui, "Builds", &tk.spec);
+        if tk.est_lines > 0 {
+            line(ui, "Size", &format!("about {} changed lines", tk.est_lines));
+        }
+        let c = p.card(id);
+        line(ui, "What was wrong", &c.fix_of);
+        for cm in p.comments.iter().filter(|c| c.target == id) {
+            line(ui, if cm.rolled_in { "Comment (read)" } else { "Comment (waiting)" }, &cm.text);
+        }
+    });
+}
+
+/// A disabled menu item shows its reason under it.
+fn item(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, reason: &str) -> bool {
+    let r = menu_item(ui, Some(icon), label, enabled);
+    if !enabled && !reason.is_empty() {
+        help(ui, reason);
+    }
+    enabled && r.clicked()
+}
+
+fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, acts: &mut Vec<Act>) {
+    let Some(tk) = p.ticket(id) else { return };
+    let c = p.card(id);
+    let s = c.status;
+    let not_started = s == Status::NotStarted;
+    let title = format!("{id} {}", tk.title);
+    if item(ui, Icon::NoteAdd, "Comment", true, "") {
+        acts.push(Act::Dialog(Dlg::Comment { target: id.to_string(), label: title.clone(), text: String::new() }));
+        ui.close();
+    }
+    if not_started {
+        if item(ui, Icon::Edit, "Edit", true, "") {
+            acts.push(Act::Dialog(Dlg::Edit { id: id.to_string(), title: tk.title.clone(), acceptance: tk.acceptance.clone(), spec: tk.spec.clone() }));
+            ui.close();
+        }
+    } else {
+        item(ui, Icon::Edit, "Edit", false, "This card has started. Use Comment to change it.");
+    }
+    if s == Status::Done {
+        item(ui, Icon::Search, "Show evidence", false, NO_RUN);
+        if item(ui, Icon::Retry, "Reopen", true, "") {
+            acts.push(Act::Dialog(Dlg::Reopen { id: id.to_string(), text: String::new() }));
+            ui.close();
+        }
+        if item(ui, Icon::Block, if c.archived { "Bring back from the archive" } else { "Archive" }, true, "") {
+            acts.push(Act::Archive(id.to_string(), !c.archived));
+            ui.close();
+        }
+    }
+    if s == Status::InProgress {
+        item(ui, Icon::Stop, "Stop", false, NO_STOP);
+    }
+    if not_started {
+        if item(ui, Icon::PlayArrow, "Do next", p.next_card != id && !c.dropped, "This card is already next.") {
+            acts.push(Act::DoNext(id.to_string()));
+            ui.close();
+        }
+        if item(ui, Icon::ArrowUp, "Move up", p.can_move(id, -1), "It is first in its area.") {
+            acts.push(Act::Move(id.to_string(), -1));
+            ui.close();
+        }
+        if item(ui, Icon::ArrowDown, "Move down", p.can_move(id, 1), "It is last in its area.") {
+            acts.push(Act::Move(id.to_string(), 1));
+            ui.close();
+        }
+        if item(ui, Icon::Hourglass, if c.held { "Take off hold" } else { "Hold" }, !c.dropped, "") {
+            acts.push(Act::Hold(id.to_string(), !c.held));
+            ui.close();
+        }
+        if item(ui, Icon::Close, "Drop", !c.dropped, "Already dropped.") {
+            acts.push(Act::Drop(id.to_string()));
+            ui.close();
+        }
+        let big = tk.est_lines > SPLIT_OVER;
+        if item(ui, Icon::Workflow, "Split", big, "Only a card over about 300 changed lines can be split.") {
+            acts.push(Act::Dialog(Dlg::Split { id: id.to_string(), proposal: None, busy: false }));
+            ui.close();
+        }
+        if item(ui, Icon::Check, "Mark done (I did it myself)", !c.dropped, "") {
+            acts.push(Act::MarkDone(id.to_string()));
+            ui.close();
+        }
+    }
+    if item(ui, Icon::Add, "Add card here", true, "") {
+        acts.push(Act::Dialog(Dlg::Add { area, label: p.areas_with_cards(true).into_iter().find(|a| a.n == area).map(|a| a.name).unwrap_or_default(), text: String::new(), proposal: None, busy: false }));
+        ui.close();
+    }
+    if item(ui, Icon::Info, "Ask why", true, "") {
+        acts.push(Act::Dialog(Dlg::Why { card: Some(id.to_string()), area, label: title, text: "Why is this card here?".into(), answer: None, busy: false }));
+        ui.close();
+    }
+}

@@ -1141,6 +1141,16 @@ impl App {
         self.plan.is_busy()
     }
 
+    /// What is typed in the plan answer box (tests read it).
+    pub fn plan_input_text(&self) -> String {
+        self.plan.input.clone()
+    }
+
+    /// The item the plan answer box is about: its number and whether it is a question.
+    pub fn plan_focus(&self) -> Option<(u32, bool)> {
+        self.plan.focus_item
+    }
+
     /// A chat turn is running (tests wait for its end).
     pub fn chat_busy(&self) -> bool {
         self.chat.is_busy()

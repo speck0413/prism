@@ -133,9 +133,9 @@ fn flow(local: bool) {
     assert!(out.contains("no task list"), "{out}");
     let spec = std::fs::read_to_string(ws.join("plan/spec.md")).unwrap();
     assert!(spec.contains("1. A tag is written #word."), "{spec}");
-    assert!(spec.contains("2. Your call."), "{spec}");
+    assert!(spec.contains("2. Agent's call."), "{spec}");
     let tickets = std::fs::read_to_string(ws.join("plan/tickets.json")).unwrap();
-    assert!(tickets.contains("\"spec\": \"Your call.\""), "{tickets}");
+    assert!(tickets.contains("\"spec\": \"Agent's call.\""), "{tickets}");
     let p3 = std::fs::read_to_string(dir.join("t/prompt.3")).unwrap();
     assert!(p3.contains("1: ok\n2: your call"), "{p3}");
     let p2 = std::fs::read_to_string(dir.join("t/prompt.2")).unwrap();
