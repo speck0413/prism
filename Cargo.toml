@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/prism-core", "crates/prism", "crates/prism-egui"]
+exclude = ["crates/prism-winsbx"]   # Windows sandbox spike: built on its own, on Windows (see its src/main.rs)
 resolver = "2"
 
 [workspace.package]

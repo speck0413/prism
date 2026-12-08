@@ -1,0 +1,10 @@
+const cp = require('child_process');
+const t = (name, f) => { try { const r = f(); console.log(name, 'status', r.status, 'err', r.error && r.error.code, String(r.stdout||'').trim().slice(0,60)); } catch (e) { console.log(name, 'THROW', e.code, e.message); } };
+t('spawnSync pipe', () => cp.spawnSync('cmd', ['/c', 'echo hi']));
+t('spawnSync inherit', () => cp.spawnSync('cmd', ['/c', 'echo hi'], { stdio: 'inherit' }));
+t('spawnSync windowsHide', () => cp.spawnSync('cmd', ['/c', 'echo hi'], { windowsHide: true }));
+const c = cp.spawn('cmd', ['/c', 'echo hi'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+c.on('error', e => console.log('spawn detached ERR', e.code)); c.on('exit', s => console.log('spawn detached exit', s));
+const d = cp.spawn('C:\\Program Files\\Git\\bin\\bash.exe', ['-c', 'echo bash-ok'], { stdio: ['ignore', 'pipe', 'pipe'] });
+d.stdout.on('data', x => console.log('bash out', String(x).trim())); d.stderr.on('data', x => console.log('bash err', String(x).trim().slice(0,120)));
+d.on('error', e => console.log('bash ERR', e.code)); d.on('exit', s => console.log('bash exit', s));

@@ -1,0 +1,14 @@
+prism-winsbx (Prism Windows sandbox spike)
+
+Parts of src/win.rs follow the design of, and adapt small pieces of code from,
+OpenAI Codex, codex-rs/windows-sandbox-rs (token.rs: restricting-SID order
+"capabilities, logon, Everyone", the flags DISABLE_MAX_PRIVILEGE | LUA_TOKEN |
+WRITE_RESTRICTED and the token default DACL; acl.rs: additive allow ACE via
+SetEntriesInAclW / SetNamedSecurityInfoW, NUL device grant; cap.rs: S-1-5-21-a-b-c-d
+capability SIDs).
+  Copyright 2025 OpenAI
+  Licensed under the Apache License, Version 2.0
+  https://github.com/openai/codex  (https://www.apache.org/licenses/LICENSE-2.0)
+
+Threat model notes from Anthropic sandbox-runtime (Apache-2.0),
+https://github.com/anthropic-experimental/sandbox-runtime, were used as a reference only.
