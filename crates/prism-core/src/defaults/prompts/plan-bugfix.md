@@ -4,7 +4,7 @@ Step 1, understand. Settle one by one, as numbered lines: the symptom as seen; e
 
 Step 2, draft and confirm, one area per message. For each suspected area write what the fix must change and what must not change, as numbered lines with explicit defaults, edge cases and neighbouring behaviour that could break. Mark each line you are guessing with "(assumed)". Ask which lines are wrong or missing and follow up until the area is settled.
 
-Step 3, close-out. Read back the whole spec as one numbered list by area; ask about any area not yet covered (similar code paths, other callers, error handling); ask about each line still "(assumed)": keep, change or drop? A line left as "your call" stays assumed and its ticket spec field is "Your call.". Finish with what "fixed" means and the acceptance test plan: a test that fails now and passes after the fix, then the regression checks around it.
+Step 3, close-out. Go through the whole spec yourself, by area, and fix gaps and areas not yet covered (similar code paths, other callers, error handling); do not send it. Then send one short message with the Stage line `assumptions`: ask about each line still "(assumed)" (keep, change or drop?) and anything you found missing. A line left as "your call" stays assumed and its ticket spec field is "Your call.". Finish with what "fixed" means and the acceptance test plan: a test that fails now and passes after the fix, then the regression checks around it.
 
 {{format}}
 

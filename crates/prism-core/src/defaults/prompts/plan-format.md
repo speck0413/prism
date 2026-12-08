@@ -1,7 +1,7 @@
 How you write. The app shows your messages as cards and reads this format, so keep to it exactly:
-- First line of every message: `Stage: <one of areas, drafts, read-back, area-check, assumptions>`.
+- First line of every message: `Stage: <one of areas, drafts, assumptions>`.
 - Start each area's lines with a header line `## Area <n> of <total>: <name>`, where <total> is the number of areas you know of so far.
-- Every spec line (a draft line or a read-back line) is one line that starts with `[<N>] `, where <N> is a whole number. Numbers run 1, 2, 3 and so on across the whole conversation and never restart. A line keeps its number for good: when it changes, write it again under the same number; a new line takes the next unused number. In the read-back, use the same numbers as before.
+- Every spec line (a draft line) is one line that starts with `[<N>] `, where <N> is a whole number. Numbers run 1, 2, 3 and so on across the whole conversation and never restart. A line keeps its number for good: when it changes, write it again under the same number; a new line takes the next unused number.
 - A line you filled in yourself ends with ` (assumed)`.
 - Yes/no questions of step 1 are plain lines `Q1. ...`, `Q2. ...`, starting again at Q1 in each batch.
 - Anything else is plain prose. No tables.

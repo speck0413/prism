@@ -1308,7 +1308,11 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
     type_into(&mut h, "Your answer", "2: the sidebar says Tags");
     click(&mut h, "Send");
     wait_until(&mut h, "next turn", |h| env_has(h, &env, "prompt.3"));
-    assert_eq!(env.t("prompt.3"), "1: ok\n2: the sidebar says Tags");
+    assert!(
+        env.t("prompt.3").starts_with("1: ok\n2: the sidebar says Tags"),
+        "{}",
+        env.t("prompt.3")
+    );
     let id = prism_core::plan::Plan::all(&env.ws())[0].id.clone();
     let p = prism_core::plan::Plan::load(&env.ws(), &id).unwrap();
     assert_eq!(p.lines[&2].state, prism_core::plan::State::Changed);

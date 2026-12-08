@@ -147,7 +147,9 @@ fn flow(local: bool) {
             "{p3}"
         );
     } else {
-        assert_eq!(p3, "1: ok\n2: your call");
+        // Prism adds its own count of the numbered lines to a new app's message.
+        assert!(p3.starts_with("1: ok\n2: your call"), "{p3}");
+        assert!(p3.contains("the spec has 2 numbered lines so far"), "{p3}");
     }
 }
 
@@ -192,7 +194,7 @@ fn a_done_before_the_close_out_is_sent_back() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let ws = setup(dir, false);
-    // The first DONE comes with no read-back, no area check and no assumptions pass.
+    // The first DONE comes with no assumptions pass (the read-back and area check are the agent's own work).
     reply(
         dir,
         1,
@@ -204,15 +206,12 @@ fn a_done_before_the_close_out_is_sent_back() {
     reply(
         dir,
         2,
-        "Stage: read-back\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.",
+        "Stage: assumptions\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.",
     );
     let out = plan(dir, &ws, &["a notes app"], "/leave\n");
     let asked = std::fs::read_to_string(dir.join("t/prompt.2")).unwrap();
-    assert!(asked.contains("close-out is not finished"), "{asked}");
-    assert!(
-        asked.contains("the read-back, the area check, and the questions on assumptions"),
-        "{asked}"
-    );
+    assert!(asked.contains("has not been asked about"), "{asked}");
+    assert!(asked.contains("the questions on assumptions"), "{asked}");
     assert!(out.contains("1. A tag is written #word."), "{out}");
     assert!(!out.contains("Plan done"), "{out}");
     assert!(!ws.join("plan/spec.md").exists());
