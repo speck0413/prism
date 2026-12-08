@@ -169,10 +169,14 @@ fn windows_sandbox(ws: &Workspace, cfg: &Config, out: &mut Vec<Line>) {
         crate::sandbox::GateMode::LowIl
     ) {
         let home = crate::sandbox::user_folder();
+        // The same folder the call hands Claude, so the line says what really is open.
+        let set = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        let settings =
+            crate::sandbox::claude::sandbox_settings_dir("", set.as_deref(), home.as_deref());
         let claude = crate::sandbox::claude::grants(
             ws,
             "",
-            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            settings.as_deref().or(set.as_deref()),
             home.as_deref(),
             &[],
         );
