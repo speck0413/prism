@@ -448,6 +448,7 @@ pub(crate) fn render_event(event: &Event) -> Option<String> {
             Some(format!("[{name}] {args}"))
         }
         Event::GuardTripped { message, .. } => Some(format!("guard tripped: {message}")),
+        Event::SandboxUnavailable { why } => Some(prism_core::sandbox::unavailable_text(why)),
         Event::Compacted {
             pre_tokens,
             post_tokens,

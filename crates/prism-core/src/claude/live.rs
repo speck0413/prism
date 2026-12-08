@@ -20,6 +20,8 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
             name: cli.name.clone(),
             binary: cli.binary.clone(),
             endpoint: cli.endpoint.clone(),
+            sandbox: cli.sandbox.clone(),
+            profile: cli.profile.clone(),
         },
         req: req.clone(),
         events: wiring.events,
@@ -27,7 +29,14 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         session_id: Arc::new(Mutex::new(req.spec.resume.clone())),
         proc: None,
     };
-    session.spawn()?;
+    // A sandbox that cannot start is not an error of starting the chat: it is the card that asks
+    // "Run without it this once" (the next message starts the process again).
+    if let Err(e) = session.spawn() {
+        if e.downcast_ref::<crate::sandbox::Unavailable>().is_none() {
+            return Err(e);
+        }
+        session.fail_with(&e);
+    }
     thread::spawn(move || {
         // A dropped handle ends the channel, which counts as close.
         while let Ok(cmd) = wiring.cmds.recv() {
@@ -63,7 +72,7 @@ impl Session {
             killed: killed.clone(),
             session_id: self.session_id.clone(),
         };
-        let process = self.cli.process(&spec, self.cli.argv(&spec, true));
+        let process = self.cli.process(&spec, self.cli.argv(&spec, true))?;
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
         self.proc = Some((proc, killed));
         Ok(())
@@ -72,6 +81,12 @@ impl Session {
     fn fail(&self, message: String) {
         self.busy.store(false, Ordering::SeqCst);
         let _ = self.events.send(Event::Error { message });
+    }
+
+    /// [`Self::fail`] for an error that may be the sandbox's.
+    fn fail_with(&self, e: &anyhow::Error) {
+        self.busy.store(false, Ordering::SeqCst);
+        let _ = self.events.send(crate::sandbox::failure_event(e));
     }
 
     fn write(&mut self, line: &str) -> bool {
@@ -98,7 +113,7 @@ impl Session {
         // The process died: start another, resuming the session, and try once more.
         self.stop();
         if let Err(e) = self.spawn() {
-            return self.fail(format!("{e:#}"));
+            return self.fail_with(&e);
         }
         if !self.write(&line) {
             self.fail("could not write to the claude process".into());
@@ -109,7 +124,7 @@ impl Session {
         self.stop();
         self.busy.store(false, Ordering::SeqCst);
         if let Err(e) = self.spawn() {
-            self.fail(format!("{e:#}"));
+            self.fail_with(&e);
         }
     }
 

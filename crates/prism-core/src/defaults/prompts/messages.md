@@ -82,7 +82,8 @@ check_fix_sandbox: Turn the sandbox on
 check_sandbox_unavailable: {{why}}.
 check_sandbox_windows_on: Sandbox: on. The agent and the checks can change files only in this folder and cannot read the rest of your user folder. They can still read other drives and system folders, and use the network.
 check_sandbox_windows_unavailable: Sandbox: not available: {{why}}.
-check_sandbox_windows_claude: Claude Code runs outside the sandbox on Windows for now; the pi agent and the checks run inside it.
+check_sandbox_windows_claude: Claude Code runs inside the sandbox too, since it has none of its own on Windows. Besides this folder it may change only its own settings and sign-in: {{list}}.
+check_sandbox_windows_claude_off: Claude Code runs without a sandbox here, since Windows gives it none of its own.
 check_sandbox_readable: The sandbox may read these folders of yours, so your tools work: {{list}}.
 check_fix_selftest: Try the sandbox
 selftest_write_inside_ok: Wrote a file in this folder's scratch space: works, good.

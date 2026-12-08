@@ -130,6 +130,12 @@ pub enum Event {
     Error {
         message: String,
     },
+    /// The sandbox could not start, so the call was not run (never run without it silently).
+    /// `why` is one plain reason. Front ends show a red Needs-you card: "Run without it this
+    /// once" ([`crate::sandbox::allow_bare_once`], then send the message again) or "Cancel".
+    SandboxUnavailable {
+        why: String,
+    },
     /// A message a person sent to a detached session, logged by the holder when it takes the
     /// message from the inbox, so every viewer sees every sender's messages. `cid` is the
     /// sender's own id for it (a viewer skips its own).

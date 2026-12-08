@@ -2003,3 +2003,102 @@ fn the_folders_panel_lists_a_granted_folder_and_removes_it() {
     });
     assert!(grants::list(&ws).is_empty());
 }
+
+/// Makes every Claude call behave as on a system whose sandbox cannot start, until dropped.
+struct SandboxCannotStart;
+impl SandboxCannotStart {
+    fn because(why: &str) -> Self {
+        std::env::set_var(prism_core::sandbox::FORCE_UNAVAILABLE_ENV, why);
+        Self
+    }
+}
+impl Drop for SandboxCannotStart {
+    fn drop(&mut self) {
+        std::env::remove_var(prism_core::sandbox::FORCE_UNAVAILABLE_ENV);
+    }
+}
+
+#[test]
+fn a_sandbox_that_cannot_start_shows_a_red_card_and_nothing_runs_until_the_person_says_so() {
+    // W11: never run unsandboxed silently. The card names the reason; Cancel leaves the message
+    // unrun; "Run without it this once" runs it, once.
+    let env = Env::new();
+    let _guard = SandboxCannotStart::because("Windows would not give the sandbox a token.");
+    let mut h = open_main(&env);
+    // The chat starts when the project opens, so the card is there before any message.
+    wait_until(&mut h, "the card", |h| {
+        has(
+            h,
+            "The sandbox could not start: Windows would not give the sandbox a token.",
+        )
+    });
+    assert!(has(&h, "Needs you"), "the red word, not only a colour");
+    assert!(has(&h, "Run without it this once") && has(&h, "Cancel"));
+    assert!(!h.state().chat_busy(), "nothing is running");
+    assert_eq!(env.t("argv.live.1"), "", "claude was not started");
+    shot_both(&mut h, "chat-sandbox-card");
+    click(&mut h, "Cancel");
+    wait_until(&mut h, "the card is gone", |h| {
+        !has(h, "Run without it this once")
+    });
+    // A message brings the card back and is not run.
+    send_msg(&mut h, "first try");
+    wait_until(&mut h, "the card again", |h| {
+        has(h, "Run without it this once")
+    });
+    assert!(h.query_by_label_contains("echo first try").is_none());
+    assert_eq!(env.t("argv.live.1"), "", "nothing ran");
+    // The person runs that message without the sandbox, once.
+    click(&mut h, "Run without it this once");
+    wait_until(&mut h, "the answer", |h| {
+        h.query_by_label_contains("echo first try").is_some()
+    });
+    assert!(!has(&h, "Run without it this once"));
+    // "Once" is the running process: the chat goes on in it, and a new process (after Stop, say)
+    // would ask again.
+    send_msg(&mut h, "second try");
+    wait_until(&mut h, "the second answer", |h| {
+        h.query_by_label_contains("echo second try").is_some()
+    });
+    assert!(!has(&h, "Run without it this once"));
+}
+
+#[test]
+fn each_models_sign_in_folder_is_set_in_settings_and_saved_in_prism_toml() {
+    let env = Env::new();
+    env.init_workspace();
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        format!("{text}\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"),
+    )
+    .unwrap();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    h.event(egui::Event::Text("Settings: Folders".into()));
+    h.run_ok();
+    click(&mut h, "Run command Settings: Folders");
+    wait_until(&mut h, "the profile section", |h| {
+        has(h, "Where each assistant keeps its sign-in")
+    });
+    shot_both(&mut h, "settings-sign-in-folders");
+    let folder = env.path("profiles/work");
+    type_into(
+        &mut h,
+        "Sign-in folder for work",
+        &folder.display().to_string(),
+    );
+    click(&mut h, "Save sign-in folder for work");
+    wait_until(&mut h, "saved", |h| {
+        has(h, "work keeps its sign-in in that folder")
+    });
+    let c = prism_core::config::Config::load(&env.ws()).unwrap();
+    assert_eq!(
+        c.models.entries["work"].profile,
+        folder.display().to_string()
+    );
+}

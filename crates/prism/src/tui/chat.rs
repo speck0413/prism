@@ -70,6 +70,8 @@ pub(super) struct Chat {
     pub(super) enabled: Vec<String>,
     pub(super) forced: Vec<String>,
     last_prompt: String,
+    /// Why the sandbox could not start: the red Needs-you card shows it until answered.
+    pub(super) sandbox_card: Option<String>,
     retried: bool,
     selected_tool: Option<usize>,
     scroll: usize,
@@ -127,6 +129,7 @@ impl Chat {
             enabled: Vec::new(),
             forced: Vec::new(),
             last_prompt: String::new(),
+            sandbox_card: None,
             retried: false,
             selected_tool: None,
             scroll: 0,
@@ -426,7 +429,7 @@ impl App {
     }
 
     /// End the running session and start one that resumes it, on the same profile.
-    fn chat_restart(&mut self) {
+    pub(super) fn chat_restart(&mut self) {
         let kind = self.chat_kind();
         self.chat_restart_as(kind);
     }
@@ -543,6 +546,11 @@ impl App {
             Event::GuardTripped { message, .. } => {
                 self.chat_close_tools(true);
                 self.chat_note(format!("Stopped by a safety limit: {message}"))
+            }
+            Event::SandboxUnavailable { why } => {
+                self.chat_close_tools(true);
+                self.chat_log(format!("the sandbox could not start: {why}"));
+                self.chat.sandbox_card = Some(why);
             }
             Event::Error { message } => {
                 self.chat_close_tools(true);
@@ -696,7 +704,7 @@ impl App {
             self.chat_list_open();
             return;
         }
-        if self.slash_key(k) || self.topic_card_key(k) {
+        if self.slash_key(k) || self.sandbox_card_key(k) || self.topic_card_key(k) {
             return;
         }
         let empty = self.chat.input.is_empty();
@@ -965,9 +973,67 @@ impl App {
     }
 
     /// The topic card, boxed, for the lines above the message line.
+    /// Keys of the sandbox card (W11): R runs the message without the sandbox this once, C or Esc
+    /// cancels. They are the card's only while the message line is empty.
+    fn sandbox_card_key(&mut self, k: KeyEvent) -> bool {
+        if self.chat.sandbox_card.is_none() || !self.chat.input.is_empty() {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char('r' | 'R') if k.modifiers.is_empty() => {
+                self.chat.sandbox_card = None;
+                prism_core::sandbox::allow_bare_once(&self.ws);
+                self.chat_note("Running this message without the sandbox, once.".into());
+                let prompt = self.chat.last_prompt.clone();
+                if let Some(c) = &self.chat.live {
+                    let _ = c.send(&prompt);
+                }
+                true
+            }
+            KeyCode::Char('c' | 'C') | KeyCode::Esc if k.modifiers.is_empty() => {
+                self.chat.sandbox_card = None;
+                self.chat_note("Cancelled. The message was not run.".into());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The sandbox card's lines: red, with the reason, what happened to the message and the two keys.
+    fn sandbox_card_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let Some(why) = &self.chat.sandbox_card else {
+            return Vec::new();
+        };
+        let th = self.theme;
+        let w = width.saturating_sub(4).max(20);
+        let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];
+        let text = prism_core::sandbox::unavailable_text(why);
+        for l in wrap(&text, w) {
+            out.push(Line::from(vec![
+                Span::styled("│ ", th.fg(Tok::Error)),
+                Span::styled(l, th.text()),
+            ]));
+        }
+        out.push(Line::from(vec![
+            Span::styled("│ ", th.fg(Tok::Error)),
+            Span::styled("Your message was not run.", th.dim()),
+        ]));
+        out.push(Line::from(vec![
+            Span::styled("│ ", th.fg(Tok::Error)),
+            Span::styled("R", th.fg(Tok::Error)),
+            Span::styled(" Run without it this once   ", th.text()),
+            Span::styled("C", th.fg(Tok::Accent)),
+            Span::styled(" Cancel", th.text()),
+        ]));
+        out
+    }
+
     fn card_lines(&mut self, width: usize) -> Vec<Line<'static>> {
         use topics::CardRow;
         let th = self.theme;
+        if self.chat.sandbox_card.is_some() {
+            return self.sandbox_card_lines(width);
+        }
         let Some(card) = self.card_form() else {
             return Vec::new();
         };

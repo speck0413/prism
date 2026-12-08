@@ -1020,8 +1020,8 @@ same PATH and HOME as the agent's shell) with `TMPDIR` (and `TEMP`/`TMP` on Wind
 ### The Windows sandbox (Prism's own)
 
 Claude Code has no sandbox on native Windows, and pi has none anywhere, so on Windows Prism brings
-its own. It wraps the pi agent and the prism's own checks (`GateMode::LowIl`, label `lowil`);
-Claude Code itself still runs outside it on Windows for now, and Check setup says so. Linux and
+its own. It wraps Claude Code, the pi agent and the prism's own checks (`GateMode::LowIl`, label
+`lowil`; see "Claude Code in the sandbox" below). Linux and
 macOS keep bubblewrap and Seatbelt as above.
 
 How it works (`crates/prism-core/src/sandbox/windows.rs`, `labels.rs`, `launch.rs`):
@@ -1063,13 +1063,43 @@ How it works (`crates/prism-core/src/sandbox/windows.rs`, `labels.rs`, `launch.r
   second confirmation. A removed grant ends at the next call start.
 - **Start failure.** When the sandbox cannot start and `fail_if_unavailable` is set (the
   default), the call is not run: `start_turn` returns `sandbox::Unavailable` ("The sandbox could
-  not start: why."). `sandbox::allow_bare_once` lets the next call of that workspace run without
-  it ("Run without it this once").
+  not start: why."). The session turns that into `Event::SandboxUnavailable { why }`
+  (`sandbox::failure_event`; a live Claude session emits it from its first start and from every
+  later start of its process) and the window and the terminal show a red Needs-you card, "The
+  sandbox could not start: why.", with "Run without it this once" (`sandbox::allow_bare_once`,
+  then the last message is sent again; in the terminal the key R) and "Cancel" (C or Esc). Nothing
+  runs unsandboxed without that answer. "Once" is one process start: a live chat then goes on in
+  the process that was started without the sandbox; a new process asks again. Tests set
+  `$PRISM_TEST_SANDBOX_UNAVAILABLE` to make any machine behave so.
 - **Check setup** shows "Sandbox: on" with a Try the sandbox button (`sandbox::self_test`: a write
   in the workspace must work; a write to and a read of the Documents folder must be blocked) and
   lists the readable toolchain folders. `prism sandbox` prints the same and runs the self-test.
+- **Profile folder.** A `[models.<name>]` entry's `profile` is the folder its backend keeps its
+  settings and sign-in in (Claude: `CLAUDE_CONFIG_DIR`, which Prism now sets; pi:
+  `PI_CODING_AGENT_DIR`). Settings > Folders > "Where each assistant keeps its sign-in" edits it
+  (`settings::set("profile.<name>", folder)`, `edit::set_model_profile`); the sandbox's writable
+  list follows it, at the next call.
 - **pi on Windows**: `npm install -g` makes `pi.cmd`, which cannot carry pi's multi-line
   arguments, so the prism runs the `node` script the shim names instead.
+
+### Claude Code in the sandbox (`sandbox/claude.rs`)
+
+Claude Code has no sandbox on native Windows, so `ClaudeCli` wraps its process (one-shot and live)
+like pi's, when `[sandbox] enabled`. On Linux and macOS Claude's own sandbox does it and nothing is
+wrapped. Beyond the workspace, the sandbox opens, labelled Low (read and write) and nothing else of
+the user folder:
+
+- Claude's settings folder: the entry's `profile`, else `$CLAUDE_CONFIG_DIR`, else `~\.claude`;
+- the single file `~\.claude.json` when no settings folder was named (a file, not its folder);
+- two places inside `.prism/`, which is otherwise read-only: `runs\mcp-requests\` and
+  `runs\context.jsonl`, the only things Claude's hooks and `prism ctx` write. Both are made
+  before the call. `prism.toml`, the prompts, `dispatches.jsonl`, the transcripts and every other
+  state file stay protected;
+- readable only: the folder `claude` runs from and `~\.local\share\claude`.
+
+Check setup lists these ("Claude Code runs inside the sandbox too ..."). Known limit, to confirm
+with a signed-in Claude: Claude may save `.claude.json` through a temporary file beside it, which
+the shut user folder would refuse; the smoke suite reports whether a file beside it can be made.
 
 What it does **not** do, in plain words:
 

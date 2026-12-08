@@ -6,6 +6,7 @@
 //!
 //! Setting names verified against claude 2.1.333 (see DESIGN.md, "Sandbox").
 
+pub mod claude;
 pub mod grants;
 pub mod labels;
 pub mod launch;
@@ -725,6 +726,36 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+/// The program and leading arguments to run `claude` as the sandboxed call does (an npm shim as
+/// its `node` script). For the Windows smoke suite.
+#[doc(hidden)]
+pub fn claude_program_for_tests(binary: &str) -> (String, Vec<String>) {
+    crate::pi::program_of(binary)
+}
+
+/// Tests only: when set, Claude's calls behave as on a system whose sandbox cannot start, with
+/// this text as the reason.
+pub const FORCE_UNAVAILABLE_ENV: &str = "PRISM_TEST_SANDBOX_UNAVAILABLE";
+
+/// The event for a call that could not start: [`Event::SandboxUnavailable`] when the sandbox
+/// is why, else a plain error.
+pub fn failure_event(e: &anyhow::Error) -> crate::stream::Event {
+    match e.downcast_ref::<Unavailable>() {
+        Some(u) => crate::stream::Event::SandboxUnavailable { why: u.why.clone() },
+        None => crate::stream::Event::Error {
+            message: format!("{e:#}"),
+        },
+    }
+}
+
+/// The card's sentence: "The sandbox could not start: why."
+pub fn unavailable_text(why: &str) -> String {
+    Unavailable {
+        why: why.to_string(),
+    }
+    .to_string()
+}
+
 static BARE_ONCE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// The person chose "Run without it this once": the next agent call in `ws` that cannot get a
@@ -1180,6 +1211,29 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_start_failure_becomes_the_cards_event_and_other_errors_stay_errors() {
+        use crate::stream::Event;
+        let e = anyhow::Error::new(Unavailable {
+            why: "no token.".into(),
+        })
+        .context("starting the call");
+        assert_eq!(
+            failure_event(&e),
+            Event::SandboxUnavailable {
+                why: "no token.".into()
+            }
+        );
+        assert_eq!(
+            unavailable_text("no token."),
+            "The sandbox could not start: no token."
+        );
+        assert!(matches!(
+            failure_event(&anyhow::anyhow!("boom")),
+            Event::Error { message } if message == "boom"
+        ));
+    }
+
     #[test]
     fn placeholders_are_excluded_in_the_repo_not_in_the_users_gitignore() {
         let tmp = tempfile::tempdir().unwrap();

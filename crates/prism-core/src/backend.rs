@@ -196,7 +196,9 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
     }
     let Some(entry) = config.backends.get(name) else {
         if name == "claude" {
-            return Ok(Arc::new(ClaudeCli::new(name)));
+            return Ok(Arc::new(
+                ClaudeCli::new(name).with_sandbox(&config.sandbox, ""),
+            ));
         }
         let known: Vec<&str> = config.backends.keys().map(String::as_str).collect();
         bail!(
@@ -209,8 +211,9 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
         );
     };
     match entry.kind.as_str() {
-        "claude-cli" => Ok(Arc::new(ClaudeCli::configured(name, entry.cli.as_deref())?)),
-        "" if name == "claude" => Ok(Arc::new(ClaudeCli::configured(name, entry.cli.as_deref())?)),
+        "claude-cli" | "" if name == "claude" || entry.kind == "claude-cli" => Ok(Arc::new(
+            ClaudeCli::configured(name, entry.cli.as_deref())?.with_sandbox(&config.sandbox, ""),
+        )),
         "jsonl-adapter" => {
             if entry.command.is_empty() {
                 bail!("backend {name}: kind jsonl-adapter needs `command = [..]`");
@@ -243,7 +246,9 @@ fn resolve_model(
     }
     let cli = config.backends.get("claude").and_then(|b| b.cli.as_deref());
     if model.base_url.is_empty() {
-        return Ok(Arc::new(ClaudeCli::configured(name, cli)?));
+        return Ok(Arc::new(
+            ClaudeCli::configured(name, cli)?.with_sandbox(&config.sandbox, &model.profile),
+        ));
     }
     let endpoint = crate::claude::Endpoint {
         base_url: model.base_url.clone(),
@@ -259,7 +264,9 @@ fn resolve_model(
         },
         env: model.env.clone().into_iter().collect(),
     };
-    Ok(Arc::new(ClaudeCli::at_endpoint(name, cli, endpoint)?))
+    Ok(Arc::new(
+        ClaudeCli::at_endpoint(name, cli, endpoint)?.with_sandbox(&config.sandbox, &model.profile),
+    ))
 }
 
 /// The backend a call with this model setting must use: the model's own when it names a

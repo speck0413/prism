@@ -148,7 +148,7 @@ impl PiCli {
     /// `profile`, or for an entry that uses the user's own pi configuration, pi's default
     /// (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`). A `base_url` entry's configuration lives in
     /// the workspace's scratch folder, which is writable anyway.
-    fn profile_dirs(&self) -> Vec<std::path::PathBuf> {
+    pub(crate) fn profile_dirs(&self) -> Vec<std::path::PathBuf> {
         let dir = if !self.entry.profile.is_empty() {
             Some(std::path::PathBuf::from(&self.entry.profile))
         } else if self.entry.base_url.is_empty() {
@@ -167,25 +167,7 @@ impl PiCli {
     /// command shim (`pi.cmd`, what `npm install -g` makes on Windows) is run as the `node`
     /// script it starts, since a `.cmd` cannot take pi's multi-line arguments intact.
     fn program(&self) -> (String, Vec<String>) {
-        if cfg!(windows) {
-            if let Some(shim) = crate::shell::find_on_path(&self.binary, &["cmd"]) {
-                if let Some(js) = std::fs::read_to_string(&shim)
-                    .ok()
-                    .and_then(|t| npm_shim_script(&t))
-                {
-                    let dir = shim.parent().unwrap_or(std::path::Path::new("."));
-                    let js = dir.join(js).display().to_string();
-                    let node = dir.join("node.exe");
-                    let node = if node.is_file() {
-                        node.display().to_string()
-                    } else {
-                        "node".into()
-                    };
-                    return (node, vec![js]);
-                }
-            }
-        }
-        (self.binary.clone(), Vec::new())
+        program_of(&self.binary)
     }
 
     /// The folder pi is installed in: the folder of its command (with npm's shim, the prefix
@@ -307,6 +289,31 @@ impl Backend for PiCli {
             "pi runs inside the gate sandbox; the files the prism keeps in .prism/ are read-only to it".into(),
         ]
     }
+}
+
+/// The program and the arguments before an agent's own: `binary`, except that on Windows an npm
+/// command shim (`x.cmd`, what `npm install -g` makes) is run as the `node` script it starts, since
+/// a `.cmd` cannot take multi-line arguments intact.
+pub(crate) fn program_of(binary: &str) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        if let Some(shim) = crate::shell::find_on_path(binary, &["cmd"]) {
+            if let Some(js) = std::fs::read_to_string(&shim)
+                .ok()
+                .and_then(|t| npm_shim_script(&t))
+            {
+                let dir = shim.parent().unwrap_or(std::path::Path::new("."));
+                let js = dir.join(js).display().to_string();
+                let node = dir.join("node.exe");
+                let node = if node.is_file() {
+                    node.display().to_string()
+                } else {
+                    "node".into()
+                };
+                return (node, vec![js]);
+            }
+        }
+    }
+    (binary.to_string(), Vec::new())
 }
 
 /// The script an npm command shim runs: the quoted `%dp0%\...\x.js` of its last line, relative

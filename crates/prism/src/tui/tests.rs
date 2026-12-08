@@ -1129,3 +1129,41 @@ fn the_chat_list_is_a_tree_of_topics_and_a_topic_opens_on_its_own() {
     let idx = prism_core::topics::Index::load(&t.ws, &chat).unwrap();
     assert_eq!(idx.threads.len(), 1);
 }
+
+#[test]
+fn a_sandbox_that_cannot_start_shows_a_red_card_and_r_runs_it_without_once() {
+    // W11: the message is not run; R runs it without the sandbox once, C or Esc cancels.
+    let mut t = T::new();
+    // The screens' tests let a missing sandbox pass; this one is about it stopping the call.
+    t.app.rl.setup.config.sandbox.fail_if_unavailable = true;
+    std::env::set_var(
+        prism_core::sandbox::FORCE_UNAVAILABLE_ENV,
+        "Windows gave no token.",
+    );
+    // The chat started when the app opened; start it again under the new conditions.
+    t.app.chat_restart();
+    t.type_text("first try");
+    t.key(KeyCode::Enter);
+    t.wait_frame("The sandbox could not start: Windows gave no token.");
+    t.assert_frame("Needs you");
+    t.assert_frame("R Run without it this once");
+    t.assert_frame("C Cancel");
+    t.assert_frame("Your message was not run.");
+    assert!(!t.app.chat_busy());
+    t.shot("chat-sandbox-card");
+    t.key(KeyCode::Char('c'));
+    t.assert_not_frame("Run without it this once");
+    t.assert_frame("Cancelled. The message was not run.");
+    t.type_text("second try");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Run without it this once");
+    // Typing is never blocked: with text in the line, r is a letter, not the card's key.
+    t.type_text("xr");
+    t.assert_frame("Run without it this once");
+    t.key(KeyCode::Backspace);
+    t.key(KeyCode::Backspace);
+    t.key(KeyCode::Char('r'));
+    t.assert_not_frame("R Run without it this once");
+    t.wait_frame("echo second try");
+    std::env::remove_var(prism_core::sandbox::FORCE_UNAVAILABLE_ENV);
+}

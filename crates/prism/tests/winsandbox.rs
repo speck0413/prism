@@ -364,3 +364,133 @@ fn when_prism_itself_dies_the_agents_tree_ends_too() {
     assert!(before >= 1, "ping did not start");
     assert_eq!(with_tag("4331"), 0, "the agent outlived Prism");
 }
+
+/// The sandbox with Claude Code's grants (its settings and sign-in, the hook outputs), as
+/// `ClaudeCli` builds it.
+fn claude_sb(ws: &Workspace) -> (AgentSandbox, sandbox::claude::Grants) {
+    let g = sandbox::claude::grants(ws, "", None, Some(&home()), &[]);
+    sandbox::claude::ensure(ws, &g);
+    let s = AgentSandbox::with_mode(
+        &SandboxConfig::default(),
+        ws,
+        GateMode::LowIl,
+        &[],
+        &g.writable,
+    )
+    .unwrap();
+    assert_eq!(s.mode, GateMode::LowIl);
+    (s, g)
+}
+
+#[test]
+#[ignore]
+fn claudes_files_and_the_hook_outputs_are_open_and_prisms_own_state_is_not() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("claude-grants");
+    // The user's own `.claude.json` is never touched: a stand-in is made when there is none.
+    let json = home().join(".claude.json");
+    let made = !json.exists();
+    if made {
+        std::fs::write(&json, "{}").unwrap();
+    }
+    std::fs::write(ws.dir().join("prism.toml"), "x = 1\n").unwrap();
+    std::fs::write(ws.runs_dir().join("dispatches.jsonl"), "").unwrap_or_else(|_| {
+        std::fs::create_dir_all(ws.runs_dir()).unwrap();
+        std::fs::write(ws.runs_dir().join("dispatches.jsonl"), "").unwrap();
+    });
+    let (s, _g2) = claude_sb(&ws);
+    // What a hook writes.
+    assert!(cmd(&s, &ws, "echo {}>> .prism\\runs\\context.jsonl"));
+    assert!(cmd(&s, &ws, "echo {}> .prism\\runs\\mcp-requests\\a.json"));
+    // Claude's own folder and file in the user folder.
+    let mine = home().join(".claude").join("prism-smoke.txt");
+    assert!(cmd(&s, &ws, &format!("echo x> {}", mine.display())));
+    assert!(gone(&mine), "the settings folder was not writable");
+    assert!(cmd(
+        &s,
+        &ws,
+        &format!("echo {{\"a\":1}}> {}", json.display())
+    ));
+    assert!(std::fs::read_to_string(&json).unwrap().contains("\"a\""));
+    // Nothing else of the user folder, and none of Prism's state files.
+    let other = home().join("prism-smoke-claude-other.txt");
+    cmd(&s, &ws, &format!("echo x> {}", other.display()));
+    assert!(gone(&other), "the user folder opened up");
+    let sibling = home().join(".claude.json.prism-smoke");
+    cmd(&s, &ws, &format!("echo x> {}", sibling.display()));
+    let sibling_made = !gone(&sibling);
+    cmd(&s, &ws, "echo x> .prism\\prism.toml");
+    assert_eq!(
+        std::fs::read_to_string(ws.dir().join("prism.toml"))
+            .unwrap()
+            .trim(),
+        "x = 1"
+    );
+    cmd(&s, &ws, "echo x>> .prism\\runs\\dispatches.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(ws.runs_dir().join("dispatches.jsonl")).unwrap(),
+        ""
+    );
+    cmd(&s, &ws, "echo x> .prism\\runs\\x.txt");
+    assert!(gone(&ws.runs_dir().join("x.txt")), "wrote into runs");
+    if made {
+        let _ = std::fs::remove_file(&json);
+    }
+    // Claude saves `.claude.json` through a temporary file beside it; the user folder is shut,
+    // so this is the one place a sign-in file may not be rewritten. Reported, not asserted.
+    eprintln!("a file beside .claude.json could be made: {sibling_made}");
+}
+
+/// Whether `claude` is installed and signed in (`claude auth status --json`, only `loggedIn` read).
+fn claude_signed_in() -> bool {
+    Command::new("claude")
+        .args(["auth", "status", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .is_some_and(|v| v["loggedIn"].as_bool() == Some(true))
+}
+
+#[test]
+#[ignore]
+fn claude_code_answers_inside_the_sandbox() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !claude_signed_in() {
+        println!("skipped: Claude not signed in");
+        return;
+    }
+    let ws = workspace("claude-live");
+    let (s, _grants) = claude_sb(&ws);
+    let (bin, args) = sandbox::claude_program_for_tests("claude");
+    let mut line = args;
+    line.extend(
+        [
+            "-p",
+            "--output-format",
+            "text",
+            "--model",
+            "haiku",
+            "Reply with exactly the word: pong",
+        ]
+        .map(String::from),
+    );
+    let (b, a) = s.wrap(&bin, &line);
+    let out = Command::new(b)
+        .args(a)
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    eprintln!(
+        "exit {:?}\n{text}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("pong"),
+        "Claude did not answer inside the sandbox"
+    );
+}

@@ -207,9 +207,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                         });
                     }
                     Err(e) => {
-                        let _ = wiring.events.send(Event::Error {
-                            message: format!("{e:#}"),
-                        });
+                        let _ = wiring.events.send(crate::sandbox::failure_event(&e));
                         wiring.busy.store(false, Ordering::SeqCst);
                     }
                 }

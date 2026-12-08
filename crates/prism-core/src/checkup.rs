@@ -164,11 +164,46 @@ fn windows_sandbox(ws: &Workspace, cfg: &Config, out: &mut Vec<Line>) {
             fix: None,
         }),
     }
-    out.push(Line {
-        level: Level::Warn,
-        text: say("check_sandbox_windows_claude", &[]),
-        fix: None,
-    });
+    if matches!(
+        crate::sandbox::gate_mode(&cfg.sandbox),
+        crate::sandbox::GateMode::LowIl
+    ) {
+        let home = crate::sandbox::user_folder();
+        let claude = crate::sandbox::claude::grants(
+            ws,
+            "",
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            home.as_deref(),
+            &[],
+        );
+        let list: Vec<String> = claude
+            .writable
+            .iter()
+            .filter(|p| !p.starts_with(ws.dir()))
+            .map(|p| {
+                home.as_deref()
+                    .and_then(|h| p.strip_prefix(h).ok())
+                    .map_or_else(
+                        || p.display().to_string(),
+                        |r| format!("~\\{}", r.display()),
+                    )
+            })
+            .collect();
+        out.push(Line {
+            level: Level::Ok,
+            text: say(
+                "check_sandbox_windows_claude",
+                &[("list", &list.join(", "))],
+            ),
+            fix: None,
+        });
+    } else {
+        out.push(Line {
+            level: Level::Warn,
+            text: say("check_sandbox_windows_claude_off", &[]),
+            fix: None,
+        });
+    }
 }
 
 /// The message of one self-test try.

@@ -66,6 +66,25 @@ pub fn set_sandbox_folders(ws: &Workspace, folders: &[std::path::PathBuf]) -> Re
     set_toml_value(ws, "sandbox", "folders", &format!("[{}]", items.join(", ")))
 }
 
+/// Set `[models.<name>] profile`: the folder that model's backend keeps its settings and sign-in
+/// in (empty: its own default). The entry must exist; the sandbox lets the backend write there.
+pub fn set_model_profile(ws: &Workspace, name: &str, folder: &str) -> Result<()> {
+    let folder = folder.trim();
+    checked(name)?;
+    if folder.contains(['\n', '\r']) || folder.contains('#') {
+        bail!("a folder name with a line break or # cannot be saved");
+    }
+    let has_entry = std::fs::read_to_string(ws.config_path())
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.split('#').next().unwrap_or("").trim() == format!("[models.{name}]"));
+    if !has_entry {
+        bail!("there is no model called {name}");
+    }
+    let value = toml::Value::String(folder.to_string()).to_string();
+    set_toml_value(ws, &format!("models.{name}"), "profile", &value)
+}
+
 /// Set the check runs are judged by (`[check] cmd`; the kind stays).
 pub fn set_check(ws: &Workspace, cmd: &str) -> Result<()> {
     if cmd.trim().is_empty() || cmd.contains(['"', '\n', '\\']) {
@@ -148,6 +167,57 @@ mod tests {
         assert!(c.permissions.deny.len() > 5, "the deny list is kept");
         set_sandbox(&ws, true).unwrap();
         assert!(crate::config::Config::load(&ws).unwrap().sandbox.enabled);
+    }
+
+    #[test]
+    fn a_models_profile_folder_is_set_in_its_own_table_and_the_sandbox_follows_it() {
+        let (d, ws) = ws();
+        let text = std::fs::read_to_string(ws.config_path()).unwrap();
+        std::fs::write(
+            ws.config_path(),
+            format!(
+                "{text}\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"
+            ),
+        )
+        .unwrap();
+        let folder = d.path().join("profiles").join("a b");
+        set_model_profile(&ws, "work", &folder.display().to_string()).unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert_eq!(
+            c.models.entries["work"].profile,
+            folder.display().to_string()
+        );
+        assert_eq!(
+            c.models.entries["qwen4"].profile, "",
+            "the other entry is untouched"
+        );
+        // Changing it again rewrites the one line; empty puts the usual folder back.
+        set_model_profile(&ws, "work", "").unwrap();
+        let t = std::fs::read_to_string(ws.config_path()).unwrap();
+        assert_eq!(
+            t.lines().filter(|l| l.starts_with("profile =")).count(),
+            1,
+            "{t}"
+        );
+        // Claude's sandbox grant follows the folder (the first writable path).
+        set_model_profile(&ws, "work", &folder.display().to_string()).unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        let g =
+            crate::sandbox::claude::grants(&ws, &c.models.entries["work"].profile, None, None, &[]);
+        assert_eq!(g.writable[0], folder);
+        assert!(set_model_profile(&ws, "nope", "x").is_err());
+        assert!(set_model_profile(&ws, "../x", "x").is_err());
+        // pi's follows it too.
+        set_model_profile(&ws, "qwen4", &folder.display().to_string()).unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        let pi = crate::pi::PiCli::new("qwen4", &c.models.entries["qwen4"], &c.sandbox);
+        assert!(pi.profile_dirs().iter().any(|p| p.ends_with("a b")));
+        // The setting key does the same through Settings.
+        crate::settings::set(&ws, "profile.work", &serde_json::json!("")).unwrap();
+        assert_eq!(
+            crate::config::Config::load(&ws).unwrap().models.entries["work"].profile,
+            ""
+        );
     }
 
     #[test]

@@ -4,6 +4,9 @@
 # `cargo test -p prism --test winsandbox -- --ignored --test-threads=1`, once from the ssh session
 # and, when someone is signed in at the VM's desktop, once more from that desktop session (a
 # normal logon, not the elevated ssh one).
+# The suite has two Claude cases: the grants (no sign-in needed) and Claude answering inside the
+# sandbox, which prints "skipped: Claude not signed in" and passes unless `claude` is installed
+# and signed in inside the VM (only its owner can sign in; this script never does).
 # Usage: scripts/vm-sandbox-smoke.sh [VM_DIR]   (default ~/vm/win11; the VM must be running)
 set -euo pipefail
 VM=${1:-$HOME/vm/win11}
@@ -20,19 +23,19 @@ git ls-files -co --exclude-standard -z | tar czf "$TMP/src.tgz" --null -T -
 ssh_vm "New-Item -ItemType Directory -Force $DEST | Out-Null; cd $DEST; tar xzf C:\\Users\\builder\\prism-src.tgz; icacls C:\\Users\\builder\\wsp /setowner builder /T /C /Q | Out-Null"
 
 echo "== smoke suite, ssh session (elevated)"
-ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 2>&1 | Select-String -Pattern '^test |panicked|test result'"
+ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside'"
 
 echo "== smoke suite, desktop session"
 cat > "$TMP/desk.ps1" <<EOF
 \$log = 'C:\\Users\\builder\\prism-smoke-desktop.log'
 Remove-Item \$log -ErrorAction SilentlyContinue
-\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c cd /d $DEST && cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 > \$log 2>&1 & echo SMOKE-END >> \$log"
+\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c cd /d $DEST && cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture > \$log 2>&1 & echo SMOKE-END >> \$log"
 \$p = New-ScheduledTaskPrincipal -UserId builder -LogonType Interactive
 Register-ScheduledTask -TaskName PrismSandboxSmoke -Action \$a -Principal \$p -Force | Out-Null
 Start-ScheduledTask PrismSandboxSmoke
 for (\$i = 0; \$i -lt 900; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (Select-String -Quiet SMOKE-END \$log)) { break } }
 Unregister-ScheduledTask PrismSandboxSmoke -Confirm:\$false
-Select-String -Path \$log -Pattern '^test |panicked|test result'
+Select-String -Path \$log -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside'
 EOF
 if ssh_vm "query user 2>&1" | grep -qi "console.*active"; then
   (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/desk.ps1" builder@127.0.0.1:C:/Users/builder/prism-smoke-desk.ps1)

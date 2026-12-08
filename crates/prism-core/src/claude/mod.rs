@@ -128,6 +128,12 @@ pub struct ClaudeCli {
     pub(crate) binary: String,
     /// Set for a `[models.<name>]` entry with a `base_url`: the same CLI, another server.
     pub(crate) endpoint: Option<Endpoint>,
+    /// `[sandbox]`, set by [`Self::with_sandbox`]: on Windows, Claude Code has no sandbox of its
+    /// own, so Prism's wraps it (see `sandbox::claude`).
+    pub(crate) sandbox: Option<crate::config::SandboxConfig>,
+    /// The `profile` of a `[models.<name>]` entry: Claude's settings and sign-in folder
+    /// (`CLAUDE_CONFIG_DIR`). Empty: Claude's own.
+    pub(crate) profile: String,
 }
 
 /// A server that speaks Anthropic's /v1/messages other than Anthropic's own.
@@ -171,7 +177,17 @@ impl ClaudeCli {
             name: name.to_string(),
             binary: cli::resolve("latest").unwrap_or_else(|_| binary()),
             endpoint: None,
+            sandbox: None,
+            profile: String::new(),
         }
+    }
+
+    /// Run inside Prism's sandbox where Claude Code has none (native Windows), with the settings
+    /// folder `profile` (may be empty).
+    pub fn with_sandbox(mut self, cfg: &crate::config::SandboxConfig, profile: &str) -> Self {
+        self.sandbox = Some(cfg.clone());
+        self.profile = profile.to_string();
+        self
     }
 
     /// The backend of a `[models.<name>]` entry with a `base_url`; `cli` is the claude backend's.
@@ -197,21 +213,28 @@ impl ClaudeCli {
             name: name.to_string(),
             binary: cli::resolve(cli.unwrap_or("latest"))?,
             endpoint: None,
+            sandbox: None,
+            profile: String::new(),
         })
     }
 
-    pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> ProcessSpec {
+    pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> Result<ProcessSpec> {
         let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         if spec.sandbox.is_some() {
             crate::sandbox::hide_placeholders(&spec.ws);
         }
-        ProcessSpec {
+        let mut env = self.call_env(spec, tmp.env_path());
+        if !self.profile.trim().is_empty() {
+            env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
+        }
+        let (binary, argv) = self.wrapped(spec, argv)?;
+        Ok(ProcessSpec {
             stdin: None,
             ws: spec.ws.clone(),
             backend: self.name.clone(),
-            binary: self.binary.clone(),
+            binary,
             argv,
-            env: self.call_env(spec, tmp.env_path()),
+            env,
             model: spec.model.clone(),
             price: self.endpoint.as_ref().map(|e| e.price),
             tmp: Some(tmp),
@@ -223,7 +246,61 @@ impl ClaudeCli {
                 Compaction::Window(n) => Some(n),
                 _ => None,
             },
+        })
+    }
+
+    /// The program and arguments as they must be run: inside Prism's sandbox on Windows (when
+    /// `[sandbox]` is on), where Claude Code has none; as they are elsewhere, where its own
+    /// bubblewrap or Seatbelt does it. `Err` is [`crate::sandbox::Unavailable`] when the sandbox
+    /// cannot start and the person did not choose to go without it this once.
+    fn wrapped(&self, spec: &CallSpec, argv: Vec<String>) -> Result<(String, Vec<String>)> {
+        // `$PRISM_TEST_SANDBOX_UNAVAILABLE` (tests only) makes any system behave as one whose
+        // sandbox cannot start, with that reason, so the failure card can be driven anywhere.
+        let forced = std::env::var(crate::sandbox::FORCE_UNAVAILABLE_ENV).ok();
+        let Some(cfg) = self
+            .sandbox
+            .as_ref()
+            .filter(|c| c.enabled && (cfg!(windows) || forced.is_some()))
+        else {
+            return Ok((self.binary.clone(), argv));
+        };
+        let (bin, mut line) = crate::pi::program_of(&self.binary);
+        line.extend(argv);
+        let install: Vec<std::path::PathBuf> = {
+            let exts: &[&str] = &["exe", "cmd"];
+            crate::shell::find_on_path(&self.binary, exts)
+                .or_else(|| {
+                    let p = std::path::Path::new(&self.binary);
+                    p.is_file().then(|| p.to_path_buf())
+                })
+                .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
+                .into_iter()
+                .collect()
+        };
+        let home = crate::sandbox::user_folder();
+        let g = crate::sandbox::claude::grants(
+            &spec.ws,
+            &self.profile,
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            home.as_deref(),
+            &install,
+        );
+        crate::sandbox::claude::ensure(&spec.ws, &g);
+        let mut cfg = cfg.clone();
+        cfg.read_folders
+            .extend(g.readable.iter().map(|p| p.display().to_string()));
+        let sandbox = match forced {
+            Some(why) => crate::sandbox::AgentSandbox::with_mode(
+                &cfg,
+                &spec.ws,
+                crate::sandbox::GateMode::Bare(why),
+                &spec.hide,
+                &g.writable,
+            ),
+            None => crate::sandbox::AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &g.writable),
         }
+        .map_err(anyhow::Error::new)?;
+        Ok(sandbox.wrap(&bin, &line))
     }
 
     fn version(&self) -> String {
@@ -290,7 +367,7 @@ impl Backend for ClaudeCli {
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let spec = with_session_id(&req.spec);
         let argv = self.argv(&spec, false);
-        let mut process = self.process(&spec, argv);
+        let mut process = self.process(&spec, argv)?;
         // On stdin, so a prompt that starts with `--` is never read as a flag and its size is
         // not limited by the argument list.
         process.stdin = Some(req.prompt.clone());
@@ -724,6 +801,35 @@ mod tests {
             "'/opt/my dir/prism' hook repin"
         );
         assert!(v["hooks"].get("PreToolUse").is_none());
+    }
+
+    #[test]
+    fn a_sandbox_that_cannot_start_stops_the_call_with_the_reason_and_runs_once_when_allowed() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = crate::workspace::Workspace::at(t.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let cli =
+            ClaudeCli::new("claude").with_sandbox(&crate::config::SandboxConfig::default(), "");
+        let mut spec = spec();
+        spec.ws = ws.clone();
+        std::env::set_var(crate::sandbox::FORCE_UNAVAILABLE_ENV, "no token");
+        let err = cli
+            .process(&spec, vec!["-p".into()])
+            .err()
+            .expect("stopped");
+        let crate::stream::Event::SandboxUnavailable { why } = crate::sandbox::failure_event(&err)
+        else {
+            panic!("{err:#}");
+        };
+        assert_eq!(why, "no token");
+        crate::sandbox::allow_bare_once(&ws);
+        let p = cli.process(&spec, vec!["-p".into()]).unwrap();
+        assert_eq!(p.argv, ["-p"], "the once-allowed call runs as it is");
+        // Only once.
+        assert!(cli.process(&spec, vec![]).is_err());
+        std::env::remove_var(crate::sandbox::FORCE_UNAVAILABLE_ENV);
+        // A sandbox that is off, or no sandbox configured, never stops it.
+        assert!(ClaudeCli::new("claude").process(&spec, vec![]).is_ok());
     }
 
     #[test]

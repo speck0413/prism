@@ -249,6 +249,16 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 }
             ))
         }
+        k if k.starts_with("profile.") => {
+            let name = &k["profile.".len()..];
+            let folder = text(value)?;
+            edit::set_model_profile(ws, name, &folder)?;
+            Ok(if folder.trim().is_empty() {
+                format!("{name} keeps its sign-in in its usual folder.")
+            } else {
+                format!("{name} keeps its sign-in in {}.", folder.trim())
+            })
+        }
         "check" => {
             let c = text(value)?;
             edit::set_check(ws, &c)?;

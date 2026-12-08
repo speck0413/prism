@@ -141,6 +141,8 @@ pub struct SetupState {
     /// project), and a broad folder waiting for its second confirmation.
     folder_scope: usize,
     folder_confirm: Option<std::path::PathBuf>,
+    /// Folders: the sign-in folder typed for each of your own models (by name), not yet saved.
+    profile_draft: std::collections::BTreeMap<String, String>,
     /// What the workspace (here or on the host) said last, through the one trait.
     pub(crate) data: Option<Settings>,
     preloading: bool,
@@ -672,6 +674,7 @@ impl App {
                 }
             }
         }
+        self.profiles_section(ui);
         if let Some((p, confirmed)) = add {
             let scope = scopes[self.setup.folder_scope.min(2)];
             match grants::add(&ws, &p, scope, confirmed) {
@@ -681,6 +684,76 @@ impl App {
                 )),
                 Err(Refusal::Broad(_)) => self.setup.folder_confirm = Some(p),
                 Err(e) => self.toast(e.to_string()),
+            }
+        }
+    }
+
+    /// Where each of your own models keeps its sign-in and settings (`[models.<name>] profile`).
+    /// The sandbox lets the assistant change files there, wherever it is.
+    fn profiles_section(&mut self, ui: &mut Ui) {
+        let entries: Vec<(String, String)> = self
+            .setup
+            .data
+            .as_ref()
+            .and_then(|d| d.config["models"].as_object())
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v.is_object())
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v["profile"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        let mut save: Option<(String, String)> = None;
+        section(ui, "Where each assistant keeps its sign-in", |ui| {
+            help(
+                ui,
+                "Leave a line empty to use the assistant's usual folder. The agent may change files in the folder you give here, and nowhere else outside this project.",
+            );
+            for (name, saved) in &entries {
+                let draft = self
+                    .setup
+                    .profile_draft
+                    .entry(name.clone())
+                    .or_insert_with(|| saved.clone());
+                ui.label(RichText::new(name).text_style(theme::dense()));
+                ui.horizontal(|ui| {
+                    let r = text_field(ui, draft, "The assistant's usual folder");
+                    accessible_name(ui.ctx(), &r, &format!("Sign-in folder for {name}"));
+                    if button_compact(ui, "Choose…", true).clicked() {
+                        if let Some(p) = crate::os::pick_folder() {
+                            *draft = p.display().to_string();
+                        }
+                    }
+                    let changed = draft.trim() != saved.trim();
+                    let b = button_compact(ui, "Save", changed);
+                    accessible_name(ui.ctx(), &b, &format!("Save sign-in folder for {name}"));
+                    if b.clicked() {
+                        save = Some((name.clone(), draft.trim().to_string()));
+                    }
+                });
+            }
+        });
+        if let Some((name, folder)) = save {
+            let key = format!("profile.{name}");
+            let ok = if folder.is_empty() {
+                format!("{name} uses its usual folder")
+            } else {
+                format!("{name} keeps its sign-in in that folder")
+            };
+            if self.change(
+                &ok,
+                |api| api.settings_set(&key, &folder.clone().into()),
+                "That folder couldn't be saved.",
+            ) {
+                self.setup.profile_draft.remove(&name);
             }
         }
     }

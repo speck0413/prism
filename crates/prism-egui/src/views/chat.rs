@@ -75,6 +75,11 @@ pub struct ChatState {
     gen: u64,
     conn: Conn,
     pending: Vec<(String, SendOpts)>,
+    /// The message last handed to the session, to send again when the person chooses "Run
+    /// without it this once" on the sandbox card.
+    last_sent: Option<(String, SendOpts)>,
+    /// Why the sandbox could not start: the red Needs-you card shows it until answered.
+    sandbox_card: Option<String>,
     busy: bool,
     model: String,
     limit: Option<u64>,
@@ -567,6 +572,15 @@ impl App {
             Event::GuardTripped { message, .. } => {
                 c.notice(format!("Stopped to be safe: {message}"), true)
             }
+            Event::SandboxUnavailable { why } => {
+                c.busy = false;
+                c.partial.clear();
+                c.sandbox_card = Some(why.clone());
+                self.log(format!(
+                    "the sandbox could not start: {}",
+                    fmt::clip(&why, 300)
+                ));
+            }
             Event::Error { message } => {
                 c.busy = false;
                 c.partial.clear();
@@ -877,6 +891,8 @@ impl App {
         };
         match sent {
             Ok(d) => {
+                self.chat.last_sent = Some((prompt.to_string(), opts.clone()));
+                self.chat.sandbox_card = None;
                 if !self.chat.busy {
                     self.chat.busy_from = Some(std::time::Instant::now());
                 }
@@ -1502,6 +1518,72 @@ impl App {
         }
     }
 
+    /// The red Needs-you card of a sandbox that could not start (W11): the message was not run.
+    /// "Run without it this once" lets the next call of this project go without it and sends the
+    /// message again; "Cancel" leaves it unsent. Never run unsandboxed silently.
+    fn sandbox_card(&mut self, ui: &mut Ui) {
+        let Some(why) = self.chat.sandbox_card.clone() else {
+            return;
+        };
+        let t = *theme::current(ui.ctx());
+        let mut run = false;
+        let mut cancel = false;
+        egui::Frame::new()
+            .fill(t.needs_you.bg)
+            .stroke(egui::Stroke::new(1.0, t.needs_you.border))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(prism_core::sandbox::unavailable_text(&why))
+                                .color(t.text_primary),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.label(
+                    RichText::new("Your message was not run. Nothing runs without the sandbox unless you say so.")
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
+                ui.horizontal(|ui| {
+                    if danger_button(ui, "Run without it this once").clicked() {
+                        run = true;
+                    }
+                    if button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            self.chat.sandbox_card = None;
+            if let Some(ws) = self.ws().cloned() {
+                prism_core::sandbox::allow_bare_once(&ws);
+            }
+            match self.chat.last_sent.clone() {
+                Some((prompt, opts)) => {
+                    self.chat
+                        .notice("Running this message without the sandbox, once.", true);
+                    self.send_now_with(&prompt, opts);
+                }
+                None => self.chat.notice(
+                    "Send your message again to run it without the sandbox.",
+                    false,
+                ),
+            }
+        }
+        if cancel {
+            self.chat.sandbox_card = None;
+            self.chat
+                .notice("Cancelled. The message was not run.", false);
+        }
+    }
+
     /// The topic card: a small framed multiple choice above the message box while an offer
     /// waits. Numbers or arrows pick a line, Space ticks, Enter goes on, Esc keeps it here; the
     /// keys are the card's only while the message box is empty (typing is never blocked, and a
@@ -1894,6 +1976,7 @@ impl App {
     fn chat_input(&mut self, ui: &mut Ui) {
         let who = self.answering();
         let t = *theme::current(ui.ctx());
+        self.sandbox_card(ui);
         self.topic_card(ui);
         if self.chat.select.is_some() {
             self.select_bar(ui, &t);
