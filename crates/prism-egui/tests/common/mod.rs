@@ -131,6 +131,9 @@ impl Env {
         std::env::set_var("PRISM_CLAUDE_BIN", &script);
         std::env::set_var("PRISM_TEST_DIR", p("t"));
         std::env::set_var("PRISM_TRUST_DIR", p("trust"));
+        // Nothing a test opens reaches the user's own list of projects.
+        std::fs::create_dir_all(p("state")).unwrap();
+        std::env::set_var("PRISM_STATE_DIR", p("state"));
         std::env::set_var("XDG_CACHE_HOME", p("cache"));
         std::env::set_var("PRISM_CLAUDE_VERSIONS", p("versions"));
         std::env::set_var(

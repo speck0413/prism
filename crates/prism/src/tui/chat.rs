@@ -260,7 +260,6 @@ impl App {
     fn chat_start(&mut self, kind: Kind) -> anyhow::Result<()> {
         self.chat_open_topics();
         let setup = &self.rl.setup;
-        let backend = setup.backend(None)?;
         let resume = if self.chat.succeeded && !self.chat.sid.is_empty() {
             Some(self.chat.sid.clone())
         } else {
@@ -287,6 +286,8 @@ impl App {
                 req.spec.deny.push(format!("Read(./{rel}/**)"));
             }
         }
+        // The model chosen for the chat brings its own backend.
+        let backend = setup.backend(Some(&req.spec.backend))?;
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
         self.chat.profile = Some(profile);

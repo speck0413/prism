@@ -100,10 +100,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "plan-card-update",
         include_str!("defaults/prompts/plan-card-update.md"),
     ),
-    (
-        "build-card",
-        include_str!("defaults/prompts/build-card.md"),
-    ),
+    ("build-card", include_str!("defaults/prompts/build-card.md")),
     (
         "build-final",
         include_str!("defaults/prompts/build-final.md"),
@@ -414,6 +411,23 @@ mod tests {
         assert_eq!(Template::parse("a\nb\n").body, "a\nb");
         assert_eq!(Template::parse("a\nb\n\n").body, "a\nb\n");
         assert_eq!(Template::parse("---\nk: v\n---\nbody\n").setting("k"), "v");
+    }
+
+    #[test]
+    fn no_prompt_starts_a_background_process_with_start_b() {
+        // MSYS turns `/b` into a path (`B:\`) and a "drive not found" dialog opens on the
+        // person's desktop; a background child started that way can show windows there.
+        for (name, text) in DEFAULTS {
+            let low = text.to_lowercase();
+            assert!(
+                !low.contains("start /b"),
+                "{name} tells the agent to `start /b`"
+            );
+            assert!(
+                !low.contains("start /min"),
+                "{name} tells the agent to `start /min`"
+            );
+        }
     }
 
     #[test]

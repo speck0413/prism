@@ -334,3 +334,28 @@ fn the_overhead_probe_measures_each_profile_with_its_own_flags() {
     let same = probe_total(&env, &setup, None);
     assert_eq!(same, ask);
 }
+
+#[test]
+fn a_chat_on_a_model_of_your_own_runs_on_that_models_backend() {
+    // The window used the project's default backend (Claude) for a chat whose model is a pi
+    // model: "Something went wrong while talking to Claude".
+    let env = Env::new();
+    env.set_modes(
+        "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4\"\n",
+    );
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, Some("qwen4"), None, &[])
+        .unwrap();
+    assert_eq!(req.spec.backend, "qwen4");
+    let backend = setup.backend(Some(&req.spec.backend)).unwrap();
+    assert_eq!(backend.name(), "qwen4");
+    // Another chat in the same project still goes to Claude.
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, Some("haiku"), None, &[])
+        .unwrap();
+    assert_eq!(
+        setup.backend(Some(&req.spec.backend)).unwrap().name(),
+        "claude"
+    );
+}

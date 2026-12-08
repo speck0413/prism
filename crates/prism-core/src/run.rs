@@ -209,6 +209,7 @@ pub fn start(
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let setup = Setup::load(ws)?;
+    let _scope = crate::stop::RunScope::enter();
     let opts = Opts {
         request: request.to_string(),
         check: check.map(str::to_string),
@@ -242,6 +243,7 @@ pub fn answer(
         )
     })?;
     let setup = Setup::load(ws)?;
+    let _scope = crate::stop::RunScope::enter();
     let opts = Opts {
         cont: true,
         choice: Some(choice),
@@ -339,6 +341,12 @@ fn changed(
         .filter(|(k, h)| now.get(*k) != Some(*h) && !carries_id(k, own))
         .map(|(k, _)| k.clone())
         .collect()
+}
+
+/// The run ended because the person pressed Stop: nothing waits for an answer, the files stay.
+fn stopped_by_person(ws: &Workspace) -> Outcome {
+    RunState::clear(ws);
+    Outcome::Left
 }
 
 /// Run `opts.request`. `log` gets one plain line per step.
@@ -472,6 +480,9 @@ pub fn run(
     }
     state.request = request.clone();
     loop {
+        if crate::stop::cancelled() {
+            return Ok(stopped_by_person(ws));
+        }
         let rung = &rungs[ri];
         let last_rung = ri + 1 >= rungs.len();
         state.rung = ri;
@@ -519,7 +530,14 @@ pub fn run(
         // Saved before the call too, so the dashboard can say what is running.
         state.needs_you = None;
         state.save(ws);
-        let out = dispatch(ws, setup, call)?;
+        let out = match dispatch(ws, setup, call) {
+            // The call was ended by the Stop button: that is not a failure.
+            Err(_) if crate::stop::cancelled() => return Ok(stopped_by_person(ws)),
+            r => r?,
+        };
+        if crate::stop::cancelled() {
+            return Ok(stopped_by_person(ws));
+        }
         state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
         state.session_id = out.session_id.clone();
         state.session_model = Some(rung.model.clone());
@@ -609,11 +627,16 @@ pub fn run(
             let _ = std::fs::remove_file(report_path(ws));
             let env = [("PRISM_TESTS", report_path(ws).display().to_string())];
             let result = flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env)?;
+            if crate::stop::cancelled() {
+                return Ok(stopped_by_person(ws));
+            }
             let zero = matches!(result, CheckResult::Exit(0));
             match judge(need, zero, read_report(ws)) {
                 Judged::Pass => return Ok(Outcome::Done),
                 Judged::NoTests => lacking = Some(("build_no_tests", "run_no_tests_tail")),
-                Judged::Skipped => lacking = Some(("build_skipped_tests", "run_skipped_tests_tail")),
+                Judged::Skipped => {
+                    lacking = Some(("build_skipped_tests", "run_skipped_tests_tail"))
+                }
                 Judged::Failed => {
                     let text = std::fs::read_to_string(&logp).unwrap_or_default();
                     let lines: Vec<&str> = text.lines().collect();
@@ -764,10 +787,22 @@ mod tests {
         assert_eq!(judge(Tests::Off, true, None), Judged::Pass);
         assert_eq!(judge(Tests::Off, false, rep(5, 0)), Judged::Failed);
         for need in [Tests::Setup, Tests::Card, Tests::Final] {
-            assert_eq!(judge(need, true, None), Judged::NoTests, "{need:?}: nothing reported");
-            assert_eq!(judge(need, true, rep(0, 0)), Judged::NoTests, "{need:?}: zero tests");
+            assert_eq!(
+                judge(need, true, None),
+                Judged::NoTests,
+                "{need:?}: nothing reported"
+            );
+            assert_eq!(
+                judge(need, true, rep(0, 0)),
+                Judged::NoTests,
+                "{need:?}: zero tests"
+            );
             assert_eq!(judge(need, true, rep(3, 0)), Judged::Pass, "{need:?}");
-            assert_eq!(judge(need, false, rep(3, 0)), Judged::Failed, "{need:?}: tests failed");
+            assert_eq!(
+                judge(need, false, rep(3, 0)),
+                Judged::Failed,
+                "{need:?}: tests failed"
+            );
         }
         // Skipped acceptance tests are fine on the way, not at the end.
         assert_eq!(judge(Tests::Card, true, rep(3, 2)), Judged::Pass);
@@ -780,7 +815,10 @@ mod tests {
         assert!(carries_id("tests/t01_test.go", "T01"));
         assert!(!carries_id("tests/test_T02.py", "T01"));
         assert!(!carries_id("tests/test_T010.py", "T01"));
-        assert!(!carries_id("tests/T01/test_other.py", "T01"), "the folder does not count");
+        assert!(
+            !carries_id("tests/T01/test_other.py", "T01"),
+            "the folder does not count"
+        );
         assert!(!carries_id("tests/test_T01.py", ""));
         let d = tempfile::tempdir().unwrap();
         let r = d.path();
@@ -794,11 +832,18 @@ mod tests {
         std::fs::write(r.join("tests/test_new.py"), "b").unwrap();
         std::fs::write(r.join("tests/__pycache__/x.pyc"), "b").unwrap();
         let now = trust::hash_matching(r, "tests/**");
-        assert!(changed(&before, &now, "T01").is_empty(), "own file and a new file are fine");
+        assert!(
+            changed(&before, &now, "T01").is_empty(),
+            "own file and a new file are fine"
+        );
         std::fs::write(r.join("tests/test_T02.py"), "b").unwrap();
         let now = trust::hash_matching(r, "tests/**");
         assert_eq!(changed(&before, &now, "T01"), ["tests/test_T02.py"]);
-        assert_eq!(changed(&before, &now, ""), ["tests/test_T01.py", "tests/test_T02.py"], "no id: all frozen");
+        assert_eq!(
+            changed(&before, &now, ""),
+            ["tests/test_T01.py", "tests/test_T02.py"],
+            "no id: all frozen"
+        );
     }
 
     #[test]
@@ -828,7 +873,10 @@ mod tests {
         std::fs::write(d.path().join(CHECK_SCRIPT), "exit 0\n").unwrap();
         assert_eq!(use_check_script(&ws).as_deref(), Some("sh prism-check.sh"));
         let cfg = Config::load(&ws).unwrap();
-        assert_eq!(gate_command(&ws.root, &cfg).as_deref(), Some("sh prism-check.sh"));
+        assert_eq!(
+            gate_command(&ws.root, &cfg).as_deref(),
+            Some("sh prism-check.sh")
+        );
     }
 
     /// The check as a project would write it, run the way a build runs it: a script that finds no
@@ -845,12 +893,31 @@ mod tests {
             let _ = std::fs::remove_file(report_path(&ws));
             let env = [("PRISM_TESTS", report_path(&ws).display().to_string())];
             let log = d.path().join("g.log");
-            let r = flow::run_check_env(&ws, &cfg, cmd, &log, Duration::from_secs(20), &env).unwrap();
+            let r =
+                flow::run_check_env(&ws, &cfg, cmd, &log, Duration::from_secs(20), &env).unwrap();
             judge(need, matches!(r, CheckResult::Exit(0)), read_report(&ws))
         };
-        assert_eq!(run("echo No tests are set up yet", Tests::Card), Judged::NoTests);
-        assert_eq!(run("echo '{\"ran\": 0}' > \"$PRISM_TESTS\"", Tests::Card), Judged::NoTests);
-        assert_eq!(run("echo '{\"ran\": 4, \"skipped\": 0}' > \"$PRISM_TESTS\"", Tests::Card), Judged::Pass);
-        assert_eq!(run("echo '{\"ran\": 4}' > \"$PRISM_TESTS\"; exit 1", Tests::Card), Judged::Failed);
+        assert_eq!(
+            run("echo No tests are set up yet", Tests::Card),
+            Judged::NoTests
+        );
+        assert_eq!(
+            run("echo '{\"ran\": 0}' > \"$PRISM_TESTS\"", Tests::Card),
+            Judged::NoTests
+        );
+        assert_eq!(
+            run(
+                "echo '{\"ran\": 4, \"skipped\": 0}' > \"$PRISM_TESTS\"",
+                Tests::Card
+            ),
+            Judged::Pass
+        );
+        assert_eq!(
+            run(
+                "echo '{\"ran\": 4}' > \"$PRISM_TESTS\"; exit 1",
+                Tests::Card
+            ),
+            Judged::Failed
+        );
     }
 }

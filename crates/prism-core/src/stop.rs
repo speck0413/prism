@@ -7,7 +7,7 @@
 //! unsafe to do inside a handler is done there.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::Duration;
 
@@ -15,14 +15,64 @@ static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static LOCK: Mutex<Option<PathBuf>> = Mutex::new(None);
 static INSTALLED: Once = Once::new();
+/// A window's Stop was pressed: the run in this process ends at the next step and goes no further.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+thread_local! {
+    /// This thread runs a window's run: the processes it starts belong to that run.
+    static IN_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The groups started by a window's run (a subset of `GROUPS`).
+static RUN_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// A window's run, on the thread that holds this: Stop reaches the processes it starts and no
+/// others (a chat going on beside it is left alone). An earlier Stop does not count for it, and
+/// this one's does not count for what comes after.
+pub struct RunScope;
+
+impl RunScope {
+    pub fn enter() -> Self {
+        CANCELLED.store(false, Ordering::SeqCst);
+        IN_RUN.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        IN_RUN.with(|c| c.set(false));
+        CANCELLED.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A process group the run started, to be stopped if the run is.
 pub(crate) fn track(pgid: u32) {
     held(&GROUPS).push(pgid);
+    if IN_RUN.with(std::cell::Cell::get) {
+        held(&RUN_GROUPS).push(pgid);
+        // Stop was pressed just before this process started: it must not outlive the press.
+        if cancelled() {
+            crate::engine::kill_group(pgid);
+        }
+    }
+}
+
+/// A window's Stop for the run going in this process: the processes it started (whole trees) are
+/// killed and the run ends as stopped, without starting anything more. The files stay as they are.
+pub fn cancel() {
+    CANCELLED.store(true, Ordering::SeqCst);
+    for g in held(&RUN_GROUPS).clone() {
+        crate::engine::kill_group(g);
+    }
+}
+
+/// Whether Stop was pressed for the run going now.
+pub fn cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
 }
 
 /// The groups being tracked now (for tests of the stop path).
@@ -34,6 +84,7 @@ pub(crate) fn tracked() -> Vec<u32> {
 /// The group has ended (and been cleaned up): it must never be signalled afterwards.
 pub(crate) fn untrack(pgid: u32) {
     held(&GROUPS).retain(|g| *g != pgid);
+    held(&RUN_GROUPS).retain(|g| *g != pgid);
 }
 
 /// Stop the processes the run started, without ending the program (a window's Stop now).

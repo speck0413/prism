@@ -51,6 +51,81 @@ pub struct RunsState {
     pub(crate) chat_topics: std::collections::HashMap<String, String>,
     /// Why the sandbox could not start for the run just asked for (the run did not start).
     pub(crate) sandbox_card: Option<String>,
+    /// A call's record, open in its own window.
+    record: Option<RecordView>,
+    /// Stop was clicked and waits for the person to confirm.
+    pub(crate) confirm_stop: bool,
+    /// Stop was confirmed: the run is ending.
+    pub(crate) stopping: bool,
+}
+
+/// A call's record as the window shows it.
+struct RecordView {
+    path: std::path::PathBuf,
+    /// Who spoke or what was done, and the words.
+    lines: Vec<(String, String)>,
+    /// The file is longer than what is shown.
+    cut: bool,
+}
+
+/// How much of a record the window reads (bytes).
+const RECORD_MAX: u64 = 2_000_000;
+
+/// The start of a file as text: UTF-8, anything else replaced; and whether more follows.
+fn read_capped(path: &std::path::Path, max: u64) -> std::io::Result<(String, bool)> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let f = std::fs::File::open(path)?;
+    f.take(max + 1).read_to_end(&mut buf)?;
+    let cut = buf.len() as u64 > max;
+    buf.truncate(max as usize);
+    if cut {
+        // Stop at the last whole line, so no half a line is shown.
+        if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+            buf.truncate(i);
+        }
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), cut))
+}
+
+/// The record in plain words: the answer's text and what it did, one entry each. Lines the
+/// backend's parser knows are shown that way; when it knows none, the lines are shown as they are.
+fn readable(
+    text: &str,
+    parse: Option<prism_core::backend::TranscriptParser>,
+) -> Vec<(String, String)> {
+    use prism_core::stream::Event;
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(parse) = parse {
+        for line in text.lines() {
+            for e in parse(line) {
+                match e {
+                    Event::Text { text } if !text.trim().is_empty() => {
+                        out.push(("The assistant said".into(), text))
+                    }
+                    Event::ToolUse { name, input, .. } => out.push((
+                        crate::views::chat::tool_label(&name).to_string(),
+                        crate::views::chat::tool_summary(&name, &input.to_string()),
+                    )),
+                    Event::ToolResult {
+                        is_error, preview, ..
+                    } if !preview.trim().is_empty() => out.push((
+                        if is_error { "It failed" } else { "It got back" }.into(),
+                        preview,
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| ("Line".to_string(), l.to_string()))
+            .collect();
+    }
+    out
 }
 
 /// Starts the error text of a run that did not start because the sandbox could not.
@@ -238,6 +313,94 @@ impl App {
         self.runs.started_spent = self.runs.total.cost_usd;
         self.runs.progress.clear();
         self.runs.result = None;
+        self.runs.confirm_stop = false;
+        self.runs.stopping = false;
+    }
+
+    /// Read a call's record and show it in a window of its own.
+    fn show_record(&mut self, r: &DispatchRecord) {
+        let path = std::path::PathBuf::from(&r.transcript);
+        let parser = self
+            .ws()
+            .and_then(|ws| prism_core::config::Config::load(ws).ok())
+            .and_then(|c| prism_core::backend::resolve(&c, &r.backend).ok())
+            .and_then(|b| b.transcript_parser());
+        let (text, cut) = match read_capped(&path, RECORD_MAX) {
+            Ok(t) => t,
+            Err(e) => {
+                self.problem(Problem::new(
+                    "The record couldn't be read.",
+                    format!("{}: {e}", path.display()),
+                ));
+                return;
+            }
+        };
+        self.runs.record = Some(RecordView {
+            path,
+            lines: readable(&text, parser),
+            cut,
+        });
+    }
+
+    fn record_dialog(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.runs.record.as_ref() else {
+            return;
+        };
+        let t = *theme::current(ctx);
+        let mut close = false;
+        let mut open_file = false;
+        let out = dialog_with(
+            ctx,
+            "run_record",
+            760.0,
+            "What happened in this call",
+            |ui, part| {
+                if part == Part::Body {
+                    egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 220.0).max(160.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if view.lines.is_empty() {
+                            ui.label("Nothing was recorded for this call.");
+                        }
+                        for (who, text) in &view.lines {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(who)
+                                    .text_style(theme::dense())
+                                    .color(t.text_secondary),
+                            );
+                            ui.add(egui::Label::new(RichText::new(text).color(t.text_primary)).wrap());
+                        }
+                        if view.cut {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("The rest is too long to show here. \"Open the file\" has all of it.")
+                                    .text_style(theme::dense())
+                                    .color(t.text_secondary),
+                            );
+                        }
+                    });
+                } else {
+                    close |= primary_button(ui, "Close").clicked();
+                    open_file |= quiet_button(ui, "Open the file").clicked();
+                }
+            },
+        );
+        if out.closed || close {
+            self.runs.record = None;
+        } else if open_file {
+            let p = view.path.clone();
+            (self.cfg.open_path)(&p);
+        }
+    }
+
+    /// Stop the run going now: its processes end (the whole tree) and the files stay as they are.
+    fn stop_run(&mut self) {
+        self.runs.confirm_stop = false;
+        self.runs.stopping = true;
+        self.log("stopping the run");
+        prism_core::stop::cancel();
     }
 
     pub(crate) fn on_run_line(&mut self, line: String) {
@@ -253,6 +416,8 @@ impl App {
         use prism_core::run::Outcome;
         self.runs.answering = false;
         self.runs.started = None;
+        self.runs.stopping = false;
+        self.runs.confirm_stop = false;
         self.refresh_runs_quietly(false);
         self.dash.dirty = true;
         let spent = (self.runs.total.cost_usd - self.runs.started_spent).max(0.0);
@@ -270,9 +435,9 @@ impl App {
                         true,
                         format!("Stopped. Your files stay as they are. Cost {cost}."),
                     ),
-                    Outcome::NeedsYou { why } | Outcome::NoTests { why } | Outcome::Install { why } => {
-                        (false, format!("Needs you: {why} Cost {cost}."))
-                    }
+                    Outcome::NeedsYou { why }
+                    | Outcome::NoTests { why }
+                    | Outcome::Install { why } => (false, format!("Needs you: {why} Cost {cost}.")),
                     Outcome::Choose(_) => (
                         false,
                         format!("Needs you: pick the next step above. Cost {cost}."),
@@ -305,6 +470,7 @@ impl App {
             .unwrap_or_default();
         let running = self.runs.started.is_some() || self.runs.answering;
         let mut go = false;
+        let mut stop = false;
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             label_text(ui, "Start a run");
@@ -373,6 +539,29 @@ impl App {
                         .color(t.running.fg),
                     );
                 });
+                ui.horizontal(|ui| {
+                    if self.runs.stopping {
+                        ui.label(
+                            RichText::new("Stopping…")
+                                .text_style(theme::dense())
+                                .color(t.text_secondary),
+                        );
+                    } else if self.runs.confirm_stop {
+                        ui.label(
+                            RichText::new("Stop this run? Your files stay as they are.")
+                                .text_style(theme::dense())
+                                .color(t.text_primary),
+                        );
+                        if danger_button(ui, "Stop the run").clicked() {
+                            stop = true;
+                        }
+                        if button(ui, "Keep going").clicked() {
+                            self.runs.confirm_stop = false;
+                        }
+                    } else if button(ui, "Stop").clicked() {
+                        self.runs.confirm_stop = true;
+                    }
+                });
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
             } else if let Some((ok, text)) = &self.runs.result {
@@ -435,6 +624,9 @@ impl App {
                 self.runs.sandbox_card = None;
                 self.toast("Cancelled. The run was not started.");
             }
+        }
+        if stop {
+            self.stop_run();
         }
         if go && !running && !self.runs.request.trim().is_empty() {
             self.runs.sandbox_card = None;
@@ -561,7 +753,7 @@ impl App {
                 ui,
                 crate::icons::Icon::Runs,
                 "Nothing has run yet",
-                "Every call to Claude shows up here with what it cost.",
+                "Every call to the assistant shows up here with what it cost.",
                 None,
             );
             return;
@@ -605,7 +797,7 @@ impl App {
             .collect();
         let mut sort = None;
         let mut toggle: Option<(String, String)> = None;
-        let mut open_record: Option<std::path::PathBuf> = None;
+        let mut open_record: Option<DispatchRecord> = None;
         // Header.
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(full, 30.0), Sense::hover());
         let mut x = hrect.min.x;
@@ -755,9 +947,10 @@ impl App {
         if let Some(key) = toggle {
             self.runs.open_row = (self.runs.open_row.as_ref() != Some(&key)).then_some(key);
         }
-        if let Some(p) = open_record {
-            (self.cfg.open_path)(&p);
+        if let Some(r) = open_record {
+            self.show_record(&r);
         }
+        self.record_dialog(ui.ctx());
         if let Some(by) = sort {
             if self.runs.sort == by {
                 self.runs.ascending = !self.runs.ascending;
@@ -771,13 +964,13 @@ impl App {
 
 /// What is known about one call, under its row: what stopped it, what it did, how many steps
 /// it took, and a way to its full record. Machine numbers only with model choices shown.
-/// Returns the record's path when "Open the full record" was clicked.
+/// Returns the call when "Show the full record" was clicked.
 fn row_details(
     ui: &mut Ui,
     r: &DispatchRecord,
     show_models: bool,
     t: &Tokens,
-) -> Option<std::path::PathBuf> {
+) -> Option<DispatchRecord> {
     let mut open = None;
     egui::Frame::new()
         .fill(t.surface_sunken)
@@ -839,9 +1032,9 @@ fn row_details(
             let path = std::path::PathBuf::from(&r.transcript);
             if !r.transcript.is_empty()
                 && path.is_file()
-                && button_compact(ui, "Open the full record", true).clicked()
+                && button_compact(ui, "Show the full record", true).clicked()
             {
-                open = Some(path);
+                open = Some(r.clone());
             }
         });
     open
@@ -873,5 +1066,59 @@ fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
             RichText::new(format!("Total for {}: {}", r.key, fmt::usd(r.cost_usd)))
                 .text_style(theme::dense()),
         );
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use prism_core::stream::Event;
+
+    fn parse(line: &str) -> Vec<Event> {
+        prism_core::claude::parse::parse_line(line)
+    }
+
+    #[test]
+    fn a_record_reads_in_plain_words_and_keeps_utf8() {
+        let text = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"It works — done."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}],"usage":{}}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a b"}]}}"#,
+            "\n"
+        );
+        let lines = readable(text, Some(parse));
+        assert_eq!(
+            lines[0],
+            (
+                "The assistant said".into(),
+                "It works \u{2014} done.".into()
+            )
+        );
+        assert_eq!(lines[1].0, "Ran a command");
+        assert_eq!(lines[1].1, "ls");
+        assert_eq!(lines[2], ("It got back".into(), "a b".into()));
+    }
+
+    #[test]
+    fn a_record_nobody_can_parse_is_shown_line_by_line() {
+        let lines = readable("one\n\ntwo \u{2014}\n", None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].1, "two \u{2014}");
+    }
+
+    #[test]
+    fn a_long_record_is_cut_at_a_whole_line_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.jsonl");
+        std::fs::write(&p, "aaaa\nbbbb\ncccc\n").unwrap();
+        let (t, cut) = read_capped(&p, 7).unwrap();
+        assert!(cut);
+        assert_eq!(t, "aaaa");
+        let (t, cut) = read_capped(&p, 100).unwrap();
+        assert!(!cut);
+        assert_eq!(t.lines().count(), 3);
+        // Bytes that are not UTF-8 do not stop the viewer.
+        std::fs::write(&p, [b'o', b'k', 0xFF, b'\n']).unwrap();
+        assert!(read_capped(&p, 100).unwrap().0.starts_with("ok"));
     }
 }

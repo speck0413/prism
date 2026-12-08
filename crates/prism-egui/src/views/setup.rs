@@ -289,27 +289,9 @@ impl App {
         let mut fix: Option<Fix> = None;
         section(ui, "Check setup", |ui| {
             for l in &lines {
-                let (c, word, icon) = match l.level {
-                    Level::Problem => (t.error, "Needs you", Icon::Error),
-                    // A note is not "running": neutral, with its icon and word (S-08).
-                    Level::Warn => (t.waiting, "Note", Icon::Info),
-                    Level::Ok => (t.ok, "OK", Icon::CheckCircle),
-                };
-                ui.horizontal(|ui| {
-                    chip_icon(ui, Some(icon), word, &c);
-                    // A long line wraps and leaves the room its button needs, so the button
-                    // never sits off the right edge of the window.
-                    let room = if l.fix.is_some() { 190.0 } else { 0.0 };
-                    ui.scope(|ui| {
-                        ui.set_max_width((ui.available_width() - room).max(160.0));
-                        ui.add(egui::Label::new(RichText::new(&l.text).color(t.text_primary)).wrap());
-                    });
-                    if let Some((f, label)) = &l.fix {
-                        if button_compact(ui, label, true).clicked() {
-                            fix = Some(*f);
-                        }
-                    }
-                });
+                if let Some(f) = check_row(ui, t, l) {
+                    fix = Some(f);
+                }
                 if l.fix.as_ref().is_some_and(|f| f.0 == Fix::SandboxSelfTest) {
                     if let Some(st) = &self.setup.selftest {
                         let got = st.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1364,4 +1346,131 @@ fn nav_row(ui: &mut Ui, s: Section, on: bool, t: &Tokens) -> egui::Response {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name.clone())
     });
     r
+}
+
+/// One line of Check setup: its state, its words (wrapped, leaving the room its button needs) and
+/// its button. The button the person clicked, if any.
+pub(crate) fn check_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    l: &prism_core::checkup::Line,
+) -> Option<prism_core::checkup::Fix> {
+    use prism_core::checkup::Level;
+    let (c, word, icon) = match l.level {
+        Level::Problem => (t.error, "Needs you", Icon::Error),
+        // A note is not "running": neutral, with its icon and word (S-08).
+        Level::Warn => (t.waiting, "Note", Icon::Info),
+        Level::Ok => (t.ok, "OK", Icon::CheckCircle),
+    };
+    let mut fix = None;
+    ui.horizontal(|ui| {
+        chip_icon(ui, Some(icon), word, &c);
+        // A long line wraps and leaves the room its button needs, so the button never sits off
+        // the right edge of the window.
+        let room = if l.fix.is_some() { 190.0 } else { 0.0 };
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - room).max(160.0));
+            ui.add(egui::Label::new(RichText::new(&l.text).color(t.text_primary)).wrap());
+        });
+        if let Some((f, label)) = &l.fix {
+            if button_compact(ui, label, true).clicked() {
+                fix = Some(*f);
+            }
+        }
+    });
+    fix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use prism_core::checkup::{Fix, Level, Line};
+
+    /// What the Windows sandbox line and its list of readable folders really say.
+    fn long_line() -> Line {
+        let list =
+            "Documents, Downloads, Desktop, Pictures, Music, Videos, source, projects, tools";
+        let on = prism_core::templates::message(None, "check_sandbox_windows_on", &[]);
+        let readable =
+            prism_core::templates::message(None, "check_sandbox_readable", &[("list", list)]);
+        Line {
+            level: Level::Ok,
+            text: format!("{on} {readable} {readable}"),
+            fix: Some((Fix::SandboxSelfTest, "Try the sandbox".into())),
+        }
+    }
+
+    #[test]
+    fn a_long_check_line_wraps_and_keeps_its_button_inside_a_1280_px_window() {
+        let line = long_line();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 300.0))
+            .build_ui(move |ui| {
+                crate::fonts::install(ui.ctx());
+                crate::theme::apply(
+                    ui.ctx(),
+                    crate::theme::Look {
+                        preference: egui::ThemePreference::Light,
+                        reduced_motion: true,
+                        touch: false,
+                    },
+                );
+                let t = *crate::theme::current(ui.ctx());
+                check_row(ui, &t, &line);
+            });
+        h.run();
+        let r = h.get_by_label("Try the sandbox").rect();
+        assert!(
+            r.max.x <= 1280.0 && r.min.x >= 0.0 && r.height() > 0.0,
+            "the button is at {r:?}"
+        );
+        // The same on a narrow window: the text gives way, the button stays whole.
+        let line = long_line();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(640.0, 400.0))
+            .build_ui(move |ui| {
+                crate::fonts::install(ui.ctx());
+                crate::theme::apply(
+                    ui.ctx(),
+                    crate::theme::Look {
+                        preference: egui::ThemePreference::Light,
+                        reduced_motion: true,
+                        touch: false,
+                    },
+                );
+                let t = *crate::theme::current(ui.ctx());
+                check_row(ui, &t, &line);
+            });
+        h.run();
+        assert!(h.get_by_label("Try the sandbox").rect().max.x <= 640.0);
+    }
+
+    #[test]
+    fn the_button_of_a_check_line_reports_its_fix() {
+        let line = long_line();
+        let got = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = got.clone();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 300.0))
+            .build_ui(move |ui| {
+                crate::fonts::install(ui.ctx());
+                crate::theme::apply(
+                    ui.ctx(),
+                    crate::theme::Look {
+                        preference: egui::ThemePreference::Light,
+                        reduced_motion: true,
+                        touch: false,
+                    },
+                );
+                let t = *crate::theme::current(ui.ctx());
+                if let Some(f) = check_row(ui, &t, &line) {
+                    seen.set(Some(f));
+                }
+            });
+        h.run();
+        h.get_by_label("Try the sandbox").click();
+        h.run();
+        assert_eq!(got.get(), Some(Fix::SandboxSelfTest));
+    }
 }

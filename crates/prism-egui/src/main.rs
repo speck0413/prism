@@ -27,8 +27,7 @@ fn main() -> eframe::Result {
     prism_core::sandbox::launch::run_if_asked();
     prism_core::compat::adopt_legacy_env();
     let first = run(eframe::Renderer::default());
-    // No OpenGL 2 (a VM, a remote desktop): try the other renderer when this build has it.
-    #[cfg(feature = "wgpu")]
+    // No OpenGL 2 (a VM, a remote desktop): try the other renderer.
     if first.is_err() {
         eprintln!("prism-gui: the default renderer did not start; trying wgpu");
         return run(eframe::Renderer::Wgpu);

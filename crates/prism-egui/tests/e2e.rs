@@ -1737,7 +1737,10 @@ fn a_card_in_progress_offers_stop_and_no_edit() {
     wait_until(&mut h, "running", |h| has(h, "In progress"));
     // The first card of a build sets the tests up, so it is the one that runs first.
     assert!(!has(&h, "Drag T00"), "a started card has no grip");
-    assert!(has(&h, "Drag T02"), "a card not started can still be dragged during a build");
+    assert!(
+        has(&h, "Drag T02"),
+        "a card not started can still be dragged during a build"
+    );
     click_secondary(&mut h, "Card T00 Set up the tests");
     assert!(has(&h, "Stop"));
     assert!(!has(&h, "Do next") && !has(&h, "Hold"));
@@ -1745,7 +1748,9 @@ fn a_card_in_progress_offers_stop_and_no_edit() {
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click(&mut h, "Stop now");
-    wait_until(&mut h, "stopped", |h| h.query_by_label_contains("The build is stopped").is_some());
+    wait_until(&mut h, "stopped", |h| {
+        h.query_by_label_contains("The build is stopped").is_some()
+    });
 }
 
 #[test]
@@ -1832,7 +1837,12 @@ impl FakeBuild {
             let mut r = ScriptRunner::default();
             r.delay_ms = delay_ms;
             if !h2.load(std::sync::atomic::Ordering::SeqCst) {
-                r.verdicts.insert("T02".into(), vec![Verdict::Red("The check still fails: the sidebar does not open.".into())]);
+                r.verdicts.insert(
+                    "T02".into(),
+                    vec![Verdict::Red(
+                        "The check still fails: the sidebar does not open.".into(),
+                    )],
+                );
             }
             Ok(Box::new(r))
         })));
@@ -1856,26 +1866,40 @@ fn build_runs_the_cards_in_order_red_card_gives_its_reason_and_retry_finishes() 
     assert!(has(&h, "Build"));
     click(&mut h, "Build");
     // Gray, then yellow ("In progress") while a card runs.
-    wait_until(&mut h, "running", |h| has(h, "In progress") && has(h, "Stop now"));
+    wait_until(&mut h, "running", |h| {
+        has(h, "In progress") && has(h, "Stop now")
+    });
     shot(&mut h, "75-build-running");
     // The red card says why, in plain words, and offers its actions.
-    wait_until(&mut h, "red", |h| h.query_by_label_contains("sidebar does not open").is_some() && has(h, "Resume build"));
+    wait_until(&mut h, "red", |h| {
+        h.query_by_label_contains("sidebar does not open").is_some() && has(h, "Resume build")
+    });
     shot(&mut h, "76-build-red");
     let p = plan_of(&env);
     assert_eq!(p.card("T01").status, Status::Done);
     assert_eq!(p.card("T02").status, Status::NeedsAttention);
-    assert_eq!(p.card("T03").status, Status::Done, "cards that do not wait on T02 still run");
+    assert_eq!(
+        p.card("T03").status,
+        Status::Done,
+        "cards that do not wait on T02 still run"
+    );
     assert_eq!(p.card("FINAL").status, Status::NeedsAttention);
     assert!(!p.card("T01").commit.is_empty());
     click_secondary(&mut h, "Card T02 Sidebar");
-    assert!(has(&h, "Retry") && has(&h, "Reopen with a note") && has(&h, "Hold") && has(&h, "Stop"));
+    assert!(
+        has(&h, "Retry") && has(&h, "Reopen with a note") && has(&h, "Hold") && has(&h, "Stop")
+    );
     fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
     click(&mut h, "Retry");
     wait_until(&mut h, "all done", |_h| {
         let p = plan_of(&env);
-        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+        p.build_order()
+            .iter()
+            .all(|t| p.card(&t.id).status == Status::Done)
     });
-    wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
+    wait_until(&mut h, "finished", |h| {
+        h.query_by_label_contains("The build is finished").is_some()
+    });
     shot(&mut h, "77-build-done");
     // Nothing closed by itself: the finished cards are still in the list.
     assert!(has(&h, "Card T01 Tags"));
@@ -1897,17 +1921,30 @@ fn the_plan_header_shows_what_the_build_spends_and_the_done_panel_shrinks_to_one
     })));
     let mut h = finished_plan(&env);
     wait_until(&mut h, "idle", |h| !h.state().plan_busy());
-    assert!(h.query_by_label_contains("Why it is done").is_some(), "before the build the panel is whole");
+    assert!(
+        h.query_by_label_contains("Why it is done").is_some(),
+        "before the build the panel is whole"
+    );
     click(&mut h, "Build");
     wait_until(&mut h, "all done", |_h| {
         let p = plan_of(&env);
-        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+        p.build_order()
+            .iter()
+            .all(|t| p.card(&t.id).status == Status::Done)
     });
-    wait_until(&mut h, "cost", |h| h.query_by_label_contains("Building $0.").is_some());
-    assert!(h.query_by_label_contains("Why it is done").is_none(), "the panel is one line once cards started");
+    wait_until(&mut h, "cost", |h| {
+        h.query_by_label_contains("Building $0.").is_some()
+    });
+    assert!(
+        h.query_by_label_contains("Why it is done").is_none(),
+        "the panel is one line once cards started"
+    );
     assert!(has(&h, "Plan done · 3 tickets"));
     // Every group is still open: the last card is in view.
-    assert!(has(&h, "Card FINAL The whole app passes its acceptance test") || h.query_by_label_contains("Card FINAL").is_some());
+    assert!(
+        has(&h, "Card FINAL The whole app passes its acceptance test")
+            || h.query_by_label_contains("Card FINAL").is_some()
+    );
     prism_core::build::set_runner_factory(None);
 }
 
@@ -1935,12 +1972,21 @@ fn a_red_card_says_why_in_plain_words_keeps_the_agents_own_behind_evidence_and_r
     let mut h = finished_plan(&env);
     wait_until(&mut h, "idle", |h| !h.state().plan_busy());
     click(&mut h, "Build");
-    wait_until(&mut h, "red", |h| h.query_by_label_contains("The agent stopped before").is_some() && has(h, "Resume build"));
+    wait_until(&mut h, "red", |h| {
+        h.query_by_label_contains("The agent stopped before")
+            .is_some()
+            && has(h, "Resume build")
+    });
     // The agent's own words, and the path in them, are not on the page until asked for.
-    assert!(h.query_by_label_contains("gave up").is_none() && h.query_by_label_contains("/home/").is_none());
+    assert!(
+        h.query_by_label_contains("gave up").is_none()
+            && h.query_by_label_contains("/home/").is_none()
+    );
     assert!(has(&h, "Show evidence"));
     click(&mut h, "Show evidence");
-    wait_until(&mut h, "evidence", |h| h.query_by_label_contains("gave up").is_some());
+    wait_until(&mut h, "evidence", |h| {
+        h.query_by_label_contains("gave up").is_some()
+    });
     // Reopen with a note puts the card back in the queue and the build goes on by itself.
     fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
     click_secondary(&mut h, "Card T02 Sidebar");
@@ -1949,7 +1995,9 @@ fn a_red_card_says_why_in_plain_words_keeps_the_agents_own_behind_evidence_and_r
     click(&mut h, "Reopen as a fix");
     wait_until(&mut h, "all done", |_h| {
         let p = plan_of(&env);
-        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+        p.build_order()
+            .iter()
+            .all(|t| p.card(&t.id).status == Status::Done)
     });
 }
 
@@ -1964,13 +2012,19 @@ fn stop_now_sends_the_card_back_to_gray_and_resume_continues() {
     click(&mut h, "Build");
     wait_until(&mut h, "running", |h| has(h, "Stop now"));
     click(&mut h, "Stop now");
-    wait_until(&mut h, "stopped", |h| has(h, "Resume build") || has(h, "Build"));
-    wait_until(&mut h, "notice", |h| h.query_by_label_contains("The build is stopped").is_some());
+    wait_until(&mut h, "stopped", |h| {
+        has(h, "Resume build") || has(h, "Build")
+    });
+    wait_until(&mut h, "notice", |h| {
+        h.query_by_label_contains("The build is stopped").is_some()
+    });
     let p = plan_of(&env);
     assert!(p.cards.values().all(|c| c.status != Status::InProgress));
     assert_eq!(p.card("T01").status, Status::NotStarted);
     click(&mut h, "Build");
-    wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
+    wait_until(&mut h, "finished", |h| {
+        h.query_by_label_contains("The build is finished").is_some()
+    });
     assert_eq!(plan_of(&env).card("T01").status, Status::Done);
 }
 
@@ -1992,7 +2046,9 @@ fn the_folders_panel_lists_a_granted_folder_and_removes_it() {
     h.event(egui::Event::Text("Settings: Folders".into()));
     h.run_ok();
     click(&mut h, "Run command Settings: Folders");
-    wait_until(&mut h, "folders", |h| has(h, "Folders the agent may change"));
+    wait_until(&mut h, "folders", |h| {
+        has(h, "Folders the agent may change")
+    });
     assert!(has(&h, "Choose a folder…"), "button");
     assert!(has(&h, "Allow for always for this project"), "scope");
     shot_both(&mut h, "settings-folders");
@@ -2101,4 +2157,73 @@ fn each_models_sign_in_folder_is_set_in_settings_and_saved_in_prism_toml() {
         c.models.entries["work"].profile,
         folder.display().to_string()
     );
+}
+
+#[test]
+fn a_run_that_cannot_start_for_want_of_a_sandbox_shows_the_same_red_card_as_chat() {
+    // 50e7a58: the card existed only in Chat; a run said "could not start or go on".
+    let env = Env::new();
+    let _guard = SandboxCannotStart::because("Windows would not give the sandbox a token.");
+    let mut h = open_main(&env);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "run box", |h| has(h, "Start a run"));
+    type_into(&mut h, "What the run should do", "make it build");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "the card", |h| {
+        has(
+            h,
+            "The sandbox could not start: Windows would not give the sandbox a token.",
+        )
+    });
+    assert!(has(&h, "Needs you"), "the red word, not only a colour");
+    assert!(has(&h, "Run without it this once") && has(&h, "Cancel"));
+    assert!(
+        !has(&h, "The run could not start or go on."),
+        "no bare error beside the card"
+    );
+    shot_both(&mut h, "runs-sandbox-card");
+    click(&mut h, "Cancel");
+    wait_until(&mut h, "the card is gone", |h| {
+        !has(h, "Run without it this once")
+    });
+}
+
+#[test]
+fn stop_ends_a_running_run_and_leaves_the_files_alone() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Runs");
+    wait_until(&mut h, "run box", |h| has(h, "Start a run"));
+    // The agent's call never finishes by itself.
+    std::fs::write(
+        env.path("t/hook.1"),
+        "touch \"$PRISM_TEST_DIR/started\"; sleep 611; touch \"$PRISM_TEST_DIR/finished\"",
+    )
+    .unwrap();
+    type_into(&mut h, "What the run should do", "make it build");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "the call runs", |h| {
+        env.path("t/started").exists() && has(h, "Stop")
+    });
+    click(&mut h, "Stop");
+    wait_until(&mut h, "asks first", |h| has(h, "Stop the run"));
+    assert!(env.t("finished").is_empty(), "nothing stopped yet");
+    shot_both(&mut h, "runs-stop-confirm");
+    click(&mut h, "Stop the run");
+    wait_until(&mut h, "stopped", |h| {
+        h.query_by_label_contains("Stopped. Your files stay as they are.")
+            .is_some()
+    });
+    assert!(!has(&h, "Stop the run"));
+    assert!(!env.path("t/finished").exists());
+    // The whole tree is gone: the sleep did not outlive the stop.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let left = std::process::Command::new("pgrep")
+        .args(["-f", "sleep 611"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "left running: {left}");
 }

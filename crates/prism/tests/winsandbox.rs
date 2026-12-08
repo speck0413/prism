@@ -22,6 +22,11 @@ fn home() -> PathBuf {
 /// A fresh workspace `%USERPROFILE%\prism-smoke\<name>` with a `.prism` folder.
 fn workspace(name: &str) -> Workspace {
     std::env::set_var("PRISM_SANDBOX_EXE", env!("CARGO_BIN_EXE_prism"));
+    // The throwaway workspaces never reach the user's own list of projects: this run has its own
+    // state folder (children inherit it).
+    let state = home().join("prism-smoke").join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::env::set_var("PRISM_STATE_DIR", state);
     let root = home().join("prism-smoke").join(name);
     if root.exists() {
         let _ = sandbox::release(&Workspace::at(&root));
@@ -427,11 +432,7 @@ fn claudes_files_and_the_hook_outputs_are_open_and_prisms_own_state_is_not() {
     let mine = home().join(".claude").join("prism-smoke.txt");
     assert!(cmd(&s, &ws, &format!("echo x> {}", mine.display())));
     assert!(!gone(&mine), "the settings folder was not writable");
-    assert!(cmd(
-        &s,
-        &ws,
-        &format!("echo signedin> {}", json.display())
-    ));
+    assert!(cmd(&s, &ws, &format!("echo signedin> {}", json.display())));
     assert!(std::fs::read_to_string(&json).unwrap().contains("signedin"));
     // Nothing else of the user folder, and none of Prism's state files.
     let other = home().join("prism-smoke-claude-other.txt");

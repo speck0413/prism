@@ -394,6 +394,7 @@ impl App {
         if gen != self.chat.gen {
             return;
         }
+        let who = self.answering();
         let c = &mut self.chat;
         c.last_event = Some(std::time::Instant::now());
         match e {
@@ -585,7 +586,9 @@ impl App {
                 c.busy = false;
                 c.partial.clear();
                 c.notice(
-                    "Something went wrong while talking to Claude. It may help to try again.",
+                    format!(
+                        "Something went wrong while talking to {who}. It may help to try again."
+                    ),
                     true,
                 );
                 self.log(format!("assistant error: {}", fmt::clip(&message, 300)));
@@ -2806,7 +2809,7 @@ fn tool_icon(name: &str) -> Icon {
 }
 
 /// One line about what a tool call does: the command, or the file.
-fn tool_summary(name: &str, input: &str) -> String {
+pub(crate) fn tool_summary(name: &str, input: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(input).unwrap_or(serde_json::Value::Null);
     let pick = |keys: &[&str]| {
         keys.iter()
@@ -2830,8 +2833,9 @@ fn open(
     hide: &[std::path::PathBuf],
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
-    let backend = setup.backend(None)?;
     let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    // The model chosen for the chat brings its own backend (a model of your own runs on pi).
+    let backend = setup.backend(Some(&req.spec.backend))?;
     // The answer shows while it is written.
     req.spec.meta.partial_text = true;
     // The wall between chats: other chats' topic folders are hidden from the agent.
