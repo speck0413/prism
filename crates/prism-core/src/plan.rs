@@ -277,6 +277,9 @@ pub struct Plan {
     pub tickets: Vec<Ticket>,
     #[serde(default)]
     pub cost: f64,
+    /// The session's running total as the last turn reported it (a resumed session reports its whole total each turn).
+    #[serde(default)]
+    pub cost_seen: f64,
 }
 
 /// What the header of the page says.
@@ -314,12 +317,9 @@ fn stage_key(s: &str) -> String {
     }
 }
 
-/// The three steps of the close-out, as the Stage lines name them.
-const CLOSE_OUT: [(&str, &str); 3] = [
-    ("read-back", "the read-back"),
-    ("area-check", "the area check"),
-    ("assumptions", "the questions on assumptions"),
-];
+/// The step of the close-out the person sees, as the Stage line names it. The read-back and the
+/// area check are the agent's own work; nothing is sent back for them.
+const CLOSE_OUT: [(&str, &str); 1] = [("assumptions", "the questions on assumptions")];
 
 /// The stage word the agent gave, in plain words.
 pub fn stage_label(stage: &str) -> &'static str {
@@ -733,6 +733,16 @@ fn ask(
     // The backend a model of your own brings (a local model on pi) is the one that runs it.
     let backend = setup.backend(Some(&req.spec.backend)).unwrap_or(backend);
     let resume = resume && backend.capabilities().resume;
+    // Prism counts its own numbered lines and says so: the agent cannot see how big the spec has
+    // grown, and a new app's spec has a size it should stay in.
+    let message = if plan.mode == Mode::New && !plan.lines.is_empty() && !message.is_empty() {
+        let n = plan.lines.len().to_string();
+        let note = templates::message(Some(ws), "plan_budget", &[("n", &n)]);
+        format!("{message}\n\n{note}")
+    } else {
+        message.to_string()
+    };
+    let message = message.as_str();
     let prompt = if resume || plan.messages.len() <= 1 {
         message.to_string()
     } else {
@@ -761,7 +771,13 @@ fn ask(
         return Err(anyhow!(e));
     }
     if let Some(d) = &out.done {
-        plan.cost += d.cost_usd;
+        // A resumed session reports its running total: add only what this turn cost.
+        plan.cost += if resume && d.cost_usd >= plan.cost_seen {
+            d.cost_usd - plan.cost_seen
+        } else {
+            d.cost_usd
+        };
+        plan.cost_seen = d.cost_usd;
     }
     if !out.session_id.is_empty() {
         plan.session = out.session_id;
@@ -788,13 +804,29 @@ fn join_words(w: &[&str]) -> String {
 
 // ---- the output -------------------------------------------------------------------------
 
-/// "Your call." for a ticket whose every line is still unsettled.
+/// What a ticket asks for: the person's own lines, word for word (their wording where they
+/// changed one), so a ticket never carries a paraphrase of what was agreed. "Your call." for a
+/// ticket whose every line is still unsettled. A ticket that names no known line keeps the
+/// agent's own text.
 fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
     let mut t = t.clone();
     let known: Vec<&Line> = t.lines.iter().filter_map(|n| plan.lines.get(n)).collect();
-    if !known.is_empty() && known.iter().all(|l| !l.settled()) {
-        t.spec = "Your call.".to_string();
+    if known.is_empty() {
+        return t;
     }
+    if known.iter().all(|l| !l.settled()) {
+        t.spec = "Your call.".to_string();
+        return t;
+    }
+    t.spec = known
+        .iter()
+        .filter(|l| l.settled())
+        .map(|l| match l.state {
+            State::Changed => format!("{} (you changed it to: {})", l.text, l.answer),
+            _ => l.text.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     t
 }
 
@@ -941,10 +973,10 @@ mod tests {
     #[test]
     fn the_close_out_is_read_from_the_stage_lines() {
         let mut p = Plan::new("x");
-        assert_eq!(p.missing_close_out().len(), 3);
-        p.agent_said("Stage: read-back\n[1] a");
-        p.agent_said("Stage: Area check\nWhich areas?");
         assert_eq!(p.missing_close_out(), vec!["the questions on assumptions"]);
+        // The read-back and the area check are the agent's own work: no Stage line is asked for.
+        p.agent_said("Stage: drafts\n[1] a");
+        assert_eq!(p.missing_close_out().len(), 1);
         p.agent_said("Stage: assumptions\n[1] a (assumed)");
         assert!(p.missing_close_out().is_empty());
         assert_eq!(join_words(&["a", "b", "c"]), "a, b, and c");
@@ -1005,6 +1037,13 @@ mod tests {
         let t = Ticket {
             spec: "tags".into(),
             lines: vec![5, 6],
+            ..Ticket::default()
+        };
+        // The ticket carries the settled line itself, not the agent's paraphrase.
+        assert_eq!(ticket_with_calls(&t, &p).spec, "A tag is `#word`.");
+        let t = Ticket {
+            spec: "tags".into(),
+            lines: vec![],
             ..Ticket::default()
         };
         assert_eq!(ticket_with_calls(&t, &p).spec, "tags");
