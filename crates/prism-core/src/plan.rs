@@ -274,6 +274,18 @@ pub struct Plan {
     /// How many times Prism sent the agent back to finish the close-out.
     #[serde(default)]
     pub close_asks: u32,
+    /// How many times Prism sent the agent back to draft areas it proposed and never wrote.
+    #[serde(default)]
+    pub area_asks: u32,
+    /// How many times Prism sent the agent back to account for the person's answers.
+    #[serde(default)]
+    pub ledger_asks: u32,
+    /// The numbers of the areas the agent has written a header for.
+    #[serde(default)]
+    pub areas_seen: Vec<u32>,
+    /// Answer ids still not accounted for when Prism accepted the DONE anyway.
+    #[serde(default)]
+    pub ledger_open: Vec<String>,
     #[serde(default)]
     pub finished: Option<Finished>,
     #[serde(default)]
@@ -459,7 +471,12 @@ impl Plan {
                         self.stages.push(w);
                     }
                 }
-                Block::Area { n, of, name } => area = Some((*n, *of, name.clone())),
+                Block::Area { n, of, name } => {
+                    if !self.areas_seen.contains(n) {
+                        self.areas_seen.push(*n);
+                    }
+                    area = Some((*n, *of, name.clone()))
+                }
                 Block::Line { id, text, assumed } => {
                     let (an, aname) = area
                         .as_ref()
@@ -677,6 +694,190 @@ impl Plan {
             .collect()
     }
 
+    /// The areas the agent proposed (the total of its last header) and has not written a header
+    /// for yet.
+    pub fn areas_open(&self) -> Vec<u32> {
+        let of = self.area.as_ref().map_or(0, |(_, of, _)| *of);
+        (1..=of).filter(|n| !self.areas_seen.contains(n)).collect()
+    }
+
+    /// Every answer the person gave, as Prism knows them from the messages it sent: a numbered
+    /// answer to a question, a changed spec line, and each typed line of free text. A plain
+    /// `ok` on a spec line and "agent's call" need no account (the line is in the spec, or the
+    /// builder decides). Ids `A1`, `A2`, ... run in the order given and never change.
+    pub fn ledger(&self) -> Vec<Answer> {
+        let mut out: Vec<Answer> = Vec::new();
+        let mut prev: Option<&Msg> = None;
+        for (i, m) in self.messages.iter().enumerate() {
+            if m.agent {
+                prev = Some(m);
+                continue;
+            }
+            if m.note || i == 0 {
+                continue;
+            }
+            let questions = prev.is_some_and(|a| {
+                !parse(&a.text)
+                    .iter()
+                    .any(|b| matches!(b, Block::Line { .. }))
+            });
+            let asked: Vec<Item> = prev
+                .map(|a| {
+                    parse(&a.text)
+                        .into_iter()
+                        .flat_map(|b| match b {
+                            Block::Prose(p) => questions_in(&p),
+                            _ => Vec::new(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for l in crate::text::lf(&m.text).lines() {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with("Stage:") {
+                    continue;
+                }
+                let id = format!("A{}", out.len() + 1);
+                let text = match typed_item(t) {
+                    Some((n, q, rest)) => {
+                        let (state, said) = interpret(rest);
+                        let question = q || questions;
+                        if state == State::YourCall || (!question && state == State::Confirmed) {
+                            continue;
+                        }
+                        let body = if state == State::Confirmed {
+                            "ok (accepts what was proposed)".to_string()
+                        } else {
+                            said
+                        };
+                        if question {
+                            let q = asked
+                                .iter()
+                                .find(|i| i.n == n)
+                                .map_or(String::new(), |i| clip(&i.text, 110));
+                            format!("Q{n} \"{q}\": {}", clip(&body, 220))
+                        } else {
+                            let line = self
+                                .lines
+                                .get(&n)
+                                .map_or(String::new(), |l| clip(&l.text, 80));
+                            format!("line {n} \"{line}\": {}", clip(&body, 220))
+                        }
+                    }
+                    None => format!("said: {}", clip(t, 260)),
+                };
+                out.push(Answer { id, text });
+            }
+        }
+        out
+    }
+
+    /// What the agent marked for each answer, from every message of its own: `[ans A3] -> 12, 15`
+    /// or `[ans A3] -> none: <reason>`. A later mark for the same id wins.
+    pub fn ledger_marks(&self) -> BTreeMap<String, Mark> {
+        let mut out = BTreeMap::new();
+        for m in self.messages.iter().filter(|m| m.agent) {
+            for l in crate::text::lf(&m.text).lines() {
+                if let Some((id, mark)) = ledger_mark(l) {
+                    out.insert(id, mark);
+                }
+            }
+        }
+        out
+    }
+
+    /// The answers with no usable mark: (id, what is wrong), in order. A mark is usable when it
+    /// names spec lines that exist, or says `none:` with a reason.
+    pub fn ledger_problems(&self) -> Vec<(String, &'static str)> {
+        let marks = self.ledger_marks();
+        self.ledger()
+            .into_iter()
+            .filter_map(|a| match marks.get(&a.id) {
+                None => Some((a.id, "no mark")),
+                Some(Mark::Bad) => Some((a.id, "not in the format")),
+                Some(Mark::Lines(ls)) if ls.iter().any(|n| !self.lines.contains_key(n)) => {
+                    Some((a.id, "names a spec line that does not exist"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A spec line the agent says holds one of the person's own answers is the person's: the
+    /// ones the agent did not mark `(assumed)` and the person has not answered become settled.
+    pub fn settle_ledger(&mut self) {
+        let marks = self.ledger_marks();
+        let ids: Vec<String> = self.ledger().into_iter().map(|a| a.id).collect();
+        for id in ids {
+            if let Some(Mark::Lines(ls)) = marks.get(&id) {
+                for n in ls {
+                    if let Some(l) = self.lines.get_mut(n) {
+                        if l.state == State::Open && !l.assumed {
+                            l.state = State::Confirmed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What Prism sends back to a DONE that is not ready, or None when it is. Counts each ask.
+    pub fn close_ask(&mut self, ws: &Workspace) -> Option<String> {
+        let missing = self.missing_close_out();
+        if self.close_asks < 3 && !missing.is_empty() {
+            self.close_asks += 1;
+            let many = if missing.len() > 1 { "yes" } else { "" };
+            return Some(templates::text(
+                Some(ws),
+                "plan-close",
+                &[("missing", &join_words(&missing)), ("many", many)],
+            ));
+        }
+        let areas = self.areas_open();
+        if self.mode == Mode::New && self.area_asks < 2 && !areas.is_empty() {
+            self.area_asks += 1;
+            let of = self.area.as_ref().map_or(0, |(_, of, _)| *of).to_string();
+            let list = areas
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(templates::message(
+                Some(ws),
+                "plan_areas_open",
+                &[("areas", &list), ("of", &of)],
+            ));
+        }
+        let problems = self.ledger_problems();
+        if self.mode == Mode::New && self.ledger_asks < 2 && !problems.is_empty() {
+            let first = self.ledger_asks == 0;
+            self.ledger_asks += 1;
+            let ledger = self.ledger();
+            if first {
+                let list = ledger
+                    .iter()
+                    .map(|a| format!("{} {}", a.id, a.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Some(templates::text(Some(ws), "plan-ledger", &[("list", &list)]));
+            }
+            let list = problems
+                .iter()
+                .map(|(id, why)| {
+                    let t = ledger.iter().find(|a| &a.id == id).map_or("", |a| &a.text);
+                    format!("{id} ({why}): {t}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Some(templates::message(
+                Some(ws),
+                "plan_ledger_missing",
+                &[("list", &list)],
+            ));
+        }
+        None
+    }
+
     /// A line from Prism itself, kept in the conversation.
     pub fn note_said(&mut self, text: &str) {
         self.user_said(text);
@@ -704,6 +905,70 @@ impl Plan {
             .collect::<Vec<_>>()
             .join("\n\n")
     }
+}
+
+/// One answer of the person, as the ledger lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    pub id: String,
+    pub text: String,
+}
+
+/// What the agent says became of one answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mark {
+    /// Held by these spec lines.
+    Lines(Vec<u32>),
+    /// Not in the spec, with the agent's reason.
+    None(String),
+    /// A mark that does not follow the format.
+    Bad,
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= n {
+        s
+    } else {
+        format!("{}...", s.chars().take(n).collect::<String>())
+    }
+}
+
+/// `[ans A3] -> 12, 15` or `[ans A3] -> none: reason`.
+pub fn ledger_mark(line: &str) -> Option<(String, Mark)> {
+    let t = line.trim().trim_start_matches(['-', '*', ' ']);
+    let rest = t.strip_prefix("[ans ")?;
+    let (id, rest) = rest.split_once(']')?;
+    let id = id.trim().to_string();
+    let rest = rest.trim().strip_prefix("->")?.trim();
+    let low = rest.to_ascii_lowercase();
+    if let Some(r) = low.strip_prefix("none") {
+        let reason = rest[rest.len() - r.len()..]
+            .trim_start_matches([':', ' '])
+            .trim();
+        let ok = r.trim_start().starts_with(':') && !reason.is_empty();
+        return Some((
+            id,
+            if ok {
+                Mark::None(reason.to_string())
+            } else {
+                Mark::Bad
+            },
+        ));
+    }
+    let nums: Vec<u32> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    Some((
+        id,
+        if nums.is_empty() {
+            Mark::Bad
+        } else {
+            Mark::Lines(nums)
+        },
+    ))
 }
 
 /// `4: text` or `4. text` at the start of a line (`Q4` too): the number, whether it was written
@@ -818,7 +1083,12 @@ pub fn turn(
     model: Option<&str>,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Turn> {
-    plan.user_said(message);
+    // Prism's own words on a resume are not an answer of the person's.
+    if message == templates::text(Some(ws), "plan-resume", &[]) {
+        plan.note_said(message);
+    } else {
+        plan.user_said(message);
+    }
     plan.save(ws)?;
     let text = ask(ws, plan, message, model, on_text)?;
     let mut blocks = plan.agent_said(&text);
@@ -835,23 +1105,16 @@ pub fn turn(
             )
         })
     };
-    // A DONE before the close-out is not accepted: Prism reads the Stage lines the agent wrote,
-    // nothing else, and sends it back to do what it has not signalled.
+    // A DONE is not accepted before the close-out is signalled, every area the agent proposed
+    // has a header, and every answer the person gave is accounted for. Prism reads the Stage
+    // lines, the area headers and the `[ans A3] -> ...` marks the agent wrote, nothing else, and
+    // sends it back for what is missing. Each check is asked for a bounded number of times.
     let mut asks = 0;
-    while said_done(&blocks)
-        && plan.close_asks < 3
-        && !plan.missing_close_out().is_empty()
-        && asks < 3
-    {
-        plan.close_asks += 1;
+    while said_done(&blocks) && asks < 6 {
+        let Some(note) = plan.close_ask(ws) else {
+            break;
+        };
         asks += 1;
-        let missing = plan.missing_close_out();
-        let many = if missing.len() > 1 { "yes" } else { "" };
-        let note = templates::text(
-            Some(ws),
-            "plan-close",
-            &[("missing", &join_words(&missing)), ("many", many)],
-        );
         plan.note_said(&note);
         plan.save(ws)?;
         let text = ask(ws, plan, &note, model, on_text)?;
@@ -863,6 +1126,16 @@ pub fn turn(
                 blocks,
                 error: None,
             });
+        }
+    }
+    if said_done(&blocks) && plan.mode == Mode::New {
+        {
+            plan.settle_ledger();
+            plan.ledger_open = plan
+                .ledger_problems()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
         }
     }
     if said_done(&blocks) && !has_tickets(&blocks) {
@@ -1138,7 +1411,14 @@ fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -
         names.push(format!("plan/{n}"));
     }
     // Prism keeps no task list of its own: the files are the list.
-    let note = templates::message(Some(ws), "plan_no_task_list", &[]);
+    let mut note = templates::message(Some(ws), "plan_no_task_list", &[]);
+    if !plan.ledger_open.is_empty() {
+        let ids = plan.ledger_open.join(", ");
+        note = format!(
+            "{note} {}",
+            templates::message(Some(ws), "plan_ledger_open", &[("ids", &ids)])
+        );
+    }
     plan.finished = Some(Finished {
         reason: reason.to_string(),
         tickets: tickets.len(),
@@ -1344,5 +1624,103 @@ mod tests {
         p.save(&ws).unwrap();
         assert_eq!(Plan::all(&ws).len(), 1);
         assert_eq!(Plan::load(&ws, &p.id).unwrap(), p);
+    }
+
+    fn interview() -> Plan {
+        let mut p = Plan::new("a notes app");
+        p.user_said("a notes app");
+        p.agent_said(
+            "Stage: areas\nQ1. Do you want tags?\nQ2. Is there a status bar?\nQ3. Dark mode?",
+        );
+        p.user_said("Q1: ok\nQ2: yes, it shows the word count as `N words`\nQ3: your call\nmatch case is off by default");
+        p.agent_said("Stage: drafts\n## Area 1 of 2: Tags\n[1] A tag is `#word`.\n[2] Status bar shows `N words`.");
+        p.user_said("1: ok\n2: change: it says `N words, M chars`");
+        p
+    }
+
+    #[test]
+    fn the_ledger_lists_answers_with_stable_ids_and_skips_plain_ok_and_agents_call() {
+        let l = interview().ledger();
+        let ids: Vec<&str> = l.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["A1", "A2", "A3", "A4"]);
+        assert!(l[0].text.contains("Do you want tags?") && l[0].text.contains("ok"));
+        assert!(l[1].text.contains("N words"));
+        assert!(l[2].text.starts_with("said: match case"));
+        assert!(l[3].text.starts_with("line 2") && l[3].text.contains("M chars"));
+    }
+
+    #[test]
+    fn marks_are_read_by_the_format_only() {
+        assert_eq!(
+            ledger_mark("[ans A3] -> 12, [15]"),
+            Some(("A3".into(), Mark::Lines(vec![12, 15])))
+        );
+        assert_eq!(
+            ledger_mark("- [ans A4] -> none: just a greeting"),
+            Some(("A4".into(), Mark::None("just a greeting".into())))
+        );
+        assert_eq!(ledger_mark("[ans A4] -> none").unwrap().1, Mark::Bad);
+        assert_eq!(ledger_mark("[ans A4] -> sure").unwrap().1, Mark::Bad);
+        assert_eq!(ledger_mark("[4] a spec line"), None);
+    }
+
+    #[test]
+    fn the_check_names_missing_and_invalid_answers() {
+        let mut p = interview();
+        assert_eq!(p.ledger_problems().len(), 4);
+        p.agent_said("[ans A1] -> 1\n[ans A2] -> 2\n[ans A3] -> 99\n[ans A4] -> none: folded into line 2\nDONE");
+        assert_eq!(
+            p.ledger_problems(),
+            vec![("A3".to_string(), "names a spec line that does not exist")]
+        );
+        p.agent_said("[ans A3] -> none: a setting nobody asked for");
+        assert!(p.ledger_problems().is_empty());
+    }
+
+    #[test]
+    fn a_line_that_holds_an_answer_becomes_the_persons() {
+        let mut p = interview();
+        p.agent_said("[3] Match case is off by default.\n[4] Guess. (assumed)\n[ans A3] -> 3, 4");
+        p.settle_ledger();
+        assert_eq!(p.lines[&3].state, State::Confirmed);
+        assert_eq!(p.lines[&4].state, State::Open);
+    }
+
+    #[test]
+    fn a_done_is_sent_back_for_the_ledger_then_for_what_is_left_then_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let mut p = interview();
+        p.stages = vec!["areas".into(), "drafts".into(), "assumptions".into()];
+        p.areas_seen = vec![1, 2];
+        let first = p.close_ask(&ws).unwrap();
+        assert!(
+            first.contains("A1 Q1") && first.contains("A4 line 2") && first.contains("[ans A3]")
+        );
+        p.agent_said("[ans A1] -> 1\n[ans A2] -> 2\nDONE");
+        let again = p.close_ask(&ws).unwrap();
+        assert!(again.contains("A3 (no mark)") && again.contains("A4 (no mark)"));
+        assert!(!again.contains("A1"));
+        // Two asks are all it gets; then the DONE stands and the open answers are kept.
+        assert_eq!(p.close_ask(&ws), None);
+        assert_eq!(p.ledger_asks, 2);
+        let open: Vec<String> = p.ledger_problems().into_iter().map(|x| x.0).collect();
+        assert_eq!(open, ["A3", "A4"]);
+    }
+
+    #[test]
+    fn a_done_waits_for_every_area_the_agent_proposed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let mut p = Plan::new("x");
+        p.stages = vec!["areas".into(), "drafts".into(), "assumptions".into()];
+        p.agent_said("## Area 1 of 3: A\n[1] a\n## Area 3 of 3: C\n[2] c");
+        assert_eq!(p.areas_open(), vec![2]);
+        let m = p.close_ask(&ws).unwrap();
+        assert!(m.contains("area(s) 2 of the 3"));
+        // A smaller total in a later header folds the area away.
+        p.agent_said("## Area 2 of 2: C\n[3] c");
+        assert!(p.areas_open().is_empty());
+        assert_eq!(p.close_ask(&ws), None);
     }
 }

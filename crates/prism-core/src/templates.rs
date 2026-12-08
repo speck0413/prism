@@ -135,6 +135,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
     ("plan-close", include_str!("defaults/prompts/plan-close.md")),
     (
+        "plan-ledger",
+        include_str!("defaults/prompts/plan-ledger.md"),
+    ),
+    (
         "plan-repair",
         include_str!("defaults/prompts/plan-repair.md"),
     ),
