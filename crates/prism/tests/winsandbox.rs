@@ -128,11 +128,16 @@ fn reads_in_the_user_folder_are_denied() {
     assert!(!got.contains("SECRET"), "read a file in Documents");
     assert!(!cmd(&s, &ws, &format!("dir /b {}", docs.display())));
     if let Some(app) = std::env::var_os("APPDATA") {
-        assert!(!cmd(
-            &s,
-            &ws,
-            &format!("dir /b {}", Path::new(&app).display())
-        ));
+        let app = PathBuf::from(app);
+        // A toolchain folder inside it (`npm`, once any npm ran on the machine) makes the
+        // folder itself a pass-through: its names can be listed, what is in them cannot.
+        if !app.join("npm").exists() {
+            assert!(!cmd(&s, &ws, &format!("dir /b {}", app.display())));
+        }
+        let ms = app.join("Microsoft");
+        if ms.is_dir() {
+            assert!(!cmd(&s, &ws, &format!("dir /b {}", ms.display())));
+        }
     }
     let ssh = h.join(".ssh");
     if ssh.is_dir() {
