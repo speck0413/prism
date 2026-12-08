@@ -216,3 +216,41 @@ fn a_done_before_the_close_out_is_sent_back() {
     assert!(!out.contains("Plan done"), "{out}");
     assert!(!ws.join("plan/spec.md").exists());
 }
+
+#[test]
+fn a_resumed_interviewers_running_total_is_counted_once_in_the_plan_cost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    // One session across processes; each result reports its running total (0.10, 0.25, 0.60).
+    let fake = std::fs::read_to_string(dir.join("claude"))
+        .unwrap()
+        .replace("\"s'$n'\"", "\"sess\"")
+        .replace(
+            "\"total_cost_usd\":0.001",
+            "\"total_cost_usd\":'$(echo \"$n\" | sed 's/1/0.10/;s/2/0.25/;s/3/0.60/')'",
+        );
+    std::fs::write(dir.join("claude"), fake).unwrap();
+    reply(dir, 1, DRAFT);
+    reply(dir, 2, DRAFT);
+    reply(dir, 3, DONE);
+    plan(dir, &ws, &["a notes app"], "1: ok\n/leave\n");
+    let listed = plan(dir, &ws, &["--list"], "");
+    let id = listed.split_whitespace().next().unwrap().to_string();
+    plan(dir, &ws, &["--resume", &id], "2: your call\n\n");
+    let saved = std::fs::read_to_string(ws.join(format!(".prism/plans/{id}/plan.json"))).unwrap();
+    let cost = serde_json::from_str::<serde_json::Value>(&saved).unwrap()["cost"]
+        .as_f64()
+        .unwrap();
+    let log = std::fs::read_to_string(ws.join(".prism/runs/dispatches.jsonl")).unwrap();
+    let rows: f64 = log
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["cost_usd"]
+                .as_f64()
+                .unwrap()
+        })
+        .sum();
+    assert!((rows - 0.60).abs() < 1e-9, "log rows: {rows}");
+    assert!((cost - rows).abs() < 1e-9, "plan {cost} vs log {rows}");
+}

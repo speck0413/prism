@@ -625,7 +625,7 @@ pub struct SessionProber {
     pub file_chars: usize,
     /// Spend of sessions already closed.
     done_usd: f64,
-    /// Spend so far of each opened session (the largest cumulative cost it reported).
+    /// Spend so far of each opened session (each turn's own cost, summed).
     usd: Vec<f64>,
     live: Vec<Option<Live>>,
     cursor: usize,
@@ -723,8 +723,8 @@ impl SessionProber {
         live.sent += 1;
         live.h.send(text)?;
         let reply = await_reply(&live.h)?;
-        // A live session's cost is cumulative; the largest value seen is the session's spend.
-        self.usd[live.id] = self.usd[live.id].max(reply.cost);
+        // The engine reports each turn's own cost, so the session's spend is their sum.
+        self.usd[live.id] += reply.cost;
         Ok(reply)
     }
 

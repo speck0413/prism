@@ -547,6 +547,18 @@ fn pump(
                     }
                 }
             }
+            // A one-shot call (a resumed session in a new process) also reports the session's
+            // running total: everyone downstream gets what this call added, as its log record has.
+            Ok(None) => {
+                for e in &mut events {
+                    if let Event::Done(d) = e {
+                        let own = rec.preview(d);
+                        d.cost_usd = own.cost_usd;
+                        d.usage = own.usage;
+                        d.models = own.models;
+                    }
+                }
+            }
             Ok(_) => {}
             Err(e) => {
                 let _ = tx.send(Event::Error {
@@ -687,6 +699,65 @@ fn logged_totals(ws: &Workspace, session: &str, backend: &str) -> BTreeMap<Strin
         }
     }
     out
+}
+
+/// The result's totals minus `previous`, the per-model totals already counted for its session.
+/// A total that went down means the session started over, so it is taken as it is.
+fn diff_totals(previous: &BTreeMap<String, ModelUsage>, done: &Done) -> Done {
+    let reset = done.models.iter().any(|(k, m)| {
+        previous.get(k).is_some_and(|p| {
+            m.usage.input_tokens < p.usage.input_tokens
+                || m.usage.output_tokens < p.usage.output_tokens
+                || m.cost_usd < p.cost_usd
+        })
+    });
+    let none = BTreeMap::new();
+    let previous = if reset { &none } else { previous };
+    let mut out = done.clone();
+    out.models = done
+        .models
+        .iter()
+        .map(|(k, m)| {
+            let p = previous.get(k).copied().unwrap_or_default();
+            let sub = |a: u64, b: u64| a.saturating_sub(b);
+            let diff = ModelUsage {
+                usage: Usage {
+                    input_tokens: sub(m.usage.input_tokens, p.usage.input_tokens),
+                    output_tokens: sub(m.usage.output_tokens, p.usage.output_tokens),
+                    cache_read_tokens: sub(m.usage.cache_read_tokens, p.usage.cache_read_tokens),
+                    cache_creation_tokens: sub(
+                        m.usage.cache_creation_tokens,
+                        p.usage.cache_creation_tokens,
+                    ),
+                },
+                cost_usd: (m.cost_usd - p.cost_usd).max(0.0),
+            };
+            (k.clone(), diff)
+        })
+        .collect();
+    let mut total = Usage::default();
+    for m in out.models.values() {
+        total.input_tokens += m.usage.input_tokens;
+        total.output_tokens += m.usage.output_tokens;
+        total.cache_read_tokens += m.usage.cache_read_tokens;
+        total.cache_creation_tokens += m.usage.cache_creation_tokens;
+    }
+    out.usage = total;
+    out.cost_usd = out.models.values().map(|m| m.cost_usd).sum();
+    out
+}
+
+/// What the dispatch log holds as cost for this session on this backend.
+fn logged_cost(ws: &Workspace, session: &str, backend: &str) -> f64 {
+    let Ok(text) = std::fs::read_to_string(ws.dispatches_path()) else {
+        return 0.0;
+    };
+    text.lines()
+        .filter(|l| l.contains(session))
+        .filter_map(|l| serde_json::from_str::<DispatchRecord>(l).ok())
+        .filter(|r| r.session_id == session && r.backend == backend)
+        .map(|r| r.cost_usd)
+        .sum()
 }
 
 /// Accumulates transcript lines, tool counts and the result of the call in progress; writes one
@@ -875,67 +946,47 @@ impl Recorder {
         let _ = self.finish(&done);
     }
 
+    /// What the log already holds for this session, read once: a resumed session reports its
+    /// whole running total in a new process, and what came before is what the log has.
+    fn seed(&mut self, session: &str) {
+        if !self.seeded && self.reported.is_empty() {
+            self.seeded = true;
+            if self.spec.price.is_none() {
+                self.reported = logged_totals(&self.spec.ws, session, &self.spec.backend);
+            }
+        }
+    }
+
+    /// The result's own part of its session's running total, without counting it as seen.
+    fn preview(&mut self, done: &Done) -> Done {
+        if done.models.is_empty() {
+            return self.cost_only(done);
+        }
+        self.seed(&done.session_id);
+        diff_totals(&self.reported, done)
+    }
+
+    /// A result with no per-model totals: only the cost can be taken down, by what the log holds.
+    fn cost_only(&self, done: &Done) -> Done {
+        let mut out = done.clone();
+        if self.spec.price.is_none() {
+            let before = logged_cost(&self.spec.ws, &done.session_id, &self.spec.backend);
+            if done.cost_usd >= before {
+                out.cost_usd = done.cost_usd - before;
+            }
+        }
+        out
+    }
+
     /// The reported per-model totals minus what the previous result already counted. A total
     /// that went down means the process started over, so it is taken as it is.
     fn since_last(&mut self, done: &Done) -> Done {
         if done.models.is_empty() {
-            return done.clone();
+            return self.cost_only(done);
         }
-        // A resumed session reports its whole running total in a new process: what the log
-        // already holds for this session is what came before.
-        if !self.seeded && self.reported.is_empty() {
-            self.seeded = true;
-            if self.spec.price.is_none() {
-                self.reported = logged_totals(&self.spec.ws, &done.session_id, &self.spec.backend);
-            }
-        }
-        let reset = done.models.iter().any(|(k, m)| {
-            self.reported.get(k).is_some_and(|p| {
-                m.usage.input_tokens < p.usage.input_tokens
-                    || m.usage.output_tokens < p.usage.output_tokens
-                    || m.cost_usd < p.cost_usd
-            })
-        });
-        let previous = if reset {
-            BTreeMap::new()
-        } else {
-            std::mem::take(&mut self.reported)
-        };
-        let mut out = done.clone();
-        out.models = done
-            .models
-            .iter()
-            .map(|(k, m)| {
-                let p = previous.get(k).copied().unwrap_or_default();
-                let sub = |a: u64, b: u64| a.saturating_sub(b);
-                let diff = ModelUsage {
-                    usage: Usage {
-                        input_tokens: sub(m.usage.input_tokens, p.usage.input_tokens),
-                        output_tokens: sub(m.usage.output_tokens, p.usage.output_tokens),
-                        cache_read_tokens: sub(
-                            m.usage.cache_read_tokens,
-                            p.usage.cache_read_tokens,
-                        ),
-                        cache_creation_tokens: sub(
-                            m.usage.cache_creation_tokens,
-                            p.usage.cache_creation_tokens,
-                        ),
-                    },
-                    cost_usd: (m.cost_usd - p.cost_usd).max(0.0),
-                };
-                (k.clone(), diff)
-            })
-            .collect();
+        self.seed(&done.session_id);
+        let out = diff_totals(&self.reported, done);
         self.reported = done.models.clone();
-        let mut total = Usage::default();
-        for m in out.models.values() {
-            total.input_tokens += m.usage.input_tokens;
-            total.output_tokens += m.usage.output_tokens;
-            total.cache_read_tokens += m.usage.cache_read_tokens;
-            total.cache_creation_tokens += m.usage.cache_creation_tokens;
-        }
-        out.usage = total;
-        out.cost_usd = out.models.values().map(|m| m.cost_usd).sum();
         out
     }
 
@@ -1225,6 +1276,59 @@ mod tests {
             .map(|l| serde_json::from_str::<DispatchRecord>(l).unwrap().cost_usd)
             .sum();
         assert!((sum - 0.60).abs() < 1e-9, "{sum}");
+    }
+
+    /// Run `totals` as separate one-shot processes of one resumed session, each reporting the
+    /// session's running total; what each call's `Done` event says it cost, then the log's sum.
+    #[cfg(unix)]
+    fn resumed_calls(dir: &Path, totals: &[f64], model_usage: bool) -> (Vec<f64>, f64) {
+        let mut seen = Vec::new();
+        for (i, total) in totals.iter().enumerate() {
+            let mu = if model_usage {
+                format!(
+                    r#","modelUsage":{{"m":{{"inputTokens":1,"outputTokens":{},"costUSD":{total}}}}}"#,
+                    (i + 1) * 10
+                )
+            } else {
+                String::new()
+            };
+            let script = format!(
+                r#"echo '{{"type":"result","session_id":"S1","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":{total},"usage":{{"input_tokens":1,"output_tokens":{}}}{mu},"result":"x"}}'
+"#,
+                (i + 1) * 10
+            );
+            let req = request(dir, &script, Meta::default());
+            for e in spawn_turn(req).unwrap().events {
+                if let Event::Done(d) = e {
+                    seen.push(d.cost_usd);
+                }
+            }
+        }
+        let ws = Workspace::at(dir);
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        let logged = text
+            .lines()
+            .map(|l| serde_json::from_str::<DispatchRecord>(l).unwrap().cost_usd)
+            .sum();
+        (seen, logged)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_one_shot_session_reports_each_call_its_own_cost_everywhere() {
+        for model_usage in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            // Four calls, each its own process; the session's running total is 0.10 .. 1.07.
+            let (seen, logged) = resumed_calls(tmp.path(), &[0.10, 0.25, 0.60, 1.07], model_usage);
+            let want = [0.10, 0.15, 0.35, 0.47];
+            assert_eq!(seen.len(), 4);
+            for (c, w) in seen.iter().zip(want) {
+                assert!((c - w).abs() < 1e-9, "{model_usage}: {seen:?}");
+            }
+            // What the plan header, the build cost and the chat bar add up is the log's sum.
+            assert!((seen.iter().sum::<f64>() - 1.07).abs() < 1e-9, "{seen:?}");
+            assert!((logged - 1.07).abs() < 1e-9, "{model_usage}: {logged}");
+        }
     }
 
     #[cfg(unix)]
