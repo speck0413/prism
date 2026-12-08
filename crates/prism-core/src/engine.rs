@@ -105,6 +105,8 @@ pub struct Meta {
     pub compaction_source: Option<String>,
     /// A live session sends the answer's text as it is written (`Event::TextDelta`).
     pub partial_text: bool,
+    /// The `--effort` the call was started with (Claude Code only), for the dispatch record.
+    pub effort: Option<String>,
 }
 
 /// What a model costs, US dollars per million input and output tokens.
@@ -206,6 +208,9 @@ pub struct DispatchRecord {
     /// Where that setting came from (config, per-model entry, catalogue, canary, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_source: Option<String>,
+    /// The effort the call was asked for (`--effort`); absent: Claude Code's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Auto-compactions during the call.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub compactions: u64,
@@ -959,6 +964,7 @@ impl Recorder {
             num_turns: done.num_turns,
             compaction_window: self.spec.window,
             compaction_source: self.spec.meta.compaction_source.clone(),
+            effort: self.spec.meta.effort.clone(),
             compactions: std::mem::take(&mut self.compactions),
             requests: std::mem::take(&mut self.requests),
             peak_context_tokens: std::mem::take(&mut self.peak_context),
@@ -1188,7 +1194,10 @@ mod tests {
         let ws = req.ws.clone();
         let at = |cost: f64, out: u64| {
             let m = ModelUsage {
-                usage: Usage { output_tokens: out, ..Usage::default() },
+                usage: Usage {
+                    output_tokens: out,
+                    ..Usage::default()
+                },
                 cost_usd: cost,
             };
             Done {

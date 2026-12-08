@@ -95,12 +95,16 @@ pub struct ChatState {
     /// Tool calls shown open (by tool id).
     open_tools: HashSet<String>,
     started_once: bool,
-    model_override: Option<String>,
+    pub(crate) model_override: Option<String>,
+    /// The chat's own effort (the chip); `Some("")` is Claude Code's default. `None`: `[chat] effort`.
+    pub(crate) effort_override: Option<String>,
+    /// The model and effort chip is open.
+    pub(crate) chip_open: bool,
     /// What the last message was treated as (the status words).
     pub(crate) last_route: Option<Kind>,
     /// The kind of call the live session was started for, and the model it was given: a message
     /// that needs another restarts the session (and nothing else does).
-    profile: Option<(Kind, Option<String>)>,
+    profile: Option<(Kind, Option<String>, Option<String>)>,
     /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
     pub(crate) topics: Option<prism_core::topics::Topics>,
     /// What the agent said and the files it touched in the running turn (for the topic file).
@@ -293,7 +297,11 @@ impl App {
     /// Make sure the live session runs the profile of `kind`: start one, or restart it with
     /// `--resume` when (and only when) the profile differs. The restart is in the Logs only.
     fn ensure_profile(&mut self, kind: Kind) {
-        let wanted = (kind, self.chat.model_override.clone());
+        let wanted = (
+            kind,
+            self.chat.model_override.clone(),
+            self.chat.effort_override.clone(),
+        );
         match self.chat.conn {
             Conn::None | Conn::Failed => self.restart_chat_as(kind),
             _ if self.chat.profile.as_ref() != Some(&wanted) => {
@@ -314,10 +322,15 @@ impl App {
         let Some(ws) = self.ws().cloned() else { return };
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
-        self.chat.profile = Some((kind, self.chat.model_override.clone()));
+        self.chat.profile = Some((
+            kind,
+            self.chat.model_override.clone(),
+            self.chat.effort_override.clone(),
+        ));
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("starting the assistant (live session)");
         let model = self.chat.model_override.clone();
+        let effort = self.chat.effort_override.clone();
         let hide = self
             .chat
             .topics
@@ -325,7 +338,14 @@ impl App {
             .map(|t| t.hide_paths())
             .unwrap_or_default();
         std::thread::spawn(move || {
-            match open(&ws, resume.as_deref(), model.as_deref(), kind, &hide) {
+            match open(
+                &ws,
+                resume.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+                kind,
+                &hide,
+            ) {
                 Ok((started, events)) => {
                     bus.send(Msg::ChatStarted(gen, Ok(started)));
                     for e in events {
@@ -2145,6 +2165,7 @@ impl App {
         } else {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
+        self.model_chip(ui);
     }
 
     /// The command popup: while the message starts with `/` and has no space yet, the commands
@@ -2829,11 +2850,15 @@ fn open(
     ws: &Workspace,
     resume: Option<&str>,
     model: Option<&str>,
+    effort: Option<&str>,
     kind: Kind,
     hide: &[std::path::PathBuf],
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
     let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    if let Some(e) = effort {
+        req.spec.effort = e.to_string();
+    }
     // The model chosen for the chat brings its own backend (a model of your own runs on pi).
     let backend = setup.backend(Some(&req.spec.backend))?;
     // The answer shows while it is written.

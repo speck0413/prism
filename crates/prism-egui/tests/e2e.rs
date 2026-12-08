@@ -282,11 +282,16 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     click(&mut h, "Settings");
     click(&mut h, "Options section");
     wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
-    assert!(!has(&h, "Models section"), "no model section by default");
+    assert!(
+        !has(&h, "Model versions section"),
+        "no model section by default"
+    );
     assert!(has(&h, "Show model choices (advanced)"));
     shot(&mut h, "72-setup-models-hidden");
     click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "models section", |h| has(h, "Models section"));
+    wait_until(&mut h, "models section", |h| {
+        has(h, "Model versions section")
+    });
     let toml = std::fs::read_to_string(env.ws_root().join(".prism/prism.toml")).unwrap();
     assert!(
         toml.contains("[ui]") && toml.contains("show_models = true"),
@@ -299,7 +304,9 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     );
     shot(&mut h, "73-setup-models-shown");
     click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "hidden again", |h| !has(h, "Models section"));
+    wait_until(&mut h, "hidden again", |h| {
+        !has(h, "Model versions section")
+    });
 }
 
 #[test]
@@ -642,8 +649,10 @@ fn the_models_page_opens_after_model_choices_are_turned_on() {
     click(&mut h, "Settings");
     click(&mut h, "Options section");
     click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "models section", |h| has(h, "Models section"));
-    click(&mut h, "Models section");
+    wait_until(&mut h, "models section", |h| {
+        has(h, "Model versions section")
+    });
+    click(&mut h, "Model versions section");
     let on_models = |h: &egui_kittest::Harness<'static, prism_egui::App>| {
         h.query_by_label_contains("Default model:").is_some()
     };
@@ -2226,4 +2235,212 @@ fn stop_ends_a_running_run_and_leaves_the_files_alone() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     assert!(left.is_empty(), "left running: {left}");
+}
+
+// ---- Models & effort ----
+
+fn toml_of(env: &Env) -> String {
+    std::fs::read_to_string(env.ws_root().join(".prism/prism.toml")).unwrap()
+}
+
+/// The command line of the newest live chat session the fake claude saw.
+fn live_argv(env: &Env) -> Vec<String> {
+    let n = env.t("starts").trim().to_string();
+    env.t(&format!("argv.live.{n}"))
+        .split('\0')
+        .map(String::from)
+        .collect()
+}
+
+fn after_flag(argv: &[String], flag: &str) -> Option<String> {
+    argv.iter()
+        .position(|a| a == flag)
+        .map(|i| argv[i + 1].clone())
+}
+
+fn open_with_local_model() -> (Env, egui_kittest::Harness<'static, prism_egui::App>) {
+    let env = Env::new();
+    env.init_workspace();
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{text}{LOCAL}")).unwrap();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    (env, h)
+}
+
+#[test]
+fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    // Model choices are off, and the page is there anyway.
+    assert!(!h.state().models_shown());
+    click(&mut h, "Models & effort section");
+    wait_until(&mut h, "page", |h| {
+        has(h, "Chat model") && has(h, "Interviewer model")
+    });
+    assert!(
+        !has(&h, "Model versions section"),
+        "the pinning page stays behind Show model choices"
+    );
+    shot_both(&mut h, "90-models-effort");
+    click(&mut h, "Chat model");
+    click(&mut h, "Sonnet");
+    wait_until(&mut h, "model saved", |_| {
+        toml_of(&env).contains("model = \"sonnet\"")
+    });
+    click(&mut h, "Chat effort");
+    click(&mut h, "High");
+    wait_until(&mut h, "effort saved", |_| {
+        toml_of(&env)
+            .split("[chat]")
+            .nth(1)
+            .is_some_and(|t| t.contains("effort = \"high\""))
+    });
+    click(&mut h, "Run starts on");
+    click(&mut h, "Sonnet");
+    click(&mut h, "Then steps up to");
+    click(&mut h, "Haiku");
+    click(&mut h, "A failed check steps up by itself");
+    click(&mut h, "Interviewer model");
+    click(&mut h, "Sonnet");
+    wait_until(&mut h, "all saved", |_| {
+        let t = toml_of(&env);
+        t.contains("small = \"sonnet\"")
+            && t.contains("medium = \"haiku\"")
+            && t.contains("auto = false")
+            && t.split("[plan]")
+                .nth(1)
+                .is_some_and(|p| p.contains("model = \"sonnet\""))
+    });
+    let t = toml_of(&env);
+    assert!(
+        t.contains("# where a failed check sends the run"),
+        "comments are kept:\n{t}"
+    );
+    let c = prism_core::config::Config::load(&env.ws()).unwrap();
+    assert_eq!(
+        (c.model.as_str(), c.chat.effort.as_str()),
+        ("sonnet", "high")
+    );
+    assert_eq!(
+        (c.route.small.as_str(), c.route.medium.as_str()),
+        ("sonnet", "haiku")
+    );
+    assert!(!c.escalate.auto);
+    assert_eq!(c.plan.model, "sonnet");
+}
+
+#[test]
+fn effort_options_follow_the_backend_of_the_chosen_model() {
+    let (env, mut h) = open_with_local_model();
+    click(&mut h, "Settings");
+    click(&mut h, "Models & effort section");
+    wait_until(&mut h, "page", |h| has(h, "Chat effort"));
+    click(&mut h, "Chat effort");
+    for l in ["Default", "Low", "Medium", "High", "Extra high", "Maximum"] {
+        assert!(has(&h, l), "{l}");
+    }
+    click(&mut h, "Low");
+    wait_until(&mut h, "saved", |_| {
+        toml_of(&env).contains("effort = \"low\"")
+    });
+    // A model of your own (pi): no effort drop-down, one plain line instead.
+    click(&mut h, "Chat model");
+    click(&mut h, "qwen4 (your own)");
+    wait_until(&mut h, "own model", |h| {
+        !has(h, "Chat effort")
+            && h.query_all_by_label_contains("sets its own thinking")
+                .next()
+                .is_some()
+    });
+    shot(&mut h, "91-models-effort-own-model");
+}
+
+#[test]
+fn the_interviewer_uses_the_model_and_effort_set_for_it() {
+    let env = Env::new();
+    env.init_workspace();
+    prism_core::settings::set(&env.ws(), "plan.model", &serde_json::json!("sonnet")).unwrap();
+    prism_core::settings::set(&env.ws(), "plan.effort", &serde_json::json!("max")).unwrap();
+    plan_reply(&env, 1, PLAN_Q);
+    let mut h = open_main_ready(&env);
+    click(&mut h, "Plan it with me");
+    wait_until(&mut h, "start box", |h| has(h, "What do you want to build"));
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "questions", |h| {
+        h.query_by_label_contains("Q1. Do you want tags?").is_some()
+    });
+    let argv: Vec<String> = env.t("argv.1").split('\0').map(String::from).collect();
+    assert!(
+        after_flag(&argv, "--model").is_some_and(|m| m.contains("sonnet")),
+        "{argv:?}"
+    );
+    assert_eq!(after_flag(&argv, "--effort").as_deref(), Some("max"));
+}
+
+fn open_main_ready(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h
+}
+
+#[test]
+fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    // Hidden while model choices are off.
+    assert!(h.query_by_label_contains("Model and effort:").is_none());
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    click(&mut h, "Show model choices (advanced)");
+    wait_until(&mut h, "on", |h| h.state().models_shown());
+    click(&mut h, "Home");
+    click(&mut h, "Chat");
+    wait_until(&mut h, "chip", |h| {
+        has(h, "Model and effort: Auto · Default")
+    });
+    shot_both(&mut h, "92-chat-chip");
+    click(&mut h, "Model and effort: Auto · Default");
+    click(&mut h, "This chat's model");
+    click(&mut h, "Sonnet");
+    click(&mut h, "This chat's effort");
+    click(&mut h, "High");
+    shot_both(&mut h, "93-chat-chip-open");
+    assert!(
+        toml_of(&env).contains("model = \"auto\""),
+        "the default is untouched"
+    );
+    type_into(&mut h, "Message", "hello");
+    click(&mut h, "Send");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("echo hello").is_some()
+    });
+    let a = live_argv(&env);
+    assert!(
+        after_flag(&a, "--model").is_some_and(|m| m.contains("sonnet")),
+        "{a:?}"
+    );
+    assert_eq!(after_flag(&a, "--effort").as_deref(), Some("high"));
+    assert!(
+        toml_of(&env).contains("model = \"auto\""),
+        "still untouched after the message"
+    );
+    assert!(!toml_of(&env).contains("effort = \"high\""));
+    // Make this the default writes prism.toml.
+    click(&mut h, "Make this the default");
+    wait_until(&mut h, "saved", |_| {
+        let t = toml_of(&env);
+        t.contains("model = \"sonnet\"") && t.contains("effort = \"high\"")
+    });
+    // The next chat message after the default is made keeps going on the same session.
+    let c = prism_core::config::Config::load(&env.ws()).unwrap();
+    assert_eq!(
+        (c.model.as_str(), c.chat.effort.as_str()),
+        ("sonnet", "high")
+    );
 }

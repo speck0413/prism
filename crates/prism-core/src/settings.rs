@@ -269,8 +269,73 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
             edit::set_model(ws, &m)?;
             Ok(format!("The model is now {m}."))
         }
-        other => bail!("{other:?} is not a setting that can be changed here"),
+        "escalate.auto" => {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| anyhow!("escalate.auto is true or false"))?;
+            edit::set_escalate_auto(ws, on)?;
+            Ok(format!(
+                "A failed check now {}.",
+                if on {
+                    "steps up a size by itself"
+                } else {
+                    "stops and asks you"
+                }
+            ))
+        }
+        k => {
+            let Some((table, key, empty)) = choice_key(k) else {
+                bail!("{k:?} is not a setting that can be changed here");
+            };
+            let w = text(value)?;
+            if key.starts_with("effort") && !EFFORTS.contains(&w.trim()) && !w.trim().is_empty() {
+                bail!("{:?} is not an effort level", w.trim());
+            }
+            edit::set_choice(ws, &edit::Choice { table, key, empty }, &w)?;
+            Ok("Saved.".to_string())
+        }
     }
+}
+
+/// The effort levels Claude Code takes (`claude --effort`).
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The word settings of Models & effort: key to `(table, key, may be empty)`.
+fn choice_key(k: &str) -> Option<(&'static str, &'static str, bool)> {
+    Some(match k {
+        "chat.effort" => ("chat", "effort", true),
+        "route.small" => ("route", "small", false),
+        "route.medium" => ("route", "medium", false),
+        "route.large" => ("route", "large", true),
+        "route.effort_small" => ("route", "effort_small", true),
+        "route.effort_medium" => ("route", "effort_medium", true),
+        "route.effort_large" => ("route", "effort_large", true),
+        "plan.model" => ("plan", "model", true),
+        "plan.effort" => ("plan", "effort", true),
+        _ => return None,
+    })
+}
+
+/// The effort levels a model setting can take, from `prism.toml` as structured data: the
+/// levels of Claude Code for a Claude model, none for a model of your own (pi has its own
+/// `thinking`, and a Claude Code entry on another server fixes its own `effort`) and for a
+/// backend that is not Claude Code. `auto` and an empty setting mean the small model of `[route]`.
+pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
+    let small = config["route"]["small"].as_str().unwrap_or("haiku");
+    let model = if matches!(model, "" | "auto") {
+        small
+    } else {
+        model
+    };
+    if config["models"][model].is_object() {
+        return &[];
+    }
+    let backend = config["backend"].as_str().unwrap_or("claude");
+    let kind = config["backends"][backend]["kind"].as_str().unwrap_or("");
+    if backend != "claude" && !kind.is_empty() && kind != "claude-cli" {
+        return &[];
+    }
+    &EFFORTS
 }
 
 /// Add to a list: `text` is `NAME | description` (`NAME COMMAND [ARGS]` or `NAME URL` for MCP,

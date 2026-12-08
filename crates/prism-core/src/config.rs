@@ -42,6 +42,8 @@ pub struct Config {
     pub route: RouteConfig,
     pub escalate: EscalateConfig,
     pub topics: TopicsConfig,
+    pub chat: ChatConfig,
+    pub plan: PlanConfig,
 }
 
 /// `[topics]`: topics in a long chat (see DESIGN.md, "Topics"). On by default; `enabled = false`
@@ -100,6 +102,26 @@ impl Default for TopicsConfig {
             brief_every: 5,
         }
     }
+}
+
+/// `[chat]`: how hard the chat's model thinks. The chat's model is the top-level `model`.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct ChatConfig {
+    /// Claude Code's effort for a chat (`low`, `medium`, `high`, `xhigh`, `max`); empty leaves it
+    /// to Claude Code.
+    pub effort: String,
+}
+
+/// `[plan]`: the interviewer of "Plan it with me".
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct PlanConfig {
+    /// The interviewer's model (a family word, an id or a `[models.<name>]` entry); empty uses
+    /// the chat's `model`.
+    pub model: String,
+    /// The interviewer's effort; empty leaves it to the chat's `[chat] effort`.
+    pub effort: String,
 }
 
 /// `[escalate]`: what happens when the check fails. By default the run steps up a size by itself;
@@ -717,6 +739,8 @@ impl Default for Config {
             route: RouteConfig::default(),
             escalate: EscalateConfig::default(),
             topics: TopicsConfig::default(),
+            chat: ChatConfig::default(),
+            plan: PlanConfig::default(),
         }
     }
 }
@@ -860,6 +884,8 @@ mod tests {
             ("build", format!("{:?}", d.build)),
             ("testbench", format!("{:?}", d.testbench)),
             ("route", format!("{:?}", d.route)),
+            ("chat", format!("{:?}", d.chat)),
+            ("plan", format!("{:?}", d.plan)),
         ];
         for (section, debug) in sections {
             let body = template

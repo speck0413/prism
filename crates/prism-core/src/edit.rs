@@ -101,6 +101,36 @@ pub fn set_model(ws: &Workspace, model: &str) -> Result<()> {
     set_toml_value(ws, "", "model", &format!("\"{}\"", model.trim()))
 }
 
+/// What a setting may be set to, for [`set_choice`]: any of `words`, or (when `empty`) nothing.
+pub struct Choice<'a> {
+    pub table: &'a str,
+    pub key: &'a str,
+    pub empty: bool,
+}
+
+/// Set a word in `prism.toml` (`[route] medium`, `[chat] effort`, ...): the line is rewritten in
+/// place with its comment kept. A setting that leaves `prism.toml` unreadable (a model that does
+/// not exist) is taken back and refused, so a mistake here never breaks the app.
+pub fn set_choice(ws: &Workspace, c: &Choice, word: &str) -> Result<()> {
+    let word = word.trim();
+    if word.contains(['"', '\n', '\r', '\\', '#']) || (word.is_empty() && !c.empty) {
+        bail!("{word:?} is not a choice for {}", c.key);
+    }
+    let path = ws.config_path();
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    set_toml_value(ws, c.table, c.key, &format!("\"{word}\""))?;
+    if let Err(e) = crate::config::Config::load(ws) {
+        std::fs::write(&path, before).with_context(|| format!("writing {}", path.display()))?;
+        return Err(e.context(format!("{word:?} is not a choice for {}", c.key)));
+    }
+    Ok(())
+}
+
+/// Set `[escalate] auto`.
+pub fn set_escalate_auto(ws: &Workspace, on: bool) -> Result<()> {
+    set_toml_value(ws, "escalate", "auto", if on { "true" } else { "false" })
+}
+
 fn set_toml_value(ws: &Workspace, table: &str, key: &str, value: &str) -> Result<()> {
     let path = ws.config_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -156,6 +186,113 @@ mod tests {
         crate::init::init(d.path()).unwrap();
         let ws = Workspace::find(d.path()).unwrap();
         (d, ws)
+    }
+
+    #[test]
+    fn models_and_effort_are_written_in_place_and_read_back() {
+        use crate::settings::set;
+        use serde_json::json;
+        let (_d, ws) = ws();
+        let before = std::fs::read_to_string(ws.config_path()).unwrap();
+        for (k, v) in [
+            ("model", json!("sonnet")),
+            ("chat.effort", json!("high")),
+            ("route.small", json!("sonnet")),
+            ("route.medium", json!("opus")),
+            ("route.large", json!("opus")),
+            ("route.effort_small", json!("medium")),
+            ("route.effort_medium", json!("high")),
+            ("route.effort_large", json!("max")),
+            ("plan.model", json!("opus")),
+            ("plan.effort", json!("xhigh")),
+            ("escalate.auto", json!(false)),
+        ] {
+            set(&ws, k, &v).unwrap();
+        }
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert_eq!(c.model, "sonnet");
+        assert_eq!(c.chat.effort, "high");
+        assert_eq!(c.route.small, "sonnet");
+        assert_eq!(
+            (c.route.medium.as_str(), c.route.large.as_str()),
+            ("opus", "opus")
+        );
+        assert_eq!(
+            (
+                c.route.effort_small.as_str(),
+                c.route.effort_medium.as_str(),
+                c.route.effort_large.as_str()
+            ),
+            ("medium", "high", "max")
+        );
+        assert_eq!(
+            (c.plan.model.as_str(), c.plan.effort.as_str()),
+            ("opus", "xhigh")
+        );
+        assert!(!c.escalate.auto);
+        // Comments and other lines stay; each key has one line.
+        let after = std::fs::read_to_string(ws.config_path()).unwrap();
+        assert!(
+            after.contains("# where a failed check sends the run"),
+            "{after}"
+        );
+        assert_eq!(after.matches("\nlarge =").count(), 1, "{after}");
+        assert_eq!(after.matches("[plan]").count(), 1);
+        assert_eq!(
+            after.lines().count(),
+            before.lines().count(),
+            "no line added or lost"
+        );
+        // Empty puts the usual behaviour back.
+        set(&ws, "route.large", &json!("")).unwrap();
+        set(&ws, "plan.model", &json!("")).unwrap();
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert_eq!((c.route.large.as_str(), c.plan.model.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn a_bad_choice_is_refused_and_leaves_prism_toml_as_it_was() {
+        use crate::settings::set;
+        use serde_json::json;
+        let (_d, ws) = ws();
+        let before = std::fs::read_to_string(ws.config_path()).unwrap();
+        assert!(
+            set(&ws, "route.small", &json!("")).is_err(),
+            "small is never empty"
+        );
+        assert!(set(&ws, "chat.effort", &json!("loud")).is_err());
+        assert!(set(&ws, "route.medium", &json!("a\"b")).is_err());
+        assert!(set(&ws, "escalate.auto", &json!("yes")).is_err());
+        assert!(set(&ws, "route.nope", &json!("x")).is_err());
+        assert_eq!(std::fs::read_to_string(ws.config_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn effort_options_follow_the_backend_of_the_model() {
+        use crate::settings::{effort_levels, read};
+        let (_d, ws) = ws();
+        let text = std::fs::read_to_string(ws.config_path()).unwrap();
+        std::fs::write(
+            ws.config_path(),
+            format!("{text}\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"),
+        )
+        .unwrap();
+        let cfg = read(&ws).unwrap().config;
+        assert_eq!(
+            effort_levels(&cfg, "auto"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(effort_levels(&cfg, "opus").len(), 5);
+        assert!(
+            effort_levels(&cfg, "qwen4").is_empty(),
+            "pi has its own thinking setting"
+        );
+        assert!(
+            effort_levels(&cfg, "work").is_empty(),
+            "that entry fixes its own effort"
+        );
+        let other = serde_json::json!({"backend": "pi1", "backends": {"pi1": {"kind": "pi"}}});
+        assert!(effort_levels(&other, "haiku").is_empty());
     }
 
     #[test]

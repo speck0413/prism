@@ -156,6 +156,7 @@ mod tests {
             transcript: String::new(),
             compaction_window: None,
             compaction_source: None,
+            effort: None,
             compactions: 0,
             requests: 0,
             peak_context_tokens: 0,

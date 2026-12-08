@@ -21,6 +21,9 @@ pub enum Section {
     Subagents,
     Skills,
     Extensions,
+    /// Chat, run and interviewer models and their effort; always shown.
+    ModelsEffort,
+    /// The newest-or-pinned versions of the families; only with model choices on.
     Models,
     /// Folders outside the project the agent may change (the sandbox's grants).
     Folders,
@@ -36,6 +39,7 @@ impl Section {
             Section::Subagents,
             Section::Skills,
             Section::Extensions,
+            Section::ModelsEffort,
         ];
         if show_models {
             v.push(Section::Models);
@@ -52,7 +56,8 @@ impl Section {
             Section::Subagents => "Helpers",
             Section::Skills => "Skills",
             Section::Extensions => "Add-ons",
-            Section::Models => "Models",
+            Section::ModelsEffort => "Models & effort",
+            Section::Models => "Model versions",
             Section::Folders => "Folders",
             Section::Options => "Options",
         }
@@ -65,6 +70,7 @@ impl Section {
             Section::Subagents => Icon::Robot,
             Section::Skills => Icon::Lightbulb,
             Section::Extensions => Icon::Extension,
+            Section::ModelsEffort => Icon::Speed,
             Section::Models => Icon::Memory,
             Section::Folders => Icon::FolderOpen,
             Section::Options => Icon::Settings,
@@ -78,6 +84,7 @@ impl Section {
             Section::Subagents => "Helpers (subagents) with their own instructions, for jobs like reviewing or exploring.",
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
             Section::Extensions => "Small programs (extensions) that add commands to Prism.",
+            Section::ModelsEffort => "Which model answers the chat, does runs and builds, and asks the questions in Plan it with me, and how hard each thinks.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Folders => "The sandbox lets the agent change files only in this project. Here you can let it change another folder too, for one turn, this session, or always for this project.",
             Section::Options => "How Prism looks and what it shows.",
@@ -234,7 +241,7 @@ impl App {
 
     /// Run a change to the workspace (here or on the host); on success refresh, on failure show
     /// the plain message.
-    fn change(
+    pub(crate) fn change(
         &mut self,
         ok: &str,
         f: impl FnOnce(&dyn api::Workspace) -> anyhow::Result<String>,
@@ -518,6 +525,9 @@ impl App {
                         Section::Subagents => !agent_list.is_empty(),
                         Section::Skills => !skill_list.is_empty(),
                         Section::Extensions => !exts.is_empty(),
+                        Section::ModelsEffort => {
+                            has("model") || has("effort") || has("escalate") || has("plan")
+                        }
                         Section::Models => {
                             has("model") || has("haiku") || has("sonnet") || has("opus")
                         }
@@ -569,6 +579,7 @@ impl App {
                             Section::Subagents => self.agents_section(ui, &agent_list),
                             Section::Skills => self.skills_section(ui, &skill_list),
                             Section::Extensions => self.extensions_section(ui, &exts, &t),
+                            Section::ModelsEffort => self.models_effort_section(ui),
                             Section::Models => self.models_section(ui, &default_model),
                             Section::Folders => self.folders_section(ui),
                             Section::Options => self.appearance_section(ui),

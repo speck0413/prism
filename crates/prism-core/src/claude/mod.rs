@@ -13,7 +13,7 @@ use crate::backend::{
     TurnRequest,
 };
 use crate::compaction::Compaction;
-use crate::engine::{self, ProcessSpec, TurnOutcome};
+use crate::engine::{self, Meta, ProcessSpec, TurnOutcome};
 use crate::session::SessionHandle;
 use anyhow::Result;
 use std::process::Command;
@@ -253,7 +253,15 @@ impl ClaudeCli {
             model: spec.model.clone(),
             price: self.endpoint.as_ref().map(|e| e.price),
             tmp: Some(tmp),
-            meta: spec.meta.clone(),
+            meta: Meta {
+                effort: self
+                    .endpoint
+                    .as_ref()
+                    .map(|e| e.effort.clone())
+                    .filter(|e| !e.is_empty())
+                    .or_else(|| Some(spec.effort.clone()).filter(|e| !e.is_empty())),
+                ..spec.meta.clone()
+            },
             ext: spec.ext.clone(),
             parse: parse::parse_line,
             guard: spec.guard.clone(),
@@ -640,7 +648,6 @@ fn elide(mut argv: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::agents::Agent;
-    use crate::engine::Meta;
     use crate::workspace::Workspace;
     use std::path::PathBuf;
 
@@ -741,6 +748,46 @@ mod tests {
         expected.extend(deny_edit(&Workspace::at("/w")));
         expected.extend(["--max-budget-usd".to_string(), "5".to_string()]);
         assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn the_model_and_effort_of_every_route_size_reach_the_command_line() {
+        let cfg = crate::config::Config::parse(
+            "[route]\nsmall = \"haiku\"\nmedium = \"sonnet\"\nlarge = \"opus\"\neffort_small = \"low\"\neffort_medium = \"high\"\neffort_large = \"max\"\n",
+        )
+        .unwrap();
+        let rungs = crate::run::ladder(&cfg);
+        assert_eq!(rungs.len(), 3);
+        for rung in rungs {
+            let mut sp = spec();
+            sp.model = rung.model.clone();
+            sp.effort = rung.effort.clone();
+            let a = argv(&sp, false);
+            assert_eq!(a[pos(&a, "--model") + 1], rung.model);
+            assert_eq!(a[pos(&a, "--effort") + 1], rung.effort);
+        }
+        // No effort set: the flag is left out and Claude Code decides.
+        assert!(!argv(&spec(), false).iter().any(|a| a == "--effort"));
+        // The chat's `[chat] effort` and a chat's own choice reach a live session the same way.
+        let mut sp = spec();
+        sp.effort = "xhigh".into();
+        let a = argv(&sp, true);
+        assert_eq!(a[pos(&a, "--effort") + 1], "xhigh");
+    }
+
+    #[test]
+    fn a_model_entry_on_another_server_keeps_its_own_effort() {
+        let mut sp = spec();
+        sp.effort = "high".into();
+        let ep = Endpoint {
+            base_url: "http://127.0.0.1:2".into(),
+            model: "m".into(),
+            effort: "low".into(),
+            price: Default::default(),
+            env: vec![],
+        };
+        let a = argv_with(&sp, false, &[], Some(&ep));
+        assert_eq!(a[pos(&a, "--effort") + 1], "low");
     }
 
     #[test]

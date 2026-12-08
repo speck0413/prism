@@ -19,13 +19,33 @@ DEST='C:\Users\builder\wsp\harness'
 # pipefail): the sections after it still have to run. The lines carry the verdict.
 ssh_vm() { { (cd "$VM" && ./ssh.sh "$1") 2>&1 || true; } | { grep -v "post-quantum\|store now\|be upgraded" || true; }; }
 
+# With --nocapture a test's own printing lands after "test NAME ... " and its verdict ("ok") comes
+# on a later line, so a match on line starts alone prints the raw output where "ok" belongs. The
+# remote filters also keep those verdict lines; this puts the name and the verdict together again.
+PATTERN='test .* \.\.\. |panicked|test result|skipped:|a file beside| ok$|FAILED$'
+tidy() {
+  awk '
+    { sub(/\r$/, "") }
+    /^test .* \.\.\. / {
+      name = $2; rest = $0; sub(/^test [^ ]+ \.\.\. /, "", rest)
+      if (rest ~ /^(ok|FAILED|ignored)/) { print "test " name " ... " rest; pending = ""; next }
+      if (match(rest, /skipped:.*/)) print substr(rest, RSTART)
+      pending = name; next
+    }
+    pending != "" && /(^| )(ok|FAILED)$/ { v = ($0 ~ /FAILED$/) ? "FAILED" : "ok"; print "test " pending " ... " v; pending = ""; next }
+    /panicked|test result|skipped:|a file beside/ { print; next }
+    /^(desktop run printed|No one is signed)/ { print; next }
+    pending == "" && !/ (ok|FAILED)$/ { print }
+  '
+}
+
 cd "$ROOT"
 git ls-files -co --exclude-standard -z | tar czf "$TMP/src.tgz" --null -T -
 (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/src.tgz" builder@127.0.0.1:C:/Users/builder/prism-src.tgz)
 ssh_vm "New-Item -ItemType Directory -Force $DEST | Out-Null; cd $DEST; tar xzf C:\\Users\\builder\\prism-src.tgz; icacls C:\\Users\\builder\\wsp /setowner builder /T /C /Q | Out-Null"
 
 echo "== smoke suite, ssh session (elevated)"
-ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside'"
+ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern '$PATTERN'" | tidy
 
 echo "== smoke suite, desktop session"
 cat > "$TMP/desk.ps1" <<EOF
@@ -37,13 +57,13 @@ Register-ScheduledTask -TaskName PrismSandboxSmoke -Action \$a -Principal \$p -F
 Start-ScheduledTask PrismSandboxSmoke
 for (\$i = 0; \$i -lt 1800; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (Select-String -Quiet SMOKE-END \$log)) { break } }
 Unregister-ScheduledTask PrismSandboxSmoke -Confirm:\$false
-\$hits = @(Select-String -Path \$log -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside' | ForEach-Object { \$_.Line })
+\$hits = @(Select-String -Path \$log -Pattern '$PATTERN' | ForEach-Object { \$_.Line })
 if (\$hits.Count -gt 0) { \$hits } else { 'desktop run printed no test lines; the end of its log:'; Get-Content \$log -Tail 30 }
 EOF
 USERS=$(ssh_vm "query user 2>&1")
 if grep -qi "console.*active" <<<"$USERS"; then
   (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/desk.ps1" builder@127.0.0.1:C:/Users/builder/prism-smoke-desk.ps1)
-  ssh_vm "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1"
+  ssh_vm "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1" | tidy
 else
   echo "No one is signed in at the VM's desktop: sign in over VNC (127.0.0.1:5911) and run this again for the desktop-session run."
 fi

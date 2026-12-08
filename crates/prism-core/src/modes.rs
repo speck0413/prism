@@ -124,6 +124,7 @@ impl Setup {
             },
         );
         req.spec.agents.clear();
+        req.spec.effort = self.config.chat.effort.clone();
         let mut prompt = crate::prompt::render_lean(ws, &tools)?;
         if research {
             let note = crate::templates::text(Some(ws), "mode-research", &[]);

@@ -358,12 +358,19 @@ impl App {
             }
             let cost = p.cost_line();
             if !cost.is_empty() {
-                ui.label(RichText::new(cost).text_style(theme::dense()).color(t.text_secondary));
+                ui.label(
+                    RichText::new(cost)
+                        .text_style(theme::dense())
+                        .color(t.text_secondary),
+                );
             }
         });
         if let Some(f) = &p.finished {
             // Once cards have started, the panel is one line (the list needs the room).
-            let started = p.cards.values().any(|c| c.status != prism_core::cards::Status::NotStarted);
+            let started = p
+                .cards
+                .values()
+                .any(|c| c.status != prism_core::cards::Status::NotStarted);
             theme_frame(&t.ok).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let body = |ui: &mut Ui| {
@@ -379,7 +386,8 @@ impl App {
                 };
                 if started {
                     egui::CollapsingHeader::new(
-                        RichText::new(format!("Plan done · {} tickets", f.tickets)).text_style(theme::label()),
+                        RichText::new(format!("Plan done · {} tickets", f.tickets))
+                            .text_style(theme::label()),
                     )
                     .id_salt("plan_done_panel")
                     .default_open(false)

@@ -359,3 +359,37 @@ fn a_chat_on_a_model_of_your_own_runs_on_that_models_backend() {
         "claude"
     );
 }
+
+#[test]
+fn a_chat_starts_with_the_effort_set_in_prism_toml() {
+    let env = Env::new();
+    let none = Setup::load(&env.ws)
+        .unwrap()
+        .chat_session(&env.ws, Kind::Ask, None, None, &[])
+        .unwrap()
+        .1;
+    assert_eq!(none.spec.effort, "", "nothing set: Claude Code decides");
+    prism_core::settings::set(&env.ws, "chat.effort", &serde_json::json!("high")).unwrap();
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, Some("sonnet"), None, &[])
+        .unwrap();
+    assert_eq!(req.spec.effort, "high");
+    let backend = setup.backend(None).unwrap();
+    session::start(&backend, &req)
+        .unwrap()
+        .into_parts()
+        .0
+        .close();
+    let mut waited = 0;
+    while !env.dir.path().join("t/argv.1").exists() && waited < 100 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        waited += 1;
+    }
+    let a = env.argv(1);
+    let i = a
+        .iter()
+        .position(|x| x == "--effort")
+        .expect("--effort given");
+    assert_eq!(a[i + 1], "high");
+}

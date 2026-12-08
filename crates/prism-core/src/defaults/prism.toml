@@ -80,6 +80,13 @@ effort_small = "low"             # Claude Code's effort for each
 effort_medium = "medium"
 effort_large = "high"
 
+[chat]                           # how hard the chat thinks (its model is `model` at the top)
+effort = ""                      # low | medium | high | xhigh | max (Claude Code); empty = Claude Code's own default
+
+[plan]                           # the interviewer of Plan it with me
+model = ""                       # a family word, an id or one of your [models.*]; empty = the chat's model
+effort = ""                      # empty = the chat's effort
+
 [escalate]                       # what a failed check does
 auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
 default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop

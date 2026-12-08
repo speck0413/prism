@@ -886,6 +886,18 @@ pub fn turn(
     Ok(Turn { blocks, error })
 }
 
+/// `[plan] model`: the interviewer's own model; `None` (empty) keeps the chat's.
+fn interviewer_model(setup: &crate::setup::Setup) -> Option<&str> {
+    Some(setup.config.plan.model.as_str()).filter(|m| !m.trim().is_empty())
+}
+
+/// `[plan] effort`, when set, beats the chat's.
+fn interviewer_effort(setup: &crate::setup::Setup, spec: &mut crate::backend::CallSpec) {
+    if !setup.config.plan.effort.trim().is_empty() {
+        spec.effort = setup.config.plan.effort.trim().to_string();
+    }
+}
+
 fn ask(
     ws: &Workspace,
     plan: &mut Plan,
@@ -899,10 +911,11 @@ fn ask(
     let (_, mut req) = setup.chat_session(
         ws,
         crate::modes::Kind::Ask,
-        model,
+        model.or(interviewer_model(&setup)),
         resume.then_some(plan.session.as_str()),
         &[],
     )?;
+    interviewer_effort(&setup, &mut req.spec);
     let format = templates::text(Some(ws), "plan-format", &[]);
     req.spec.system_prompt =
         templates::text(Some(ws), plan.mode.template(), &[("format", &format)]);
@@ -981,7 +994,14 @@ pub fn aside(
 ) -> Result<String> {
     let setup = crate::setup::Setup::load(ws)?;
     let backend = setup.backend(None)?;
-    let (_, mut req) = setup.chat_session(ws, crate::modes::Kind::Ask, None, None, &[])?;
+    let (_, mut req) = setup.chat_session(
+        ws,
+        crate::modes::Kind::Ask,
+        interviewer_model(&setup),
+        None,
+        &[],
+    )?;
+    interviewer_effort(&setup, &mut req.spec);
     req.spec.system_prompt = templates::text(Some(ws), template, vars);
     if plan.mode == Mode::New {
         req.spec.tools.clear();

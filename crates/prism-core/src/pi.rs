@@ -495,6 +495,53 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn pi_gets_the_model_and_its_thinking_level_but_never_an_effort_flag() {
+        let mut entry = crate::config::ModelEntry {
+            backend: "pi".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..Default::default()
+        };
+        entry.thinking = "high".into();
+        let pi = PiCli::new("qwen4", &entry, &Default::default());
+        let spec = crate::backend::CallSpec {
+            ws: crate::workspace::Workspace::at("/w"),
+            backend: "qwen4".into(),
+            model: "qwen4-35b".into(),
+            family: None,
+            system_prompt: "SYS".into(),
+            tools: vec!["Read".into()],
+            allow: vec![],
+            deny: vec![],
+            permission_mode: String::new(),
+            mcp_config: None,
+            enabled_mcp: vec![],
+            agents: vec![],
+            resume: None,
+            session_id: None,
+            meta: Default::default(),
+            ext: crate::ext::Extensions::none(),
+            hook_exe: None,
+            repin_exe: None,
+            sandbox: None,
+            compaction: Default::default(),
+            compaction_over: None,
+            guard: Default::default(),
+            hide: vec![],
+            // A run's size or the chat's effort is Claude Code's: pi ignores it, cleanly.
+            effort: "max".into(),
+        };
+        let a = pi.args(&spec);
+        let at = |f: &str| {
+            a.iter()
+                .position(|x| x == f)
+                .unwrap_or_else(|| panic!("{f}"))
+        };
+        assert_eq!(a[at("--model") + 1], "qwen4-35b");
+        assert_eq!(a[at("--thinking") + 1], "high");
+        assert!(!a.iter().any(|x| x == "--effort" || x == "max"), "{a:?}");
+    }
+
     fn run(lines: &[&str]) -> Vec<Event> {
         lines.iter().flat_map(|l| parse_line(l)).collect()
     }

@@ -1131,6 +1131,11 @@ impl App {
 }
 
 impl App {
+    /// Model choices are shown (Options, "Show model choices"); tests read it.
+    pub fn models_shown(&self) -> bool {
+        self.show_models
+    }
+
     /// What is typed in the chat box now (tests read it).
     pub fn chat_input_text(&self) -> String {
         self.chat.input_text()
