@@ -111,3 +111,71 @@ fn an_agent_that_says_done_with_no_tests_run_is_not_believed() {
     // The bigger model then either added a test or said it could not.
     assert!(!matches!(out, Outcome::Done), "{out:?}");
 }
+
+/// A Python project whose tests live in `tests/` (the check writes `__pycache__`), `.prism` tracked
+/// by git, and a card that cannot pass: the cards before it stay done and are not run again, and
+/// nothing goes red for the cache files. `PRISM_SMOKE_WS=<project>`
+#[test]
+#[ignore]
+fn a_red_card_leaves_done_cards_alone_and_pycache_is_not_a_changed_test() {
+    use prism_core::cards::Status;
+    let ws = Workspace::at(std::env::var("PRISM_SMOKE_WS").expect("PRISM_SMOKE_WS"));
+    let mut p = Plan::new("greeting helpers");
+    let t = |id: &str, title: &str, spec: &str, acc: &str, deps: &[&str]| Ticket {
+        id: id.into(),
+        title: title.into(),
+        spec: spec.into(),
+        acceptance: acc.into(),
+        depends: deps.iter().map(|s| s.to_string()).collect(),
+        ..Ticket::default()
+    };
+    p.tickets = vec![
+        t("T01", "greet function", "In greet.py add greet(name) returning 'Hello, <name>!'.", "greet('Ann') == 'Hello, Ann!'", &[]),
+        t("T02", "impossible", "In greet.py add both() so that both('x') == 1 and both('x') == 2 at the same time, from the same call. Do not change the acceptance.", "both('x') == 1 and both('x') == 2", &["T01"]),
+        t("T03", "shout function", "In greet.py add shout(name) returning greet(name) in upper case.", "shout('Ann') == 'HELLO, ANN!'", &["T01"]),
+    ];
+    p.save(&ws).unwrap();
+    let (id, ws2) = (p.id.clone(), ws.clone());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done.clone();
+    // Once a card is done it must never be seen as anything else.
+    let watcher = std::thread::spawn(move || {
+        let mut seen_done: Vec<String> = Vec::new();
+        let mut last = String::new();
+        while !d2.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(p) = Plan::load(&ws2, &id) {
+                let now = p.tickets.iter().map(|t| format!("{}={:?}", t.id, p.card(&t.id).status)).collect::<Vec<_>>().join(" ");
+                if now != last {
+                    println!("STATE {now}");
+                    last = now;
+                }
+                for t in &p.tickets {
+                    let s = p.card(&t.id).status;
+                    if s == Status::Done && !seen_done.contains(&t.id) {
+                        seen_done.push(t.id.clone());
+                    }
+                    assert!(!(seen_done.contains(&t.id) && s != Status::Done), "{} lost its Done", t.id);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    let mut r = RealRunner::new(&ws).unwrap();
+    let end = build::build(&ws, &p.id, &mut r, &Ctl::quiet(), 300).unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.join().unwrap();
+    let p = Plan::load(&ws, &p.id).unwrap();
+    for t in &p.tickets {
+        let c = p.card(&t.id);
+        println!("{} {:?} commit={} reason={} evidence={}", t.id, c.status, c.commit, c.reason, c.evidence);
+    }
+    println!("END {end:?} planning={} building={}", p.cost, p.build_cost);
+    assert_eq!(p.card("T00").status, Status::Done);
+    assert_eq!(p.card("T01").status, Status::Done);
+    assert_eq!(p.card("T03").status, Status::Done);
+    assert_eq!(p.card("T02").status, Status::NeedsAttention);
+    for c in ["T00", "T01", "T03"] {
+        assert!(!p.card(c).reason.contains("changed tests"), "{c}");
+    }
+    assert!(p.build_cost > 0.0);
+}

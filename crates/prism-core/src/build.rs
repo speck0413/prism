@@ -528,9 +528,13 @@ impl Runner for RealRunner {
             FINAL_ID => Tests::Final,
             _ => Tests::Card,
         };
+        // A card un-skips its own test (the card's prompt says so), so the tests it was given may
+        // change; the final card may not touch them, and a test still skipped never counts.
+        let unfrozen = tests == Tests::Card;
         let mut opts = Opts {
             request: card_request(card),
             tests,
+            unfrozen,
             ..Opts::default()
         };
         let mut log = |_: &str| {};
@@ -571,6 +575,7 @@ impl Runner for RealRunner {
                         opts = Opts {
                             choice: Some(Choice::SizeUp),
                             tests,
+                            unfrozen,
                             ..Opts::default()
                         };
                     } else {
