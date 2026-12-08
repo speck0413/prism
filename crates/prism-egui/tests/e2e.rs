@@ -1370,3 +1370,31 @@ fn plan_it_with_me_picks_new_app_feature_or_bug() {
     let p = &prism_core::plan::Plan::all(&env.ws())[0];
     assert_eq!(p.mode, prism_core::plan::Mode::Bug);
 }
+
+#[test]
+fn change_opens_a_box_that_takes_the_new_wording_on_enter() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_DRAFT);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "draft", |h| has(h, "Change line 2"));
+    click(&mut h, "Change line 2");
+    type_into(&mut h, "New text for line 2", "the sidebar says Tags");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    wait_until(&mut h, "changed", |h| {
+        h.query_by_label_contains("you: the sidebar says tags")
+            .is_some()
+            || h.query_by_label_contains("You: the sidebar says Tags")
+                .is_some()
+    });
+    assert!(
+        h.query_by_label("New text for line 2").is_none(),
+        "the box closed"
+    );
+    assert!(h
+        .query_by_label_contains("1 answer ready to send")
+        .is_some());
+}

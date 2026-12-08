@@ -20,6 +20,7 @@ pub struct PlanState {
     pub(crate) mode: plan::Mode,
     pub(crate) input: String,
     focus: bool,
+    focus_change: bool,
     pub(crate) busy_since: Option<std::time::Instant>,
     pub(crate) partial: String,
     pub(crate) error: Option<String>,
@@ -421,6 +422,7 @@ impl App {
                     let c = button_compact(ui, "Change", on);
                     if named(c, &format!("Change line {}", l.id)).clicked() {
                         self.plan.changing = Some((l.id, l.answer.clone()));
+                        self.plan.focus_change = true;
                     }
                     let c = button_compact(ui, "Your call", on);
                     if named(c, &format!("Your call line {}", l.id)).clicked() {
@@ -431,10 +433,23 @@ impl App {
                     ui.horizontal(|ui| {
                         let mut done = false;
                         if let Some((_, s)) = &mut self.plan.changing {
-                            let r = text_field(ui, s, "What it should say");
+                            let fid = ui.id().with(("plan_change", l.id));
+                            let enter = ui.memory(|m| m.has_focus(fid))
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let r = ui.add(
+                                egui::TextEdit::singleline(s)
+                                    .id(fid)
+                                    .hint_text("What it should say")
+                                    .font(theme::input())
+                                    .margin(egui::Margin::symmetric(8, 6))
+                                    .desired_width((ui.available_width() - 110.0).max(120.0)),
+                            );
                             accessible_name(ui.ctx(), &r, &format!("New text for line {}", l.id));
-                            r.request_focus();
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if self.plan.focus_change {
+                                r.request_focus();
+                                self.plan.focus_change = false;
+                            }
+                            if enter {
                                 done = true;
                             }
                             if button_compact(ui, "Use this", !s.trim().is_empty()).clicked() {
