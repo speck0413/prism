@@ -405,13 +405,13 @@ fn claudes_files_and_the_hook_outputs_are_open_and_prisms_own_state_is_not() {
     // Claude's own folder and file in the user folder.
     let mine = home().join(".claude").join("prism-smoke.txt");
     assert!(cmd(&s, &ws, &format!("echo x> {}", mine.display())));
-    assert!(gone(&mine), "the settings folder was not writable");
+    assert!(!gone(&mine), "the settings folder was not writable");
     assert!(cmd(
         &s,
         &ws,
-        &format!("echo {{\"a\":1}}> {}", json.display())
+        &format!("echo signedin> {}", json.display())
     ));
-    assert!(std::fs::read_to_string(&json).unwrap().contains("\"a\""));
+    assert!(std::fs::read_to_string(&json).unwrap().contains("signedin"));
     // Nothing else of the user folder, and none of Prism's state files.
     let other = home().join("prism-smoke-claude-other.txt");
     cmd(&s, &ws, &format!("echo x> {}", other.display()));
