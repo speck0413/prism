@@ -880,6 +880,7 @@ mod tests {
         r.verdicts.insert("T02".into(), vec![Verdict::Red("no".into())]);
         assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
         edit(&ws, &id, |p| p.stop_card("T02")).unwrap();
+        r.verdicts.clear();
         assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
         let ran = |c: &str| r.log.iter().filter(|l| **l == format!("run {c}")).count();
         assert_eq!((ran("T00"), ran("T01"), ran("T03")), (1, 1, 1));
