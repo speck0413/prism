@@ -1874,11 +1874,38 @@ fn build_runs_the_cards_in_order_red_card_gives_its_reason_and_retry_finishes() 
     });
     wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
     shot(&mut h, "77-build-done");
-    // Show evidence on a finished card (its area closed itself when all of it was done).
-    click(&mut h, "Area Tags");
+    // Nothing closed by itself: the finished cards are still in the list.
+    assert!(has(&h, "Card T01 Tags"));
     click_secondary(&mut h, "Card T01 Tags");
     click(&mut h, "Show evidence");
     assert!(h.query_by_label_contains("Commit: c0").is_some());
+}
+
+#[test]
+fn the_plan_header_shows_what_the_build_spends_and_the_done_panel_shrinks_to_one_line() {
+    use prism_core::build::ScriptRunner;
+    use prism_core::cards::Status;
+    let env = Env::new();
+    prism_core::build::set_runner_factory(Some(std::sync::Arc::new(|_ws| {
+        let mut r = ScriptRunner::default();
+        r.delay_ms = 200;
+        r.cost_per_run = 0.05;
+        Ok(Box::new(r))
+    })));
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    assert!(h.query_by_label_contains("Why it is done").is_some(), "before the build the panel is whole");
+    click(&mut h, "Build");
+    wait_until(&mut h, "all done", |_h| {
+        let p = plan_of(&env);
+        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+    });
+    wait_until(&mut h, "cost", |h| h.query_by_label_contains("Building $0.").is_some());
+    assert!(h.query_by_label_contains("Why it is done").is_none(), "the panel is one line once cards started");
+    assert!(has(&h, "Plan done · 3 tickets"));
+    // Every group is still open: the last card is in view.
+    assert!(has(&h, "Card FINAL The whole app passes its acceptance test") || h.query_by_label_contains("Card FINAL").is_some());
+    prism_core::build::set_runner_factory(None);
 }
 
 #[test]

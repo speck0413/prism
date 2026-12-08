@@ -221,13 +221,9 @@ impl App {
                         .filter(|c| p.card(c).status == Status::Done)
                         .count();
                     let all_done = p.area_done(a.n);
-                    let open = self
-                        .plan
-                        .cards
-                        .area_open
-                        .get(&a.n)
-                        .copied()
-                        .unwrap_or(!all_done);
+                    // An area is shut at first sight only when it was already done; it never
+                    // closes by itself when the last card goes green.
+                    let open = *self.plan.cards.area_open.entry(a.n).or_insert(!all_done);
                     self.area_row(ui, t, &p, a, done, open, &mut acts, &mut slots);
                     if !open {
                         continue;
@@ -459,6 +455,15 @@ impl App {
         {
             ui.scroll_to_rect(rect.expand2(Vec2::new(0.0, 40.0)), Some(egui::Align::Center));
             self.plan.cards.followed = Some(id.to_string());
+        }
+        // A card that turns red while the build runs is brought into view the same way.
+        if status == Status::NeedsAttention
+            && card.waiting_on.is_empty()
+            && self.plan.cards.build.is_some()
+            && should_follow(&format!("red:{id}"), self.plan.cards.followed.as_deref(), self.plan.cards.scrolled.map(|t| t.elapsed()))
+        {
+            ui.scroll_to_rect(rect.expand2(Vec2::new(0.0, 40.0)), Some(egui::Align::Center));
+            self.plan.cards.followed = Some(format!("red:{id}"));
         }
         let open = self.plan.cards.open_card.contains(id);
         if r.clicked() && !grip.dragged() {
@@ -1150,5 +1155,9 @@ mod tests {
         assert!(!should_follow("T03", Some("T03"), None), "already there");
         assert!(!should_follow("T03", Some("T02"), s(2)), "the person scrolled just now");
         assert!(should_follow("T03", Some("T02"), s(4)));
+        // A card that turned red follows the same rule, under its own key.
+        assert!(should_follow("red:T02", Some("T02"), s(10)));
+        assert!(!should_follow("red:T02", Some("red:T02"), None));
+        assert!(!should_follow("red:T02", Some("T02"), s(1)));
     }
 }

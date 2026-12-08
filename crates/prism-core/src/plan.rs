@@ -293,8 +293,12 @@ pub struct Plan {
     /// What the last roll-in of comments changed, in a sentence.
     #[serde(default)]
     pub build_note: String,
+    /// What planning (the interview, splits and comment roll-ins) cost.
     #[serde(default)]
     pub cost: f64,
+    /// What the card runs of the build cost, red and green.
+    #[serde(default)]
+    pub build_cost: f64,
     /// Not used any more; kept so older plan files still read.
     #[serde(default)]
     pub cost_seen: f64,
@@ -315,6 +319,25 @@ pub struct Progress {
 pub fn shown(s: &str) -> String {
     s.replace("Your call", "Agent's call")
         .replace("your call", "agent's call")
+}
+
+impl Plan {
+    /// "Planning $0.12 · Building $0.40 · Total $0.52", or "" while nothing was spent.
+    pub fn cost_line(&self) -> String {
+        use crate::text::usd;
+        if self.cost <= 0.0 && self.build_cost <= 0.0 {
+            return String::new();
+        }
+        if self.build_cost <= 0.0 {
+            return format!("Planning {}", usd(self.cost));
+        }
+        format!(
+            "Planning {} · Building {} · Total {}",
+            usd(self.cost),
+            usd(self.build_cost),
+            usd(self.cost + self.build_cost)
+        )
+    }
 }
 
 impl Progress {

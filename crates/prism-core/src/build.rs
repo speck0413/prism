@@ -99,6 +99,10 @@ pub trait Runner: Send {
     fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>>;
     /// Read the comments and say which cards that have not started change.
     fn roll_in(&mut self, plan: &mut Plan, said: &str) -> Result<RollIn>;
+    /// What the card run that just ended cost, in dollars.
+    fn last_cost(&mut self) -> f64 {
+        0.0
+    }
 }
 
 /// How a build ended.
@@ -267,6 +271,10 @@ pub fn build(
         };
         let id = t.id.clone();
         let verdict = r.run(&t, ctl);
+        let spent = r.last_cost();
+        if spent > 0.0 {
+            edit(ws, plan_id, |p| p.build_cost += spent)?;
+        }
         if ctl.level() >= 2 {
             let _ = r.discard();
             edit(ws, plan_id, |p| {
@@ -441,6 +449,7 @@ pub fn card_request(t: &Ticket) -> String {
 pub struct RealRunner {
     ws: Workspace,
     setup: crate::setup::Setup,
+    cost: f64,
 }
 
 impl RealRunner {
@@ -448,6 +457,7 @@ impl RealRunner {
         Ok(Self {
             ws: ws.clone(),
             setup: crate::setup::Setup::load(ws)?,
+            cost: 0.0,
         })
     }
 
@@ -524,8 +534,13 @@ impl Runner for RealRunner {
             ..Opts::default()
         };
         let mut log = |_: &str| {};
+        self.cost = 0.0;
         for _ in 0..4 {
             let out = run::run(&self.ws, &self.setup, &opts, &mut log)?;
+            // The run's own total so far (a size-up carries on from it).
+            if let Some(s) = crate::runstate::RunState::load(&self.ws, 0, "run") {
+                self.cost = s.spent_usd;
+            }
             if ctl.level() >= 2 {
                 return Ok(Verdict::Red("Stopped.".into()));
             }
@@ -608,6 +623,10 @@ impl Runner for RealRunner {
         })
     }
 
+    fn last_cost(&mut self) -> f64 {
+        std::mem::take(&mut self.cost)
+    }
+
     fn discard(&mut self) -> Result<()> {
         crate::runstate::RunState::clear(&self.ws);
         discard_changes(&self.ws.root)
@@ -665,6 +684,8 @@ pub struct ScriptRunner {
     pub delay_ms: u64,
     /// What happened, in order: `run T01`, `commit T01`, `discard`, `split T02`, `roll-in`.
     pub log: Vec<String>,
+    /// What every card run costs.
+    pub cost_per_run: f64,
     /// Called at the start of every run (a test's hook to act while a card runs).
     pub on_run: Option<RunHook>,
     n: u32,
@@ -672,6 +693,10 @@ pub struct ScriptRunner {
 }
 
 impl Runner for ScriptRunner {
+    fn last_cost(&mut self) -> f64 {
+        self.cost_per_run
+    }
+
     fn prepare(&mut self, branch: &str) -> Result<()> {
         self.log.push(format!("prepare {branch}"));
         Ok(())
@@ -871,6 +896,18 @@ mod tests {
         assert_eq!(p.card("T04").status, Status::NotStarted);
         r.verdicts.clear();
         assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+    }
+
+    #[test]
+    fn what_the_card_runs_cost_is_kept_apart_from_planning() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        edit(&ws, &id, |p| p.cost = 0.25).unwrap();
+        let mut r = ScriptRunner { cost_per_run: 0.1, ..ScriptRunner::default() };
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!((p.build_cost - 0.3).abs() < 1e-9, "T00, T01, FINAL: {}", p.build_cost);
+        assert_eq!(p.cost_line(), "Planning $0.25 · Building $0.30 · Total $0.55");
+        assert_eq!(Plan::new("x").cost_line(), "");
     }
 
     #[test]
