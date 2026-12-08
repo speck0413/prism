@@ -378,7 +378,16 @@ fn when_prism_itself_dies_the_agents_tree_ends_too() {
 /// The sandbox with Claude Code's grants (its settings and sign-in, the hook outputs), as
 /// `ClaudeCli` builds it.
 fn claude_sb(ws: &Workspace) -> (AgentSandbox, sandbox::claude::Grants) {
-    let g = sandbox::claude::grants(ws, "", None, Some(&home()), &[]);
+    claude_sb_with(ws, None)
+}
+
+/// The same, as when Prism hands Claude `config_dir` as its settings folder.
+fn claude_sb_with(
+    ws: &Workspace,
+    config_dir: Option<&Path>,
+) -> (AgentSandbox, sandbox::claude::Grants) {
+    let dir = config_dir.map(|d| d.display().to_string());
+    let g = sandbox::claude::grants(ws, "", dir.as_deref(), Some(&home()), &[]);
     sandbox::claude::ensure(ws, &g);
     let s = AgentSandbox::with_mode(
         &SandboxConfig::default(),
@@ -511,5 +520,117 @@ fn claude_code_answers_inside_the_sandbox() {
     assert!(
         out.status.success() && text.contains("pong"),
         "Claude did not answer inside the sandbox"
+    );
+}
+
+/// What is known of a file without reading it: its size and last write time.
+fn stamp(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// One short Claude call; `inside` runs it in the sandbox with Claude's grants. Prints how it
+/// ended and what the call said on stderr about files; returns whether it answered.
+fn claude_call(ws: &Workspace, inside: bool, config_dir: Option<&Path>) -> bool {
+    let (bin, args) = sandbox::claude_program_for_tests("claude");
+    let mut line = args;
+    line.extend(
+        [
+            "-p",
+            "--output-format",
+            "text",
+            "--model",
+            "haiku",
+            "Reply with exactly the word: pong",
+        ]
+        .map(String::from),
+    );
+    let (b, a) = if inside {
+        claude_sb_with(ws, config_dir).0.wrap(&bin, &line)
+    } else {
+        (bin, line)
+    };
+    let mut c = Command::new(b);
+    c.args(a).current_dir(&ws.root).stdin(Stdio::null());
+    if let Some(d) = config_dir {
+        c.env("CLAUDE_CONFIG_DIR", d);
+    }
+    let out = c.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    eprintln!("inside={inside} exit {:?} answer={:?}", out.status.code(), text.trim());
+    let low = err.to_lowercase();
+    eprintln!(
+        "stderr mentions a refused file: {}",
+        ["eperm", "eacces", "permission denied", "access is denied"]
+            .iter()
+            .any(|w| low.contains(w))
+    );
+    out.status.success() && text.contains("pong")
+}
+
+/// A `claude` command (not a call to the model) run in the sandbox or outside it; true when it
+/// exited 0. `config_dir` is handed to Claude as `CLAUDE_CONFIG_DIR`.
+fn claude_cmd(ws: &Workspace, inside: bool, config_dir: Option<&Path>, words: &[&str]) -> bool {
+    let (bin, mut line) = sandbox::claude_program_for_tests("claude");
+    line.extend(words.iter().map(|w| w.to_string()));
+    let (b, a) = if inside {
+        claude_sb_with(ws, config_dir).0.wrap(&bin, &line)
+    } else {
+        (bin, line)
+    };
+    let mut c = Command::new(b);
+    c.args(a).current_dir(&ws.root).stdin(Stdio::null());
+    if let Some(d) = config_dir {
+        c.env("CLAUDE_CONFIG_DIR", d);
+    }
+    let out = c.output().unwrap();
+    eprintln!(
+        "claude {words:?} inside={inside} -> {:?}\n{}{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.status.success()
+}
+
+#[test]
+#[ignore]
+fn claude_saves_its_settings_inside_the_sandbox() {
+    // Whether the user folder's closed label makes Claude lose its `.claude.json` writes: a
+    // setting is changed from inside the sandbox (an MCP server added at user level, which Claude
+    // saves in that file) and must then be there outside it. Only sizes and times of the file are
+    // looked at, never its contents, and it is copied aside first (prism-smoke\claude.json.bak).
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !claude_signed_in() {
+        println!("skipped: Claude not signed in");
+        return;
+    }
+    let ws = workspace("claude-settings");
+    let json = home().join(".claude.json");
+    if json.is_file() {
+        let _ = std::fs::copy(&json, home().join("prism-smoke").join("claude.json.bak"));
+    }
+    let name = "prism-smoke-probe";
+    let add = ["mcp", "add", "--scope", "user", name, "--", "cmd", "/c", "echo"];
+    let before = stamp(&json);
+    let added = claude_cmd(&ws, true, None, &add);
+    let changed = stamp(&json) != before;
+    let there = claude_cmd(&ws, false, None, &["mcp", "get", name]);
+    // Tidy up from outside, whatever happened.
+    claude_cmd(&ws, false, None, &["mcp", "remove", "--scope", "user", name]);
+    eprintln!("added inside: {added}; the file changed: {changed}; seen outside: {there}");
+    // With Claude's settings folder named, `.claude.json` lives inside it, in the folder the
+    // sandbox already opens.
+    let own = home().join(".claude");
+    let added2 = claude_cmd(&ws, true, Some(&own), &add);
+    let there2 = claude_cmd(&ws, false, Some(&own), &["mcp", "get", name]);
+    claude_cmd(&ws, false, Some(&own), &["mcp", "remove", "--scope", "user", name]);
+    eprintln!("with the settings folder named: added {added2}, seen outside {there2}");
+    let answers = claude_call(&ws, true, Some(&own));
+    eprintln!("answers there: {answers}");
+    assert!(
+        (added && changed && there) || (added2 && there2 && answers),
+        "Claude's setting change was not saved from inside the sandbox"
     );
 }

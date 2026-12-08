@@ -27,7 +27,7 @@ impl Entry {
     pub fn local(path: impl Into<String>) -> Self {
         Self {
             host: None,
-            path: path.into(),
+            path: plain_path(&path.into()),
             last_opened: 0,
         }
     }
@@ -78,6 +78,15 @@ impl Entry {
             .find(|s| !s.is_empty())
             .unwrap_or(p)
             .to_string()
+    }
+}
+
+/// A Windows path without the `\\?\` prefix a canonical path carries (`\\?\C:\app` is `C:\app`):
+/// people read the short one, and it is the same folder. Other paths are returned as they are.
+pub fn plain_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => path.to_string(),
     }
 }
 
@@ -163,6 +172,12 @@ impl Registry {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        // Entries saved with the long form of a Windows path read as the short one.
+        for e in v.iter_mut().filter(|e| e.host.is_none()) {
+            e.path = plain_path(&e.path);
+        }
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|e| seen.insert(e.key()));
         v.sort_by(|a, b| {
             b.last_opened
                 .cmp(&a.last_opened)
@@ -231,6 +246,14 @@ pub fn record_remote(host: &str, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_long_path_reads_as_the_short_one() {
+        assert_eq!(plain_path(r"\\?\C:\Users\a\app"), r"C:\Users\a\app");
+        assert_eq!(plain_path(r"\\?\UNC\host\share"), r"\\?\UNC\host\share");
+        assert_eq!(plain_path("/home/a/app"), "/home/a/app");
+        assert_eq!(Entry::local(r"\\?\D:\x").path, r"D:\x");
+    }
 
     #[test]
     fn tls_addresses_are_remote_entries_and_round_trip() {

@@ -171,6 +171,9 @@ impl Endpoint {
     }
 }
 
+/// The program, its arguments, and the environment variable the sandbox needs Claude told.
+type Wrapped = (String, Vec<String>, Option<(String, String)>);
+
 impl ClaudeCli {
     pub fn new(name: &str) -> Self {
         Self {
@@ -227,7 +230,8 @@ impl ClaudeCli {
         if !self.profile.trim().is_empty() {
             env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
         }
-        let (binary, argv) = self.wrapped(spec, argv)?;
+        let (binary, argv, settings) = self.wrapped(spec, argv)?;
+        env.extend(settings);
         Ok(ProcessSpec {
             stdin: None,
             ws: spec.ws.clone(),
@@ -252,8 +256,15 @@ impl ClaudeCli {
     /// The program and arguments as they must be run: inside Prism's sandbox on Windows (when
     /// `[sandbox]` is on), where Claude Code has none; as they are elsewhere, where its own
     /// bubblewrap or Seatbelt does it. `Err` is [`crate::sandbox::Unavailable`] when the sandbox
-    /// cannot start and the person did not choose to go without it this once.
-    fn wrapped(&self, spec: &CallSpec, argv: Vec<String>) -> Result<(String, Vec<String>)> {
+    /// cannot start and the person did not choose to go without it this once. The third part is
+    /// what the sandbox needs Claude told: its settings folder, so that `.claude.json` lives in
+    /// the folder the sandbox opens (the user folder itself is shut, and Claude saves that file
+    /// through a temporary file beside it, which would be refused and the settings lost).
+    fn wrapped(
+        &self,
+        spec: &CallSpec,
+        argv: Vec<String>,
+    ) -> Result<Wrapped> {
         // `$PRISM_TEST_SANDBOX_UNAVAILABLE` (tests only) makes any system behave as one whose
         // sandbox cannot start, with that reason, so the failure card can be driven anywhere.
         let forced = std::env::var(crate::sandbox::FORCE_UNAVAILABLE_ENV).ok();
@@ -262,7 +273,7 @@ impl ClaudeCli {
             .as_ref()
             .filter(|c| c.enabled && (cfg!(windows) || forced.is_some()))
         else {
-            return Ok((self.binary.clone(), argv));
+            return Ok((self.binary.clone(), argv, None));
         };
         let (bin, mut line) = crate::pi::program_of(&self.binary);
         line.extend(argv);
@@ -278,10 +289,16 @@ impl ClaudeCli {
                 .collect()
         };
         let home = crate::sandbox::user_folder();
+        let set = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        let settings = crate::sandbox::claude::sandbox_settings_dir(
+            &self.profile,
+            set.as_deref(),
+            home.as_deref(),
+        );
         let g = crate::sandbox::claude::grants(
             &spec.ws,
             &self.profile,
-            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            settings.as_deref().or(set.as_deref()),
             home.as_deref(),
             &install,
         );
@@ -300,7 +317,9 @@ impl ClaudeCli {
             None => crate::sandbox::AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &g.writable),
         }
         .map_err(anyhow::Error::new)?;
-        Ok(sandbox.wrap(&bin, &line))
+        let (bin, line) = sandbox.wrap(&bin, &line);
+        let settings = settings.map(|d| ("CLAUDE_CONFIG_DIR".to_string(), d));
+        Ok((bin, line, settings))
     }
 
     fn version(&self) -> String {

@@ -35,6 +35,18 @@ pub fn config_dir(profile: &str, env: Option<&str>, home: Option<&Path>) -> Opti
         .or_else(|| home.map(|h| h.join(".claude")))
 }
 
+/// The settings folder Prism hands Claude on Windows when the sandbox is on and nothing names one
+/// (no profile, no `$CLAUDE_CONFIG_DIR`): the usual `~/.claude`. Claude then keeps `.claude.json`
+/// inside it instead of beside it in the shut user folder, where its temporary file is refused and
+/// a changed setting is lost. `None` elsewhere, and when a folder is named.
+pub fn sandbox_settings_dir(profile: &str, env: Option<&str>, home: Option<&Path>) -> Option<String> {
+    let named = !profile.trim().is_empty() || env.is_some_and(|e| !e.trim().is_empty());
+    if !cfg!(windows) || named {
+        return None;
+    }
+    home.map(|h| h.join(".claude").display().to_string())
+}
+
 /// The places a hook or an extension tool writes in the workspace's `.prism/`: the context log and
 /// the MCP requests. Folder and file are made when missing, since a sandboxed call cannot make
 /// them in a read-only folder.
@@ -102,6 +114,21 @@ mod tests {
         let w = Workspace::at(t.path().join("app"));
         std::fs::create_dir_all(w.dir()).unwrap();
         (t, w)
+    }
+
+    #[test]
+    fn on_windows_the_sandbox_hands_claude_its_usual_settings_folder_unless_one_is_named() {
+        let h = Path::new("/u");
+        // A named folder (profile or environment) is never replaced, on any system.
+        assert_eq!(sandbox_settings_dir("/p", None, Some(h)), None);
+        assert_eq!(sandbox_settings_dir("", Some("/e"), Some(h)), None);
+        let own = sandbox_settings_dir("", None, Some(h));
+        if cfg!(windows) {
+            assert_eq!(own, Some(h.join(".claude").display().to_string()));
+        } else {
+            assert_eq!(own, None, "outside Windows Claude keeps its own place");
+        }
+        assert_eq!(sandbox_settings_dir("", None, None), None);
     }
 
     #[test]

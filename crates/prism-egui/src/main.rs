@@ -26,10 +26,11 @@ fn main() -> eframe::Result {
     // `__sandbox-run`: this process is the Windows sandbox launcher; it exits here.
     prism_core::sandbox::launch::run_if_asked();
     prism_core::compat::adopt_legacy_env();
-    let first = run(eframe::Renderer::default());
+    // Both renderers are built in and eframe's own default would pick wgpu: name glow first.
+    let first = run(eframe::Renderer::Glow);
     // No OpenGL 2 (a VM, a remote desktop): try the other renderer.
     if first.is_err() {
-        eprintln!("prism-gui: the default renderer did not start; trying wgpu");
+        eprintln!("prism-gui: OpenGL did not start; trying wgpu");
         return run(eframe::Renderer::Wgpu);
     }
     first
