@@ -103,7 +103,7 @@ pub struct Safety {
 
 impl Safety {
     pub fn of(config: &Config) -> Self {
-        let avail = crate::sandbox::detect();
+        let avail = crate::sandbox::effective(&config.sandbox, &crate::sandbox::detect());
         Safety {
             sandbox: config.sandbox.enabled,
             sandbox_available: avail.is_active(),

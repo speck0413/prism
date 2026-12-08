@@ -805,6 +805,9 @@ mod tests {
 
     #[test]
     fn a_sandbox_that_cannot_start_stops_the_call_with_the_reason_and_runs_once_when_allowed() {
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let ws = crate::workspace::Workspace::at(t.path());
         std::fs::create_dir_all(ws.dir()).unwrap();

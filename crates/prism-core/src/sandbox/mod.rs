@@ -161,6 +161,31 @@ pub fn detect() -> Availability {
     A.get_or_init(|| judge(&probe())).clone()
 }
 
+/// What is true on this machine for the agent: on Windows Prism's own sandbox (low integrity)
+/// stands in for the agent CLI sandbox that native Windows lacks, so when it can start the
+/// sandbox is active ([`detect`] alone says "not available" there).
+pub fn effective(cfg: &SandboxConfig, avail: &Availability) -> Availability {
+    let wanted = SandboxConfig {
+        gates: true,
+        ..cfg.clone()
+    };
+    effective_with(cfg, avail, cfg!(windows).then(|| gate_mode(&wanted)).as_ref())
+}
+
+/// [`effective`] with the Windows gate mode given (`None` off Windows).
+pub fn effective_with(
+    cfg: &SandboxConfig,
+    avail: &Availability,
+    windows_mode: Option<&GateMode>,
+) -> Availability {
+    match windows_mode {
+        Some(GateMode::LowIl) if cfg.enabled => Availability::Active {
+            all_unix_sockets: false,
+        },
+        _ => avail.clone(),
+    }
+}
+
 /// The warning to show next to the status: the sandbox is off or cannot run while commands run
 /// freely. `None` when nothing needs saying.
 pub fn warning(cfg: &SandboxConfig, avail: &Availability) -> Option<String> {
@@ -171,6 +196,9 @@ pub fn warning(cfg: &SandboxConfig, avail: &Availability) -> Option<String> {
 pub fn doctor_line(cfg: &SandboxConfig, avail: &Availability) -> String {
     match (cfg.enabled, avail) {
         (false, _) => "sandbox: off. Commands run without a sandbox. Turn it on in Settings.".into(),
+        (true, Availability::Active { .. }) if cfg!(windows) => {
+            "sandbox: active (Prism's own: low integrity; writes only in the project and what you grant, your user folder shut to reads; network open)".into()
+        }
         (true, Availability::Active { all_unix_sockets: false }) => {
             "sandbox: active (files limited to the project, network limited to listed sites)".into()
         }
@@ -737,6 +765,10 @@ pub fn claude_program_for_tests(binary: &str) -> (String, Vec<String>) {
 /// this text as the reason.
 pub const FORCE_UNAVAILABLE_ENV: &str = "PRISM_TEST_SANDBOX_UNAVAILABLE";
 
+/// Tests that set [`FORCE_UNAVAILABLE_ENV`] hold this while they do, so they never see each other's.
+#[cfg(test)]
+pub(crate) static FORCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The event for a call that could not start: [`Event::SandboxUnavailable`] when the sandbox
 /// is why, else a plain error.
 pub fn failure_event(e: &anyhow::Error) -> crate::stream::Event {
@@ -852,7 +884,13 @@ impl AgentSandbox {
             gates: true,
             ..cfg.clone()
         };
-        Self::with_mode(cfg, ws, gate_mode(&wanted), hide, extra)
+        // `$PRISM_TEST_SANDBOX_UNAVAILABLE` (tests, demos) makes any system behave as one whose
+        // sandbox cannot start, with that reason, so the failure card can be driven anywhere.
+        let mode = match std::env::var(FORCE_UNAVAILABLE_ENV) {
+            Ok(why) if cfg.enabled => GateMode::Bare(why),
+            _ => gate_mode(&wanted),
+        };
+        Self::with_mode(cfg, ws, mode, hide, extra)
     }
 
     /// [`Self::resolve`] with the mode given (tests simulate a machine without a sandbox).
@@ -1928,6 +1966,32 @@ mod tests {
         assert!(r.contains(&h.join("tools")), "{r:?}");
         assert!(!r.contains(&h));
         assert!(r.iter().all(|p| p.starts_with(&h)));
+    }
+
+    #[test]
+    fn windows_counts_as_sandboxed_when_prisms_own_sandbox_can_start() {
+        let cfg = SandboxConfig::default();
+        let gone = Availability::Unavailable("no".into());
+        assert!(effective_with(&cfg, &gone, Some(&GateMode::LowIl)).is_active());
+        assert!(!effective_with(&cfg, &gone, Some(&GateMode::Bare("x".into()))).is_active());
+        assert!(!effective_with(&cfg, &gone, None).is_active());
+        let off = SandboxConfig {
+            enabled: false,
+            ..SandboxConfig::default()
+        };
+        assert!(!effective_with(&off, &gone, Some(&GateMode::LowIl)).is_active());
+    }
+
+    #[test]
+    fn the_forced_unavailable_variable_stops_an_agents_sandbox_with_its_reason() {
+        let _g = FORCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let cfg = SandboxConfig::default();
+        std::env::set_var(FORCE_UNAVAILABLE_ENV, "simulated");
+        let err = AgentSandbox::resolve(&cfg, &ws, &[], &[]).err();
+        std::env::remove_var(FORCE_UNAVAILABLE_ENV);
+        assert_eq!(err.expect("refused").why, "simulated");
     }
 
     #[test]

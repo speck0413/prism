@@ -112,12 +112,13 @@ pub fn rank_by_price<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<&'a
 
 // ---- cache directory, fetching ----
 
-/// `$XDG_CACHE_HOME/prism`, else `~/.cache/prism`.
+/// `$XDG_CACHE_HOME/prism`, else `~/.cache/prism` (`~` is `$HOME`, on Windows `%USERPROFILE%`:
+/// without one the cache used to land in the folder the program ran in, i.e. the project).
 pub fn cache_dir() -> PathBuf {
     let base = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         Some(x) => PathBuf::from(x),
-        None => std::env::var_os("HOME")
-            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+        None => crate::rpc::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
             .join(".cache"),
     };
     crate::compat::adopt_dir(&base.join("harness"), &base.join("prism"));

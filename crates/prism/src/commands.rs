@@ -331,7 +331,13 @@ pub fn doctor() -> Result<()> {
     println!("allow: {}", req.spec.allow.join(" "));
     println!(
         "{}",
-        prism_core::sandbox::doctor_line(&setup.config.sandbox, &prism_core::sandbox::detect(),)
+        prism_core::sandbox::doctor_line(
+            &setup.config.sandbox,
+            &prism_core::sandbox::effective(
+                &setup.config.sandbox,
+                &prism_core::sandbox::detect()
+            ),
+        )
     );
     {
         let mode = prism_core::sandbox::gate_mode(&setup.config.sandbox);

@@ -9,6 +9,11 @@ description = "Desktop app for prism (egui)"
 name = "prism_egui"
 path = "src/lib.rs"
 
+[features]
+# Machines without OpenGL 2 (a VM, a remote desktop session) cannot start the default renderer; with this
+# feature the app retries on wgpu, which falls back to Windows' software Direct3D (WARP).
+wgpu = ["eframe/wgpu"]
+
 [[bin]]
 name = "prism-gui"
 path = "src/main.rs"

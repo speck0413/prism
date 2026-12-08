@@ -394,10 +394,26 @@ fn claudes_files_and_the_hook_outputs_are_open_and_prisms_own_state_is_not() {
     let ws = workspace("claude-grants");
     // The user's own `.claude.json` is never touched: a stand-in is made when there is none.
     let json = home().join(".claude.json");
-    let made = !json.exists();
-    if made {
+    // An existing one is put back as it was, byte for byte (an earlier version of this test
+    // overwrote a real one).
+    let original = std::fs::read(&json).ok();
+    if original.is_none() {
         std::fs::write(&json, "{}").unwrap();
     }
+    struct Restore(PathBuf, Option<Vec<u8>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(b) => {
+                    let _ = std::fs::write(&self.0, b);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+        }
+    }
+    let _restore = Restore(json.clone(), original);
     std::fs::write(ws.dir().join("prism.toml"), "x = 1\n").unwrap();
     std::fs::write(ws.runs_dir().join("dispatches.jsonl"), "").unwrap_or_else(|_| {
         std::fs::create_dir_all(ws.runs_dir()).unwrap();
@@ -438,9 +454,6 @@ fn claudes_files_and_the_hook_outputs_are_open_and_prisms_own_state_is_not() {
     );
     cmd(&s, &ws, "echo x> .prism\\runs\\x.txt");
     assert!(gone(&ws.runs_dir().join("x.txt")), "wrote into runs");
-    if made {
-        let _ = std::fs::remove_file(&json);
-    }
     // Claude saves `.claude.json` through a temporary file beside it; the user folder is shut,
     // so this is the one place a sign-in file may not be rewritten. Reported, not asserted.
     eprintln!("a file beside .claude.json could be made: {sibling_made}");

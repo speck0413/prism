@@ -49,6 +49,19 @@ pub struct RunsState {
     pub(crate) pending_checked: Option<std::time::Instant>,
     /// A chat answer's topic name, by session id: its Task cell (no request is on record).
     pub(crate) chat_topics: std::collections::HashMap<String, String>,
+    /// Why the sandbox could not start for the run just asked for (the run did not start).
+    pub(crate) sandbox_card: Option<String>,
+}
+
+/// Starts the error text of a run that did not start because the sandbox could not.
+const SANDBOX_MARK: &str = "\u{1}sandbox:";
+
+/// The error of a run as the text the window carries: the sandbox's reason is kept apart.
+fn run_error(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<prism_core::sandbox::Unavailable>() {
+        Some(u) => format!("{SANDBOX_MARK}{}", u.why),
+        None => format!("{e:#}"),
+    }
 }
 
 impl RunsState {
@@ -194,7 +207,7 @@ impl App {
                 bus.send(crate::app::Msg::RunLine(l.to_string()))
             })
             .map(|o| (o, Vec::new()))
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e| run_error(&e));
             bus.send(crate::app::Msg::RunAnswered(r));
         });
     }
@@ -215,7 +228,7 @@ impl App {
                 bus.send(crate::app::Msg::RunLine(l.to_string()))
             })
             .map(|o| (o, Vec::new()))
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e| run_error(&e));
             bus.send(crate::app::Msg::RunAnswered(r));
         });
     }
@@ -265,6 +278,10 @@ impl App {
                         format!("Needs you: pick the next step above. Cost {cost}."),
                     ),
                 });
+            }
+            Err(e) if e.starts_with(SANDBOX_MARK) => {
+                // Not run, and nothing changed: the card asks whether to go without it once.
+                self.runs.sandbox_card = Some(e[SANDBOX_MARK.len()..].to_string());
             }
             Err(e) => {
                 self.runs.result = Some((false, "The run could not start or go on.".into()));
@@ -371,7 +388,56 @@ impl App {
             }
         });
         ui.add_space(8.0);
+        if let Some(why) = self.runs.sandbox_card.clone() {
+            let mut again = false;
+            let mut cancel = false;
+            egui::Frame::new()
+                .fill(t.needs_you.bg)
+                .stroke(egui::Stroke::new(1.0, t.needs_you.border))
+                .corner_radius(theme::RADIUS_CARD)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        chip_icon(ui, Some(crate::icons::Icon::Error), "Needs you", &t.needs_you);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(prism_core::sandbox::unavailable_text(&why))
+                                    .color(t.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.label(
+                        RichText::new("The run did not start. Nothing runs without the sandbox unless you say so.")
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        if danger_button(ui, "Run without it this once").clicked() {
+                            again = true;
+                        }
+                        if button(ui, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            ui.add_space(8.0);
+            if again {
+                self.runs.sandbox_card = None;
+                if let Some(ws) = self.ws().cloned() {
+                    prism_core::sandbox::allow_bare_once(&ws);
+                }
+                self.start_run();
+            }
+            if cancel {
+                self.runs.sandbox_card = None;
+                self.toast("Cancelled. The run was not started.");
+            }
+        }
         if go && !running && !self.runs.request.trim().is_empty() {
+            self.runs.sandbox_card = None;
             self.start_run();
         }
     }

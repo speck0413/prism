@@ -297,7 +297,13 @@ impl App {
                 };
                 ui.horizontal(|ui| {
                     chip_icon(ui, Some(icon), word, &c);
-                    ui.label(RichText::new(&l.text).color(t.text_primary));
+                    // A long line wraps and leaves the room its button needs, so the button
+                    // never sits off the right edge of the window.
+                    let room = if l.fix.is_some() { 190.0 } else { 0.0 };
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - room).max(160.0));
+                        ui.add(egui::Label::new(RichText::new(&l.text).color(t.text_primary)).wrap());
+                    });
                     if let Some((f, label)) = &l.fix {
                         if button_compact(ui, label, true).clicked() {
                             fix = Some(*f);
@@ -331,7 +337,12 @@ impl App {
                                     ui.horizontal(|ui| {
                                         ui.add_space(28.0);
                                         chip_icon(ui, Some(icon), word, &c);
-                                        ui.label(RichText::new(&r.text).color(t.text_primary));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&r.text).color(t.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
                                     });
                                 }
                             }
