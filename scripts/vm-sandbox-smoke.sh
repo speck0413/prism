@@ -15,7 +15,9 @@ TMP=${TMPDIR:-/tmp}/prism-vm-smoke.$$
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 DEST='C:\Users\builder\wsp\harness'
-ssh_vm() { (cd "$VM" && ./ssh.sh "$1") 2>&1 | { grep -v "post-quantum\|store now\|be upgraded" || true; }; }
+# A remote command that ends non-zero (a failed cargo test) must not end this script (set -e,
+# pipefail): the sections after it still have to run. The lines carry the verdict.
+ssh_vm() { { (cd "$VM" && ./ssh.sh "$1") 2>&1 || true; } | { grep -v "post-quantum\|store now\|be upgraded" || true; }; }
 
 cd "$ROOT"
 git ls-files -co --exclude-standard -z | tar czf "$TMP/src.tgz" --null -T -
