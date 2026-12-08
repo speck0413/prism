@@ -279,6 +279,14 @@ pub struct SandboxConfig {
     pub allow_write: Vec<String>,
     /// Paths under `allow_write` that stay read-only.
     pub deny_write: Vec<String>,
+    /// Folders the user granted the agent for this workspace (the Folders list, "this
+    /// workspace"). Writable for agents and checks on every OS. On Windows, Prism's own sandbox
+    /// uses these instead of `allow_write`/`deny_write`, since temp and tool caches are
+    /// redirected into Prism's cache folder there.
+    pub folders: Vec<String>,
+    /// Windows: folders inside your user folder the sandbox may read (not write) besides the
+    /// built-in toolchain folders; everything else in the user folder is shut to it.
+    pub read_folders: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -293,6 +301,8 @@ impl Default for SandboxConfig {
                 .map(String::from)
                 .to_vec(),
             deny_write: vec!["~/.cargo/bin".into()],
+            folders: Vec::new(),
+            read_folders: Vec::new(),
         }
     }
 }
@@ -520,6 +530,11 @@ pub struct ModelEntry {
     pub sampling: BTreeMap<String, toml::Value>,
     /// pi: how the server wants the thinking switch sent (`qwen-chat-template`, `qwen`, ...).
     pub thinking_format: String,
+    /// The folder the backend keeps its own settings, sign-in and sessions in (claude:
+    /// `CLAUDE_CONFIG_DIR`; pi: `PI_CODING_AGENT_DIR`). Empty: the backend's default. Several
+    /// entries with different folders give several profiles on one machine; the sandbox lets the
+    /// backend write here.
+    pub profile: String,
     /// US dollars per million input and output tokens. Without them a call costs nothing.
     pub price_in: f64,
     pub price_out: f64,

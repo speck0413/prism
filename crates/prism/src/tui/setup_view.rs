@@ -700,6 +700,14 @@ impl App {
             },
             Some(Fix::TurnSandboxOn) => self.setup_set("sandbox", true.into()),
             Some(Fix::SetCheck) => self.setup.prompt = Some(Input::default()),
+            Some(Fix::SandboxSelfTest) => {
+                let lines = prism_core::checkup::self_test_lines(&self.ws);
+                let bad = lines
+                    .iter()
+                    .any(|l| l.level != prism_core::checkup::Level::Ok);
+                let text: Vec<String> = lines.into_iter().map(|l| l.text).collect();
+                self.set_flash(text.join(" "), bad);
+            }
             None => {}
         }
         self.checkup_refresh();

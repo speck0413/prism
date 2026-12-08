@@ -131,6 +131,15 @@ fn run_check_in(
             crate::templates::entry(Some(ws), "messages", "check_needs_bash", &[])
         );
     }
+    let bare = crate::sandbox::GateMode::Bare("the sandbox could not start".into());
+    let mode = match crate::sandbox::prepare_gate(cfg, ws, mode) {
+        Ok(()) => mode,
+        Err(e) if cfg.fail_if_unavailable => anyhow::bail!(e),
+        Err(e) => {
+            eprintln!("warning: the check runs without a sandbox ({})", e.why);
+            &bare
+        }
+    };
     let tmp = crate::tmp::CallTmp::new(ws);
     let mut command = crate::sandbox::gate_command(cfg, ws, tmp.env_path(), mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.

@@ -236,6 +236,10 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 .as_bool()
                 .ok_or_else(|| anyhow!("sandbox is true or false"))?;
             edit::set_sandbox(ws, on)?;
+            if !on {
+                // Windows: the folders get their usual labels back now, not at the next call.
+                crate::sandbox::release(ws).map_err(|e| anyhow!(e))?;
+            }
             Ok(format!(
                 "Commands now run {}.",
                 if on {

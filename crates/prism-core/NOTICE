@@ -1,0 +1,12 @@
+prism-core
+
+The Windows sandbox (src/sandbox/windows.rs) follows the design of, and adapts small pieces of
+code from, OpenAI Codex, codex-rs/windows-sandbox-rs (token.rs: the restricted token flags
+DISABLE_MAX_PRIVILEGE | LUA_TOKEN and the token default DACL; acl.rs: SetEntriesInAclW /
+SetNamedSecurityInfoW use).
+  Copyright 2025 OpenAI
+  Licensed under the Apache License, Version 2.0
+  https://github.com/openai/codex  (https://www.apache.org/licenses/LICENSE-2.0)
+
+Threat model notes from Anthropic sandbox-runtime (Apache-2.0),
+https://github.com/anthropic-experimental/sandbox-runtime, were used as a reference only.

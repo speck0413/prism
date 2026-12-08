@@ -42,7 +42,7 @@ deny = [                         # refused whatever else is allowed; the first r
   "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)",            # secrets
 ]
 
-[sandbox]                        # Claude Code's sandbox around every command: what makes running any command safe (Linux and macOS)
+[sandbox]                        # the sandbox around every command: what makes running any command safe (Claude Code's own on Linux and macOS; Prism's own on Windows for pi and the checks, see docs/DESIGN.md)
 enabled = true                   # commands write only in the project and its .prism/tmp, and reach only the sites listed here and the registries your tooling needs
 fail_if_unavailable = true       # true (not on native Windows): stop when the sandbox cannot start; false: warn and run without it
 gates = true                     # the prism's own check commands (e2e, ui) run in the same kind of sandbox; false: they run unsandboxed
@@ -50,6 +50,8 @@ gates_network = false            # true: those checks may use the network (false
 allow_network = []               # more sites commands may reach, e.g. ["github.com", "*.example.org"]
 allow_write = ["~/.cargo", "~/.npm", "~/.cache"]   # folders outside the project commands may write to (tool caches)
 deny_write = ["~/.cargo/bin"]    # read-only again inside allow_write
+folders = []                     # folders you let the agent write to for this workspace (the Folders list); on Windows Prism's own sandbox uses these instead of allow_write/deny_write
+read_folders = []                # Windows: more folders inside your user folder the sandbox may read (the rest of it is shut; toolchain folders are open already)
 
 [ui]
 show_models = false              # front ends hide model lists and pickers; `prism models` always works
@@ -141,6 +143,7 @@ catalogue_ttl_hours = 24         # a cached catalogue is used this long before i
 # backend = "claude"
 # base_url = "http://127.0.0.1:18764"
 # model = "qwen4-35b-a3b"
+# profile = ""                             # the folder the backend keeps its settings and sign-in in (claude: CLAUDE_CONFIG_DIR, pi: PI_CODING_AGENT_DIR); empty: its default
 # price_in = 0.0                           # US dollars per million tokens; leave out for free
 # price_out = 0.0
 

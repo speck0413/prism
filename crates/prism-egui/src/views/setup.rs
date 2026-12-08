@@ -22,6 +22,8 @@ pub enum Section {
     Skills,
     Extensions,
     Models,
+    /// Folders outside the project the agent may change (the sandbox's grants).
+    Folders,
     Options,
 }
 
@@ -38,6 +40,7 @@ impl Section {
         if show_models {
             v.push(Section::Models);
         }
+        v.push(Section::Folders);
         v.push(Section::Options);
         v
     }
@@ -50,6 +53,7 @@ impl Section {
             Section::Skills => "Skills",
             Section::Extensions => "Add-ons",
             Section::Models => "Models",
+            Section::Folders => "Folders",
             Section::Options => "Options",
         }
     }
@@ -62,6 +66,7 @@ impl Section {
             Section::Skills => Icon::Lightbulb,
             Section::Extensions => Icon::Extension,
             Section::Models => Icon::Memory,
+            Section::Folders => Icon::FolderOpen,
             Section::Options => Icon::Settings,
         }
     }
@@ -74,6 +79,7 @@ impl Section {
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
             Section::Extensions => "Small programs (extensions) that add commands to Prism.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
+            Section::Folders => "The sandbox lets the agent change files only in this project. Here you can let it change another folder too, for one turn, this session, or always for this project.",
             Section::Options => "How Prism looks and what it shows.",
         }
     }
@@ -113,6 +119,10 @@ fn list_row(ui: &mut Ui, name: &str, detail: &str, action: &str, action_name: &s
     clicked
 }
 
+/// The sandbox self-test running on its own thread (the first one labels the user folder,
+/// which takes a while).
+pub(crate) type SelfTest = std::sync::Arc<std::sync::Mutex<Option<Vec<prism_core::checkup::Line>>>>;
+
 #[derive(Default)]
 pub struct SetupState {
     pub(crate) dirty: bool,
@@ -125,6 +135,12 @@ pub struct SetupState {
     pub(crate) check_new: String,
     /// "Turn the sandbox off?" is asked.
     pub(crate) confirm_sandbox_off: bool,
+    /// "Try the sandbox": `None` inside while it runs, then its lines.
+    pub(crate) selftest: Option<SelfTest>,
+    /// Folders: the scope picked for the next folder (0 this turn, 1 this session, 2 this
+    /// project), and a broad folder waiting for its second confirmation.
+    folder_scope: usize,
+    folder_confirm: Option<std::path::PathBuf>,
     /// What the workspace (here or on the host) said last, through the one trait.
     pub(crate) data: Option<Settings>,
     preloading: bool,
@@ -286,6 +302,40 @@ impl App {
                         }
                     }
                 });
+                if l.fix.as_ref().is_some_and(|f| f.0 == Fix::SandboxSelfTest) {
+                    if let Some(st) = &self.setup.selftest {
+                        let got = st.lock().map(|g| g.clone()).unwrap_or_default();
+                        match got {
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(28.0);
+                                    chip_icon(ui, Some(Icon::Running), "Running", &t.running);
+                                    ui.label(
+                                        RichText::new(
+                                            "Trying the sandbox (the first time takes up to a minute)",
+                                        )
+                                        .color(t.text_primary),
+                                    );
+                                });
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(250));
+                            }
+                            Some(rows) => {
+                                for r in rows {
+                                    let (c, word, icon) = match r.level {
+                                        Level::Ok => (t.ok, "OK", Icon::CheckCircle),
+                                        _ => (t.error, "Failed", Icon::Error),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(28.0);
+                                        chip_icon(ui, Some(icon), word, &c);
+                                        ui.label(RichText::new(&r.text).color(t.text_primary));
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 if l.fix.as_ref().is_some_and(|f| f.0 == Fix::SetCheck) {
                     ui.horizontal(|ui| {
                         ui.add_space(28.0);
@@ -309,6 +359,17 @@ impl App {
                     |api| api.settings_set("sandbox", &true.into()),
                     "The sandbox setting couldn't be saved.",
                 );
+            }
+            Some(Fix::SandboxSelfTest) => {
+                let st: SelfTest = Default::default();
+                self.setup.selftest = Some(st.clone());
+                let ws = ws.clone();
+                std::thread::spawn(move || {
+                    let lines = prism_core::checkup::self_test_lines(&ws);
+                    if let Ok(mut g) = st.lock() {
+                        *g = Some(lines);
+                    }
+                });
             }
             Some(Fix::SetCheck) => {
                 let cmd = self.setup.check_new.trim().to_string();
@@ -465,6 +526,7 @@ impl App {
                         Section::Models => {
                             has("model") || has("haiku") || has("sonnet") || has("opus")
                         }
+                        Section::Folders => has("folder") || has("sandbox") || has("grant"),
                         Section::Options => [
                             "theme",
                             "dark",
@@ -513,10 +575,114 @@ impl App {
                             Section::Skills => self.skills_section(ui, &skill_list),
                             Section::Extensions => self.extensions_section(ui, &exts, &t),
                             Section::Models => self.models_section(ui, &default_model),
+                            Section::Folders => self.folders_section(ui),
                             Section::Options => self.appearance_section(ui),
                         }
                     });
             });
+    }
+
+    fn folders_section(&mut self, ui: &mut Ui) {
+        use prism_core::sandbox::grants::{self, Refusal, Scope};
+        let Some(ws) = self.ws().cloned() else {
+            help(ui, "Folders work for a project on this computer.");
+            return;
+        };
+        let scopes = [Scope::Turn, Scope::Session, Scope::Workspace];
+        let list = grants::list(&ws);
+        let mut remove: Option<std::path::PathBuf> = None;
+        section(ui, "Folders the agent may change", |ui| {
+            if list.is_empty() {
+                help(ui, "None. The agent can change files only in this project.");
+            }
+            for g in &list {
+                let shown = g.path.display().to_string();
+                if list_row(
+                    ui,
+                    &shown,
+                    &format!("for {}", g.scope.words()),
+                    "Remove",
+                    &format!("Remove folder {shown}"),
+                ) {
+                    remove = Some(g.path.clone());
+                }
+            }
+            if !list.is_empty() {
+                help(
+                    ui,
+                    "A removed folder is closed again from the agent's next step.",
+                );
+            }
+        });
+        if let Some(p) = remove {
+            match grants::remove(&ws, &p) {
+                Ok(()) => self.toast("Folder removed"),
+                Err(_) => self.toast("That folder couldn't be removed."),
+            }
+        }
+        let mut add: Option<(std::path::PathBuf, bool)> = None;
+        section(ui, "Add a folder", |ui| {
+            let opts: Vec<(String, String)> =
+                ["This turn", "This session", "Always for this project"]
+                    .iter()
+                    .map(|w| (w.to_string(), format!("Allow for {}", w.to_lowercase())))
+                    .collect();
+            if let Some(i) = segmented(ui, &opts, self.setup.folder_scope) {
+                self.setup.folder_scope = i;
+            }
+            if primary_compact(ui, "Choose a folder…", true).clicked() {
+                if let Some(p) = crate::os::pick_folder() {
+                    add = Some((p, false));
+                }
+            }
+        });
+        if let Some(p) = self.setup.folder_confirm.clone() {
+            let mut answer: Option<bool> = None;
+            let out = dialog(
+                ui.ctx(),
+                "folder_broad_dialog",
+                420.0,
+                "Let the agent change this whole folder?",
+                |ui| {
+                    let why = match grants::check(&p, false) {
+                        Err(Refusal::Broad(why)) => why,
+                        _ => String::new(),
+                    };
+                    help(
+                        ui,
+                        &format!("{why} Granting it lets the agent change almost anything."),
+                    );
+                },
+                |ui| {
+                    if danger_button(ui, "Allow anyway").clicked() {
+                        answer = Some(true);
+                    }
+                    if dialog_default(button(ui, "Cancel")).clicked() {
+                        answer = Some(false);
+                    }
+                },
+            );
+            if out.closed && answer.is_none() {
+                answer = Some(false);
+            }
+            if let Some(yes) = answer {
+                self.setup.folder_confirm = None;
+                if yes {
+                    add = Some((p, true));
+                }
+            }
+        }
+        if let Some((p, confirmed)) = add {
+            let scope = scopes[self.setup.folder_scope.min(2)];
+            match grants::add(&ws, &p, scope, confirmed) {
+                Ok(_) => self.toast(format!(
+                    "The agent may change that folder for {}",
+                    scope.words()
+                )),
+                Err(Refusal::Broad(_)) => self.setup.folder_confirm = Some(p),
+                Err(e) => self.toast(e.to_string()),
+            }
+        }
     }
 
     fn memory_section(&mut self, ui: &mut Ui, memory: &[String]) {

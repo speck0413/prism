@@ -1222,7 +1222,10 @@ fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
         assert!(has(&h, &format!("Run command {all}")), "{all}");
     }
     assert!(!has(&h, "Run command Sign in"));
-    // The palette runs what is chosen, and the tab follows the page.
+    // The palette runs what is chosen, and the tab follows the page. Typing narrows the list
+    // (it is taller than the window here).
+    h.event(egui::Event::Text("Settings: Options".into()));
+    h.run_ok();
     click(&mut h, "Run command Settings: Options");
     wait_until(&mut h, "options", |h| has(h, "Reduce motion"));
 }
@@ -1969,4 +1972,34 @@ fn stop_now_sends_the_card_back_to_gray_and_resume_continues() {
     click(&mut h, "Build");
     wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
     assert_eq!(plan_of(&env).card("T01").status, Status::Done);
+}
+
+#[test]
+fn the_folders_panel_lists_a_granted_folder_and_removes_it() {
+    // Sandbox task 9: a folder granted for this project shows with its scope, and Remove closes it.
+    let env = Env::new();
+    env.init_workspace();
+    let extra = env.ws_root().parent().unwrap().join("shared-out");
+    std::fs::create_dir_all(&extra).unwrap();
+    let ws = prism_core::workspace::Workspace::at(env.ws_root());
+    use prism_core::sandbox::grants::{self, Scope};
+    grants::add(&ws, &extra, Scope::Workspace, false).unwrap();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    h.event(egui::Event::Text("Settings: Folders".into()));
+    h.run_ok();
+    click(&mut h, "Run command Settings: Folders");
+    wait_until(&mut h, "folders", |h| has(h, "Folders the agent may change"));
+    assert!(has(&h, "Choose a folder…"), "button");
+    assert!(has(&h, "Allow for always for this project"), "scope");
+    shot_both(&mut h, "settings-folders");
+    let shown = extra.canonicalize().unwrap().display().to_string();
+    click(&mut h, &format!("Remove folder {shown}"));
+    wait_until(&mut h, "removed", |h| {
+        has(h, "None. The agent can change files only in this project.")
+    });
+    assert!(grants::list(&ws).is_empty());
 }

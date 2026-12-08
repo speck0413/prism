@@ -2,6 +2,8 @@
 //! signing in.
 
 fn main() -> eframe::Result {
+    // `__sandbox-run`: this process is the Windows sandbox launcher; it exits here.
+    prism_core::sandbox::launch::run_if_asked();
     prism_core::compat::adopt_legacy_env();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -23,12 +23,28 @@ pub fn posix_shell() -> Option<String> {
 }
 
 /// `sh` when it is on PATH, else Git's bash when found.
+#[cfg(any(windows, test))]
 fn pick(sh_on_path: bool, git_bash: Option<String>) -> Option<String> {
     if sh_on_path {
         Some("sh".into())
     } else {
         git_bash
     }
+}
+
+/// The first file `name.<ext>` (for each of `exts`, in order) in a folder of PATH; `name` itself
+/// when it is a path to such a file.
+pub fn find_on_path(name: &str, exts: &[&str]) -> Option<PathBuf> {
+    let with = |base: &Path| {
+        exts.iter()
+            .map(|e| base.with_extension(e))
+            .find(|p| p.is_file())
+    };
+    let p = Path::new(name);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf()).or_else(|| with(p));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|d| with(&d.join(name)))
 }
 
 /// Forward slashes, which Git bash and every Windows API accept.

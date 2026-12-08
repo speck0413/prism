@@ -236,6 +236,36 @@ fn temp_warning(warn_mb: u64) -> Option<String> {
     }
 }
 
+/// `prism sandbox [--undo]`.
+pub fn sandbox(undo: bool) -> Result<()> {
+    let ws = workspace()?;
+    if undo {
+        prism_core::sandbox::release(&ws).map_err(|e| anyhow::anyhow!(e))?;
+        println!("The sandbox's file labels are undone for this folder.");
+        return Ok(());
+    }
+    let cfg = prism_core::config::Config::load(&ws)?;
+    // What Check setup says about the sandbox, then the try itself.
+    for l in prism_core::checkup::sandbox_lines(&ws, &cfg) {
+        println!("{}", l.text);
+    }
+    match prism_core::sandbox::self_test(&cfg.sandbox, &ws) {
+        Err(e) => anyhow::bail!("{e}"),
+        Ok(tries) => {
+            let mut bad = false;
+            for t in tries {
+                let key = prism_core::checkup::selftest_key(t.what, t.ok);
+                println!("{}", prism_core::templates::message(Some(&ws), key, &[]));
+                bad |= !t.ok;
+            }
+            if bad {
+                anyhow::bail!("the sandbox did not hold");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn doctor() -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;

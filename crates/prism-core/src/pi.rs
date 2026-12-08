@@ -9,7 +9,7 @@ use crate::config::{ModelEntry, SandboxConfig};
 use crate::engine::{self, Price, ProcessSpec};
 use crate::sandbox::AgentSandbox;
 use crate::stream::{Done, Event, Usage};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::process::Command;
@@ -144,8 +144,64 @@ impl PiCli {
         Ok(dir)
     }
 
+    /// The folders pi keeps its own state in that the sandbox must let it write: the entry's
+    /// `profile`, or for an entry that uses the user's own pi configuration, pi's default
+    /// (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`). A `base_url` entry's configuration lives in
+    /// the workspace's scratch folder, which is writable anyway.
+    fn profile_dirs(&self) -> Vec<std::path::PathBuf> {
+        let dir = if !self.entry.profile.is_empty() {
+            Some(std::path::PathBuf::from(&self.entry.profile))
+        } else if self.entry.base_url.is_empty() {
+            std::env::var_os("PI_CODING_AGENT_DIR")
+                .map(std::path::PathBuf::from)
+                .or_else(|| crate::rpc::home_dir().map(|h| h.join(".pi").join("agent")))
+        } else {
+            None
+        };
+        dir.into_iter()
+            .filter(|d| std::fs::create_dir_all(d).is_ok())
+            .collect()
+    }
+
+    /// The program and the arguments before pi's own: `self.binary`, except that an npm
+    /// command shim (`pi.cmd`, what `npm install -g` makes on Windows) is run as the `node`
+    /// script it starts, since a `.cmd` cannot take pi's multi-line arguments intact.
+    fn program(&self) -> (String, Vec<String>) {
+        if cfg!(windows) {
+            if let Some(shim) = crate::shell::find_on_path(&self.binary, &["cmd"]) {
+                if let Some(js) = std::fs::read_to_string(&shim)
+                    .ok()
+                    .and_then(|t| npm_shim_script(&t))
+                {
+                    let dir = shim.parent().unwrap_or(std::path::Path::new("."));
+                    let js = dir.join(js).display().to_string();
+                    let node = dir.join("node.exe");
+                    let node = if node.is_file() {
+                        node.display().to_string()
+                    } else {
+                        "node".into()
+                    };
+                    return (node, vec![js]);
+                }
+            }
+        }
+        (self.binary.clone(), Vec::new())
+    }
+
+    /// The folder pi is installed in: the folder of its command (with npm's shim, the prefix
+    /// that holds `node_modules`).
+    fn install_dir(&self) -> Option<std::path::PathBuf> {
+        let exts: &[&str] = if cfg!(windows) { &["cmd", "exe"] } else { &[] };
+        let found = crate::shell::find_on_path(&self.binary, exts).or_else(|| {
+            let p = std::path::Path::new(&self.binary);
+            p.is_file().then(|| p.to_path_buf())
+        })?;
+        found.parent().map(std::path::Path::to_path_buf)
+    }
+
     fn version(&self) -> Option<String> {
-        let out = Command::new(&self.binary).arg("--version").output().ok()?;
+        let (bin, pre) = self.program();
+        let out = Command::new(bin).args(pre).arg("--version").output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -169,9 +225,16 @@ impl Backend for PiCli {
         // The deny list of [permissions] reaches pi as commands that refuse (see `shim`), written
         // before the sandbox is made so that the sandbox keeps them read-only.
         let shims = crate::shim::install(&spec.ws, &spec.deny);
-        let sandbox =
-            AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide).map_err(|e| anyhow!(e))?;
-        let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
+        let (bin, mut line) = self.program();
+        // Windows shuts the user folder to the sandbox: pi's own install must stay readable.
+        let mut cfg = self.sandbox.clone();
+        if let Some(dir) = self.install_dir() {
+            cfg.read_folders.push(dir.display().to_string());
+        }
+        let sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &self.profile_dirs())
+            .map_err(anyhow::Error::new)?;
+        line.extend(self.args(spec));
+        let (binary, argv) = sandbox.wrap(&bin, &line);
         let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         let tmp = call_tmp.env_path().display().to_string();
         let mut env: Vec<(String, String)> = [
@@ -190,6 +253,8 @@ impl Backend for PiCli {
                 "PI_CODING_AGENT_DIR".into(),
                 self.agent_dir(spec)?.display().to_string(),
             ));
+        } else if !self.entry.profile.is_empty() {
+            env.push(("PI_CODING_AGENT_DIR".into(), self.entry.profile.clone()));
         }
         engine::spawn_turn(ProcessSpec {
             stdin: Some(req.prompt.clone()),
@@ -242,6 +307,18 @@ impl Backend for PiCli {
             "pi runs inside the gate sandbox; the files the prism keeps in .prism/ are read-only to it".into(),
         ]
     }
+}
+
+/// The script an npm command shim runs: the quoted `%dp0%\...\x.js` of its last line, relative
+/// to the shim's folder. `None` for any other `.cmd`.
+fn npm_shim_script(text: &str) -> Option<String> {
+    text.split('"')
+        .filter_map(|part| {
+            part.strip_prefix("%dp0%\\")
+                .or_else(|| part.strip_prefix("%~dp0\\"))
+        })
+        .rfind(|rest| rest.ends_with(".js") || rest.ends_with(".mjs") || rest.ends_with(".cjs"))
+        .map(String::from)
 }
 
 /// What the stream so far adds up to; one process, one reader thread, so one of these per call.
@@ -399,6 +476,16 @@ fn assistant(msg: &Value, acc: &mut Acc) -> Vec<Event> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_npm_shim_is_run_as_its_node_script() {
+        let shim = "@ECHO off\r\nGOTO start\r\n:start\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js\" %*\r\n";
+        assert_eq!(
+            npm_shim_script(shim).as_deref(),
+            Some("node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js")
+        );
+        assert_eq!(npm_shim_script("@echo off\r\nfoo.exe %*"), None);
+    }
+
     use super::*;
 
     fn run(lines: &[&str]) -> Vec<Event> {

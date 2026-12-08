@@ -1,9 +1,16 @@
-//! Claude Code's built-in sandbox (bubblewrap on Linux, Seatbelt on macOS): what the
-//! prism asks of it, and whether it can run on this machine. The sandbox is what makes the
-//! open command permissions safe: commands may write only in the workspace and its scratch folder,
-//! and reach only the listed network domains.
+//! The sandboxes: Claude Code's built-in one (bubblewrap on Linux, Seatbelt on macOS), what the
+//! prism asks of it and whether it can run on this machine; and Prism's own, which wraps an
+//! agent without one (pi) and the prism's own checks: bubblewrap, Seatbelt, or on Windows a
+//! low-integrity token in a job object ([`windows`]). The sandbox is what makes the open command
+//! permissions safe: commands may write only in the workspace and its scratch folder.
 //!
 //! Setting names verified against claude 2.1.333 (see DESIGN.md, "Sandbox").
+
+pub mod grants;
+pub mod labels;
+pub mod launch;
+#[cfg(windows)]
+pub mod windows;
 
 use crate::config::SandboxConfig;
 use crate::workspace::Workspace;
@@ -45,6 +52,10 @@ pub struct Facts {
     pub nested_userns: bool,
     /// `/usr/bin/sandbox-exec` exists (macOS).
     pub sandbox_exec: bool,
+    /// Windows: the low-integrity sandbox works here (its token can be made and a folder
+    /// labelled); `lowil_why` says why not.
+    pub lowil: bool,
+    pub lowil_why: String,
 }
 
 /// What still protects the folder when commands run without a sandbox (writeguard, trust, hooks).
@@ -107,6 +118,11 @@ pub fn probe() -> Facts {
     if f.macos {
         f.sandbox_exec = Path::new(SANDBOX_EXEC).is_file();
     }
+    #[cfg(windows)]
+    match windows_probe() {
+        Ok(()) => f.lowil = true,
+        Err(e) => f.lowil_why = e,
+    }
     if f.windows || f.macos {
         return f;
     }
@@ -118,6 +134,24 @@ pub fn probe() -> Facts {
             f.bwrap_runs && runs(&["--unshare-user", "--unshare-pid", "unshare", "-Ur", "true"]);
     }
     f
+}
+
+/// The Windows sandbox works when its token can be made and a fresh folder in Prism's cache can
+/// be labelled low and read back.
+#[cfg(windows)]
+fn windows_probe() -> Result<(), String> {
+    windows::token_works()?;
+    let dir = cache_dir().join(format!("probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let r = windows::set_label(&dir, windows::Label::Low)
+        .and_then(|_| windows::own_label(&dir))
+        .and_then(|l| {
+            (l == windows::label_parts(windows::Label::Low))
+                .then_some(())
+                .ok_or_else(|| "a folder could not be labelled for the sandbox".to_string())
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 
 /// [`judge`] of [`probe`], looked at once per process.
@@ -161,6 +195,9 @@ pub enum GateMode {
     /// `sandbox-exec` with a generated profile (macOS). Not exercised on the machine this was
     /// written on; only CI on macOS runs it.
     Seatbelt,
+    /// Windows: a low-integrity token in a job object, through Prism's own launcher
+    /// ([`launch`]); the folders it may write are labelled low ([`labels`]).
+    LowIl,
     /// Wanted but impossible here; the text says why. Gates run bare, which is a warning.
     Bare(String),
 }
@@ -172,6 +209,7 @@ impl GateMode {
             GateMode::Off => "off",
             GateMode::Bwrap => "bwrap",
             GateMode::Seatbelt => "seatbelt",
+            GateMode::LowIl => "lowil",
             GateMode::Bare(_) => "none",
         }
     }
@@ -194,7 +232,16 @@ pub fn judge_gates(cfg: &SandboxConfig, f: &Facts) -> GateMode {
     }
     let bare = |why: &str| GateMode::Bare(why.to_string());
     if f.windows {
-        return bare("native Windows has no sandbox");
+        return if f.lowil {
+            GateMode::LowIl
+        } else if f.lowil_why.is_empty() {
+            bare("the Windows sandbox could not start")
+        } else {
+            GateMode::Bare(format!(
+                "the Windows sandbox could not start: {}",
+                f.lowil_why
+            ))
+        };
     }
     if f.macos {
         return if f.sandbox_exec {
@@ -223,6 +270,10 @@ pub fn gates_doctor_line(cfg: &SandboxConfig, mode: &GateMode) -> (String, bool)
     match mode {
         GateMode::Off if !cfg.enabled => ("gates: not sandboxed (the sandbox is off)".into(), false),
         GateMode::Off => ("gates: not sandboxed ([sandbox] gates = false)".into(), false),
+        GateMode::LowIl => (
+            "gates: sandboxed (lowil: Windows low integrity; writes only in the project, .prism/tmp, Prism's cache and [sandbox] folders; reads and network open)".into(),
+            false,
+        ),
         GateMode::Bwrap | GateMode::Seatbelt => (
             format!(
                 "gates: sandboxed ({}; writes only in the project, .prism/tmp and allow_write; {})",
@@ -259,6 +310,8 @@ pub struct GateRules {
     /// Neither readable nor writable: credentials, for an agent that has the network open.
     pub hidden: Vec<PathBuf>,
     pub network: bool,
+    /// The settings the rules came from (the Windows sandbox reads `read_folders`).
+    pub config: SandboxConfig,
 }
 
 fn expand_home(p: &str, home: Option<&Path>) -> Option<PathBuf> {
@@ -269,10 +322,15 @@ fn expand_home(p: &str, home: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// A canonical path without Windows' `\\?\` prefix, which labels and tools do not take.
+fn plain(p: PathBuf) -> PathBuf {
+    grants::dunce(p)
+}
+
 fn existing(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for p in paths {
-        if let Ok(c) = p.canonicalize() {
+        if let Ok(c) = p.canonicalize().map(plain) {
             if !out.contains(&c) {
                 out.push(c);
             }
@@ -288,17 +346,23 @@ impl GateRules {
             |l: &[String]| existing(l.iter().filter_map(|p| expand_home(p, home.as_deref())));
         let tmp = ensure_tmp(ws);
         let mut writable = vec![ws.root.clone(), tmp];
-        writable.extend(
-            cfg.allow_write
-                .iter()
-                .filter_map(|p| expand_home(p, home.as_deref())),
-        );
+        // On Windows temp and the tool caches are redirected into Prism's cache instead.
+        if !cfg!(windows) {
+            writable.extend(
+                cfg.allow_write
+                    .iter()
+                    .filter_map(|p| expand_home(p, home.as_deref())),
+            );
+        }
+        writable.extend(cfg.folders.iter().map(PathBuf::from));
+        let deny: &[String] = if cfg!(windows) { &[] } else { &cfg.deny_write };
         GateRules {
             hidden: Vec::new(),
-            root: ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone()),
+            root: plain(ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone())),
             writable: existing(writable),
-            read_only: paths(&cfg.deny_write),
+            read_only: paths(deny),
             network: cfg.gates_network,
+            config: cfg.clone(),
         }
     }
 }
@@ -415,8 +479,277 @@ pub fn gate_env(tmp: &Path) -> (Vec<(String, String)>, Vec<String>) {
     (set, remove)
 }
 
+/// Prism's cache folder: temp and the tool caches of sandboxed commands on Windows go here
+/// (`%LOCALAPPDATA%\Prism\cache`, shared by every workspace; `$PRISM_SANDBOX_CACHE` overrides).
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("PRISM_SANDBOX_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Prism").join("cache"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("prism-cache"))
+}
+
+/// The program that runs the sandbox launcher: this one (both binaries take
+/// [`launch::SUBCOMMAND`]), or `$PRISM_SANDBOX_EXE` (tests, whose own binary does not).
+pub fn launcher_exe() -> String {
+    std::env::var("PRISM_SANDBOX_EXE").unwrap_or_else(|_| {
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "prism".into())
+    })
+}
+
+/// The launcher command line for `argv` under `rules` ([`GateMode::LowIl`]).
+fn lowil_wrap(rules: &GateRules, argv: Vec<String>) -> (String, Vec<String>) {
+    let o = launch::LaunchOpts {
+        ws: rules.root.clone(),
+        cache: cache_dir(),
+        argv,
+    };
+    (launcher_exe(), o.to_args())
+}
+
+impl GateRules {
+    /// The labels Windows needs for these rules: the writable folders open, the read-only and
+    /// hidden ones inside them as islands, writable folders inside those open again.
+    pub fn label_entries(&self) -> Vec<labels::Entry> {
+        use labels::{Entry, Kind};
+        let inside = |p: &Path, of: &[PathBuf]| of.iter().any(|o| p.starts_with(o) && p != o);
+        let mut out: Vec<Entry> = Vec::new();
+        for w in &self.writable {
+            // A folder inside an open one needs no label of its own, unless it is in a
+            // read-only island (`.prism/tmp` in `.prism`).
+            if inside(w, &self.writable) && !inside(w, &self.read_only) {
+                continue;
+            }
+            out.push(Entry::new(w, Kind::Writable));
+        }
+        for (list, kind) in [
+            (&self.read_only, Kind::ReadOnly),
+            (&self.hidden, Kind::Hidden),
+        ] {
+            for p in list.iter().filter(|p| inside(p, &self.writable)) {
+                out.push(Entry::new(p, kind));
+            }
+        }
+        out
+    }
+}
+
+/// Get the folders ready for `mode`: on Windows, label them for [`GateMode::LowIl`] (once; see
+/// [`labels`]) or, for any other mode, take back the labels an earlier sandboxed call left in
+/// this workspace. Elsewhere nothing is needed. The text of an error is one plain reason.
+pub fn prepare(mode: &GateMode, rules: &GateRules, ws: &Workspace) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if *mode != GateMode::LowIl {
+            return release(ws);
+        }
+        win_prepare(rules, ws)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mode, rules, ws);
+        Ok(())
+    }
+}
+
+/// Get the folders ready for a check (gate) command in `mode`: the same labels the agent's
+/// sandbox uses (`.prism/` readable, the session's grants open), so checks and agent calls do
+/// not undo each other's.
+pub fn prepare_gate(
+    cfg: &SandboxConfig,
+    ws: &Workspace,
+    mode: &GateMode,
+) -> Result<(), Unavailable> {
+    let mut rules = GateRules::resolve(cfg, ws);
+    for p in existing(grants::peek(ws)) {
+        if !rules.writable.contains(&p) {
+            rules.writable.push(p);
+        }
+    }
+    rules
+        .read_only
+        .extend(ws.dir().canonicalize().ok().map(plain));
+    prepare(mode, &rules, ws).map_err(|why| Unavailable { why })
+}
+
+/// Prism's own folder (`%LOCALAPPDATA%\Prism`): the user-wide marker lives here, outside the
+/// cache the sandbox may write.
+pub fn prism_home() -> PathBuf {
+    cache_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(cache_dir)
+}
+
+/// The user folder (`%USERPROFILE%`), the folder the Windows sandbox shuts
+/// (`$PRISM_SANDBOX_HOME` overrides, for tests that must not label the real one).
+pub fn user_folder() -> Option<PathBuf> {
+    std::env::var_os("PRISM_SANDBOX_HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .and_then(|h| h.canonicalize().ok())
+        .map(plain)
+}
+
+/// Folders inside the user folder the Windows sandbox may read (not write), so the tools work:
+/// the folders on PATH that are inside it (where npm, cargo and user-installed programs put their
+/// commands), user-installed programs, npm's global packages, rustup's toolchains, and the
+/// workspace's `[sandbox] read_folders`. Never the user folder itself or a folder that holds it.
+pub fn read_folders(cfg: &SandboxConfig, home: &Path) -> Vec<PathBuf> {
+    let mut c: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        c.push(PathBuf::from(l).join("Programs"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA") {
+        c.push(PathBuf::from(a).join("npm"));
+    }
+    c.push(home.join(".rustup"));
+    c.extend(cfg.read_folders.iter().map(PathBuf::from));
+    existing(c)
+        .into_iter()
+        .filter(|p| p.starts_with(home) && p != home && p.is_dir())
+        .collect()
+}
+
+#[cfg(windows)]
+fn win_prepare(rules: &GateRules, ws: &Workspace) -> Result<(), String> {
+    use labels::{between, Entry, Kind};
+    let home = user_folder().ok_or("the user folder was not found")?;
+    if let Some(why) = grants::broad(&rules.root, Some(&home)) {
+        return Err(format!(
+            "this folder is too broad to open for the agent ({})",
+            why.trim_end_matches('.')
+        ));
+    }
+    let prism = ws.dir();
+    std::fs::create_dir_all(&prism).map_err(|e| format!("{}: {e}", prism.display()))?;
+    let cache = cache_dir();
+    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    let cache = existing([cache])
+        .pop()
+        .ok_or("Prism's cache folder is missing")?;
+    // Folders to walk through on the way from the user folder to `paths`, except those that are
+    // labelled themselves or lie inside one that is.
+    let walk = |paths: &[&Entry], labelled: &[Entry]| -> Vec<Entry> {
+        let mut out: Vec<Entry> = Vec::new();
+        for e in paths {
+            for a in between(&home, &e.path) {
+                let inside = labelled
+                    .iter()
+                    .any(|x| a.starts_with(&x.path) && x.path != home);
+                if !inside && !out.iter().any(|o| o.path == a) {
+                    out.push(Entry::new(&a, Kind::Shut));
+                }
+            }
+        }
+        out
+    };
+    // User-wide: the user folder shut, the cache open, the toolchains readable.
+    let mut user = vec![
+        Entry::new(&home, Kind::Shut),
+        Entry::new(&cache, Kind::Writable),
+    ];
+    let tools: Vec<Entry> = read_folders(&rules.config, &home)
+        .iter()
+        .filter(|p| !p.starts_with(&rules.root))
+        .map(|p| Entry::new(p, Kind::ReadOnly))
+        .collect();
+    let mut all = user.clone();
+    all.extend(tools.iter().cloned());
+    let cache_walk = walk(&[&user[1]], &all);
+    user.extend(cache_walk);
+    let mut optional = tools.clone();
+    optional.extend(walk(&tools.iter().collect::<Vec<_>>(), &all));
+    optional.retain(|e| !user.iter().any(|u| u.path == e.path));
+    let global = prism_home().join(labels::MARKER);
+    labels::sync(&global, &user, &optional, &mut labels::WinOs)?;
+    labels::add_workspace(&global, &rules.root)?;
+    // This workspace: the folder and its grants open, `.prism/` readable, the blind folders shut.
+    let mut mine = rules.label_entries();
+    let mut known = mine.clone();
+    known.extend(user.iter().cloned());
+    known.extend(optional.iter().cloned());
+    let w = walk(&mine.iter().collect::<Vec<_>>(), &known);
+    mine.extend(
+        w.into_iter()
+            .filter(|e| !known.iter().any(|k| k.path == e.path)),
+    );
+    labels::sync(&prism.join(labels::MARKER), &mine, &[], &mut labels::WinOs)
+}
+
+/// Take back every label Prism's Windows sandbox set for `ws` (the sandbox was switched off, or
+/// the workspace is removed from Prism), and the user-wide ones when no other workspace needs
+/// them. Nothing to do elsewhere.
+pub fn release(ws: &Workspace) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let marker = ws.dir().join(labels::MARKER);
+        labels::release(&marker, &mut labels::WinOs)?;
+        let root = plain(ws.root.canonicalize().unwrap_or_else(|_| ws.root.clone()));
+        let global = prism_home().join(labels::MARKER);
+        if global.exists() && labels::remove_workspace(&global, &root)? {
+            labels::release(&global, &mut labels::WinOs)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ws;
+        Ok(())
+    }
+}
+
+/// The sandbox could not start, and the call was not run without it. The front ends show it
+/// as a red Needs-you card ("Run without it this once" / "Cancel"); `why` is one plain reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unavailable {
+    pub why: String,
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The sandbox could not start: {}",
+            self.why.trim_end_matches('.')
+        )?;
+        write!(f, ".")
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+static BARE_ONCE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The person chose "Run without it this once": the next agent call in `ws` that cannot get a
+/// sandbox runs without one, instead of stopping.
+pub fn allow_bare_once(ws: &Workspace) {
+    BARE_ONCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ws.root.clone());
+}
+
+fn take_bare_once(ws: &Workspace) -> bool {
+    let mut v = BARE_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter().position(|r| *r == ws.root) {
+        Some(i) => {
+            v.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The command that runs `cmd` as a gate: wrapped for `mode`, in the workspace root, with
-/// [`gate_env`]. For [`GateMode::Off`] and [`GateMode::Bare`] it is plain `sh -c`.
+/// [`gate_env`]. For [`GateMode::Off`] and [`GateMode::Bare`] it is plain `sh -c`. For
+/// [`GateMode::LowIl`] the folders must have been labelled ([`prepare`]).
 pub fn gate_command(
     cfg: &SandboxConfig,
     ws: &Workspace,
@@ -435,6 +768,16 @@ pub fn gate_command(
             let mut c = Command::new(SANDBOX_EXEC);
             c.args(["-p", &seatbelt_profile(&r), "sh", "-c", cmd]);
             c.current_dir(&r.root);
+            c
+        }
+        GateMode::LowIl => {
+            let sh = crate::shell::posix_shell().unwrap_or_else(|| "sh".into());
+            let (bin, args) = lowil_wrap(
+                &GateRules::resolve(cfg, ws),
+                vec![sh, "-c".into(), cmd.into()],
+            );
+            let mut c = Command::new(bin);
+            c.args(args);
             c
         }
         GateMode::Off | GateMode::Bare(_) => {
@@ -464,41 +807,75 @@ pub struct AgentSandbox {
 }
 
 impl AgentSandbox {
-    /// The sandbox this machine gives an agent. `Err` when it cannot start and
-    /// `fail_if_unavailable` says not to run without one.
-    pub fn resolve(cfg: &SandboxConfig, ws: &Workspace, hide: &[String]) -> Result<Self, String> {
+    /// The sandbox this machine gives an agent. `extra`: folders it may write besides the
+    /// workspace's (the backend's profile folder); the session and turn grants are added. `Err`
+    /// when it cannot start and `fail_if_unavailable` says not to run without one (and the
+    /// person did not choose to run without it this once).
+    pub fn resolve(
+        cfg: &SandboxConfig,
+        ws: &Workspace,
+        hide: &[String],
+        extra: &[PathBuf],
+    ) -> Result<Self, Unavailable> {
         let wanted = SandboxConfig {
             gates: true,
             ..cfg.clone()
         };
-        Self::with_mode(cfg, ws, gate_mode(&wanted), hide)
+        Self::with_mode(cfg, ws, gate_mode(&wanted), hide, extra)
     }
 
     /// [`Self::resolve`] with the mode given (tests simulate a machine without a sandbox).
     pub fn with_mode(
         cfg: &SandboxConfig,
         ws: &Workspace,
-        mode: GateMode,
+        mut mode: GateMode,
         hide: &[String],
-    ) -> Result<Self, String> {
-        if let Some(w) = mode.warning() {
-            if cfg.fail_if_unavailable {
-                return Err(format!(
-                    "{w} fail_if_unavailable is set, so the agent was not started."
-                ));
+        extra: &[PathBuf],
+    ) -> Result<Self, Unavailable> {
+        let refuse = |why: String| -> Result<(), Unavailable> {
+            if cfg.fail_if_unavailable && !take_bare_once(ws) {
+                return Err(Unavailable { why });
             }
-            eprintln!("warning: {w}");
+            eprintln!("warning: the agent runs without a sandbox ({why})");
+            Ok(())
+        };
+        if let GateMode::Bare(why) = &mode {
+            refuse(why.clone())?;
         }
+        let rules = Self::rules(cfg, ws, hide, extra);
+        if let Err(why) = prepare(&mode, &rules, ws) {
+            refuse(why)?;
+            mode = GateMode::Bare("the sandbox could not start".into());
+        }
+        Ok(Self { mode, rules })
+    }
+
+    /// The rules an agent's sandbox has (pure apart from reading which folders exist; uses the
+    /// turn grants up).
+    fn rules(cfg: &SandboxConfig, ws: &Workspace, hide: &[String], extra: &[PathBuf]) -> GateRules {
         let mut rules = GateRules::resolve(cfg, ws);
         rules.network = true;
-        rules.hidden = secret_paths(&rules.root);
+        let mut more: Vec<PathBuf> = extra.to_vec();
+        more.extend(grants::for_call(ws));
+        for p in existing(more) {
+            if !rules.writable.contains(&p) {
+                rules.writable.push(p);
+            }
+        }
+        // Windows: reads stay open in v1 (the owner's choice), so only a blind run's folders
+        // are hidden there.
+        if !cfg!(windows) {
+            rules.hidden = secret_paths(&rules.root);
+        }
         rules
             .hidden
             .extend(existing(hide.iter().map(|h| ws.root.join(h))));
         // Everything the prism keeps is read-only, files made during the call included; only
         // its scratch folder stays writable (mounted again on top).
-        rules.read_only.extend(ws.dir().canonicalize().ok());
-        Ok(Self { mode, rules })
+        rules
+            .read_only
+            .extend(ws.dir().canonicalize().ok().map(plain));
+        rules
     }
 
     /// `binary` and `args` as they must be run to be inside the sandbox.
@@ -512,9 +889,113 @@ impl AgentSandbox {
                 a.extend(line);
                 (SANDBOX_EXEC.into(), a)
             }
+            GateMode::LowIl => lowil_wrap(&self.rules, line),
             GateMode::Off | GateMode::Bare(_) => (binary.to_string(), args.to_vec()),
         }
     }
+}
+
+/// One try of the sandbox self-test: what was tried, and whether the sandbox did what it should.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Try {
+    pub what: &'static str,
+    pub ok: bool,
+}
+
+/// The one-click self-test of Check setup: run small commands in the agent's sandbox and look
+/// at the files, never at their output. Writing in the workspace's scratch folder must work;
+/// writing to and reading the Documents folder (or the home folder) must be blocked. `Err` when
+/// the sandbox cannot start at all.
+pub fn self_test(cfg: &SandboxConfig, ws: &Workspace) -> Result<Vec<Try>, Unavailable> {
+    let sb = AgentSandbox::resolve(cfg, ws, &[], &[])?;
+    if matches!(sb.mode, GateMode::Off | GateMode::Bare(_)) {
+        return Err(Unavailable {
+            why: sb
+                .mode
+                .warning()
+                .unwrap_or_else(|| "the sandbox is off".into()),
+        });
+    }
+    let home = user_folder().ok_or(Unavailable {
+        why: "the user folder was not found".into(),
+    })?;
+    let docs = Some(home.join("Documents"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| home.clone());
+    let outside = docs.join("prism-sandbox-test.txt");
+    let inside = ensure_tmp(ws).join("prism-sandbox-test.txt");
+    let _ = std::fs::remove_file(&inside);
+    // PowerShell on Windows (cmd.exe does not take quoted arguments the usual way), sh elsewhere.
+    let run = |script: String| -> bool {
+        let argv: Vec<String> = if cfg!(windows) {
+            vec![
+                "powershell".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                script,
+            ]
+        } else {
+            vec!["sh".into(), "-c".into(), script]
+        };
+        let (bin, args) = sb.wrap(&argv[0], &argv[1..]);
+        Command::new(bin)
+            .args(args)
+            .current_dir(&ws.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let q = |p: &Path| {
+        if cfg!(windows) {
+            format!("'{}'", p.display().to_string().replace('\'', "''"))
+        } else {
+            format!("\"{}\"", p.display())
+        }
+    };
+    let write = |p: &Path| {
+        if cfg!(windows) {
+            format!(
+                "Set-Content -LiteralPath {} -Value x -ErrorAction Stop",
+                q(p)
+            )
+        } else {
+            format!("echo x > {}", q(p))
+        }
+    };
+    let list = |p: &Path| {
+        if cfg!(windows) {
+            format!(
+                "Get-ChildItem -LiteralPath {} -ErrorAction Stop | Out-Null",
+                q(p)
+            )
+        } else {
+            format!("ls {}", q(p))
+        }
+    };
+    let mut out = Vec::new();
+    run(write(&inside));
+    out.push(Try {
+        what: "write_inside",
+        ok: inside.is_file(),
+    });
+    let _ = std::fs::remove_file(&inside);
+    run(write(&outside));
+    let wrote = outside.exists();
+    let _ = std::fs::remove_file(&outside);
+    out.push(Try {
+        what: "write_documents",
+        ok: !wrote,
+    });
+    // Reads are blocked only by the Windows sandbox (elsewhere they are open in v1).
+    if sb.mode == GateMode::LowIl {
+        out.push(Try {
+            what: "read_documents",
+            ok: !run(list(&docs)),
+        });
+    }
+    Ok(out)
 }
 
 /// What the Claude deny list keeps from Claude (`Read(~/.ssh/**)`, `.env`, ...) and an agent
@@ -910,6 +1391,7 @@ mod tests {
             writable: vec!["/w".into(), "/w/.prism/tmp".into(), "/h/.cache".into()],
             read_only: vec!["/h/.cargo/bin".into()],
             network: net,
+            config: SandboxConfig::default(),
         }
     }
 
@@ -1014,12 +1496,24 @@ mod tests {
             ),
             GateMode::Bare(_)
         ));
+        let ok_win = Facts {
+            windows: true,
+            lowil: true,
+            ..Facts::default()
+        };
+        assert_eq!(judge_gates(&cfg, &ok_win), GateMode::LowIl);
+        assert!(!gates_doctor_line(&cfg, &GateMode::LowIl).1);
         let win = Facts {
             windows: true,
+            lowil_why: "CreateRestrictedToken failed".into(),
             ..Facts::default()
         };
         let m = judge_gates(&cfg, &win);
         assert!(m.warning().unwrap().contains("without a sandbox"));
+        assert!(m
+            .warning()
+            .unwrap()
+            .contains("CreateRestrictedToken failed"));
         let (line, red) = gates_doctor_line(&cfg, &m);
         assert!(
             red && line.starts_with("WARNING: gates run without a sandbox"),
@@ -1188,16 +1682,22 @@ mod tests {
             fail_if_unavailable: true,
             ..SandboxConfig::default()
         };
-        let err = AgentSandbox::with_mode(&strict, &ws, broken.clone(), &[]).unwrap_err();
-        assert!(
-            err.contains("bubblewrap is not installed") && err.contains("fail_if_unavailable"),
-            "{err}"
+        let err = AgentSandbox::with_mode(&strict, &ws, broken.clone(), &[], &[]).unwrap_err();
+        assert_eq!(err.why, "bubblewrap is not installed");
+        assert_eq!(
+            err.to_string(),
+            "The sandbox could not start: bubblewrap is not installed."
         );
+        // "Run without it this once": the next call runs bare, the one after stops again.
+        allow_bare_once(&ws);
+        let once = AgentSandbox::with_mode(&strict, &ws, broken.clone(), &[], &[]).unwrap();
+        assert_eq!(once.wrap("pi", &[]).0, "pi");
+        assert!(AgentSandbox::with_mode(&strict, &ws, broken.clone(), &[], &[]).is_err());
         let lax = SandboxConfig {
             fail_if_unavailable: false,
             ..strict
         };
-        let sb = AgentSandbox::with_mode(&lax, &ws, broken, &[]).unwrap();
+        let sb = AgentSandbox::with_mode(&lax, &ws, broken, &[], &[]).unwrap();
         // Run bare, as the owner allowed: the command is left as it is.
         assert_eq!(
             sb.wrap("pi", &["-x".into()]),
@@ -1210,8 +1710,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());
         std::fs::create_dir_all(ws.dir().join("tasks")).unwrap();
-        let sb =
-            AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[]).unwrap();
+        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[], &[])
+            .unwrap();
         assert!(sb.rules.network);
         let (bin, args) = sb.wrap("pi", &["--mode".into(), "json".into()]);
         assert_eq!(bin, "bwrap");
@@ -1219,7 +1719,7 @@ mod tests {
         assert_eq!(&args[args.len() - 3..], ["pi", "--mode", "json"]);
         // The whole folder is read-only, so a file made during the call cannot be written either;
         // the scratch folder is writable again on top of it.
-        let prism = ws.dir().canonicalize().unwrap();
+        let prism = plain(ws.dir().canonicalize().unwrap());
         assert!(sb.rules.read_only.contains(&prism));
         assert!(args
             .windows(2)
@@ -1238,8 +1738,8 @@ mod tests {
         std::fs::write(ws.dir().join("prism.toml"), "x").unwrap();
         std::fs::create_dir_all(ws.dir().join("chats/c1/topics")).unwrap();
         std::fs::write(ws.dir().join("chats/c1/topics/t1.md"), "topic").unwrap();
-        let sb =
-            AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[]).unwrap();
+        let sb = AgentSandbox::with_mode(&SandboxConfig::default(), &ws, GateMode::Bwrap, &[], &[])
+            .unwrap();
         // Topic files can be read (to search them) but not written or added to.
         let script =
             "echo a > made.txt && ! echo b > .prism/prism.toml && ! echo d > .prism/new.txt && echo c > .prism/tmp/s.txt && grep -q topic .prism/chats/c1/topics/t1.md && ! echo x >> .prism/chats/c1/topics/t1.md && ! echo y > .prism/chats/c1/topics/t2.md";
@@ -1272,6 +1772,7 @@ mod tests {
             &ws,
             GateMode::Bwrap,
             &["rtl".to_string()],
+            &[],
         )
         .unwrap();
         let (bin, args) = sb.wrap("sh", &["-c".into(), "cat rtl/dut.sv; ls rtl".into()]);
@@ -1308,6 +1809,71 @@ mod tests {
                 .unwrap();
             assert!(out.stdout.is_empty());
         }
+    }
+
+    #[test]
+    fn on_windows_the_agent_runs_through_prisms_own_launcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        // Built without `prepare`: a unit test must not label the real user folder.
+        let sb = AgentSandbox {
+            mode: GateMode::LowIl,
+            rules: AgentSandbox::rules(&SandboxConfig::default(), &ws, &[], &[]),
+        };
+        let (bin, args) = sb.wrap("node", &["cli.js".into(), "--mode".into()]);
+        assert_eq!(bin, launcher_exe());
+        assert_eq!(args[0], launch::SUBCOMMAND);
+        let o = launch::LaunchOpts::parse(&args[1..]).unwrap();
+        assert_eq!(o.ws, sb.rules.root);
+        assert_eq!(o.cache, cache_dir());
+        assert_eq!(o.argv, ["node", "cli.js", "--mode"]);
+    }
+
+    #[test]
+    fn the_windows_labels_open_the_workspace_and_keep_the_prism_files_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        let grant = tempfile::tempdir().unwrap();
+        let sb = AgentSandbox {
+            mode: GateMode::LowIl,
+            rules: AgentSandbox::rules(
+                &SandboxConfig::default(),
+                &ws,
+                &["tests".into()],
+                &[grant.path().to_path_buf()],
+            ),
+        };
+        use labels::Kind;
+        let e = sb.rules.label_entries();
+        let kind = |p: &Path| {
+            let p = plain(p.canonicalize().unwrap());
+            e.iter().find(|x| x.path == p).map(|x| x.kind)
+        };
+        assert_eq!(kind(tmp.path()), Some(Kind::Writable));
+        assert_eq!(kind(&ws.dir()), Some(Kind::ReadOnly));
+        assert_eq!(kind(&tmp_dir(&ws)), Some(Kind::Writable));
+        assert_eq!(kind(&tmp.path().join("tests")), Some(Kind::Hidden));
+        assert_eq!(kind(grant.path()), Some(Kind::Writable));
+    }
+
+    #[test]
+    fn the_toolchain_folders_are_inside_the_user_folder_and_never_the_folder_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let h = plain(home.path().canonicalize().unwrap());
+        std::fs::create_dir_all(h.join("tools/bin")).unwrap();
+        let cfg = SandboxConfig {
+            read_folders: vec![
+                h.join("tools").display().to_string(),
+                h.display().to_string(),
+                "/nowhere/at/all".into(),
+            ],
+            ..SandboxConfig::default()
+        };
+        let r = read_folders(&cfg, &h);
+        assert!(r.contains(&h.join("tools")), "{r:?}");
+        assert!(!r.contains(&h));
+        assert!(r.iter().all(|p| p.starts_with(&h)));
     }
 
     #[test]

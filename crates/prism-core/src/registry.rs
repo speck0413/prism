@@ -199,10 +199,17 @@ impl Registry {
         self.touch_at(entry, now())
     }
 
-    /// Remove an entry by key; true when it was there.
+    /// Remove an entry by key; true when it was there. A local workspace gets back the file
+    /// labels Prism's Windows sandbox gave it.
     pub fn forget(&self, key: &str) -> Result<bool> {
         let mut all = self.list();
         let before = all.len();
+        for e in all.iter().filter(|e| e.key() == key && e.host.is_none()) {
+            let ws = crate::workspace::Workspace::at(std::path::Path::new(&e.path));
+            if let Err(why) = crate::sandbox::release(&ws) {
+                eprintln!("warning: {why}");
+            }
+        }
         all.retain(|e| e.key() != key);
         self.save(&all)?;
         Ok(all.len() != before)

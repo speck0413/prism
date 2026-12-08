@@ -80,6 +80,17 @@ check_sandbox_ok: Commands run in the sandbox: files stay in this folder.
 check_sandbox_off: Commands run without a sandbox: they can change files outside this folder.
 check_fix_sandbox: Turn the sandbox on
 check_sandbox_unavailable: {{why}}.
+check_sandbox_windows_on: Sandbox: on. The agent and the checks can change files only in this folder and cannot read the rest of your user folder. They can still read other drives and system folders, and use the network.
+check_sandbox_windows_unavailable: Sandbox: not available: {{why}}.
+check_sandbox_windows_claude: Claude Code runs outside the sandbox on Windows for now; the pi agent and the checks run inside it.
+check_sandbox_readable: The sandbox may read these folders of yours, so your tools work: {{list}}.
+check_fix_selftest: Try the sandbox
+selftest_write_inside_ok: Wrote a file in this folder's scratch space: works, good.
+selftest_write_inside_bad: Could not write in this folder's scratch space: the agent could not work here.
+selftest_write_documents_ok: Tried to write to your Documents folder: blocked, good.
+selftest_write_documents_bad: Wrote to your Documents folder: the sandbox did not stop it.
+selftest_read_documents_ok: Tried to read your Documents folder: blocked, good.
+selftest_read_documents_bad: Read your Documents folder: the sandbox did not stop it.
 check_check_ok: Runs are checked with: {{cmd}}
 check_check_missing: No check is set, so a run can't tell whether it worked.
 check_fix_check: Set a check

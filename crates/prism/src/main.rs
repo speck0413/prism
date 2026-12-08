@@ -59,6 +59,13 @@ enum Command {
     },
     /// Show the workspace, the Claude call and what it would load
     Doctor,
+    /// Windows: try the sandbox (a write and a read outside this folder must be blocked), or
+    /// with --undo give this folder (and, when no other folder uses it, your user folder) its
+    /// usual file labels back
+    Sandbox {
+        #[arg(long)]
+        undo: bool,
+    },
     /// Remove temp files that a stopped prism left behind (only what the prism made)
     Clean {
         /// Only list what would be removed
@@ -473,6 +480,8 @@ enum By {
 }
 
 fn main() -> Result<()> {
+    // `__sandbox-run`: this process is the Windows sandbox launcher; it exits here.
+    prism_core::sandbox::launch::run_if_asked();
     prism_core::compat::adopt_legacy_env();
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),
@@ -498,6 +507,7 @@ fn main() -> Result<()> {
             text,
         }),
         Some(Command::Doctor) => commands::doctor(),
+        Some(Command::Sandbox { undo }) => commands::sandbox(undo),
         Some(Command::Clean {
             dry_run,
             all_workspaces,

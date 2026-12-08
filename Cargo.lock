@@ -3246,6 +3246,7 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "toml 0.8.23",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

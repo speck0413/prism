@@ -53,6 +53,19 @@ pub fn set_sandbox(ws: &Workspace, on: bool) -> Result<()> {
     set_toml_value(ws, "sandbox", "enabled", if on { "true" } else { "false" })
 }
 
+/// Set the folders the sandbox lets the agent write to for this workspace
+/// (`[sandbox] folders`), as one TOML array on one line.
+pub fn set_sandbox_folders(ws: &Workspace, folders: &[std::path::PathBuf]) -> Result<()> {
+    let items: Vec<String> = folders
+        .iter()
+        .map(|p| toml::Value::String(p.display().to_string()).to_string())
+        .collect();
+    if items.iter().any(|i| i.contains('\n') || i.contains('#')) {
+        bail!("a folder name with a line break or # cannot be saved");
+    }
+    set_toml_value(ws, "sandbox", "folders", &format!("[{}]", items.join(", ")))
+}
+
 /// Set the check runs are judged by (`[check] cmd`; the kind stays).
 pub fn set_check(ws: &Workspace, cmd: &str) -> Result<()> {
     if cmd.trim().is_empty() || cmd.contains(['"', '\n', '\\']) {

@@ -24,6 +24,8 @@ pub enum Fix {
     SetUpFolder,
     TurnSandboxOn,
     SetCheck,
+    /// Run [`crate::sandbox::self_test`] and show its lines.
+    SandboxSelfTest,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,22 +77,7 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
     }
     out.push(line(Level::Ok, say("check_folder_ok", &[]), None));
     let cfg = Config::load(ws).unwrap_or_default();
-    match (cfg.sandbox.enabled, crate::sandbox::detect()) {
-        (false, _) => out.push(line(
-            Level::Warn,
-            say("check_sandbox_off", &[]),
-            Some((Fix::TurnSandboxOn, "check_fix_sandbox")),
-        )),
-        (true, crate::sandbox::Availability::Unavailable(why)) => out.push(line(
-            Level::Warn,
-            say(
-                "check_sandbox_unavailable",
-                &[("why", why.trim_end_matches('.'))],
-            ),
-            None,
-        )),
-        (true, _) => out.push(line(Level::Ok, say("check_sandbox_ok", &[]), None)),
-    }
+    out.extend(sandbox_lines(ws, &cfg));
     match crate::run::gate_command(&ws.root, &cfg) {
         Some(cmd) => out.push(line(
             Level::Ok,
@@ -104,6 +91,116 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
         )),
     }
     out
+}
+
+/// The sandbox's lines of Check setup.
+pub fn sandbox_lines(ws: &Workspace, cfg: &Config) -> Vec<Line> {
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    let line = |level, text: String, fix: Option<(Fix, &str)>| Line {
+        level,
+        text,
+        fix: fix.map(|(f, k)| (f, say(k, &[]))),
+    };
+    let mut out = Vec::new();
+    if cfg!(windows) && cfg.sandbox.enabled {
+        windows_sandbox(ws, cfg, &mut out);
+    } else {
+        match (cfg.sandbox.enabled, crate::sandbox::detect()) {
+            (false, _) => out.push(line(
+                Level::Warn,
+                say("check_sandbox_off", &[]),
+                Some((Fix::TurnSandboxOn, "check_fix_sandbox")),
+            )),
+            (true, crate::sandbox::Availability::Unavailable(why)) => out.push(line(
+                Level::Warn,
+                say(
+                    "check_sandbox_unavailable",
+                    &[("why", why.trim_end_matches('.'))],
+                ),
+                None,
+            )),
+            (true, _) => out.push(line(Level::Ok, say("check_sandbox_ok", &[]), None)),
+        }
+    }
+    out
+}
+
+/// Windows: Prism's own sandbox, what it lets the agent read, and that Claude is not in it.
+fn windows_sandbox(ws: &Workspace, cfg: &Config, out: &mut Vec<Line>) {
+    let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    match crate::sandbox::gate_mode(&cfg.sandbox) {
+        crate::sandbox::GateMode::LowIl => {
+            out.push(Line {
+                level: Level::Ok,
+                text: say("check_sandbox_windows_on", &[]),
+                fix: Some((Fix::SandboxSelfTest, say("check_fix_selftest", &[]))),
+            });
+            if let Some(home) = crate::sandbox::user_folder() {
+                let list: Vec<String> = crate::sandbox::read_folders(&cfg.sandbox, &home)
+                    .iter()
+                    .map(|p| p.strip_prefix(&home).unwrap_or(p).display().to_string())
+                    .collect();
+                if !list.is_empty() {
+                    out.push(Line {
+                        level: Level::Ok,
+                        text: say("check_sandbox_readable", &[("list", &list.join(", "))]),
+                        fix: None,
+                    });
+                }
+            }
+        }
+        mode => out.push(Line {
+            level: Level::Warn,
+            text: say(
+                "check_sandbox_windows_unavailable",
+                &[(
+                    "why",
+                    match &mode {
+                        crate::sandbox::GateMode::Bare(why) => why.trim_end_matches('.'),
+                        _ => "it is switched off",
+                    },
+                )],
+            ),
+            fix: None,
+        }),
+    }
+    out.push(Line {
+        level: Level::Warn,
+        text: say("check_sandbox_windows_claude", &[]),
+        fix: None,
+    });
+}
+
+/// The message of one self-test try.
+pub fn selftest_key(what: &str, ok: bool) -> &'static str {
+    match (what, ok) {
+        ("write_inside", true) => "selftest_write_inside_ok",
+        ("write_inside", false) => "selftest_write_inside_bad",
+        ("write_documents", true) => "selftest_write_documents_ok",
+        ("write_documents", false) => "selftest_write_documents_bad",
+        ("read_documents", true) => "selftest_read_documents_ok",
+        _ => "selftest_read_documents_bad",
+    }
+}
+
+/// The lines of the sandbox self-test, for the windows' "Try the sandbox" button.
+pub fn self_test_lines(ws: &Workspace) -> Vec<Line> {
+    let cfg = Config::load(ws).unwrap_or_default();
+    match crate::sandbox::self_test(&cfg.sandbox, ws) {
+        Err(e) => vec![Line {
+            level: Level::Problem,
+            text: e.to_string(),
+            fix: None,
+        }],
+        Ok(tries) => tries
+            .into_iter()
+            .map(|t| Line {
+                level: if t.ok { Level::Ok } else { Level::Problem },
+                text: templates::message(Some(ws), selftest_key(t.what, t.ok), &[]),
+                fix: None,
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]

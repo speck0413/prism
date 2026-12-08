@@ -20,8 +20,11 @@ crates/prism-core/src/remote.rs :: This computer has not been paired
 crates/prism-core/src/settings.rs :: Added {name}. It is not trusted yet
 
 # What a person reads in `prism doctor` when the sandbox cannot run.
-crates/prism-core/src/sandbox.rs :: *
+crates/prism-core/src/sandbox/mod.rs :: *
 
+
+# `prism sandbox --undo`, read by a person.
+crates/prism/src/commands.rs :: The sandbox's file labels are undone
 
 # What `prism clean` tells a person.
 crates/prism/src/commands.rs :: Nothing to clean: the prism has no leftover
