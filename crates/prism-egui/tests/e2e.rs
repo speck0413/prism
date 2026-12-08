@@ -1324,7 +1324,7 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
     type_into(&mut h, "Your answer", "done?");
     click(&mut h, "Send");
     wait_until(&mut h, "done card", |h| {
-        h.query_by_label_contains("Plan done").is_some()
+        h.query_by_label_contains("tickets. Saved").is_some()
     });
     shot(&mut h, "71-plan-done");
     let spec = std::fs::read_to_string(env.ws_root().join("plan/spec.md")).unwrap();

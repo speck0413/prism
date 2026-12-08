@@ -257,7 +257,11 @@ impl App {
         let pr = p.progress();
         let busy = self.plan.is_busy();
         ui.horizontal(|ui| {
-            let words = plan::stage_label(&pr.stage);
+            let words = if pr.done {
+                ""
+            } else {
+                plan::stage_label(&pr.stage)
+            };
             if !words.is_empty() {
                 chip_icon(ui, None, words, &t.waiting);
             }

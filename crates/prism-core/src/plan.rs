@@ -287,6 +287,7 @@ pub struct Progress {
     pub lines: usize,
     pub unsettled_assumed: usize,
     pub stage: String,
+    pub done: bool,
 }
 
 impl Progress {
@@ -294,6 +295,7 @@ impl Progress {
     pub fn text(&self) -> String {
         let n = if self.confirmed == 1 { "line" } else { "lines" };
         match self.area {
+            _ if self.done => format!("Plan done · {} {n} confirmed", self.confirmed),
             Some((a, of)) => format!("Area {a} of {of} · {} {n} confirmed", self.confirmed),
             None => format!("{} {n} confirmed", self.confirmed),
         }
@@ -393,6 +395,7 @@ impl Plan {
                 .filter(|l| l.assumed && !l.settled())
                 .count(),
             stage: self.stage.clone(),
+            done: self.finished.is_some(),
         }
     }
 
