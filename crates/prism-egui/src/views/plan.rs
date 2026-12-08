@@ -66,7 +66,16 @@ impl App {
                         self.plan.plan = Some(*p);
                         self.plan.error = None;
                     }
-                    Err(e) => self.plan.error = Some(e),
+                    Err(e) => {
+                        // The turn saved what it had: show that, not the copy from before it.
+                        let id = self.plan.plan.as_ref().map(|p| p.id.clone());
+                        if let (Some(ws), Some(id)) = (self.ws().cloned(), id) {
+                            if let Some(p) = Plan::load(&ws, &id) {
+                                self.plan.plan = Some(p);
+                            }
+                        }
+                        self.plan.error = Some(e);
+                    }
                 }
                 if let Some(ws) = self.ws().cloned() {
                     self.plan.earlier = Plan::all(&ws);
@@ -494,6 +503,7 @@ impl App {
             .id_salt("plan_all")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 for (n, name) in areas {
                     let lines: Vec<&plan::Line> = p
                         .lines
@@ -504,7 +514,7 @@ impl App {
                     let title = format!(
                         "{}: {} ({}/{})",
                         n,
-                        if name.is_empty() { "Other" } else { &name },
+                        short(if name.is_empty() { "Other" } else { &name }, 22),
                         done,
                         lines.len()
                     );

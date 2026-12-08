@@ -1398,3 +1398,49 @@ fn change_opens_a_box_that_takes_the_new_wording_on_enter() {
         .query_by_label_contains("1 answer ready to send")
         .is_some());
 }
+
+#[test]
+fn many_long_areas_keep_the_lines_list_inside_its_column() {
+    let env = Env::new();
+    let mut msg = String::from("Stage: drafts");
+    let mut n = 1;
+    for a in 1..=14 {
+        msg.push_str(&format!("\\n## Area {a} of 14: Command palette, Go to file, Settings, keyboard shortcuts and a name that is far too long {a}"));
+        for _ in 0..2 {
+            msg.push_str(&format!("\\n[{n}] Line {n} says something with `code` and quite a few words so that it wraps in the narrow column. (assumed)"));
+            n += 1;
+        }
+    }
+    plan_reply(&env, 1, &msg);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "lines", |h| has(h, "Confirm line 28"));
+    shot(&mut h, "72-plan-many-areas");
+}
+
+#[test]
+fn a_done_without_a_readable_ticket_list_is_asked_for_once_more_and_then_said_plainly() {
+    let env = Env::new();
+    let bad = "DONE\\nReason: x\\n```json\\n[{\\\"id\\\": \\\"T01\\\", \\\"title\\\": \\\"cut off";
+    plan_reply(&env, 1, bad);
+    plan_reply(&env, 2, bad);
+    plan_reply(&env, 3, PLAN_Q);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "error", |h| h.query_by_label_contains("ticket list could not be read").is_some());
+    // The repair ask was made, and the page shows everything the turn saved.
+    assert!(env.t("prompt.2").contains("no ticket list Prism can read"), "{}", env.t("prompt.2"));
+    let p = &prism_core::plan::Plan::all(&env.ws())[0];
+    assert_eq!(p.messages.len(), 4);
+    assert!(!h.state().plan_busy());
+    // The next message goes on from the saved conversation, not from an older copy.
+    type_into(&mut h, "Your answer", "send the tickets again");
+    click(&mut h, "Send");
+    wait_until(&mut h, "q", |h| h.query_by_label_contains("Q1. Do you want tags?").is_some());
+    let p = &prism_core::plan::Plan::all(&env.ws())[0];
+    assert_eq!(p.messages.len(), 6);
+}
