@@ -96,7 +96,9 @@ pub fn parse(text: &str) -> Vec<Block> {
             out.push(Block::Area { n, of, name });
         } else if let Some((id, body)) = numbered(t) {
             flush(&mut prose, &mut out);
-            let (text, assumed) = match body.strip_suffix("(assumed)") {
+            // The marker ends the line; a full stop or a space after it is allowed.
+            let trimmed = body.trim_end_matches(['.', ' ', '*']);
+            let (text, assumed) = match trimmed.strip_suffix("(assumed)") {
                 Some(b) => (b.trim_end().to_string(), true),
                 None => (body.to_string(), false),
             };
@@ -804,6 +806,14 @@ mod tests {
             matches!(&b[4], Block::Line { id: 6, assumed: true, text } if text == "Tags list in the sidebar.")
         );
         assert_eq!(b[5], Block::Prose("Which lines are wrong?".into()));
+    }
+
+    #[test]
+    fn the_assumed_marker_may_be_followed_by_a_full_stop() {
+        let b = parse("[3] It listens on port 3000 (assumed).");
+        assert!(
+            matches!(&b[0], Block::Line { id: 3, assumed: true, text } if text == "It listens on port 3000")
+        );
     }
 
     #[test]

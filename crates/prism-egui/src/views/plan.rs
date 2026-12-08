@@ -554,9 +554,13 @@ impl App {
                     .as_ref()
                     .map_or(0, |p| p.lines.values().filter(|l| l.unsent).count());
                 ui.label(
-                    RichText::new(format!("{n} answers ready to send"))
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
+                    RichText::new(if n == 1 {
+                        "1 answer ready to send".to_string()
+                    } else {
+                        format!("{n} answers ready to send")
+                    })
+                    .text_style(theme::dense())
+                    .color(t.text_secondary),
                 );
             }
         });
