@@ -97,6 +97,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/plan-card-add.md"),
     ),
     (
+        "plan-card-update",
+        include_str!("defaults/prompts/plan-card-update.md"),
+    ),
+    (
+        "build-card",
+        include_str!("defaults/prompts/build-card.md"),
+    ),
+    (
+        "build-final",
+        include_str!("defaults/prompts/build-final.md"),
+    ),
+    (
         "plan-card-split",
         include_str!("defaults/prompts/plan-card-split.md"),
     ),

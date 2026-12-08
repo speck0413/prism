@@ -25,11 +25,17 @@ pub fn lock() -> MutexGuard<'static, ()> {
 
 /// What the person asked of a running build.
 #[derive(Debug, Default)]
-pub struct Ctl(AtomicU8);
+pub struct Ctl(AtomicU8, std::sync::atomic::AtomicBool);
 
 impl Ctl {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+    /// A control that never stops processes (tests that run beside others).
+    pub fn quiet() -> Arc<Self> {
+        let c = Self::default();
+        c.1.store(true, Ordering::SeqCst);
+        Arc::new(c)
     }
     /// Finish the card that runs, then stop.
     pub fn stop_after_card(&self) {
@@ -40,7 +46,9 @@ impl Ctl {
     /// Stop the run that is going now; its card goes back to waiting.
     pub fn stop_now(&self) {
         self.0.store(2, Ordering::SeqCst);
-        crate::stop::kill_tracked();
+        if !self.1.load(Ordering::SeqCst) {
+            crate::stop::kill_tracked();
+        }
     }
     fn level(&self) -> u8 {
         self.0.load(Ordering::SeqCst)
@@ -158,7 +166,8 @@ fn pick(p: &mut Plan) -> Pick {
         if let Some(d) = red {
             let d = d.clone();
             let what = p.ticket(&d).map(|x| x.title.clone()).unwrap_or_default();
-            p.fail_card(&t.id, &format!("Waiting on {d} {what}, which needs you."), &d);
+            let why = crate::templates::message(None, "build_waiting", &[("id", &d), ("title", &what)]);
+            p.fail_card(&t.id, &why, &d);
             continue;
         }
         if deps.iter().all(|d| p.card(d).status == Status::Done) {
@@ -283,7 +292,7 @@ pub fn build(
                         plan_id,
                         r,
                         &id,
-                        &format!("The work passed its check but could not be committed: {e:#}"),
+                        &crate::templates::message(None, "build_commit_failed", &[("why", &format!("{e:#}"))]),
                     )?,
                 }
             }
@@ -350,15 +359,15 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
                 p.ensure_final();
                 p.build_note = if changed.is_empty() {
                     if o.note.trim().is_empty() {
-                        "Comments read; no card needed to change.".to_string()
+                        crate::templates::message(None, "build_comments_none", &[])
                     } else {
                         o.note.trim().to_string()
                     }
                 } else {
-                    format!("Comments read; changed {}. {}", changed.join(", "), o.note.trim())
+                    crate::templates::message(None, "build_comments_changed", &[("ids", &changed.join(", ")), ("note", o.note.trim())])
                 };
             }
-            Err(e) => p.build_note = format!("Comments could not be read yet ({e:#}); they stay queued."),
+            Err(e) => p.build_note = crate::templates::message(None, "build_comments_error", &[("why", &format!("{e:#}"))]),
         }
     })
 }
@@ -367,14 +376,17 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
 
 /// The words of a card's run: what to build, and how a tester looks at it.
 pub fn card_request(t: &Ticket) -> String {
-    let mut s = format!("Build this card of the plan: {}", t.title.trim());
-    if !t.spec.trim().is_empty() {
-        s.push_str(&format!("\n\n{}", t.spec.trim()));
-    }
-    if !t.acceptance.trim().is_empty() {
-        s.push_str(&format!("\n\nIt is done when: {}", t.acceptance.trim()));
-    }
-    s
+    crate::templates::text(
+        None,
+        "build-card",
+        &[
+            ("title", t.title.trim()),
+            ("spec", t.spec.trim()),
+            ("acceptance", t.acceptance.trim()),
+        ],
+    )
+    .trim()
+    .to_string()
 }
 
 pub struct RealRunner {
@@ -468,7 +480,7 @@ impl Runner for RealRunner {
                     crate::runstate::RunState::clear(&self.ws);
                     let what = match cmd {
                         Some(c) => format!("The check passed: {c}"),
-                        None => "No project check; the agent said it was done.".to_string(),
+                        None => crate::templates::message(None, "build_no_check", &[]),
                     };
                     return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
                 }
@@ -568,6 +580,8 @@ pub fn make_runner(ws: &Workspace) -> Result<Box<dyn Runner>> {
 
 // ---- a runner for tests -----------------------------------------------------------------
 
+pub type RunHook = Box<dyn FnMut(&Ticket) + Send>;
+
 /// Green for every card unless it is told otherwise; records what it was asked to do.
 #[derive(Default)]
 pub struct ScriptRunner {
@@ -584,7 +598,7 @@ pub struct ScriptRunner {
     /// What happened, in order: `run T01`, `commit T01`, `discard`, `split T02`, `roll-in`.
     pub log: Vec<String>,
     /// Called at the start of every run (a test's hook to act while a card runs).
-    pub on_run: Option<Box<dyn FnMut(&Ticket) + Send>>,
+    pub on_run: Option<RunHook>,
     n: u32,
     current: String,
 }
@@ -742,14 +756,16 @@ mod tests {
     #[test]
     fn stop_after_this_card_finishes_it_and_resume_continues_from_the_first_not_green() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
-        let ctl = Ctl::new();
+        let ctl = Ctl::quiet();
         let c2 = ctl.clone();
-        let mut r = ScriptRunner::default();
-        r.on_run = Some(Box::new(move |t| {
-            if t.id == "T02" {
-                c2.stop_after_card();
-            }
-        }));
+        let mut r = ScriptRunner {
+            on_run: Some(Box::new(move |t| {
+                if t.id == "T02" {
+                    c2.stop_after_card();
+                }
+            })),
+            ..ScriptRunner::default()
+        };
         assert_eq!(build(&ws, &id, &mut r, &ctl, 300).unwrap(), End::Stopped);
         assert_eq!(runs(&r), ["T01", "T02"]);
         assert_eq!(status(&ws, &id, "T02"), Status::Done);
@@ -763,14 +779,16 @@ mod tests {
     #[test]
     fn stop_now_discards_the_card_and_it_goes_back_to_waiting() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
-        let ctl = Ctl::new();
+        let ctl = Ctl::quiet();
         let c2 = ctl.clone();
-        let mut r = ScriptRunner::default();
-        r.on_run = Some(Box::new(move |t| {
-            if t.id == "T02" {
-                c2.stop_now();
-            }
-        }));
+        let mut r = ScriptRunner {
+            on_run: Some(Box::new(move |t| {
+                if t.id == "T02" {
+                    c2.stop_now();
+                }
+            })),
+            ..ScriptRunner::default()
+        };
         assert_eq!(build(&ws, &id, &mut r, &ctl, 300).unwrap(), End::Stopped);
         assert_eq!(status(&ws, &id, "T01"), Status::Done);
         assert_eq!(status(&ws, &id, "T02"), Status::NotStarted);

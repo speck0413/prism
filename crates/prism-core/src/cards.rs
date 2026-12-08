@@ -481,10 +481,9 @@ impl Plan {
         if acc.is_empty() {
             return;
         }
-        let spec = format!(
-            "Run the finished app and try each of these checks as a tester would. Fix whatever fails, and change nothing else:\n{}",
-            acc.join("\n")
-        );
+        let spec = crate::templates::text(None, "build-final", &[("checks", &acc.join("\n"))])
+            .trim()
+            .to_string();
         if self.started(FINAL_ID) {
             return;
         }
@@ -493,7 +492,7 @@ impl Plan {
             None => self.tickets.push(Ticket {
                 id: FINAL_ID.into(),
                 title: "The whole app passes its acceptance test".into(),
-                acceptance: "Every acceptance line of the plan holds in the finished app.".into(),
+                acceptance: crate::templates::message(None, "build_final_acceptance", &[]),
                 spec,
                 ..Ticket::default()
             }),

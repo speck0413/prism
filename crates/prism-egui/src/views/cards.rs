@@ -3,8 +3,8 @@
 //! expand; done cards can be archived; cards not started can be dragged by their grip; every
 //! card has a right-click menu (and a "…") with the actions its state allows.
 //!
-//! Prism has no build run for these tickets yet. Stop, Show evidence and the reading of comments
-//! at a break need one: they show, disabled, with the reason in plain words.
+//! The Build button runs the cards one at a time (`prism_core::build`); the list follows the
+//! build as its cards turn yellow, green or red.
 
 use crate::app::{Bus, Msg};
 use crate::icons::{self, Icon};
@@ -69,6 +69,9 @@ pub struct CardsState {
     rects: Vec<Slot>,
     /// A plain sentence about what the last action did.
     pub(crate) notice: Option<String>,
+    /// The build that is running, if one is.
+    pub(crate) build: Option<std::sync::Arc<prism_core::build::Ctl>>,
+    last_sync: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,12 @@ enum Act {
     DragTo(String, u32, Option<String>),
     ToggleCard(String),
     ToggleArea(u32, bool),
+    /// A red card tried again.
+    Retry(String),
+    /// A red card put back to waiting.
+    StopCard(String),
+    /// Stop the run that is going now.
+    StopNow,
 }
 
 fn grey(t: &Tokens) -> StatusColors {
@@ -115,8 +124,6 @@ fn icon_of(s: Status) -> Icon {
     }
 }
 
-/// The reason Show evidence, Stop and the rolling in of comments are off.
-const NO_RUN: &str = "Nothing has built this card yet, so there is no result to show.";
 const NO_STOP: &str = "Nothing is running on this card.";
 
 impl App {
@@ -161,6 +168,9 @@ impl App {
                     }
                 }
             }
+            if !self.plan.cards.conversation {
+                self.build_controls(ui, t);
+            }
             if let Some(n) = &self.plan.cards.notice {
                 ui.label(
                     RichText::new(n)
@@ -169,7 +179,11 @@ impl App {
                 );
             }
         });
+        if let Some(n) = self.plan.plan.as_ref().map(|p| p.build_note.clone()).filter(|n| !n.is_empty()) {
+            help(ui, &n);
+        }
         ui.add_space(4.0);
+        self.build_sync(ui.ctx());
         self.cards_dialog(ui.ctx());
         let Some(p) = self.plan.plan.clone() else {
             return;
@@ -430,18 +444,130 @@ impl App {
         if r.clicked() && !grip.dragged() {
             acts.push(Act::ToggleCard(id.to_string()));
         }
-        if open {
+        if open || status == Status::NeedsAttention {
             card_details(ui, t, p, id);
         }
-        let mut menu = |ui: &mut Ui| card_menu(ui, p, id, area, acts);
+        let building = self.plan.cards.build.is_some();
+        let mut menu = |ui: &mut Ui| card_menu(ui, p, id, area, building, acts);
         egui::Popup::context_menu(&r).show(&mut menu);
         egui::Popup::menu(&more).show(&mut menu);
         out
     }
 
+    /// The build and the window both change the plan file: while a build runs, take what is on
+    /// disk before changing it.
+    fn take_disk_plan(&mut self) {
+        if self.plan.cards.build.is_none() {
+            return;
+        }
+        if let (Some(ws), Some(id)) = (self.ws().cloned(), self.plan.plan.as_ref().map(|p| p.id.clone())) {
+            if let Some(p) = prism_core::plan::Plan::load(&ws, &id) {
+                self.plan.plan = Some(p);
+            }
+        }
+    }
+
+    /// Keep the list in step with the build: reload the plan a few times a second while it runs,
+    /// and take a card left "running" by a Prism that was closed back to waiting.
+    fn build_sync(&mut self, ctx: &egui::Context) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let _g = prism_core::build::lock();
+        if self.plan.cards.build.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            let due = self.plan.cards.last_sync.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(150));
+            if due {
+                self.plan.cards.last_sync = Some(std::time::Instant::now());
+                self.take_disk_plan();
+            }
+        } else if let Some(p) = self.plan.plan.as_mut() {
+            if p.recover() {
+                let _ = p.save(&ws);
+            }
+        }
+    }
+
+    fn build_controls(&mut self, ui: &mut Ui, t: &Tokens) {
+        let Some(p) = self.plan.plan.as_ref() else { return };
+        let order = p.build_order();
+        let done = order.iter().filter(|x| p.card(&x.id).status == Status::Done).count();
+        let any_red = order.iter().any(|x| p.card(&x.id).status == Status::NeedsAttention);
+        let can = order.iter().any(|x| p.card(&x.id).status != Status::Done);
+        let started = done > 0 || any_red;
+        let n = order.len();
+        match self.plan.cards.build.clone() {
+            Some(ctl) => {
+                ui.label(
+                    RichText::new(format!("Building: {done} of {n} cards done"))
+                        .text_style(theme::dense())
+                        .color(t.running.fg),
+                );
+                if ctl.stopping() {
+                    help(ui, "Stopping...");
+                } else {
+                    if button_compact(ui, "Stop after this card", true).clicked() {
+                        ctl.stop_after_card();
+                    }
+                    if button_compact(ui, "Stop now", true).clicked() {
+                        ctl.stop_now();
+                    }
+                }
+            }
+            None => {
+                let label = if started { "Resume build" } else { "Build" };
+                if primary_button_enabled(ui, label, can && n > 0).clicked() {
+                    self.build_start();
+                }
+                if !can && n > 0 {
+                    help(ui, "Every card is done.");
+                }
+            }
+        }
+    }
+
+    /// Run the cards on a worker thread.
+    pub(crate) fn build_start(&mut self) {
+        if self.plan.cards.build.is_some() {
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        let Some(id) = self.plan.plan.as_ref().map(|p| p.id.clone()) else { return };
+        let ctl = prism_core::build::Ctl::new();
+        self.plan.cards.build = Some(ctl.clone());
+        self.plan.cards.notice = None;
+        let bus: Bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> anyhow::Result<prism_core::build::End> {
+                let over = prism_core::setup::Setup::load(&ws).map_or(300, |s| s.config.build.split_over);
+                let mut runner = prism_core::build::make_runner(&ws)?;
+                prism_core::build::build(&ws, &id, &mut *runner, &ctl, over)
+            })();
+            bus.send(Msg::Plan(0, PlanMsg::BuildEnded(r.map_err(|e| format!("{e:#}")))));
+        });
+    }
+
+    pub(crate) fn on_build_ended(&mut self, r: Result<prism_core::build::End, String>) {
+        use prism_core::build::End;
+        self.plan.cards.build = None;
+        self.plan.cards.notice = Some(match r {
+            Ok(End::Finished) => "The build is finished: every card is done.".to_string(),
+            Ok(End::Stopped) => "The build is stopped. Resume build carries on from the first card that is not done.".to_string(),
+            Ok(End::NeedsYou) => "Some cards need you; the rest are built. Retry, reopen or hold the red ones, then resume.".to_string(),
+            Err(e) => format!("The build could not run: {e}"),
+        });
+        if let (Some(ws), Some(id)) = (self.ws().cloned(), self.plan.plan.as_ref().map(|p| p.id.clone())) {
+            let _g = prism_core::build::lock();
+            if let Some(p) = prism_core::plan::Plan::load(&ws, &id) {
+                self.plan.plan = Some(p);
+            }
+        }
+    }
+
     fn card_act(&mut self, a: Act) {
         let Some(ws) = self.ws().cloned() else { return };
+        let _g = prism_core::build::lock();
+        self.take_disk_plan();
         let mut changed = true;
+        let mut start = false;
         let mut say: Option<String> = None;
         if let Act::Dialog(d) = a {
             // The agent's own turn starts at once for Split.
@@ -498,11 +624,30 @@ impl App {
                     changed = false;
                     self.plan.cards.area_open.insert(n, on);
                 }
+                Act::Retry(id) => {
+                    p.stop_card(&id);
+                    start = true;
+                    say = Some(format!("{id} will be tried again."));
+                }
+                Act::StopCard(id) => {
+                    p.stop_card(&id);
+                    say = Some(format!("{id} is back to waiting."));
+                }
+                Act::StopNow => {
+                    changed = false;
+                    if let Some(c) = &self.plan.cards.build {
+                        c.stop_now();
+                    }
+                }
             }
         }
         if changed {
             self.plan.cards.notice = say;
             self.card_save(&ws);
+        }
+        drop(_g);
+        if start {
+            self.build_start();
         }
     }
 
@@ -719,6 +864,8 @@ impl App {
     /// The dialog's Save, Leave comment, Reopen, Add or Split button.
     fn card_apply(&mut self) {
         let Some(ws) = self.ws().cloned() else { return };
+        let _g = prism_core::build::lock();
+        self.take_disk_plan();
         let Some(dlg) = self.plan.cards.dlg.take() else { return };
         let Some(p) = self.plan.plan.as_mut() else { return };
         let mut say = None;
@@ -826,6 +973,13 @@ fn card_details(ui: &mut Ui, t: &Tokens, p: &prism_core::plan::Plan, id: &str) {
         }
         let c = p.card(id);
         line(ui, "What was wrong", &c.fix_of);
+        if c.status == Status::NeedsAttention {
+            ui.add(egui::Label::new(RichText::new(format!("Needs you: {}", c.reason)).text_style(theme::dense()).color(t.needs_you.fg)).wrap());
+        }
+        if c.status == Status::Done {
+            line(ui, "Evidence", &c.evidence);
+            line(ui, "Commit", &c.commit);
+        }
         for cm in p.comments.iter().filter(|c| c.target == id) {
             line(ui, if cm.rolled_in { "Comment (read)" } else { "Comment (waiting)" }, &cm.text);
         }
@@ -841,7 +995,7 @@ fn item(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, reason: &str) -> bo
     enabled && r.clicked()
 }
 
-fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, acts: &mut Vec<Act>) {
+fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, building: bool, acts: &mut Vec<Act>) {
     let Some(tk) = p.ticket(id) else { return };
     let c = p.card(id);
     let s = c.status;
@@ -860,7 +1014,10 @@ fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, acts:
         item(ui, Icon::Edit, "Edit", false, "This card has started. Use Comment to change it.");
     }
     if s == Status::Done {
-        item(ui, Icon::Search, "Show evidence", false, NO_RUN);
+        if item(ui, Icon::Search, "Show evidence", true, "") {
+            acts.push(Act::ToggleCard(id.to_string()));
+            ui.close();
+        }
         if item(ui, Icon::Retry, "Reopen", true, "") {
             acts.push(Act::Dialog(Dlg::Reopen { id: id.to_string(), text: String::new() }));
             ui.close();
@@ -870,8 +1027,27 @@ fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, acts:
             ui.close();
         }
     }
-    if s == Status::InProgress {
-        item(ui, Icon::Stop, "Stop", false, NO_STOP);
+    if s == Status::InProgress && item(ui, Icon::Stop, "Stop", building, NO_STOP) {
+        acts.push(Act::StopNow);
+        ui.close();
+    }
+    if s == Status::NeedsAttention {
+        if item(ui, Icon::Retry, "Retry", true, "") {
+            acts.push(Act::Retry(id.to_string()));
+            ui.close();
+        }
+        if item(ui, Icon::Edit, "Reopen with a note", true, "") {
+            acts.push(Act::Dialog(Dlg::Reopen { id: id.to_string(), text: String::new() }));
+            ui.close();
+        }
+        if item(ui, Icon::Hourglass, "Hold", true, "") {
+            acts.push(Act::Hold(id.to_string(), true));
+            ui.close();
+        }
+        if item(ui, Icon::Stop, "Stop", true, "") {
+            acts.push(Act::StopCard(id.to_string()));
+            ui.close();
+        }
     }
     if not_started {
         if item(ui, Icon::PlayArrow, "Do next", p.next_card != id && !c.dropped, "This card is already next.") {

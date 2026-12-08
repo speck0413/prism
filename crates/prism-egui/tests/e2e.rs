@@ -1708,9 +1708,6 @@ fn a_done_card_shows_evidence_disabled_reopens_and_archives() {
     click_secondary(&mut h, "Card T01 Tags");
     assert!(has(&h, "Show evidence") && has(&h, "Reopen") && has(&h, "Archive"));
     assert!(!has(&h, "Edit") || h.query_by_label_contains("has started").is_some());
-    assert!(h
-        .query_by_label_contains("Nothing has built this card yet")
-        .is_some());
     click(&mut h, "Reopen");
     type_into(&mut h, "What is wrong", "tags have no colour");
     click(&mut h, "Reopen as a fix");
@@ -1727,25 +1724,24 @@ fn a_done_card_shows_evidence_disabled_reopens_and_archives() {
 }
 
 #[test]
-fn a_card_in_progress_offers_stop_disabled_and_no_edit() {
+fn a_card_in_progress_offers_stop_and_no_edit() {
     let env = Env::new();
+    let fake = FakeBuild::new(1500);
+    fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut h = finished_plan(&env);
     wait_until(&mut h, "idle", |h| !h.state().plan_busy());
-    // Prism has no run for these tickets: put a card in progress as a run would.
-    let mut p = plan_of(&env);
-    p.cards.entry("T01".into()).or_default().status = prism_core::cards::Status::InProgress;
-    p.save(&env.ws()).unwrap();
-    click(&mut h, "Save and leave");
-    wait_until(&mut h, "earlier", |h| has(h, "Resume a notes app"));
-    click(&mut h, "Resume a notes app");
-    wait_until(&mut h, "cards", |h| has(h, "Card T01 Tags"));
+    click(&mut h, "Build");
+    wait_until(&mut h, "running", |h| has(h, "In progress"));
     assert!(!has(&h, "Drag T01"), "a started card has no grip");
-    assert!(has(&h, "Drag T02"));
+    assert!(has(&h, "Drag T02"), "a card not started can still be dragged during a build");
     click_secondary(&mut h, "Card T01 Tags");
     assert!(has(&h, "Stop"));
-    assert!(h.query_by_label_contains("Nothing is running").is_some());
     assert!(!has(&h, "Do next") && !has(&h, "Hold"));
     assert!(h.query_by_label_contains("has started").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click(&mut h, "Stop now");
+    wait_until(&mut h, "stopped", |h| h.query_by_label_contains("The build is stopped").is_some());
 }
 
 #[test]
@@ -1813,4 +1809,94 @@ fn dragging_the_grip_moves_a_card_not_started() {
     click_secondary(&mut h, "Card T02 Sidebar");
     click(&mut h, "Mark done (I did it myself)");
     wait_until(&mut h, "done", |h| !has(h, "Drag T02"));
+}
+
+// ---- Build the plan -------------------------------------------------------------------------
+
+/// Gives the window a runner that runs no model: every card is green after a short pause, except
+/// T02 (red) until `heal` is set. Takes the factory away again when dropped.
+struct FakeBuild {
+    heal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeBuild {
+    fn new(delay_ms: u64) -> Self {
+        use prism_core::build::{ScriptRunner, Verdict};
+        let heal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h2 = heal.clone();
+        prism_core::build::set_runner_factory(Some(std::sync::Arc::new(move |_ws| {
+            let mut r = ScriptRunner::default();
+            r.delay_ms = delay_ms;
+            if !h2.load(std::sync::atomic::Ordering::SeqCst) {
+                r.verdicts.insert("T02".into(), vec![Verdict::Red("The check still fails: the sidebar does not open.".into())]);
+            }
+            Ok(Box::new(r))
+        })));
+        Self { heal }
+    }
+}
+
+impl Drop for FakeBuild {
+    fn drop(&mut self) {
+        prism_core::build::set_runner_factory(None);
+    }
+}
+
+#[test]
+fn build_runs_the_cards_in_order_red_card_gives_its_reason_and_retry_finishes() {
+    use prism_core::cards::Status;
+    let env = Env::new();
+    let fake = FakeBuild::new(400);
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    assert!(has(&h, "Build"));
+    click(&mut h, "Build");
+    // Gray, then yellow ("In progress") while a card runs.
+    wait_until(&mut h, "running", |h| has(h, "In progress") && has(h, "Stop now"));
+    shot(&mut h, "75-build-running");
+    // The red card says why, in plain words, and offers its actions.
+    wait_until(&mut h, "red", |h| h.query_by_label_contains("sidebar does not open").is_some() && has(h, "Resume build"));
+    shot(&mut h, "76-build-red");
+    let p = plan_of(&env);
+    assert_eq!(p.card("T01").status, Status::Done);
+    assert_eq!(p.card("T02").status, Status::NeedsAttention);
+    assert_eq!(p.card("T03").status, Status::Done, "cards that do not wait on T02 still run");
+    assert_eq!(p.card("FINAL").status, Status::NeedsAttention);
+    assert!(!p.card("T01").commit.is_empty());
+    click_secondary(&mut h, "Card T02 Sidebar");
+    assert!(has(&h, "Retry") && has(&h, "Reopen with a note") && has(&h, "Hold") && has(&h, "Stop"));
+    fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
+    click(&mut h, "Retry");
+    wait_until(&mut h, "all done", |_h| {
+        let p = plan_of(&env);
+        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+    });
+    wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
+    shot(&mut h, "77-build-done");
+    // Show evidence on a finished card (its area closed itself when all of it was done).
+    click(&mut h, "Area Tags");
+    click_secondary(&mut h, "Card T01 Tags");
+    click(&mut h, "Show evidence");
+    assert!(h.query_by_label_contains("Commit: c0").is_some());
+}
+
+#[test]
+fn stop_now_sends_the_card_back_to_gray_and_resume_continues() {
+    use prism_core::cards::Status;
+    let env = Env::new();
+    let fake = FakeBuild::new(600);
+    fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    click(&mut h, "Build");
+    wait_until(&mut h, "running", |h| has(h, "Stop now"));
+    click(&mut h, "Stop now");
+    wait_until(&mut h, "stopped", |h| has(h, "Resume build") || has(h, "Build"));
+    wait_until(&mut h, "notice", |h| h.query_by_label_contains("The build is stopped").is_some());
+    let p = plan_of(&env);
+    assert!(p.cards.values().all(|c| c.status != Status::InProgress));
+    assert_eq!(p.card("T01").status, Status::NotStarted);
+    click(&mut h, "Build");
+    wait_until(&mut h, "finished", |h| h.query_by_label_contains("The build is finished").is_some());
+    assert_eq!(plan_of(&env).card("T01").status, Status::Done);
 }

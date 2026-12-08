@@ -55,6 +55,7 @@ pub struct PlanState {
 pub(crate) enum PlanMsg {
     Card(Result<(prism_core::cards::Proposal, f64), String>),
     Partial(String),
+    BuildEnded(Result<prism_core::build::End, String>),
     Done(Result<Box<Plan>, String>),
 }
 
@@ -80,11 +81,15 @@ impl App {
             }
             return;
         }
+        if let PlanMsg::BuildEnded(r) = m {
+            self.on_build_ended(r);
+            return;
+        }
         if gen != self.plan.gen {
             return;
         }
         match m {
-            PlanMsg::Card(_) => {}
+            PlanMsg::Card(_) | PlanMsg::BuildEnded(_) => {}
             PlanMsg::Partial(s) => self.plan.partial.push_str(&s),
             PlanMsg::Done(r) => {
                 self.plan.busy_since = None;
