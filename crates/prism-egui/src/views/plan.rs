@@ -168,6 +168,7 @@ impl App {
         }
         self.plan.pending = Some((typed, Instant::now()));
         self.plan.manual_for = None;
+        self.plan.focus_item = None;
     }
 
     /// The Undo time has passed: send what was typed.
@@ -912,6 +913,7 @@ impl App {
                     }
                 }
             }
+            self.plan.sugg = 0;
             self.plan.caret_end = true;
             self.plan.focus = true;
         }
