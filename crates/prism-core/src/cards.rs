@@ -67,6 +67,10 @@ pub struct Card {
     /// A piece of a card that was too big: not split again.
     #[serde(default)]
     pub piece: bool,
+    /// What lies behind the plain line: the agent's own words for a red card, the check and the
+    /// change for a green one. Shown only when asked for.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// A thought left on a card (`T03`) or an area (`area:2`).
@@ -128,6 +132,10 @@ pub const SPLIT_OVER: u64 = 300;
 pub const FINAL_ID: &str = "FINAL";
 /// The area the last card shows in (after every other).
 pub const FINAL_AREA: u32 = 9999;
+/// The id of the first card of a build: it sets up the tests.
+pub const TESTS_ID: &str = "T00";
+/// The area the first card shows in (before every other).
+pub const TESTS_AREA: u32 = 9998;
 
 impl Plan {
     pub fn card(&self, id: &str) -> Card {
@@ -157,6 +165,9 @@ impl Plan {
         if n == FINAL_AREA {
             return "Final check".to_string();
         }
+        if n == TESTS_AREA {
+            return "Test setup".to_string();
+        }
         self.lines
             .values()
             .find(|l| l.area == n && !l.area_name.is_empty())
@@ -182,7 +193,7 @@ impl Plan {
                 }),
             }
         }
-        out.sort_by_key(|a| (a.n == 0, a.n));
+        out.sort_by_key(|a| (a.n == 0, a.n != TESTS_AREA, a.n));
         out
     }
 
@@ -400,6 +411,7 @@ impl Plan {
         c.archived = false;
         c.fix_of = wrong;
         c.reason.clear();
+        c.detail.clear();
         c.waiting_on.clear();
         self.release_waiting(id);
         true
@@ -414,6 +426,7 @@ impl Plan {
         let c = self.card_mut(id);
         c.status = Status::NotStarted;
         c.reason.clear();
+        c.detail.clear();
         c.waiting_on.clear();
         self.release_waiting(id);
         true
@@ -437,6 +450,12 @@ impl Plan {
         c.status = Status::NeedsAttention;
         c.reason = reason.to_string();
         c.waiting_on = waiting_on.to_string();
+    }
+
+    /// A red card's reason in Prism's words, with the agent's own behind it.
+    pub fn fail_card_because(&mut self, id: &str, reason: &str, detail: &str) {
+        self.fail_card(id, reason, "");
+        self.card_mut(id).detail = detail.to_string();
     }
 
     /// A build that stopped (or the app closed) leaves no card running.
@@ -498,6 +517,27 @@ impl Plan {
             }),
         }
         self.card_mut(FINAL_ID).area = Some(FINAL_AREA);
+    }
+
+    /// The first card: the tests are set up before anything is built. Made once, at the front,
+    /// when the plan has acceptance lines to turn into tests.
+    pub fn ensure_tests_card(&mut self) {
+        if self.tickets.iter().any(|t| t.id == TESTS_ID)
+            || self.build_tickets().iter().all(|t| t.acceptance.trim().is_empty())
+        {
+            return;
+        }
+        self.tickets.insert(
+            0,
+            Ticket {
+                id: TESTS_ID.into(),
+                title: "Set up the tests".into(),
+                acceptance: crate::templates::message(None, "build_tests_acceptance", &[]),
+                spec: crate::templates::text(None, "build-tests", &[]).trim().to_string(),
+                ..Ticket::default()
+            },
+        );
+        self.card_mut(TESTS_ID).area = Some(TESTS_AREA);
     }
 
     /// Hide a done card (or bring it back).
@@ -591,7 +631,7 @@ impl Plan {
             .iter()
             .filter(|t| {
                 let c = self.card(&t.id);
-                !c.held && !c.dropped && t.id != FINAL_ID
+                !c.held && !c.dropped && t.id != FINAL_ID && t.id != TESTS_ID
             })
             .cloned()
             .collect()
@@ -701,6 +741,21 @@ mod tests {
             });
         }
         p
+    }
+
+    #[test]
+    fn the_test_setup_card_is_made_once_at_the_front_when_there_is_something_to_test() {
+        let mut p = Plan::new("x");
+        p.ensure_tests_card();
+        assert!(p.tickets.is_empty(), "no acceptance lines, no tests to set up");
+        p.tickets = vec![Ticket { id: "T01".into(), title: "a".into(), acceptance: "it works".into(), ..Ticket::default() }];
+        p.ensure_tests_card();
+        p.ensure_tests_card();
+        assert_eq!(p.tickets.iter().filter(|t| t.id == TESTS_ID).count(), 1);
+        assert_eq!(p.tickets[0].id, TESTS_ID);
+        assert!(p.tickets[0].spec.contains("prism-check.sh") && p.tickets[0].spec.contains("PRISM_TESTS"));
+        assert_eq!(p.build_order()[0].id, TESTS_ID);
+        assert_eq!(p.areas_with_cards(false)[0].name, "Test setup");
     }
 
     #[test]

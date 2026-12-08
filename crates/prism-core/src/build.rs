@@ -7,7 +7,7 @@
 //! What a card run does (the model, the check, the git commands) sits behind `Runner`; the
 //! `ScriptRunner` of this file stands in for it in tests.
 
-use crate::cards::{Aside, Status, FINAL_ID};
+use crate::cards::{Aside, Status, FINAL_ID, TESTS_ID};
 use crate::plan::{Plan, Ticket};
 use crate::workspace::Workspace;
 use anyhow::{anyhow, bail, Context, Result};
@@ -65,6 +65,8 @@ pub enum Verdict {
     Green(String),
     /// Still failing after the route; why, in plain words.
     Red(String),
+    /// Red, with Prism's plain line and, behind it, the agent's or the check's own words.
+    RedBecause { why: String, detail: String },
 }
 
 /// A commit of a green card.
@@ -155,11 +157,15 @@ fn pick(p: &mut Plan) -> Pick {
             continue;
         }
         // The last card needs every other card.
-        let deps: Vec<String> = if t.id == FINAL_ID {
+        let mut deps: Vec<String> = if t.id == FINAL_ID {
             ids.iter().filter(|i| *i != FINAL_ID).cloned().collect()
         } else {
             t.depends.iter().filter(|d| ids.contains(d)).cloned().collect()
         };
+        // Nothing is built before the tests are set up.
+        if t.id != TESTS_ID && ids.iter().any(|i| i == TESTS_ID) && !deps.iter().any(|d| d == TESTS_ID) {
+            deps.insert(0, TESTS_ID.to_string());
+        }
         let red = deps
             .iter()
             .find(|d| p.card(d).status == Status::NeedsAttention);
@@ -211,6 +217,7 @@ pub fn build(
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
         p.recover();
+        p.ensure_tests_card();
         p.ensure_final();
         if p.build_branch.is_empty() {
             p.build_branch = branch_name(&p);
@@ -234,6 +241,7 @@ pub fn build(
             roll_in(ws, plan_id, r)?;
         }
         let next = edit(ws, plan_id, |p| {
+            p.ensure_tests_card();
             p.ensure_final();
             match pick(p) {
                 Pick::Card(t) => {
@@ -267,8 +275,16 @@ pub fn build(
             return Ok(End::Stopped);
         }
         match verdict {
-            Err(e) => finish_red(ws, plan_id, r, &id, &format!("{e:#}"))?,
-            Ok(Verdict::Red(why)) => finish_red(ws, plan_id, r, &id, &why)?,
+            Err(e) => finish_red(
+                ws,
+                plan_id,
+                r,
+                &id,
+                &crate::templates::message(None, "build_red_stopped", &[]),
+                &format!("{e:#}"),
+            )?,
+            Ok(Verdict::Red(why)) => finish_red(ws, plan_id, r, &id, &why, "")?,
+            Ok(Verdict::RedBecause { why, detail }) => finish_red(ws, plan_id, r, &id, &why, &detail)?,
             Ok(Verdict::Green(evidence)) => {
                 let lines = r.changed_lines().unwrap_or(0);
                 let piece = Plan::load(ws, plan_id).is_some_and(|p| p.card(&id).piece);
@@ -283,7 +299,8 @@ pub fn build(
                             let k = p.cards.entry(id.clone()).or_default();
                             k.status = Status::Done;
                             k.commit = c.hash.clone();
-                            k.evidence = format!("{evidence}\n{}", c.stat);
+                            k.evidence = evidence.clone();
+                            k.detail = c.stat.clone();
                             k.reason.clear();
                         })?;
                     }
@@ -292,7 +309,8 @@ pub fn build(
                         plan_id,
                         r,
                         &id,
-                        &crate::templates::message(None, "build_commit_failed", &[("why", &format!("{e:#}"))]),
+                        &crate::templates::message(None, "build_commit_failed", &[]),
+                        &format!("{e:#}"),
                     )?,
                 }
             }
@@ -300,9 +318,16 @@ pub fn build(
     }
 }
 
-fn finish_red(ws: &Workspace, plan_id: &str, r: &mut dyn Runner, id: &str, why: &str) -> Result<()> {
+fn finish_red(
+    ws: &Workspace,
+    plan_id: &str,
+    r: &mut dyn Runner,
+    id: &str,
+    why: &str,
+    detail: &str,
+) -> Result<()> {
     let _ = r.discard();
-    edit(ws, plan_id, |p| p.fail_card(id, why, ""))
+    edit(ws, plan_id, |p| p.fail_card_because(id, why, detail))
 }
 
 /// The card's change is too big: have it cut into pieces and throw this try away. `Some`: it
@@ -383,6 +408,8 @@ pub fn card_request(t: &Ticket) -> String {
             ("title", t.title.trim()),
             ("spec", t.spec.trim()),
             ("acceptance", t.acceptance.trim()),
+            // The line that asks for a test is for the cards that build something.
+            ("card", if t.id == FINAL_ID || t.id == TESTS_ID { "" } else { t.id.as_str() }),
         ],
     )
     .trim()
@@ -461,9 +488,17 @@ impl Runner for RealRunner {
     }
 
     fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict> {
-        use crate::run::{self, Choice, Opts, Outcome};
+        use crate::run::{self, Choice, Opts, Outcome, Tests};
+        // The first card sets the check up, so what the project says now is read afresh.
+        self.setup = crate::setup::Setup::load(&self.ws)?;
+        let tests = match card.id.as_str() {
+            TESTS_ID => Tests::Setup,
+            FINAL_ID => Tests::Final,
+            _ => Tests::Card,
+        };
         let mut opts = Opts {
             request: card_request(card),
+            tests,
             ..Opts::default()
         };
         let mut log = |_: &str| {};
@@ -472,33 +507,48 @@ impl Runner for RealRunner {
             if ctl.level() >= 2 {
                 return Ok(Verdict::Red("Stopped.".into()));
             }
+            let say = |k: &str| crate::templates::message(None, k, &[]);
             match out {
                 Outcome::Done => {
-                    let cmd = run::gate_command(&self.ws.root, &self.setup.config);
                     let spent = crate::runstate::RunState::load(&self.ws, 0, "run")
                         .map_or(0.0, |s| s.spent_usd);
                     crate::runstate::RunState::clear(&self.ws);
-                    let what = match cmd {
-                        Some(c) => format!("The check passed: {c}"),
-                        None => crate::templates::message(None, "build_no_check", &[]),
+                    let ran = run::read_report(&self.ws).map_or(0, |r| r.ran);
+                    let what = match ran {
+                        0 => crate::templates::message(None, "build_no_check", &[]),
+                        1 => say("build_green_one_test"),
+                        n => crate::templates::message(None, "build_green_tests", &[("n", &n.to_string())]),
                     };
                     return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
                 }
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
-                Outcome::NeedsYou { why } => return Ok(Verdict::Red(why)),
+                Outcome::NoTests { why } => return Ok(Verdict::Red(why)),
+                Outcome::NeedsYou { why } => {
+                    return Ok(Verdict::RedBecause {
+                        why: say("build_red_stopped"),
+                        detail: why,
+                    })
+                }
                 Outcome::Choose(rec) => {
                     if rec.options.iter().any(|o| o.id == "size-up") {
                         opts = Opts {
                             choice: Some(Choice::SizeUp),
+                            tests,
                             ..Opts::default()
                         };
                     } else {
-                        return Ok(Verdict::Red(rec.why));
+                        return Ok(Verdict::RedBecause {
+                            why: say("build_red_check"),
+                            detail: format!("{}\n{}", rec.why, rec.tail).trim().to_string(),
+                        });
                     }
                 }
             }
         }
-        Ok(Verdict::Red("The check still fails.".into()))
+        Ok(Verdict::RedBecause {
+            why: crate::templates::message(None, "build_red_check", &[]),
+            detail: String::new(),
+        })
     }
 
     fn changed_lines(&mut self) -> Result<u64> {
@@ -680,7 +730,11 @@ mod tests {
     }
 
     fn runs(r: &ScriptRunner) -> Vec<&str> {
-        r.log.iter().filter(|l| l.starts_with("run ")).map(|l| &l[4..]).collect()
+        r.log
+            .iter()
+            .filter(|l| l.starts_with("run ") && **l != "run T00")
+            .map(|l| &l[4..])
+            .collect()
     }
 
     #[test]
@@ -690,14 +744,66 @@ mod tests {
         let end = build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         assert_eq!(end, End::Finished);
         assert_eq!(runs(&r), ["T01", "T02", "T03", "FINAL"]);
-        assert_eq!(r.log.iter().filter(|l| l.starts_with("commit")).count(), 4);
+        assert_eq!(r.log.iter().filter(|l| l.starts_with("commit")).count(), 5, "T00, three cards, FINAL");
+        assert_eq!(r.log.iter().find(|l| l.starts_with("run ")).unwrap(), "run T00", "the tests are set up first");
         assert!(r.log[0].starts_with("prepare prism/plan-a-notes-app"));
         let p = Plan::load(&ws, &id).unwrap();
         assert!(p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done));
-        assert_eq!(p.card("T02").commit, "c000002");
-        assert!(p.card("T01").evidence.contains("1 file changed"));
+        assert_eq!(p.card("T02").commit, "c000003", "T00 was the first commit");
+        assert!(p.card("T01").detail.contains("1 file changed"));
         // The final card is not in the ticket list the build reads.
         assert!(p.build_tickets().iter().all(|t| t.id != FINAL_ID));
+    }
+
+    #[test]
+    fn the_tests_are_set_up_before_any_card_and_every_card_waits_for_that() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
+        let mut r = ScriptRunner::default();
+        r.verdicts.insert(
+            "T00".into(),
+            vec![Verdict::Red("No tests ran, so Prism can't tell if this works.".into())],
+        );
+        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
+        assert_eq!(r.log.iter().filter(|l| l.starts_with("run ")).collect::<Vec<_>>(), ["run T00"]);
+        let p = Plan::load(&ws, &id).unwrap();
+        assert_eq!(p.card("T00").status, Status::NeedsAttention);
+        assert_eq!(p.ticket("T00").unwrap().title, "Set up the tests");
+        for c in ["T01", "T02", "FINAL"] {
+            assert_eq!(p.card(c).status, Status::NeedsAttention, "{c}");
+            assert!(p.card(c).reason.contains("Waiting on T00"), "{}", p.card(c).reason);
+        }
+        // The tests are not part of the acceptance list that becomes the tests.
+        assert!(p.build_tickets().iter().all(|t| t.id != "T00"));
+    }
+
+    #[test]
+    fn a_red_card_says_why_in_prisms_words_and_keeps_the_agents_own_behind_it() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut r = ScriptRunner::default();
+        r.verdicts.insert(
+            "T01".into(),
+            vec![Verdict::RedBecause {
+                why: "The agent stopped before this card was done. Show evidence has what it said.".into(),
+                detail: "The agent gave up: markdown-it can't be installed in /home/x/y.".into(),
+            }],
+        );
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!(!p.card("T01").reason.contains("gave up") && !p.card("T01").reason.contains('/'));
+        assert!(p.card("T01").detail.contains("gave up"));
+        // Retry clears both.
+        edit(&ws, &id, |p| p.stop_card("T01")).unwrap();
+        assert!(Plan::load(&ws, &id).unwrap().card("T01").detail.is_empty());
+    }
+
+    #[test]
+    fn a_green_card_shows_a_plain_line_and_the_change_only_as_details() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!(!p.card("T01").evidence.contains("file changed"));
+        assert!(p.card("T01").detail.contains("1 file changed"));
     }
 
     #[test]

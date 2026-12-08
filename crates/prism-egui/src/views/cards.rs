@@ -72,6 +72,16 @@ pub struct CardsState {
     /// The build that is running, if one is.
     pub(crate) build: Option<std::sync::Arc<prism_core::build::Ctl>>,
     last_sync: Option<std::time::Instant>,
+    /// The running card the list last scrolled to.
+    followed: Option<String>,
+    /// When the person last scrolled the list themselves.
+    scrolled: Option<std::time::Instant>,
+}
+
+/// Whether the list should scroll to the card that is running: when the card is a new one, and
+/// the person has not scrolled in the last few seconds.
+pub(crate) fn should_follow(running: &str, followed: Option<&str>, since_scroll: Option<std::time::Duration>) -> bool {
+    followed != Some(running) && since_scroll.is_none_or(|d| d >= std::time::Duration::from_secs(4))
 }
 
 #[derive(Clone)]
@@ -184,6 +194,9 @@ impl App {
         }
         ui.add_space(4.0);
         self.build_sync(ui.ctx());
+        if ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO) {
+            self.plan.cards.scrolled = Some(std::time::Instant::now());
+        }
         self.cards_dialog(ui.ctx());
         let Some(p) = self.plan.plan.clone() else {
             return;
@@ -440,6 +453,13 @@ impl App {
             move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
         });
         slots.push(Slot { card: id.to_string(), area, rect });
+        if status == Status::InProgress
+            && self.plan.cards.build.is_some()
+            && should_follow(id, self.plan.cards.followed.as_deref(), self.plan.cards.scrolled.map(|t| t.elapsed()))
+        {
+            ui.scroll_to_rect(rect.expand2(Vec2::new(0.0, 40.0)), Some(egui::Align::Center));
+            self.plan.cards.followed = Some(id.to_string());
+        }
         let open = self.plan.cards.open_card.contains(id);
         if r.clicked() && !grip.dragged() {
             acts.push(Act::ToggleCard(id.to_string()));
@@ -869,6 +889,7 @@ impl App {
         let Some(dlg) = self.plan.cards.dlg.take() else { return };
         let Some(p) = self.plan.plan.as_mut() else { return };
         let mut say = None;
+        let mut start = false;
         match dlg {
             Dlg::Edit { id, title, acceptance, spec } => match p.edit_card(&id, &title, &acceptance, &spec) {
                 Ok(()) => say = Some(format!("{id} changed.")),
@@ -879,8 +900,15 @@ impl App {
                 say = Some(format!("Comment on {label} is waiting for a natural break in the work."));
             }
             Dlg::Reopen { id, text } => {
+                // A red card carries on like Retry; a done one waits for the next build.
+                let was_red = p.card(&id).status == Status::NeedsAttention;
                 if p.reopen(&id, &text) {
-                    say = Some(format!("{id} is reopened as a fix."));
+                    start = was_red;
+                    say = Some(if was_red {
+                        format!("{id} is reopened as a fix and will be tried again.")
+                    } else {
+                        format!("{id} is reopened as a fix.")
+                    });
                 }
             }
             Dlg::Add { area, proposal: Some(Ok(pr)), .. } => {
@@ -895,6 +923,10 @@ impl App {
         }
         self.plan.cards.notice = say;
         self.card_save(&ws);
+        drop(_g);
+        if start {
+            self.build_start();
+        }
     }
 }
 
@@ -975,15 +1007,30 @@ fn card_details(ui: &mut Ui, t: &Tokens, p: &prism_core::plan::Plan, id: &str) {
         line(ui, "What was wrong", &c.fix_of);
         if c.status == Status::NeedsAttention {
             ui.add(egui::Label::new(RichText::new(format!("Needs you: {}", c.reason)).text_style(theme::dense()).color(t.needs_you.fg)).wrap());
+            expander(ui, t, id, "Show evidence", &c.detail);
         }
         if c.status == Status::Done {
             line(ui, "Evidence", &c.evidence);
             line(ui, "Commit", &c.commit);
+            expander(ui, t, id, "Details", &c.detail);
         }
         for cm in p.comments.iter().filter(|c| c.target == id) {
             line(ui, if cm.rolled_in { "Comment (read)" } else { "Comment (waiting)" }, &cm.text);
         }
     });
+}
+
+/// What lies behind a plain line (the agent's own words, the change's file list): shut until asked for.
+fn expander(ui: &mut Ui, t: &Tokens, id: &str, title: &str, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new(title).text_style(theme::dense()).color(t.text_secondary))
+        .id_salt(("card_detail", id))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text.trim()).text_style(theme::dense()).color(t.text_secondary)).wrap());
+        });
 }
 
 /// A disabled menu item shows its reason under it.
@@ -1087,5 +1134,21 @@ fn card_menu(ui: &mut Ui, p: &prism_core::plan::Plan, id: &str, area: u32, build
     if item(ui, Icon::Info, "Ask why", true, "") {
         acts.push(Act::Dialog(Dlg::Why { card: Some(id.to_string()), area, label: title, text: "Why is this card here?".into(), answer: None, busy: false }));
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_follow;
+    use std::time::Duration;
+
+    #[test]
+    fn the_list_follows_a_new_running_card_unless_the_person_just_scrolled() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert!(should_follow("T03", None, None));
+        assert!(should_follow("T03", Some("T02"), s(10)));
+        assert!(!should_follow("T03", Some("T03"), None), "already there");
+        assert!(!should_follow("T03", Some("T02"), s(2)), "the person scrolled just now");
+        assert!(should_follow("T03", Some("T02"), s(4)));
     }
 }

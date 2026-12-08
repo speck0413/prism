@@ -257,7 +257,9 @@ impl App {
                         true,
                         format!("Stopped. Your files stay as they are. Cost {cost}."),
                     ),
-                    Outcome::NeedsYou { why } => (false, format!("Needs you: {why} Cost {cost}.")),
+                    Outcome::NeedsYou { why } | Outcome::NoTests { why } => {
+                        (false, format!("Needs you: {why} Cost {cost}."))
+                    }
                     Outcome::Choose(_) => (
                         false,
                         format!("Needs you: pick the next step above. Cost {cost}."),

@@ -88,6 +88,7 @@ pub fn run(a: Args) -> Result<()> {
         unfrozen: a.unfrozen,
         choice,
         check: None,
+        tests: Default::default(),
     };
     if pending {
         let rec = prism_core::runstate::RunState::load(&ws, 0, "run").and_then(|s| s.needs_you);
@@ -115,7 +116,7 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{}", say("esc_left", &[]));
                 return Ok(());
             }
-            Outcome::NeedsYou { why } => {
+            Outcome::NeedsYou { why } | Outcome::NoTests { why } => {
                 println!("needs you: {why}");
                 std::process::exit(2);
             }

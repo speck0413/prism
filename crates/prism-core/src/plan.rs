@@ -295,7 +295,7 @@ pub struct Plan {
     pub build_note: String,
     #[serde(default)]
     pub cost: f64,
-    /// The session's running total as the last turn reported it (a resumed session reports its whole total each turn).
+    /// Not used any more; kept so older plan files still read.
     #[serde(default)]
     pub cost_seen: f64,
 }
@@ -928,13 +928,9 @@ fn ask(
         return Err(anyhow!(e));
     }
     if let Some(d) = &out.done {
-        // A resumed session reports its running total: add only what this turn cost.
-        plan.cost += if resume && d.cost_usd >= plan.cost_seen {
-            d.cost_usd - plan.cost_seen
-        } else {
-            d.cost_usd
-        };
-        plan.cost_seen = d.cost_usd;
+        // The turn's own cost, the same as its record in the dispatch log (the engine takes a
+        // resumed session's running total down to what this turn added).
+        plan.cost += d.cost_usd;
     }
     if !out.session_id.is_empty() {
         plan.session = out.session_id;

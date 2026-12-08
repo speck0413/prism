@@ -1732,9 +1732,10 @@ fn a_card_in_progress_offers_stop_and_no_edit() {
     wait_until(&mut h, "idle", |h| !h.state().plan_busy());
     click(&mut h, "Build");
     wait_until(&mut h, "running", |h| has(h, "In progress"));
-    assert!(!has(&h, "Drag T01"), "a started card has no grip");
+    // The first card of a build sets the tests up, so it is the one that runs first.
+    assert!(!has(&h, "Drag T00"), "a started card has no grip");
     assert!(has(&h, "Drag T02"), "a card not started can still be dragged during a build");
-    click_secondary(&mut h, "Card T01 Tags");
+    click_secondary(&mut h, "Card T00 Set up the tests");
     assert!(has(&h, "Stop"));
     assert!(!has(&h, "Do next") && !has(&h, "Hold"));
     assert!(h.query_by_label_contains("has started").is_some());
@@ -1878,6 +1879,48 @@ fn build_runs_the_cards_in_order_red_card_gives_its_reason_and_retry_finishes() 
     click_secondary(&mut h, "Card T01 Tags");
     click(&mut h, "Show evidence");
     assert!(h.query_by_label_contains("Commit: c0").is_some());
+}
+
+#[test]
+fn a_red_card_says_why_in_plain_words_keeps_the_agents_own_behind_evidence_and_reopen_carries_on() {
+    use prism_core::build::{ScriptRunner, Verdict};
+    use prism_core::cards::Status;
+    let env = Env::new();
+    let fake = FakeBuild::new(300);
+    let healed = fake.heal.clone();
+    prism_core::build::set_runner_factory(Some(std::sync::Arc::new(move |_ws| {
+        let mut r = ScriptRunner::default();
+        r.delay_ms = 300;
+        if !healed.load(std::sync::atomic::Ordering::SeqCst) {
+            r.verdicts.insert(
+                "T02".into(),
+                vec![Verdict::RedBecause {
+                    why: "The agent stopped before this card was done. Show evidence has what it said.".into(),
+                    detail: "The agent gave up: markdown-it cannot be installed in /home/speck/proj.".into(),
+                }],
+            );
+        }
+        Ok(Box::new(r))
+    })));
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    click(&mut h, "Build");
+    wait_until(&mut h, "red", |h| h.query_by_label_contains("The agent stopped before").is_some() && has(h, "Resume build"));
+    // The agent's own words, and the path in them, are not on the page until asked for.
+    assert!(h.query_by_label_contains("gave up").is_none() && h.query_by_label_contains("/home/").is_none());
+    assert!(has(&h, "Show evidence"));
+    click(&mut h, "Show evidence");
+    wait_until(&mut h, "evidence", |h| h.query_by_label_contains("gave up").is_some());
+    // Reopen with a note puts the card back in the queue and the build goes on by itself.
+    fake.heal.store(true, std::sync::atomic::Ordering::SeqCst);
+    click_secondary(&mut h, "Card T02 Sidebar");
+    click(&mut h, "Reopen with a note");
+    type_into(&mut h, "What is wrong", "write it yourself, no new package");
+    click(&mut h, "Reopen as a fix");
+    wait_until(&mut h, "all done", |_h| {
+        let p = plan_of(&env);
+        p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done)
+    });
 }
 
 #[test]

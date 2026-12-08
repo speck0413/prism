@@ -658,6 +658,32 @@ fn tail(stderr: &str, keep: usize) -> String {
     lines[lines.len().saturating_sub(keep)..].join("\n")
 }
 
+/// What the dispatch log holds for `session`, per model: the sum of its records, which is the
+/// running total a resumed session of that backend carries on from.
+fn logged_totals(ws: &Workspace, session: &str, backend: &str) -> BTreeMap<String, ModelUsage> {
+    let mut out: BTreeMap<String, ModelUsage> = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(ws.dispatches_path()) else {
+        return out;
+    };
+    for line in text.lines().filter(|l| l.contains(session)) {
+        let Ok(r) = serde_json::from_str::<DispatchRecord>(line) else {
+            continue;
+        };
+        if r.session_id != session || r.backend != backend {
+            continue;
+        }
+        for (k, m) in r.models {
+            let t = out.entry(k).or_default();
+            t.usage.input_tokens += m.usage.input_tokens;
+            t.usage.output_tokens += m.usage.output_tokens;
+            t.usage.cache_read_tokens += m.usage.cache_read_tokens;
+            t.usage.cache_creation_tokens += m.usage.cache_creation_tokens;
+            t.cost_usd += m.cost_usd;
+        }
+    }
+    out
+}
+
 /// Accumulates transcript lines, tool counts and the result of the call in progress; writes one
 /// dispatch record per result.
 struct Recorder {
@@ -676,6 +702,8 @@ struct Recorder {
     /// The per-model totals the last result reported. A live session reports running totals, so
     /// each record keeps only what came since.
     reported: BTreeMap<String, ModelUsage>,
+    /// The log was read for what an earlier call of a resumed session already counted.
+    seeded: bool,
     /// One-shot calls: results are held and one record is written when the process ends, because
     /// a call can emit several (a subagent or background task) and each reports the call's
     /// running totals.
@@ -700,6 +728,7 @@ impl Recorder {
             requests: 0,
             peak_context: 0,
             reported: BTreeMap::new(),
+            seeded: false,
         }
     }
 
@@ -846,6 +875,14 @@ impl Recorder {
     fn since_last(&mut self, done: &Done) -> Done {
         if done.models.is_empty() {
             return done.clone();
+        }
+        // A resumed session reports its whole running total in a new process: what the log
+        // already holds for this session is what came before.
+        if !self.seeded && self.reported.is_empty() {
+            self.seeded = true;
+            if self.spec.price.is_none() {
+                self.reported = logged_totals(&self.spec.ws, &done.session_id, &self.spec.backend);
+            }
         }
         let reset = done.models.iter().any(|(k, m)| {
             self.reported.get(k).is_some_and(|p| {
@@ -1142,6 +1179,43 @@ mod tests {
         assert_eq!(rec.permission_denials.len(), 1);
         // The second result repeated the first's totals and came 50 ms later.
         assert_eq!(rec.duration_ms, 1250);
+    }
+
+    #[test]
+    fn a_resumed_session_in_a_new_process_counts_only_what_it_added() {
+        let tmp = tempfile::tempdir().unwrap();
+        let req = request(tmp.path(), "", Meta::default());
+        let ws = req.ws.clone();
+        let at = |cost: f64, out: u64| {
+            let m = ModelUsage {
+                usage: Usage { output_tokens: out, ..Usage::default() },
+                cost_usd: cost,
+            };
+            Done {
+                session_id: "S1".into(),
+                cost_usd: cost,
+                models: BTreeMap::from([("m".to_string(), m)]),
+                ..Done::default()
+            }
+        };
+        let mut costs = Vec::new();
+        // Three calls, each its own process, each reporting the session's running total.
+        for total in [(0.10, 100), (0.25, 250), (0.60, 600)] {
+            let mut rec = Recorder::new(request(tmp.path(), "", Meta::default()), true);
+            rec.spec.ws = ws.clone();
+            costs.push(rec.finish(&at(total.0, total.1)).unwrap().cost_usd);
+        }
+        let want = [0.10, 0.15, 0.35];
+        for (c, w) in costs.iter().zip(want) {
+            assert!((c - w).abs() < 1e-9, "{costs:?}");
+        }
+        // The log adds up to the session's real total, the same as the plan header's.
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        let sum: f64 = text
+            .lines()
+            .map(|l| serde_json::from_str::<DispatchRecord>(l).unwrap().cost_usd)
+            .sum();
+        assert!((sum - 0.60).abs() < 1e-9, "{sum}");
     }
 
     #[cfg(unix)]

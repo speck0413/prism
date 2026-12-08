@@ -71,9 +71,89 @@ pub fn check_kind(root: &std::path::Path, cfg: &Config) -> crate::check::Kind {
     crate::check::detect(root).map_or(crate::check::Kind::Run, |f| f.kind)
 }
 
+/// How much a run's check must show before the run counts as done. A build asks for more than
+/// "the check exited 0": the check must also say that tests ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tests {
+    /// The check's exit code is the whole verdict (an ordinary run).
+    #[default]
+    Off,
+    /// The build's first card: the project's check is the script the agent wrote, and at least
+    /// one test must run.
+    Setup,
+    /// A card of the build: the check passes and at least one test ran.
+    Card,
+    /// The build's last card: the check passes, tests ran, and no acceptance test is skipped.
+    Final,
+}
+
+/// The check script the build's first card writes, in the project's root.
+pub const CHECK_SCRIPT: &str = "prism-check.sh";
+
+/// What the check says about the tests it ran: the check writes this as JSON to the file named
+/// by `PRISM_TESTS`, with the counts from its test runner's own report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+pub struct TestReport {
+    #[serde(default)]
+    pub ran: u64,
+    #[serde(default)]
+    pub skipped: u64,
+}
+
+/// Where a check reports its test counts.
+pub fn report_path(ws: &Workspace) -> std::path::PathBuf {
+    crate::sandbox::ensure_tmp(ws).join("tests.json")
+}
+
+/// The counts the last check reported; none when it wrote nothing readable.
+pub fn read_report(ws: &Workspace) -> Option<TestReport> {
+    serde_json::from_str(&std::fs::read_to_string(report_path(ws)).ok()?).ok()
+}
+
+/// What a check that exited `exit` and reported `report` means for a run that needs `need`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judged {
+    Pass,
+    /// The check failed.
+    Failed,
+    /// It exited 0 but no test ran.
+    NoTests,
+    /// It exited 0 and tests ran, but acceptance tests are still skipped.
+    Skipped,
+}
+
+pub fn judge(need: Tests, exited_zero: bool, report: Option<TestReport>) -> Judged {
+    if !exited_zero {
+        return Judged::Failed;
+    }
+    if need == Tests::Off {
+        return Judged::Pass;
+    }
+    match report {
+        Some(r) if r.ran >= 1 && (need != Tests::Final || r.skipped == 0) => Judged::Pass,
+        Some(r) if r.ran >= 1 => Judged::Skipped,
+        _ => Judged::NoTests,
+    }
+}
+
+/// Make the script the first card wrote the project's check; its command, if the script is there.
+fn use_check_script(ws: &Workspace) -> Option<String> {
+    if !ws.root.join(CHECK_SCRIPT).is_file() {
+        return None;
+    }
+    let cmd = format!("sh {CHECK_SCRIPT}");
+    let now = Config::load(ws).map(|c| c.check.cmd).unwrap_or_default();
+    if now.trim() != cmd {
+        let _ = crate::edit::set_check(ws, &cmd);
+    }
+    Some(cmd)
+}
+
 /// What the caller asks of a run.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
+    /// What the check must show (a build's cards need tests to have run).
+    pub tests: Tests,
     /// The user's words; the agent gets them as they are.
     pub request: String,
     /// A model setting (or `[models.<name>]`) that beats the routing.
@@ -213,6 +293,8 @@ pub enum Outcome {
     /// The check failed twice: stopped, with ranked options to choose from (also in the
     /// run-state file).
     Choose(Box<Recommendation>),
+    /// The check passed, or there was none, but no test ran: Prism cannot tell if it works.
+    NoTests { why: String },
 }
 
 /// The check that judges the run, and that the agent did not write: `[checks] e2e` when the owner
@@ -404,7 +486,12 @@ pub fn run(
             hide: hide.clone(),
             no_subagents: true,
             max_budget_usd,
-            extra_allow: gate.iter().map(|c| format!("Bash({c}:*)")).collect(),
+            extra_allow: gate
+                .iter()
+                .cloned()
+                .chain((opts.tests == Tests::Setup).then(|| format!("sh {CHECK_SCRIPT}")))
+                .map(|c| format!("Bash({c}:*)"))
+                .collect(),
             meta: Meta {
                 agent: Some("run".into()),
                 label: Some(request.chars().take(120).collect()),
@@ -478,19 +565,45 @@ pub fn run(
                 &note,
             );
         }
-        let Some(cmd) = &gate else {
-            // Nothing the agent did not write to judge by: the agent's word stands, and says so.
-            return Ok(Outcome::Done);
+        let need = opts.tests;
+        let now = if need == Tests::Setup {
+            use_check_script(ws)
+        } else {
+            gate.clone()
         };
-        let logp = crate::sandbox::ensure_tmp(ws).join("gate.log");
-        let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
-        let result = flow::run_check(ws, &cfg.sandbox, cmd, &logp, timeout)?;
-        if matches!(result, CheckResult::Exit(0)) {
-            return Ok(Outcome::Done);
+        let cmd = match now {
+            Some(c) => c,
+            // Nothing the agent did not write to judge by: the agent's word stands, and says so.
+            None if need == Tests::Off => return Ok(Outcome::Done),
+            None => String::new(),
+        };
+        let cmd = &cmd;
+        let mut lacking: Option<(&str, &str)> = None;
+        let mut tail = String::new();
+        if cmd.is_empty() {
+            lacking = Some(("build_no_tests", "run_no_check_tail"));
+        } else {
+            let logp = crate::sandbox::ensure_tmp(ws).join("gate.log");
+            let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
+            let _ = std::fs::remove_file(report_path(ws));
+            let env = [("PRISM_TESTS", report_path(ws).display().to_string())];
+            let result = flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env)?;
+            let zero = matches!(result, CheckResult::Exit(0));
+            match judge(need, zero, read_report(ws)) {
+                Judged::Pass => return Ok(Outcome::Done),
+                Judged::NoTests => lacking = Some(("build_no_tests", "run_no_tests_tail")),
+                Judged::Skipped => lacking = Some(("build_skipped_tests", "run_skipped_tests_tail")),
+                Judged::Failed => {
+                    let text = std::fs::read_to_string(&logp).unwrap_or_default();
+                    let lines: Vec<&str> = text.lines().collect();
+                    tail = lines[lines.len().saturating_sub(cfg.run.tail_lines)..].join("\n");
+                }
+            }
         }
-        let tail = std::fs::read_to_string(&logp).unwrap_or_default();
+        if let Some((_, agent_line)) = lacking {
+            tail = say(agent_line, &[]);
+        }
         let lines: Vec<&str> = tail.lines().collect();
-        let tail = lines[lines.len().saturating_sub(cfg.run.tail_lines)..].join("\n");
         strikes += 1;
         let tried = if signal == Signal::Malformed {
             String::new()
@@ -511,6 +624,9 @@ pub fn run(
         if strikes < 2 && !last_rung_final(cfg.escalate.auto, last_rung) {
             log(&say("run_retry", &[("cmd", cmd)]));
             continue;
+        }
+        if let Some((why, _)) = lacking {
+            return Ok(Outcome::NoTests { why: say(why, &[]) });
         }
         let shown = lines[lines.len().saturating_sub(15)..].join("\n");
         let rec = recommend(ws, setup, ri, rungs.len(), cmd, &shown, &tried);
@@ -611,4 +727,76 @@ fn handoff(ws: &Workspace, request: &str, cmd: &str, ruled_out: &str, log_tail: 
             ("log_tail", &t(log_tail)),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rep(ran: u64, skipped: u64) -> Option<TestReport> {
+        Some(TestReport { ran, skipped })
+    }
+
+    #[test]
+    fn a_check_that_ran_no_test_does_not_pass_a_build_card() {
+        // An ordinary run goes by the exit code alone.
+        assert_eq!(judge(Tests::Off, true, None), Judged::Pass);
+        assert_eq!(judge(Tests::Off, false, rep(5, 0)), Judged::Failed);
+        for need in [Tests::Setup, Tests::Card, Tests::Final] {
+            assert_eq!(judge(need, true, None), Judged::NoTests, "{need:?}: nothing reported");
+            assert_eq!(judge(need, true, rep(0, 0)), Judged::NoTests, "{need:?}: zero tests");
+            assert_eq!(judge(need, true, rep(3, 0)), Judged::Pass, "{need:?}");
+            assert_eq!(judge(need, false, rep(3, 0)), Judged::Failed, "{need:?}: tests failed");
+        }
+        // Skipped acceptance tests are fine on the way, not at the end.
+        assert_eq!(judge(Tests::Card, true, rep(3, 2)), Judged::Pass);
+        assert_eq!(judge(Tests::Final, true, rep(3, 2)), Judged::Skipped);
+    }
+
+    #[test]
+    fn the_report_is_read_from_the_file_the_check_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        assert_eq!(read_report(&ws), None);
+        std::fs::write(report_path(&ws), r#"{"ran": 12, "skipped": 1}"#).unwrap();
+        assert_eq!(read_report(&ws), rep(12, 1));
+        std::fs::write(report_path(&ws), "No tests are set up yet").unwrap();
+        assert_eq!(read_report(&ws), None, "prose is never read");
+    }
+
+    #[test]
+    fn the_script_of_the_first_card_becomes_the_project_check() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        std::fs::write(ws.config_path(), "model = \"auto\"\n").unwrap();
+        assert_eq!(use_check_script(&ws), None);
+        std::fs::write(d.path().join(CHECK_SCRIPT), "exit 0\n").unwrap();
+        assert_eq!(use_check_script(&ws).as_deref(), Some("sh prism-check.sh"));
+        let cfg = Config::load(&ws).unwrap();
+        assert_eq!(gate_command(&ws.root, &cfg).as_deref(), Some("sh prism-check.sh"));
+    }
+
+    /// The check as a project would write it, run the way a build runs it: a script that finds no
+    /// tests exits 0 and says so in words, which counts for nothing; one that reports its counts
+    /// is believed.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_reported_count_makes_a_check_green() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let cfg = crate::config::SandboxConfig::default();
+        let run = |cmd: &str, need: Tests| {
+            let _ = std::fs::remove_file(report_path(&ws));
+            let env = [("PRISM_TESTS", report_path(&ws).display().to_string())];
+            let log = d.path().join("g.log");
+            let r = flow::run_check_env(&ws, &cfg, cmd, &log, Duration::from_secs(20), &env).unwrap();
+            judge(need, matches!(r, CheckResult::Exit(0)), read_report(&ws))
+        };
+        assert_eq!(run("echo No tests are set up yet", Tests::Card), Judged::NoTests);
+        assert_eq!(run("echo '{\"ran\": 0}' > \"$PRISM_TESTS\"", Tests::Card), Judged::NoTests);
+        assert_eq!(run("echo '{\"ran\": 4, \"skipped\": 0}' > \"$PRISM_TESTS\"", Tests::Card), Judged::Pass);
+        assert_eq!(run("echo '{\"ran\": 4}' > \"$PRISM_TESTS\"; exit 1", Tests::Card), Judged::Failed);
+    }
 }

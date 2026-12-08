@@ -82,8 +82,28 @@ pub fn run_check(
     log: &Path,
     timeout: Duration,
 ) -> Result<CheckResult> {
+    run_check_env(ws, cfg, cmd, log, timeout, &[])
+}
+
+/// [`run_check`] with variables the check can read (the file it reports its test counts to).
+pub fn run_check_env(
+    ws: &Workspace,
+    cfg: &crate::config::SandboxConfig,
+    cmd: &str,
+    log: &Path,
+    timeout: Duration,
+    env: &[(&str, String)],
+) -> Result<CheckResult> {
     std::fs::create_dir_all(log.parent().context("log path")?)?;
-    run_check_in(ws, cfg, &crate::sandbox::gate_mode(cfg), cmd, log, timeout)
+    run_check_in(
+        ws,
+        cfg,
+        &crate::sandbox::gate_mode(cfg),
+        cmd,
+        log,
+        timeout,
+        env,
+    )
 }
 
 /// [`run_check`] with the gate sandbox mode given (tests simulate a machine without one).
@@ -94,6 +114,7 @@ fn run_check_in(
     cmd: &str,
     log: &Path,
     timeout: Duration,
+    env: &[(&str, String)],
 ) -> Result<CheckResult> {
     let out = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     if let Some(w) = mode.warning() {
@@ -105,6 +126,9 @@ fn run_check_in(
     let mut command = crate::sandbox::gate_command(cfg, ws, tmp.env_path(), mode, cmd);
     // Its own process group, so whatever the check started can be stopped with it.
     crate::engine::own_group(&mut command);
+    for (k, v) in env {
+        command.env(k, v);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
@@ -154,14 +178,30 @@ mod tests {
         };
         let broken = GateMode::Bare("bubblewrap is not installed".into());
         let t = Duration::from_secs(20);
-        let err = run_check_in(&ws, &cfg(true), &broken, &cmd, &log, t).unwrap_err();
+        let err = run_check_in(&ws, &cfg(true), &broken, &cmd, &log, t, &[]).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("bubblewrap is not installed") && msg.contains("fail_if_unavailable"),
             "{msg}"
         );
         assert!(!marker.exists(), "the gate ran without its sandbox");
-        let r = run_check_in(&ws, &cfg(false), &broken, &cmd, &log, t).unwrap();
+        let r = run_check_in(&ws, &cfg(false), &broken, &cmd, &log, t, &[]).unwrap();
         assert!(matches!(r, CheckResult::Exit(0)) && marker.exists());
+    }
+
+    #[test]
+    fn a_check_can_read_the_variables_it_is_given() {
+        use crate::sandbox::GateMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let log = tmp.path().join("gate.log");
+        let file = tmp.path().join("report");
+        let cmd = "echo '{\"ran\":3}' > \"$PRISM_TESTS\"";
+        let cfg = crate::config::SandboxConfig::default();
+        let t = Duration::from_secs(20);
+        let env = [("PRISM_TESTS", file.display().to_string())];
+        let r = run_check_in(&ws, &cfg, &GateMode::Off, cmd, &log, t, &env).unwrap();
+        assert!(matches!(r, CheckResult::Exit(0)));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"ran\":3"));
     }
 }

@@ -109,6 +109,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/build-final.md"),
     ),
     (
+        "build-tests",
+        include_str!("defaults/prompts/build-tests.md"),
+    ),
+    (
         "plan-card-split",
         include_str!("defaults/prompts/plan-card-split.md"),
     ),
