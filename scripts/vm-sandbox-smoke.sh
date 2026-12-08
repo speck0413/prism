@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run the Windows sandbox smoke suite (crates/prism/tests/winsandbox.rs) in the Windows VM
+# (~/vm/win11, see its README): copy this checkout's sources in (no git remote, no token), then
+# `cargo test -p prism --test winsandbox -- --ignored --test-threads=1`, once from the ssh session
+# and, when someone is signed in at the VM's desktop, once more from that desktop session (a
+# normal logon, not the elevated ssh one).
+# Usage: scripts/vm-sandbox-smoke.sh [VM_DIR]   (default ~/vm/win11; the VM must be running)
+set -euo pipefail
+VM=${1:-$HOME/vm/win11}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TMP=${TMPDIR:-/tmp}/prism-vm-smoke.$$
+mkdir -p "$TMP"
+trap 'rm -rf "$TMP"' EXIT
+DEST='C:\Users\builder\wsp\harness'
+ssh_vm() { (cd "$VM" && ./ssh.sh "$1") 2>&1 | grep -v "post-quantum\|store now\|be upgraded"; }
+
+cd "$ROOT"
+git ls-files -co --exclude-standard -z | tar czf "$TMP/src.tgz" --null -T -
+(cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/src.tgz" builder@127.0.0.1:C:/Users/builder/prism-src.tgz)
+ssh_vm "New-Item -ItemType Directory -Force $DEST | Out-Null; cd $DEST; tar xzf C:\\Users\\builder\\prism-src.tgz; icacls C:\\Users\\builder\\wsp /setowner builder /T /C /Q | Out-Null"
+
+echo "== smoke suite, ssh session (elevated)"
+ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 2>&1 | Select-String -Pattern '^test |panicked|test result'"
+
+echo "== smoke suite, desktop session"
+cat > "$TMP/desk.ps1" <<EOF
+\$log = 'C:\\Users\\builder\\prism-smoke-desktop.log'
+Remove-Item \$log -ErrorAction SilentlyContinue
+\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c cd /d $DEST && cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 > \$log 2>&1 & echo SMOKE-END >> \$log"
+\$p = New-ScheduledTaskPrincipal -UserId builder -LogonType Interactive
+Register-ScheduledTask -TaskName PrismSandboxSmoke -Action \$a -Principal \$p -Force | Out-Null
+Start-ScheduledTask PrismSandboxSmoke
+for (\$i = 0; \$i -lt 900; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (Select-String -Quiet SMOKE-END \$log)) { break } }
+Unregister-ScheduledTask PrismSandboxSmoke -Confirm:\$false
+Select-String -Path \$log -Pattern '^test |panicked|test result'
+EOF
+if ssh_vm "query user 2>&1" | grep -qi "console.*active"; then
+  (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/desk.ps1" builder@127.0.0.1:C:/Users/builder/prism-smoke-desk.ps1)
+  ssh_vm "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1"
+else
+  echo "No one is signed in at the VM's desktop: sign in over VNC (127.0.0.1:5911) and run this again for the desktop-session run."
+fi

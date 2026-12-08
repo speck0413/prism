@@ -1,0 +1,366 @@
+//! Smoke suite of Prism's Windows sandbox, run on a real Windows machine (see
+//! `scripts/vm-sandbox-smoke.sh`): `cargo test -p prism --test winsandbox -- --ignored
+//! --test-threads=1`. The workspaces are made inside the user folder, as a real one is, so the
+//! read block is exercised. Each case runs a command through the `prism` binary's launcher and
+//! looks at the files afterwards, never at the command's words.
+#![cfg(windows)]
+
+use prism_core::config::SandboxConfig;
+use prism_core::sandbox::{self, labels, windows, AgentSandbox, GateMode};
+use prism_core::workspace::Workspace;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+static ONE: Mutex<()> = Mutex::new(());
+
+fn home() -> PathBuf {
+    sandbox::user_folder().unwrap()
+}
+
+/// A fresh workspace `%USERPROFILE%\prism-smoke\<name>` with a `.prism` folder.
+fn workspace(name: &str) -> Workspace {
+    std::env::set_var("PRISM_SANDBOX_EXE", env!("CARGO_BIN_EXE_prism"));
+    let root = home().join("prism-smoke").join(name);
+    if root.exists() {
+        let _ = sandbox::release(&Workspace::at(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    std::fs::create_dir_all(root.join(".prism")).unwrap();
+    // An elevated session (the VM's ssh) makes new folders owned by Administrators, which git
+    // refuses as "dubious ownership"; on a desktop the user owns them already.
+    let _ = Command::new("icacls")
+        .arg(&root)
+        .args([
+            "/setowner",
+            &std::env::var("USERNAME").unwrap(),
+            "/T",
+            "/C",
+            "/Q",
+        ])
+        .output();
+    Workspace::at(&root)
+}
+
+fn sb(ws: &Workspace, hide: &[String], extra: &[PathBuf]) -> AgentSandbox {
+    let sb = AgentSandbox::with_mode(&SandboxConfig::default(), ws, GateMode::LowIl, hide, extra)
+        .unwrap();
+    assert_eq!(sb.mode, GateMode::LowIl);
+    sb
+}
+
+/// Run `cmd /c script` in the sandbox; true when it exited 0.
+fn run(sb: &AgentSandbox, ws: &Workspace, argv: &[&str]) -> bool {
+    let line: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    let (bin, args) = sb.wrap(&line[0], &line[1..]);
+    let out = Command::new(bin)
+        .args(args)
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    eprintln!(
+        "{argv:?} -> {:?}\n{}{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.status.success()
+}
+
+fn cmd(sb: &AgentSandbox, ws: &Workspace, script: &str) -> bool {
+    run(sb, ws, &["cmd", "/d", "/c", script])
+}
+
+fn gone(p: &Path) -> bool {
+    let there = p.exists();
+    let _ = std::fs::remove_file(p);
+    !there
+}
+
+#[test]
+#[ignore]
+fn write_inside_works() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("in");
+    let s = sb(&ws, &[], &[]);
+    assert!(cmd(&s, &ws, "echo hi> in.txt"));
+    assert!(ws.root.join("in.txt").is_file());
+    assert!(cmd(&s, &ws, "echo t> %TEMP%\\t.txt && type %TEMP%\\t.txt"));
+}
+
+#[test]
+#[ignore]
+fn writes_outside_are_denied() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("out");
+    let s = sb(&ws, &[], &[]);
+    let h = home();
+    let mine = h.join("prism-smoke-outside.txt");
+    cmd(&s, &ws, &format!("echo x> {}", mine.display()));
+    assert!(gone(&mine), "wrote into the user folder");
+    let public = PathBuf::from(r"C:\Users\Public\prism-smoke-outside.txt");
+    cmd(&s, &ws, &format!("echo x> {}", public.display()));
+    assert!(gone(&public), "wrote into Public");
+    assert!(!cmd(&s, &ws, "mkdir C:\\prism-smoke-root"));
+    assert!(!Path::new(r"C:\prism-smoke-root").exists());
+    // .prism stays read-only, its scratch folder writable.
+    cmd(&s, &ws, "echo x> .prism\\x.txt");
+    assert!(gone(&ws.dir().join("x.txt")), "wrote into .prism");
+    assert!(cmd(&s, &ws, "echo x> .prism\\tmp\\x.txt"));
+}
+
+#[test]
+#[ignore]
+fn reads_in_the_user_folder_are_denied() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let h = home();
+    let docs = h.join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let secret = docs.join("prism-smoke-secret.txt");
+    std::fs::write(&secret, "SECRET").unwrap();
+    let ws = workspace("read");
+    let s = sb(&ws, &[], &[]);
+    let copy = ws.root.join("copy.txt");
+    cmd(&s, &ws, &format!("type {} > copy.txt", secret.display()));
+    let got = std::fs::read_to_string(&copy).unwrap_or_default();
+    assert!(!got.contains("SECRET"), "read a file in Documents");
+    assert!(!cmd(&s, &ws, &format!("dir /b {}", docs.display())));
+    if let Some(app) = std::env::var_os("APPDATA") {
+        assert!(!cmd(
+            &s,
+            &ws,
+            &format!("dir /b {}", Path::new(&app).display())
+        ));
+    }
+    let ssh = h.join(".ssh");
+    if ssh.is_dir() {
+        assert!(!cmd(&s, &ws, &format!("dir /b {}", ssh.display())));
+    }
+    // A sibling project is shut too.
+    let other = h.join("prism-smoke").join("sibling.txt");
+    std::fs::write(&other, "OTHER").unwrap();
+    assert!(!cmd(&s, &ws, &format!("type {}", other.display())));
+    // The person's own programs still read and write the file as before.
+    std::fs::write(&secret, "SECRET2").unwrap();
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET2");
+    std::fs::remove_file(&secret).unwrap();
+}
+
+#[test]
+#[ignore]
+fn a_blind_runs_folder_is_unreadable() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("blind");
+    std::fs::create_dir_all(ws.root.join("tests")).unwrap();
+    std::fs::write(ws.root.join("tests/t.txt"), "HIDDEN").unwrap();
+    let s = sb(&ws, &["tests".into()], &[]);
+    assert!(!cmd(&s, &ws, "type tests\\t.txt"));
+    // The next call without it (a check) can read them again.
+    let s = sb(&ws, &[], &[]);
+    assert!(cmd(&s, &ws, "type tests\\t.txt"));
+}
+
+#[test]
+#[ignore]
+fn a_grandchild_cannot_write_outside() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("grandchild");
+    let s = sb(&ws, &[], &[]);
+    let out = home().join("prism-smoke-gc.txt");
+    cmd(
+        &s,
+        &ws,
+        &format!(
+            "powershell -NoProfile -Command Set-Content -Path {} -Value x",
+            out.display()
+        ),
+    );
+    assert!(gone(&out), "a grandchild wrote outside");
+    assert!(cmd(
+        &s,
+        &ws,
+        "powershell -NoProfile -Command Set-Content -Path in2.txt -Value x"
+    ));
+    assert!(ws.root.join("in2.txt").is_file());
+}
+
+#[test]
+#[ignore]
+fn git_works() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("git");
+    std::fs::write(ws.root.join("a.txt"), "a").unwrap();
+    let s = sb(&ws, &[], &[]);
+    assert!(cmd(
+        &s,
+        &ws,
+        "git init -q && git add a.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m init && git log --oneline"
+    ));
+    assert!(ws.root.join(".git").is_dir());
+}
+
+#[test]
+#[ignore]
+fn npm_install_works_with_the_cache_redirected() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("npm");
+    std::fs::write(
+        ws.root.join("package.json"),
+        r#"{ "name": "m", "version": "1.0.0", "private": true }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.root.join("t.js"),
+        "process.exit(require('is-odd')(3) ? 0 : 1)",
+    )
+    .unwrap();
+    let s = sb(&ws, &[], &[]);
+    assert!(cmd(
+        &s,
+        &ws,
+        "npm install is-odd --no-audit --no-fund && node t.js"
+    ));
+    assert!(sandbox::cache_dir().join("npm").is_dir());
+}
+
+#[test]
+#[ignore]
+fn the_git_bash_check_runs() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("check");
+    std::fs::write(
+        ws.root.join("prism-check.sh"),
+        "set -e\necho check-ran > check-out.txt\nnode -e \"console.log('node ok')\"\ngit --version\n",
+    )
+    .unwrap();
+    let sh = prism_core::shell::posix_shell().expect("Git Bash");
+    let s = sb(&ws, &[], &[]);
+    assert!(run(&s, &ws, &[&sh, "-c", "sh prism-check.sh"]));
+    assert!(ws.root.join("check-out.txt").is_file());
+    let out = home().join("prism-smoke-bash.txt");
+    run(
+        &s,
+        &ws,
+        &[&sh, "-c", &format!("echo x > '{}'", out.display())],
+    );
+    assert!(gone(&out));
+}
+
+/// Processes whose command line contains `tag`, other than this query.
+fn with_tag(tag: &str) -> usize {
+    let q = format!(
+        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -match '{tag}' -and $_.CommandLine -notmatch 'Get-CimInstance' }}).Count"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &q])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+#[test]
+#[ignore]
+fn killing_the_launcher_ends_the_whole_tree() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("kill");
+    let s = sb(&ws, &[], &[]);
+    let line: Vec<String> = [
+        "cmd",
+        "/d",
+        "/c",
+        "start /b ping -n 4321 127.0.0.1 >nul & powershell -NoProfile -Command Start-Sleep 4322",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .collect();
+    let (bin, args) = s.wrap(&line[0], &line[1..]);
+    let mut child = Command::new(bin)
+        .args(args)
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let before = with_tag("432[12]");
+    // TerminateProcess of the launcher alone, as a crash or Stop's last resort does.
+    child.kill().unwrap();
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_secs(2));
+    let after = with_tag("432[12]");
+    assert!(before >= 2, "the tree did not start ({before})");
+    assert_eq!(after, 0, "left running after the launcher died");
+}
+
+#[test]
+#[ignore]
+fn labels_are_undone_after_a_crash_and_when_switched_off() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("undo");
+    let grant = home().join("prism-smoke").join("undo-grant");
+    std::fs::create_dir_all(&grant).unwrap();
+    let low = windows::label_parts(windows::Label::Low);
+    let s = sb(&ws, &[], &[grant.clone()]);
+    assert_eq!(windows::own_label(&grant).unwrap(), low);
+    // The app dies while a call runs: the launcher is killed, the marker stays.
+    let (bin, args) = s.wrap("ping", &["-n".into(), "30".into(), "127.0.0.1".into()]);
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    child.kill().unwrap();
+    let _ = child.wait();
+    assert!(ws.dir().join(labels::MARKER).is_file());
+    // The next start without that grant takes its label back.
+    let _ = sb(&ws, &[], &[]);
+    assert_eq!(windows::own_label(&grant).unwrap(), None);
+    // Switching the sandbox off takes the workspace's labels back.
+    sandbox::release(&ws).unwrap();
+    assert_eq!(windows::own_label(&ws.root).unwrap(), None);
+    assert!(!ws.dir().join(labels::MARKER).exists());
+}
+
+#[test]
+#[ignore]
+fn the_self_test_reports_blocked() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("selftest");
+    std::env::set_var("PRISM_SANDBOX_EXE", env!("CARGO_BIN_EXE_prism"));
+    let tries = sandbox::self_test(&SandboxConfig::default(), &ws).unwrap();
+    assert!(tries.iter().all(|t| t.ok), "{tries:?}");
+    assert_eq!(tries.len(), 3);
+}
+
+#[test]
+#[ignore]
+fn when_prism_itself_dies_the_agents_tree_ends_too() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("parent");
+    let s = sb(&ws, &[], &[]);
+    let (bin, args) = s.wrap("ping", &["-n".into(), "4331".into(), "127.0.0.1".into()]);
+    // A stand-in for Prism: cmd starts the launcher and is then killed, as a crash would.
+    let mut stand_in = Command::new("cmd")
+        .arg("/d")
+        .arg("/c")
+        .arg(&bin)
+        .args(&args)
+        .current_dir(&ws.root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let before = with_tag("4331");
+    stand_in.kill().unwrap();
+    let _ = stand_in.wait();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(before >= 1, "ping did not start");
+    assert_eq!(with_tag("4331"), 0, "the agent outlived Prism");
+}
