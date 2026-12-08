@@ -29,7 +29,7 @@ echo '{"type":"agent_settled","aborted":false}'
 "##;
 
 const DRAFT: &str = "Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)";
-const DONE: &str = "DONE\\nReason: covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":10},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"List\\\",\\\"acceptance\\\":\\\"b\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":10}]\\n```";
+const DONE: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":10},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"List\\\",\\\"acceptance\\\":\\\"b\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":10}]\\n```";
 
 fn setup(dir: &Path, local: bool) -> std::path::PathBuf {
     let ws = dir.join("ws");
@@ -185,4 +185,35 @@ fn a_bug_plan_uses_its_own_prompt_and_may_read_the_project() {
     );
     let listed = plan(dir, &ws, &["--list"], "");
     assert!(listed.contains("save loses the last line"));
+}
+
+#[test]
+fn a_done_before_the_close_out_is_sent_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    // The first DONE comes with no read-back, no area check and no assumptions pass.
+    reply(
+        dir,
+        1,
+        &DONE.replace(
+            "Stage: read-back\\nStage: area-check\\nStage: assumptions\\n",
+            "",
+        ),
+    );
+    reply(
+        dir,
+        2,
+        "Stage: read-back\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.",
+    );
+    let out = plan(dir, &ws, &["a notes app"], "/leave\n");
+    let asked = std::fs::read_to_string(dir.join("t/prompt.2")).unwrap();
+    assert!(asked.contains("close-out is not finished"), "{asked}");
+    assert!(
+        asked.contains("the read-back, the area check, and the questions on assumptions"),
+        "{asked}"
+    );
+    assert!(out.contains("1. A tag is written #word."), "{out}");
+    assert!(!out.contains("Plan done"), "{out}");
+    assert!(!ws.join("plan/spec.md").exists());
 }

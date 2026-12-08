@@ -189,6 +189,9 @@ impl Line {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Msg {
     pub agent: bool,
+    /// Said by Prism, not by the person (a request for the ticket list, a close-out reminder).
+    #[serde(default)]
+    pub note: bool,
     pub text: String,
     pub at: u64,
 }
@@ -262,6 +265,12 @@ pub struct Plan {
     pub area: Option<(u32, u32, String)>,
     #[serde(default)]
     pub stage: String,
+    /// Stage words the agent has signalled, in order of first use.
+    #[serde(default)]
+    pub stages: Vec<String>,
+    /// How many times Prism sent the agent back to finish the close-out.
+    #[serde(default)]
+    pub close_asks: u32,
     #[serde(default)]
     pub finished: Option<Finished>,
     #[serde(default)]
@@ -290,6 +299,25 @@ impl Progress {
         }
     }
 }
+
+/// The stage word in one spelling.
+fn stage_key(s: &str) -> String {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "readback" | "read-back" | "read back" => "read-back".to_string(),
+        "area-check" | "area check" | "areacheck" => "area-check".to_string(),
+        "assumptions" => "assumptions".to_string(),
+        "areas" => "areas".to_string(),
+        "drafts" => "drafts".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The three steps of the close-out, as the Stage lines name them.
+const CLOSE_OUT: [(&str, &str); 3] = [
+    ("read-back", "the read-back"),
+    ("area-check", "the area check"),
+    ("assumptions", "the questions on assumptions"),
+];
 
 /// The stage word the agent gave, in plain words.
 pub fn stage_label(stage: &str) -> &'static str {
@@ -374,7 +402,13 @@ impl Plan {
         let mut area = self.area.clone();
         for b in &blocks {
             match b {
-                Block::Stage(s) => self.stage = s.clone(),
+                Block::Stage(s) => {
+                    self.stage = s.clone();
+                    let w = stage_key(s);
+                    if !w.is_empty() && !self.stages.contains(&w) {
+                        self.stages.push(w);
+                    }
+                }
                 Block::Area { n, of, name } => area = Some((*n, *of, name.clone())),
                 Block::Line { id, text, assumed } => {
                     let (an, aname) = area
@@ -423,6 +457,7 @@ impl Plan {
         self.area = area;
         self.messages.push(Msg {
             agent: true,
+            note: false,
             text: text.to_string(),
             at: crate::topics::now(),
         });
@@ -517,10 +552,28 @@ impl Plan {
             .any(|l| l.unsent && l.state != State::Open)
     }
 
+    /// The close-out steps no message has signalled yet, in plain words.
+    pub fn missing_close_out(&self) -> Vec<&'static str> {
+        CLOSE_OUT
+            .iter()
+            .filter(|(k, _)| !self.stages.iter().any(|s| s == k))
+            .map(|(_, w)| *w)
+            .collect()
+    }
+
+    /// A line from Prism itself, kept in the conversation.
+    pub fn note_said(&mut self, text: &str) {
+        self.user_said(text);
+        if let Some(m) = self.messages.last_mut() {
+            m.note = true;
+        }
+    }
+
     /// The person's message, kept.
     pub fn user_said(&mut self, text: &str) {
         self.messages.push(Msg {
             agent: false,
+            note: false,
             text: text.to_string(),
             at: crate::topics::now(),
         });
@@ -584,7 +637,7 @@ pub fn turn(
 ) -> Result<Turn> {
     plan.user_said(message);
     plan.save(ws)?;
-    let mut text = ask(ws, plan, message, model, on_text)?;
+    let text = ask(ws, plan, message, model, on_text)?;
     let mut blocks = plan.agent_said(&text);
     plan.save(ws)?;
     let said_done = |b: &[Block]| b.iter().any(|x| matches!(x, Block::Done { .. }));
@@ -599,10 +652,40 @@ pub fn turn(
             )
         })
     };
+    // A DONE before the close-out is not accepted: Prism reads the Stage lines the agent wrote,
+    // nothing else, and sends it back to do what it has not signalled.
+    let mut asks = 0;
+    while said_done(&blocks)
+        && plan.close_asks < 3
+        && !plan.missing_close_out().is_empty()
+        && asks < 3
+    {
+        plan.close_asks += 1;
+        asks += 1;
+        let missing = plan.missing_close_out();
+        let many = if missing.len() > 1 { "yes" } else { "" };
+        let note = templates::text(
+            Some(ws),
+            "plan-close",
+            &[("missing", &join_words(&missing)), ("many", many)],
+        );
+        plan.note_said(&note);
+        plan.save(ws)?;
+        let text = ask(ws, plan, &note, model, on_text)?;
+        blocks = plan.agent_said(&text);
+        plan.save(ws)?;
+        // The agent has not come back with DONE: the person answers next.
+        if !said_done(&blocks) {
+            return Ok(Turn {
+                blocks,
+                error: None,
+            });
+        }
+    }
     if said_done(&blocks) && !has_tickets(&blocks) {
         let repair = templates::text(Some(ws), "plan-repair", &[]);
-        plan.user_said(&repair);
-        text = ask(ws, plan, &repair, model, on_text)?;
+        plan.note_said(&repair);
+        let text = ask(ws, plan, &repair, model, on_text)?;
         blocks = plan.agent_said(&text);
     }
     let mut error = None;
@@ -689,6 +772,15 @@ fn ask(
         return Err(anyhow!(templates::message(Some(ws), "plan_empty", &[])));
     }
     Ok(text)
+}
+
+fn join_words(w: &[&str]) -> String {
+    match w {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [a @ .., z] => format!("{}, and {z}", a.join(", ")),
+    }
 }
 
 // ---- the output -------------------------------------------------------------------------
@@ -841,6 +933,18 @@ mod tests {
         assert_eq!(tickets.as_ref().unwrap()[0].lines, vec![5]);
         let b = parse("DONE\nReason: x\n```json\nnot json\n```");
         assert!(matches!(&b[0], Block::Done { tickets: None, .. }));
+    }
+
+    #[test]
+    fn the_close_out_is_read_from_the_stage_lines() {
+        let mut p = Plan::new("x");
+        assert_eq!(p.missing_close_out().len(), 3);
+        p.agent_said("Stage: read-back\n[1] a");
+        p.agent_said("Stage: Area check\nWhich areas?");
+        assert_eq!(p.missing_close_out(), vec!["the questions on assumptions"]);
+        p.agent_said("Stage: assumptions\n[1] a (assumed)");
+        assert!(p.missing_close_out().is_empty());
+        assert_eq!(join_words(&["a", "b", "c"]), "a, b, and c");
     }
 
     #[test]

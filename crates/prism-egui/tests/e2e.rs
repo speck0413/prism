@@ -1262,7 +1262,7 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
 
 const PLAN_Q: &str = "Stage: areas\\nQ1. Do you want tags?\\nQ2. Do you want search?";
 const PLAN_DRAFT: &str = "Stage: drafts\\n## Area 1 of 2: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar under Tags. (assumed)\\n[3] Clicking a tag filters the notes. (assumed)\\nWhich lines are wrong?";
-const PLAN_DONE: &str = "DONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
+const PLAN_DONE: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
 
 fn plan_reply(env: &Env, n: u32, text: &str) {
     std::fs::write(env.path(&format!("t/reply.{n}")), text).unwrap();
@@ -1423,7 +1423,7 @@ fn many_long_areas_keep_the_lines_list_inside_its_column() {
 #[test]
 fn a_done_without_a_readable_ticket_list_is_asked_for_once_more_and_then_said_plainly() {
     let env = Env::new();
-    let bad = "DONE\\nReason: x\\n```json\\n[{\\\"id\\\": \\\"T01\\\", \\\"title\\\": \\\"cut off";
+    let bad = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: x\\n```json\\n[{\\\"id\\\": \\\"T01\\\", \\\"title\\\": \\\"cut off";
     plan_reply(&env, 1, bad);
     plan_reply(&env, 2, bad);
     plan_reply(&env, 3, PLAN_Q);

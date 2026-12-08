@@ -313,9 +313,17 @@ impl App {
             if !m.agent {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("You: {}", m.text))
-                        .text_style(theme::dense())
-                        .color(t.text_secondary),
+                    RichText::new(format!(
+                        "{}: {}",
+                        if m.note { "Prism asked" } else { "You" },
+                        if m.note {
+                            short(&m.text, 160)
+                        } else {
+                            m.text.clone()
+                        }
+                    ))
+                    .text_style(theme::dense())
+                    .color(t.text_secondary),
                 );
                 continue;
             }

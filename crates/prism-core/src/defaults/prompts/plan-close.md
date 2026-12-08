@@ -1,0 +1,1 @@
+You said DONE, but the close-out is not finished: {{missing}} {{#many}}have{{/many}}{{^many}}has{{/many}} not been done yet (no message of yours carried that Stage line). Do it now, in the same format, one step per message, each starting with its Stage line. Say DONE again, with the ticket list, only after all three steps are done.
