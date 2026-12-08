@@ -135,7 +135,7 @@ fn area_header(t: &str) -> Option<(u32, u32, String)> {
 
 /// The ticket list in the ```json block of `rest`. A ticket's own text may hold a code fence, so
 /// the block ends at the last fence, or at the first one when that is what parses.
-fn tickets_in(rest: &str) -> Option<Vec<Ticket>> {
+pub(crate) fn tickets_in(rest: &str) -> Option<Vec<Ticket>> {
     let start = rest.find("```json")?;
     let body = &rest[start + 7..];
     let mut ends: Vec<usize> = body.match_indices("```").map(|(i, _)| i).collect();
@@ -275,6 +275,15 @@ pub struct Plan {
     pub finished: Option<Finished>,
     #[serde(default)]
     pub tickets: Vec<Ticket>,
+    /// What the person did to each ticket's card (status, hold, archive, where it was moved to).
+    #[serde(default)]
+    pub cards: BTreeMap<String, crate::cards::Card>,
+    /// Thoughts the person left on a card or area, read at the next natural break of a run.
+    #[serde(default)]
+    pub comments: Vec<crate::cards::Comment>,
+    /// The card the person asked to be done next.
+    #[serde(default)]
+    pub next_card: String,
     #[serde(default)]
     pub cost: f64,
     /// The session's running total as the last turn reported it (a resumed session reports its whole total each turn).
@@ -516,12 +525,13 @@ impl Plan {
     pub fn compose(&mut self, typed: &str) -> String {
         self.apply_typed(typed);
         for l in typed.lines() {
-            if let Some((id, _)) = typed_answer(l) {
+            if let Some((id, false, _)) = typed_item(l) {
                 if let Some(l) = self.lines.get_mut(&id) {
                     l.unsent = false;
                 }
             }
         }
+        let typed = &self.canonical(typed);
         let mut parts: Vec<String> = Vec::new();
         for l in self.lines.values_mut().filter(|l| l.unsent) {
             parts.push(match l.state {
@@ -541,12 +551,77 @@ impl Plan {
 
     /// Take the typed `N: ...` lines into the line states without sending anything yet.
     pub fn apply_typed(&mut self, typed: &str) {
+        let phase = self.phase();
         for l in typed.lines() {
-            if let Some((id, rest)) = typed_answer(l) {
+            if let Some((id, q, rest)) = typed_item(l) {
+                if q || phase == Phase::Questions {
+                    continue;
+                }
                 let (state, text) = interpret(rest);
                 self.answer_line(id, state, &text);
             }
         }
+    }
+
+    /// Whether the last agent message holds numbered spec lines or only questions.
+    pub fn phase(&self) -> Phase {
+        if self.last_message_lines().is_empty() {
+            Phase::Questions
+        } else {
+            Phase::Lines
+        }
+    }
+
+    /// What the person can answer by number in the last agent message.
+    pub fn items(&self) -> Vec<Item> {
+        let Some(m) = self.messages.iter().rev().find(|m| m.agent) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Item> = Vec::new();
+        for b in parse(&m.text) {
+            match b {
+                Block::Line { id, text, .. } => out.push(Item {
+                    n: id,
+                    text,
+                    line: true,
+                }),
+                Block::Prose(p) => out.extend(questions_in(&p)),
+                _ => {}
+            }
+        }
+        if out.iter().any(|i| i.line) {
+            // Spec lines answer by their own number; questions only with the Q.
+            out.retain(|i| i.line);
+        }
+        out
+    }
+
+    /// The typed answers in the one spelling the agent's format names: `4: ok`, `9: your call`,
+    /// `Q2: ...`. The person writes `4.`, `Confirm` or `Agent's call`; the agent hears the
+    /// markers of its own format.
+    pub fn canonical(&self, typed: &str) -> String {
+        let phase = self.phase();
+        typed
+            .lines()
+            .map(|l| match typed_item(l) {
+                None => l.to_string(),
+                Some((n, q, rest)) => {
+                    let question = q || phase == Phase::Questions;
+                    let low = rest.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let body = match low.as_str() {
+                        "confirm" => "ok".to_string(),
+                        "agent's call" | "agents call" | "your call" => "your call".to_string(),
+                        _ => rest.to_string(),
+                    };
+                    if question {
+                        format!("Q{n}: {body}")
+                    } else {
+                        format!("{n}: {body}")
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn has_unsent(&self) -> bool {
@@ -593,12 +668,79 @@ impl Plan {
     }
 }
 
+/// `4: text` or `4. text` at the start of a line (`Q4` too): the number, whether it was written
+/// with the Q, and what follows.
+pub fn typed_item(line: &str) -> Option<(u32, bool, &str)> {
+    let t = line.trim_start().trim_start_matches('[');
+    let (q, t) = match t.strip_prefix(['Q', 'q']) {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    let end = t.find(|c: char| !c.is_ascii_digit())?;
+    if end == 0 {
+        return None;
+    }
+    let n: u32 = t[..end].parse().ok()?;
+    let rest = t[end..].trim_start_matches(']');
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('.'))?;
+    // "4.5 cm" is not an answer to item 4.
+    if line_is_decimal(t, end) {
+        return None;
+    }
+    Some((n, q, rest.trim()))
+}
+
+fn line_is_decimal(t: &str, end: usize) -> bool {
+    let b = t.as_bytes();
+    b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit)
+}
+
 /// `4: text` at the start of a line: the line's number and what follows.
 pub fn typed_answer(line: &str) -> Option<(u32, &str)> {
-    let t = line.trim_start().trim_start_matches('[');
-    let (n, rest) = t.split_once(':')?;
-    let n = n.trim().trim_end_matches(']');
-    Some((n.parse().ok()?, rest.trim()))
+    typed_item(line).map(|(n, _, r)| (n, r))
+}
+
+/// Which kind of item the person is answering: the numbered spec lines of the last message, or
+/// its numbered questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Questions,
+    Lines,
+}
+
+/// One numbered thing in the agent's last message that can be answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub n: u32,
+    pub text: String,
+    /// A spec line (`[N]`), not a question.
+    pub line: bool,
+}
+
+/// The numbered questions of a message: a line that starts `Q4.` or `4.`.
+pub fn questions_in(text: &str) -> Vec<Item> {
+    crate::text::lf(text)
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim_start().trim_start_matches(['*', '-', ' ']);
+            let t = t.strip_prefix(['Q', 'q']).unwrap_or(t);
+            let end = t.find(|c: char| !c.is_ascii_digit())?;
+            if end == 0 {
+                return None;
+            }
+            let rest = t[end..].strip_prefix(['.', ')'])?;
+            if !rest.starts_with(' ') {
+                return None;
+            }
+            Some(Item {
+                n: t[..end].parse().ok()?,
+                text: rest.trim().to_string(),
+                line: false,
+            })
+        })
+        .collect()
 }
 
 /// What a typed `N: rest` means: ok and its plain synonyms confirm, "your call" leaves it to
@@ -609,7 +751,9 @@ pub fn interpret(rest: &str) -> (State, String) {
         "ok" | "yes" | "confirm" | "confirmed" | "right" | "correct" | "keep" => {
             (State::Confirmed, String::new())
         }
-        "your call" | "your call!" => (State::YourCall, String::new()),
+        "your call" | "your call!" | "agent's call" | "agents call" | "agent's call!" => {
+            (State::YourCall, String::new())
+        }
         _ => {
             let r = rest
                 .trim()
@@ -781,6 +925,49 @@ fn ask(
     }
     if !out.session_id.is_empty() {
         plan.session = out.session_id;
+    }
+    let text = if out.last_text.trim().is_empty() {
+        out.text
+    } else {
+        out.last_text
+    };
+    if text.trim().is_empty() {
+        return Err(anyhow!(templates::message(Some(ws), "plan_empty", &[])));
+    }
+    Ok(text)
+}
+
+/// A one-off question to the interviewer's model about the finished plan: the system prompt is
+/// the template `template`, the plan's spec and tickets are in `prompt`. It never touches the
+/// interview's own session, only adds its cost.
+pub fn aside(
+    ws: &Workspace,
+    plan: &mut Plan,
+    template: &str,
+    vars: &[(&str, &str)],
+    prompt: &str,
+) -> Result<String> {
+    let setup = crate::setup::Setup::load(ws)?;
+    let backend = setup.backend(None)?;
+    let (_, mut req) = setup.chat_session(ws, crate::modes::Kind::Ask, None, None, &[])?;
+    req.spec.system_prompt = templates::text(Some(ws), template, vars);
+    if plan.mode == Mode::New {
+        req.spec.tools.clear();
+    }
+    let backend = setup.backend(Some(&req.spec.backend)).unwrap_or(backend);
+    let out = crate::engine::run_turn(
+        backend.as_ref(),
+        &crate::backend::TurnRequest {
+            spec: req.spec,
+            prompt: prompt.to_string(),
+        },
+        |_| {},
+    )?;
+    if let Some(e) = out.error {
+        return Err(anyhow!(e));
+    }
+    if let Some(d) = &out.done {
+        plan.cost += d.cost_usd;
     }
     let text = if out.last_text.trim().is_empty() {
         out.text
@@ -1018,6 +1205,31 @@ mod tests {
         assert!(!p.has_unsent());
         assert_eq!(interpret("your call").0, State::YourCall);
         assert_eq!(interpret("Ok.").0, State::Confirmed);
+    }
+
+    #[test]
+    fn answers_are_read_with_a_dot_a_colon_or_a_q_and_sent_in_the_agents_format() {
+        assert_eq!(typed_item("4. ok"), Some((4, false, "ok")));
+        assert_eq!(typed_item("Q2: yes"), Some((2, true, "yes")));
+        assert_eq!(typed_item("[7] x"), None);
+        assert_eq!(typed_item("4.5 cm wide"), None);
+        assert_eq!(typed_item("Quick note"), None);
+        let mut p = Plan::new("x");
+        p.agent_said("Stage: areas\nQ1. Tags?\nQ2. Search?");
+        assert_eq!(p.phase(), Phase::Questions);
+        assert_eq!(p.items().iter().map(|i| i.n).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            p.canonical("1. Confirm\n2. Agent's call"),
+            "Q1: ok\nQ2: your call"
+        );
+        assert_eq!(p.compose("1. yes, tags"), "Q1: yes, tags");
+        p.agent_said(MSG);
+        assert_eq!(p.phase(), Phase::Lines);
+        assert_eq!(p.items().len(), 2);
+        let m = p.compose("5. Confirm\n6. Agent's call\nQ1. no");
+        assert_eq!(m, "5: ok\n6: your call\nQ1: no");
+        assert_eq!(p.lines[&5].state, State::Confirmed);
+        assert_eq!(p.lines[&6].state, State::YourCall);
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub mod memory;
 pub mod models;
 pub mod modes;
 pub mod pi;
+pub mod cards;
 pub mod plan;
 pub mod profile;
 pub mod prompt;
