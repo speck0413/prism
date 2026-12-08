@@ -133,13 +133,21 @@ fn area_header(t: &str) -> Option<(u32, u32, String)> {
     ))
 }
 
-/// The ticket list in the first ```json block of `rest`.
+/// The ticket list in the ```json block of `rest`. A ticket's own text may hold a code fence, so
+/// the block ends at the last fence, or at the first one when that is what parses.
 fn tickets_in(rest: &str) -> Option<Vec<Ticket>> {
     let start = rest.find("```json")?;
     let body = &rest[start + 7..];
-    let end = body.find("```")?;
-    let v: Vec<Ticket> = serde_json::from_str(body[..end].trim()).ok()?;
-    (!v.is_empty()).then_some(v)
+    let mut ends: Vec<usize> = body.match_indices("```").map(|(i, _)| i).collect();
+    ends.reverse();
+    for end in ends {
+        if let Ok(v) = serde_json::from_str::<Vec<Ticket>>(body[..end].trim()) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -833,6 +841,15 @@ mod tests {
         assert_eq!(tickets.as_ref().unwrap()[0].lines, vec![5]);
         let b = parse("DONE\nReason: x\n```json\nnot json\n```");
         assert!(matches!(&b[0], Block::Done { tickets: None, .. }));
+    }
+
+    #[test]
+    fn a_ticket_that_holds_a_code_fence_does_not_end_the_block() {
+        let b = parse("DONE\nReason: x\n```json\n[{\"id\":\"T01\",\"title\":\"t\",\"acceptance\":\"see ```code``` here\",\"spec\":\"s\",\"lines\":[1],\"est_lines\":5}]\n```\nThanks");
+        let Block::Done { tickets, .. } = &b[0] else {
+            panic!()
+        };
+        assert_eq!(tickets.as_ref().unwrap().len(), 1);
     }
 
     #[test]

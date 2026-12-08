@@ -1431,16 +1431,25 @@ fn a_done_without_a_readable_ticket_list_is_asked_for_once_more_and_then_said_pl
     click(&mut h, "Plan it with me");
     type_into(&mut h, "What do you want to build", "a notes app");
     click(&mut h, "Start planning");
-    wait_until(&mut h, "error", |h| h.query_by_label_contains("ticket list could not be read").is_some());
+    wait_until(&mut h, "error", |h| {
+        h.query_by_label_contains("ticket list could not be read")
+            .is_some()
+    });
     // The repair ask was made, and the page shows everything the turn saved.
-    assert!(env.t("prompt.2").contains("no ticket list Prism can read"), "{}", env.t("prompt.2"));
+    assert!(
+        env.t("prompt.2").contains("no ticket list Prism can read"),
+        "{}",
+        env.t("prompt.2")
+    );
     let p = &prism_core::plan::Plan::all(&env.ws())[0];
     assert_eq!(p.messages.len(), 4);
     assert!(!h.state().plan_busy());
     // The next message goes on from the saved conversation, not from an older copy.
     type_into(&mut h, "Your answer", "send the tickets again");
     click(&mut h, "Send");
-    wait_until(&mut h, "q", |h| h.query_by_label_contains("Q1. Do you want tags?").is_some());
+    wait_until(&mut h, "q", |h| {
+        h.query_by_label_contains("Q1. Do you want tags?").is_some()
+    });
     let p = &prism_core::plan::Plan::all(&env.ws())[0];
     assert_eq!(p.messages.len(), 6);
 }
