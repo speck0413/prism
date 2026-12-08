@@ -6,6 +6,7 @@ pub mod agents;
 pub mod api;
 pub mod backend;
 pub mod breakdown;
+pub mod build;
 pub mod canary;
 pub mod catalogue;
 pub mod check;

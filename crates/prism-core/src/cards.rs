@@ -2,9 +2,8 @@
 //! edit, comment on, hold, drop, split, add to and archive them. What was done to a card is kept
 //! beside the ticket (`Plan::cards`), so the ticket list the build reads stays plain.
 //!
-//! Prism has no build run for these tickets yet, so nothing sets a card to in progress, needs
-//! attention or done by itself; the person can mark a card done when they did the work. The
-//! actions that need a run (Stop, Show evidence, rolling a comment in at a break) say so.
+//! The build (`build.rs`) sets a card to in progress, needs attention or done as it runs the
+//! cards; the person can also mark a card done when they did the work.
 
 use crate::plan::{Plan, Ticket};
 use crate::workspace::Workspace;
@@ -53,6 +52,21 @@ pub struct Card {
     /// What was wrong, when the card was reopened.
     #[serde(default)]
     pub fix_of: String,
+    /// Why the card is red, in plain words.
+    #[serde(default)]
+    pub reason: String,
+    /// The card this one is red for: it waits on it.
+    #[serde(default)]
+    pub waiting_on: String,
+    /// The commit of the build, when the card is green.
+    #[serde(default)]
+    pub commit: String,
+    /// What the build saw when the card passed: the check and the change.
+    #[serde(default)]
+    pub evidence: String,
+    /// A piece of a card that was too big: not split again.
+    #[serde(default)]
+    pub piece: bool,
 }
 
 /// A thought left on a card (`T03`) or an area (`area:2`).
@@ -85,6 +99,8 @@ pub enum Aside {
     Why,
     Add,
     Split,
+    /// Comments rolled in at a break: the cards that change.
+    Update,
 }
 
 impl Aside {
@@ -93,6 +109,7 @@ impl Aside {
             Aside::Why => "plan-card-why",
             Aside::Add => "plan-card-add",
             Aside::Split => "plan-card-split",
+            Aside::Update => "plan-card-update",
         }
     }
 }
@@ -106,6 +123,11 @@ pub struct Proposal {
 
 /// The size above which a card is too big to review in one go.
 pub const SPLIT_OVER: u64 = 300;
+
+/// The id of the last card of a build: the plan's acceptance test.
+pub const FINAL_ID: &str = "FINAL";
+/// The area the last card shows in (after every other).
+pub const FINAL_AREA: u32 = 9999;
 
 impl Plan {
     pub fn card(&self, id: &str) -> Card {
@@ -132,6 +154,9 @@ impl Plan {
     }
 
     fn area_name(&self, n: u32) -> String {
+        if n == FINAL_AREA {
+            return "Final check".to_string();
+        }
         self.lines
             .values()
             .find(|l| l.area == n && !l.area_name.is_empty())
@@ -325,6 +350,9 @@ impl Plan {
     }
 
     pub fn hold(&mut self, id: &str, on: bool) -> bool {
+        if self.card(id).status == Status::NeedsAttention {
+            self.stop_card(id);
+        }
         if self.started(id) {
             return false;
         }
@@ -355,7 +383,9 @@ impl Plan {
     /// A done card the person says is wrong: it goes back to not started as a fix, with what was
     /// wrong in its text. The fix gets its own check when the build runs.
     pub fn reopen(&mut self, id: &str, what_is_wrong: &str) -> bool {
-        if self.card(id).status != Status::Done || what_is_wrong.trim().is_empty() {
+        if !matches!(self.card(id).status, Status::Done | Status::NeedsAttention)
+            || what_is_wrong.trim().is_empty()
+        {
             return false;
         }
         let wrong = what_is_wrong.trim().to_string();
@@ -369,7 +399,106 @@ impl Plan {
         c.status = Status::NotStarted;
         c.archived = false;
         c.fix_of = wrong;
+        c.reason.clear();
+        c.waiting_on.clear();
+        self.release_waiting(id);
         true
+    }
+
+    /// A red card goes back to waiting (Retry, Stop, Hold): its reason goes, and the cards that
+    /// were red only for waiting on it go back to waiting too.
+    pub fn stop_card(&mut self, id: &str) -> bool {
+        if self.card(id).status != Status::NeedsAttention {
+            return false;
+        }
+        let c = self.card_mut(id);
+        c.status = Status::NotStarted;
+        c.reason.clear();
+        c.waiting_on.clear();
+        self.release_waiting(id);
+        true
+    }
+
+    fn release_waiting(&mut self, id: &str) {
+        let waiting: Vec<String> = self
+            .cards
+            .iter()
+            .filter(|(_, c)| c.status == Status::NeedsAttention && c.waiting_on == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for w in waiting {
+            self.stop_card(&w);
+        }
+    }
+
+    /// A card the build could not finish, with why in plain words.
+    pub fn fail_card(&mut self, id: &str, reason: &str, waiting_on: &str) {
+        let c = self.card_mut(id);
+        c.status = Status::NeedsAttention;
+        c.reason = reason.to_string();
+        c.waiting_on = waiting_on.to_string();
+    }
+
+    /// A build that stopped (or the app closed) leaves no card running.
+    pub fn recover(&mut self) -> bool {
+        let mut any = false;
+        for c in self.cards.values_mut().filter(|c| c.status == Status::InProgress) {
+            c.status = Status::NotStarted;
+            any = true;
+        }
+        any
+    }
+
+    /// The cards the build runs, in order: the person's list without held, dropped and archived
+    /// done cards, the final check last.
+    pub fn build_order(&self) -> Vec<Ticket> {
+        let mut v: Vec<Ticket> = self
+            .tickets
+            .iter()
+            .filter(|t| {
+                let c = self.card(&t.id);
+                !c.held && !c.dropped && t.id != FINAL_ID
+            })
+            .cloned()
+            .collect();
+        if let Some(f) = self.ticket(FINAL_ID) {
+            if !self.card(FINAL_ID).dropped {
+                v.push(f.clone());
+            }
+        }
+        v
+    }
+
+    /// The last card: the acceptance lines of all the others, to run as one check. Made (or
+    /// brought up to date) before the build starts and after the list changed.
+    pub fn ensure_final(&mut self) {
+        let acc: Vec<String> = self
+            .build_tickets()
+            .iter()
+            .filter(|t| !t.acceptance.trim().is_empty())
+            .map(|t| format!("- {}: {}", t.id, t.acceptance.trim()))
+            .collect();
+        if acc.is_empty() {
+            return;
+        }
+        let spec = format!(
+            "Run the finished app and try each of these checks as a tester would. Fix whatever fails, and change nothing else:\n{}",
+            acc.join("\n")
+        );
+        if self.started(FINAL_ID) {
+            return;
+        }
+        match self.tickets.iter_mut().find(|t| t.id == FINAL_ID) {
+            Some(t) => t.spec = spec,
+            None => self.tickets.push(Ticket {
+                id: FINAL_ID.into(),
+                title: "The whole app passes its acceptance test".into(),
+                acceptance: "Every acceptance line of the plan holds in the finished app.".into(),
+                spec,
+                ..Ticket::default()
+            }),
+        }
+        self.card_mut(FINAL_ID).area = Some(FINAL_AREA);
     }
 
     /// Hide a done card (or bring it back).
@@ -447,6 +576,12 @@ impl Plan {
             if self.lines_area_of(&t.id) != area {
                 self.card_mut(&t.id).area = Some(area);
             }
+            self.card_mut(&t.id).piece = true;
+        }
+        for t in self.tickets.iter_mut() {
+            if let Some(i) = t.depends.iter().position(|d| d == id) {
+                t.depends.splice(i..=i, ids.iter().cloned());
+            }
         }
         ids
     }
@@ -457,7 +592,7 @@ impl Plan {
             .iter()
             .filter(|t| {
                 let c = self.card(&t.id);
-                !c.held && !c.dropped
+                !c.held && !c.dropped && t.id != FINAL_ID
             })
             .cloned()
             .collect()

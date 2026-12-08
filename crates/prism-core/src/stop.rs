@@ -36,6 +36,13 @@ pub(crate) fn untrack(pgid: u32) {
     held(&GROUPS).retain(|g| *g != pgid);
 }
 
+/// Stop the processes the run started, without ending the program (a window's Stop now).
+pub fn kill_tracked() {
+    for g in held(&GROUPS).clone() {
+        crate::engine::kill_group(g);
+    }
+}
+
 /// The lock file to remove when the run is stopped.
 pub(crate) fn hold_lock(path: PathBuf) {
     *held(&LOCK) = Some(path);

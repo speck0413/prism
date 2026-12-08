@@ -1,0 +1,879 @@
+//! Building a finished plan: the cards run one at a time, in list order, each as an ordinary
+//! Prism run (the run's own small-to-bigger route, its own check), and each green card is one
+//! commit on a branch of the person's project. The state of every card is kept in the plan file,
+//! so a build that was stopped, or a Prism that was closed, carries on from the first card that
+//! is not green.
+//!
+//! What a card run does (the model, the check, the git commands) sits behind `Runner`; the
+//! `ScriptRunner` of this file stands in for it in tests.
+
+use crate::cards::{Aside, Status, FINAL_ID};
+use crate::plan::{Plan, Ticket};
+use crate::workspace::Workspace;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// Held while the plan file is read, changed and saved, by the build and by the window, so
+/// neither loses what the other did.
+pub fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the person asked of a running build.
+#[derive(Debug, Default)]
+pub struct Ctl(AtomicU8);
+
+impl Ctl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    /// Finish the card that runs, then stop.
+    pub fn stop_after_card(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    /// Stop the run that is going now; its card goes back to waiting.
+    pub fn stop_now(&self) {
+        self.0.store(2, Ordering::SeqCst);
+        crate::stop::kill_tracked();
+    }
+    fn level(&self) -> u8 {
+        self.0.load(Ordering::SeqCst)
+    }
+    pub fn stopping(&self) -> bool {
+        self.level() > 0
+    }
+}
+
+/// How a card's run ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// The check passed; what it showed.
+    Green(String),
+    /// Still failing after the route; why, in plain words.
+    Red(String),
+}
+
+/// A commit of a green card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Commit {
+    pub hash: String,
+    pub stat: String,
+}
+
+/// What reading the comments at a break changed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RollIn {
+    pub note: String,
+    /// Cards with new words (id, title, acceptance, spec).
+    pub edits: Vec<Ticket>,
+}
+
+pub trait Runner: Send {
+    /// Get the project ready: the plan's branch, a clean start.
+    fn prepare(&mut self, branch: &str) -> Result<()>;
+    /// Run one card to its end.
+    fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict>;
+    /// Lines changed since the last commit.
+    fn changed_lines(&mut self) -> Result<u64>;
+    /// Commit what the card changed.
+    fn commit(&mut self, card: &Ticket) -> Result<Commit>;
+    /// Throw away what the card changed.
+    fn discard(&mut self) -> Result<()>;
+    /// Cut a card that came out too big into pieces (none: it stays one).
+    fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>>;
+    /// Read the comments and say which cards that have not started change.
+    fn roll_in(&mut self, plan: &mut Plan, said: &str) -> Result<RollIn>;
+}
+
+/// How a build ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// Every card is green.
+    Finished,
+    /// The person stopped it.
+    Stopped,
+    /// Cards are red and need the person.
+    NeedsYou,
+}
+
+/// Change the saved plan under the lock.
+pub fn edit<R>(ws: &Workspace, id: &str, f: impl FnOnce(&mut Plan) -> R) -> Result<R> {
+    let _g = lock();
+    let mut p = Plan::load(ws, id).ok_or_else(|| anyhow!("The plan is gone."))?;
+    let r = f(&mut p);
+    p.save(ws)?;
+    p.write_outputs(ws)?;
+    Ok(r)
+}
+
+fn slug(p: &Plan) -> String {
+    let words: Vec<String> = p
+        .idea
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(str::to_lowercase)
+        .collect();
+    if words.is_empty() {
+        p.id.clone()
+    } else {
+        words.join("-")
+    }
+}
+
+/// The branch the build commits to.
+pub fn branch_name(p: &Plan) -> String {
+    format!("prism/plan-{}", slug(p))
+}
+
+enum Pick {
+    Card(Ticket),
+    Nothing,
+}
+
+/// The next card to run; cards that wait on a red card turn red. Under the lock, on `p`.
+fn pick(p: &mut Plan) -> Pick {
+    let order = p.build_order();
+    let ids: Vec<String> = order.iter().map(|t| t.id.clone()).collect();
+    let mut pending = false;
+    for t in &order {
+        if p.card(&t.id).status != Status::NotStarted {
+            continue;
+        }
+        // The last card needs every other card.
+        let deps: Vec<String> = if t.id == FINAL_ID {
+            ids.iter().filter(|i| *i != FINAL_ID).cloned().collect()
+        } else {
+            t.depends.iter().filter(|d| ids.contains(d)).cloned().collect()
+        };
+        let red = deps
+            .iter()
+            .find(|d| p.card(d).status == Status::NeedsAttention);
+        if let Some(d) = red {
+            let d = d.clone();
+            let what = p.ticket(&d).map(|x| x.title.clone()).unwrap_or_default();
+            p.fail_card(&t.id, &format!("Waiting on {d} {what}, which needs you."), &d);
+            continue;
+        }
+        if deps.iter().all(|d| p.card(d).status == Status::Done) {
+            return Pick::Card(t.clone());
+        }
+        pending = true;
+    }
+    if pending {
+        // Waiting on cards that can never start (a loop, or a card that is held).
+        for t in &order {
+            if p.card(&t.id).status != Status::NotStarted {
+                continue;
+            }
+            let dep = t
+                .depends
+                .iter()
+                .find(|d| p.card(d).status != Status::Done)
+                .cloned()
+                .or_else(|| {
+                    (t.id == FINAL_ID)
+                        .then(|| ids.iter().find(|i| p.card(i).status != Status::Done).cloned())
+                        .flatten()
+                });
+            if let Some(d) = dep {
+                p.fail_card(&t.id, &format!("Waiting on {d}, which cannot start."), &d);
+            }
+        }
+    }
+    Pick::Nothing
+}
+
+/// Build the plan `plan_id` to its end, or until stopped. Card states are saved as they change.
+pub fn build(
+    ws: &Workspace,
+    plan_id: &str,
+    r: &mut dyn Runner,
+    ctl: &Ctl,
+    split_over: u64,
+) -> Result<End> {
+    let branch = {
+        let _g = lock();
+        let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
+        p.recover();
+        p.ensure_final();
+        if p.build_branch.is_empty() {
+            p.build_branch = branch_name(&p);
+        }
+        p.save(ws)?;
+        p.write_outputs(ws)?;
+        p.build_branch
+    };
+    r.prepare(&branch)?;
+    loop {
+        if ctl.stopping() {
+            return Ok(End::Stopped);
+        }
+        // Between cards: comments the person left are read now.
+        let queued = {
+            let _g = lock();
+            let p = Plan::load(ws, plan_id).context("The plan is gone.")?;
+            p.comments.iter().any(|c| !c.rolled_in)
+        };
+        if queued {
+            roll_in(ws, plan_id, r)?;
+        }
+        let next = edit(ws, plan_id, |p| {
+            p.ensure_final();
+            match pick(p) {
+                Pick::Card(t) => {
+                    let c = p.cards.entry(t.id.clone()).or_default();
+                    c.status = Status::InProgress;
+                    c.reason.clear();
+                    c.waiting_on.clear();
+                    if p.next_card == t.id {
+                        p.next_card.clear();
+                    }
+                    Some(t)
+                }
+                Pick::Nothing => None,
+            }
+        })?;
+        let Some(t) = next else {
+            let p = Plan::load(ws, plan_id).context("The plan is gone.")?;
+            let red = p
+                .build_order()
+                .iter()
+                .any(|t| p.card(&t.id).status == Status::NeedsAttention);
+            return Ok(if red { End::NeedsYou } else { End::Finished });
+        };
+        let id = t.id.clone();
+        let verdict = r.run(&t, ctl);
+        if ctl.level() >= 2 {
+            let _ = r.discard();
+            edit(ws, plan_id, |p| {
+                p.cards.entry(id.clone()).or_default().status = Status::NotStarted
+            })?;
+            return Ok(End::Stopped);
+        }
+        match verdict {
+            Err(e) => finish_red(ws, plan_id, r, &id, &format!("{e:#}"))?,
+            Ok(Verdict::Red(why)) => finish_red(ws, plan_id, r, &id, &why)?,
+            Ok(Verdict::Green(evidence)) => {
+                let lines = r.changed_lines().unwrap_or(0);
+                let piece = Plan::load(ws, plan_id).is_some_and(|p| p.card(&id).piece);
+                if lines > split_over && !piece && id != FINAL_ID {
+                    if let Some(()) = try_split(ws, plan_id, r, &id)? {
+                        continue;
+                    }
+                }
+                match r.commit(&t) {
+                    Ok(c) => {
+                        edit(ws, plan_id, |p| {
+                            let k = p.cards.entry(id.clone()).or_default();
+                            k.status = Status::Done;
+                            k.commit = c.hash.clone();
+                            k.evidence = format!("{evidence}\n{}", c.stat);
+                            k.reason.clear();
+                        })?;
+                    }
+                    Err(e) => finish_red(
+                        ws,
+                        plan_id,
+                        r,
+                        &id,
+                        &format!("The work passed its check but could not be committed: {e:#}"),
+                    )?,
+                }
+            }
+        }
+    }
+}
+
+fn finish_red(ws: &Workspace, plan_id: &str, r: &mut dyn Runner, id: &str, why: &str) -> Result<()> {
+    let _ = r.discard();
+    edit(ws, plan_id, |p| p.fail_card(id, why, ""))
+}
+
+/// The card's change is too big: have it cut into pieces and throw this try away. `Some`: it
+/// was split (the pieces run next).
+fn try_split(ws: &Workspace, plan_id: &str, r: &mut dyn Runner, id: &str) -> Result<Option<()>> {
+    let mut snapshot = {
+        let _g = lock();
+        Plan::load(ws, plan_id).context("The plan is gone.")?
+    };
+    let before = snapshot.cost;
+    let pieces = r.split(&mut snapshot, id).unwrap_or_default();
+    let spent = snapshot.cost - before;
+    if pieces.len() < 2 {
+        return Ok(None);
+    }
+    r.discard()?;
+    edit(ws, plan_id, |p| {
+        p.cost += spent;
+        if let Some(c) = p.cards.get_mut(id) {
+            c.status = Status::NotStarted;
+        }
+        p.split(id, pieces);
+        p.ensure_final();
+    })?;
+    Ok(Some(()))
+}
+
+fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
+    let (mut snapshot, said) = {
+        let _g = lock();
+        let mut p = Plan::load(ws, plan_id).context("The plan is gone.")?;
+        let cs = p.roll_in_comments();
+        let said = cs
+            .iter()
+            .map(|c| format!("{}: {}", c.target, c.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        p.save(ws)?;
+        (p, said)
+    };
+    let before = snapshot.cost;
+    let out = r.roll_in(&mut snapshot, &said);
+    let spent = snapshot.cost - before;
+    edit(ws, plan_id, |p| {
+        p.cost += spent;
+        match out {
+            Ok(o) => {
+                let mut changed = Vec::new();
+                for e in &o.edits {
+                    if p.edit_card(&e.id, &e.title, &e.acceptance, &e.spec).is_ok() {
+                        changed.push(e.id.clone());
+                    }
+                }
+                p.ensure_final();
+                p.build_note = if changed.is_empty() {
+                    if o.note.trim().is_empty() {
+                        "Comments read; no card needed to change.".to_string()
+                    } else {
+                        o.note.trim().to_string()
+                    }
+                } else {
+                    format!("Comments read; changed {}. {}", changed.join(", "), o.note.trim())
+                };
+            }
+            Err(e) => p.build_note = format!("Comments could not be read yet ({e:#}); they stay queued."),
+        }
+    })
+}
+
+// ---- the real runner --------------------------------------------------------------------
+
+/// The words of a card's run: what to build, and how a tester looks at it.
+pub fn card_request(t: &Ticket) -> String {
+    let mut s = format!("Build this card of the plan: {}", t.title.trim());
+    if !t.spec.trim().is_empty() {
+        s.push_str(&format!("\n\n{}", t.spec.trim()));
+    }
+    if !t.acceptance.trim().is_empty() {
+        s.push_str(&format!("\n\nIt is done when: {}", t.acceptance.trim()));
+    }
+    s
+}
+
+pub struct RealRunner {
+    ws: Workspace,
+    setup: crate::setup::Setup,
+}
+
+impl RealRunner {
+    pub fn new(ws: &Workspace) -> Result<Self> {
+        Ok(Self {
+            ws: ws.clone(),
+            setup: crate::setup::Setup::load(ws)?,
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&self.ws.root)
+            .output()
+            .context("git could not be started")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.first().unwrap_or(&""),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn ok(&self, args: &[&str]) -> bool {
+        self.git(args).is_ok()
+    }
+
+    fn stage(&self) -> Result<()> {
+        self.git(&["add", "-A", "--", ".", ":(exclude).prism", ":(exclude)plan"])
+            .map(|_| ())
+    }
+
+    fn commit_all(&self, msg: &str) -> Result<()> {
+        let mut a: Vec<String> = Vec::new();
+        for (k, v) in [("user.name", "Prism"), ("user.email", "prism@localhost")] {
+            if self.git(&["config", k]).map_or(true, |s| s.trim().is_empty()) {
+                a.push("-c".into());
+                a.push(format!("{k}={v}"));
+            }
+        }
+        a.extend(["commit", "-q", "-m", msg].map(String::from));
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        self.git(&a).map(|_| ())
+    }
+}
+
+impl Runner for RealRunner {
+    fn prepare(&mut self, branch: &str) -> Result<()> {
+        if !self.ok(&["rev-parse", "--git-dir"]) {
+            self.git(&["init", "-q"])?;
+        }
+        if self.ok(&["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]) {
+            self.git(&["checkout", "-q", branch])?;
+        } else {
+            self.git(&["checkout", "-q", "-b", branch])?;
+        }
+        // What was there before the build is committed first, so a discarded card never takes
+        // the person's own work with it.
+        self.stage()?;
+        if !self.ok(&["diff", "--cached", "--quiet"]) {
+            self.commit_all("Before the plan build")?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict> {
+        use crate::run::{self, Choice, Opts, Outcome};
+        let mut opts = Opts {
+            request: card_request(card),
+            ..Opts::default()
+        };
+        let mut log = |_: &str| {};
+        for _ in 0..4 {
+            let out = run::run(&self.ws, &self.setup, &opts, &mut log)?;
+            if ctl.level() >= 2 {
+                return Ok(Verdict::Red("Stopped.".into()));
+            }
+            match out {
+                Outcome::Done => {
+                    let cmd = run::gate_command(&self.ws.root, &self.setup.config);
+                    let spent = crate::runstate::RunState::load(&self.ws, 0, "run")
+                        .map_or(0.0, |s| s.spent_usd);
+                    crate::runstate::RunState::clear(&self.ws);
+                    let what = match cmd {
+                        Some(c) => format!("The check passed: {c}"),
+                        None => "No project check; the agent said it was done.".to_string(),
+                    };
+                    return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
+                }
+                Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
+                Outcome::NeedsYou { why } => return Ok(Verdict::Red(why)),
+                Outcome::Choose(rec) => {
+                    if rec.options.iter().any(|o| o.id == "size-up") {
+                        opts = Opts {
+                            choice: Some(Choice::SizeUp),
+                            ..Opts::default()
+                        };
+                    } else {
+                        return Ok(Verdict::Red(rec.why));
+                    }
+                }
+            }
+        }
+        Ok(Verdict::Red("The check still fails.".into()))
+    }
+
+    fn changed_lines(&mut self) -> Result<u64> {
+        self.stage()?;
+        let s = self.git(&["diff", "--cached", "--numstat"])?;
+        Ok(s.lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                Some(f.next()?.parse::<u64>().ok()? + f.next()?.parse::<u64>().ok()?)
+            })
+            .sum())
+    }
+
+    fn commit(&mut self, card: &Ticket) -> Result<Commit> {
+        self.stage()?;
+        if self.ok(&["diff", "--cached", "--quiet"]) {
+            let hash = self
+                .git(&["rev-parse", "--short", "HEAD"])
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            return Ok(Commit {
+                hash,
+                stat: "No change was needed.".into(),
+            });
+        }
+        self.commit_all(&format!("{} {}", card.id, card.title.trim()))?;
+        let hash = self.git(&["rev-parse", "--short", "HEAD"])?.trim().to_string();
+        let stat = self.git(&["show", "--stat", "--format=", "HEAD"])?;
+        let lines: Vec<&str> = stat.lines().collect();
+        let stat = lines[lines.len().saturating_sub(12)..].join("\n");
+        Ok(Commit {
+            hash,
+            stat: stat.trim().to_string(),
+        })
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        crate::runstate::RunState::clear(&self.ws);
+        if self.ok(&["rev-parse", "--verify", "-q", "HEAD"]) {
+            self.git(&["reset", "-q", "--hard"])?;
+        }
+        self.git(&["clean", "-fdq", "--", ".", ":(exclude).prism", ":(exclude)plan"])
+            .map(|_| ())
+    }
+
+    fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>> {
+        Ok(plan
+            .card_turn(&self.ws, Aside::Split, Some(id), 0, "Split this card.")?
+            .cards)
+    }
+
+    fn roll_in(&mut self, plan: &mut Plan, said: &str) -> Result<RollIn> {
+        let p = plan.card_turn(&self.ws, Aside::Update, None, 0, said)?;
+        Ok(RollIn {
+            note: p.text,
+            edits: p.cards,
+        })
+    }
+}
+
+// ---- how the window gets its runner -----------------------------------------------------
+
+type Factory = Arc<dyn Fn(&Workspace) -> Result<Box<dyn Runner>> + Send + Sync>;
+static FACTORY: Mutex<Option<Factory>> = Mutex::new(None);
+
+/// Tests give the window a runner of their own; `None` goes back to the real one.
+pub fn set_runner_factory(f: Option<Factory>) {
+    *FACTORY.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+pub fn make_runner(ws: &Workspace) -> Result<Box<dyn Runner>> {
+    let f = FACTORY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match f {
+        Some(f) => f(ws),
+        None => Ok(Box::new(RealRunner::new(ws)?)),
+    }
+}
+
+// ---- a runner for tests -----------------------------------------------------------------
+
+/// Green for every card unless it is told otherwise; records what it was asked to do.
+#[derive(Default)]
+pub struct ScriptRunner {
+    /// Card id -> verdicts, one per run (the last one repeats); a card not in the map is green.
+    pub verdicts: BTreeMap<String, Vec<Verdict>>,
+    /// Card id -> changed lines of its work.
+    pub lines: BTreeMap<String, u64>,
+    /// What a split of a card gives.
+    pub pieces: BTreeMap<String, Vec<Ticket>>,
+    /// What a roll-in gives.
+    pub roll: Option<RollIn>,
+    /// A pause in each card's run, in milliseconds.
+    pub delay_ms: u64,
+    /// What happened, in order: `run T01`, `commit T01`, `discard`, `split T02`, `roll-in`.
+    pub log: Vec<String>,
+    /// Called at the start of every run (a test's hook to act while a card runs).
+    pub on_run: Option<Box<dyn FnMut(&Ticket) + Send>>,
+    n: u32,
+    current: String,
+}
+
+impl Runner for ScriptRunner {
+    fn prepare(&mut self, branch: &str) -> Result<()> {
+        self.log.push(format!("prepare {branch}"));
+        Ok(())
+    }
+    fn run(&mut self, card: &Ticket, _ctl: &Ctl) -> Result<Verdict> {
+        self.log.push(format!("run {}", card.id));
+        self.current = card.id.clone();
+        if let Some(f) = self.on_run.as_mut() {
+            f(card);
+        }
+        if self.delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
+        let n = self.log.iter().filter(|l| **l == format!("run {}", card.id)).count();
+        Ok(match self.verdicts.get(&card.id) {
+            Some(v) if !v.is_empty() => v[(n - 1).min(v.len() - 1)].clone(),
+            _ => Verdict::Green("The check passed.".into()),
+        })
+    }
+    fn changed_lines(&mut self) -> Result<u64> {
+        Ok(self.lines.get(&self.current).copied().unwrap_or(10))
+    }
+    fn commit(&mut self, card: &Ticket) -> Result<Commit> {
+        self.n += 1;
+        self.log.push(format!("commit {}", card.id));
+        Ok(Commit {
+            hash: format!("c{:06}", self.n),
+            stat: "1 file changed, 10 insertions(+)".into(),
+        })
+    }
+    fn discard(&mut self) -> Result<()> {
+        self.log.push("discard".into());
+        Ok(())
+    }
+    fn split(&mut self, _plan: &mut Plan, id: &str) -> Result<Vec<Ticket>> {
+        self.log.push(format!("split {id}"));
+        Ok(self.pieces.get(id).cloned().unwrap_or_default())
+    }
+    fn roll_in(&mut self, _plan: &mut Plan, _said: &str) -> Result<RollIn> {
+        self.log.push("roll-in".into());
+        Ok(self.roll.clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cards::Card;
+
+    fn tk(id: &str, deps: &[&str]) -> Ticket {
+        Ticket {
+            id: id.into(),
+            title: format!("title {id}"),
+            acceptance: format!("see {id}"),
+            spec: format!("spec {id}"),
+            depends: deps.iter().map(|s| s.to_string()).collect(),
+            ..Ticket::default()
+        }
+    }
+
+    fn setup(tickets: Vec<Ticket>) -> (tempfile::TempDir, Workspace, String) {
+        let d = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let ws = Workspace::at(d.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut p = Plan::new("a notes app");
+        p.tickets = tickets;
+        p.save(&ws).unwrap();
+        let id = p.id.clone();
+        (d, ws, id)
+    }
+
+    fn status(ws: &Workspace, id: &str, c: &str) -> Status {
+        Plan::load(ws, id).unwrap().card(c).status
+    }
+
+    fn runs(r: &ScriptRunner) -> Vec<&str> {
+        r.log.iter().filter(|l| l.starts_with("run ")).map(|l| &l[4..]).collect()
+    }
+
+    #[test]
+    fn cards_run_one_at_a_time_in_list_order_one_commit_each_then_the_final_check() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
+        let mut r = ScriptRunner::default();
+        let end = build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(end, End::Finished);
+        assert_eq!(runs(&r), ["T01", "T02", "T03", "FINAL"]);
+        assert_eq!(r.log.iter().filter(|l| l.starts_with("commit")).count(), 4);
+        assert!(r.log[0].starts_with("prepare prism/plan-a-notes-app"));
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!(p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done));
+        assert_eq!(p.card("T02").commit, "c000002");
+        assert!(p.card("T01").evidence.contains("1 file changed"));
+        // The final card is not in the ticket list the build reads.
+        assert!(p.build_tickets().iter().all(|t| t.id != FINAL_ID));
+    }
+
+    #[test]
+    fn a_card_that_stays_red_turns_its_dependents_red_and_others_still_run() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &["T01"]), tk("T03", &[]), tk("T04", &["T02"])]);
+        let mut r = ScriptRunner::default();
+        r.verdicts.insert("T01".into(), vec![Verdict::Red("the check still fails".into())]);
+        let end = build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(end, End::NeedsYou);
+        assert_eq!(runs(&r), ["T01", "T03"]);
+        let p = Plan::load(&ws, &id).unwrap();
+        assert_eq!(p.card("T01").reason, "the check still fails");
+        assert_eq!(p.card("T02").status, Status::NeedsAttention);
+        assert!(p.card("T02").reason.contains("Waiting on T01"), "{}", p.card("T02").reason);
+        assert_eq!(p.card("T04").status, Status::NeedsAttention, "red spreads down the chain");
+        assert_eq!(p.card("T03").status, Status::Done);
+        assert_eq!(p.card("FINAL").status, Status::NeedsAttention);
+        // Retry releases the cards that only waited; the build then finishes.
+        edit(&ws, &id, |p| p.stop_card("T01")).unwrap();
+        let p = Plan::load(&ws, &id).unwrap();
+        assert_eq!(p.card("T02").status, Status::NotStarted);
+        assert_eq!(p.card("T04").status, Status::NotStarted);
+        r.verdicts.clear();
+        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+    }
+
+    #[test]
+    fn a_card_waits_for_a_dependency_later_in_the_list() {
+        let (_d, ws, id) = setup(vec![tk("T01", &["T02"]), tk("T02", &[])]);
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T02", "T01", "FINAL"]);
+    }
+
+    #[test]
+    fn a_dependency_loop_ends_red_not_stuck() {
+        let (_d, ws, id) = setup(vec![tk("T01", &["T02"]), tk("T02", &["T01"])]);
+        let mut r = ScriptRunner::default();
+        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
+        assert_eq!(status(&ws, &id, "T01"), Status::NeedsAttention);
+    }
+
+    #[test]
+    fn held_and_dropped_cards_are_skipped() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
+        edit(&ws, &id, |p| {
+            p.hold("T01", true);
+            p.drop_card("T03");
+        })
+        .unwrap();
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T02", "FINAL"]);
+    }
+
+    #[test]
+    fn stop_after_this_card_finishes_it_and_resume_continues_from_the_first_not_green() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
+        let ctl = Ctl::new();
+        let c2 = ctl.clone();
+        let mut r = ScriptRunner::default();
+        r.on_run = Some(Box::new(move |t| {
+            if t.id == "T02" {
+                c2.stop_after_card();
+            }
+        }));
+        assert_eq!(build(&ws, &id, &mut r, &ctl, 300).unwrap(), End::Stopped);
+        assert_eq!(runs(&r), ["T01", "T02"]);
+        assert_eq!(status(&ws, &id, "T02"), Status::Done);
+        assert_eq!(status(&ws, &id, "T03"), Status::NotStarted);
+        // A new run of Prism: a fresh runner and a fresh Ctl.
+        let mut r2 = ScriptRunner::default();
+        assert_eq!(build(&ws, &id, &mut r2, &Ctl::default(), 300).unwrap(), End::Finished);
+        assert_eq!(runs(&r2), ["T03", "FINAL"]);
+    }
+
+    #[test]
+    fn stop_now_discards_the_card_and_it_goes_back_to_waiting() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
+        let ctl = Ctl::new();
+        let c2 = ctl.clone();
+        let mut r = ScriptRunner::default();
+        r.on_run = Some(Box::new(move |t| {
+            if t.id == "T02" {
+                c2.stop_now();
+            }
+        }));
+        assert_eq!(build(&ws, &id, &mut r, &ctl, 300).unwrap(), End::Stopped);
+        assert_eq!(status(&ws, &id, "T01"), Status::Done);
+        assert_eq!(status(&ws, &id, "T02"), Status::NotStarted);
+        assert!(r.log.contains(&"discard".to_string()));
+        assert!(!r.log.contains(&"commit T02".to_string()));
+    }
+
+    #[test]
+    fn a_closed_prism_leaves_a_card_in_progress_that_resume_runs_again() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
+        edit(&ws, &id, |p| {
+            p.cards.insert("T01".into(), Card { status: Status::Done, ..Card::default() });
+            p.cards.insert("T02".into(), Card { status: Status::InProgress, ..Card::default() });
+        })
+        .unwrap();
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T02", "FINAL"]);
+    }
+
+    #[test]
+    fn comments_are_read_between_cards_and_change_cards_not_started_only() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
+        let mut r = ScriptRunner::default();
+        // The person comments while T01 runs.
+        let w2 = ws.clone();
+        let id2 = id.clone();
+        r.on_run = Some(Box::new(move |t| {
+            if t.id == "T01" {
+                edit(&w2, &id2, |p| p.comment("T02", "make it blue")).unwrap();
+            }
+        }));
+        r.roll = Some(RollIn {
+            note: "T02 is blue now.".into(),
+            edits: vec![
+                Ticket { id: "T02".into(), title: "Blue".into(), acceptance: "blue".into(), spec: "blue".into(), ..Ticket::default() },
+                Ticket { id: "T01".into(), title: "Hacked".into(), ..Ticket::default() },
+            ],
+        });
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        let at = |l: &str| r.log.iter().position(|x| x == l).unwrap();
+        assert!(at("run T01") < at("roll-in") && at("roll-in") < at("run T02"));
+        let p = Plan::load(&ws, &id).unwrap();
+        assert_eq!(p.ticket("T02").unwrap().title, "Blue");
+        assert_eq!(p.ticket("T01").unwrap().title, "title T01", "a done card is not changed");
+        assert!(p.build_note.contains("changed T02"), "{}", p.build_note);
+        assert_eq!(p.queued("T02"), 0);
+    }
+
+    #[test]
+    fn a_change_over_the_limit_is_split_before_it_is_committed() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &["T01"])]);
+        let mut r = ScriptRunner::default();
+        r.lines.insert("T01".into(), 450);
+        r.pieces.insert("T01".into(), vec![tk("", &[]), tk("", &[])]);
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T01", "T03", "T04", "T02", "FINAL"]);
+        let at = |l: &str| r.log.iter().position(|x| x == l).unwrap();
+        assert!(at("split T01") < at("commit T03"));
+        assert!(!r.log.contains(&"commit T01".to_string()));
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!(p.ticket("T01").is_none());
+        assert_eq!(p.ticket("T02").unwrap().depends, ["T03", "T04"]);
+        assert!(p.card("T03").piece);
+    }
+
+    #[test]
+    fn a_change_over_the_limit_that_cannot_be_split_is_committed_as_it_is() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut r = ScriptRunner::default();
+        r.lines.insert("T01".into(), 450);
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert!(r.log.contains(&"commit T01".to_string()));
+    }
+
+    #[test]
+    fn the_state_survives_a_restart() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
+        let mut r = ScriptRunner::default();
+        r.verdicts.insert("T02".into(), vec![Verdict::Red("no luck".into())]);
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        // Read from disk as a new process would.
+        let p = Plan::all(&ws).remove(0);
+        assert_eq!(p.card("T01").status, Status::Done);
+        assert!(!p.card("T01").commit.is_empty());
+        assert_eq!(p.card("T02").status, Status::NeedsAttention);
+        assert_eq!(p.card("T02").reason, "no luck");
+        assert_eq!(p.build_branch, "prism/plan-a-notes-app");
+    }
+
+    #[test]
+    fn reopen_with_a_note_and_hold_work_on_a_red_card() {
+        let (_d, _ws, _id) = setup(vec![tk("T01", &[])]);
+        let mut p = Plan::new("x");
+        p.tickets = vec![tk("T01", &[]), tk("T02", &["T01"])];
+        p.fail_card("T01", "failing", "");
+        p.fail_card("T02", "Waiting on T01", "T01");
+        assert!(p.reopen("T01", "use a different name"));
+        assert_eq!(p.card("T01").status, Status::NotStarted);
+        assert!(p.ticket("T01").unwrap().acceptance.contains("use a different name"));
+        assert_eq!(p.card("T02").status, Status::NotStarted);
+        p.fail_card("T01", "failing", "");
+        assert!(p.hold("T01", true));
+        assert!(p.card("T01").held && p.card("T01").status == Status::NotStarted);
+    }
+}

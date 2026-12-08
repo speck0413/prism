@@ -53,6 +53,9 @@ pub struct Ticket {
     pub lines: Vec<u32>,
     #[serde(default)]
     pub est_lines: u64,
+    /// Ids of the tickets that must be built (green) before this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 /// Read the agent's message by the format. Lines in a ```json block after `DONE` are not read as
@@ -284,6 +287,12 @@ pub struct Plan {
     /// The card the person asked to be done next.
     #[serde(default)]
     pub next_card: String,
+    /// The branch of the user's project the build commits to.
+    #[serde(default)]
+    pub build_branch: String,
+    /// What the last roll-in of comments changed, in a sentence.
+    #[serde(default)]
+    pub build_note: String,
     #[serde(default)]
     pub cost: f64,
     /// The session's running total as the last turn reported it (a resumed session reports its whole total each turn).

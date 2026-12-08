@@ -64,6 +64,9 @@ enabled = true                   # false: the session runs once; no e2e or ui ch
 [budget]                         # what a whole run may spend, over all its rounds together
 run_usd = 10.0                   # stops the run as needs-you at this many dollars (0 = no cap); each round is capped at what is left. About 3x the dearest run measured, below 3 rounds at the per-call cap
 
+[build]                          # building a finished plan, card by card
+split_over = 300                 # a card whose change is over this many lines is split into smaller cards before it is committed
+
 [testbench]                      # `prism run --blind` (a testbench author); no model is called
 blind = ["rtl", "src"]           # folders a blind run cannot read: the sandbox hides them
 

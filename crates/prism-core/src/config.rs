@@ -37,6 +37,7 @@ pub struct Config {
     pub prompt: PromptConfig,
     pub gates: GatesConfig,
     pub budget: BudgetConfig,
+    pub build: BuildConfig,
     pub testbench: TestbenchConfig,
     pub route: RouteConfig,
     pub escalate: EscalateConfig,
@@ -328,6 +329,20 @@ pub struct GatesConfig {
 impl Default for GatesConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+/// `[build]`: building a finished plan card by card.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BuildConfig {
+    /// A card whose change is over this many lines is split before it is committed.
+    pub split_over: u64,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self { split_over: 300 }
     }
 }
 
@@ -682,6 +697,7 @@ impl Default for Config {
             prompt: PromptConfig::default(),
             gates: GatesConfig::default(),
             budget: BudgetConfig::default(),
+            build: BuildConfig::default(),
             testbench: TestbenchConfig::default(),
             route: RouteConfig::default(),
             escalate: EscalateConfig::default(),
@@ -800,6 +816,7 @@ mod tests {
         assert_eq!(parsed.prompt, d.prompt);
         assert_eq!(parsed.gates, d.gates);
         assert_eq!(parsed.budget, d.budget);
+        assert_eq!(parsed.build, d.build);
         // Nothing else in the template differs from the code's defaults either.
         let mut whole = parsed.clone();
         whole.council = None;
@@ -825,6 +842,7 @@ mod tests {
             ("prompt", format!("{:?}", d.prompt)),
             ("gates", format!("{:?}", d.gates)),
             ("budget", format!("{:?}", d.budget)),
+            ("build", format!("{:?}", d.build)),
             ("testbench", format!("{:?}", d.testbench)),
             ("route", format!("{:?}", d.route)),
         ];
