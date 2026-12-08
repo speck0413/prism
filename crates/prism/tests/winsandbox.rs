@@ -309,6 +309,58 @@ fn killing_the_launcher_ends_the_whole_tree() {
 
 #[test]
 #[ignore]
+fn stop_on_the_runs_page_ends_the_whole_tree_including_a_background_child() {
+    // What the Runs page's Stop does: `stop::cancel()` while a run's call is going. The call is
+    // started as the engine starts one (inside the sandbox) and leaves a background child.
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = workspace("stop-tree");
+    let s = sb(&ws, &[], &[]);
+    let (bin, args) = s.wrap(
+        "cmd",
+        &[
+            "/d".to_string(),
+            "/c".to_string(),
+            "start /b ping -n 4331 127.0.0.1 >nul & powershell -NoProfile -Command Start-Sleep 4332"
+                .to_string(),
+        ],
+    );
+    let spec = prism_core::engine::ProcessSpec {
+        ws: ws.clone(),
+        backend: "smoke".into(),
+        binary: bin,
+        argv: args,
+        stdin: None,
+        env: vec![],
+        model: "none".into(),
+        meta: Default::default(),
+        ext: prism_core::ext::Extensions::none(),
+        parse: |_| vec![],
+        guard: Default::default(),
+        window: None,
+        price: None,
+        tmp: None,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let _run = prism_core::stop::RunScope::enter();
+        let h = prism_core::engine::spawn_turn(spec).unwrap();
+        tx.send(()).unwrap();
+        for _ in h.events {}
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let before = with_tag("433[12]");
+    prism_core::stop::cancel();
+    std::thread::sleep(Duration::from_secs(3));
+    let after = with_tag("433[12]");
+    // The run's own thread ends when its call does.
+    runner.join().unwrap();
+    assert!(before >= 2, "the call did not start its tree ({before})");
+    assert_eq!(after, 0, "Stop left part of the tree running");
+}
+
+#[test]
+#[ignore]
 fn labels_are_undone_after_a_crash_and_when_switched_off() {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let ws = workspace("undo");
@@ -558,7 +610,11 @@ fn claude_call(ws: &Workspace, inside: bool, config_dir: Option<&Path>) -> bool 
     let out = c.output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
     let err = String::from_utf8_lossy(&out.stderr).to_string();
-    eprintln!("inside={inside} exit {:?} answer={:?}", out.status.code(), text.trim());
+    eprintln!(
+        "inside={inside} exit {:?} answer={:?}",
+        out.status.code(),
+        text.trim()
+    );
     let low = err.to_lowercase();
     eprintln!(
         "stderr mentions a refused file: {}",
@@ -612,20 +668,32 @@ fn claude_saves_its_settings_inside_the_sandbox() {
         let _ = std::fs::copy(&json, home().join("prism-smoke").join("claude.json.bak"));
     }
     let name = "prism-smoke-probe";
-    let add = ["mcp", "add", "--scope", "user", name, "--", "cmd", "/c", "echo"];
+    let add = [
+        "mcp", "add", "--scope", "user", name, "--", "cmd", "/c", "echo",
+    ];
     let before = stamp(&json);
     let added = claude_cmd(&ws, true, None, &add);
     let changed = stamp(&json) != before;
     let there = claude_cmd(&ws, false, None, &["mcp", "get", name]);
     // Tidy up from outside, whatever happened.
-    claude_cmd(&ws, false, None, &["mcp", "remove", "--scope", "user", name]);
+    claude_cmd(
+        &ws,
+        false,
+        None,
+        &["mcp", "remove", "--scope", "user", name],
+    );
     eprintln!("added inside: {added}; the file changed: {changed}; seen outside: {there}");
     // With Claude's settings folder named, `.claude.json` lives inside it, in the folder the
     // sandbox already opens.
     let own = home().join(".claude");
     let added2 = claude_cmd(&ws, true, Some(&own), &add);
     let there2 = claude_cmd(&ws, false, Some(&own), &["mcp", "get", name]);
-    claude_cmd(&ws, false, Some(&own), &["mcp", "remove", "--scope", "user", name]);
+    claude_cmd(
+        &ws,
+        false,
+        Some(&own),
+        &["mcp", "remove", "--scope", "user", name],
+    );
     eprintln!("with the settings folder named: added {added2}, seen outside {there2}");
     let answers = claude_call(&ws, true, Some(&own));
     eprintln!("answers there: {answers}");

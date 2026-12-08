@@ -231,6 +231,17 @@ impl ClaudeCli {
             env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
         }
         let (binary, argv, settings) = self.wrapped(spec, argv)?;
+        // Prism named the settings folder (the sandbox is on): bring in the user's MCP servers and
+        // folder trust once per call, from outside the sandbox. Never fails the call.
+        if let (Some((_, dir)), Some(home)) = (&settings, crate::sandbox::user_folder()) {
+            let (src, dst) = (
+                home.join(".claude.json"),
+                std::path::Path::new(dir).join(".claude.json"),
+            );
+            if let Err(why) = crate::sandbox::claude::copy_user_settings(&src, &dst) {
+                eprintln!("prism: Claude's MCP servers and folder trust were not copied into the sandbox ({why})");
+            }
+        }
         env.extend(settings);
         Ok(ProcessSpec {
             stdin: None,
@@ -260,11 +271,7 @@ impl ClaudeCli {
     /// what the sandbox needs Claude told: its settings folder, so that `.claude.json` lives in
     /// the folder the sandbox opens (the user folder itself is shut, and Claude saves that file
     /// through a temporary file beside it, which would be refused and the settings lost).
-    fn wrapped(
-        &self,
-        spec: &CallSpec,
-        argv: Vec<String>,
-    ) -> Result<Wrapped> {
+    fn wrapped(&self, spec: &CallSpec, argv: Vec<String>) -> Result<Wrapped> {
         // `$PRISM_TEST_SANDBOX_UNAVAILABLE` (tests only) makes any system behave as one whose
         // sandbox cannot start, with that reason, so the failure card can be driven anywhere.
         let forced = std::env::var(crate::sandbox::FORCE_UNAVAILABLE_ENV).ok();
@@ -852,6 +859,65 @@ mod tests {
         std::env::remove_var(crate::sandbox::FORCE_UNAVAILABLE_ENV);
         // A sandbox that is off, or no sandbox configured, never stops it.
         assert!(ClaudeCli::new("claude").process(&spec, vec![]).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_sandboxed_call_copies_the_users_mcp_servers_and_trust_only_when_prism_named_the_folder()
+    {
+        let _g = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        // A synthetic user folder: never the real one.
+        let home = t.path().join("home");
+        let work = t.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"a":1},"mcpServers":{"srv":{"command":"x"}},"projects":{"C:/p":{"hasTrustDialogAccepted":true,"history":[1]}}}"#,
+        )
+        .unwrap();
+        let ws = crate::workspace::Workspace::at(&work);
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut spec = spec();
+        spec.ws = ws;
+        let old_home = std::env::var_os("PRISM_SANDBOX_HOME");
+        let old_cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+        std::env::set_var("PRISM_SANDBOX_HOME", &home);
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let cli =
+            ClaudeCli::new("claude").with_sandbox(&crate::config::SandboxConfig::default(), "");
+        let ran = cli.process(&spec, vec!["-p".into()]).is_ok();
+        let inside = home
+            .canonicalize()
+            .unwrap()
+            .join(".claude")
+            .join(".claude.json");
+        let copied = inside.is_file();
+        let text = std::fs::read_to_string(&inside).unwrap_or_default();
+        // A profile folder named by the person: Prism copies nothing.
+        let other = t.path().join("profile");
+        let cli2 = ClaudeCli::new("claude").with_sandbox(
+            &crate::config::SandboxConfig::default(),
+            other.to_str().unwrap(),
+        );
+        let _ = cli2.process(&spec, vec!["-p".into()]);
+        let none = !other.join(".claude.json").exists();
+        match old_home {
+            Some(v) => std::env::set_var("PRISM_SANDBOX_HOME", v),
+            None => std::env::remove_var("PRISM_SANDBOX_HOME"),
+        }
+        if let Some(v) = old_cfg {
+            std::env::set_var("CLAUDE_CONFIG_DIR", v);
+        }
+        if !ran {
+            println!("skipped: the sandbox cannot start here");
+            return;
+        }
+        assert!(copied && text.contains("srv") && text.contains("hasTrustDialogAccepted"));
+        assert!(!text.contains("oauthAccount") && !text.contains("history"));
+        assert!(none, "a named settings folder is left alone");
     }
 
     #[test]

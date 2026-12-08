@@ -33,11 +33,13 @@ Remove-Item \$log -ErrorAction SilentlyContinue
 \$p = New-ScheduledTaskPrincipal -UserId builder -LogonType Interactive
 Register-ScheduledTask -TaskName PrismSandboxSmoke -Action \$a -Principal \$p -Force | Out-Null
 Start-ScheduledTask PrismSandboxSmoke
-for (\$i = 0; \$i -lt 900; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (Select-String -Quiet SMOKE-END \$log)) { break } }
+for (\$i = 0; \$i -lt 1800; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (Select-String -Quiet SMOKE-END \$log)) { break } }
 Unregister-ScheduledTask PrismSandboxSmoke -Confirm:\$false
-Select-String -Path \$log -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside'
+\$hits = @(Select-String -Path \$log -Pattern 'test .* \.\.\. |panicked|test result|skipped:|a file beside' | ForEach-Object { \$_.Line })
+if (\$hits.Count -gt 0) { \$hits } else { 'desktop run printed no test lines; the end of its log:'; Get-Content \$log -Tail 30 }
 EOF
-if ssh_vm "query user 2>&1" | grep -qi "console.*active"; then
+USERS=$(ssh_vm "query user 2>&1")
+if grep -qi "console.*active" <<<"$USERS"; then
   (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/desk.ps1" builder@127.0.0.1:C:/Users/builder/prism-smoke-desk.ps1)
   ssh_vm "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1"
 else

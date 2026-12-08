@@ -39,12 +39,108 @@ pub fn config_dir(profile: &str, env: Option<&str>, home: Option<&Path>) -> Opti
 /// (no profile, no `$CLAUDE_CONFIG_DIR`): the usual `~/.claude`. Claude then keeps `.claude.json`
 /// inside it instead of beside it in the shut user folder, where its temporary file is refused and
 /// a changed setting is lost. `None` elsewhere, and when a folder is named.
-pub fn sandbox_settings_dir(profile: &str, env: Option<&str>, home: Option<&Path>) -> Option<String> {
+pub fn sandbox_settings_dir(
+    profile: &str,
+    env: Option<&str>,
+    home: Option<&Path>,
+) -> Option<String> {
     let named = !profile.trim().is_empty() || env.is_some_and(|e| !e.trim().is_empty());
     if !cfg!(windows) || named {
         return None;
     }
     home.map(|h| h.join(".claude").display().to_string())
+}
+
+/// Per-project keys copied from the user's `.claude.json`: the folder is trusted, its onboarding
+/// is done, and which of its `.mcp.json` servers were approved.
+const PROJECT_KEYS: &[&str] = &[
+    "hasTrustDialogAccepted",
+    "hasCompletedProjectOnboarding",
+    "projectOnboardingSeenCount",
+    "hasClaudeMdExternalIncludesApproved",
+    "enableAllProjectMcpServers",
+    "enabledMcpjsonServers",
+    "disabledMcpjsonServers",
+];
+
+/// Merge what the sandbox's own `.claude.json` needs from the user's: the user-level MCP server
+/// list (`mcpServers`) and, per project folder, [`PROJECT_KEYS`]. Nothing else is read out of
+/// `src` (no account, sign-in or other keys). One way: an entry or key already in `dst` stays as
+/// it is (changes made inside stay inside). `Ok(true)` when `dst` was written; `Ok(false)` when
+/// nothing was to be added. `Err` (the reason) when `src` is missing or not JSON, or `dst` is
+/// not JSON; the caller logs it and carries on.
+pub fn copy_user_settings(src: &Path, dst: &Path) -> Result<bool, String> {
+    use serde_json::{Map, Value};
+    let text = std::fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let from: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: not JSON ({e})", src.display()))?;
+    let mut to: Value = match std::fs::read_to_string(dst) {
+        Ok(t) if t.trim().is_empty() => Value::Object(Map::new()),
+        Ok(t) => {
+            serde_json::from_str(&t).map_err(|e| format!("{}: not JSON ({e})", dst.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(format!("{}: {e}", dst.display())),
+    };
+    let Some(to_obj) = to.as_object_mut() else {
+        return Err(format!("{}: not a JSON object", dst.display()));
+    };
+    let mut changed = false;
+    let mut add = |into: &mut Map<String, Value>, key: &str, v: &Value| {
+        if !into.contains_key(key) {
+            into.insert(key.to_string(), v.clone());
+            changed = true;
+        }
+    };
+    if let Some(servers) = from.get("mcpServers").and_then(Value::as_object) {
+        let slot = to_obj
+            .entry("mcpServers")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(slot) = slot.as_object_mut() {
+            for (name, v) in servers {
+                add(slot, name, v);
+            }
+        }
+    }
+    if let Some(projects) = from.get("projects").and_then(Value::as_object) {
+        for (dir, entry) in projects {
+            let wanted: Vec<(&str, &Value)> = PROJECT_KEYS
+                .iter()
+                .filter_map(|k| entry.get(*k).map(|v| (*k, v)))
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let all = to_obj
+                .entry("projects")
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(all) = all.as_object_mut() else {
+                continue;
+            };
+            let slot = all
+                .entry(dir.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(slot) = slot.as_object_mut() {
+                for (k, v) in wanted {
+                    add(slot, k, v);
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let out = serde_json::to_string_pretty(&to).map_err(|e| e.to_string())?;
+    if let Some(dir) = dst.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = dst.with_extension("json.prism-tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", dst.display())
+    })?;
+    Ok(true)
 }
 
 /// The places a hook or an extension tool writes in the workspace's `.prism/`: the context log and
@@ -114,6 +210,95 @@ mod tests {
         let w = Workspace::at(t.path().join("app"));
         std::fs::create_dir_all(w.dir()).unwrap();
         (t, w)
+    }
+
+    fn jw(p: &Path, v: serde_json::Value) {
+        std::fs::write(p, v.to_string()).unwrap();
+    }
+    fn jr(p: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn user_settings_copy_only_servers_and_trust_and_keep_what_is_inside() {
+        use serde_json::json;
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("a.json"), t.path().join("in").join("b.json"));
+        jw(
+            &src,
+            json!({
+                "oauthAccount": {"emailAddress": "x"}, "userID": "u", "primaryApiKey": "k",
+                "mcpServers": {"one": {"command": "a"}, "two": {"command": "b"}},
+                "projects": {
+                    "/p": {"hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true,
+                           "enabledMcpjsonServers": ["s"], "history": [1], "mcpServers": {"local": {}},
+                           "allowedTools": ["x"]},
+                    "/q": {"history": []}
+                }
+            }),
+        );
+        assert_eq!(copy_user_settings(&src, &dst), Ok(true));
+        let got = jr(&dst);
+        assert_eq!(got["mcpServers"]["one"]["command"], "a");
+        assert_eq!(got["mcpServers"]["two"]["command"], "b");
+        assert_eq!(got["projects"]["/p"]["hasTrustDialogAccepted"], true);
+        assert_eq!(got["projects"]["/p"]["enabledMcpjsonServers"][0], "s");
+        // Nothing else comes across, at any level.
+        let keys: Vec<_> = got.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["mcpServers", "projects"]);
+        let p: Vec<_> = got["projects"]["/p"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert!(!p.contains(&"history".into()) && !p.contains(&"mcpServers".into()));
+        assert!(!p.contains(&"allowedTools".into()));
+        assert!(got["projects"].get("/q").is_none());
+        assert!(!std::fs::read_to_string(&dst).unwrap().contains("oauth"));
+        // A second copy has nothing to add.
+        assert_eq!(copy_user_settings(&src, &dst), Ok(false));
+    }
+
+    #[test]
+    fn user_settings_merge_keeps_the_inside_entries_and_other_keys() {
+        use serde_json::json;
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("a.json"), t.path().join("b.json"));
+        jw(
+            &src,
+            json!({"mcpServers": {"one": {"command": "outer"}, "new": {"command": "n"}},
+                   "projects": {"/p": {"hasTrustDialogAccepted": true, "projectOnboardingSeenCount": 3}}}),
+        );
+        jw(
+            &dst,
+            json!({"theme": "dark", "mcpServers": {"one": {"command": "inner"}, "mine": {}},
+                   "projects": {"/p": {"hasTrustDialogAccepted": false, "history": [9]}}}),
+        );
+        assert_eq!(copy_user_settings(&src, &dst), Ok(true));
+        let got = jr(&dst);
+        assert_eq!(got["theme"], "dark");
+        assert_eq!(got["mcpServers"]["one"]["command"], "inner");
+        assert!(got["mcpServers"].get("mine").is_some());
+        assert_eq!(got["mcpServers"]["new"]["command"], "n");
+        assert_eq!(got["projects"]["/p"]["hasTrustDialogAccepted"], false);
+        assert_eq!(got["projects"]["/p"]["projectOnboardingSeenCount"], 3);
+        assert_eq!(got["projects"]["/p"]["history"][0], 9);
+    }
+
+    #[test]
+    fn user_settings_missing_or_bad_files_are_an_error_and_change_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, dst) = (t.path().join("a.json"), t.path().join("b.json"));
+        assert!(copy_user_settings(&src, &dst).is_err());
+        assert!(!dst.exists());
+        std::fs::write(&src, "{ not json").unwrap();
+        assert!(copy_user_settings(&src, &dst).is_err());
+        assert!(!dst.exists());
+        jw(&src, serde_json::json!({"mcpServers": {"a": {}}}));
+        std::fs::write(&dst, "garbage").unwrap();
+        assert!(copy_user_settings(&src, &dst).is_err());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "garbage");
     }
 
     #[test]
