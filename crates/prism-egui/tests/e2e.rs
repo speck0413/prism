@@ -1274,7 +1274,7 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
 
 const PLAN_Q: &str = "Stage: areas\\nQ1. Do you want tags?\\nQ2. Do you want search?";
 const PLAN_DRAFT: &str = "Stage: drafts\\n## Area 1 of 2: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar under Tags. (assumed)\\n[3] Clicking a tag filters the notes. (assumed)\\nWhich lines are wrong?";
-const PLAN_DONE: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
+const PLAN_DONE: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\n## Area 2 of 2: Search\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
 
 fn plan_reply(env: &Env, n: u32, text: &str) {
     std::fs::write(env.path(&format!("t/reply.{n}")), text).unwrap();
@@ -1286,7 +1286,14 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
     plan_reply(&env, 1, PLAN_Q);
     plan_reply(&env, 2, PLAN_DRAFT);
     plan_reply(&env, 3, PLAN_DRAFT.replace("(assumed)", "").as_str());
-    plan_reply(&env, 4, PLAN_DONE);
+    // Prism's ledger of the answers (A1, A2, A3) is accounted for before the DONE.
+    plan_reply(
+        &env,
+        4,
+        &format!(
+            "[ans A1] -> none: tags are line 1\\n[ans A2] -> 2\\n[ans A3] -> none: a question mark\\n{PLAN_DONE}"
+        ),
+    );
     // The fake prints replies inside JSON: real newlines are the two characters \n.
     let mut h = open_main(&env);
     click(&mut h, "Plan it with me");
@@ -1440,7 +1447,7 @@ fn many_long_areas_keep_the_lines_list_inside_its_column() {
 #[test]
 fn a_done_without_a_readable_ticket_list_is_asked_for_once_more_and_then_said_plainly() {
     let env = Env::new();
-    let bad = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: x\\n```json\\n[{\\\"id\\\": \\\"T01\\\", \\\"title\\\": \\\"cut off";
+    let bad = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\n## Area 1 of 2: Tags\\n## Area 2 of 2: Search\\nDONE\\nReason: x\\n```json\\n[{\\\"id\\\": \\\"T01\\\", \\\"title\\\": \\\"cut off";
     plan_reply(&env, 1, bad);
     plan_reply(&env, 2, bad);
     plan_reply(&env, 3, PLAN_Q);
@@ -1619,7 +1626,7 @@ fn shift_enter_and_ctrl_enter_add_a_line_and_ctrl_z_undoes_a_send() {
 
 // ---- Plan it with me, rework 2: the list of cards ------------------------------------------
 
-const PLAN_DONE_BIG: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Sidebar\\\",\\\"acceptance\\\":\\\"open the sidebar\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":420},{\\\"id\\\":\\\"T03\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
+const PLAN_DONE_BIG: &str = "Stage: read-back\\nStage: area-check\\nStage: assumptions\\n## Area 2 of 2: Search\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"A tag is written #word.\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Sidebar\\\",\\\"acceptance\\\":\\\"open the sidebar\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[2],\\\"est_lines\\\":420},{\\\"id\\\":\\\"T03\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"filters\\\",\\\"lines\\\":[3],\\\"est_lines\\\":30}]\\n```";
 
 /// A plan with three cards, done, open on the Cards list.
 fn finished_plan(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
