@@ -1309,7 +1309,8 @@ fn plan_it_with_me_asks_drafts_settles_lines_and_saves_the_output() {
     click(&mut h, "Send");
     wait_until(&mut h, "next turn", |h| env_has(h, &env, "prompt.3"));
     assert!(
-        env.t("prompt.3").starts_with("1: ok\n2: the sidebar says Tags"),
+        env.t("prompt.3")
+            .starts_with("1: ok\n2: the sidebar says Tags"),
         "{}",
         env.t("prompt.3")
     );
@@ -1482,7 +1483,7 @@ fn typing_a_number_focuses_that_line_and_tab_takes_suggestions() {
     // An empty box offers the next open number.
     click(&mut h, "Your answer");
     h.run_ok();
-    assert!(has(&h, "Next: 1."), "the next open number is offered");
+    assert!(has(&h, "Suggestion 1."), "the next open number is offered");
     h.key_press(egui::Key::Tab);
     h.run_ok();
     assert_eq!(input_text(&h), "1. ");
@@ -1495,7 +1496,11 @@ fn typing_a_number_focuses_that_line_and_tab_takes_suggestions() {
     assert_eq!(input_text(&h), "2.");
     assert_eq!(h.state().plan_focus(), Some((2, false)));
     assert!(has(&h, "Answering line 2"), "named beside the box");
-    for c in ["Suggestion Confirm", "Suggestion Agent's call", "Suggestion Manual"] {
+    for c in [
+        "Suggestion Confirm",
+        "Suggestion Agent's call",
+        "Suggestion Manual",
+    ] {
         assert!(has(&h, c), "{c}");
     }
     // Tab takes Confirm and starts the next open line.
@@ -1506,10 +1511,47 @@ fn typing_a_number_focuses_that_line_and_tab_takes_suggestions() {
     // Manual leaves "1. " for the person's own words, with no suggestions.
     click(&mut h, "Suggestion Manual");
     assert_eq!(input_text(&h), "2. Confirm\n1. ");
-    assert!(!has(&h, "Suggestion Confirm"), "type-ahead hides after Manual");
+    assert!(
+        !has(&h, "Suggestion Confirm"),
+        "type-ahead hides after Manual"
+    );
     type_into_focused(&mut h, "the sidebar says Tags");
     assert!(!has(&h, "Suggestion Confirm"));
     shot(&mut h, "73-plan-answer-box");
+}
+
+#[test]
+fn the_popup_moves_accepts_closes_and_reopens() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_DRAFT);
+    let mut h = open_main(&env);
+    start_plan(&mut h, "Confirm line 1");
+    click(&mut h, "Your answer");
+    h.run_ok();
+    type_into_focused(&mut h, "2.");
+    assert!(has(&h, "Suggestion Confirm"), "the popup opens after N.");
+    // Down moves the mark and not the text cursor; Tab takes the marked entry.
+    h.key_press(egui::Key::ArrowDown);
+    h.run_ok();
+    assert_eq!(input_text(&h), "2.");
+    h.key_press(egui::Key::Tab);
+    h.run_ok();
+    assert!(
+        input_text(&h).starts_with("2. Agent's call\n"),
+        "{}",
+        input_text(&h)
+    );
+    // The next number is offered on the new line; Escape closes it, text unchanged, Enter then sends.
+    let before = input_text(&h);
+    assert!(has(&h, "Suggestion Confirm"));
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    assert_eq!(input_text(&h), before);
+    assert!(!has(&h, "Suggestion Confirm"), "Escape closes it");
+    // Enter with the popup closed sends.
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    assert!(has(&h, "Undo"), "Enter sends when the popup is closed");
 }
 
 #[test]
@@ -1633,7 +1675,10 @@ fn cards_move_hold_drop_and_split_only_big_ones() {
     click(&mut h, "Hold");
     wait_until(&mut h, "held", |h| has(h, "On hold"));
     let f = std::fs::read_to_string(env.ws_root().join("plan/tickets.json")).unwrap();
-    assert!(!f.contains("\"T01\""), "a held card is not in the build list");
+    assert!(
+        !f.contains("\"T01\""),
+        "a held card is not in the build list"
+    );
     click_secondary(&mut h, "Card T03 Filter");
     // A small card cannot be split; the reason is on screen.
     assert!(has(&h, "Split"));
@@ -1641,7 +1686,10 @@ fn cards_move_hold_drop_and_split_only_big_ones() {
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click_secondary(&mut h, "Card T02 Sidebar");
-    assert!(h.query_by_label_contains("over about 300").is_none(), "T02 is big enough");
+    assert!(
+        h.query_by_label_contains("over about 300").is_none(),
+        "T02 is big enough"
+    );
     h.key_press(egui::Key::Escape);
     h.run_ok();
     click_secondary(&mut h, "Card T03 Filter");
@@ -1660,7 +1708,9 @@ fn a_done_card_shows_evidence_disabled_reopens_and_archives() {
     click_secondary(&mut h, "Card T01 Tags");
     assert!(has(&h, "Show evidence") && has(&h, "Reopen") && has(&h, "Archive"));
     assert!(!has(&h, "Edit") || h.query_by_label_contains("has started").is_some());
-    assert!(h.query_by_label_contains("Nothing has built this card yet").is_some());
+    assert!(h
+        .query_by_label_contains("Nothing has built this card yet")
+        .is_some());
     click(&mut h, "Reopen");
     type_into(&mut h, "What is wrong", "tags have no colour");
     click(&mut h, "Reopen as a fix");
@@ -1707,7 +1757,9 @@ fn ask_why_and_add_card_use_the_agent_and_change_nothing_until_agreed() {
     click_secondary(&mut h, "Card T01 Tags");
     click(&mut h, "Ask why");
     click(&mut h, "Ask");
-    wait_until(&mut h, "answer", |h| h.query_by_label_contains("Because line 1").is_some());
+    wait_until(&mut h, "answer", |h| {
+        h.query_by_label_contains("Because line 1").is_some()
+    });
     assert_eq!(card_ids(&env).len(), 3);
     click(&mut h, "Close");
     wait_until(&mut h, "closed", |h| !has(h, "Ask again"));
@@ -1715,8 +1767,14 @@ fn ask_why_and_add_card_use_the_agent_and_change_nothing_until_agreed() {
     click(&mut h, "Add card here");
     type_into(&mut h, "What should be added", "renaming a tag");
     click(&mut h, "Propose a card");
-    wait_until(&mut h, "proposal", |h| h.query_by_label_contains("New card: Rename tag").is_some());
-    assert_eq!(card_ids(&env).len(), 3, "nothing is added until the person agrees");
+    wait_until(&mut h, "proposal", |h| {
+        h.query_by_label_contains("New card: Rename tag").is_some()
+    });
+    assert_eq!(
+        card_ids(&env).len(),
+        3,
+        "nothing is added until the person agrees"
+    );
     click(&mut h, "Add the card");
     wait_until(&mut h, "added", |h| has(h, "Card T04 Rename tag"));
     assert_eq!(card_ids(&env), ["T01", "T02", "T03", "T04"]);

@@ -302,6 +302,12 @@ pub struct Progress {
     pub done: bool,
 }
 
+/// The wording the person sees: the agent may say "Your call"; the app says "Agent's call".
+pub fn shown(s: &str) -> String {
+    s.replace("Your call", "Agent's call")
+        .replace("your call", "agent's call")
+}
+
 impl Progress {
     /// "Area 4 of 11 · 62 lines confirmed".
     pub fn text(&self) -> String {
@@ -682,9 +688,7 @@ pub fn typed_item(line: &str) -> Option<(u32, bool, &str)> {
     }
     let n: u32 = t[..end].parse().ok()?;
     let rest = t[end..].trim_start_matches(']');
-    let rest = rest
-        .strip_prefix(':')
-        .or_else(|| rest.strip_prefix('.'))?;
+    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('.'))?;
     // "4.5 cm" is not an answer to item 4.
     if line_is_decimal(t, end) {
         return None;
@@ -1099,6 +1103,12 @@ fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_agents_wording_reads_agents_call() {
+        assert_eq!(shown("Your call. Your call"), "Agent's call. Agent's call");
+        assert_eq!(shown("left as your call"), "left as agent's call");
+    }
+
     use super::*;
 
     const MSG: &str = "Stage: drafts\n## Area 2 of 9: Tags\nIntro words.\n[5] A tag is `#word`.\n[6] Tags list in the sidebar. (assumed)\nWhich lines are wrong?";
@@ -1217,7 +1227,10 @@ mod tests {
         let mut p = Plan::new("x");
         p.agent_said("Stage: areas\nQ1. Tags?\nQ2. Search?");
         assert_eq!(p.phase(), Phase::Questions);
-        assert_eq!(p.items().iter().map(|i| i.n).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            p.items().iter().map(|i| i.n).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(
             p.canonical("1. Confirm\n2. Agent's call"),
             "Q1: ok\nQ2: your call"

@@ -7,3 +7,4 @@ pub mod first_run;
 pub mod plan;
 pub mod runs;
 pub mod setup;
+pub mod typeahead;
