@@ -493,9 +493,8 @@ impl App {
         }
         let mut areas: Vec<(u32, String)> = Vec::new();
         for l in p.lines.values() {
-            let k = (l.area, l.area_name.clone());
-            if !areas.contains(&k) {
-                areas.push(k);
+            if !areas.iter().any(|(n, _)| *n == l.area) {
+                areas.push((l.area, l.area_name.clone()));
             }
         }
         areas.sort();
@@ -505,11 +504,8 @@ impl App {
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 for (n, name) in areas {
-                    let lines: Vec<&plan::Line> = p
-                        .lines
-                        .values()
-                        .filter(|l| l.area == n && l.area_name == name)
-                        .collect();
+                    let lines: Vec<&plan::Line> =
+                        p.lines.values().filter(|l| l.area == n).collect();
                     let done = lines.iter().filter(|l| l.settled()).count();
                     let title = format!(
                         "{}: {} ({}/{})",
