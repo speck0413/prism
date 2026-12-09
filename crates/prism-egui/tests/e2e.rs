@@ -1406,8 +1406,10 @@ fn the_start_screen_offers_thorough_or_quick_with_a_default_per_mode() {
     assert!(h
         .query_by_label_contains("Thorough: up to 6 rounds of yes/no questions")
         .is_some());
+    shot_both(&mut h, "plan-depth-new-app");
     click(&mut h, "Plan mode: Add a feature");
     h.run_ok();
+    shot(&mut h, "plan-depth-feature");
     assert!(h
         .query_by_label_contains("Quick: up to 3 rounds; the builder decides more")
         .is_some());
