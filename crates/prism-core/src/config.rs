@@ -272,7 +272,7 @@ fn warn_ignored(text: &str) {
 }
 
 /// The rules every call refuses, whatever else is allowed (`[permissions] deny`).
-pub const DEFAULT_DENY: [&str; 19] = [
+pub const DEFAULT_DENY: [&str; 21] = [
     "Bash(sudo:*)",
     "Bash(apt:*)",
     "Bash(apt-get:*)",
@@ -282,6 +282,8 @@ pub const DEFAULT_DENY: [&str; 19] = [
     "Bash(npm install -g:*)",
     "Bash(pip install:*)",
     "Bash(pip3 install:*)",
+    "Bash(python3 -m pip install:*)",
+    "Bash(python -m pip install:*)",
     "Bash(git push:*)",
     "Bash(curl * | sh*)",
     "Bash(curl * | bash*)",

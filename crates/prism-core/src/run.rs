@@ -155,6 +155,16 @@ fn check_script_allowed(tests: Tests) -> bool {
     tests != Tests::Off
 }
 
+/// What the check must show when the agent said a package would not install: the final card's
+/// "no acceptance test skipped" rule gives way (a test that skips without an optional package
+/// stays skipped), but a test must still have run and the check must still pass.
+fn need_with_missing(need: Tests, missing: bool) -> Tests {
+    match need {
+        Tests::Final if missing => Tests::Card,
+        t => t,
+    }
+}
+
 /// What the caller asks of a run.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -647,10 +657,9 @@ pub fn run(
                 return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
             }
         }
-        if signal == Signal::InstallFailed {
-            let why = say("run_install_failed", &[("name", &note)]);
-            return held(why.clone(), &note).map(|_| Outcome::Install { why });
-        }
+        // A package that would not install is red only when the check cannot pass without it: the
+        // check below decides, and a pass (skips of an optional package allowed) is a pass.
+        let missing = (signal == Signal::InstallFailed).then(|| note.clone());
         if signal == Signal::Blocked {
             return held(
                 say(
@@ -660,7 +669,7 @@ pub fn run(
                 &note,
             );
         }
-        let need = opts.tests;
+        let need = need_with_missing(opts.tests, missing.is_some());
         let now = if need == Tests::Setup {
             use_check_script(ws)
         } else {
@@ -669,7 +678,7 @@ pub fn run(
         let cmd = match now {
             Some(c) => c,
             // Nothing the agent did not write to judge by: the agent's word stands, and says so.
-            None if need == Tests::Off => return Ok(Outcome::Done),
+            None if need == Tests::Off && missing.is_none() => return Ok(Outcome::Done),
             None => String::new(),
         };
         let cmd = &cmd;
@@ -699,6 +708,10 @@ pub fn run(
                     tail = lines[lines.len().saturating_sub(cfg.run.tail_lines)..].join("\n");
                 }
             }
+        }
+        if let Some(name) = &missing {
+            let why = say("run_install_failed", &[("name", name)]);
+            return held(why.clone(), name).map(|_| Outcome::Install { why });
         }
         if let Some((_, agent_line)) = lacking {
             tail = say(agent_line, &[]);
@@ -966,6 +979,32 @@ mod tests {
     fn an_install_failure_is_an_explicit_signal() {
         let (s, n) = parse_signal("done thinking\nSIGNAL: install_failed numpy");
         assert_eq!((s, n.as_str()), (Signal::InstallFailed, "numpy"));
+    }
+
+    #[test]
+    fn a_package_that_would_not_install_is_red_only_if_the_check_needs_it() {
+        // pandas in tab-bug-j2: the final check passed with 324 run and 1 acceptance test skipped
+        // only because the optional package is absent.
+        let green = rep(324, 1);
+        assert_eq!(
+            judge(need_with_missing(Tests::Final, true), true, green),
+            Judged::Pass
+        );
+        assert_eq!(
+            judge(need_with_missing(Tests::Final, false), true, green),
+            Judged::Skipped
+        );
+        // A failing check, or one that ran nothing, stays red.
+        assert_eq!(
+            judge(need_with_missing(Tests::Final, true), false, green),
+            Judged::Failed
+        );
+        assert_eq!(
+            judge(need_with_missing(Tests::Final, true), true, rep(0, 0)),
+            Judged::NoTests
+        );
+        assert_eq!(need_with_missing(Tests::Card, true), Tests::Card);
+        assert_eq!(need_with_missing(Tests::Setup, true), Tests::Setup);
     }
 
     #[test]

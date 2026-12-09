@@ -947,7 +947,7 @@ and the deny list beats every allow. The default deny list, each item with its r
 | rule | why |
 |---|---|
 | `sudo`, `apt`, `apt-get`, `brew`, `choco`, `winget` | system changes, and no installs without the owner |
-| `npm install -g`, `pip install`, `pip3 install` | global installs; a venv's own pip is a different path and is not matched |
+| `npm install -g`, `pip install`, `pip3 install`, `python -m pip install`, `python3 -m pip install` | global installs; a venv's own pip is a different path and is not matched |
 | `git push` | nothing leaves the machine unasked, force pushes included |
 | `curl|sh`, `curl|bash`, `wget|sh`, `wget|bash` | downloading and running unread code |
 | `cat .env`, `Read(./.env*)`, `Read(~/.ssh/**)`, `Read(~/.aws/**)` | obvious secret files |

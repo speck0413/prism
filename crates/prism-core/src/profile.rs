@@ -125,3 +125,85 @@ pub fn project_commands(ws: &Workspace, config: &Config) -> Vec<String> {
 fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':'
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws() -> (tempfile::TempDir, Workspace, Config) {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        (d, ws, Config::default())
+    }
+
+    /// The run role as a workspace has it: its file has no `allow:` line of its own, so the
+    /// shipped profile of the same name applies.
+    fn run_agent() -> Agent {
+        Agent {
+            name: "run".into(),
+            description: String::new(),
+            model: None,
+            tools: None,
+            subagent: false,
+            backend: None,
+            compaction: None,
+            allow: None,
+            max_turns: None,
+            prompt: String::new(),
+        }
+    }
+
+    /// The command lines tab-bug-j4 refused ("requires approval") in its setup card, and the
+    /// forms agents use to run a project's tests.
+    const TEST_COMMANDS: [&str; 12] = [
+        "python3 -m pytest --version",
+        "command -v pytest",
+        "sh /w/repo/prism-check.sh",
+        "PRISM_TESTS=\"$TMPDIR/prism-tests.json\" sh prism-check.sh; echo \"EXIT=$?\"",
+        "cd x && pytest",
+        "python -m pytest -q test",
+        ".venv/bin/pytest",
+        "PYTHONPATH=. pytest",
+        "npm test",
+        "cargo test",
+        "sh prism-check.sh -q 2>&1 | tail -2",
+        "which python3 pytest; python3 -c 'import tabulate'",
+    ];
+
+    #[test]
+    fn the_run_role_may_run_any_command_so_every_test_command_form_is_allowed() {
+        let (_d, ws, cfg) = ws();
+        let allow = effective_allow(&ws, &cfg, Some(&run_agent()), &[]);
+        assert!(allow.contains(&"Bash(*)".to_string()), "{allow:?}");
+        // Bash(*) matches every one of them; none is a deny rule's prefix.
+        for c in TEST_COMMANDS {
+            for d in &cfg.permissions.deny {
+                let Some(prefix) = d.strip_prefix("Bash(").and_then(|r| r.strip_suffix(":*)"))
+                else {
+                    continue;
+                };
+                assert!(
+                    !c.split([';', '&', '|'])
+                        .any(|p| p.trim().starts_with(prefix)),
+                    "{c} would be denied by {d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_deny_list_still_beats_open_for_every_form_of_pip_install() {
+        let (_d, _ws, cfg) = ws();
+        for rule in [
+            "Bash(pip install:*)",
+            "Bash(pip3 install:*)",
+            "Bash(python3 -m pip install:*)",
+            "Bash(python -m pip install:*)",
+            "Bash(sudo:*)",
+            "Bash(git push:*)",
+        ] {
+            assert!(cfg.permissions.deny.contains(&rule.to_string()), "{rule}");
+        }
+    }
+}
