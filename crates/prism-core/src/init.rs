@@ -148,13 +148,17 @@ fn checks_for(root: &Path) -> String {
         Some([
             "npm test",
             "npm test -- --listTests",
-            "test/** tests/** **/*.test.*",
+            "test/** tests/** **/*.test.* **/*.spec.*",
         ])
-    } else if has("pyproject.toml") || has("pytest.ini") || has("requirements.txt") {
+    } else if has("pyproject.toml")
+        || has("pytest.ini")
+        || has("requirements.txt")
+        || has("setup.py")
+    {
         Some([
             "pytest",
             "pytest --collect-only -q",
-            "tests/** **/test_*.py",
+            "tests/** test/** **/test_*.py **/*_test.py",
         ])
     } else {
         None
@@ -219,6 +223,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_existing_projects_own_test_folders_are_frozen_for_a_build() {
+        // The tests a project already has may not change while a plan is built (a card adds its
+        // own files): `test/` and `tests/` are named for each language's usual layouts.
+        for (file, text, path, frozen) in [
+            (
+                "pyproject.toml",
+                "[tool.pytest]\n",
+                "test/test_output.py",
+                true,
+            ),
+            ("setup.py", "", "tests/test_a.py", true),
+            (
+                "package.json",
+                "{\"scripts\":{\"test\":\"mocha\"}}",
+                "test/slugify.js",
+                true,
+            ),
+            (
+                "package.json",
+                "{\"scripts\":{\"test\":\"mocha\"}}",
+                "src/a.spec.js",
+                true,
+            ),
+            ("Cargo.toml", "[package]\n", "tests/all/counts.rs", true),
+            ("Cargo.toml", "[package]\n", "src/table.rs", false),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join(file), text).unwrap();
+            init(d.path()).unwrap();
+            let cfg = crate::config::Config::load(&Workspace::at(d.path())).unwrap();
+            let glob = cfg.checks.get("test_glob").cloned().unwrap_or_default();
+            let hit = glob
+                .split_whitespace()
+                .any(|g| crate::trust::glob_match(g, path));
+            assert_eq!(hit, frozen, "{file} {path}: {glob}");
+        }
+    }
 
     #[test]
     fn creates_the_tree() {

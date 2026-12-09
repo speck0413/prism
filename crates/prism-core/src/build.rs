@@ -1284,4 +1284,84 @@ mod tests {
         assert!(p.hold("T01", true));
         assert!(p.card("T01").held && p.card("T01").status == Status::NotStarted);
     }
+
+    #[test]
+    fn the_test_setup_card_keeps_the_projects_own_tests_and_uses_its_framework() {
+        let t = crate::templates::text(None, "build-tests", &[]);
+        for need in [
+            "the project already has",
+            "whole test command",
+            "a break in any of them fails the check",
+            "in the project's own test framework and folder",
+            "Change no test file that exists",
+            "the project's own skipped tests are not counted",
+        ] {
+            assert!(t.contains(need), "{need}");
+        }
+        let f = crate::templates::text(None, "build-final", &[("checks", "- T01: x")]);
+        assert!(f.contains("every test that existed before"), "{f}");
+    }
+
+    #[test]
+    fn a_plan_for_an_existing_project_finds_its_test_setup_and_writes_tests_in_it() {
+        for m in ["plan-feature", "plan-bugfix"] {
+            let t = crate::templates::text(None, m, &[("batches", "3"), ("behaviours", "12")]);
+            assert!(t.contains("where its tests live"), "{m}");
+            assert!(
+                t.contains("If you cannot tell from the files, ask once"),
+                "{m}"
+            );
+            assert!(
+                t.contains("the project's own test framework and folder"),
+                "{m}"
+            );
+            assert!(t.contains("already exist must keep passing"), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_build_in_an_existing_repo_branches_from_its_head_and_keeps_the_persons_changes_apart() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let git = |a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(a)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{a:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@t"]);
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "the project"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        // The person has a change that is not committed yet.
+        std::fs::write(root.join("notes.txt"), "mine").unwrap();
+        crate::init::init(root).unwrap();
+        let ws = Workspace::at(root);
+        let mut r = RealRunner::new(&ws).unwrap();
+        r.prepare("prism/plan-x").unwrap();
+        assert_eq!(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "prism/plan-x");
+        assert_eq!(
+            git(&["rev-parse", "HEAD~1"]),
+            head,
+            "the branch starts at the project's HEAD"
+        );
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "Before the plan build");
+        assert!(git(&["ls-files"]).contains("notes.txt"));
+        assert!(
+            !git(&["ls-files"]).contains(".prism"),
+            "Prism's own files stay out"
+        );
+        // The project's own tests are untouched.
+        assert_eq!(
+            std::fs::read_to_string(root.join("tests/test_a.py")).unwrap(),
+            "def test_a(): pass\n"
+        );
+    }
 }

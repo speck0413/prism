@@ -1,5 +1,6 @@
 //! `prism` command line.
 
+mod buildcmd;
 mod chatinput;
 mod commands;
 mod flowcmds;
@@ -125,6 +126,11 @@ enum Command {
         /// Override the configured model
         #[arg(long)]
         model: Option<String>,
+    },
+    /// Build the plan: its cards one at a time on a branch of this project, each checked
+    Build {
+        /// The plan to build (see `prism plan --list`); the newest finished one by default
+        plan: Option<String>,
     },
     /// Live chat: type while the agent works; lines sent mid-turn are queued
     Chat {
@@ -560,6 +566,7 @@ fn main() -> Result<()> {
             list,
             model,
         ),
+        Some(Command::Build { plan }) => buildcmd::run(plan),
         Some(Command::Chat {
             resume,
             model,

@@ -292,3 +292,91 @@ fn a_resumed_interviewers_running_total_is_counted_once_in_the_plan_cost() {
     assert!((rows - 0.60).abs() < 1e-9, "log rows: {rows}");
     assert!((cost - rows).abs() < 1e-9, "plan {cost} vs log {rows}");
 }
+
+#[test]
+fn a_feature_plan_reads_the_open_project_but_may_not_change_it_and_asks_for_its_test_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    reply(dir, 1, DRAFT);
+    plan(
+        dir,
+        &ws,
+        &["--mode", "feature", "add a tag filter"],
+        "/leave\n",
+    );
+    let argv = std::fs::read_to_string(dir.join("t/argv.1")).unwrap();
+    assert!(
+        argv.contains("plan a new feature for an existing project"),
+        "{argv}"
+    );
+    assert!(argv.contains("where its tests live"), "{argv}");
+    // Read-only tools, in the project: never Edit, Write or Bash.
+    let tools = argv
+        .split('\0')
+        .skip_while(|a| *a != "--allowedTools" && *a != "--tools")
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    assert!(tools.contains("Read") && tools.contains("Grep"), "{argv}");
+    assert!(
+        !tools.contains("Edit") && !tools.contains("Write") && !tools.contains("Bash"),
+        "{tools}"
+    );
+}
+
+/// `prism build` on an existing git project: the cards run on a plan branch that starts at the
+/// project's HEAD, the project's own commit and its tests stay as they were, and a card that
+/// cannot be checked turns red with a plain word (exit code 3).
+#[test]
+fn the_plan_is_built_on_a_branch_from_head_and_a_card_that_cannot_pass_needs_you() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    let git = |a: &[&str]| {
+        let o = Command::new("git")
+            .args(a)
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "T"]);
+    git(&["config", "user.email", "t@t"]);
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::write(ws.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+    git(&["add", "tests"]);
+    git(&["commit", "-qm", "the project"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    reply(dir, 1, DONE);
+    plan(dir, &ws, &["--mode", "feature", "a tag filter"], "\n");
+    // Nothing the fake agent says writes a check, so the first card (the tests) cannot pass.
+    for n in 2..8 {
+        reply(dir, n, "I looked.");
+    }
+    let out = cmd(dir, &ws).arg("build").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("T00  needs you"), "{said}");
+    assert!(said.contains("Some cards need you."), "{said}");
+    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert!(branch.starts_with("prism/plan-"), "{branch}");
+    assert_eq!(
+        git(&["merge-base", &branch, &head]),
+        head,
+        "the branch starts at HEAD"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("tests/test_a.py")).unwrap(),
+        "def test_a(): pass\n"
+    );
+    let none = cmd(dir, tmp.path()).arg("build").output().unwrap();
+    assert!(!none.status.success());
+}
