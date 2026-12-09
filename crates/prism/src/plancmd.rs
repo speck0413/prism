@@ -49,6 +49,7 @@ fn show(p: &Plan, blocks: &[Block], out: &mut dyn Write) -> Result<()> {
 pub fn run(
     idea: Option<String>,
     mode: &str,
+    depth: Option<plan::Depth>,
     resume: Option<String>,
     list: bool,
     model: Option<String>,
@@ -64,11 +65,20 @@ pub fn run(
     let Some(mode) = plan::Mode::parse(mode) else {
         bail!("--mode is new, feature or bug");
     };
+    // The flag, else this project's default for the mode ([plan] depth_* in prism.toml).
+    let depth = depth.unwrap_or_else(|| {
+        prism_core::config::Config::load(&ws)
+            .map(|c| c.plan.depth_for(mode))
+            .unwrap_or_else(|_| prism_core::config::PlanConfig::default().depth_for(mode))
+    });
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut out = std::io::stdout();
     let mut p;
     let mut message;
+    if resume.is_none() {
+        writeln!(out, "{}", depth.note())?;
+    }
     match (resume, idea) {
         (Some(id), _) => {
             let Some(found) = Plan::load(&ws, &id) else {
@@ -78,7 +88,7 @@ pub fn run(
             message = prism_core::templates::text(Some(&ws), "plan-resume", &[]);
         }
         (None, Some(idea)) => {
-            p = Plan::with_mode(&idea, mode);
+            p = Plan::with_depth(&idea, mode, depth);
             message = idea;
         }
         (None, None) => {
@@ -89,7 +99,7 @@ pub fn run(
             if l.trim().is_empty() {
                 bail!("say what you want to build, or use --resume");
             }
-            p = Plan::with_mode(&l, mode);
+            p = Plan::with_depth(&l, mode, depth);
             message = l.trim().to_string();
         }
     }

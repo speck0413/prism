@@ -251,11 +251,69 @@ impl Mode {
     }
 }
 
+/// How many rounds of questions the interviewer may ask; the person chooses it per plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Depth {
+    /// Up to 6 rounds; it still stops early when a round finds nothing new.
+    Thorough,
+    /// Up to 3 rounds; the builder decides more on its own. Plans saved before the choice existed
+    /// ran like this.
+    #[default]
+    Quick,
+}
+
+impl Depth {
+    pub const ALL: [Depth; 2] = [Depth::Thorough, Depth::Quick];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Depth::Thorough => "Thorough plan",
+            Depth::Quick => "Quick plan",
+        }
+    }
+
+    /// The most rounds (batches) of 12 to 16 questions the interviewer may ask.
+    pub fn batches(self) -> u32 {
+        match self {
+            Depth::Thorough => 6,
+            Depth::Quick => 3,
+        }
+    }
+
+    /// What the choice costs in questions, in plain words.
+    pub fn note(self) -> String {
+        let key = match self {
+            Depth::Thorough => "plan_depth_thorough",
+            Depth::Quick => "plan_depth_quick",
+        };
+        templates::message(None, key, &[("n", &self.batches().to_string())])
+    }
+
+    /// `thorough` or `quick` (also `deep`, `short`).
+    pub fn parse(w: &str) -> Option<Depth> {
+        match w.trim().to_ascii_lowercase().as_str() {
+            "thorough" | "deep" => Some(Depth::Thorough),
+            "quick" | "short" => Some(Depth::Quick),
+            _ => None,
+        }
+    }
+
+    /// The numbers the prompt's template variables are filled with.
+    fn vars(self) -> (String, String) {
+        let n = self.batches();
+        (n.to_string(), format!("{} to {}", n * 12, n * 16))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Plan {
     pub id: String,
     #[serde(default)]
     pub mode: Mode,
+    /// How many rounds of questions it may ask; kept with the plan so a resume asks the same.
+    #[serde(default)]
+    pub depth: Depth,
     pub idea: String,
     pub created: u64,
     pub updated: u64,
@@ -401,6 +459,13 @@ impl Plan {
         Self {
             mode,
             ..Self::new(idea)
+        }
+    }
+
+    pub fn with_depth(idea: &str, mode: Mode, depth: Depth) -> Self {
+        Self {
+            depth,
+            ..Self::with_mode(idea, mode)
         }
     }
 
@@ -1190,8 +1255,16 @@ fn ask(
     )?;
     interviewer_effort(&setup, &mut req.spec);
     let format = templates::text(Some(ws), "plan-format", &[]);
-    req.spec.system_prompt =
-        templates::text(Some(ws), plan.mode.template(), &[("format", &format)]);
+    let (batches, behaviours) = plan.depth.vars();
+    req.spec.system_prompt = templates::text(
+        Some(ws),
+        plan.mode.template(),
+        &[
+            ("format", &format),
+            ("batches", &batches),
+            ("behaviours", &behaviours),
+        ],
+    );
     // A new app has nothing to read; a plan for an existing project reads it (never edits).
     if plan.mode == Mode::New {
         req.spec.tools.clear();
@@ -1613,6 +1686,77 @@ mod tests {
             .contains("[<N>] "));
         assert_eq!(Mode::parse("bug"), Some(Mode::Bug));
         assert!(acceptance_markdown(&[Ticket::default()]).contains("Acceptance"));
+    }
+
+    #[test]
+    fn the_depth_number_reaches_the_prompt_once_and_nowhere_else() {
+        for (d, n, range) in [
+            (Depth::Thorough, "6", "72 to 96"),
+            (Depth::Quick, "3", "36 to 48"),
+        ] {
+            let (b, r) = d.vars();
+            let t = templates::text(
+                None,
+                "plan-interviewer",
+                &[("format", "F"), ("batches", &b), ("behaviours", &r)],
+            );
+            assert!(
+                t.contains(&format!("Ask at most {n} batches of 12-16")),
+                "{t}"
+            );
+            assert!(t.contains(&format!("at most {n} batches in all")));
+            assert!(t.contains(&format!(
+                "The {n} batches below hold the {range} behaviours"
+            )));
+            assert!(!t.contains("{{"), "every placeholder is filled");
+        }
+        // One copy of the prompt: the file names the variable, never a number.
+        let raw = templates::default_text("plan-interviewer").unwrap();
+        assert!(!raw.contains("at most 3 batches") && !raw.contains("at most 6 batches"));
+    }
+
+    #[test]
+    fn depth_defaults_per_mode_come_from_prism_toml_and_a_plan_keeps_its_choice() {
+        let cfg = crate::config::Config::parse(include_str!("defaults/prism.toml"))
+            .unwrap()
+            .plan;
+        assert_eq!(cfg.depth_new_app, "thorough");
+        assert_eq!(cfg.depth_for(Mode::New), Depth::Thorough);
+        assert_eq!(cfg.depth_for(Mode::Feature), Depth::Quick);
+        assert_eq!(cfg.depth_for(Mode::Bug), Depth::Quick);
+        let own = crate::config::PlanConfig {
+            depth_new_app: "quick".into(),
+            depth_bugfix: "Thorough".into(),
+            depth_feature: "nonsense".into(),
+            ..Default::default()
+        };
+        // Words that are not a depth, or none, take the built-in default.
+        let blank = crate::config::PlanConfig {
+            depth_new_app: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(blank.depth_for(Mode::New), Depth::Thorough);
+        assert_eq!(own.depth_for(Mode::New), Depth::Quick);
+        assert_eq!(own.depth_for(Mode::Bug), Depth::Thorough);
+        assert_eq!(own.depth_for(Mode::Feature), Depth::Quick);
+        // Empty words fall back to the built-in defaults.
+        assert_eq!(
+            crate::config::PlanConfig::default().depth_for(Mode::New),
+            Depth::Thorough
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        let p = Plan::with_depth("x", Mode::Feature, Depth::Thorough);
+        p.save(&ws).unwrap();
+        assert_eq!(Plan::load(&ws, &p.id).unwrap().depth, Depth::Thorough);
+        // A plan saved before the choice existed ran with 3 rounds.
+        let old = r#"{"id":"a","idea":"i","created":1,"updated":1,"messages":[],"lines":{}}"#;
+        assert_eq!(
+            serde_json::from_str::<Plan>(old).unwrap().depth,
+            Depth::Quick
+        );
+        assert!(Depth::Thorough.note().contains("up to 6 rounds"));
+        assert!(Depth::Quick.note().contains("up to 3 rounds"));
     }
 
     #[test]

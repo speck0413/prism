@@ -1396,6 +1396,52 @@ fn plan_it_with_me_picks_new_app_feature_or_bug() {
 }
 
 #[test]
+fn the_start_screen_offers_thorough_or_quick_with_a_default_per_mode() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    wait_until(&mut h, "depth choice", |h| has(h, "Plan depth: Quick plan"));
+    // A new app starts thorough, and the line says what that costs in questions.
+    assert!(h
+        .query_by_label_contains("Thorough: up to 6 rounds of yes/no questions")
+        .is_some());
+    click(&mut h, "Plan mode: Add a feature");
+    h.run_ok();
+    assert!(h
+        .query_by_label_contains("Quick: up to 3 rounds; the builder decides more")
+        .is_some());
+    assert!(h.query_by_label_contains("Thorough: up to 6").is_none());
+    // The person picks per plan; the choice reaches the prompt and is kept with the plan.
+    click(&mut h, "Plan depth: Thorough plan");
+    type_into(&mut h, "Which feature should it get", "a tag filter");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("Q1.").is_some()
+    });
+    assert!(env.t("argv.1").contains("at most 6 batches in all"));
+    let p = &prism_core::plan::Plan::all(&env.ws())[0];
+    assert_eq!(p.depth, prism_core::plan::Depth::Thorough);
+    assert_eq!(p.mode, prism_core::plan::Mode::Feature);
+}
+
+#[test]
+fn a_quick_new_app_asks_for_three_rounds() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_Q);
+    let mut h = open_main(&env);
+    click(&mut h, "Plan it with me");
+    wait_until(&mut h, "depth choice", |h| has(h, "Plan depth: Quick plan"));
+    click(&mut h, "Plan depth: Quick plan");
+    type_into(&mut h, "What do you want to build", "a notes app");
+    click(&mut h, "Start planning");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("Q1.").is_some()
+    });
+    assert!(env.t("argv.1").contains("at most 3 batches of 12-16"));
+}
+
+#[test]
 fn change_opens_a_box_that_takes_the_new_wording_on_enter() {
     let env = Env::new();
     plan_reply(&env, 1, PLAN_DRAFT);

@@ -97,6 +97,12 @@ enum Command {
         /// What to plan: new (an app from one line), feature or bug (in this project)
         #[arg(long, default_value = "new")]
         mode: String,
+        /// Up to 3 rounds of questions; the builder decides more on its own
+        #[arg(long, conflicts_with = "thorough")]
+        quick: bool,
+        /// Up to 6 rounds of questions; it stops early when a round finds nothing new
+        #[arg(long)]
+        thorough: bool,
         /// Carry on a saved plan (see --list)
         #[arg(long)]
         resume: Option<String>,
@@ -521,10 +527,23 @@ fn main() -> Result<()> {
         Some(Command::Plan {
             idea,
             mode,
+            quick,
+            thorough,
             resume,
             list,
             model,
-        }) => plancmd::run(idea, &mode, resume, list, model),
+        }) => plancmd::run(
+            idea,
+            &mode,
+            match (quick, thorough) {
+                (true, _) => Some(prism_core::plan::Depth::Quick),
+                (_, true) => Some(prism_core::plan::Depth::Thorough),
+                _ => None,
+            },
+            resume,
+            list,
+            model,
+        ),
         Some(Command::Chat {
             resume,
             model,

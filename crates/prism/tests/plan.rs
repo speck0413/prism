@@ -190,6 +190,44 @@ fn a_bug_plan_uses_its_own_prompt_and_may_read_the_project() {
 }
 
 #[test]
+fn the_depth_flag_sets_the_number_of_rounds_in_the_prompt_and_a_resume_keeps_it() {
+    for (args, rounds, note) in [
+        (vec!["--thorough"], "at most 6 batches", "up to 6 rounds"),
+        (vec!["--quick"], "at most 3 batches", "up to 3 rounds"),
+        // No flag: a new app is thorough by default.
+        (vec![], "at most 6 batches", "up to 6 rounds"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ws = setup(dir, false);
+        reply(dir, 1, DRAFT);
+        reply(dir, 2, DRAFT);
+        let mut a = args.clone();
+        a.push("a notes app");
+        let out = plan(dir, &ws, &a, "/leave\n");
+        assert!(out.contains(note), "{out}");
+        let argv = std::fs::read_to_string(dir.join("t/argv.1")).unwrap();
+        assert!(argv.contains(rounds), "{rounds}: {argv}");
+        // Resuming asks the same, whatever the default is.
+        let listed = plan(dir, &ws, &["--list"], "");
+        let id = listed.split_whitespace().next().unwrap().to_string();
+        plan(dir, &ws, &["--resume", &id], "/leave\n");
+        let argv = std::fs::read_to_string(dir.join("t/argv.2")).unwrap();
+        assert!(argv.contains(rounds), "resume {rounds}: {argv}");
+    }
+    // A feature is quick by default; the flag beats the default.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    reply(dir, 1, DRAFT);
+    plan(dir, &ws, &["--mode", "feature", "a tag filter"], "/leave\n");
+    let listed = plan(dir, &ws, &["--list"], "");
+    let id = listed.split_whitespace().next().unwrap().to_string();
+    let p = prism_core::plan::Plan::load(&prism_core::workspace::Workspace::at(&ws), &id).unwrap();
+    assert_eq!(p.depth, prism_core::plan::Depth::Quick);
+}
+
+#[test]
 fn a_done_before_the_close_out_is_sent_back() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

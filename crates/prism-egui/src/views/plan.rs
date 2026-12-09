@@ -22,6 +22,8 @@ pub struct PlanState {
     loaded: bool,
     pub(crate) idea: String,
     pub(crate) mode: plan::Mode,
+    /// What the person chose on the start screen; none = the project's default for the mode.
+    pub(crate) depth: Option<plan::Depth>,
     pub(crate) input: String,
     focus: bool,
     focus_change: bool,
@@ -153,13 +155,27 @@ impl App {
         });
     }
 
+    /// The depth shown and used: the person's pick, else `[plan] depth_*` for the mode.
+    pub(crate) fn plan_depth(&self) -> plan::Depth {
+        self.plan.depth.unwrap_or_else(|| {
+            let cfg = self
+                .ws()
+                .and_then(|ws| prism_core::config::Config::load(ws).ok())
+                .map(|c| c.plan)
+                .unwrap_or_default();
+            cfg.depth_for(self.plan.mode)
+        })
+    }
+
     fn plan_start(&mut self) {
         let idea = self.plan.idea.trim().to_string();
         if idea.is_empty() {
             return;
         }
         self.plan.idea.clear();
-        let p = Plan::with_mode(&idea, self.plan.mode);
+        let depth = self.plan_depth();
+        self.plan.depth = None;
+        let p = Plan::with_depth(&idea, self.plan.mode, depth);
         self.plan_send(p, idea);
     }
 
@@ -268,9 +284,28 @@ impl App {
             .iter()
             .position(|m| *m == self.plan.mode)
             .unwrap_or(0);
-        if let Some(i) = segmented(ui, &modes, sel) {
-            self.plan.mode = plan::Mode::ALL[i];
-        }
+        let depths: Vec<(String, String)> = plan::Depth::ALL
+            .iter()
+            .map(|d| (d.label().to_string(), format!("Plan depth: {}", d.label())))
+            .collect();
+        let shown = self.plan_depth();
+        let dsel = plan::Depth::ALL
+            .iter()
+            .position(|d| *d == shown)
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            if let Some(i) = segmented(ui, &modes, sel) {
+                self.plan.mode = plan::Mode::ALL[i];
+                // Each mode starts with its own default again.
+                self.plan.depth = None;
+            }
+            ui.add_space(12.0);
+            if let Some(i) = segmented(ui, &depths, dsel) {
+                self.plan.depth = Some(plan::Depth::ALL[i]);
+            }
+        });
+        ui.add_space(2.0);
+        help(ui, &self.plan_depth().note());
         ui.add_space(6.0);
         let hint = match self.plan.mode {
             plan::Mode::New => "What do you want to build?",

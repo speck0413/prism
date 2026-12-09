@@ -159,6 +159,8 @@ topic_note_deleted: {{count}} {{what}} deleted
 topic_access_self: {{label}} (this topic: messages moved in from elsewhere)
 plan_no_tickets: The interview said it was done, but its ticket list could not be read. Send a message to ask for it again.
 card_started: This card has started, so it cannot be edited. Leave a comment instead.
+plan_depth_thorough: Thorough: up to {{n}} rounds of yes/no questions; it stops early when a round finds nothing new.
+plan_depth_quick: Quick: up to {{n}} rounds; the builder decides more on its own.
 plan_budget: (Prism's count: the spec has {{n}} numbered lines so far.)
 plan_areas_open: You said DONE, but you wrote no `## Area n of m` header yet for area(s) {{areas}} of the {{of}} you proposed. Draft each one in the same format (starting with its Stage line), or write a header with the smaller total if you folded it into another area, then say DONE again.
 plan_ledger_missing: Not accounted for yet: {{list}}. Write one line `[ans A3] -> 12, 15` (the spec lines that hold it) or `[ans A3] -> none: <short reason>` for each of these, add a spec line first where the answer is not in the spec, then say DONE again with the ticket list.

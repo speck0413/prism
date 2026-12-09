@@ -114,7 +114,7 @@ pub struct ChatConfig {
 }
 
 /// `[plan]`: the interviewer of "Plan it with me".
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct PlanConfig {
     /// The interviewer's model (a family word, an id or a `[models.<name>]` entry); empty uses
@@ -122,6 +122,38 @@ pub struct PlanConfig {
     pub model: String,
     /// The interviewer's effort; empty leaves it to the chat's `[chat] effort`.
     pub effort: String,
+    /// How deep the interview goes for a new app: `thorough` or `quick`; empty or anything else
+    /// takes the built-in default (thorough).
+    pub depth_new_app: String,
+    /// The same for "Add a feature" (built-in default: quick).
+    pub depth_feature: String,
+    /// The same for "Fix a bug" (built-in default: quick).
+    pub depth_bugfix: String,
+}
+
+impl Default for PlanConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            effort: String::new(),
+            depth_new_app: "thorough".into(),
+            depth_feature: "quick".into(),
+            depth_bugfix: "quick".into(),
+        }
+    }
+}
+
+impl PlanConfig {
+    /// The depth a new plan of `mode` starts with: this config's word, else the built-in one.
+    pub fn depth_for(&self, mode: crate::plan::Mode) -> crate::plan::Depth {
+        use crate::plan::{Depth, Mode};
+        let (word, builtin) = match mode {
+            Mode::New => (&self.depth_new_app, Depth::Thorough),
+            Mode::Feature => (&self.depth_feature, Depth::Quick),
+            Mode::Bug => (&self.depth_bugfix, Depth::Quick),
+        };
+        Depth::parse(word).unwrap_or(builtin)
+    }
 }
 
 /// `[escalate]`: what happens when the check fails. By default the run steps up a size by itself;

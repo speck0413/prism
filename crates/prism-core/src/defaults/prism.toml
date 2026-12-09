@@ -86,6 +86,9 @@ effort = ""                      # low | medium | high | xhigh | max (Claude Cod
 [plan]                           # the interviewer of Plan it with me
 model = ""                       # a family word, an id or one of your [models.*]; empty = the chat's model
 effort = ""                      # empty = the chat's effort
+depth_new_app = "thorough"       # how many rounds of questions a new plan may ask: thorough (up to 6) | quick (up to 3)
+depth_feature = "quick"          # the same for Add a feature
+depth_bugfix = "quick"           # the same for Fix a bug
 
 [escalate]                       # what a failed check does
 auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
