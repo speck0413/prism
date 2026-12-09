@@ -12,6 +12,8 @@ pub fn local_offset(unix: u64) -> i64 {
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         // SAFETY: both pointers are valid for the call; localtime_r only writes into `tm`.
         if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            // `tm_gmtoff` is `c_long`: i64 on most targets, i32 on some; the cast is needed there.
+            #[allow(clippy::unnecessary_cast)]
             return tm.tm_gmtoff as i64;
         }
     }

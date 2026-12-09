@@ -297,7 +297,7 @@ fn created(h: HANDLE) -> Option<u64> {
     let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
     let [c, e, k, u] = &mut t;
     (unsafe { GetProcessTimes(h, c, e, k, u) } != 0)
-        .then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+        .then_some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
 }
 
 /// A handle to the process that started this launcher (Prism), to wait on: when Prism ends,

@@ -378,7 +378,7 @@ fn labels_are_undone_after_a_crash_and_when_switched_off() {
     let grant = home().join("prism-smoke").join("undo-grant");
     std::fs::create_dir_all(&grant).unwrap();
     let low = windows::label_parts(windows::Label::Low);
-    let s = sb(&ws, &[], &[grant.clone()]);
+    let s = sb(&ws, &[], std::slice::from_ref(&grant));
     assert_eq!(windows::own_label(&grant).unwrap(), low);
     // The app dies while a call runs: the launcher is killed, the marker stays.
     let (bin, args) = s.wrap("ping", &["-n".into(), "30".into(), "127.0.0.1".into()]);

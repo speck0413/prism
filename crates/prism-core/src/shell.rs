@@ -84,7 +84,7 @@ fn git_bash() -> Option<PathBuf> {
     }
     ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
         .iter()
-        .filter_map(|v| std::env::var_os(v))
+        .filter_map(std::env::var_os)
         .map(|d| {
             let d = PathBuf::from(d);
             if d.ends_with("Programs") || d.to_string_lossy().ends_with("Local") {
