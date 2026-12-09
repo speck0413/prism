@@ -19,14 +19,25 @@ fn home() -> PathBuf {
     sandbox::user_folder().unwrap()
 }
 
-/// A fresh workspace `%USERPROFILE%\prism-smoke\<name>` with a `.prism` folder.
-fn workspace(name: &str) -> Workspace {
+/// Point this run (and every child, which inherits the environment) at its own Prism state
+/// folder, so the throwaway workspaces never reach the user's own list of projects. Checked, not
+/// assumed: the registry the binary will use must be inside the smoke folder.
+fn isolate() {
     std::env::set_var("PRISM_SANDBOX_EXE", env!("CARGO_BIN_EXE_prism"));
-    // The throwaway workspaces never reach the user's own list of projects: this run has its own
-    // state folder (children inherit it).
     let state = home().join("prism-smoke").join("state");
     std::fs::create_dir_all(&state).unwrap();
-    std::env::set_var("PRISM_STATE_DIR", state);
+    std::env::set_var("PRISM_STATE_DIR", &state);
+    let used = prism_core::registry::state_dir();
+    assert!(
+        used.starts_with(home().join("prism-smoke")),
+        "the smoke run would use the real Prism state folder: {}",
+        used.display()
+    );
+}
+
+/// A fresh workspace `%USERPROFILE%\prism-smoke\<name>` with a `.prism` folder.
+fn workspace(name: &str) -> Workspace {
+    isolate();
     let root = home().join("prism-smoke").join(name);
     if root.exists() {
         let _ = sandbox::release(&Workspace::at(&root));

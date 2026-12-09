@@ -44,6 +44,12 @@ git ls-files -co --exclude-standard -z | tar czf "$TMP/src.tgz" --null -T -
 (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/src.tgz" builder@127.0.0.1:C:/Users/builder/prism-src.tgz)
 ssh_vm "New-Item -ItemType Directory -Force $DEST | Out-Null; cd $DEST; tar xzf C:\\Users\\builder\\prism-src.tgz; icacls C:\\Users\\builder\\wsp /setowner builder /T /C /Q | Out-Null"
 
+# The smoke runs keep their own Prism state folder (prism-smoke\\state); the owner's real list of
+# projects (workspaces.json in %LOCALAPPDATA%\\prism) must be the same size after as before.
+COUNT="\$f = Join-Path \$env:LOCALAPPDATA prism\\workspaces.json; if (Test-Path \$f) { @(Select-String -Path \$f -Pattern 'last_opened').Count } else { 0 }"
+BEFORE=$(ssh_vm "$COUNT" | tr -d '\r' | tail -1)
+echo "== real project list before: $BEFORE"
+
 echo "== smoke suite, ssh session (elevated)"
 ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern '$PATTERN'" | tidy
 
@@ -67,3 +73,7 @@ if grep -qi "console.*active" <<<"$USERS"; then
 else
   echo "No one is signed in at the VM's desktop: sign in over VNC (127.0.0.1:5911) and run this again for the desktop-session run."
 fi
+
+AFTER=$(ssh_vm "$COUNT" | tr -d '\r' | tail -1)
+echo "== real project list after: $AFTER"
+if [ "$BEFORE" != "$AFTER" ]; then echo "FAILED: the smoke runs added projects to the real list ($BEFORE -> $AFTER)"; exit 1; fi

@@ -284,6 +284,11 @@ fn control<'a>(h: &'a Harness<'static, App>, label: &'a str) -> egui_kittest::No
         .unwrap_or(all[0])
 }
 
+/// Where a control sits on screen.
+pub fn rect_of(h: &Harness<'static, App>, label: &str) -> egui::Rect {
+    control(h, label).rect()
+}
+
 pub fn click(h: &mut Harness<'static, App>, label: &str) {
     control(h, label).scroll_to_me();
     h.run_ok();

@@ -460,6 +460,63 @@ fn a_project_whose_folder_is_gone_says_so_and_remove_takes_it_off_the_list() {
     assert!(reg.list().is_empty());
 }
 
+/// At a narrow window the filter chips wrap onto a second line; none of them is drawn under the
+/// "Connect to a computer…" button, and "Not found N" is whole and on screen.
+#[test]
+fn the_dashboard_filter_row_never_runs_under_the_connect_button() {
+    for width in [900.0_f32, 1100.0] {
+        let env = Env::new();
+        env.sign_in();
+        let reg = prism_core::registry::Registry::at(&env.path("state"));
+        for (i, n) in ["gone-a", "gone-b", "gone-c"].iter().enumerate() {
+            reg.touch_at(
+                &prism_core::registry::Entry::local(env.path(n).display().to_string()),
+                1000 + i as u64,
+            )
+            .unwrap();
+        }
+        reg.touch_at(
+            &prism_core::registry::Entry::remote("buildbox", "~/shop"),
+            2000,
+        )
+        .unwrap();
+        let mut h = env.sized(env.config(false), (width, 800.0));
+        wait_until(&mut h, "the cards", |h| {
+            h.state().dashboard_cards().len() == 4
+        });
+        h.run_ok();
+        h.run_ok();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+        let connect = rect_of(&h, "Connect to a computer…");
+        assert!(screen.contains_rect(connect), "{width}: {connect:?}");
+        let mut chips = vec![];
+        for f in [
+            "Filter All",
+            "Filter Needs you",
+            "Filter Failed",
+            "Filter Running",
+            "Filter Idle",
+            "Filter Not found",
+        ] {
+            let r = rect_of(&h, f);
+            assert!(
+                !r.intersects(connect),
+                "{width}: {f} {r:?} runs under Connect {connect:?}"
+            );
+            assert!(screen.contains_rect(r), "{width}: {f} {r:?} is cut off");
+            chips.push((f, r));
+        }
+        for (i, (a, ra)) in chips.iter().enumerate() {
+            for (b, rb) in &chips[i + 1..] {
+                assert!(!ra.intersects(*rb), "{width}: {a} overlaps {b}");
+            }
+        }
+        // The count is in the chip's own name, so the whole "Not found 3" text is there.
+        assert!(has(&h, "Filter Not found"));
+        shot_both(&mut h, &format!("07-dashboard-filter-row-{}", width as u32));
+    }
+}
+
 // ---------------------------------------------------------------- the workflow setting
 
 fn send_msg(h: &mut egui_kittest::Harness<'static, prism_egui::App>, text: &str) {

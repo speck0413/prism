@@ -238,12 +238,15 @@ fn temp_warning(warn_mb: u64) -> Option<String> {
 
 /// `prism sandbox [--undo]`.
 pub fn sandbox(undo: bool) -> Result<()> {
-    let ws = workspace()?;
     if undo {
+        // Cleanup of a folder, often of one that is about to go: it never adds the folder to the
+        // user's list of projects.
+        let ws = Workspace::find(&std::env::current_dir()?)?;
         prism_core::sandbox::release(&ws).map_err(|e| anyhow::anyhow!(e))?;
         println!("The sandbox's file labels are undone for this folder.");
         return Ok(());
     }
+    let ws = workspace()?;
     let cfg = prism_core::config::Config::load(&ws)?;
     // What Check setup says about the sandbox, then the try itself.
     for l in prism_core::checkup::sandbox_lines(&ws, &cfg) {

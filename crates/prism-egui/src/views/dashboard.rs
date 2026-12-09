@@ -196,70 +196,91 @@ impl App {
             self.dash.painted.clear();
             return;
         }
-        // One row: search, the filter chips, where, and Connect at the far end.
+        // Search, the filter chips and where wrap inside the room left of Connect, which keeps
+        // the far end of the first line: the two never overlap, however narrow the window.
         let mut connect = false;
-        ui.horizontal(|ui| {
+        let width_id = egui::Id::new("dash-connect-width");
+        let connect_w: f32 = ui.data(|d| d.get_temp(width_id)).unwrap_or(190.0);
+        let left_w = (ui.available_width() - connect_w - 6.0).max(160.0);
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.dash.query)
-                    .hint_text("Search projects")
-                    .font(theme::input())
-                    .margin(egui::Margin::symmetric(8, 4))
-                    .min_size(egui::vec2(0.0, 28.0))
-                    .desired_width(220.0),
-            );
-            accessible_name(ui.ctx(), &r, "Search projects");
-            if !self.dash.query.trim().is_empty() {
-                let shown = self.dash.visible().len();
-                let all = self.dash.list.as_ref().map_or(0, Vec::len);
-                ui.label(
-                    RichText::new(format!("{shown} of {all}"))
-                        .size(12.0)
-                        .color(t.text_secondary),
-                );
-            }
-            for f in Filter::ALL {
-                // "Not found" shows only when something is not found (or is the open filter).
-                if f == Filter::NotFound && self.dash.count(f) == 0 {
-                    if self.dash.filter == f {
-                        self.dash.filter = Filter::All;
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.set_width(left_w);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.dash.query)
+                            .hint_text("Search projects")
+                            .font(theme::input())
+                            .margin(egui::Margin::symmetric(8, 4))
+                            .min_size(egui::vec2(0.0, 28.0))
+                            .desired_width(220.0),
+                    );
+                    accessible_name(ui.ctx(), &r, "Search projects");
+                    if !self.dash.query.trim().is_empty() {
+                        let shown = self.dash.visible().len();
+                        let all = self.dash.list.as_ref().map_or(0, Vec::len);
+                        ui.label(
+                            RichText::new(format!("{shown} of {all}"))
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        );
                     }
-                    continue;
-                }
-                if filter_chip(ui, f, self.dash.count(f), self.dash.filter == f, &t) {
-                    self.dash.filter = f;
-                }
-            }
-            // D-04: "where" matters only once a project on another computer is known.
-            let remote = self.dash.list.iter().flatten().any(|s| s.host.is_some());
-            if !remote {
-                self.dash.source = Source::Both;
-            } else {
-                let all = [
-                    (Source::Both, "Here and on other computers"),
-                    (Source::Local, "On this computer"),
-                    (Source::Remote, "On other computers"),
-                ];
-                let label = all
-                    .iter()
-                    .find(|a| a.0 == self.dash.source)
-                    .map_or("", |a| a.1);
-                let r = dropdown(ui, None, label, "Source filter", false);
-                egui::Popup::menu(&r).show(|ui| {
-                    for (s, l) in all {
-                        let icon = (s == self.dash.source).then_some(Icon::Check);
-                        if menu_item(ui, icon, l, true).clicked() {
-                            self.dash.source = s;
-                            ui.close();
+                    for f in Filter::ALL {
+                        // "Not found" shows only when something is not found (or is the open filter).
+                        if f == Filter::NotFound && self.dash.count(f) == 0 {
+                            if self.dash.filter == f {
+                                self.dash.filter = Filter::All;
+                            }
+                            continue;
+                        }
+                        if filter_chip(ui, f, self.dash.count(f), self.dash.filter == f, &t) {
+                            self.dash.filter = f;
                         }
                     }
-                });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button_compact(ui, "Connect to a computer…", true).clicked() {
-                    connect = true;
-                }
-            });
+                    // D-04: "where" matters only once a project on another computer is known.
+                    let remote = self.dash.list.iter().flatten().any(|s| s.host.is_some());
+                    if !remote {
+                        self.dash.source = Source::Both;
+                    } else {
+                        let all = [
+                            (Source::Both, "Here and on other computers"),
+                            (Source::Local, "On this computer"),
+                            (Source::Remote, "On other computers"),
+                        ];
+                        let label = all
+                            .iter()
+                            .find(|a| a.0 == self.dash.source)
+                            .map_or("", |a| a.1);
+                        let r = dropdown(ui, None, label, "Source filter", false);
+                        egui::Popup::menu(&r).show(|ui| {
+                            for (s, l) in all {
+                                let icon = (s == self.dash.source).then_some(Icon::Check);
+                                if menu_item(ui, icon, l, true).clicked() {
+                                    self.dash.source = s;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                },
+            );
+            let room = egui::vec2(ui.available_width(), 28.0);
+            ui.allocate_ui_with_layout(
+                room,
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let r = button_compact(ui, "Connect to a computer…", true);
+                    if (r.rect.width() - connect_w).abs() > 0.5 {
+                        ui.data_mut(|d| d.insert_temp(width_id, r.rect.width()));
+                        ui.ctx().request_repaint();
+                    }
+                    if r.clicked() {
+                        connect = true;
+                    }
+                },
+            );
         });
         if connect {
             self.open_connect_dialog();
