@@ -338,13 +338,56 @@ pub fn carries_id(path: &str, id: &str) -> bool {
         .any(|(i, _)| !name[i + id.len()..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// A test list file: the one place a test is registered (`mod x;`, an import), by its known name.
+fn is_list_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let in_tests = path
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec"));
+    name == "__init__.py"
+        || (in_tests
+            && matches!(
+                name,
+                "mod.rs" | "main.rs" | "lib.rs" | "index.js" | "index.ts"
+            ))
+}
+
+/// True when `new` is `old` with lines added: every old line is still there, in order.
+fn only_added_lines(old: &str, new: &str) -> bool {
+    let mut now = new.lines();
+    old.lines().all(|o| now.any(|n| n == o))
+}
+
+/// The text of the test list files among the frozen ones, taken before a call.
+fn list_texts(
+    root: &std::path::Path,
+    frozen: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    frozen
+        .keys()
+        .filter(|k| is_list_file(k))
+        .filter_map(|k| Some((k.clone(), std::fs::read_to_string(root.join(k)).ok()?)))
+        .collect()
+}
+
 fn changed(
     old: &std::collections::BTreeMap<String, String>,
     now: &std::collections::BTreeMap<String, String>,
     own: &str,
+    lists: &std::collections::BTreeMap<String, String>,
+    root: &std::path::Path,
 ) -> Vec<String> {
     old.iter()
         .filter(|(k, h)| now.get(*k) != Some(*h) && !carries_id(k, own))
+        .filter(|(k, _)| {
+            let added = lists.get(*k).is_some_and(|before| {
+                std::fs::read_to_string(root.join(k))
+                    .is_ok_and(|text| only_added_lines(before, &text))
+            });
+            !added
+        })
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -422,6 +465,7 @@ pub fn run(
     } else {
         trust::hash_matching(&ws.root, &freeze)
     };
+    let lists = list_texts(&ws.root, &before);
     let hide = if opts.blind {
         cfg.testbench.blind.clone()
     } else {
@@ -592,7 +636,13 @@ pub fn run(
         }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
-            let bad = changed(&before, &trust::hash_matching(&ws.root, &freeze), &opts.own);
+            let bad = changed(
+                &before,
+                &trust::hash_matching(&ws.root, &freeze),
+                &opts.own,
+                &lists,
+                &ws.root,
+            );
             if !bad.is_empty() {
                 return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
             }
@@ -841,23 +891,75 @@ mod tests {
         std::fs::write(r.join("tests/test_T01.py"), "a").unwrap();
         std::fs::write(r.join("tests/test_T02.py"), "a").unwrap();
         let before = trust::hash_matching(r, "tests/**");
+        let none = Default::default();
         assert_eq!(before.len(), 2, "pycache is never a test");
         std::fs::write(r.join("tests/test_T01.py"), "b").unwrap();
         std::fs::write(r.join("tests/test_new.py"), "b").unwrap();
         std::fs::write(r.join("tests/__pycache__/x.pyc"), "b").unwrap();
         let now = trust::hash_matching(r, "tests/**");
         assert!(
-            changed(&before, &now, "T01").is_empty(),
+            changed(&before, &now, "T01", &none, r).is_empty(),
             "own file and a new file are fine"
         );
         std::fs::write(r.join("tests/test_T02.py"), "b").unwrap();
         let now = trust::hash_matching(r, "tests/**");
-        assert_eq!(changed(&before, &now, "T01"), ["tests/test_T02.py"]);
         assert_eq!(
-            changed(&before, &now, ""),
+            changed(&before, &now, "T01", &none, r),
+            ["tests/test_T02.py"]
+        );
+        assert_eq!(
+            changed(&before, &now, "", &none, r),
             ["tests/test_T01.py", "tests/test_T02.py"],
             "no id: all frozen"
         );
+    }
+
+    #[test]
+    fn a_test_list_file_may_gain_lines_but_nothing_else_under_tests_may_change() {
+        assert!(is_list_file("tests/all/mod.rs"));
+        assert!(is_list_file("tests/__init__.py"));
+        assert!(is_list_file("pkg/__init__.py"));
+        assert!(is_list_file("test/index.ts"));
+        assert!(!is_list_file("src/mod.rs"));
+        assert!(!is_list_file("tests/all/table.rs"));
+        assert!(only_added_lines(
+            "mod a;\nmod b;\n",
+            "mod a;\nmod b;\nmod c;\n"
+        ));
+        assert!(only_added_lines(
+            "mod a;\nmod b;\n",
+            "mod z;\nmod a;\nmod b;\n"
+        ));
+        assert!(!only_added_lines("mod a;\nmod b;\n", "mod a;\n"), "deleted");
+        assert!(
+            !only_added_lines("mod a;\nmod b;\n", "mod a;\nmod bb;\n"),
+            "changed"
+        );
+        assert!(
+            !only_added_lines("mod a;\nmod b;\n", "mod b;\nmod a;\n"),
+            "moved"
+        );
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        std::fs::create_dir_all(r.join("tests/all")).unwrap();
+        std::fs::write(r.join("tests/all/mod.rs"), "mod a;\n").unwrap();
+        std::fs::write(r.join("tests/all/a.rs"), "a").unwrap();
+        let before = trust::hash_matching(r, "tests/**");
+        let lists = list_texts(r, &before);
+        assert_eq!(lists.keys().collect::<Vec<_>>(), ["tests/all/mod.rs"]);
+        std::fs::write(r.join("tests/all/mod.rs"), "mod a;\nmod counts;\n").unwrap();
+        let now = trust::hash_matching(r, "tests/**");
+        assert!(
+            changed(&before, &now, "", &lists, r).is_empty(),
+            "an added line is fine"
+        );
+        std::fs::write(r.join("tests/all/mod.rs"), "mod counts;\n").unwrap();
+        let now = trust::hash_matching(r, "tests/**");
+        assert_eq!(changed(&before, &now, "", &lists, r), ["tests/all/mod.rs"]);
+        std::fs::write(r.join("tests/all/mod.rs"), "mod a;\nmod counts;\n").unwrap();
+        std::fs::write(r.join("tests/all/a.rs"), "edited").unwrap();
+        let now = trust::hash_matching(r, "tests/**");
+        assert_eq!(changed(&before, &now, "", &lists, r), ["tests/all/a.rs"]);
     }
 
     #[test]

@@ -496,6 +496,23 @@ pub fn card_request(t: &Ticket) -> String {
     .to_string()
 }
 
+/// The setup card that cannot get the project's tests to run is not a failed card: it asks the
+/// person the one thing only they know. Any other card keeps its red as it was.
+fn ask_how_tests_run(tests: crate::run::Tests, red: Verdict) -> Verdict {
+    if tests != crate::run::Tests::Setup {
+        return red;
+    }
+    let detail = match red {
+        Verdict::Green(s) => return Verdict::Green(s),
+        Verdict::Red(s) => s,
+        Verdict::RedBecause { why, detail } => format!("{why}\n{detail}").trim().to_string(),
+    };
+    Verdict::RedBecause {
+        why: crate::templates::message(None, "build_ask_test_command", &[]),
+        detail,
+    }
+}
+
 pub struct RealRunner {
     ws: Workspace,
     setup: crate::setup::Setup,
@@ -641,13 +658,16 @@ impl Runner for RealRunner {
                 }
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
                 Outcome::NoTests { why } | Outcome::Install { why } => {
-                    return Ok(Verdict::Red(why))
+                    return Ok(ask_how_tests_run(tests, Verdict::Red(why)))
                 }
                 Outcome::NeedsYou { why } => {
-                    return Ok(Verdict::RedBecause {
-                        why: say("build_red_stopped"),
-                        detail: why,
-                    })
+                    return Ok(ask_how_tests_run(
+                        tests,
+                        Verdict::RedBecause {
+                            why: say("build_red_stopped"),
+                            detail: why,
+                        },
+                    ))
                 }
                 Outcome::Choose(rec) => {
                     if rec.options.iter().any(|o| o.id == "size-up") {
@@ -658,10 +678,13 @@ impl Runner for RealRunner {
                             ..Opts::default()
                         };
                     } else {
-                        return Ok(Verdict::RedBecause {
-                            why: say("build_red_check"),
-                            detail: format!("{}\n{}", rec.why, rec.tail).trim().to_string(),
-                        });
+                        return Ok(ask_how_tests_run(
+                            tests,
+                            Verdict::RedBecause {
+                                why: say("build_red_check"),
+                                detail: format!("{}\n{}", rec.why, rec.tail).trim().to_string(),
+                            },
+                        ));
                     }
                 }
             }
@@ -1313,9 +1336,52 @@ mod tests {
         assert!(f.contains("every test that existed before"), "{f}");
         let c = crate::templates::text(None, "build-card", &[("title", "x"), ("card", "T02")]);
         assert!(
-            c.contains("add no line to an existing list of tests"),
+            c.contains("you may add one line to it for your new test file")
+                && !c.contains("add no line"),
             "{c}"
         );
+    }
+
+    #[test]
+    fn a_setup_card_that_cannot_run_the_tests_asks_how_but_other_cards_just_fail() {
+        use crate::run::Tests;
+        let red = || Verdict::RedBecause {
+            why: "stopped".into(),
+            detail: "cannot import pkg".into(),
+        };
+        match ask_how_tests_run(Tests::Setup, red()) {
+            Verdict::RedBecause { why, detail } => {
+                assert!(why.contains("How do you run the tests here?"), "{why}");
+                assert!(why.contains("comment on this card"), "{why}");
+                assert!(detail.contains("cannot import pkg"), "{detail}");
+            }
+            v => panic!("{v:?}"),
+        }
+        assert_eq!(ask_how_tests_run(Tests::Card, red()), red());
+        assert_eq!(ask_how_tests_run(Tests::Final, red()), red());
+        let t = crate::templates::text(None, "build-tests", &[]);
+        for need in [
+            "PYTHONPATH",
+            "pip install -e",
+            "npm install",
+            "SIGNAL: blocked how do you run the tests here",
+        ] {
+            assert!(t.contains(need), "{need}");
+        }
+    }
+
+    #[test]
+    fn the_bug_interview_asks_whether_allowing_something_changes_the_default() {
+        let t = crate::templates::text(None, "plan-bugfix", &[("batches", "3")]);
+        assert!(
+            t.contains("\"allow\" or \"be able to\"")
+                && t.contains(
+                    "change the default behaviour, or add an option (default unchanged)?"
+                ),
+            "{t}"
+        );
+        let f = crate::templates::text(None, "plan-feature", &[("batches", "3")]);
+        assert!(!f.contains("add an option (default unchanged)"));
     }
 
     #[test]

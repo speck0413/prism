@@ -366,6 +366,10 @@ fn the_plan_is_built_on_a_branch_from_head_and_a_card_that_cannot_pass_needs_you
     );
     assert!(said.contains("T00  needs you"), "{said}");
     assert!(said.contains("Some cards need you."), "{said}");
+    assert!(
+        said.contains("How do you run the tests here?"),
+        "the setup card asks, it does not just fail: {said}"
+    );
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
     assert!(branch.starts_with("prism/plan-"), "{branch}");
     assert_eq!(
