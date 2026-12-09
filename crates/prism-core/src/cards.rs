@@ -71,6 +71,10 @@ pub struct Card {
     /// change for a green one. Shown only when asked for.
     #[serde(default)]
     pub detail: String,
+    /// The dependency files this card changed without its ticket asking: it waits for the
+    /// person to keep or undo it (its commit is in `commit`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dep_files: Vec<String>,
 }
 
 /// A thought left on a card (`T03`) or an area (`area:2`).
@@ -142,7 +146,7 @@ impl Plan {
         self.cards.get(id).cloned().unwrap_or_default()
     }
 
-    fn card_mut(&mut self, id: &str) -> &mut Card {
+    pub(crate) fn card_mut(&mut self, id: &str) -> &mut Card {
         self.cards.entry(id.to_string()).or_default()
     }
 
@@ -461,6 +465,36 @@ impl Plan {
     pub fn fail_card_because(&mut self, id: &str, reason: &str, detail: &str) {
         self.fail_card(id, reason, "");
         self.card_mut(id).detail = detail.to_string();
+    }
+
+    /// A card that passed but changed dependencies its ticket did not name: committed, and red
+    /// until the person keeps or undoes it.
+    pub fn hold_dependency(
+        &mut self,
+        id: &str,
+        files: &[String],
+        why: &str,
+        c: &crate::build::Commit,
+        evidence: &str,
+    ) {
+        self.fail_card_because(id, why, &c.stat);
+        let k = self.card_mut(id);
+        k.commit = c.hash.clone();
+        k.evidence = evidence.to_string();
+        k.dep_files = files.to_vec();
+    }
+
+    /// The person keeps the dependency the card added: the card is done.
+    pub fn keep_dependency(&mut self, id: &str) -> bool {
+        if self.card(id).dep_files.is_empty() || self.card(id).status != Status::NeedsAttention {
+            return false;
+        }
+        let c = self.card_mut(id);
+        c.status = Status::Done;
+        c.reason.clear();
+        c.dep_files.clear();
+        self.release_waiting(id);
+        true
     }
 
     /// A build that stopped (or the app closed) leaves no card running.

@@ -99,6 +99,13 @@ pub trait Runner: Send {
     fn split(&mut self, plan: &mut Plan, id: &str) -> Result<Vec<Ticket>>;
     /// Read the comments and say which cards that have not started change.
     fn roll_in(&mut self, plan: &mut Plan, said: &str) -> Result<RollIn>;
+    /// The dependency files (manifests with a changed dependency table, lockfiles) the card's
+    /// change touches. Asked before the commit.
+    fn dependency_files(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The words of the plan's mission, shown on every card's prompt.
+    fn set_mission(&mut self, _mission: &str) {}
     /// What the card run that just ended cost, in dollars.
     fn last_cost(&mut self) -> f64 {
         0.0
@@ -243,6 +250,11 @@ pub fn build(
         p.build_branch
     };
     r.prepare(&branch)?;
+    r.set_mission(
+        &Plan::load(ws, plan_id)
+            .and_then(|p| crate::plan::mission_text(&p))
+            .unwrap_or_default(),
+    );
     loop {
         if ctl.stopping() {
             return Ok(End::Stopped);
@@ -315,7 +327,24 @@ pub fn build(
                         continue;
                     }
                 }
+                // A card that changed the project's dependencies without its ticket naming
+                // one is committed, but waits for the person (keep it or undo it).
+                let dep_files = if t.deps.is_empty() && id != FINAL_ID && id != TESTS_ID {
+                    r.dependency_files()
+                } else {
+                    Vec::new()
+                };
                 match r.commit(&t) {
+                    Ok(c) if !dep_files.is_empty() => {
+                        let why = crate::templates::message(
+                            None,
+                            "build_added_dependency",
+                            &[("files", &dep_files.join(", "))],
+                        );
+                        edit(ws, plan_id, |p| {
+                            p.hold_dependency(&id, &dep_files, &why, &c, &evidence)
+                        })?;
+                    }
                     Ok(c) => {
                         edit(ws, plan_id, |p| {
                             let k = p.cards.entry(id.clone()).or_default();
@@ -429,6 +458,47 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
     })
 }
 
+/// The person undoes a card's unasked dependency: its commit is reverted and the card goes back
+/// to waiting with a note that it must add none.
+pub fn undo_dependency(ws: &Workspace, plan_id: &str, id: &str) -> Result<()> {
+    let _g = lock();
+    let mut p = Plan::load(ws, plan_id).context("The plan is gone.")?;
+    let c = p.card(id);
+    if c.dep_files.is_empty() || c.commit.is_empty() {
+        bail!("{id} has no dependency to undo.");
+    }
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Prism",
+            "-c",
+            "user.email=prism@localhost",
+            "revert",
+            "--no-edit",
+            &c.commit,
+        ])
+        .current_dir(&ws.root)
+        .output()
+        .context("git could not be started")?;
+    if !out.status.success() {
+        let _ = std::process::Command::new("git")
+            .args(["revert", "--abort"])
+            .current_dir(&ws.root)
+            .output();
+        bail!(
+            "git revert: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    p.card_mut(id).dep_files.clear();
+    p.reopen(
+        id,
+        &crate::templates::message(None, "build_undo_dependency", &[]),
+    );
+    p.save(ws)?;
+    p.write_outputs(ws)
+}
+
 /// Throw away what a card changed in the project. Never a `reset --hard` of the whole tree: a
 /// project may track `.prism/` (the plan file holds every card's state), and a reset would take
 /// the cards that are done back to waiting.
@@ -473,12 +543,13 @@ fn discard_changes(root: &std::path::Path) -> Result<()> {
 // ---- the real runner --------------------------------------------------------------------
 
 /// The words of a card's run: what to build, and how a tester looks at it.
-pub fn card_request(t: &Ticket) -> String {
+pub fn card_request(t: &Ticket, mission: &str) -> String {
     crate::templates::text(
         None,
         "build-card",
         &[
             ("title", t.title.trim()),
+            ("mission", mission.trim()),
             ("spec", t.spec.trim()),
             ("acceptance", t.acceptance.trim()),
             // The line that asks for a test is for the cards that build something.
@@ -514,6 +585,7 @@ fn ask_how_tests_run(tests: crate::run::Tests, red: Verdict) -> Verdict {
 }
 
 pub struct RealRunner {
+    mission: String,
     ws: Workspace,
     setup: crate::setup::Setup,
     cost: f64,
@@ -522,6 +594,7 @@ pub struct RealRunner {
 impl RealRunner {
     pub fn new(ws: &Workspace) -> Result<Self> {
         Ok(Self {
+            mission: String::new(),
             ws: ws.clone(),
             setup: crate::setup::Setup::load(ws)?,
             cost: 0.0,
@@ -622,7 +695,7 @@ impl Runner for RealRunner {
             String::new()
         };
         let mut opts = Opts {
-            request: card_request(card),
+            request: card_request(card, &self.mission),
             tests,
             own: own.clone(),
             ..Opts::default()
@@ -737,6 +810,37 @@ impl Runner for RealRunner {
         std::mem::take(&mut self.cost)
     }
 
+    fn set_mission(&mut self, mission: &str) {
+        self.mission = mission.to_string();
+    }
+
+    fn dependency_files(&mut self) -> Vec<String> {
+        if self.stage().is_err() {
+            return Vec::new();
+        }
+        let Ok(list) = self.git(&["diff", "--cached", "--name-status", "--no-renames"]) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for l in list.lines() {
+            let Some((status, path)) = l.split_once('\t') else {
+                continue;
+            };
+            // A manifest the card creates is the project's start, not a change of one.
+            if status == "A" || !crate::deps::is_watched(path) {
+                continue;
+            }
+            let before = self
+                .git(&["show", &format!("HEAD:{path}")])
+                .unwrap_or_default();
+            let after = self.git(&["show", &format!(":{path}")]).unwrap_or_default();
+            if crate::deps::changes_dependencies(path, &before, &after) {
+                out.push(path.to_string());
+            }
+        }
+        out
+    }
+
     fn discard(&mut self) -> Result<()> {
         crate::runstate::RunState::clear(&self.ws);
         discard_changes(&self.ws.root)
@@ -784,6 +888,8 @@ pub type RunHook = Box<dyn FnMut(&Ticket) + Send>;
 pub struct ScriptRunner {
     /// Card id -> verdicts, one per run (the last one repeats); a card not in the map is green.
     pub verdicts: BTreeMap<String, Vec<Verdict>>,
+    /// Card id -> the dependency files its work changes.
+    pub dependency_files: BTreeMap<String, Vec<String>>,
     /// Card id -> changed lines of its work.
     pub lines: BTreeMap<String, u64>,
     /// What a split of a card gives.
@@ -829,6 +935,12 @@ impl Runner for ScriptRunner {
             Some(v) if !v.is_empty() => v[(n - 1).min(v.len() - 1)].clone(),
             _ => Verdict::Green("The check passed.".into()),
         })
+    }
+    fn dependency_files(&mut self) -> Vec<String> {
+        self.dependency_files
+            .get(&self.current)
+            .cloned()
+            .unwrap_or_default()
     }
     fn changed_lines(&mut self) -> Result<u64> {
         Ok(self.lines.get(&self.current).copied().unwrap_or(10))
@@ -1459,5 +1571,129 @@ mod tests {
             std::fs::read_to_string(root.join("tests/test_a.py")).unwrap(),
             "def test_a(): pass\n"
         );
+    }
+    fn dep_plan(deps: &[&str]) -> (tempfile::TempDir, Workspace, String) {
+        let mut a = tk("T01", &[]);
+        a.deps = deps.iter().map(|s| s.to_string()).collect();
+        let (d, ws, id) = setup(vec![a, tk("T02", &[])]);
+        (d, ws, id)
+    }
+
+    fn script_with_dep() -> ScriptRunner {
+        let mut r = ScriptRunner::default();
+        r.dependency_files
+            .insert("T01".into(), vec!["Cargo.lock".into()]);
+        r
+    }
+
+    #[test]
+    fn a_card_that_adds_a_dependency_its_ticket_did_not_name_needs_you() {
+        let (_d, ws, id) = dep_plan(&[]);
+        let mut r = script_with_dep();
+        build(&ws, &id, &mut r, &Ctl::quiet(), 10_000).unwrap();
+        let p = Plan::load(&ws, &id).unwrap();
+        let c = p.card("T01");
+        assert_eq!(c.status, Status::NeedsAttention);
+        assert_eq!(
+            c.reason,
+            "This card added a dependency its ticket did not ask for: Cargo.lock. Keep it or undo it?"
+        );
+        assert!(
+            !c.commit.is_empty(),
+            "the work is committed, so undo can revert it"
+        );
+        assert_eq!(c.dep_files, vec!["Cargo.lock".to_string()]);
+        // The cards that do not wait on it still run.
+        assert_eq!(p.card("T02").status, Status::Done);
+        // Keeping it makes the card done.
+        let mut p = p;
+        assert!(p.keep_dependency("T01"));
+        assert_eq!(p.card("T01").status, Status::Done);
+        assert!(p.card("T01").dep_files.is_empty());
+        assert!(!p.keep_dependency("T01"), "only a held card can be kept");
+    }
+
+    #[test]
+    fn a_ticket_that_names_its_dependencies_may_change_them() {
+        let (_d, ws, id) = dep_plan(&["serde"]);
+        let mut r = script_with_dep();
+        build(&ws, &id, &mut r, &Ctl::quiet(), 10_000).unwrap();
+        assert_eq!(status(&ws, &id, "T01"), Status::Done);
+    }
+
+    #[test]
+    fn a_card_that_changes_no_dependency_is_green_as_before() {
+        let (_d, ws, id) = dep_plan(&[]);
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::quiet(), 10_000).unwrap();
+        assert_eq!(status(&ws, &id, "T01"), Status::Done);
+    }
+
+    #[test]
+    fn the_mission_is_on_every_cards_prompt() {
+        let mut t = tk("T01", &[]);
+        t.title = "Sidebar".into();
+        let with = card_request(&t, "Mission: a notes app\nNot doing: sync");
+        assert!(
+            with.starts_with("Mission: a notes app\nNot doing: sync\n\nBuild this card"),
+            "{with}"
+        );
+        assert!(!card_request(&t, "").contains("Mission"));
+        let mut p = Plan::new("x");
+        p.agent_said("Stage: areas\nMission: a notes app\nNot doing: sync\nNot doing: sharing");
+        assert_eq!(
+            crate::plan::mission_text(&p).unwrap(),
+            "Mission: a notes app\nNot doing: sync\nNot doing: sharing"
+        );
+    }
+
+    #[test]
+    fn the_real_runner_sees_a_changed_dependency_table_and_undo_reverts_it() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let git = |a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(a)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{a:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@t"]);
+        let toml = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n[dependencies]\nserde = \"1\"\n";
+        std::fs::write(root.join("Cargo.toml"), toml).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "the project"]);
+        crate::init::init(root).unwrap();
+        let ws = Workspace::at(root);
+        let mut r = RealRunner::new(&ws).unwrap();
+        r.prepare("prism/plan-x").unwrap();
+        // A version bump and a new source file are no dependency change.
+        std::fs::write(root.join("Cargo.toml"), toml.replace("0.1.0", "0.2.0")).unwrap();
+        std::fs::write(root.join("new.rs"), "\n").unwrap();
+        std::fs::write(root.join("new.lock"), "\n").unwrap();
+        assert!(r.dependency_files().is_empty());
+        // A new dependency and a new lockfile (the project's start) is one.
+        std::fs::write(root.join("Cargo.toml"), format!("{toml}anyhow = \"1\"\n")).unwrap();
+        std::fs::write(root.join("Cargo.lock"), "lock\n").unwrap();
+        assert_eq!(r.dependency_files(), vec!["Cargo.toml".to_string()]);
+        // The undo reverts the card's commit.
+        let mut p = Plan::new("x");
+        p.tickets = vec![tk("T01", &[])];
+        let c = r.commit(&p.tickets[0]).unwrap();
+        p.hold_dependency("T01", &["Cargo.toml".into()], "why", &c, "ok");
+        p.save(&ws).unwrap();
+        undo_dependency(&ws, &p.id, "T01").unwrap();
+        assert!(!std::fs::read_to_string(root.join("Cargo.toml"))
+            .unwrap()
+            .contains("anyhow"));
+        let p = Plan::load(&ws, &p.id).unwrap();
+        assert_eq!(p.card("T01").status, Status::NotStarted);
+        assert!(p.card("T01").dep_files.is_empty());
+        assert!(p.tickets[0].acceptance.contains("Add no dependency"));
     }
 }

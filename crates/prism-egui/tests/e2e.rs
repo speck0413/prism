@@ -2055,6 +2055,42 @@ fn build_runs_the_cards_in_order_red_card_gives_its_reason_and_retry_finishes() 
 }
 
 #[test]
+fn a_card_that_adds_a_dependency_its_ticket_did_not_name_needs_you_and_keep_it_finishes_it() {
+    use prism_core::build::ScriptRunner;
+    use prism_core::cards::Status;
+    let env = Env::new();
+    prism_core::build::set_runner_factory(Some(std::sync::Arc::new(|_ws| {
+        let mut r = ScriptRunner::default();
+        r.delay_ms = 100;
+        r.dependency_files
+            .insert("T02".into(), vec!["package.json".into()]);
+        Ok(Box::new(r))
+    })));
+    let mut h = finished_plan(&env);
+    wait_until(&mut h, "idle", |h| !h.state().plan_busy());
+    click(&mut h, "Build");
+    wait_until(&mut h, "held", |_h| {
+        plan_of(&env).card("T02").status == Status::NeedsAttention
+    });
+    let p = plan_of(&env);
+    assert_eq!(
+        p.card("T02").reason,
+        "This card added a dependency its ticket did not ask for: package.json. Keep it or undo it?"
+    );
+    wait_until(&mut h, "rest built", |_h| {
+        plan_of(&env).card("T03").status == Status::Done
+    });
+    click_secondary(&mut h, "Card T02 Sidebar");
+    assert!(has(&h, "Keep it") && has(&h, "Undo it"));
+    click(&mut h, "Keep it");
+    wait_until(&mut h, "kept", |_h| {
+        plan_of(&env).card("T02").status == Status::Done
+    });
+    assert!(plan_of(&env).card("T02").dep_files.is_empty());
+    prism_core::build::set_runner_factory(None);
+}
+
+#[test]
 fn the_plan_header_shows_what_the_build_spends_and_the_done_panel_shrinks_to_one_line() {
     use prism_core::build::ScriptRunner;
     use prism_core::cards::Status;

@@ -20,6 +20,8 @@ fn show(p: &Plan, blocks: &[Block], out: &mut dyn Write) -> Result<()> {
     for b in blocks {
         match b {
             Block::Stage(_) => {}
+            Block::Mission(s) => writeln!(out, "Mission: {s}")?,
+            Block::NotDoing(s) => writeln!(out, "Not doing: {s}")?,
             Block::Area { n, of, name } => writeln!(out, "\nArea {n} of {of}: {name}")?,
             Block::Line { id, text, .. } => match p.lines.get(id) {
                 Some(l) => writeln!(out, "  {}. {}{}", l.id, l.text, chip(l))?,

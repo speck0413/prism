@@ -21,6 +21,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Stage(String),
+    /// `Mission: <one line>`: what this plan is for.
+    Mission(String),
+    /// `Not doing: <one line>`: something the plan leaves out.
+    NotDoing(String),
     Area {
         n: u32,
         of: u32,
@@ -56,6 +60,10 @@ pub struct Ticket {
     /// Ids of the tickets that must be built (green) before this one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
+    /// Dependencies this ticket adds or changes (package names); empty: it adds none. Prism
+    /// reads only whether the list is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<String>,
 }
 
 /// Read the agent's message by the format. Lines in a ```json block after `DONE` are not read as
@@ -94,6 +102,12 @@ pub fn parse(text: &str) -> Vec<Block> {
         if let Some(rest) = t.strip_prefix("Stage:") {
             flush(&mut prose, &mut out);
             out.push(Block::Stage(rest.trim().to_string()));
+        } else if let Some(rest) = t.strip_prefix("Mission:") {
+            flush(&mut prose, &mut out);
+            out.push(Block::Mission(rest.trim().to_string()));
+        } else if let Some(rest) = t.strip_prefix("Not doing:") {
+            flush(&mut prose, &mut out);
+            out.push(Block::NotDoing(rest.trim().to_string()));
         } else if let Some((n, of, name)) = area_header(t) {
             flush(&mut prose, &mut out);
             out.push(Block::Area { n, of, name });
@@ -326,6 +340,12 @@ pub struct Plan {
     pub area: Option<(u32, u32, String)>,
     #[serde(default)]
     pub stage: String,
+    /// What the plan is for, as the person confirmed it (the last `Mission:` line the agent
+    /// wrote), and what it leaves out (that message's `Not doing:` lines).
+    #[serde(default)]
+    pub mission: String,
+    #[serde(default)]
+    pub not_doing: Vec<String>,
     /// Stage words the agent has signalled, in order of first use.
     #[serde(default)]
     pub stages: Vec<String>,
@@ -527,8 +547,23 @@ impl Plan {
     pub fn agent_said(&mut self, text: &str) -> Vec<Block> {
         let blocks = parse(text);
         let mut area = self.area.clone();
+        let mut not_doing_new = true;
         for b in &blocks {
             match b {
+                Block::Mission(m) => {
+                    self.mission = m.clone();
+                    self.not_doing.clear();
+                    not_doing_new = false;
+                }
+                Block::NotDoing(n) => {
+                    if not_doing_new {
+                        self.not_doing.clear();
+                        not_doing_new = false;
+                    }
+                    if !n.is_empty() {
+                        self.not_doing.push(n.clone());
+                    }
+                }
                 Block::Stage(s) => {
                     self.stage = s.clone();
                     let w = stage_key(s);
@@ -1254,7 +1289,12 @@ fn ask(
         &[],
     )?;
     interviewer_effort(&setup, &mut req.spec);
-    let format = templates::text(Some(ws), "plan-format", &[]);
+    let quick = if plan.depth == Depth::Quick {
+        "yes"
+    } else {
+        ""
+    };
+    let format = templates::text(Some(ws), "plan-format", &[("quick", quick)]);
     let (batches, behaviours) = plan.depth.vars();
     req.spec.system_prompt = templates::text(
         Some(ws),
@@ -1263,6 +1303,7 @@ fn ask(
             ("format", &format),
             ("batches", &batches),
             ("behaviours", &behaviours),
+            ("quick", quick),
         ],
     );
     // A new app has nothing to read; a plan for an existing project reads it (never edits).
@@ -1419,6 +1460,9 @@ fn ticket_with_calls(t: &Ticket, plan: &Plan) -> Ticket {
 /// "Agent's call." where nothing was settled.
 pub fn spec_markdown(plan: &Plan) -> String {
     let mut s = format!("# Spec\n\n{}\n", plan.idea);
+    if let Some(m) = mission_text(plan) {
+        s.push_str(&format!("\n## Mission\n\n{m}\n"));
+    }
     let mut area: Option<(u32, String)> = None;
     for l in plan.lines.values() {
         if area.as_ref() != Some(&(l.area, l.area_name.clone())) {
@@ -1440,6 +1484,19 @@ pub fn spec_markdown(plan: &Plan) -> String {
         s.push_str(&format!("{}. {}\n", l.id, body));
     }
     s
+}
+
+/// The mission and what the plan does not do, as lines for a card; none while the agent has
+/// not signalled one.
+pub fn mission_text(plan: &Plan) -> Option<String> {
+    if plan.mission.trim().is_empty() {
+        return None;
+    }
+    let mut s = format!("Mission: {}", plan.mission.trim());
+    for n in &plan.not_doing {
+        s.push_str(&format!("\nNot doing: {}", n.trim()));
+    }
+    Some(s)
 }
 
 pub fn tickets_markdown(tickets: &[Ticket]) -> String {
@@ -1866,5 +1923,134 @@ mod tests {
         p.agent_said("## Area 2 of 2: C\n[3] c");
         assert!(p.areas_open().is_empty());
         assert_eq!(p.close_ask(&ws), None);
+    }
+    #[test]
+    fn the_mission_lines_are_read_stored_and_shown_in_the_spec() {
+        let b =
+            parse("Stage: areas\nMission: A notes app\nNot doing: sync\nNot doing: sharing\nOk?");
+        assert!(b.contains(&Block::Mission("A notes app".into())));
+        assert!(b.contains(&Block::NotDoing("sharing".into())));
+        let mut p = Plan::new("a notes app");
+        p.agent_said("Stage: areas\nMission: A notes app\nNot doing: sync\nNot doing: sharing");
+        assert_eq!(p.mission, "A notes app");
+        assert_eq!(p.not_doing, vec!["sync", "sharing"]);
+        // The confirmed version replaces the first.
+        p.agent_said("Stage: areas\nMission: A notes app for one person\nNot doing: sync");
+        assert_eq!(p.mission, "A notes app for one person");
+        assert_eq!(p.not_doing, vec!["sync"]);
+        // A message without the lines keeps them.
+        p.agent_said("Stage: drafts\n[1] a");
+        assert_eq!(p.mission, "A notes app for one person");
+        let md = spec_markdown(&p);
+        assert!(md.contains("## Mission\n\nMission: A notes app for one person\nNot doing: sync"));
+        // Older plan files read as before.
+        let q: Plan =
+            serde_json::from_str(&serde_json::to_string(&Plan::new("x")).unwrap()).unwrap();
+        assert!(q.mission.is_empty());
+    }
+
+    #[test]
+    fn a_ticket_reads_its_deps_field() {
+        let t: Ticket = serde_json::from_str(r#"{"id":"T01","deps":["serde"]}"#).unwrap();
+        assert_eq!(t.deps, vec!["serde"]);
+        let t: Ticket = serde_json::from_str(r#"{"id":"T01"}"#).unwrap();
+        assert!(t.deps.is_empty());
+        let f = templates::default_text("plan-format").unwrap();
+        assert!(f.contains("\"deps\": [<names of the dependencies"));
+    }
+
+    fn mode_prompt(m: &str, quick: bool) -> String {
+        let q = if quick { "yes" } else { "" };
+        let format = templates::text(None, "plan-format", &[("quick", q)]);
+        templates::text(
+            None,
+            m,
+            &[
+                ("format", &format),
+                ("batches", "3"),
+                ("behaviours", "36 to 48"),
+                ("quick", q),
+            ],
+        )
+    }
+
+    #[test]
+    fn the_interview_prompts_keep_ceilings_and_no_floors() {
+        let raw = |n: &str| templates::default_text(n).unwrap();
+        assert!(raw("plan-interviewer").contains("(at most 150 candidates,"));
+        assert!(!raw("plan-interviewer").contains("or more"));
+        assert!(raw("plan-bugfix").contains("Write at most 15 tickets."));
+        for n in [
+            "plan-interviewer",
+            "plan-feature",
+            "plan-bugfix",
+            "plan-format",
+        ] {
+            let t = raw(n);
+            for floor in ["150 or more", "12 to 18", "8 to 14", "50 to 80", "3 to 15"] {
+                assert!(!t.contains(floor), "{n}: {floor}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_interviewer_asks_for_the_mission_and_keeps_the_scope_rules() {
+        for m in ["plan-interviewer", "plan-feature", "plan-bugfix"] {
+            let t = mode_prompt(m, false);
+            for need in [
+                "`Mission: <one line>` and 2 or 3 lines `Not doing: <something this version leaves out>`",
+                "The mission is their request itself (for an existing project the README is only context)",
+                "shows them on every build card",
+                "Build and specify only what the person asked for or what it cannot work without; prefer changing behaviour to adding options, settings or dependencies; anything else you notice: signal it, don't do it.",
+                "\"This may be outside the bounds, but: ...?\" (never on core questions). Core questions come first in each batch.",
+                "ask once \"Do you really need X for this version?\" and take the answer as final.",
+                "Nothing enters the spec without the person's explicit yes.",
+                "ask once \"Which of your yeses could version one ship without?\" Those items go in an area named Later, as lines, and get no ticket.",
+                "\"Agent's call\" means the simplest working default, never an option, flag or mode.",
+            ] {
+                assert!(t.contains(need), "{m}: {need}");
+            }
+            assert!(!t.contains("{{"), "{m}");
+            // Only a Quick plan drops a guess nobody confirmed.
+            assert!(!t.contains("never confirmed is dropped"), "{m}");
+            assert!(mode_prompt(m, true).contains(
+                "A guess the person never confirmed is dropped, not kept as \"Agent's call.\""
+            ));
+        }
+        let new = mode_prompt("plan-interviewer", true);
+        assert!(new.contains("drop it. Follow up"), "{new}");
+        assert!(mode_prompt("plan-interviewer", false)
+            .contains("drop it or mark its spec field \"Agent's call.\""));
+    }
+
+    #[test]
+    fn the_existing_project_planners_prefer_changing_behaviour_to_adding_an_option() {
+        for m in ["plan-feature", "plan-bugfix"] {
+            let t = mode_prompt(m, false);
+            assert!(
+                t.contains(
+                    "Prefer changing existing behaviour over adding an option; if both would fit, ask which."
+                ) || t.contains(
+                    "prefer changing existing behaviour over adding an option; if both would fit, ask which"
+                ),
+                "{m}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_build_agent_reports_matching_sites_and_shares_the_scope_rule() {
+        let r = include_str!("defaults/agents/run.md");
+        assert!(r.contains("report every matching site; fix nothing outside the ticket."));
+        assert!(!r.contains("fix or report"));
+        assert!(r.contains(
+            "Build and specify only what the person asked for or what it cannot work without; prefer changing behaviour to adding options, settings or dependencies; anything else you notice: signal it, don't do it."
+        ));
+        let c = templates::text(
+            None,
+            "build-card",
+            &[("title", "x"), ("mission", "Mission: m")],
+        );
+        assert!(c.starts_with("Mission: m\n\nBuild this card"), "{c}");
     }
 }

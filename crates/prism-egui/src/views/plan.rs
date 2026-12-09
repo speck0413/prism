@@ -477,6 +477,22 @@ impl App {
             for b in plan::parse(&m.text) {
                 match b {
                     Block::Stage(_) => {}
+                    Block::Mission(s) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Mission: {s}")).text_style(theme::label()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    Block::NotDoing(s) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Not doing: {s}")).text_style(theme::dense()),
+                            )
+                            .wrap(),
+                        );
+                    }
                     Block::Area { n, of, name } => {
                         ui.add_space(4.0);
                         ui.label(
