@@ -25,6 +25,19 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ProjectsCommand {
+    /// Take a project off Prism's list (nothing on disk is deleted)
+    Remove {
+        /// The project's folder
+        #[arg(required_unless_present = "missing", conflicts_with = "missing")]
+        path: Option<String>,
+        /// Remove every project whose folder is gone
+        #[arg(long)]
+        missing: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Create .prism/ in the current directory
     Init,
@@ -174,6 +187,9 @@ enum Command {
         #[arg(last = true, required = true)]
         args: Vec<String>,
     },
+    /// The projects Prism lists on its dashboard
+    #[command(subcommand)]
+    Projects(ProjectsCommand),
     /// Save a fact to .prism/memory.md (nothing is remembered automatically)
     Remember { fact: String },
     /// Print .prism/memory.md
@@ -623,6 +639,9 @@ fn main() -> Result<()> {
             json,
         }) => commands::context(session, profile, json),
         Some(Command::Advise { since }) => commands::advise(since.as_deref()),
+        Some(Command::Projects(ProjectsCommand::Remove { path, missing })) => {
+            commands::projects_remove(path.as_deref(), missing)
+        }
         Some(Command::Remember { fact }) => commands::remember(&fact),
         Some(Command::Memory { numbered }) => commands::memory_show(numbered),
         Some(Command::Forget { n }) => commands::forget(n),

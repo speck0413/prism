@@ -28,3 +28,7 @@ crates/prism/src/commands.rs :: The sandbox's file labels are undone
 
 # What `prism clean` tells a person.
 crates/prism/src/commands.rs :: Nothing to clean: the prism has no leftover
+
+# What `prism projects remove` tells a person.
+crates/prism/src/commands.rs :: No project has a missing folder
+crates/prism/src/commands.rs :: from the list ({}). Nothing on disk was touched

@@ -1073,6 +1073,36 @@ pub fn memory_show(numbered: bool) -> Result<()> {
     Ok(())
 }
 
+/// `prism projects remove <path>` / `--missing`: take projects off Prism's list. Only the list
+/// (and the file labels of Prism's own sandbox) changes; no project file is touched.
+pub fn projects_remove(path: Option<&str>, missing: bool) -> Result<()> {
+    let reg = prism_core::registry::Registry::user();
+    if missing {
+        let gone = reg.forget_missing()?;
+        if gone.is_empty() {
+            println!("No project has a missing folder. Nothing was removed.");
+        }
+        for e in &gone {
+            println!(
+                "Removed {} from the list ({}). Nothing on disk was touched.",
+                e.name(),
+                e.path
+            );
+        }
+        return Ok(());
+    }
+    let path = path.context("give the project's folder, or --missing")?;
+    match reg.forget_path(path)? {
+        Some(e) => println!(
+            "Removed {} from the list ({}). Nothing on disk was touched.",
+            e.name(),
+            e.path
+        ),
+        None => bail!("{path} is not in Prism's list of projects"),
+    }
+    Ok(())
+}
+
 pub fn forget(n: usize) -> Result<()> {
     let removed = memory::forget(&workspace()?, n)?;
     println!("forgot {removed}");

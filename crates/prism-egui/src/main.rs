@@ -14,10 +14,10 @@ fn run(renderer: eframe::Renderer) -> eframe::Result {
         "Prism",
         options,
         Box::new(|cc| {
-            Ok(Box::new(prism_egui::App::new(
+            Ok(Box::new(prism_egui::window::Fitted::new(prism_egui::App::new(
                 &cc.egui_ctx,
                 prism_egui::AppConfig::production(),
-            )))
+            ))))
         }),
     )
 }

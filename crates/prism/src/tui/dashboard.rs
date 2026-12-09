@@ -24,15 +24,17 @@ pub enum Filter {
     Failed,
     Running,
     Idle,
+    NotFound,
 }
 
 impl Filter {
-    const ALL: [Filter; 5] = [
+    const ALL: [Filter; 6] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
         Filter::Idle,
+        Filter::NotFound,
     ];
 
     pub fn label(self) -> &'static str {
@@ -42,6 +44,7 @@ impl Filter {
             Filter::Failed => "Failed",
             Filter::Running => "Running",
             Filter::Idle => "Idle",
+            Filter::NotFound => "Not found",
         }
     }
 
@@ -52,6 +55,7 @@ impl Filter {
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
             Filter::Idle => s.state == State::Idle,
+            Filter::NotFound => s.state == State::Missing,
         }
     }
 
@@ -309,6 +313,7 @@ impl App {
                 d.sel = 0;
             }
             KeyCode::Enter => self.dash_open(),
+            KeyCode::Char('x') | KeyCode::Delete => self.dash_remove(),
             _ => {}
         }
     }
@@ -339,6 +344,25 @@ impl App {
         }
     }
 
+    /// Take the selected project, when its folder is gone, off Prism's list. Nothing on disk is
+    /// touched (the same as Remove on the Folder not found card).
+    fn dash_remove(&mut self) {
+        let Some(s) = self.dash.selected() else {
+            return;
+        };
+        if s.state != State::Missing {
+            return self.set_flash(
+                "Only a project whose folder is not found can be removed.",
+                true,
+            );
+        }
+        let key = s.path.clone();
+        let _ = self.registry.forget(&key);
+        self.dash
+            .refresh(&self.registry, &*self.api, self.signed_in);
+        self.set_flash("Removed from the list", false);
+    }
+
     /// Open the selected workspace: this one goes to its chat, another one (a folder here or a
     /// `host:path`) is opened by the terminal loop.
     fn dash_open(&mut self) {
@@ -366,7 +390,11 @@ impl App {
         }
         let w = area.width as usize;
         // Title row.
-        let hint = "/ search  f filter  Enter open";
+        let hint = if d.selected().is_some_and(|s| s.state == State::Missing) {
+            "/ search  f filter  x remove from list"
+        } else {
+            "/ search  f filter  Enter open"
+        };
         let title = " Your projects";
         let gap = w.saturating_sub(title.chars().count() + hint.chars().count() + 1);
         f.render_widget(
@@ -412,7 +440,7 @@ impl App {
         // Columns.
         let show_ctx = w >= 104;
         let show_host = w >= 84;
-        let (name_w, host_w, state_w) = (14usize, 8usize, 15usize);
+        let (name_w, host_w, state_w) = (14usize, 8usize, 19usize);
         let tail_w = 8 + 6 + if show_ctx { 19 } else { 0 };
         let fixed = 1 + state_w + name_w + if show_host { host_w + 1 } else { 0 } + tail_w + 3;
         let now_w = w.saturating_sub(fixed).max(8);

@@ -229,6 +229,38 @@ impl Registry {
         self.save(&all)?;
         Ok(all.len() != before)
     }
+
+    /// Forget the local entry for `path` (as typed: a trailing slash or a different spelling of
+    /// an existing folder is fine). Nothing on disk is touched. None when it is not listed.
+    pub fn forget_path(&self, path: &str) -> Result<Option<Entry>> {
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        let canon = std::fs::canonicalize(path)
+            .ok()
+            .map(|c| c.display().to_string());
+        let found = self.list().into_iter().find(|e| {
+            e.host.is_none()
+                && (e.path == path
+                    || e.path.trim_end_matches(['/', '\\']) == trimmed
+                    || canon.as_deref() == Some(e.path.as_str()))
+        });
+        if let Some(e) = &found {
+            self.forget(&e.key())?;
+        }
+        Ok(found)
+    }
+
+    /// Forget every local entry whose folder is gone. Returns what was removed.
+    pub fn forget_missing(&self) -> Result<Vec<Entry>> {
+        let gone: Vec<Entry> = self
+            .list()
+            .into_iter()
+            .filter(|e| e.host.is_none() && !std::path::Path::new(&e.path).is_dir())
+            .collect();
+        for e in &gone {
+            self.forget(&e.key())?;
+        }
+        Ok(gone)
+    }
 }
 
 /// Record a local workspace root in the user's registry. Never fails the caller: a state
@@ -246,6 +278,34 @@ pub fn record_remote(host: &str, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_by_path_and_forgetting_the_missing_touch_only_the_list() {
+        let dir = std::env::temp_dir().join(format!("prism-reg-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let here = dir.join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        let gone = dir.join("gone").display().to_string();
+        let reg = Registry::at(&dir);
+        reg.touch_at(&Entry::local(here.display().to_string()), 1)
+            .unwrap();
+        reg.touch_at(&Entry::local(gone.clone()), 2).unwrap();
+        reg.touch_at(&Entry::remote("box", "/srv/app"), 3).unwrap();
+        let removed = reg.forget_missing().unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].path, gone);
+        assert_eq!(
+            reg.list().len(),
+            2,
+            "the remote one is kept: it cannot be checked here"
+        );
+        assert!(reg.forget_missing().unwrap().is_empty());
+        let typed = format!("{}/", here.display());
+        assert_eq!(reg.forget_path(&typed).unwrap().unwrap().name(), "here");
+        assert!(reg.forget_path("/nope/never").unwrap().is_none());
+        assert!(here.is_dir(), "the folder itself is never touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_windows_long_path_reads_as_the_short_one() {

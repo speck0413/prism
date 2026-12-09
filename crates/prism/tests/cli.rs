@@ -5093,3 +5093,41 @@ fn topics_search_all_opens_every_chat_to_the_agent() {
     let argv = env.read("t/argv.2");
     assert!(!argv.contains("Read(./.prism/chats"), "{argv}");
 }
+
+#[test]
+fn projects_remove_takes_projects_off_the_list_only() {
+    let base = std::env::temp_dir().join(format!("prism-projects-rm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, here, gone) = (base.join("state"), base.join("here"), base.join("gone"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&here).unwrap();
+    let reg = prism_core::registry::Registry::at(&state);
+    reg.touch_at(&prism_core::registry::Entry::local(here.display().to_string()), 1)
+        .unwrap();
+    reg.touch_at(&prism_core::registry::Entry::local(gone.display().to_string()), 2)
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_prism"))
+            .env("PRISM_STATE_DIR", &state)
+            .env("PRISM_LINK_DIR", state.join("links"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = run(&["projects", "remove", "--missing"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("Removed gone from the list"), "{out}");
+    assert!(out.contains("Nothing on disk was touched"), "{out}");
+    assert_eq!(reg.list().len(), 1);
+    let o = run(&["projects", "remove", "--missing"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Nothing was removed"));
+    let o = run(&["projects", "remove", "/nowhere/at/all"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not in Prism's list"));
+    let o = run(&["projects", "remove", &here.display().to_string()]);
+    assert!(o.status.success());
+    assert!(reg.list().is_empty());
+    assert!(here.is_dir(), "the folder stays");
+    let _ = std::fs::remove_dir_all(&base);
+}

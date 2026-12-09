@@ -728,6 +728,32 @@ fn the_app_starts_on_the_dashboard_when_other_workspaces_are_known() {
 }
 
 #[test]
+fn a_project_whose_folder_is_gone_can_be_removed_from_the_list_with_x() {
+    let mut t = T::new();
+    let gone = t.path("vanished");
+    t.registry
+        .touch_at(&Entry::local(gone.display().to_string()), 900)
+        .unwrap();
+    let kept = t.other_workspace("kept", 10, |_| {});
+    t.key(KeyCode::F(1));
+    t.assert_frame("Folder not found");
+    t.assert_frame("Not found 1");
+    // Select the missing line (listed last) and read the help line.
+    t.key(KeyCode::End);
+    t.assert_frame("x remove from list");
+    t.key(KeyCode::Char('x'));
+    let frame = t.assert_frame("Removed from the list");
+    assert!(!frame.contains("Folder not found"), "{frame}");
+    assert!(frame.contains("Not found 0"), "{frame}");
+    let left: Vec<String> = t.registry.list().into_iter().map(|e| e.path).collect();
+    assert!(!left.contains(&gone.display().to_string()), "{left:?}");
+    assert!(left.contains(&kept), "{left:?}");
+    // A project that is there is not removed by the same key.
+    t.key(KeyCode::Char('x'));
+    assert!(t.registry.list().iter().any(|e| e.path == kept));
+}
+
+#[test]
 fn an_unreachable_remote_is_a_solid_red_reconnect_badge() {
     let mut t = T::new();
     t.registry
