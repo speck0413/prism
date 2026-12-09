@@ -169,11 +169,7 @@ pub fn effective(cfg: &SandboxConfig, avail: &Availability) -> Availability {
         gates: true,
         ..cfg.clone()
     };
-    effective_with(
-        cfg,
-        avail,
-        cfg!(windows).then(|| gate_mode(&wanted)).as_ref(),
-    )
+    effective_with(cfg, avail, cfg!(windows).then(|| gate_mode(&wanted)).as_ref())
 }
 
 /// [`effective`] with the Windows gate mode given (`None` off Windows).
