@@ -164,10 +164,17 @@ fn pick(p: &mut Plan) -> Pick {
         let mut deps: Vec<String> = if t.id == FINAL_ID {
             ids.iter().filter(|i| *i != FINAL_ID).cloned().collect()
         } else {
-            t.depends.iter().filter(|d| ids.contains(d)).cloned().collect()
+            t.depends
+                .iter()
+                .filter(|d| ids.contains(d))
+                .cloned()
+                .collect()
         };
         // Nothing is built before the tests are set up.
-        if t.id != TESTS_ID && ids.iter().any(|i| i == TESTS_ID) && !deps.iter().any(|d| d == TESTS_ID) {
+        if t.id != TESTS_ID
+            && ids.iter().any(|i| i == TESTS_ID)
+            && !deps.iter().any(|d| d == TESTS_ID)
+        {
             deps.insert(0, TESTS_ID.to_string());
         }
         let red = deps
@@ -176,7 +183,8 @@ fn pick(p: &mut Plan) -> Pick {
         if let Some(d) = red {
             let d = d.clone();
             let what = p.ticket(&d).map(|x| x.title.clone()).unwrap_or_default();
-            let why = crate::templates::message(None, "build_waiting", &[("id", &d), ("title", &what)]);
+            let why =
+                crate::templates::message(None, "build_waiting", &[("id", &d), ("title", &what)]);
             p.fail_card(&t.id, &why, &d);
             continue;
         }
@@ -198,7 +206,11 @@ fn pick(p: &mut Plan) -> Pick {
                 .cloned()
                 .or_else(|| {
                     (t.id == FINAL_ID)
-                        .then(|| ids.iter().find(|i| p.card(i).status != Status::Done).cloned())
+                        .then(|| {
+                            ids.iter()
+                                .find(|i| p.card(i).status != Status::Done)
+                                .cloned()
+                        })
                         .flatten()
                 });
             if let Some(d) = dep {
@@ -292,7 +304,9 @@ pub fn build(
                 &format!("{e:#}"),
             )?,
             Ok(Verdict::Red(why)) => finish_red(ws, plan_id, r, &id, &why, "")?,
-            Ok(Verdict::RedBecause { why, detail }) => finish_red(ws, plan_id, r, &id, &why, &detail)?,
+            Ok(Verdict::RedBecause { why, detail }) => {
+                finish_red(ws, plan_id, r, &id, &why, &detail)?
+            }
             Ok(Verdict::Green(evidence)) => {
                 let lines = r.changed_lines().unwrap_or(0);
                 let piece = Plan::load(ws, plan_id).is_some_and(|p| p.card(&id).piece);
@@ -397,10 +411,20 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
                         o.note.trim().to_string()
                     }
                 } else {
-                    crate::templates::message(None, "build_comments_changed", &[("ids", &changed.join(", ")), ("note", o.note.trim())])
+                    crate::templates::message(
+                        None,
+                        "build_comments_changed",
+                        &[("ids", &changed.join(", ")), ("note", o.note.trim())],
+                    )
                 };
             }
-            Err(e) => p.build_note = crate::templates::message(None, "build_comments_error", &[("why", &format!("{e:#}"))]),
+            Err(e) => {
+                p.build_note = crate::templates::message(
+                    None,
+                    "build_comments_error",
+                    &[("why", &format!("{e:#}"))],
+                )
+            }
         }
     })
 }
@@ -416,15 +440,34 @@ fn discard_changes(root: &std::path::Path) -> Result<()> {
             .output()
             .context("git could not be started")?;
         if !out.status.success() && args[0] != "rev-parse" {
-            bail!("git {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "git {}: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(out.status.success())
     };
     if git(&["rev-parse", "--verify", "-q", "HEAD"])? {
         git(&["reset", "-q"])?;
-        git(&["checkout", "-q", "--", ".", ":(exclude).prism", ":(exclude)plan"])?;
+        git(&[
+            "checkout",
+            "-q",
+            "--",
+            ".",
+            ":(exclude).prism",
+            ":(exclude)plan",
+        ])?;
     }
-    git(&["clean", "-fdq", "--", ".", ":(exclude).prism", ":(exclude)plan"]).map(|_| ())
+    git(&[
+        "clean",
+        "-fdq",
+        "--",
+        ".",
+        ":(exclude).prism",
+        ":(exclude)plan",
+    ])
+    .map(|_| ())
 }
 
 // ---- the real runner --------------------------------------------------------------------
@@ -439,7 +482,14 @@ pub fn card_request(t: &Ticket) -> String {
             ("spec", t.spec.trim()),
             ("acceptance", t.acceptance.trim()),
             // The line that asks for a test is for the cards that build something.
-            ("card", if t.id == FINAL_ID || t.id == TESTS_ID { "" } else { t.id.as_str() }),
+            (
+                "card",
+                if t.id == FINAL_ID || t.id == TESTS_ID {
+                    ""
+                } else {
+                    t.id.as_str()
+                },
+            ),
         ],
     )
     .trim()
@@ -489,7 +539,10 @@ impl RealRunner {
     fn commit_all(&self, msg: &str) -> Result<()> {
         let mut a: Vec<String> = Vec::new();
         for (k, v) in [("user.name", "Prism"), ("user.email", "prism@localhost")] {
-            if self.git(&["config", k]).map_or(true, |s| s.trim().is_empty()) {
+            if self
+                .git(&["config", k])
+                .map_or(true, |s| s.trim().is_empty())
+            {
                 a.push("-c".into());
                 a.push(format!("{k}={v}"));
             }
@@ -505,7 +558,12 @@ impl Runner for RealRunner {
         if !self.ok(&["rev-parse", "--git-dir"]) {
             self.git(&["init", "-q"])?;
         }
-        if self.ok(&["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]) {
+        if self.ok(&[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/heads/{branch}"),
+        ]) {
             self.git(&["checkout", "-q", branch])?;
         } else {
             self.git(&["checkout", "-q", "-b", branch])?;
@@ -530,7 +588,11 @@ impl Runner for RealRunner {
         };
         // A card may change only its own test file (named for its id, T00 makes them) and add new
         // ones; the setup card writes the tests, the final card touches none.
-        let own = if tests == Tests::Card { card.id.clone() } else { String::new() };
+        let own = if tests == Tests::Card {
+            card.id.clone()
+        } else {
+            String::new()
+        };
         let mut opts = Opts {
             request: card_request(card),
             tests,
@@ -558,12 +620,18 @@ impl Runner for RealRunner {
                     let what = match ran {
                         0 => crate::templates::message(None, "build_no_check", &[]),
                         1 => say("build_green_one_test"),
-                        n => crate::templates::message(None, "build_green_tests", &[("n", &n.to_string())]),
+                        n => crate::templates::message(
+                            None,
+                            "build_green_tests",
+                            &[("n", &n.to_string())],
+                        ),
                     };
                     return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
                 }
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
-                Outcome::NoTests { why } | Outcome::Install { why } => return Ok(Verdict::Red(why)),
+                Outcome::NoTests { why } | Outcome::Install { why } => {
+                    return Ok(Verdict::Red(why))
+                }
                 Outcome::NeedsYou { why } => {
                     return Ok(Verdict::RedBecause {
                         why: say("build_red_stopped"),
@@ -575,7 +643,7 @@ impl Runner for RealRunner {
                         opts = Opts {
                             choice: Some(Choice::SizeUp),
                             tests,
-                                            own: own.clone(),
+                            own: own.clone(),
                             ..Opts::default()
                         };
                     } else {
@@ -618,7 +686,10 @@ impl Runner for RealRunner {
             });
         }
         self.commit_all(&format!("{} {}", card.id, card.title.trim()))?;
-        let hash = self.git(&["rev-parse", "--short", "HEAD"])?.trim().to_string();
+        let hash = self
+            .git(&["rev-parse", "--short", "HEAD"])?
+            .trim()
+            .to_string();
         let stat = self.git(&["show", "--stat", "--format=", "HEAD"])?;
         let lines: Vec<&str> = stat.lines().collect();
         let stat = lines[lines.len().saturating_sub(12)..].join("\n");
@@ -715,7 +786,11 @@ impl Runner for ScriptRunner {
         if self.delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
         }
-        let n = self.log.iter().filter(|l| **l == format!("run {}", card.id)).count();
+        let n = self
+            .log
+            .iter()
+            .filter(|l| **l == format!("run {}", card.id))
+            .count();
         Ok(match self.verdicts.get(&card.id) {
             Some(v) if !v.is_empty() => v[(n - 1).min(v.len() - 1)].clone(),
             _ => Verdict::Green("The check passed.".into()),
@@ -763,7 +838,8 @@ mod tests {
     }
 
     fn setup(tickets: Vec<Ticket>) -> (tempfile::TempDir, Workspace, String) {
-        let d = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let d =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
         let ws = Workspace::at(d.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
         let mut p = Plan::new("a notes app");
@@ -787,10 +863,15 @@ mod tests {
 
     #[test]
     fn discarding_a_red_card_leaves_a_tracked_plan_file_alone() {
-        let d = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let d =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
         let r = d.path();
         let g = |a: &[&str]| {
-            let o = std::process::Command::new("git").args(a).current_dir(r).output().unwrap();
+            let o = std::process::Command::new("git")
+                .args(a)
+                .current_dir(r)
+                .output()
+                .unwrap();
             assert!(o.status.success(), "{a:?}");
         };
         g(&["init", "-q"]);
@@ -805,7 +886,10 @@ mod tests {
         std::fs::write(r.join("a.py"), "2").unwrap();
         std::fs::write(r.join("new.py"), "n").unwrap();
         discard_changes(r).unwrap();
-        assert_eq!(std::fs::read_to_string(r.join(".prism/plans/plan.json")).unwrap(), "T00 done, T01 done");
+        assert_eq!(
+            std::fs::read_to_string(r.join(".prism/plans/plan.json")).unwrap(),
+            "T00 done, T01 done"
+        );
         assert_eq!(std::fs::read_to_string(r.join("a.py")).unwrap(), "1");
         assert!(!r.join("new.py").exists());
     }
@@ -817,11 +901,22 @@ mod tests {
         let end = build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         assert_eq!(end, End::Finished);
         assert_eq!(runs(&r), ["T01", "T02", "T03", "FINAL"]);
-        assert_eq!(r.log.iter().filter(|l| l.starts_with("commit")).count(), 5, "T00, three cards, FINAL");
-        assert_eq!(r.log.iter().find(|l| l.starts_with("run ")).unwrap(), "run T00", "the tests are set up first");
+        assert_eq!(
+            r.log.iter().filter(|l| l.starts_with("commit")).count(),
+            5,
+            "T00, three cards, FINAL"
+        );
+        assert_eq!(
+            r.log.iter().find(|l| l.starts_with("run ")).unwrap(),
+            "run T00",
+            "the tests are set up first"
+        );
         assert!(r.log[0].starts_with("prepare prism/plan-a-notes-app"));
         let p = Plan::load(&ws, &id).unwrap();
-        assert!(p.build_order().iter().all(|t| p.card(&t.id).status == Status::Done));
+        assert!(p
+            .build_order()
+            .iter()
+            .all(|t| p.card(&t.id).status == Status::Done));
         assert_eq!(p.card("T02").commit, "c000003", "T00 was the first commit");
         assert!(p.card("T01").detail.contains("1 file changed"));
         // The final card is not in the ticket list the build reads.
@@ -834,16 +929,31 @@ mod tests {
         let mut r = ScriptRunner::default();
         r.verdicts.insert(
             "T00".into(),
-            vec![Verdict::Red("No tests ran, so Prism can't tell if this works.".into())],
+            vec![Verdict::Red(
+                "No tests ran, so Prism can't tell if this works.".into(),
+            )],
         );
-        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
-        assert_eq!(r.log.iter().filter(|l| l.starts_with("run ")).collect::<Vec<_>>(), ["run T00"]);
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::NeedsYou
+        );
+        assert_eq!(
+            r.log
+                .iter()
+                .filter(|l| l.starts_with("run "))
+                .collect::<Vec<_>>(),
+            ["run T00"]
+        );
         let p = Plan::load(&ws, &id).unwrap();
         assert_eq!(p.card("T00").status, Status::NeedsAttention);
         assert_eq!(p.ticket("T00").unwrap().title, "Set up the tests");
         for c in ["T01", "T02", "FINAL"] {
             assert_eq!(p.card(c).status, Status::NeedsAttention, "{c}");
-            assert!(p.card(c).reason.contains("Waiting on T00"), "{}", p.card(c).reason);
+            assert!(
+                p.card(c).reason.contains("Waiting on T00"),
+                "{}",
+                p.card(c).reason
+            );
         }
         // The tests are not part of the acceptance list that becomes the tests.
         assert!(p.build_tickets().iter().all(|t| t.id != "T00"));
@@ -856,7 +966,8 @@ mod tests {
         r.verdicts.insert(
             "T01".into(),
             vec![Verdict::RedBecause {
-                why: "The agent stopped before this card was done. Show evidence has what it said.".into(),
+                why: "The agent stopped before this card was done. Show evidence has what it said."
+                    .into(),
                 detail: "The agent gave up: markdown-it can't be installed in /home/x/y.".into(),
             }],
         );
@@ -881,17 +992,33 @@ mod tests {
 
     #[test]
     fn a_card_that_stays_red_turns_its_dependents_red_and_others_still_run() {
-        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &["T01"]), tk("T03", &[]), tk("T04", &["T02"])]);
+        let (_d, ws, id) = setup(vec![
+            tk("T01", &[]),
+            tk("T02", &["T01"]),
+            tk("T03", &[]),
+            tk("T04", &["T02"]),
+        ]);
         let mut r = ScriptRunner::default();
-        r.verdicts.insert("T01".into(), vec![Verdict::Red("the check still fails".into())]);
+        r.verdicts.insert(
+            "T01".into(),
+            vec![Verdict::Red("the check still fails".into())],
+        );
         let end = build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         assert_eq!(end, End::NeedsYou);
         assert_eq!(runs(&r), ["T01", "T03"]);
         let p = Plan::load(&ws, &id).unwrap();
         assert_eq!(p.card("T01").reason, "the check still fails");
         assert_eq!(p.card("T02").status, Status::NeedsAttention);
-        assert!(p.card("T02").reason.contains("Waiting on T01"), "{}", p.card("T02").reason);
-        assert_eq!(p.card("T04").status, Status::NeedsAttention, "red spreads down the chain");
+        assert!(
+            p.card("T02").reason.contains("Waiting on T01"),
+            "{}",
+            p.card("T02").reason
+        );
+        assert_eq!(
+            p.card("T04").status,
+            Status::NeedsAttention,
+            "red spreads down the chain"
+        );
         assert_eq!(p.card("T03").status, Status::Done);
         assert_eq!(p.card("FINAL").status, Status::NeedsAttention);
         // Retry releases the cards that only waited; the build then finishes.
@@ -900,18 +1027,31 @@ mod tests {
         assert_eq!(p.card("T02").status, Status::NotStarted);
         assert_eq!(p.card("T04").status, Status::NotStarted);
         r.verdicts.clear();
-        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::Finished
+        );
     }
 
     #[test]
     fn what_the_card_runs_cost_is_kept_apart_from_planning() {
         let (_d, ws, id) = setup(vec![tk("T01", &[])]);
         edit(&ws, &id, |p| p.cost = 0.25).unwrap();
-        let mut r = ScriptRunner { cost_per_run: 0.1, ..ScriptRunner::default() };
+        let mut r = ScriptRunner {
+            cost_per_run: 0.1,
+            ..ScriptRunner::default()
+        };
         build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         let p = Plan::load(&ws, &id).unwrap();
-        assert!((p.build_cost - 0.3).abs() < 1e-9, "T00, T01, FINAL: {}", p.build_cost);
-        assert_eq!(p.cost_line(), "Planning $0.25 · Building $0.30 · Total $0.55");
+        assert!(
+            (p.build_cost - 0.3).abs() < 1e-9,
+            "T00, T01, FINAL: {}",
+            p.build_cost
+        );
+        assert_eq!(
+            p.cost_line(),
+            "Planning $0.25 · Building $0.30 · Total $0.55"
+        );
         assert_eq!(Plan::new("x").cost_line(), "");
     }
 
@@ -919,11 +1059,18 @@ mod tests {
     fn done_cards_do_not_run_again_after_a_red_card_is_retried() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[]), tk("T03", &[])]);
         let mut r = ScriptRunner::default();
-        r.verdicts.insert("T02".into(), vec![Verdict::Red("no".into())]);
-        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
+        r.verdicts
+            .insert("T02".into(), vec![Verdict::Red("no".into())]);
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::NeedsYou
+        );
         edit(&ws, &id, |p| p.stop_card("T02")).unwrap();
         r.verdicts.clear();
-        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::Finished);
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::Finished
+        );
         let ran = |c: &str| r.log.iter().filter(|l| **l == format!("run {c}")).count();
         assert_eq!((ran("T00"), ran("T01"), ran("T03")), (1, 1, 1));
         assert_eq!(ran("T02"), 2);
@@ -941,7 +1088,10 @@ mod tests {
     fn a_dependency_loop_ends_red_not_stuck() {
         let (_d, ws, id) = setup(vec![tk("T01", &["T02"]), tk("T02", &["T01"])]);
         let mut r = ScriptRunner::default();
-        assert_eq!(build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(), End::NeedsYou);
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::NeedsYou
+        );
         assert_eq!(status(&ws, &id, "T01"), Status::NeedsAttention);
     }
 
@@ -977,7 +1127,10 @@ mod tests {
         assert_eq!(status(&ws, &id, "T03"), Status::NotStarted);
         // A new run of Prism: a fresh runner and a fresh Ctl.
         let mut r2 = ScriptRunner::default();
-        assert_eq!(build(&ws, &id, &mut r2, &Ctl::default(), 300).unwrap(), End::Finished);
+        assert_eq!(
+            build(&ws, &id, &mut r2, &Ctl::default(), 300).unwrap(),
+            End::Finished
+        );
         assert_eq!(runs(&r2), ["T03", "FINAL"]);
     }
 
@@ -1005,8 +1158,20 @@ mod tests {
     fn a_closed_prism_leaves_a_card_in_progress_that_resume_runs_again() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
         edit(&ws, &id, |p| {
-            p.cards.insert("T01".into(), Card { status: Status::Done, ..Card::default() });
-            p.cards.insert("T02".into(), Card { status: Status::InProgress, ..Card::default() });
+            p.cards.insert(
+                "T01".into(),
+                Card {
+                    status: Status::Done,
+                    ..Card::default()
+                },
+            );
+            p.cards.insert(
+                "T02".into(),
+                Card {
+                    status: Status::InProgress,
+                    ..Card::default()
+                },
+            );
         })
         .unwrap();
         let mut r = ScriptRunner::default();
@@ -1029,8 +1194,18 @@ mod tests {
         r.roll = Some(RollIn {
             note: "T02 is blue now.".into(),
             edits: vec![
-                Ticket { id: "T02".into(), title: "Blue".into(), acceptance: "blue".into(), spec: "blue".into(), ..Ticket::default() },
-                Ticket { id: "T01".into(), title: "Hacked".into(), ..Ticket::default() },
+                Ticket {
+                    id: "T02".into(),
+                    title: "Blue".into(),
+                    acceptance: "blue".into(),
+                    spec: "blue".into(),
+                    ..Ticket::default()
+                },
+                Ticket {
+                    id: "T01".into(),
+                    title: "Hacked".into(),
+                    ..Ticket::default()
+                },
             ],
         });
         build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
@@ -1038,7 +1213,11 @@ mod tests {
         assert!(at("run T01") < at("roll-in") && at("roll-in") < at("run T02"));
         let p = Plan::load(&ws, &id).unwrap();
         assert_eq!(p.ticket("T02").unwrap().title, "Blue");
-        assert_eq!(p.ticket("T01").unwrap().title, "title T01", "a done card is not changed");
+        assert_eq!(
+            p.ticket("T01").unwrap().title,
+            "title T01",
+            "a done card is not changed"
+        );
         assert!(p.build_note.contains("changed T02"), "{}", p.build_note);
         assert_eq!(p.queued("T02"), 0);
     }
@@ -1048,7 +1227,8 @@ mod tests {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &["T01"])]);
         let mut r = ScriptRunner::default();
         r.lines.insert("T01".into(), 450);
-        r.pieces.insert("T01".into(), vec![tk("", &[]), tk("", &[])]);
+        r.pieces
+            .insert("T01".into(), vec![tk("", &[]), tk("", &[])]);
         build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         assert_eq!(runs(&r), ["T01", "T03", "T04", "T02", "FINAL"]);
         let at = |l: &str| r.log.iter().position(|x| x == l).unwrap();
@@ -1073,7 +1253,8 @@ mod tests {
     fn the_state_survives_a_restart() {
         let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &[])]);
         let mut r = ScriptRunner::default();
-        r.verdicts.insert("T02".into(), vec![Verdict::Red("no luck".into())]);
+        r.verdicts
+            .insert("T02".into(), vec![Verdict::Red("no luck".into())]);
         build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
         // Read from disk as a new process would.
         let p = Plan::all(&ws).remove(0);
@@ -1093,7 +1274,11 @@ mod tests {
         p.fail_card("T02", "Waiting on T01", "T01");
         assert!(p.reopen("T01", "use a different name"));
         assert_eq!(p.card("T01").status, Status::NotStarted);
-        assert!(p.ticket("T01").unwrap().acceptance.contains("use a different name"));
+        assert!(p
+            .ticket("T01")
+            .unwrap()
+            .acceptance
+            .contains("use a different name"));
         assert_eq!(p.card("T02").status, Status::NotStarted);
         p.fail_card("T01", "failing", "");
         assert!(p.hold("T01", true));

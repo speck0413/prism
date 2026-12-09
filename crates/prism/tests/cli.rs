@@ -5102,10 +5102,16 @@ fn projects_remove_takes_projects_off_the_list_only() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&here).unwrap();
     let reg = prism_core::registry::Registry::at(&state);
-    reg.touch_at(&prism_core::registry::Entry::local(here.display().to_string()), 1)
-        .unwrap();
-    reg.touch_at(&prism_core::registry::Entry::local(gone.display().to_string()), 2)
-        .unwrap();
+    reg.touch_at(
+        &prism_core::registry::Entry::local(here.display().to_string()),
+        1,
+    )
+    .unwrap();
+    reg.touch_at(
+        &prism_core::registry::Entry::local(gone.display().to_string()),
+        2,
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_prism"))
             .env("PRISM_STATE_DIR", &state)

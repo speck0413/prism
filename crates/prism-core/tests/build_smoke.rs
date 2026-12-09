@@ -19,9 +19,27 @@ fn three_cards_build_for_real() {
         ..Ticket::default()
     };
     p.tickets = vec![
-        t("T01", "greet function", "In greet.py add greet(name) returning 'Hello, <name>!'.", "greet('Ann') == 'Hello, Ann!'", &[]),
-        t("T02", "farewell function", "In greet.py add farewell(name) returning 'Goodbye, <name>!'.", "farewell('Ann') == 'Goodbye, Ann!'", &["T01"]),
-        t("T03", "shout function", "In greet.py add shout(name) returning greet(name) in upper case.", "shout('Ann') == 'HELLO, ANN!'", &["T01"]),
+        t(
+            "T01",
+            "greet function",
+            "In greet.py add greet(name) returning 'Hello, <name>!'.",
+            "greet('Ann') == 'Hello, Ann!'",
+            &[],
+        ),
+        t(
+            "T02",
+            "farewell function",
+            "In greet.py add farewell(name) returning 'Goodbye, <name>!'.",
+            "farewell('Ann') == 'Goodbye, Ann!'",
+            &["T01"],
+        ),
+        t(
+            "T03",
+            "shout function",
+            "In greet.py add shout(name) returning greet(name) in upper case.",
+            "shout('Ann') == 'HELLO, ANN!'",
+            &["T01"],
+        ),
     ];
     p.save(&ws).unwrap();
     let (id, ws2) = (p.id.clone(), ws.clone());
@@ -52,10 +70,16 @@ fn three_cards_build_for_real() {
     let p = Plan::load(&ws, &p.id).unwrap();
     for t in &p.tickets {
         let c = p.card(&t.id);
-        println!("{} {:?} commit={} reason={} evidence={}", t.id, c.status, c.commit, c.reason, c.evidence);
+        println!(
+            "{} {:?} commit={} reason={} evidence={}",
+            t.id, c.status, c.commit, c.reason, c.evidence
+        );
     }
     println!("END {end:?} cost={}", p.cost);
-    assert!(p.card("T00").status == prism_core::cards::Status::Done, "tests set up");
+    assert!(
+        p.card("T00").status == prism_core::cards::Status::Done,
+        "tests set up"
+    );
     assert!(ws.root.join("prism-check.sh").is_file());
 }
 
@@ -85,7 +109,10 @@ fn a_check_that_runs_no_tests_turns_the_card_red() {
     let end = build::build(&ws, &p.id, &mut r, &Ctl::quiet(), 300).unwrap();
     let p = Plan::load(&ws, &p.id).unwrap();
     let c = p.card("T01");
-    println!("END {end:?} status={:?} reason={} detail={} cost={}", c.status, c.reason, c.detail, p.cost);
+    println!(
+        "END {end:?} status={:?} reason={} detail={} cost={}",
+        c.status, c.reason, c.detail, p.cost
+    );
     // Red whichever way the agent ends: it stops (it will not call it done without a test), or
     // finishes and the check shows no test ran. Never green.
     assert_eq!(c.status, prism_core::cards::Status::NeedsAttention);
@@ -144,7 +171,12 @@ fn a_red_card_leaves_done_cards_alone_and_pycache_is_not_a_changed_test() {
         let mut last = String::new();
         while !d2.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(p) = Plan::load(&ws2, &id) {
-                let now = p.tickets.iter().map(|t| format!("{}={:?}", t.id, p.card(&t.id).status)).collect::<Vec<_>>().join(" ");
+                let now = p
+                    .tickets
+                    .iter()
+                    .map(|t| format!("{}={:?}", t.id, p.card(&t.id).status))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if now != last {
                     println!("STATE {now}");
                     last = now;
@@ -154,7 +186,11 @@ fn a_red_card_leaves_done_cards_alone_and_pycache_is_not_a_changed_test() {
                     if s == Status::Done && !seen_done.contains(&t.id) {
                         seen_done.push(t.id.clone());
                     }
-                    assert!(!(seen_done.contains(&t.id) && s != Status::Done), "{} lost its Done", t.id);
+                    assert!(
+                        !(seen_done.contains(&t.id) && s != Status::Done),
+                        "{} lost its Done",
+                        t.id
+                    );
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -167,7 +203,10 @@ fn a_red_card_leaves_done_cards_alone_and_pycache_is_not_a_changed_test() {
     let p = Plan::load(&ws, &p.id).unwrap();
     for t in &p.tickets {
         let c = p.card(&t.id);
-        println!("{} {:?} commit={} reason={} evidence={}", t.id, c.status, c.commit, c.reason, c.evidence);
+        println!(
+            "{} {:?} commit={} reason={} evidence={}",
+            t.id, c.status, c.commit, c.reason, c.evidence
+        );
     }
     println!("END {end:?} planning={} building={}", p.cost, p.build_cost);
     assert_eq!(p.card("T00").status, Status::Done);
@@ -197,8 +236,20 @@ fn a_card_unskips_its_own_test_file_and_stays_green() {
         ..Ticket::default()
     };
     p.tickets = vec![
-        t("T01", "greet function", "In greet.py add greet(name) returning 'Hello, <name>!'.", "greet('Ann') == 'Hello, Ann!'", &[]),
-        t("T02", "shout function", "In greet.py add shout(name) returning greet(name) in upper case.", "shout('Ann') == 'HELLO, ANN!'", &["T01"]),
+        t(
+            "T01",
+            "greet function",
+            "In greet.py add greet(name) returning 'Hello, <name>!'.",
+            "greet('Ann') == 'Hello, Ann!'",
+            &[],
+        ),
+        t(
+            "T02",
+            "shout function",
+            "In greet.py add shout(name) returning greet(name) in upper case.",
+            "shout('Ann') == 'HELLO, ANN!'",
+            &["T01"],
+        ),
     ];
     p.save(&ws).unwrap();
     let mut r = RealRunner::new(&ws).unwrap();
@@ -206,12 +257,19 @@ fn a_card_unskips_its_own_test_file_and_stays_green() {
     let p = Plan::load(&ws, &p.id).unwrap();
     for t in &p.tickets {
         let c = p.card(&t.id);
-        println!("{} {:?} reason={} evidence={}", t.id, c.status, c.reason, c.evidence);
+        println!(
+            "{} {:?} reason={} evidence={}",
+            t.id, c.status, c.reason, c.evidence
+        );
     }
     println!("END {end:?} building={}", p.build_cost);
     for c in ["T00", "T01", "T02"] {
         assert_eq!(p.card(c).status, Status::Done, "{c}");
     }
-    let files: Vec<_> = std::fs::read_dir(ws.root.join("tests")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let files: Vec<_> = std::fs::read_dir(ws.root.join("tests"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     println!("TESTS {files:?}");
 }
