@@ -373,6 +373,18 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_project_whose_folder_is_gone_still_drops_it() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join(MARKER);
+        let a = t.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        add_workspace(&marker, &a).unwrap();
+        std::fs::remove_dir_all(&a).unwrap();
+        assert!(remove_workspace(&marker, &a).unwrap());
+        assert!(read(&marker).workspaces.is_empty());
+    }
+
+    #[test]
     fn between_lists_the_folders_to_walk_through() {
         let b = between(Path::new("/h"), Path::new("/h/x/y/ws"));
         assert_eq!(b, [PathBuf::from("/h/x"), PathBuf::from("/h/x/y")]);

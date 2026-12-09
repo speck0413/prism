@@ -19,15 +19,17 @@ pub(crate) enum Filter {
     Failed,
     Running,
     Idle,
+    NotFound,
 }
 
 impl Filter {
-    const ALL: [Filter; 5] = [
+    const ALL: [Filter; 6] = [
         Filter::All,
         Filter::NeedsYou,
         Filter::Failed,
         Filter::Running,
         Filter::Idle,
+        Filter::NotFound,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl Filter {
             Filter::Failed => "Failed",
             Filter::Running => "Running",
             Filter::Idle => "Idle",
+            Filter::NotFound => "Not found",
         }
     }
     fn matches(self, s: &Summary) -> bool {
@@ -45,6 +48,7 @@ impl Filter {
             Filter::Failed => s.state == State::Failed,
             Filter::Running => s.state == State::Running,
             Filter::Idle => matches!(s.state, State::Idle | State::Unknown),
+            Filter::NotFound => s.state == State::Missing,
         }
     }
 }
@@ -105,6 +109,8 @@ enum Pick {
     Runs(Summary),
     CopyPath(Summary),
     Forget(Summary),
+    /// A project whose folder is gone: off the list at once, nothing on disk is touched.
+    Remove(Summary),
 }
 
 impl App {
@@ -213,6 +219,13 @@ impl App {
                 );
             }
             for f in Filter::ALL {
+                // "Not found" shows only when something is not found (or is the open filter).
+                if f == Filter::NotFound && self.dash.count(f) == 0 {
+                    if self.dash.filter == f {
+                        self.dash.filter = Filter::All;
+                    }
+                    continue;
+                }
                 if filter_chip(ui, f, self.dash.count(f), self.dash.filter == f, &t) {
                     self.dash.filter = f;
                 }
@@ -312,6 +325,11 @@ impl App {
             Some(Pick::CopyPath(s)) => {
                 ctx.copy_text(s.path.clone());
                 self.toast("Path copied");
+            }
+            Some(Pick::Remove(s)) => {
+                let _ = self.cfg.registry.forget(&s.path);
+                self.dash.dirty = true;
+                self.toast("Removed from the list");
             }
             Some(Pick::Forget(s)) => {
                 self.forget_confirm = Some(if let Some(h) = &s.host {
@@ -431,7 +449,7 @@ impl App {
                 self.show_main(Main::Chat);
             }
         } else {
-            self.toast("That folder wasn't found any more.");
+            self.toast("Folder not found. Remove it from the list, or plug the drive back in.");
         }
     }
 }
@@ -495,7 +513,7 @@ fn skeleton_cards(ui: &mut Ui, t: &Tokens) {
 
 fn state_colors(t: &Tokens, s: &Summary) -> crate::theme::StatusColors {
     match s.state {
-        State::Unknown => t.waiting,
+        State::Unknown | State::Missing => t.waiting,
         _ => status::dash_colors(t, s.colour),
     }
 }
@@ -512,6 +530,7 @@ struct CardLook {
 /// The sentence under a card's state, when there is one to say (N-02: no backticks).
 fn card_text(s: &Summary) -> String {
     match s.state {
+        State::Missing => String::new(),
         State::Unknown | State::NeedsYou | State::Running if s.detail.is_some() => {
             s.detail.as_deref().unwrap_or("").replace('`', "")
         }
@@ -741,7 +760,9 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         t.text_secondary,
     );
     // The button says what it does (N-02); the project already on screen says so instead.
+    let missing = s.state == State::Missing;
     let (action, tag) = match s.needs_you_reason {
+        _ if missing => ("Remove", false),
         Some(Reason::Choose) => ("Choose next step", false),
         Some(Reason::SignIn) => ("Sign in", false),
         Some(Reason::ConnectionLost) => ("Reconnect", false),
@@ -792,8 +813,27 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, mname.clone())
     });
     let mut pick = None;
+    if missing {
+        let rr = ui.interact(
+            open_rect,
+            ui.id().with(("card-remove", &s.path)),
+            Sense::click(),
+        );
+        let rname = format!("Remove {} from the list", s.name);
+        rr.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, rname.clone())
+        });
+        if rr.clicked() {
+            pick = Some(Pick::Remove(s.clone()));
+        }
+    }
     let mut menu = |ui: &mut Ui| {
         for (icon, label, p) in [
+            (
+                Icon::Close,
+                "Remove from the list".to_string(),
+                Pick::Remove(s.clone()),
+            ),
             (
                 Icon::FolderOpen,
                 format!("Open {}", s.name),
@@ -819,6 +859,11 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
             if matches!(p, Pick::Runs(_)) && s.host.is_some() {
                 continue;
             }
+            // A missing folder can be neither opened nor read: only copy its path or remove it.
+            let remove = matches!(p, Pick::Remove(_));
+            if missing != remove && !matches!(p, Pick::CopyPath(_)) {
+                continue;
+            }
             if menu_item(ui, Some(icon), &label, true).clicked() {
                 pick = Some(p);
                 ui.close();
@@ -839,7 +884,7 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
     resp.widget_info(move || {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cname.clone())
     });
-    if pick.is_none() && resp.clicked() && !mr.hovered() {
+    if pick.is_none() && resp.clicked() && !mr.hovered() && !ui.rect_contains_pointer(open_rect) {
         pick = Some(Pick::Open(s.clone()));
     }
     // Where it is, in full, on hover.

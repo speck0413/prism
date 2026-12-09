@@ -435,6 +435,31 @@ fn an_unreachable_remote_is_a_needs_you_card_with_a_reconnect_badge() {
     shot_both(&mut h, "05-dashboard-remote");
 }
 
+#[test]
+fn a_project_whose_folder_is_gone_says_so_and_remove_takes_it_off_the_list() {
+    let env = Env::new();
+    env.sign_in();
+    let reg = prism_core::registry::Registry::at(&env.path("state"));
+    reg.touch_at(
+        &prism_core::registry::Entry::local(env.path("deleted-project").display().to_string()),
+        1000,
+    )
+    .unwrap();
+    let mut h = env.prism(env.config(false));
+    wait_until(&mut h, "the card", |h| {
+        h.state().dashboard_cards().len() == 1
+    });
+    let cards = h.state().dashboard_cards();
+    assert_eq!(cards[0].1, "Folder not found", "{cards:?}");
+    // Not counted as Idle; it has its own chip.
+    assert!(has(&h, "Filter Idle"));
+    assert!(has(&h, "Filter Not found"));
+    shot(&mut h, "06-dashboard-folder-not-found");
+    click(&mut h, "Remove deleted-project from the list");
+    wait_until(&mut h, "gone", |h| h.state().dashboard_cards().is_empty());
+    assert!(reg.list().is_empty());
+}
+
 // ---------------------------------------------------------------- the workflow setting
 
 fn send_msg(h: &mut egui_kittest::Harness<'static, prism_egui::App>, text: &str) {

@@ -222,7 +222,11 @@ impl Plan {
     /// Change a card that has not started: the person's direct edit.
     pub fn edit_card(&mut self, id: &str, title: &str, acceptance: &str, spec: &str) -> Result<()> {
         if self.started(id) {
-            return Err(anyhow!(crate::templates::message(None, "card_started", &[])));
+            return Err(anyhow!(crate::templates::message(
+                None,
+                "card_started",
+                &[]
+            )));
         }
         let t = self
             .tickets
@@ -296,10 +300,11 @@ impl Plan {
         if self.started(id) {
             return false;
         }
-        let Some(a) = self
-            .ticket(id)
-            .map(|t| self.areas_with_cards(true).into_iter().find(|v| v.n == self.card_area(t)))
-        else {
+        let Some(a) = self.ticket(id).map(|t| {
+            self.areas_with_cards(true)
+                .into_iter()
+                .find(|v| v.n == self.card_area(t))
+        }) else {
             return false;
         };
         let Some(a) = a else { return false };
@@ -461,7 +466,11 @@ impl Plan {
     /// A build that stopped (or the app closed) leaves no card running.
     pub fn recover(&mut self) -> bool {
         let mut any = false;
-        for c in self.cards.values_mut().filter(|c| c.status == Status::InProgress) {
+        for c in self
+            .cards
+            .values_mut()
+            .filter(|c| c.status == Status::InProgress)
+        {
             c.status = Status::NotStarted;
             any = true;
         }
@@ -523,7 +532,10 @@ impl Plan {
     /// when the plan has acceptance lines to turn into tests.
     pub fn ensure_tests_card(&mut self) {
         if self.tickets.iter().any(|t| t.id == TESTS_ID)
-            || self.build_tickets().iter().all(|t| t.acceptance.trim().is_empty())
+            || self
+                .build_tickets()
+                .iter()
+                .all(|t| t.acceptance.trim().is_empty())
         {
             return;
         }
@@ -533,7 +545,9 @@ impl Plan {
                 id: TESTS_ID.into(),
                 title: "Set up the tests".into(),
                 acceptance: crate::templates::message(None, "build_tests_acceptance", &[]),
-                spec: crate::templates::text(None, "build-tests", &[]).trim().to_string(),
+                spec: crate::templates::text(None, "build-tests", &[])
+                    .trim()
+                    .to_string(),
                 ..Ticket::default()
             },
         );
@@ -611,7 +625,8 @@ impl Plan {
         for (k, mut t) in pieces.into_iter().enumerate() {
             t.id = self.next_ticket_id();
             ids.push(t.id.clone());
-            self.tickets.insert((i + k).min(self.tickets.len()), t.clone());
+            self.tickets
+                .insert((i + k).min(self.tickets.len()), t.clone());
             if self.lines_area_of(&t.id) != area {
                 self.card_mut(&t.id).area = Some(area);
             }
@@ -701,7 +716,12 @@ impl Plan {
             Some(_) => crate::plan::tickets_in(&text).unwrap_or_default(),
             None => Vec::new(),
         };
-        let before = text.split("```json").next().unwrap_or("").trim().to_string();
+        let before = text
+            .split("```json")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         Ok(Proposal {
             text: if before.is_empty() { text } else { before },
             cards,
@@ -747,13 +767,24 @@ mod tests {
     fn the_test_setup_card_is_made_once_at_the_front_when_there_is_something_to_test() {
         let mut p = Plan::new("x");
         p.ensure_tests_card();
-        assert!(p.tickets.is_empty(), "no acceptance lines, no tests to set up");
-        p.tickets = vec![Ticket { id: "T01".into(), title: "a".into(), acceptance: "it works".into(), ..Ticket::default() }];
+        assert!(
+            p.tickets.is_empty(),
+            "no acceptance lines, no tests to set up"
+        );
+        p.tickets = vec![Ticket {
+            id: "T01".into(),
+            title: "a".into(),
+            acceptance: "it works".into(),
+            ..Ticket::default()
+        }];
         p.ensure_tests_card();
         p.ensure_tests_card();
         assert_eq!(p.tickets.iter().filter(|t| t.id == TESTS_ID).count(), 1);
         assert_eq!(p.tickets[0].id, TESTS_ID);
-        assert!(p.tickets[0].spec.contains("prism-check.sh") && p.tickets[0].spec.contains("PRISM_TESTS"));
+        assert!(
+            p.tickets[0].spec.contains("prism-check.sh")
+                && p.tickets[0].spec.contains("PRISM_TESTS")
+        );
         assert_eq!(p.build_order()[0].id, TESTS_ID);
         assert_eq!(p.areas_with_cards(false)[0].name, "Test setup");
     }
@@ -859,7 +890,10 @@ mod tests {
             ],
         );
         assert_eq!(ids, vec!["T05", "T06"]);
-        assert_eq!(p.areas_with_cards(false)[0].cards, vec!["T01", "T05", "T06"]);
+        assert_eq!(
+            p.areas_with_cards(false)[0].cards,
+            vec!["T01", "T05", "T06"]
+        );
         assert!(p.ticket("T02").is_none());
     }
 

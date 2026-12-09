@@ -314,6 +314,17 @@ mod tests {
     }
 
     #[test]
+    fn a_project_whose_folder_is_gone_can_be_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Registry::at(d.path());
+        let gone = d.path().join("gone").display().to_string();
+        r.touch_at(&Entry::local(gone.clone()), 1).unwrap();
+        assert_eq!(r.list().len(), 1);
+        assert!(r.forget(&gone).unwrap());
+        assert!(r.list().is_empty());
+    }
+
+    #[test]
     fn a_corrupt_file_reads_as_empty_and_is_replaced_by_the_next_write() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(FILE), "not json").unwrap();

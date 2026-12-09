@@ -23,6 +23,7 @@ pub fn state_word(s: State) -> &'static str {
         State::Running => "Running",
         State::Idle => "Idle",
         State::Unknown => "Unknown",
+        State::Missing => "Folder not found",
     }
 }
 
@@ -33,6 +34,7 @@ pub fn state_icon(s: State) -> Icon {
         State::Running => Icon::Running,
         State::Idle => Icon::Idle,
         State::Unknown => Icon::Info,
+        State::Missing => Icon::Warning,
     }
 }
 

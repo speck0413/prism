@@ -333,10 +333,7 @@ pub fn doctor() -> Result<()> {
         "{}",
         prism_core::sandbox::doctor_line(
             &setup.config.sandbox,
-            &prism_core::sandbox::effective(
-                &setup.config.sandbox,
-                &prism_core::sandbox::detect()
-            ),
+            &prism_core::sandbox::effective(&setup.config.sandbox, &prism_core::sandbox::detect()),
         )
     );
     {

@@ -202,7 +202,7 @@ fn look(s: &Summary) -> Look {
         State::NeedsYou => Look::NeedsYou,
         State::Failed => Look::Failed,
         State::Running => Look::Running,
-        State::Idle | State::Unknown => Look::Idle,
+        State::Idle | State::Unknown | State::Missing => Look::Idle,
     }
 }
 
@@ -212,6 +212,7 @@ fn state_word(s: &Summary) -> &'static str {
         State::Failed => "Failed",
         State::Running => "Running",
         State::Idle => "Idle",
+        State::Missing => "Folder not found",
         State::Unknown if s.host.is_some() => "No answer",
         State::Unknown => "Not set up",
     }

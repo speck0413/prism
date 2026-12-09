@@ -22,6 +22,9 @@ pub enum State {
     Idle,
     /// A remote workspace nobody could ask (see `detail`), or a folder that is not set up.
     Unknown,
+    /// A local project whose folder is gone (deleted, moved, or a drive that is off). Kept in
+    /// the list until the person removes it.
+    Missing,
 }
 
 impl State {
@@ -33,6 +36,7 @@ impl State {
             Self::Running => 2,
             Self::Idle => 3,
             Self::Unknown => 4,
+            Self::Missing => 5,
         }
     }
 }
@@ -102,7 +106,7 @@ impl Summary {
             State::NeedsYou => Colour::NeedsYou,
             State::Failed => Colour::Red,
             State::Running => Colour::Yellow,
-            State::Idle | State::Unknown => Colour::Grey,
+            State::Idle | State::Unknown | State::Missing => Colour::Grey,
         };
     }
 }
@@ -243,12 +247,13 @@ fn remote_summary(entry: &Entry, host: &str, cx: &Context) -> Summary {
 fn local_summary(entry: &Entry, cx: &Context) -> Summary {
     let mut s = Summary::base(entry);
     let ws = Workspace::at(&entry.path);
+    if !std::path::Path::new(&entry.path).is_dir() {
+        s.detail = Some("this folder was not found".into());
+        s.set(State::Missing, None);
+        return s;
+    }
     if !ws.dir().is_dir() {
-        s.detail = Some(if std::path::Path::new(&entry.path).is_dir() {
-            "this folder is not set up yet".into()
-        } else {
-            "this folder was not found".into()
-        });
+        s.detail = Some("this folder is not set up yet".into());
         return s;
     }
     let records = crate::stats::load(&ws, None).unwrap_or_default();
@@ -426,13 +431,21 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_unset_folder_is_unknown_with_a_reason() {
+    fn a_missing_folder_is_missing_and_an_unset_one_is_unknown() {
         let s = sum(&Entry::local("/definitely/not/here"));
-        assert_eq!(s.state, State::Unknown);
+        assert_eq!((s.state, s.colour), (State::Missing, Colour::Grey));
         assert!(s.detail.unwrap().contains("not found"));
         let d = tempfile::tempdir().unwrap();
         let s = sum(&Entry::local(d.path().display().to_string()));
         assert!(s.detail.unwrap().contains("not set up"));
+    }
+
+    #[test]
+    fn missing_projects_sort_last() {
+        let (_d, _ws, e) = project();
+        let all = list_with(&[Entry::local("/definitely/not/here"), e], &cx());
+        assert_eq!(all[0].state, State::Idle);
+        assert_eq!(all[1].state, State::Missing);
     }
 
     struct Fake(Result<RemoteStatus, RemoteError>);
