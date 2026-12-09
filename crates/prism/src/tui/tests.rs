@@ -1082,7 +1082,20 @@ fn check_setup_lists_the_folder_and_sets_a_check() {
     // The problem lines come first; the first one here is the missing check.
     let at = frame.find("No check is set").unwrap();
     assert!(at < frame.find("This folder is set up").unwrap(), "{frame}");
-    // The problem is the first line: Enter takes its action (a field for the command).
+    // Move to the missing-check line (a machine without socat lists a sandbox note above it),
+    // then Enter takes its action (a field for the command).
+    let rows: Vec<&str> = frame
+        .lines()
+        .skip_while(|l| !l.contains("Check setup ·"))
+        .skip(1)
+        .collect();
+    let i = rows
+        .iter()
+        .position(|l| l.contains("No check is set"))
+        .unwrap();
+    for _ in 0..i {
+        t.key(KeyCode::Down);
+    }
     t.key(KeyCode::Enter);
     t.type_text("npm test");
     t.key(KeyCode::Enter);
