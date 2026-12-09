@@ -31,4 +31,4 @@ crates/prism/src/commands.rs :: Nothing to clean: the prism has no leftover
 
 # What `prism projects remove` tells a person.
 crates/prism/src/commands.rs :: No project has a missing folder
-crates/prism/src/commands.rs :: from the list ({}). Nothing on disk was touched
+crates/prism/src/commands.rs :: Removed {} from the list
