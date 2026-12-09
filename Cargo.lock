@@ -3267,6 +3267,7 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "vello_cpu",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
