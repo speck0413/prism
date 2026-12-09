@@ -527,13 +527,24 @@ impl RealRunner {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    fn root_has(&self, p: &str) -> bool {
+        self.ws.root.join(p).exists()
+    }
+
     fn ok(&self, args: &[&str]) -> bool {
         self.git(args).is_ok()
     }
 
     fn stage(&self) -> Result<()> {
-        self.git(&["add", "-A", "--", ".", ":(exclude).prism", ":(exclude)plan"])
-            .map(|_| ())
+        // Not `add -- . :(exclude).prism`: git refuses a pathspec that names a path the project's
+        // own .gitignore hides (`.*` does), so Prism's folders are taken out afterwards.
+        self.git(&["add", "-A"])?;
+        for p in [".prism", "plan"] {
+            if self.root_has(p) {
+                let _ = self.git(&["reset", "-q", "--", p]);
+            }
+        }
+        Ok(())
     }
 
     fn commit_all(&self, msg: &str) -> Result<()> {
@@ -1300,6 +1311,11 @@ mod tests {
         }
         let f = crate::templates::text(None, "build-final", &[("checks", "- T01: x")]);
         assert!(f.contains("every test that existed before"), "{f}");
+        let c = crate::templates::text(None, "build-card", &[("title", "x"), ("card", "T02")]);
+        assert!(
+            c.contains("add no line to an existing list of tests"),
+            "{c}"
+        );
     }
 
     #[test]
@@ -1316,6 +1332,18 @@ mod tests {
                 "{m}"
             );
             assert!(t.contains("already exist must keep passing"), "{m}");
+            assert!(
+                t.contains("no ticket whose only job is to add tests"),
+                "{m}"
+            );
+            assert!(
+                t.contains("no ticket that edits an existing test file"),
+                "{m}"
+            );
+            assert!(
+                t.contains("Every ticket builds behaviour in the project's code"),
+                "{m}"
+            );
         }
     }
 
@@ -1337,6 +1365,8 @@ mod tests {
         git(&["config", "user.email", "t@t"]);
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::write(root.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+        // A project that hides every dot-folder (tabulate's `.*`) also hides Prism's own.
+        std::fs::write(root.join(".gitignore"), ".*\n!.gitignore\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-qm", "the project"]);
         let head = git(&["rev-parse", "HEAD"]);
