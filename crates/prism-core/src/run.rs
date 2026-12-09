@@ -149,6 +149,12 @@ fn use_check_script(ws: &Workspace) -> Option<String> {
     Some(cmd)
 }
 
+/// May the agent run the project's check script itself? Every card of a build may: the script is
+/// the project's own test command, and a card (or the final one) tries it before it says done.
+fn check_script_allowed(tests: Tests) -> bool {
+    tests != Tests::Off
+}
+
 /// What the caller asks of a run.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
@@ -517,7 +523,7 @@ pub fn run(
             extra_allow: gate
                 .iter()
                 .cloned()
-                .chain((opts.tests == Tests::Setup).then(|| format!("sh {CHECK_SCRIPT}")))
+                .chain(check_script_allowed(opts.tests).then(|| format!("sh {CHECK_SCRIPT}")))
                 .map(|c| format!("Bash({c}:*)"))
                 .collect(),
             meta: Meta {
@@ -775,6 +781,14 @@ fn handoff(ws: &Workspace, request: &str, cmd: &str, ruled_out: &str, log_tail: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_card_of_a_build_may_run_the_check_script_and_an_ordinary_run_may_not() {
+        for t in [Tests::Setup, Tests::Card, Tests::Final] {
+            assert!(check_script_allowed(t), "{t:?}");
+        }
+        assert!(!check_script_allowed(Tests::Off));
+    }
+
     use super::*;
 
     fn rep(ran: u64, skipped: u64) -> Option<TestReport> {
