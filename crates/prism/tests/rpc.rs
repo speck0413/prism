@@ -1164,6 +1164,18 @@ fn the_method_list_names_every_new_method() {
         "git.diff",
         "git.log",
         "git.show",
+        "plan.list",
+        "plan.get",
+        "plan.start",
+        "plan.send",
+        "plan.answer",
+        "cards.act",
+        "cards.ask",
+        "build.start",
+        "build.stop",
+        "projects.add",
+        "projects.remove",
+        "fs.dirs",
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }
@@ -1592,5 +1604,296 @@ fn slash_list_filters_the_commands_file_like_the_popup() {
     assert_eq!(some[0]["completion"], "/topic:new ");
     let none = r.call("slash.list", json!({"path": p, "query": "zzzz"}));
     assert_eq!(none["commands"], json!([]));
+    r.close();
+}
+
+// ---- Plan it with me, its cards and its build ----
+
+/// Interviewer replies as the fake prints them inside JSON (`\n` is two characters).
+const PLAN_Q: &str = "Stage: areas\\nQ1. Do you want tags?\\nQ2. Do you want search?";
+const PLAN_DRAFT: &str = "Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)\\n[3] Clicking a tag filters the notes. (assumed)";
+const PLAN_DONE: &str = "[ans A1] -> 1\\n[ans A2] -> 2\\n[ans A3] -> 3\\nStage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Tags\\\",\\\"acceptance\\\":\\\"type #a, see tag a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":40},{\\\"id\\\":\\\"T02\\\",\\\"title\\\":\\\"Filter\\\",\\\"acceptance\\\":\\\"click a tag\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[3],\\\"est_lines\\\":450}]\\n```";
+const PLAN_PIECES: &str = "Two pieces.\\n```json\\n[{\\\"id\\\":\\\"X1\\\",\\\"title\\\":\\\"Filter list\\\",\\\"acceptance\\\":\\\"a\\\",\\\"lines\\\":[3],\\\"est_lines\\\":200},{\\\"id\\\":\\\"X2\\\",\\\"title\\\":\\\"Filter click\\\",\\\"acceptance\\\":\\\"b\\\",\\\"lines\\\":[3],\\\"est_lines\\\":200}]\\n```";
+
+fn tfile(t: &T, name: &str) -> String {
+    std::fs::read_to_string(t.p(&format!("t/{name}"))).unwrap_or_default()
+}
+
+/// The next one-shot call of the fake answers `text`.
+fn next_reply(t: &T, text: &str) -> usize {
+    let n = std::fs::read_to_string(t.p("t/oneshot"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        + 1;
+    std::fs::write(t.p(&format!("t/reply.{n}")), text).unwrap();
+    n
+}
+
+#[test]
+fn a_plan_runs_its_interview_over_rpc_like_the_window() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let l = r.call("plan.list", json!({"path": p}));
+    assert_eq!(l["plans"], json!([]));
+    assert_eq!(l["modes"][0]["label"], "New app");
+    assert_eq!(l["modes"][0]["depth"], "thorough", "{l}");
+    assert_eq!(l["modes"][1]["depth"], "quick");
+    assert!(l["depths"][0]["note"].as_str().unwrap().len() > 10, "{l}");
+    // The first turn: the idea, and numbered questions back, streamed as they come.
+    let k = next_reply(&t, PLAN_Q);
+    let s = r.call(
+        "plan.start",
+        json!({"path": p, "idea": "a notes app", "mode": "new", "depth": "quick"}),
+    );
+    assert!(s["error"].is_null(), "{s}");
+    assert_eq!(tfile(&t, &format!("prompt.{k}")), "a notes app");
+    let plan = &s["plan"];
+    let id = plan["id"].as_str().unwrap().to_string();
+    assert_eq!(plan["phase"], "questions");
+    assert_eq!(plan["depth"], "quick");
+    assert_eq!(plan["items"][1]["n"], 2);
+    assert_eq!(plan["progress"]["stage"], "Finding areas");
+    let prose = &plan["messages"][1]["blocks"][0];
+    assert_eq!(prose["kind"], "prose");
+    assert_eq!(prose["lines"][0]["q"], 1, "{prose}");
+    // Answers by number, in the words of the window ("Confirm"); the agent hears its own markers.
+    let k = next_reply(&t, PLAN_DRAFT);
+    let s = r.call(
+        "plan.send",
+        json!({"path": p, "plan": id, "text": "1. Confirm\n2. yes, search too"}),
+    );
+    assert!(s["error"].is_null(), "{s}");
+    assert!(
+        tfile(&t, &format!("prompt.{k}")).contains("Q1: ok\nQ2: yes, search too"),
+        "{}",
+        tfile(&t, &format!("prompt.{k}"))
+    );
+    let plan = &s["plan"];
+    assert_eq!(plan["phase"], "lines");
+    assert_eq!(plan["progress"]["unsettled_assumed"], 2);
+    assert_eq!(plan["last_lines"], json!([1, 2, 3]));
+    // A click on a line, then Confirm for every open line; both go with the next message.
+    let v = r.call(
+        "plan.answer",
+        json!({"path": p, "plan": id, "line": 2, "state": "changed", "text": "Tags list on top"}),
+    );
+    assert_eq!(v["lines"][1]["state"], "changed");
+    assert_eq!(v["lines"][1]["unsent"], true);
+    let v = r.call(
+        "plan.answer",
+        json!({"path": p, "plan": id, "state": "confirmed"}),
+    );
+    assert_eq!(v["progress"]["text"], "Area 1 of 1 · 3 lines confirmed");
+    let (kind, _) = r.fail(
+        "plan.answer",
+        json!({"path": p, "plan": id, "line": 99, "state": "confirmed"}),
+    );
+    assert_eq!(kind, "not_found");
+    // The list shows the plan in progress; plan.get reads it back (resume).
+    let l = r.call("plan.list", json!({"path": p}));
+    assert_eq!(l["plans"][0]["id"], id.as_str());
+    assert_eq!(l["plans"][0]["done"], false);
+    let g = r.call("plan.get", json!({"path": p, "plan": id}));
+    assert_eq!(g["lines"].as_array().unwrap().len(), 3);
+    // The last turn ends the plan: the cards are there.
+    let k = next_reply(&t, PLAN_DONE);
+    let s = r.call("plan.send", json!({"path": p, "plan": id, "text": ""}));
+    assert!(s["error"].is_null(), "{s}");
+    let sent = tfile(&t, &format!("prompt.{k}"));
+    assert!(
+        sent.starts_with("1: ok\n2: change: Tags list on top\n3: ok"),
+        "{sent}"
+    );
+    let plan = &s["plan"];
+    assert_eq!(plan["finished"]["tickets"], 2, "{plan}");
+    assert_eq!(plan["cards"]["areas"][0]["name"], "Tags");
+    assert_eq!(plan["cards"]["cards"]["T02"]["can_split"], true);
+    assert_eq!(plan["cards"]["cards"]["T01"]["status_label"], "Not started");
+    let (kind, _) = r.fail("plan.send", json!({"path": p, "plan": id, "text": "more"}));
+    assert_eq!(kind, "bad_params", "a done plan takes no more answers");
+    let (kind, _) = r.fail("plan.get", json!({"path": p, "plan": "plan-1"}));
+    assert_eq!(kind, "not_found");
+    r.close();
+}
+
+/// A finished plan with two cards (T01, T02 of 450 lines), as the interview leaves it.
+fn finished_plan(t: &T, r: &mut Rpc) -> String {
+    let p = path(t);
+    next_reply(t, PLAN_DRAFT);
+    let s = r.call(
+        "plan.start",
+        json!({"path": p, "idea": "a notes app", "mode": "feature"}),
+    );
+    let id = s["plan"]["id"].as_str().unwrap().to_string();
+    next_reply(t, PLAN_DONE);
+    let s = r.call(
+        "plan.send",
+        json!({"path": p, "plan": id, "text": "all fine"}),
+    );
+    assert_eq!(s["plan"]["finished"]["tickets"], 2, "{s}");
+    id
+}
+
+#[test]
+fn cards_take_the_windows_actions_and_a_split_only_once_agreed() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = finished_plan(&t, &mut r);
+    let act = |r: &mut Rpc, a: Value| {
+        let mut a = a;
+        a["path"] = json!(p);
+        a["plan"] = json!(id);
+        r.call("cards.act", a)
+    };
+    let v = act(&mut r, json!({"act": "do_next", "card": "T02"}));
+    assert_eq!(v["notice"], "T02 will be done next.");
+    assert_eq!(v["plan"]["cards"]["cards"]["T02"]["next"], true);
+    assert_eq!(
+        v["plan"]["cards"]["areas"][0]["cards"],
+        json!(["T02", "T01"]),
+        "{v}"
+    );
+    assert_eq!(v["plan"]["cards"]["cards"]["T02"]["can_up"], false);
+    let v = act(&mut r, json!({"act": "move", "card": "T02", "step": 1}));
+    assert_eq!(
+        v["plan"]["cards"]["areas"][0]["cards"],
+        json!(["T01", "T02"]),
+        "{v}"
+    );
+    let v = act(&mut r, json!({"act": "hold", "card": "T01", "on": true}));
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["held"], true);
+    let v = act(
+        &mut r,
+        json!({"act": "comment", "card": "T01", "text": "keep it small", "label": "T01 Tags"}),
+    );
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["queued"], 1);
+    assert!(v["notice"]
+        .as_str()
+        .unwrap()
+        .starts_with("Comment on T01 Tags"));
+    let v = act(&mut r, json!({"act": "mark_done", "card": "T01"}));
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["status"], "done");
+    let v = act(&mut r, json!({"act": "archive", "card": "T01", "on": true}));
+    assert_eq!(v["plan"]["cards"]["cards"]["T01"]["archived"], true);
+    assert_eq!(v["plan"]["cards"]["has_archived"], true);
+    let (kind, _) = r.fail(
+        "cards.act",
+        json!({"path": p, "plan": id, "act": "edit", "card": "T01", "title": "x"}),
+    );
+    assert_eq!(kind, "bad_params", "a started card is not edited directly");
+    let (kind, _) = r.fail(
+        "cards.act",
+        json!({"path": p, "plan": id, "act": "fly", "card": "T01"}),
+    );
+    assert_eq!(kind, "bad_params");
+    // Split asks the agent for pieces; nothing changes until they are taken in.
+    let k = next_reply(&t, PLAN_PIECES);
+    let a = r.call(
+        "cards.ask",
+        json!({"path": p, "plan": id, "kind": "split", "card": "T02"}),
+    );
+    assert!(tfile(&t, &format!("prompt.{k}")).contains("Split this card."));
+    assert_eq!(a["text"], "Two pieces.");
+    assert_eq!(a["cards"].as_array().unwrap().len(), 2);
+    let g = r.call("plan.get", json!({"path": p, "plan": id}));
+    assert!(g["cards"]["cards"]["T02"].is_object(), "still one card");
+    let v = act(
+        &mut r,
+        json!({"act": "split", "card": "T02", "cards": a["cards"]}),
+    );
+    assert!(
+        v["notice"].as_str().unwrap().starts_with("T02 is now "),
+        "{v}"
+    );
+    assert_eq!(
+        v["plan"]["cards"]["cards"]["T03"]["title"], "Filter click",
+        "{v}"
+    );
+    // Nothing is building; stopping says so.
+    let s = r.call("build.stop", json!({"path": p, "plan": id}));
+    assert_eq!(s["stopping"], false);
+    assert_eq!(g["build"]["running"], false);
+    r.close();
+}
+
+#[test]
+fn a_build_needs_a_finished_plan() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    next_reply(&t, PLAN_Q);
+    let s = r.call("plan.start", json!({"path": p, "idea": "x", "mode": "bug"}));
+    let id = s["plan"]["id"].as_str().unwrap();
+    assert_eq!(s["plan"]["mode_label"], "Fix a bug");
+    let (kind, _) = r.fail("build.start", json!({"path": p, "plan": id}));
+    assert_eq!(kind, "bad_params");
+    let (kind, _) = r.fail(
+        "plan.start",
+        json!({"path": p, "idea": "x", "mode": "poem"}),
+    );
+    assert_eq!(kind, "bad_params");
+    r.close();
+}
+
+#[test]
+fn the_folder_browser_lists_folders_in_the_home_folder_only() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let home = t.p("rhome");
+    std::fs::create_dir_all(home.join("shop/src")).unwrap();
+    std::fs::create_dir_all(home.join(".secret")).unwrap();
+    std::fs::write(home.join("notes.txt"), "x").unwrap();
+    let d = r.call("fs.dirs", json!({}));
+    let names: Vec<&str> = d["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"proj") && names.contains(&"shop"), "{d}");
+    assert!(
+        !names.contains(&".secret") && !names.contains(&"notes.txt"),
+        "{d}"
+    );
+    assert!(d["parent"].is_null(), "nothing above home: {d}");
+    assert_eq!(d["roots"][0]["name"], "Home");
+    let proj = d["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "proj")
+        .unwrap();
+    assert_eq!(proj["prism"], true);
+    let shop = r.call("fs.dirs", json!({"path": "~/shop"}));
+    assert_eq!(shop["dirs"][0]["name"], "src");
+    assert!(shop["parent"].is_string());
+    let (kind, _) = r.fail("fs.dirs", json!({"path": t.p("ws").display().to_string()}));
+    assert_eq!(kind, "bad_path", "outside home");
+    let (kind, _) = r.fail("fs.dirs", json!({"path": "~/shop/../.."}));
+    assert_eq!(kind, "bad_path", "no way out with ..");
+    // Add a folder that is not set up, set it up, take it off the list (it stays on disk).
+    let a = r.call("projects.add", json!({"path": "~/shop"}));
+    assert_eq!(a["initialised"], false);
+    assert_eq!(a["name"], "shop");
+    let listed = std::fs::read_to_string(t.p("state/web-projects.json")).unwrap();
+    assert!(listed.contains("shop"), "{listed}");
+    r.call("init", json!({"path": "~/shop"}));
+    assert!(home.join("shop/.prism").is_dir());
+    let (kind, _) = r.fail(
+        "projects.add",
+        json!({"path": t.p("ws").display().to_string()}),
+    );
+    assert_eq!(kind, "bad_path");
+    let g = r.call("projects.remove", json!({"path": "~/shop"}));
+    assert_eq!(g["removed"], true);
+    assert!(home.join("shop/.prism").is_dir(), "nothing on disk changes");
+    let listed: Value =
+        serde_json::from_str(&std::fs::read_to_string(t.p("state/web-projects.json")).unwrap())
+            .unwrap();
+    assert_eq!(listed["added"], json!([]));
+    assert_eq!(listed["hidden"].as_array().unwrap().len(), 1);
     r.close();
 }

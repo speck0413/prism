@@ -15,7 +15,7 @@ if [ -z "${PRISM_BIN:-}" ]; then
 fi
 work=$(mktemp -d "${WEB_E2E_TMP:-${TMPDIR:-/tmp}}/prism-web-e2e.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck}
+mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
 # Real model names, so the model chip and the picker can be checked for them.
@@ -52,7 +52,8 @@ def edit(name, check, ask):
 edit("build", "test -f built", False)
 edit("stuck", "false", True)
 PY
-export PRISM_BIN WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
+# The server's home folder, which the folder browser shows (never the real one).
+export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
 mkdir -p "$WEB_SHOTS"
 node "$here/e2e.cjs"
 echo "screenshots: $WEB_SHOTS"

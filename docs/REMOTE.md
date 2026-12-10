@@ -116,13 +116,25 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `checkup` | `path` | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |
 | `checkup.selftest` | `path` | the same lines for the sandbox self test (the first time takes up to a minute) |
 | `settings.get` | `path` | prism.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
-| `settings.set` | `path`, `key` (`show_models`, `model`), `value` | `{message}` |
+| `settings.set` | `path`, `key` (`show_models`, `model`, `plan.model`, `plan.effort`, ...), `value` | `{message}` |
 | `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `memory`), `text` / `key` | `{message}` |
 | `settings.trust` | `path`, `seen`? (file name to hash) | `{message}`: trusts the extensions, refused if the code is not what `seen` says was shown |
 | `settings.pin` | `path`, `family` (or `role:NAME`), `pin` | `{message}` |
 | `reload` | `path`, `items`? (none: all) | `{changes:[[item,what]], unchanged, restart, reasons, warnings}` against what this connection last saw; sessions that must restart are told to |
 | `context.items`, `context.item` | `path`, `name` | `{items:[{name,description}]}`; `{text}` (wrapped for a message) |
 | `ws.watch` | `path` | streams `ws.event` notifications (`{stream, event}`, the same events the local UIs get from `events::watch`: `dispatch_recorded`, `reload_needed`, `context_changed`); ends when the connection closes |
+| `plan.list` | `path` | `{plans:[{id,idea,mode,state,done,updated,busy,building}], modes:[{value,label,depth}], depths:[{value,label,note}], model, effort}`: the project's plans (Plan it with me), the modes with their default depth, and the interviewer's model and effort (`settings.set` keys `plan.model`, `plan.effort`; empty is the chat's) |
+| `plan.get` | `path`, `plan` | the plan as the desktop app shows it: `{id, idea, mode, mode_label, depth, progress:{text,stage,unsettled_assumed}, cost, busy, phase, items, last_lines, lines:[{id,area,area_name,text,assumed,state,answer,unsent}], messages:[{agent,text,blocks}], finished, cards, build}`; `blocks` are the agent's message split into `area`, `line`, `prose` (each line with the question number it starts, or null) and `done`; `cards` holds the areas and cards with their state and what may be done to them; `build` says whether a build runs and how the last one ended |
+| `plan.start` | `path`, `idea`, `mode` (`new`, `feature`, `bug`), `depth`? (`thorough`, `quick`) | `{plan, error}` after the interviewer's first turn; streams `plan.text` `{text}` notifications while it writes |
+| `plan.send` | `path`, `plan`, `text` | `{plan, error}`: the typed answers (`4. words`, `Q2. words`, the words `Confirm`, `Agent's call`) and the lines answered with `plan.answer`, as one turn; streams `plan.text` |
+| `plan.answer` | `path`, `plan`, `line`?, `state` (`confirmed`, `changed`, `agents_call`), `text`? | the plan (as `plan.get`): one line answered, sent with the next `plan.send`; no `line` with `confirmed` confirms every open line of the last message |
+| `cards.act` | `path`, `plan`, `act`, and per act `card`, `area`, `on`, `step`, `before`, `text`, `title`, `acceptance`, `spec`, `cards` | `{plan, notice}`: one of the card actions of the desktop app: `do_next`, `move` (`step` -1 or 1), `move_to` (`area`, `before`), `hold`, `drop`, `mark_done`, `archive`, `archive_area`, `retry`, `stop_card`, `edit`, `comment`, `reopen`, `add` (`cards` from `cards.ask`), `split` (`cards` from `cards.ask`), `stop_now`; `notice` is the sentence the app shows |
+| `cards.ask` | `path`, `plan`, `kind` (`why`, `add`, `split`), `card`?, `area`?, `text`? | `{text, cards}`: the interviewer's answer and, for `add` and `split`, the cards it proposes; nothing in the plan changes |
+| `build.start` | `path`, `plan` | `{started}`: builds the finished plan card by card on the host; it goes on when the client goes; follow it with `plan.get` |
+| `build.stop` | `path`, `plan`, `now`? | `{stopping}`: after the card that runs, or (`now`) at once |
+| `projects.add` | `path` (a folder in the host's home folder or the server's root) | `{path, name, initialised}`: the folder is on the web app's list (and in the registry); `initialised` false means it needs `init` |
+| `projects.remove` | `path` | `{removed}`: off the list; the folder is not touched |
+| `fs.dirs` | `path`? (default the home folder) | `{path, name, parent, prism, dirs:[{name,path,prism}], cut, roots:[{name,path}]}`: the folders in a folder (no files, no hidden folders), for a folder browser; only inside the home folder and the server's root, else `bad_path` |
 
 `hello` runs `claude --version` to resolve claude and, unless `signin` is false, `claude auth
 status` for `loggedIn`: `true`, `false`, or `null` when it could not be asked. Only that flag is read

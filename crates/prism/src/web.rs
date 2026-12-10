@@ -194,7 +194,7 @@ fn handle(mut sock: TcpStream, root: &Path) -> Result<()> {
         return Ok(());
     };
     if req.path == "/ws" {
-        return websocket(sock, reader, &req);
+        return websocket(sock, reader, &req, root);
     }
     if req.path == "/api/upload" {
         return upload(&mut sock, &mut reader, &req, root);
@@ -427,7 +427,12 @@ fn upload(
     )
 }
 
-fn websocket(mut sock: TcpStream, reader: BufReader<TcpStream>, req: &Request) -> Result<()> {
+fn websocket(
+    mut sock: TcpStream,
+    reader: BufReader<TcpStream>,
+    req: &Request,
+    root: &Path,
+) -> Result<()> {
     let upgrade = req
         .header("Upgrade")
         .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
@@ -460,8 +465,9 @@ fn websocket(mut sock: TcpStream, reader: BufReader<TcpStream>, req: &Request) -
 
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
     let (out_tx, out_rx) = mpsc::channel::<String>();
+    let roots = vec![root.to_path_buf()];
     let server = std::thread::spawn(move || {
-        let _ = crate::rpc::serve_io(
+        let _ = crate::rpc::serve_io_in(
             BufReader::new(Lines {
                 rx: in_rx,
                 buf: Vec::new(),
@@ -471,6 +477,7 @@ fn websocket(mut sock: TcpStream, reader: BufReader<TcpStream>, req: &Request) -
                 tx: out_tx,
                 buf: Vec::new(),
             }),
+            roots,
         );
     });
     pump(&mut ws, &in_tx, &out_rx);
@@ -567,6 +574,7 @@ impl Write for LineSink {
 /// The projects the dashboard lists: the registered projects on this computer inside `root`, the
 /// root itself and its direct subfolders when they are set up.
 fn projects(root: &Path) -> Value {
+    let listed = crate::projrpc::Listed::load();
     let mut paths: Vec<PathBuf> = Registry::user()
         .list()
         .into_iter()
@@ -574,6 +582,8 @@ fn projects(root: &Path) -> Value {
         .map(|e| PathBuf::from(e.path))
         .filter(|p| p.starts_with(root))
         .collect();
+    // Added from the page (Add a project), also from outside the root.
+    paths.extend(listed.added.iter().map(PathBuf::from));
     if root.join(".prism").is_dir() {
         paths.push(root.to_path_buf());
     }
@@ -588,6 +598,14 @@ fn projects(root: &Path) -> Value {
     let list: Vec<Value> = paths
         .into_iter()
         .filter(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())))
+        // Taken off the list from the page (Remove from the list); the folder stays.
+        .filter(|p| {
+            let c = p.canonicalize().unwrap_or_else(|_| p.clone());
+            !listed
+                .hidden
+                .iter()
+                .any(|h| Path::new(h) == c || Path::new(h) == p)
+        })
         .map(|p| {
             let entry = prism_core::registry::Entry::local(p.display().to_string());
             json!({ "name": entry.name(), "path": entry.path, "missing": !p.is_dir() })

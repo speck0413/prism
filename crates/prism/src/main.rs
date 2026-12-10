@@ -6,6 +6,8 @@ mod commands;
 mod filesrpc;
 mod flowcmds;
 mod plancmd;
+mod planrpc;
+mod projrpc;
 mod remote;
 mod rpc;
 mod runcmd;

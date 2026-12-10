@@ -5,6 +5,8 @@
 # send the model only what the core builds from the templates.
 crates/prism-egui/src/ :: *
 crates/prism/src/tui/ :: *
+# The web app's plan and card notices (the same sentences the desktop app shows).
+crates/prism/src/planrpc.rs :: Comment on {} is waiting for a natural break
 
 # The canary's report file, written for the owner; it names the words the run checked for.
 crates/prism-core/src/canary.rs :: Hard mode: the rules

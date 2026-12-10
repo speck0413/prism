@@ -5,6 +5,8 @@
 //! protocol messages may be printed to stdout.
 
 use crate::filesrpc;
+use crate::planrpc;
+use crate::projrpc;
 use crate::sessions;
 use anyhow::Context as _;
 use prism_core::claude::cli;
@@ -48,6 +50,8 @@ struct Shared {
     auth: Mutex<Option<(Instant, Option<bool>)>>,
     /// One `Reloadable` per workspace of this connection: what `reload` compares against.
     reloaders: Mutex<HashMap<PathBuf, prism_core::reload::Reloadable>>,
+    /// Folders a client may browse and add besides the home folder (`prism web --root`).
+    roots: Vec<PathBuf>,
 }
 
 impl Shared {
@@ -185,12 +189,22 @@ pub fn serve() -> anyhow::Result<()> {
 /// Run the server on any line-oriented byte pipe (the TLS transport uses this) until the reader
 /// ends. The wire protocol is identical whatever carries it.
 pub fn serve_io(input: impl BufRead, out: Box<dyn Write + Send>) -> anyhow::Result<()> {
+    serve_io_in(input, out, Vec::new())
+}
+
+/// `serve_io` with folders besides the home folder that `fs.dirs` and `projects.add` may reach.
+pub fn serve_io_in(
+    input: impl BufRead,
+    out: Box<dyn Write + Send>,
+    roots: Vec<PathBuf>,
+) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         out: Mutex::new(out),
         shutdown: AtomicBool::new(false),
         attaches: Mutex::new(HashMap::new()),
         auth: Mutex::new(None),
         reloaders: Mutex::new(HashMap::new()),
+        roots,
     });
     let mut workers = Vec::new();
     for line in input.lines() {
@@ -280,6 +294,18 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "git.diff" => git_diff(c),
         "git.log" => git_log(c),
         "git.show" => git_show(c),
+        "plan.list" => plan_list(c),
+        "plan.get" => plan_get(c),
+        "plan.start" => plan_start(c),
+        "plan.send" => plan_send(c),
+        "plan.answer" => plan_answer(c),
+        "cards.act" => cards_act(c),
+        "cards.ask" => cards_ask(c),
+        "build.start" => build_start(c),
+        "build.stop" => build_stop(c),
+        "projects.add" => projects_add(c),
+        "projects.remove" => projects_remove(c),
+        "fs.dirs" => fs_dirs(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -1204,4 +1230,103 @@ fn git_log(c: &Call) -> Res {
 
 fn git_show(c: &Call) -> Res {
     filesrpc::git_show(&c.ws()?.root, c.str("commit")?)
+}
+
+// ---- Plan it with me, its cards and its build: the window's own core functions ----
+
+fn plan_param(c: &Call, ws: &Workspace) -> Result<String, RpcError> {
+    planrpc::plan_id(c.str("plan")?, ws)
+}
+
+fn plan_list(c: &Call) -> Res {
+    planrpc::list(&c.ws()?)
+}
+
+fn plan_get(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    planrpc::get(&ws, &id)
+}
+
+/// The agent's words as they come, while a turn runs.
+fn plan_text(c: &Call) -> impl FnMut(&str) + '_ {
+    move |s: &str| {
+        c.notify("plan.text", json!({ "text": s }));
+    }
+}
+
+fn plan_start(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let (idea, mode, depth) = (c.str("idea")?, c.str("mode")?, c.opt_str("depth")?);
+    check_claude(c, &ws)?;
+    planrpc::start(&ws, idea, mode, depth, &mut plan_text(c))
+}
+
+fn plan_send(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    let text = c.opt_str("text")?.unwrap_or("");
+    check_claude(c, &ws)?;
+    planrpc::send(&ws, &id, text, &mut plan_text(c))
+}
+
+fn plan_answer(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    planrpc::answer(
+        &ws,
+        &id,
+        c.opt_u64("line")?,
+        c.str("state")?,
+        c.opt_str("text")?.unwrap_or(""),
+    )
+}
+
+fn cards_act(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    c.str("act")?;
+    planrpc::act(&ws, &id, &c.params)
+}
+
+fn cards_ask(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    check_claude(c, &ws)?;
+    let area = c.opt_u64("area")?.unwrap_or(0) as u32;
+    planrpc::ask(
+        &ws,
+        &id,
+        c.str("kind")?,
+        c.opt_str("card")?,
+        area,
+        c.opt_str("text")?.unwrap_or(""),
+    )
+}
+
+fn build_start(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    check_claude(c, &ws)?;
+    planrpc::build_start(&ws, &id)
+}
+
+fn build_stop(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    planrpc::build_stop(&ws, &id, c.flag("now", false))
+}
+
+// ---- projects and the folder browser: the home folder and the server's roots only ----
+
+fn projects_add(c: &Call) -> Res {
+    projrpc::add(c.str("path")?, &c.shared.roots)
+}
+
+fn projects_remove(c: &Call) -> Res {
+    projrpc::remove(c.str("path")?)
+}
+
+fn fs_dirs(c: &Call) -> Res {
+    projrpc::dirs(c.opt_str("path")?, &c.shared.roots)
 }

@@ -54,6 +54,18 @@ pub const METHODS: &[&str] = &[
     "git.diff",
     "git.log",
     "git.show",
+    "plan.list",
+    "plan.get",
+    "plan.start",
+    "plan.send",
+    "plan.answer",
+    "cards.act",
+    "cards.ask",
+    "build.start",
+    "build.stop",
+    "projects.add",
+    "projects.remove",
+    "fs.dirs",
 ];
 
 /// The typed reasons a request fails. The wire name is in `error.data.type`.

@@ -16,6 +16,12 @@ function h(tag, attrs, ...kids) {
   for (const k of kids.flat()) if (k !== null && k !== undefined && k !== false) el.append(k);
   return el;
 }
+// replaceChildren skips what h() skips (null, undefined, false), so a missing piece never
+// shows as the word "null".
+{
+  const replace = Element.prototype.replaceChildren;
+  Element.prototype.replaceChildren = function (...kids) { replace.apply(this, kids.flat().filter((k) => k !== null && k !== undefined && k !== false)); };
+}
 const ICONS = {
   home: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/>',
   chat: '<path d="M4 5h16v11H9l-5 4z"/>',
@@ -181,6 +187,7 @@ function show(tab) {
   if (tab === 'runs') openRuns();
   if (tab === 'files') openFiles();
   if (tab === 'settings') openSettings();
+  if (tab === 'plan') openPlan();
 }
 function setProject(path) {
   app.project = path;
@@ -257,6 +264,7 @@ function renderNav() {
   });
   el.replaceChildren(
     item('Home', 'app-navtop', app.tab === 'home', null, () => { navShow(false); show('home'); }, null, 'home'),
+    item('Add a project', 'app-navtop app-navadd', false, null, () => { navShow(false); addProjectSheet(); }, null, 'plus'),
     h('div', { class: 'app-navtree' }, projects),
     item('Settings', 'app-navtop app-navsettings', app.tab === 'settings', null, () => { navShow(false); show('settings'); }, null, 'settings'));
 }
@@ -397,7 +405,7 @@ function card(s) {
   return h('button', {
     class: 'ui-card app-card', type: 'button', 'data-status': st.status, 'data-state': s.state,
     'aria-label': `Open project ${s.name}, ${word}${text ? ', ' + text : ''}`,
-    onclick: () => { setProject(s.path); show('chat'); },
+    onclick: () => { if (word === 'Not set up') setUpSheet(s.path, s.name); else { setProject(s.path); show('chat'); } },
   },
   h('div', { class: 'app-card-top' },
     h('span', { class: 'app-card-name' }, s.name),
@@ -434,12 +442,18 @@ function renderHome() {
   else if (!all.length) {
     body = h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon('home')),
       h('h3', {}, 'No projects here yet'),
-      h('p', {}, 'Projects in this folder that are set up for Prism show here.'));
+      h('p', {}, 'Add a folder on this computer to plan it, build it and talk to Claude about it.'),
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: addProjectSheet }, 'Add a project'));
   } else if (!shown.length) body = h('p', { class: 'app-empty' }, 'No projects match. Change the search or the filter.');
-  else body = h('div', { class: 'app-cards' }, shown.map(card));
+  else {
+    body = h('div', { class: 'app-cards' }, shown.map((s) => h('div', { class: 'app-cardwrap' }, card(s),
+      h('button', { class: 'ui-btn ui-btn-quiet app-round app-cardmore', type: 'button', 'aria-label': `Project actions ${s.name}`, onclick: () => projectSheet(s) }, icon('more')))));
+  }
   const focused = document.activeElement && document.activeElement.classList.contains('app-search');
   const pos = focused ? document.activeElement.selectionStart : null;
-  view.replaceChildren(h('div', { class: 'app-tools' }, all.length > 1 ? search : null, h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body);
+  const add = h('button', { class: 'ui-btn app-addproject', type: 'button', onclick: addProjectSheet }, icon('plus'), 'Add a project');
+  view.replaceChildren(h('div', { class: 'app-tools' }, h('div', { class: 'app-toolrow' }, all.length > 1 ? search : null, all.length ? add : null),
+    h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Filter' }, chips)), body);
   if (focused) { const s = $('.app-search'); s.focus(); s.setSelectionRange(pos, pos); }
 }
 
@@ -978,12 +992,13 @@ function frontEnd(text) {
 function keyboard(on) {
   const phone = matchMedia('(max-width: 599px)').matches;
   const vv = window.visualViewport;
-  const up = on && phone && (!vv || vv.height < innerHeight - 80 || document.activeElement === $('#message'));
+  const up = on && phone && (!vv || vv.height < innerHeight - 80 || isBox(document.activeElement));
   document.body.classList.toggle('app-typing', !!up);
-  const t = $('#transcript');
+  const t = app.tab === 'plan' ? $('#plan-log') : $('#transcript');
   if (t) t.scrollTop = t.scrollHeight;
 }
-if (window.visualViewport) visualViewport.addEventListener('resize', () => keyboard(document.activeElement === $('#message')));
+const isBox = (el) => !!el && (el.id === 'message' || el.id === 'plan-answer');
+if (window.visualViewport) visualViewport.addEventListener('resize', () => keyboard(isBox(document.activeElement)));
 
 function submit() {
   const box = $('#message');
@@ -2404,9 +2419,954 @@ function changesPane() {
   return kids;
 }
 
+// ------------------------------------------------------------------ plan it with me
+// The interview of the desktop app's Plan view, on the server: numbered questions and lines,
+// answers typed by number ("4. your words") with type-ahead, a short Undo before each answer
+// goes, and at the end the cards of the plan, which can be built card by card.
+const UNDO_MS = 4000;
+const CHOICES = ['Confirm', "Agent's call", 'Manual'];
+const plan = {
+  path: null, list: null, loaded: false, loadError: null, cur: null, mode: 'new', depth: null, idea: '',
+  pending: null, sending: false, partial: '', error: null, focus: null, manual: null, changing: null,
+  popup: { sel: 0, spot: null, closed: null }, tab: 'cards', archived: false, areaOpen: new Map(),
+  cardOpen: new Set(), notice: '', poll: 0, followed: null, scrolled: 0, gen: 0, built: null, drag: null,
+};
+const shortText = (s, n) => { const t = String(s || '').replace(/\n/g, ' '); return t.length <= n ? t : t.slice(0, n) + '…'; };
+const CARD_STATUS = { not_started: 'waiting', in_progress: 'running', needs_you: 'needsYou', done: 'ok' };
+const CARD_ICON = { not_started: 'idle', in_progress: 'running', needs_you: 'person', done: 'ok' };
+
+// `4. text`, `4: text` or `Q4. text` at the start of a line (as prism_core::plan::typed_item).
+function typedItem(line) {
+  let t = line.replace(/^\s+/, '').replace(/^\[+/, '');
+  let q = false;
+  if (/^[Qq]/.test(t)) { q = true; t = t.slice(1); }
+  const m = t.match(/^\d+/);
+  if (!m) return null;
+  const end = m[0].length;
+  if (t[end] === '.' && /\d/.test(t[end + 1] || '')) return null;
+  const rest = t.slice(end).replace(/^\]+/, '');
+  if (rest[0] !== ':' && rest[0] !== '.') return null;
+  return { n: Number(m[0]), q, rest: rest.slice(1).trim() };
+}
+
+function resetPlan(path) {
+  clearTimeout(plan.poll);
+  if (plan.pending) clearInterval(plan.pending.timer);
+  Object.assign(plan, {
+    path, list: null, loaded: false, loadError: null, cur: null, depth: null, idea: '', pending: null, sending: false,
+    partial: '', error: null, focus: null, manual: null, changing: null, popup: { sel: 0, spot: null, closed: null },
+    tab: 'cards', archived: false, areaOpen: new Map(), cardOpen: new Set(), notice: '', followed: null, built: null,
+  });
+  plan.gen++;
+}
+async function openPlan() {
+  if (!app.project) { resetPlan(null); noProject('plan', 'its plans'); return; }
+  if (plan.path !== app.project) resetPlan(app.project);
+  if (plan.wantMode) { plan.mode = plan.wantMode; plan.wantMode = null; plan.depth = null; plan.cur = null; plan.built = null; }
+  renderPlan();
+  if (rpc.up) await loadPlans();
+}
+async function loadPlans() {
+  const path = plan.path;
+  if (!path || !rpc.up) return;
+  try {
+    const [l] = await Promise.all([rpc.call('plan.list', { path }), choicesFor(path)]);
+    if (path !== plan.path) return;
+    plan.list = l; plan.loadError = null;
+  } catch (e) {
+    if (e.link || path !== plan.path) return;
+    plan.loadError = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The plans couldn't be read.";
+  }
+  plan.loaded = true;
+  if (plan.cur) await refreshPlan(); else if (app.tab === 'plan') renderPlan();
+}
+// Read the open plan again; while a turn or a build runs here or elsewhere, again in a moment.
+async function refreshPlan() {
+  if (!plan.cur || !rpc.up) return;
+  const { path } = plan; const id = plan.cur.id; const gen = plan.gen;
+  clearTimeout(plan.poll);
+  try {
+    const v = await rpc.call('plan.get', { path, plan: id });
+    if (gen !== plan.gen || !plan.cur || plan.cur.id !== id) return;
+    setCur(v);
+  } catch (e) {
+    if (e.link || gen !== plan.gen) return;
+    if (e.type === 'not_found') { plan.cur = null; plan.built = null; toast('That plan is gone.'); }
+  }
+  if (app.tab === 'plan') renderPlan();
+}
+function setCur(v) {
+  const was = plan.cur && plan.cur.build;
+  plan.cur = v;
+  clearTimeout(plan.poll);
+  if ((v.busy && !plan.sending) || v.build.running) plan.poll = setTimeout(refreshPlan, v.build.running ? 1200 : 2000);
+  if (was && was.running && !v.build.running && v.build.last) plan.notice = buildEnd(v.build.last);
+}
+function buildEnd(last) {
+  return {
+    finished: 'The build is finished: every card is done.',
+    stopped: 'The build is stopped. Resume build carries on from the first card that is not done.',
+    needs_you: 'Some cards need you; the rest are built. Retry, reopen or hold the red ones, then resume.',
+    error: `The build could not run: ${last.error || ''}`,
+  }[last.end] || '';
+}
+function planFailed(e, what) {
+  if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+  const words = { not_signed_in: 'Claude is not signed in on the computer that runs Prism. Sign in there, then try again.', claude_missing: 'Claude is not installed on the computer that runs Prism.' };
+  plan.error = { text: words[e.type] || what, details: words[e.type] ? null : e.message };
+}
+
+function renderPlan() {
+  const view = $('#view-plan');
+  if (!app.project) return noProject('plan', 'its plans');
+  if (!plan.cur) { plan.built = null; view.replaceChildren(planHome()); return; }
+  if (plan.built !== plan.cur.id + (plan.cur.finished ? ':done' : '')) {
+    plan.built = plan.cur.id + (plan.cur.finished ? ':done' : '');
+    view.replaceChildren(h('div', { class: 'app-planview' },
+      h('div', { class: 'app-planhead', id: 'plan-head' }),
+      plan.cur.finished ? h('div', { class: 'app-planbody', id: 'plan-body' }) : null,
+      plan.cur.finished ? null : h('div', { class: 'app-transcript app-planlog', id: 'plan-log', role: 'log', 'aria-label': 'Conversation' }),
+      plan.cur.finished ? null : planComposer()));
+  }
+  planHead();
+  if (plan.cur.finished) planBody(); else { planLog(); planBar(); }
+}
+
+// ---- the start screen
+function planHome() {
+  const l = plan.list;
+  if (!plan.loaded) return h('div', { class: 'app-page' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
+  if (plan.loadError) return h('div', { class: 'app-page' }, errorBox(plan.loadError));
+  const mode = l.modes.find((x) => x.value === plan.mode) || l.modes[0];
+  const depth = plan.depth || mode.depth;
+  const d = l.depths.find((x) => x.value === depth);
+  const seg = (label, items, cur, f) => h('div', { class: 'app-seg app-planseg', role: 'group', 'aria-label': label },
+    items.map((x) => h('button', { class: 'app-segbtn', type: 'button', 'aria-pressed': String(x.value === cur), 'aria-label': `${label}: ${x.label}`, onclick: () => f(x.value) }, x.label)));
+  const hint = { new: 'What do you want to build?', feature: 'Which feature should it get?', bug: 'What goes wrong?' }[mode.value];
+  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'plan-go', disabled: !plan.idea.trim(), onclick: startPlan }, 'Start planning');
+  const idea = h('textarea', {
+    class: 'ui-textarea', id: 'plan-idea', rows: '2', placeholder: hint, 'aria-label': hint.replace('?', ''), enterkeyhint: 'go',
+    oninput: (e) => { plan.idea = e.target.value; go.disabled = !plan.idea.trim(); },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); startPlan(); } },
+  });
+  idea.value = plan.idea;
+  const earlier = (l.plans || []).map((p) => h('div', { class: 'app-planrow' },
+    h('div', { class: 'app-planrow-main' }, h('span', { class: 'app-planrow-idea' }, shortText(p.idea, 60)),
+      h('span', { class: 'app-planrow-state' }, p.building ? 'Building' : p.busy ? 'Waiting for the interviewer' : p.state)),
+    h('button', { class: 'ui-btn', type: 'button', 'aria-label': `Resume ${shortText(p.idea, 30)}`, onclick: () => resumePlan(p.id) }, 'Resume')));
+  return h('div', { class: 'app-page app-planhome' },
+    h('p', { class: 'ui-secondary' }, 'Say what you want to build in one line. Prism asks about it area by area, shows a numbered draft of each, and ends with a spec and a list of tickets.'),
+    seg('Plan mode', l.modes, mode.value, (v) => { plan.mode = v; plan.depth = null; renderPlan(); }),
+    seg('Plan depth', l.depths, depth, (v) => { plan.depth = v; renderPlan(); }),
+    d ? h('p', { class: 'ui-secondary app-plannote' }, d.note) : null,
+    h('div', { class: 'app-box app-ideabox' }, idea,
+      h('div', { class: 'app-composer-row' }, interviewerChip(), h('span', { class: 'grow' }), go)),
+    plan.error ? errorBox(plan.error.text, plan.error.details) : null,
+    earlier.length ? h('div', { class: 'app-planlist' }, h('div', { class: 'ui-menu-heading' }, 'Earlier plans'), earlier) : null);
+}
+function interviewerWords() {
+  const l = plan.list || {};
+  const c = models.byPath.get(plan.path);
+  const m = c && l.model ? c.models.find((x) => x.value === l.model) : null;
+  const name = !l.model ? 'Same as chat' : m ? (m.own ? m.label : m.name || m.label) : l.model;
+  return l.effort ? `${name} · ${EFFORT[l.effort] || l.effort}` : name;
+}
+function interviewerChip() {
+  return h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', 'aria-label': `Interviewer model and effort: ${interviewerWords()}`, onclick: interviewerSheet },
+    h('span', { class: 'lbl' }, `Interviewer: ${interviewerWords()}`), h('span', { 'aria-hidden': 'true' }, '▾'));
+}
+// The interviewer's model and effort: saved in the project's settings ([plan] model, effort).
+function interviewerSheet() {
+  const c = models.byPath.get(plan.path);
+  if (!c || !plan.list) { toast('Reconnecting. Try again in a moment.'); return; }
+  const set = async (key, value) => {
+    try { await rpc.call('settings.set', { path: plan.path, key, value }); } catch (e) { planFailed(e, "That setting couldn't be saved."); }
+  };
+  const draw = () => {
+    const l = plan.list;
+    const list = c.models.filter((x) => x.value !== 'auto');
+    const name = (x) => (x.own ? x.label : x.name || x.label);
+    const item = (on, label, caption, onclick) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(on), onclick },
+      h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''), h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
+    const pickModel = async (v) => {
+      const next = v ? list.find((x) => x.value === v) : c.models.find((x) => x.value === c.model) || c.models[0];
+      await set('plan.model', v);
+      const fit = l.effort ? nearestEffort(l.effort, next ? next.efforts : []) : null;
+      if (l.effort && fit !== l.effort) {
+        await set('plan.effort', fit || '');
+        toast(fit ? `${next.name || next.label} doesn't take ${EFFORT[l.effort]}; effort is now ${EFFORT[fit]}.` : `${next ? next.name || next.label : 'It'} sets its own thinking.`);
+      }
+      await loadPlans(); draw();
+    };
+    const chatModel = c.models.find((x) => x.value === c.model) || c.models[0];
+    const cur = l.model ? list.find((x) => x.value === l.model) : chatModel;
+    const efforts = cur ? cur.efforts : [];
+    body.replaceChildren(
+      h('p', { class: 'ui-secondary' }, 'The model that asks you questions and writes the plan. A stronger one asks better questions.'),
+      h('div', { class: 'ui-menu-heading' }, 'Model'),
+      h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Interviewer model' },
+        item(!l.model, 'Same as chat', chatModel ? (chatModel.value === 'auto' ? 'Auto' : name(chatModel)) : null, () => pickModel('')),
+        list.map((x) => item(l.model === x.value, name(x), null, () => pickModel(x.value)))),
+      efforts.length ? h('div', { class: 'ui-menu-heading' }, 'Effort') : null,
+      efforts.length ? h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Interviewer effort' },
+        item(!l.effort, 'Same as chat', null, async () => { await set('plan.effort', ''); await loadPlans(); draw(); }),
+        efforts.map((e) => item(l.effort === e, EFFORT[e] || e, null, async () => { await set('plan.effort', e); await loadPlans(); draw(); }))) : null,
+      h('p', { class: 'ui-secondary' }, 'Applies from the next answer.'));
+  };
+  const body = h('div', { class: 'app-sheet-list' });
+  draw();
+  sheet('interviewer-sheet', 'Interviewer', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { $('#interviewer-sheet').close(); renderPlan(); } }, 'Done')]);
+}
+
+async function startPlan() {
+  const idea = plan.idea.trim();
+  if (!idea || !plan.list || plan.sending) return;
+  const mode = plan.mode; const depth = plan.depth || (plan.list.modes.find((x) => x.value === mode) || {}).depth;
+  plan.idea = ''; plan.error = null;
+  // What the person said shows at once, with the interviewer at work.
+  plan.cur = { id: '', idea, mode, busy: true, finished: null, messages: [{ agent: false, text: idea }], lines: [], items: [], last_lines: [], phase: 'questions',
+    progress: { text: '0 lines confirmed', stage: '', unsettled_assumed: 0 }, cost: '', build: { running: false } };
+  await turn('plan.start', { path: plan.path, idea, mode, depth });
+}
+async function resumePlan(id) {
+  plan.error = null; plan.notice = '';
+  try { setCur(await rpc.call('plan.get', { path: plan.path, plan: id })); } catch (e) { planFailed(e, "That plan couldn't be opened."); }
+  plan.tab = 'cards';
+  renderPlan();
+  const box = $('#plan-answer');
+  if (box && matchMedia('(pointer: fine)').matches) box.focus();
+}
+function leavePlan() {
+  if (plan.pending) undoSend();
+  plan.cur = null; plan.built = null; plan.error = null; plan.notice = ''; plan.changing = null; plan.focus = null;
+  clearTimeout(plan.poll);
+  renderPlan();
+  loadPlans();
+}
+// One turn of the interview: the agent's words stream in, then the plan as the server saved it.
+async function turn(method, params) {
+  const gen = plan.gen;
+  plan.sending = true; plan.partial = ''; plan.error = null;
+  renderPlan();
+  let r;
+  try {
+    r = await rpc.call(method, params, (m, p) => {
+      if (m !== 'plan.text' || gen !== plan.gen) return;
+      plan.partial += p.text;
+      drawPartialPlan();
+    });
+  } catch (e) {
+    if (gen !== plan.gen) return;
+    plan.sending = false;
+    planFailed(e, "The interviewer couldn't answer.");
+    if (plan.cur && plan.cur.id) await refreshPlan(); else { plan.cur = null; renderPlan(); }
+    return;
+  }
+  if (gen !== plan.gen) return;
+  plan.sending = false; plan.partial = '';
+  setCur(r.plan);
+  if (r.error) plan.error = { text: r.error };
+  plan.focus = null;
+  renderPlan();
+  const box = $('#plan-answer');
+  if (box && matchMedia('(pointer: fine)').matches) box.focus();
+}
+function drawPartialPlan() {
+  const log = $('#plan-log');
+  if (!log) return;
+  let el = $('#plan-partial');
+  if (!el) { el = h('div', { class: 'app-msg assistant partial', id: 'plan-partial' }); log.append(el); }
+  el.textContent = plan.partial;
+  log.scrollTop = log.scrollHeight;
+}
+
+// ---- the plan's header: where it is, what it cost, the way back
+function planHead() {
+  const el = $('#plan-head');
+  const p = plan.cur;
+  const pr = p.progress;
+  const busy = plan.sending || p.busy;
+  const lines = (p.lines || []).length;
+  const kids = [
+    h('button', { class: 'ui-btn ui-btn-quiet app-round app-planback', type: 'button', 'aria-label': 'Save and leave', title: 'Plans', disabled: plan.sending, onclick: leavePlan }, icon('back')),
+    h('div', { class: 'app-planhead-main' },
+      h('span', { class: 'app-planidea' }, shortText(p.idea, 80)),
+      h('span', { class: 'app-planprog' },
+        pr.stage ? h('span', { class: 'ui-chip', 'data-status': 'waiting' }, pr.stage) : null,
+        h('span', {}, pr.text),
+        pr.unsettled_assumed ? h('span', { class: 'ui-chip', 'data-status': 'waiting' }, `${pr.unsettled_assumed} assumed, not settled`) : null,
+        busy ? h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), 'Waiting for the interviewer') : null,
+        p.cost ? h('span', { class: 'app-plancost ui-num' }, p.cost) : null)),
+    !p.finished && lines ? h('button', { class: 'ui-btn app-planall', type: 'button', onclick: allLinesSheet }, `All lines (${lines})`) : null,
+  ];
+  el.replaceChildren(...kids.filter(Boolean));
+}
+// Every line so far, by area, each area folded (the window's right-hand list).
+function allLinesSheet() {
+  const p = plan.cur;
+  const areas = [];
+  for (const l of p.lines) if (!areas.some((a) => a.n === l.area)) areas.push({ n: l.area, name: l.area_name });
+  areas.sort((a, b) => a.n - b.n);
+  const chip = (l) => (l.state === 'open' ? (l.assumed ? 'assumed' : 'open') : l.state === 'your_call' ? "agent's call" : l.state);
+  sheet('all-lines', `All lines (${p.lines.length})`, h('div', { class: 'app-sheet-list' }, areas.map((a) => {
+    const ls = p.lines.filter((l) => l.area === a.n);
+    const done = ls.filter((l) => l.state === 'confirmed' || l.state === 'changed').length;
+    return section(`area-${a.n}`, `${a.n}: ${a.name || 'Other'}`, `${done}/${ls.length}`, false,
+      ls.map((l) => h('p', { class: 'app-allline' + (l.state === 'confirmed' || l.state === 'changed' ? ' settled' : '') }, `${l.id}. ${l.text} [${chip(l)}]`)));
+  })));
+}
+
+// ---- the conversation
+function lineChip(l) {
+  if (l.state === 'open' && l.assumed) return h('span', { class: 'ui-chip', 'data-status': 'waiting' }, 'assumed');
+  if (l.state === 'confirmed') return h('span', { class: 'ui-chip', 'data-status': 'ok' }, '✓ confirmed');
+  if (l.state === 'changed') return h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'changed');
+  if (l.state === 'your_call') return h('span', { class: 'ui-chip', 'data-status': 'waiting' }, "agent's call");
+  return null;
+}
+function lineRow(l, live, focused) {
+  const tint = l.state === 'open' && l.assumed ? 'waiting' : (l.state === 'confirmed' || l.state === 'changed') ? 'ok' : null;
+  const busy = plan.sending || plan.cur.busy || !!plan.pending;
+  const kids = [h('div', { class: 'app-planline-top' }, h('span', { class: 'app-planline-n ui-num' }, `${l.id}.`), h('span', { class: 'app-planline-text' }, l.text), lineChip(l))];
+  if (l.state === 'changed' && l.answer) kids.push(h('div', { class: 'app-planline-you' }, `You: ${l.answer}`));
+  if (live) {
+    kids.push(h('div', { class: 'app-planline-acts' },
+      h('button', { class: 'ui-btn', type: 'button', disabled: busy, 'aria-label': `Confirm line ${l.id}`, onclick: () => answerLine(l.id, 'confirmed') }, 'Confirm'),
+      h('button', { class: 'ui-btn', type: 'button', disabled: busy, 'aria-label': `Change line ${l.id}`, onclick: () => { plan.changing = { id: l.id, text: l.answer || '' }; planLog(); const i = $(`#change-${l.id}`); if (i) i.focus(); } }, 'Change'),
+      h('button', { class: 'ui-btn', type: 'button', disabled: busy, 'aria-label': `Agent's call line ${l.id}`, onclick: () => answerLine(l.id, 'agents_call') }, "Agent's call")));
+    if (plan.changing && plan.changing.id === l.id) {
+      const use = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', disabled: !plan.changing.text.trim(), onclick: () => useChange() }, 'Use this');
+      kids.push(h('div', { class: 'app-fixrow' }, h('input', {
+        class: 'ui-input', id: `change-${l.id}`, type: 'text', placeholder: 'What it should say', 'aria-label': `New text for line ${l.id}`, value: plan.changing.text, enterkeyhint: 'done',
+        oninput: (e) => { plan.changing.text = e.target.value; use.disabled = !e.target.value.trim(); },
+        onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); useChange(); } if (e.key === 'Escape') { plan.changing = null; planLog(); } },
+      }), use));
+    }
+  }
+  return h('div', { class: 'app-planline' + (focused ? ' focus' : ''), id: `pline-${l.id}`, 'data-status': tint }, kids);
+}
+async function answerLine(id, state, text) {
+  try {
+    setCur(await rpc.call('plan.answer', { path: plan.path, plan: plan.cur.id, line: id, state, text: text || '' }));
+  } catch (e) { planFailed(e, "That answer couldn't be saved."); }
+  renderPlan();
+}
+function useChange() {
+  const c = plan.changing;
+  if (!c || !c.text.trim()) return;
+  plan.changing = null;
+  answerLine(c.id, 'changed', c.text.trim());
+}
+function planMessages(p, live) {
+  const out = [];
+  const last = p.messages.map((m) => m.agent).lastIndexOf(true);
+  const focus = plan.focus ? { n: plan.focus.n, q: plan.focus.q || p.phase === 'questions' } : null;
+  const byId = new Map((p.lines || []).map((l) => [l.id, l]));
+  p.messages.forEach((m, i) => {
+    if (!m.agent) {
+      if (m.note) out.push(h('div', { class: 'app-note' }, `Prism asked: ${shortText(m.text, 160)}`));
+      else out.push(h('div', { class: 'app-msg user' }, m.text));
+      return;
+    }
+    const kids = [];
+    const isLive = live && i === last;
+    for (const b of m.blocks) {
+      if (b.kind === 'area') kids.push(h('div', { class: 'app-planarea' }, `Area ${b.n} of ${b.of}: ${b.name}`));
+      else if (b.kind === 'line') {
+        const l = byId.get(b.id);
+        if (l) kids.push(lineRow(l, isLive, i === last && focus && !focus.q && focus.n === b.id));
+      } else if (b.kind === 'prose') {
+        for (const pl of b.lines) {
+          const hit = i === last && focus && focus.q && pl.q === focus.n;
+          kids.push(h('div', { class: 'app-planq' + (hit ? ' focus' : '') + (pl.text.trim() ? '' : ' gap'), 'data-q': pl.q === null ? null : String(pl.q) }, pl.text));
+        }
+      } else if (b.kind === 'done') {
+        kids.push(h('div', { class: 'app-plandone-msg' }, h('strong', {}, 'DONE'), b.reason ? h('div', {}, `Reason: ${b.reason}`) : null,
+          b.tickets !== null && b.tickets !== undefined ? h('div', {}, `${b.tickets} tickets`) : null));
+      }
+    }
+    out.push(h('div', { class: 'app-planmsg' }, kids));
+  });
+  return out;
+}
+function planLog() {
+  const log = $('#plan-log');
+  if (!log) return;
+  const p = plan.cur;
+  const live = !plan.sending && !p.busy && !p.finished;
+  const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const kids = planMessages(p, live);
+  if (plan.error) kids.push(errorBox(plan.error.text, plan.error.details));
+  log.replaceChildren(...kids);
+  if (plan.sending) drawPartialPlan();
+  const f = $('.app-planline.focus, .app-planq.focus', log);
+  if (f && plan.scrollFocus) { f.scrollIntoView({ block: 'center' }); plan.scrollFocus = false; } else if (stick || plan.sending) log.scrollTop = log.scrollHeight;
+}
+
+// ---- the answer box: Enter sends after a short Undo; Shift+Enter or Ctrl+Enter adds a line
+function planComposer() {
+  const box = h('textarea', {
+    class: 'ui-textarea', id: 'plan-answer', rows: '2', 'aria-label': 'Your answer', enterkeyhint: 'send', 'aria-controls': 'plan-ta',
+    placeholder: 'Type your answer. To answer one, start with its number: 4. your wording',
+    onkeydown: planKey, oninput: () => { growBox(box); planBar(); },
+    onclick: () => planBar(), onkeyup: (e) => { if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') planBar(); },
+  });
+  box.addEventListener('focus', () => { keyboard(true); planBar(); });
+  box.addEventListener('blur', () => setTimeout(() => { keyboard(isBox(document.activeElement)); if (document.activeElement !== box) closeTa(); }, 150));
+  return h('form', { class: 'app-composer app-plancomposer', onsubmit: (e) => { e.preventDefault(); submitAnswer(); } },
+    h('div', { class: 'app-slash app-planta ui-menu', id: 'plan-ta', role: 'listbox', 'aria-label': 'Suggestions', hidden: true }),
+    h('div', { class: 'app-planbar', id: 'plan-bar' }),
+    h('div', { class: 'app-box' }, box,
+      h('div', { class: 'app-composer-row' }, h('span', { id: 'plan-chip' }), h('span', { class: 'grow' }),
+        h('button', { class: 'app-sendbtn', type: 'submit', id: 'plan-send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send')))),
+    h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+Enter adds a line. Tab takes the marked suggestion.'));
+}
+function growBox(box) {
+  const cs = getComputedStyle(box);
+  const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
+  const extra = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+  box.style.height = 'auto';
+  box.style.height = Math.min(box.scrollHeight + 2, line * 4 + extra) + 'px';
+}
+// What the box offers now: the next open number on an empty line, the replies after "N.".
+function taState() {
+  const p = plan.cur;
+  const box = $('#plan-answer');
+  const text = box ? box.value.slice(0, box.selectionEnd) + box.value.slice(box.selectionEnd).split('\n')[0] : '';
+  const all = box ? box.value : '';
+  const lines = text.split('\n');
+  const cur = lines[lines.length - 1];
+  const items = p.items || [];
+  const byId = new Map((p.lines || []).map((l) => [l.id, l]));
+  const open = (n) => { const l = byId.get(n); return !l || l.state === 'open'; };
+  const typed = new Set(all.split('\n').map(typedItem).filter((x) => x && !x.q).map((x) => x.n));
+  const nextOpen = (extra) => { const i = items.find((x) => !typed.has(x.n) && x.n !== extra && (!x.line || open(x.n))); return i ? i.n : null; };
+  const item = typedItem(cur);
+  if (plan.manual !== null && (!item || item.n !== plan.manual)) plan.manual = null;
+  const busy = plan.sending || p.busy || !!plan.pending;
+  let sugg = null;
+  if (busy) sugg = null;
+  else if (!cur.trim()) { const n = nextOpen(null); sugg = n === null ? null : { kind: 'next', n }; }
+  else if (item && item.rest === '' && plan.manual !== item.n) sugg = { kind: 'respond' };
+  const head = text.length - cur.length;
+  return { box, cur, item, sugg, head, nextOpen, items };
+}
+function closeTa() { const el = $('#plan-ta'); if (el) el.hidden = true; }
+function taOpen(st) {
+  const spot = st.sugg ? `${st.head}:${st.sugg.kind}:${st.sugg.n || ''}` : null;
+  if (spot !== plan.popup.spot) { plan.popup.sel = 0; plan.popup.spot = spot; }
+  if (!spot) plan.popup.closed = null;
+  return !!spot && spot !== plan.popup.closed && document.activeElement === st.box;
+}
+function taLabels(st) { return st.sugg.kind === 'next' ? [`${st.sugg.n}.`] : CHOICES; }
+function taDraw(st) {
+  const el = $('#plan-ta');
+  if (!el) return;
+  if (!taOpen(st)) { el.hidden = true; st.box.removeAttribute('aria-activedescendant'); return; }
+  const labels = taLabels(st);
+  el.replaceChildren(h('div', { class: 'ui-menu-heading', role: 'presentation' }, st.sugg.kind === 'next' ? 'Next number' : 'Reply'),
+    ...labels.map((l, n) => h('div', {
+      class: 'ui-menu-item app-slashitem', role: 'option', id: `ta-${n}`, 'aria-selected': String(n === plan.popup.sel), 'aria-label': `Suggestion ${l}`,
+      onmousedown: (e) => e.preventDefault(), onclick: () => { plan.popup.sel = n; taTake(n); },
+    }, h('span', { class: 'app-slashname' }, l))));
+  el.hidden = false;
+  st.box.setAttribute('aria-activedescendant', `ta-${plan.popup.sel}`);
+}
+function taTake(k) {
+  const st = taState();
+  if (!st.sugg) return;
+  const box = st.box;
+  const head = box.value.slice(0, st.head);
+  const tail = box.value.slice(st.head + st.cur.length);
+  let line;
+  if (st.sugg.kind === 'next') line = `${st.sugg.n}. `;
+  else {
+    const n = st.item.n;
+    const prefix = st.item.q ? `Q${n}` : String(n);
+    if (k === 2) { line = `${prefix}. `; plan.manual = n; } else {
+      line = `${prefix}. ${CHOICES[k]}`;
+      const m = st.nextOpen(n);
+      if (m !== null) line += `\n${m}. `;
+    }
+  }
+  box.value = head + line + tail;
+  const at = (head + line).length;
+  box.setSelectionRange(at, at);
+  plan.popup.sel = 0;
+  growBox(box);
+  box.focus();
+  planBar();
+}
+function planKey(e) {
+  if (e.isComposing) return;
+  const st = taState();
+  const shown = taOpen(st);
+  const n = shown ? taLabels(st).length : 0;
+  if (shown && e.key === 'ArrowDown') { e.preventDefault(); plan.popup.sel = (plan.popup.sel + 1) % n; taDraw(st); return; }
+  if (shown && e.key === 'ArrowUp') { e.preventDefault(); plan.popup.sel = (plan.popup.sel + n - 1) % n; taDraw(st); return; }
+  if (shown && e.key === 'Escape') { e.preventDefault(); plan.popup.closed = plan.popup.spot; taDraw(st); return; }
+  if (shown && e.key === 'Tab' && !e.shiftKey) { e.preventDefault(); taTake(plan.popup.sel); return; }
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.target.setRangeText('\n', e.target.selectionStart, e.target.selectionEnd, 'end'); growBox(e.target); planBar(); return; }
+  if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    const empty = !e.target.value.trim() && plan.cur.lines.some((l) => l.unsent && l.state !== 'open');
+    if (shown && !empty) taTake(plan.popup.sel); else submitAnswer();
+  }
+  if (e.key === 'z' && (e.ctrlKey || e.metaKey) && plan.pending) { e.preventDefault(); undoSend(); }
+}
+// The row over the box: Confirm all, answers ready, the Undo of a sent answer, what is answered.
+function planBar() {
+  const bar = $('#plan-bar');
+  const box = $('#plan-answer');
+  if (!bar || !box || !plan.cur) return;
+  const p = plan.cur;
+  const busy = plan.sending || p.busy;
+  const st = taState();
+  if (st.item) {
+    const now = { n: st.item.n, q: st.item.q };
+    if (!plan.focus || plan.focus.n !== now.n || plan.focus.q !== now.q) { plan.focus = now; plan.scrollFocus = true; planLog(); }
+  }
+  taDraw(st);
+  const kids = [];
+  if (plan.pending) {
+    const left = Math.max(0, Math.ceil((UNDO_MS - (Date.now() - plan.pending.at)) / 1000));
+    kids.push(h('div', { class: 'app-planrowbar' }, h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), `Sending in ${left} s`),
+      h('button', { class: 'ui-btn', type: 'button', onclick: undoSend }, 'Undo'), h('span', { class: 'ui-secondary' }, 'Undo puts your text back in the box.')));
+  } else {
+    const open = (p.last_lines || []).some((n) => { const l = p.lines.find((x) => x.id === n); return l && l.state === 'open'; });
+    const unsent = p.lines.filter((l) => l.unsent && l.state !== 'open').length;
+    if (open || unsent) {
+      kids.push(h('div', { class: 'app-planrowbar' },
+        open ? h('button', { class: 'ui-btn', type: 'button', disabled: busy, onclick: async () => {
+          try { setCur(await rpc.call('plan.answer', { path: plan.path, plan: p.id, state: 'confirmed' })); } catch (e) { planFailed(e, "That answer couldn't be saved."); }
+          renderPlan();
+        } }, 'Confirm all open lines') : null,
+        unsent ? h('span', { class: 'ui-secondary' }, unsent === 1 ? '1 answer ready to send' : `${unsent} answers ready to send`) : null));
+    }
+  }
+  if (plan.focus && !plan.pending) {
+    const q = plan.focus.q || p.phase === 'questions';
+    const found = (p.items || []).find((i) => i.n === plan.focus.n && i.line !== q);
+    kids.push(found ? h('div', { class: 'app-answering' }, h('strong', {}, `Answering ${q ? 'question' : 'line'} ${plan.focus.n}`), h('span', {}, shortText(found.text, 90)))
+      : h('div', { class: 'app-answering' }, h('span', { class: 'ui-secondary' }, `There is no ${q ? 'question' : 'line'} ${plan.focus.n} in the last message`)));
+  }
+  bar.replaceChildren(...kids);
+  bar.hidden = !kids.length;
+  const chipEl = $('#plan-chip');
+  if (chipEl) chipEl.replaceChildren(interviewerChip());
+  const can = !busy && !plan.pending && (box.value.trim() || p.lines.some((l) => l.unsent && l.state !== 'open'));
+  $('#plan-send').disabled = !can;
+  box.disabled = busy && !plan.pending;
+  if (plan.pending) box.readOnly = true; else box.readOnly = false;
+}
+function submitAnswer() {
+  const box = $('#plan-answer');
+  const p = plan.cur;
+  if (!box || plan.sending || p.busy || plan.pending) return;
+  const text = box.value;
+  if (!text.trim() && !p.lines.some((l) => l.unsent && l.state !== 'open')) return;
+  closeTa();
+  plan.pending = { text, at: Date.now(), timer: setInterval(() => {
+    if (!plan.pending) return;
+    if (Date.now() - plan.pending.at >= UNDO_MS) sendPending(); else planBar();
+  }, 200) };
+  plan.manual = null; plan.focus = null;
+  planBar();
+}
+function undoSend() {
+  if (!plan.pending) return;
+  clearInterval(plan.pending.timer);
+  const box = $('#plan-answer');
+  if (box) { box.value = plan.pending.text; box.readOnly = false; }
+  plan.pending = null;
+  planBar();
+  if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); growBox(box); }
+}
+function sendPending() {
+  const pd = plan.pending;
+  if (!pd) return;
+  clearInterval(pd.timer);
+  plan.pending = null;
+  const box = $('#plan-answer');
+  if (box) { box.value = ''; box.style.height = 'auto'; box.readOnly = false; }
+  if (pd.text.trim()) plan.cur.messages.push({ agent: false, text: pd.text.trim() });
+  turn('plan.send', { path: plan.path, plan: plan.cur.id, text: pd.text });
+}
+
+// ---- the finished plan: the summary, the cards and the build
+function planBody() {
+  const el = $('#plan-body');
+  const p = plan.cur;
+  const f = p.finished;
+  const done = h('details', { class: 'app-plandone', 'data-status': 'ok' },
+    h('summary', {}, h('span', { class: 'ui-status' }, icon('ok'), 'Plan done'), h('span', { class: 'app-sec-sum' }, `${f.tickets} tickets`)),
+    h('div', { class: 'app-sec-body' }, h('p', {}, `${f.tickets} tickets. Saved: ${f.files.join(', ')}.`), h('p', { class: 'ui-secondary' }, f.note),
+      f.reason ? h('p', { class: 'ui-secondary' }, `Why it is done: ${f.reason}`) : null));
+  done.open = !p.cards_started;
+  const seg = h('div', { class: 'app-seg', role: 'group', 'aria-label': 'Cards or conversation' },
+    ['cards', 'conversation'].map((t) => h('button', { class: 'app-segbtn', type: 'button', 'aria-pressed': String(plan.tab === t), onclick: () => { plan.tab = t; planBody(); } }, t === 'cards' ? 'Cards' : 'Conversation')));
+  const pos = $('#plan-scroll') ? $('#plan-scroll').scrollTop : 0;
+  const scroll = h('div', { class: 'app-planscroll', id: 'plan-scroll', onscroll: () => { plan.scrolled = Date.now(); } });
+  if (plan.tab === 'conversation') scroll.append(h('div', { class: 'app-planlog' }, planMessages(p, false)));
+  else scroll.append(...cardsView());
+  el.replaceChildren(done, seg, plan.tab === 'cards' ? buildBar() : null, scroll);
+  scroll.scrollTop = pos;
+  followBuild();
+}
+function buildBar() {
+  const c = plan.cur.cards;
+  const b = plan.cur.build;
+  const kids = [];
+  if (b.running) {
+    kids.push(h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), `Building: ${c.done} of ${c.total} cards done`));
+    if (b.stopping) kids.push(h('span', { class: 'ui-secondary' }, 'Stopping…'));
+    else {
+      kids.push(h('button', { class: 'ui-btn', type: 'button', onclick: () => stopBuild(false) }, 'Stop after this card'),
+        h('button', { class: 'ui-btn ui-btn-danger', type: 'button', onclick: () => stopBuild(true) }, 'Stop now'));
+    }
+  } else {
+    kids.push(h('button', { class: 'ui-btn ui-btn-primary', type: 'button', disabled: !(c.can_build && c.total), onclick: startBuild }, c.started ? 'Resume build' : 'Build'));
+    if (!c.can_build && c.total) kids.push(h('span', { class: 'ui-secondary' }, 'Every card is done.'));
+    else kids.push(h('span', { class: 'ui-secondary ui-num' }, `${c.done} of ${c.total} cards done`));
+  }
+  if (c.has_archived || plan.archived) kids.push(h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { plan.archived = !plan.archived; planBody(); } }, plan.archived ? 'Hide archived' : 'Show archived'));
+  return h('div', { class: 'app-buildbar' }, h('div', { class: 'app-buildrow' }, kids),
+    plan.notice ? h('p', { class: 'app-plannotice', role: 'status' }, plan.notice) : null,
+    c.build_note ? h('p', { class: 'ui-secondary' }, c.build_note) : null);
+}
+async function startBuild() {
+  plan.notice = '';
+  try {
+    await rpc.call('build.start', { path: plan.path, plan: plan.cur.id });
+  } catch (e) { planFailed(e, "The build couldn't start."); plan.notice = plan.error ? plan.error.text : ''; plan.error = null; }
+  await refreshPlan();
+}
+async function stopBuild(now) {
+  if (now && !(await confirmIt('Stop the build now?', 'The card that is running stops and goes back to waiting. Resume build carries on later.', 'Stop now'))) return;
+  try { await rpc.call('build.stop', { path: plan.path, plan: plan.cur.id, now }); } catch (e) { planFailed(e, "The build couldn't be stopped."); }
+  await refreshPlan();
+}
+// The list follows the card that runs (and one that turns red) unless the person just scrolled.
+function followBuild() {
+  const p = plan.cur;
+  if (!p.build.running || Date.now() - plan.scrolled < 4000) return;
+  const cards = p.cards.cards;
+  const run = Object.values(cards).find((c) => c.status === 'in_progress');
+  const red = Object.values(cards).find((c) => c.status === 'needs_you' && !c.waiting_on);
+  const key = run ? run.id : red ? `red:${red.id}` : null;
+  if (!key || key === plan.followed) return;
+  const el = $(`#card-${run ? run.id : red.id}`);
+  if (el) { el.scrollIntoView({ block: 'center' }); plan.followed = key; }
+}
+const wide = () => matchMedia('(min-width: 600px) and (pointer: fine)').matches;
+function cardsView() {
+  const c = plan.cur.cards;
+  const out = [];
+  const areas = c.areas.map((a) => ({ ...a, cards: a.cards.filter((id) => plan.archived || !c.cards[id].archived) })).filter((a) => a.cards.length);
+  if (!areas.length) out.push(h('p', { class: 'app-empty' }, 'No cards. Everything is archived, or the plan has no tickets.'));
+  for (const a of areas) {
+    if (!plan.areaOpen.has(a.n)) plan.areaOpen.set(a.n, !a.all_done);
+    const open = plan.areaOpen.get(a.n);
+    const st = CARD_STATUS[a.status];
+    const row = h('div', { class: 'app-arearow', 'data-status': st, 'data-area': String(a.n) },
+      h('button', { class: 'app-areamain', type: 'button', 'aria-expanded': String(open), 'aria-label': `Area ${a.name}`, onclick: () => { plan.areaOpen.set(a.n, !open); planBody(); } },
+        h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, open ? '▾' : '▸'),
+        h('span', { class: 'app-areaname' }, a.name),
+        h('span', { class: 'app-areacount ui-num' }, `${a.done} of ${a.cards.length} done`),
+        a.queued ? h('span', { class: 'ui-chip', 'data-status': 'waiting' }, `${a.queued} comment${a.queued === 1 ? '' : 's'} waiting`) : null,
+        h('span', { class: 'ui-chip', 'data-status': st }, a.status_label)),
+      h('button', { class: 'ui-btn ui-btn-quiet app-more-btn', type: 'button', 'aria-label': `Area actions ${a.name}`, onclick: () => areaSheet(a) }, icon('more')));
+    dropTarget(row, a.n, null);
+    out.push(row);
+    if (open) for (const id of a.cards) out.push(cardRow(c.cards[id], a));
+  }
+  return out;
+}
+function cardRow(k, a) {
+  const st = k.dropped || k.held ? 'waiting' : CARD_STATUS[k.status];
+  const open = plan.cardOpen.has(k.id) || k.status === 'needs_you';
+  const word = k.dropped ? 'Dropped' : k.held ? 'On hold' : k.status_label;
+  const drag = k.status === 'not_started' && !k.dropped && wide();
+  const grip = drag ? h('span', { class: 'app-grip', draggable: 'true', 'aria-label': `Drag ${k.id}`, title: 'Drag to move',
+    ondragstart: (e) => { plan.drag = k.id; e.dataTransfer.setData('text/plain', k.id); e.dataTransfer.effectAllowed = 'move'; },
+    ondragend: () => { plan.drag = null; for (const x of document.querySelectorAll('.drop-before,.drop-after')) x.classList.remove('drop-before', 'drop-after'); } }, '⠿') : null;
+  const row = h('div', { class: 'app-cardrow' + (k.dropped ? ' dropped' : ''), id: `card-${k.id}`, 'data-status': st, 'data-card': k.id },
+    h('div', { class: 'app-cardline' }, grip,
+      h('button', { class: 'app-cardmain', type: 'button', 'aria-expanded': String(open), 'aria-label': `Card ${k.id} ${k.title}`, onclick: () => { if (plan.cardOpen.has(k.id)) plan.cardOpen.delete(k.id); else plan.cardOpen.add(k.id); planBody(); } },
+        h('span', { class: 'app-cardicon' }, icon(CARD_ICON[k.status])),
+        h('span', { class: 'app-cardid ui-num' }, k.id),
+        h('span', { class: 'app-cardtitle' }, k.title)),
+      h('span', { class: 'app-cardchips' },
+        k.fix_of ? h('span', { class: 'ui-chip', 'data-status': 'needsYou' }, 'Fix') : null,
+        k.queued ? h('span', { class: 'ui-chip', 'data-status': 'waiting' }, `${k.queued} comment${k.queued === 1 ? '' : 's'} waiting`) : null,
+        k.next ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Next') : null,
+        h('span', { class: 'ui-chip', 'data-status': st }, word)),
+      h('button', { class: 'ui-btn ui-btn-quiet app-more-btn', type: 'button', 'aria-label': `Card actions ${k.id}`, onclick: () => cardSheet(k, a) }, icon('more'))),
+    open ? cardDetails(k) : null);
+  dropTarget(row, a.n, k.id);
+  return row;
+}
+function cardDetails(k) {
+  const line = (key, v) => (v && String(v).trim() ? h('p', {}, h('span', { class: 'app-cardkey' }, `${key}: `), v) : null);
+  const more = (title, text) => (text && text.trim() ? h('details', { class: 'app-raw' }, h('summary', {}, title), h('pre', {}, text.trim())) : null);
+  return h('div', { class: 'app-carddetail' },
+    line('A tester', k.acceptance), line('Builds', k.spec), k.est_lines ? line('Size', `about ${k.est_lines} changed lines`) : null,
+    line('What was wrong', k.fix_of),
+    k.status === 'needs_you' ? h('p', { class: 'app-cardneed' }, `Needs you: ${k.reason}`) : null,
+    k.status === 'needs_you' ? more('Show evidence', k.detail) : null,
+    k.status === 'done' ? [line('Evidence', k.evidence), line('Commit', k.commit), more('Details', k.detail)] : null,
+    k.comments.map((m) => line(m.rolled_in ? 'Comment (read)' : 'Comment (waiting)', m.text)));
+}
+// Drag a card that has not started by its grip (wide screens); the phone uses Move up / down.
+function dropTarget(el, area, card) {
+  el.addEventListener('dragover', (e) => {
+    if (!plan.drag || plan.drag === card) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect();
+    const before = card && e.clientY < r.top + r.height / 2;
+    for (const x of document.querySelectorAll('.drop-before,.drop-after')) x.classList.remove('drop-before', 'drop-after');
+    el.classList.add(before ? 'drop-before' : 'drop-after');
+  });
+  el.addEventListener('drop', (e) => {
+    if (!plan.drag) return;
+    e.preventDefault();
+    const id = plan.drag; plan.drag = null;
+    const r = el.getBoundingClientRect();
+    let before = null;
+    if (card) {
+      if (e.clientY < r.top + r.height / 2) before = card;
+      else {
+        const a = plan.cur.cards.areas.find((x) => x.n === area);
+        const i = a ? a.cards.indexOf(card) : -1;
+        before = i >= 0 && i + 1 < a.cards.length ? a.cards[i + 1] : null;
+      }
+    }
+    if (before === id) return;
+    cardAct({ act: 'move_to', card: id, area, before });
+  });
+}
+async function cardAct(a, quiet) {
+  try {
+    const r = await rpc.call('cards.act', { path: plan.path, plan: plan.cur.id, ...a });
+    setCur(r.plan);
+    if (r.notice) { plan.notice = r.notice; if (!quiet) toast(r.notice); }
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return false; }
+    plan.notice = e.message; toast("That didn't work.");
+    return false;
+  }
+  renderPlan();
+  return true;
+}
+// The menu of a card or an area, as a bottom sheet (the window's right-click menu).
+function menuSheet(id, title, rows) {
+  const d = sheet(id, title, h('div', { class: 'ui-menu app-cardmenu', role: 'menu' }, rows.filter(Boolean).map(([label, enabled, why, f, danger]) => h('div', { class: 'app-menurow' },
+    h('button', { class: 'ui-menu-item app-choice' + (danger ? ' danger' : ''), type: 'button', role: 'menuitem', disabled: !enabled, onclick: () => { d.close(); f(); } }, h('span', {}, label)),
+    !enabled && why ? h('span', { class: 'app-choice-cap app-menuwhy' }, why) : null))));
+  return d;
+}
+function cardSheet(k, a) {
+  const c = plan.cur.cards;
+  const s = k.status;
+  const ns = s === 'not_started';
+  const label = `${k.id} ${k.title}`;
+  const building = plan.cur.build.running;
+  menuSheet('card-menu', label, [
+    ['Comment', true, '', () => textSheet('comment', `Comment on ${label}`, 'Say what you want changed or kept in mind. It waits and is read at the next natural break in the work; it never interrupts.', 'Your comment', 'Leave comment', (text) => cardAct({ act: 'comment', card: k.id, text, label }))],
+    ns ? ['Edit', true, '', () => editSheet(k)] : ['Edit', false, 'This card has started. Use Comment to change it.', null],
+    s === 'done' ? ['Show evidence', true, '', () => { plan.cardOpen.add(k.id); planBody(); $(`#card-${k.id}`).scrollIntoView({ block: 'center' }); }] : null,
+    s === 'done' ? ['Reopen', true, '', () => reopenSheet(k)] : null,
+    s === 'done' ? [k.archived ? 'Bring back from the archive' : 'Archive', true, '', () => cardAct({ act: 'archive', card: k.id, on: !k.archived })] : null,
+    s === 'in_progress' ? ['Stop', building, 'Nothing is running on this card.', () => stopBuild(true)] : null,
+    s === 'needs_you' ? ['Retry', true, '', () => cardAct({ act: 'retry', card: k.id })] : null,
+    s === 'needs_you' ? ['Reopen with a note', true, '', () => reopenSheet(k)] : null,
+    s === 'needs_you' ? ['Hold', true, '', () => cardAct({ act: 'hold', card: k.id, on: true })] : null,
+    s === 'needs_you' ? ['Stop', true, '', () => cardAct({ act: 'stop_card', card: k.id })] : null,
+    ns ? ['Do next', !k.next && !k.dropped, 'This card is already next.', () => cardAct({ act: 'do_next', card: k.id })] : null,
+    ns ? ['Move up', k.can_up, 'It is first in its area.', () => cardAct({ act: 'move', card: k.id, step: -1 })] : null,
+    ns ? ['Move down', k.can_down, 'It is last in its area.', () => cardAct({ act: 'move', card: k.id, step: 1 })] : null,
+    ns ? [k.held ? 'Take off hold' : 'Hold', !k.dropped, '', () => cardAct({ act: 'hold', card: k.id, on: !k.held })] : null,
+    ns ? ['Drop', !k.dropped, 'Already dropped.', () => cardAct({ act: 'drop', card: k.id })] : null,
+    ns ? ['Split', k.can_split, 'Only a card over about 300 changed lines can be split.', () => proposeSheet('split', k, a)] : null,
+    ns ? ['Mark done (I did it myself)', !k.dropped, '', () => cardAct({ act: 'mark_done', card: k.id })] : null,
+    ['Add card here', true, '', () => proposeSheet('add', null, a)],
+    ['Ask why', true, '', () => proposeSheet('why', k, a)],
+  ]);
+  void c;
+}
+function areaSheet(a) {
+  const c = plan.cur.cards;
+  const anyDone = a.cards.some((id) => c.cards[id].status === 'done' && !c.cards[id].archived);
+  menuSheet('area-menu', a.name, [
+    ['Add card here', true, '', () => proposeSheet('add', null, a)],
+    ['Comment', true, '', () => textSheet('comment', `Comment on ${a.name}`, 'Say what you want changed or kept in mind. It waits and is read at the next natural break in the work; it never interrupts.', 'Your comment', 'Leave comment', (text) => cardAct({ act: 'comment', area: a.n, text, label: a.name }))],
+    ['Ask why', true, '', () => proposeSheet('why', null, a)],
+    ['Archive the done cards', anyDone, 'No card in this area is done yet.', () => cardAct({ act: 'archive_area', area: a.n })],
+  ]);
+}
+// A sheet with one text box and one action (Comment, Reopen).
+function textSheet(id, title, help, hint, verb, f) {
+  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', disabled: true, onclick: async () => { const t = ta.value.trim(); if (!t) return; go.disabled = true; if (await f(t) !== false) d.close(); else go.disabled = false; } }, verb);
+  const ta = h('textarea', { class: 'ui-textarea', rows: '4', placeholder: hint, 'aria-label': hint, oninput: () => { go.disabled = !ta.value.trim(); } });
+  const d = sheet(`${id}-sheet`, title, h('div', { class: 'app-sheet-list' }, h('p', { class: 'ui-secondary' }, help), ta),
+    [h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Cancel'), go]);
+  ta.focus();
+}
+function reopenSheet(k) {
+  textSheet('reopen', `Reopen ${k.id}`, 'Say what is wrong. The card goes back to not started as a fix, and the fix gets its own check when it is built.', 'What is wrong', 'Reopen as a fix', (text) => cardAct({ act: 'reopen', card: k.id, text }));
+}
+function editSheet(k) {
+  const field = (label, value, rows) => {
+    const el = rows ? h('textarea', { class: 'ui-textarea', rows: String(rows), 'aria-label': label }) : h('input', { class: 'ui-input', type: 'text', 'aria-label': label });
+    el.value = value || '';
+    return [h('label', { class: 'ui-label' }, label), el];
+  };
+  const [tl, title] = field('Title', k.title);
+  const [al, acc] = field('What a tester checks', k.acceptance, 3);
+  const [sl, spec] = field('What it builds', k.spec, 3);
+  const save = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: async () => {
+    if (!title.value.trim()) return;
+    if (await cardAct({ act: 'edit', card: k.id, title: title.value, acceptance: acc.value, spec: spec.value }) !== false) d.close();
+  } }, 'Save changes');
+  title.addEventListener('input', () => { save.disabled = !title.value.trim(); });
+  const d = sheet('edit-sheet', `Edit ${k.id}`, h('div', { class: 'app-sheet-list' }, h('p', { class: 'ui-secondary' }, 'This card has not started, so you can change it directly.'), tl, title, al, acc, sl, spec),
+    [h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Cancel'), save]);
+}
+// Ask why / Add card here / Split: a question to the interviewer's model; Add and Split change
+// the plan only when the person agrees to the cards it proposes.
+function proposeSheet(kind, k, a) {
+  const title = kind === 'why' ? `Ask about ${k ? `${k.id} ${k.title}` : a.name}` : kind === 'add' ? `Add a card to ${a.name}` : `Split ${k.id}`;
+  const help = { why: 'A question only: nothing in the plan changes.', add: 'Say what to add. Prism asks for the card, shows it, and adds it only when you agree.',
+    split: 'The card is too big to review in one go. Prism asks for smaller pieces and splits it only when you agree.' }[kind];
+  let result = null; let busy = false; let failed = null;
+  const ta = kind === 'split' ? null : h('textarea', { class: 'ui-textarea', rows: kind === 'why' ? '2' : '3', 'aria-label': kind === 'why' ? 'Your question' : 'What should be added',
+    placeholder: kind === 'add' ? 'What should be added?' : '', oninput: () => draw() });
+  if (ta && kind === 'why') ta.value = k ? 'Why is this card here?' : 'Why is this area here?';
+  const out = h('div', { class: 'app-propose' });
+  const askBtn = h('button', { class: 'ui-btn' + (kind === 'why' ? ' ui-btn-primary' : ''), type: 'button', onclick: () => ask() });
+  const apply = kind === 'why' ? null : h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: async () => {
+    const ok = kind === 'add' ? await cardAct({ act: 'add', area: a.n, cards: result.cards }) : await cardAct({ act: 'split', card: k.id, cards: result.cards });
+    if (ok !== false) d.close();
+  } }, kind === 'add' ? 'Add the card' : 'Split into these pieces');
+  const draw = () => {
+    out.replaceChildren();
+    if (busy) out.append(h('p', { class: 'ui-secondary' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), ' ', kind === 'why' ? 'Waiting for the answer.' : kind === 'add' ? 'Waiting for the proposal.' : 'Waiting for the pieces.'));
+    else if (failed) out.append(errorBox("The interviewer couldn't answer.", failed));
+    else if (result) {
+      out.append(h('div', { class: 'app-msg assistant md' }, markdown(result.text)));
+      for (const c of result.cards) out.append(h('div', { class: 'app-proposed' }, h('strong', {}, `${kind === 'split' ? 'Piece' : 'New card'}: ${c.title}`), c.acceptance ? h('p', { class: 'ui-secondary' }, c.acceptance) : null));
+    }
+    askBtn.textContent = kind === 'why' ? (result ? 'Ask again' : 'Ask') : (result || failed ? 'Propose again' : kind === 'split' ? 'Ask for pieces' : 'Propose a card');
+    askBtn.disabled = busy || (ta && !ta.value.trim());
+    if (apply) apply.disabled = busy || !result || (kind === 'add' ? !result.cards.length : result.cards.length < 2);
+  };
+  const ask = async () => {
+    busy = true; failed = null; result = null; draw();
+    try {
+      result = await rpc.call('cards.ask', { path: plan.path, plan: plan.cur.id, kind, card: k ? k.id : null, area: a ? a.n : 0, text: ta ? ta.value : '' });
+    } catch (e) { failed = e.link ? 'The connection dropped. Try again.' : e.message; }
+    busy = false;
+    if (d.open) draw();
+  };
+  const d = sheet('propose-sheet', title, h('div', { class: 'app-sheet-list' }, h('p', { class: 'ui-secondary' }, help), ta, out),
+    [h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, kind === 'why' ? 'Close' : 'Cancel'), askBtn, apply].filter(Boolean));
+  d.addEventListener('close', () => { if (result || kind !== 'why') refreshPlan(); });
+  draw();
+  if (kind === 'split') ask();
+  else if (ta) ta.focus();
+}
+
+// ------------------------------------------------------------------ add a project
+// A folder on this computer, picked in a folder browser (folders only, inside the home folder
+// and the server's root) or typed; set up for Prism when it is not yet, then planned or chatted.
+const folders = { at: null, list: null, error: null };
+function addProjectSheet() {
+  const body = h('div', { class: 'app-sheet-list app-folders' });
+  const typed = h('input', { class: 'ui-input', type: 'text', placeholder: 'Or type a path, like ~/projects/shop', 'aria-label': 'Folder path', autocapitalize: 'off', autocomplete: 'off', enterkeyhint: 'go',
+    onkeydown: (e) => { if (e.key === 'Enter' && typed.value.trim()) { e.preventDefault(); addFolder(typed.value.trim()); } } });
+  const open = h('button', { class: 'ui-btn', type: 'button', onclick: () => { if (typed.value.trim()) addFolder(typed.value.trim()); } }, 'Open');
+  const draw = () => {
+    const l = folders.list;
+    if (folders.error) { body.replaceChildren(errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
+    if (!l) { body.replaceChildren(h('div', { class: 'ui-skeleton' })); return; }
+    const rows = l.dirs.map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Folder ${x.name}`, onclick: () => browse(x.path) },
+      h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
+      x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '›')));
+    body.replaceChildren(
+      h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Places' }, l.roots.map((r) => h('button', { class: 'ui-btn app-chip', type: 'button', 'aria-pressed': String(l.path === r.path), onclick: () => browse(r.path) }, r.name))),
+      h('div', { class: 'app-folderhead' },
+        l.parent ? h('button', { class: 'ui-btn ui-btn-quiet app-vback', type: 'button', 'aria-label': 'Up one folder', onclick: () => browse(l.parent) }, icon('back')) : null,
+        h('div', { class: 'app-vtitle' }, h('strong', {}, l.name), h('span', { class: 'app-vsub' }, l.path))),
+      h('div', { class: 'app-folderlist', role: 'list', 'aria-label': 'Folders' }, rows.length ? rows : h('div', { class: 'app-fempty' }, 'No folders in here.')),
+      l.cut ? h('div', { class: 'app-fempty' }, 'Only the first 2000 folders are shown.') : null,
+      h('div', { class: 'app-fixrow' }, typed, open));
+    add.textContent = 'Add this folder';
+    add.setAttribute('aria-label', `Add this folder: ${l.name}`);
+  };
+  const browse = async (path) => {
+    folders.error = null;
+    try { folders.list = await rpc.call('fs.dirs', path ? { path } : {}); folders.at = folders.list.path; } catch (e) { if (e.link) { toast('Reconnecting. Try again in a moment.'); return; } folders.error = e.type === 'bad_path' ? `That folder can't be opened: ${e.message}` : "The folders couldn't be read."; }
+    draw();
+  };
+  const add = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { if (folders.list) addFolder(folders.list.path); } }, 'Add this folder');
+  sheet('add-project', 'Add a project', body, [h('button', { class: 'ui-btn', type: 'button', onclick: () => $('#add-project').close() }, 'Cancel'), add]);
+  draw();
+  browse(folders.at);
+}
+async function addFolder(path) {
+  let r;
+  try { r = await rpc.call('projects.add', { path }); } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+    toast(e.type === 'bad_path' ? "That folder can't be added. It must be in your home folder." : "That folder couldn't be added.");
+    return;
+  }
+  const d = $('#add-project');
+  if (d) d.close();
+  await loadProjects();
+  if (r.initialised) { toast(`${r.name} added`); setProject(r.path); renderNav(); show('chat'); return; }
+  setUpSheet(r.path, r.name);
+}
+// A folder Prism has not set up: set it up, then plan it or open its chat.
+function setUpSheet(path, name) {
+  const body = h('div', { class: 'app-sheet-list' });
+  const foot = h('div', { class: 'app-actions' });
+  const ready = () => {
+    body.replaceChildren(h('p', {}, `"${name}" is ready.`), h('p', { class: 'ui-secondary' }, 'Plan what to change with Prism first, or talk to Claude about it.'));
+    foot.replaceChildren(
+      h('button', { class: 'ui-btn', type: 'button', onclick: () => { d.close(); setProject(path); show('chat'); } }, 'Open chat'),
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { d.close(); setProject(path); plan.wantMode = 'feature'; show('plan'); } }, 'Plan it with me for this project'));
+  };
+  body.append(h('p', {}, `Prism will keep its notes and settings in a hidden folder called .prism inside "${name}". Nothing else in the folder is changed.`));
+  foot.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Not now'),
+    h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: async (e) => {
+      e.target.disabled = true;
+      try { await rpc.call('init', { path }); } catch (er) { e.target.disabled = false; toast(er.link ? 'Reconnecting. Try again in a moment.' : "We couldn't set up this folder. Check that you're allowed to write to it."); return; }
+      toast('This folder is ready');
+      await loadProjects();
+      ready();
+    } }, 'Set up this folder'));
+  const d = sheet('setup-sheet', "This folder isn't set up yet", body, foot);
+}
+// Take a project off the list; its folder stays as it is.
+async function removeProject(p) {
+  if (!(await confirmIt(`Remove ${p.name} from the list?`, 'The folder and its files stay on this computer. You can add it again any time.', 'Remove'))) return;
+  try { await rpc.call('projects.remove', { path: p.path }); } catch (e) { toast(e.link ? 'Reconnecting. Try again in a moment.' : "It couldn't be removed."); return; }
+  toast('Removed from the list');
+  app.summaries.delete(p.path);
+  if (app.project === p.path) setProject('');
+  await loadProjects();
+  renderHome();
+}
+function projectSheet(s) {
+  menuSheet('project-menu', s.name, [
+    s.state === 'unknown' && (s.detail || '').includes('not set up') ? ['Set up this folder', true, '', () => setUpSheet(s.path, s.name)] : null,
+    ['Plan it with me', s.state !== 'missing', '', () => { setProject(s.path); plan.wantMode = 'new'; show('plan'); }],
+    ['Remove from the list', true, '', () => removeProject(s), true],
+  ]);
+}
+
 // ------------------------------------------------------------------ start
 buildTabs();
-soon('plan', 'Plan it with me');
 $('#nav-open').addEventListener('click', () => navShow($('#nav').hidden));
 $('#chat-more').addEventListener('click', chatActions);
 $('#crumbs').addEventListener('click', () => navShow(true));
@@ -2420,6 +3380,7 @@ rpc.onUp(async () => {
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
   if (app.tab === 'settings') loadSettings();
+  if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
 });
 rpc.onDown(() => { status(); watched.clear(); });
 setInterval(() => { if (rpc.up && app.tab === 'home' && !document.hidden) loadProjects(); }, 10000);

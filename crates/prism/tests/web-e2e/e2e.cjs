@@ -13,7 +13,7 @@ let server = null;
 
 function start(port) {
   return new Promise((resolve, reject) => {
-    const p = spawn(BIN, ['web', '--listen', `127.0.0.1:${port}`, '--root', ROOT], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const p = spawn(BIN, ['web', '--listen', `127.0.0.1:${port}`, '--root', ROOT], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME: process.env.WEB_HOME } });
     let out = '';
     const timer = setTimeout(() => reject(new Error('prism web did not start: ' + out)), 15000);
     p.stdout.on('data', (d) => {
@@ -709,6 +709,148 @@ let page;
     fs.unlinkSync(`${D}/ctx`);
     fs.unlinkSync(`${D}/size`);
 
+    {
+    // Plan it with me, in `build`: the interviewer asks, the person answers by number with the
+    // suggestions, the plan ends in cards, a card is split, the build runs, a done card is archived.
+    const PLAN_Q = 'Stage: areas\\nQ1. Do you want tags?\\nQ2. Do you want search?';
+    const PLAN_DRAFT = 'Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)\\n[3] Clicking a tag filters the notes. (assumed)';
+    const PLAN_DONE = '[ans A1] -> 1\\n[ans A2] -> 2\\n[ans A3] -> 3\\nStage: read-back\\nStage: area-check\\nStage: assumptions\\nDONE\\nReason: every area is covered\\n```json\\n[{\\"id\\":\\"T01\\",\\"title\\":\\"Tags\\",\\"acceptance\\":\\"type #a, see tag a\\",\\"spec\\":\\"tags in the note text\\",\\"lines\\":[1],\\"est_lines\\":40},{\\"id\\":\\"T02\\",\\"title\\":\\"Filter\\",\\"acceptance\\":\\"click a tag\\",\\"spec\\":\\"the filter\\",\\"lines\\":[3],\\"est_lines\\":450}]\\n```';
+    const PLAN_PIECES = 'Two pieces.\\n```json\\n[{\\"id\\":\\"X1\\",\\"title\\":\\"Filter list\\",\\"acceptance\\":\\"a\\",\\"lines\\":[3],\\"est_lines\\":200},{\\"id\\":\\"X2\\",\\"title\\":\\"Filter click\\",\\"acceptance\\":\\"b\\",\\"lines\\":[3],\\"est_lines\\":200}]\\n```';
+    const reply = (text) => { const k = nextShot(); fs.writeFileSync(`${D}/reply.${k}`, text); return k; };
+    await page.goto(url);
+    await openProject('build');
+    await page.locator('.ui-bottombar').getByRole('button', { name: 'Plan' }).click();
+    const go = page.getByRole('button', { name: 'Start planning' });
+    await go.waitFor();
+    check(await page.getByRole('button', { name: 'Plan mode: New app' }).getAttribute('aria-pressed') === 'true', 'New app is the default mode');
+    await page.getByRole('button', { name: 'Plan depth: Quick' }).click();
+    // The interviewer: real model names, saved for the project.
+    await page.getByRole('button', { name: /^Interviewer model and effort: Same as chat/ }).click();
+    const iv = page.locator('#interviewer-sheet');
+    await iv.getByRole('menuitemradio', { name: /Same as chat/ }).first().waitFor();
+    check(await iv.getByRole('menuitemradio', { name: 'Opus 5.5' }).isVisible(), 'the interviewer picker names real models');
+    await shot(page, 'plan-interviewer');
+    await iv.getByRole('menuitemradio', { name: 'Opus 5.5' }).click();
+    await iv.getByRole('menuitemradio', { name: 'Opus 5.5', checked: true }).waitFor();
+    await iv.getByRole('button', { name: 'Done' }).click();
+    await page.getByRole('button', { name: /^Interviewer model and effort: Opus 5\.5/ }).waitFor();
+    await page.getByRole('textbox', { name: 'What do you want to build' }).fill('a notes app');
+    await shot(page, 'plan-start');
+    let k = reply(PLAN_Q);
+    await page.getByRole('textbox', { name: 'What do you want to build' }).press('Enter');
+    await page.getByText('Q1. Do you want tags?').waitFor({ timeout: 20000 });
+    check(fs.readFileSync(`${D}/prompt.${k}`, 'utf8').includes('a notes app'), 'the idea went to the interviewer');
+    const ans = page.getByRole('textbox', { name: 'Your answer' });
+    await ans.waitFor();
+    await shot(page, 'plan-questions');
+    // Type-ahead: the next open number on an empty line, then Confirm / Agent's call / Manual.
+    await ans.focus();
+    const ta = page.locator('#plan-ta');
+    await ta.getByRole('option', { name: 'Suggestion 1.' }).waitFor();
+    await ans.press('Tab');
+    await ta.getByRole('option', { name: 'Suggestion Confirm' }).waitFor();
+    await page.locator('.app-answering', { hasText: 'Answering question 1' }).waitFor();
+    await shot(page, 'plan-typeahead');
+    await ans.press('Tab');
+    check(await ans.inputValue() === '1. Confirm\n2. ', `a suggestion takes the reply and starts the next number (${JSON.stringify(await ans.inputValue())})`);
+    await ans.pressSequentially('yes, search too');
+    k = reply(PLAN_DRAFT);
+    await ans.press('Enter');
+    // Four seconds to take it back.
+    await page.getByText(/^Sending in \d s$/).waitFor();
+    await shot(page, 'plan-undo');
+    await page.getByRole('button', { name: 'Undo' }).click();
+    check(await ans.inputValue() === '1. Confirm\n2. yes, search too', 'Undo puts the answer back');
+    await ans.press('Enter');
+    await page.getByText('A tag is written #word.').waitFor({ timeout: 20000 });
+    check(fs.readFileSync(`${D}/prompt.${k}`, 'utf8').includes('Q1: ok\nQ2: yes, search too'), 'the answers went by number');
+    check(await page.locator('.app-planline', { hasText: 'Tags list in the sidebar' }).getByText('assumed').isVisible(), 'an assumed line is marked');
+    await shot(page, 'plan-draft');
+    await page.getByRole('button', { name: 'Confirm line 1' }).click();
+    await page.locator('#pline-1').getByText('✓ confirmed').waitFor();
+    await page.getByRole('button', { name: 'Confirm all open lines' }).click();
+    await page.getByText(/3 answers ready to send/).waitFor();
+    await shot(page, 'plan-confirmed');
+    reply(PLAN_DONE);
+    await ans.press('Enter');
+    await page.getByText('Plan done', { exact: true }).waitFor({ timeout: 20000 });
+    const cardsArea = page.locator('#plan-scroll');
+    await cardsArea.getByRole('button', { name: 'Card T01 Tags' }).waitFor();
+    check(await cardsArea.locator('.app-cardrow').count() === 2, 'two cards from the plan');
+    await shot(page, 'plan-done-cards');
+    await cardsArea.getByRole('button', { name: 'Card T01 Tags' }).click();
+    await cardsArea.getByText('type #a, see tag a').waitFor();
+    await shot(page, 'plan-card-open');
+    // Split the big card, from its sheet; the plan changes only once the pieces are agreed.
+    reply(PLAN_PIECES);
+    await cardsArea.getByRole('button', { name: 'Card actions T02' }).click();
+    const cm = page.locator('#card-menu');
+    await cm.getByRole('menuitem', { name: 'Split' }).waitFor();
+    check(await cm.getByRole('menuitem', { name: 'Edit' }).isEnabled(), 'a card that has not started can be edited');
+    await shot(page, 'plan-card-sheet');
+    await cm.getByRole('menuitem', { name: 'Split' }).click();
+    const ps = page.locator('#propose-sheet');
+    await ps.getByText('Piece: Filter list').waitFor({ timeout: 20000 });
+    await shot(page, 'plan-split');
+    await ps.getByRole('button', { name: 'Split into these pieces' }).click();
+    await cardsArea.getByRole('button', { name: /^Card T0\d Filter click$/ }).waitFor();
+    check(await cardsArea.locator('.app-cardrow').count() === 3, 'the big card is two pieces now');
+    // The build: every card's run makes the file the check wants.
+    const k0 = nextShot();
+    // The first card (Set up the tests) writes the project's check, which counts one test.
+    fs.writeFileSync(`${D}/hook.${k0}`, `touch built; printf '%s\\n' 'test -f built || exit 1' '[ -n "$PRISM_TESTS" ] && echo "{\\"ran\\": 1, \\"skipped\\": 0}" > "$PRISM_TESTS"' 'exit 0' > prism-check.sh`);
+    for (let i = 0; i < 40; i++) fs.writeFileSync(`${D}/reply.${k0 + i}`, 'SIGNAL: done made it');
+    await page.getByRole('button', { name: 'Build', exact: true }).click();
+    await page.locator('.app-buildbar').getByText(/Building: \d of \d cards done|The build is/).first().waitFor({ timeout: 20000 });
+    await shot(page, 'plan-building');
+    await page.locator('.app-plannotice').waitFor({ timeout: 90000 });
+    const notice = await page.locator('.app-plannotice').innerText();
+    console.log('build ended:', notice);
+    check(notice.includes('every card is done'), 'the build finished card by card');
+    await shot(page, 'plan-built');
+    await cardsArea.getByRole('button', { name: 'Card actions T01' }).click();
+    await cm.getByRole('menuitem', { name: 'Archive' }).click();
+    await cardsArea.getByRole('button', { name: 'Card T01 Tags' }).waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Show archived' }).waitFor();
+    await shot(page, 'plan-archived');
+    // Leave and come back: the plan is in Earlier plans and resumes.
+    await page.getByRole('button', { name: 'Save and leave' }).click();
+    await page.getByRole('button', { name: /^Resume a notes app/ }).click();
+    await page.getByText('Plan done', { exact: true }).waitFor();
+
+    // Add a project: a folder in the home folder, set up, planned, and in the menu's tree.
+    await openMenu();
+    await menu.locator('.app-navtop', { hasText: 'Add a project' }).click();
+    const ap = page.locator('#add-project');
+    await ap.getByRole('button', { name: 'Folder shop' }).waitFor();
+    check(await ap.getByRole('button', { name: /^Folder \./ }).count() === 0, 'hidden folders are not listed');
+    await shot(page, 'add-project-home');
+    await ap.getByRole('button', { name: 'Folder shop' }).click();
+    await ap.getByRole('button', { name: 'Add this folder: shop' }).waitFor();
+    await ap.getByRole('button', { name: 'Add this folder: shop' }).click();
+    const su = page.locator('#setup-sheet');
+    await su.getByText("This folder isn't set up yet").waitFor();
+    await shot(page, 'add-project-setup');
+    await su.getByRole('button', { name: 'Set up this folder' }).click();
+    await su.getByRole('button', { name: 'Plan it with me for this project' }).waitFor();
+    check(fs.existsSync(path.join(process.env.WEB_HOME, 'shop', '.prism')), 'the folder is set up');
+    await su.getByRole('button', { name: 'Plan it with me for this project' }).click();
+    await page.getByRole('button', { name: 'Plan mode: Add a feature' }).waitFor();
+    check(await page.getByRole('button', { name: 'Plan mode: Add a feature' }).getAttribute('aria-pressed') === 'true', 'a new project is planned as a feature');
+    check((await crumbs.innerText()).includes('shop'), 'the new project is open');
+    await shot(page, 'add-project-plan');
+    await openMenu();
+    await menu.locator('.app-navproject', { hasText: /^shop$/ }).waitFor();
+    await shot(page, 'add-project-tree');
+    await menu.locator('.app-navtop', { hasText: 'Home' }).click();
+    await page.getByRole('button', { name: 'Project actions shop' }).click();
+    await page.locator('#project-menu').getByRole('menuitem', { name: 'Remove from the list' }).click();
+    await page.locator('#confirm').getByRole('button', { name: 'Remove' }).click();
+    await page.getByRole('button', { name: /^Open project shop/ }).waitFor({ state: 'detached' });
+    check(fs.existsSync(path.join(process.env.WEB_HOME, 'shop', '.prism')), 'removing keeps the folder');
+    await shot(page, 'project-removed');
+
+    }
     // Desktop width: the tabs move to the top bar.
     const wide = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
     const dp = await wide.newPage();
