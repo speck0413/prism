@@ -2713,11 +2713,12 @@ function sizesSection() {
 // what it may spend a day on models the picker leaves out. Your own settings, for every project.
 function modelsSection() {
   const c = settings.choices || {};
-  const models = (c.models || []).filter((m) => m.value !== 'auto');
+  const rowsOf = (c.models || []).filter((m) => m.value !== 'auto');
   const hidden = c.hidden || [];
-  const set = (key, value, ok) => change(() => rpc.call('settings.set', { path: settings.path, key, value }), ok, "That setting couldn't be saved.", 'models');
-  const named = (v) => { const m = models.find((x) => x.value === v); return m ? pickWords(m) : v; };
-  const rows = models.map((m) => {
+  // The picker reads the lists again when it opens next (every project's: these are your own settings).
+  const set = (key, value, ok) => change(async () => { const r = await rpc.call('settings.set', { path: settings.path, key, value }); models.path = null; models.byPath.clear(); return r; }, ok, "That setting couldn't be saved.", 'models');
+  const named = (v) => { const m = rowsOf.find((x) => x.value === v); return m ? pickWords(m) : v; };
+  const rows = rowsOf.map((m) => {
     const on = m.pick !== false;
     const where = m.auto != null ? `Auto step ${m.auto + 1}` : 'Auto does not use it';
     return h('div', { class: 'app-item', 'data-model-row': m.value },

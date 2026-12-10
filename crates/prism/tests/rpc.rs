@@ -1531,6 +1531,53 @@ fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
 }
 
 #[test]
+fn a_hidden_model_leaves_the_picker_and_comes_back_in_your_own_settings() {
+    let t = T::new();
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "cost": {"input": 1.0}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "cost": {"input": 3.0}}}}}"#,
+    )
+    .unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let pick = |r: &mut Rpc| {
+        let c = r.call("chat.choices", json!({"path": p}));
+        let m = c["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["value"] == "sonnet")
+            .cloned()
+            .unwrap_or_else(|| panic!("{c}"));
+        (m["pick"].as_bool().unwrap(), m["auto"].clone(), c)
+    };
+    assert!(pick(&mut r).0);
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "route.hidden", "value": ["sonnet"]}),
+    );
+    let (on, auto, c) = pick(&mut r);
+    assert!(!on, "{c}");
+    assert_eq!(auto, json!(1), "Auto keeps it: {c}");
+    assert_eq!(c["hidden"], json!(["sonnet"]));
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "route.hidden", "value": []}),
+    );
+    assert!(pick(&mut r).0);
+    let user = std::fs::read_to_string(t.p("state/prefs/prism.toml")).unwrap();
+    assert!(user.contains("hidden = []"), "{user}");
+    let proj = std::fs::read_to_string(t.proj().join(".prism/prism.toml")).unwrap();
+    assert!(
+        !proj.contains("\"sonnet\"]"),
+        "the project file is not touched"
+    );
+    r.close();
+}
+
+#[test]
 fn a_model_that_cannot_be_reached_asks_before_anything_is_sent() {
     let t = T::new();
     let mut r = Rpc::open(&t);

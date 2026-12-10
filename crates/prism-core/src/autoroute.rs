@@ -615,9 +615,13 @@ fn offer(
     spent: f64,
 ) -> Offer {
     let msg = |key: &str, vars: &[(&str, &str)]| crate::templates::message(ws, key, vars);
+    // The card says "about $x": a tiny amount reads as its smallest step, never "$<0.0001".
     let money = |v: Option<f64>| {
-        v.map(|c| crate::text::usd(c).replace('$', ""))
-            .unwrap_or_default()
+        v.map(|c| {
+            let c = if c > 0.0 { c.max(0.0001) } else { c };
+            crate::text::usd(c).replace(['$', '<'], "")
+        })
+        .unwrap_or_default()
     };
     let ratio = match (to_d.prices_at(0), from_d.prices_at(0)) {
         (Some((a, _)), Some((b, _))) if b > 0.0 => {
@@ -900,7 +904,7 @@ pub fn spent_above_pick_today() -> f64 {
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .filter(|v| v["day"].as_u64() == Some(day))
         .filter_map(|v| v["usd"].as_f64())
-        .sum()
+        .fold(0.0, |a, b| a + b)
 }
 
 #[cfg(test)]
@@ -1138,6 +1142,15 @@ mod tests {
         assert_eq!(o.switch, "Switch");
         assert_eq!(o.keep, "Keep Sonnet 5.5");
         assert_eq!(o.keys, "S = switch | K = keep Sonnet 5.5");
+        // A tiny amount reads as its smallest step (a short real chat on Haiku).
+        let haiku = priced("claude-haiku-5-5", "Haiku 5.5", 0.1, 0.01);
+        let short = facts("haiku", 4_000, Some(60));
+        let q = quote(&c, &short, &haiku, &sonnet, true);
+        let o = offer(
+            None, &c, "sonnet", &haiku, &sonnet, &short, q, false, "mid", 0.0,
+        );
+        assert!(o.text.ends_with("(now $0.0001)."), "{}", o.text);
+        assert!(!o.text.contains("$<"), "{}", o.text);
         let cold = facts("sonnet", 30_000, Some(9000));
         let q = quote(&c, &cold, &sonnet, &opus, true);
         let o = offer(

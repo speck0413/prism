@@ -931,7 +931,11 @@ let page;
     await log.getByText('echo again').waitFor();
     await shot(page, 'chat-dark');
 
-    // ---- Auto routing: the router sizes each message; another model asks first.
+    // ---- Auto routing: the router rates each message's traits; another model asks first.
+    // One step up is enough for a card mid-chat (the default waits for two).
+    const stuckToml = path.join(ROOT, 'stuck/.prism/prism.toml');
+    fs.writeFileSync(stuckToml, fs.readFileSync(stuckToml, 'utf8').replace(/\njump = 2/, '\njump = 1'));
+    check(/\njump = 1/.test(fs.readFileSync(stuckToml, 'utf8')), 'one step is enough in this project');
     await openProject('stuck');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
     await page.getByText('Ask Claude about stuck').waitFor();
@@ -953,7 +957,7 @@ let page;
     const auAsk = log.locator('.app-ask').last();
     await auAsk.waitFor({ timeout: 20000 });
     const auAskText = await auAsk.locator('.app-ask-text').innerText();
-    check(auAskText === 'Switch to Sonnet 5.5 for this? The conversation reloads: about $0.11.', `the card asks with the cost (${auAskText})`);
+    check(/^It appears needs have changed and Sonnet 5\.5 is the ideal model\. Loading this conversation costs about \$[\d.]+ extra now \(the cache is warm on Haiku 5\.5\); later turns about \d+x\. Each later turn reads it for about \$[\d.]+ \(now \$[\d.]+\)\.$/.test(auAskText), `the card asks with both costs and the cache state (${auAskText})`);
     check(await auAsk.getByRole('button', { name: 'Switch', exact: true }).isVisible() && await auAsk.getByRole('button', { name: 'Keep Haiku 5.5' }).isVisible(), 'Switch or Keep Haiku 5.5');
     check(Number(fs.readFileSync(`${D}/starts`, 'utf8')) === auStartsAuto, 'nothing is sent before the answer');
     const auAskBox = await auAsk.boundingBox();
@@ -969,18 +973,15 @@ let page;
     check(await auLastTag() === 'Sonnet 5.5', 'the reply is tagged with the medium model');
     check(await auAsk.locator('button[aria-pressed=true]', { hasText: 'Switch' }).count() === 1 && await auAsk.getByRole('button', { name: /Keep/ }).count() === 0, 'the card keeps the answer');
     await shot(page, 'auto-switched');
-    // Small auAgain: asked auAgain; Keep stays on Sonnet.
+    // Small mid-chat: a step down waits for a free point; no card, no restart.
     fs.writeFileSync(`${D}/size`, 'SMALL');
     await box.fill('thanks');
     await box.press('Enter');
-    const auAsk2 = log.locator('.app-ask').nth(1);
-    await auAsk2.waitFor({ timeout: 20000 });
-    check((await auAsk2.innerText()).includes('Switch to Haiku 5.5'), 'going down asks too');
-    await auAsk2.getByRole('button', { name: 'Keep Sonnet 5.5' }).click();
     await log.getByText('echo thanks').waitFor({ timeout: 20000 });
     await page.getByText('Ready', { exact: true }).waitFor();
-    check(Number(fs.readFileSync(`${D}/starts`, 'utf8')) === auStartsAuto + 1, 'Keep: no restart');
-    check(await auLastTag() === 'Sonnet 5.5', 'the kept reply is tagged with the model it stayed on');
+    check(await log.locator('.app-ask').count() === 1, 'going down mid-chat does not ask');
+    check(Number(fs.readFileSync(`${D}/starts`, 'utf8')) === auStartsAuto + 1, 'no restart');
+    check(await auLastTag() === 'Sonnet 5.5', 'the reply is tagged with the model it stayed on');
     await shot(page, 'auto-kept');
 
     // Under an answer: one compact row, Copy then the model and the cost, close to the text.
