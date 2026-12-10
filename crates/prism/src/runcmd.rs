@@ -118,7 +118,10 @@ pub fn run(a: Args) -> Result<()> {
                 println!("{}", say("esc_left", &[]));
                 return Ok(());
             }
-            Outcome::NeedsYou { why } | Outcome::NoTests { why } | Outcome::Install { why } => {
+            Outcome::NeedsYou { why }
+            | Outcome::NoTests { why }
+            | Outcome::Install { why }
+            | Outcome::GatesChanged { why } => {
                 println!("needs you: {why}");
                 std::process::exit(2);
             }

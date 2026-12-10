@@ -204,7 +204,6 @@ environment: `PRISM_CATALOGUE_URL` (catalogue URL or `file://` path), `PRISM_CLA
     prism rpc                                                    JSON-RPC on stdin/stdout (what `remote` runs on the host)
     prism web start|stop|restart|status [--root DIR]             the phone and browser app (see "Web app")
     prism web --listen ADDR:PORT [--root DIR] [--any]              the same, the old way (no pairing)
-    prism serve start|stop|restart|status                          remote control, hosted like the web app
     prism remember FACT                         append "- FACT" to .prism/memory.md (never automatic)
     prism memory [--numbered]                   print memory.md      prism forget N   remove line N
     prism ctx list                              print the manifest (one "- name: description" line per item)

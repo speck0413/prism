@@ -6,7 +6,8 @@ step, and a council that runs retrospectives on token efficiency.
 
 Lineage: a fresh, small rewrite of the parts of PRISM (`../prism-starter`) that proved their value
 (owned Claude call, state machine, per-dispatch accounting, agents as markdown). PRISM's planner,
-import, packs, scaffolds and Tauri app are **not** carried over.
+import, packs, scaffolds and Tauri app are **not** carried over ("Plan it with me" is a new, small
+interview in core; see "Plan it with me and Build").
 
 ## Principles
 1. **Minimal by default.** Pi's system prompt and four tools (Read, Edit, Write, Bash). Nothing else
@@ -747,19 +748,25 @@ cost), **Runs** (live dispatch table, totals by model),
   and reconnects by itself (0.5 s doubling to 8 s), attaching again from the last `seq`.
   End-to-end: `crates/prism/tests/web-e2e/run.sh` (Playwright at iPhone size, fake claude).
 - Remote access (`prism-core/src/access/`, feature `tls`; hosting threads in
-  `crates/prism/src/hosting.rs`): the web app and remote control (`prism serve`) are this
-  computer's own, so their settings are only in the user file, `[remote]`: `web` (on/off),
-  `web_recipe` (`ip`, `hostname` or `tailscale`, default `tailscale`), `web_address`,
-  `web_hostname`, `web_port` (6080), `control`, `control_port` (7443). A project file cannot set
+  `crates/prism/src/hosting.rs`). Owner decision 2026-12-10: Prism has no transport of its own.
+  Remote control is `prism remote` over the system `ssh` (see "Remote development"; over a tailnet,
+  plain ssh or Tailscale SSH to the machine's tailnet name), and the web app is reached over
+  Tailscale (`tailscale serve` gives it HTTPS) or by IP/hostname on a trusted network. Prism's own
+  TLS transport (`prism serve`, `tls://` addresses, `prism remote pair`, the `control` and
+  `control_port` settings, `serve-host.lock`) is **dropped** from the spec; its code is still in the
+  tree until it is removed (listed in `docs/REMOTE.md`, "Dropped: Prism's own TLS transport"), and
+  nothing below describes it. The web app is this computer's own, so its settings are only in the
+  user file, `[remote]`: `web` (on/off), `web_recipe` (`ip`, `hostname` or `tailscale`, default
+  `tailscale`), `web_address`, `web_hostname`, `web_port` (6080). A project file cannot set
   them (`userprefs` drops the whole table with a warning). Any Prism hosts them: the terminal app
   and `prism web start` in-process, the desktop app through a child `prism web start --owner`
   (ends when the window does). Who hosts is an OS file lock in the state folder
-  (`web-host.lock`, `serve-host.lock`) with a JSON record beside it (pid, port, recipe, started);
+  (`web-host.lock`) with a JSON record beside it (pid, port, recipe, started);
   a second Prism sees "Running in another Prism (pid N)". Stop asks the holder through a request
   file it polls every half second, and leaves a paused mark so the hourly tick (every Prism that
   can host runs one) does not start it again until Start; a port taken by another program is
-  named ("Port 6080 is used by another program"). CLI: `prism web start|stop|restart|status`,
-  `prism serve start|stop|restart|status`; rpc `remote.get|set|start|stop|restart|run|code|forget`.
+  named ("Port 6080 is used by another program"). CLI: `prism web start|stop|restart|status`;
+  rpc `remote.get|set|start|stop|restart|run|code|forget`.
   Recipes (`access/recipe.rs`): **By IP** listens on one of this computer's addresses;
   **By hostname** does too and its Origin check also accepts the computer's names; **Over
   Tailscale** listens on `127.0.0.1:PORT` and publishes it with `tailscale serve --bg
@@ -997,8 +1004,30 @@ clear and the pass rate difference to need more runs. The blind rule applies: th
 told which checks exist.
 
 ## Out of scope (fork or later)
-Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets, planning
-from a brief, project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`).
+Other backends (the `Backend` trait leaves room; `jsonl-adapter` is reserved), worktrees and parallel tickets,
+project import, packs, pricing tables (cost comes from Claude's `total_cost_usd`), and Prism's own TLS
+transport for remote control (dropped 2026-12-10, see "Remote access"; ssh and Tailscale cover it).
+Planning is in core: see "Plan it with me and Build".
+
+## Plan it with me and Build (core)
+Owner decision 2026-12-10: both stay in core. They are the way from an idea to checked code for
+work bigger than one run; a single change still goes through `prism run`.
+- **Plan it with me** (`prism plan "<one line>" [--mode new|feature|bug] [--quick|--thorough]`, `--resume`,
+  `--list`; the Plan tab of every front end; `plan.rs`): an interview that turns one line into a
+  numbered spec and a ticket list. The words are templates (`plan-interviewer`, `plan-feature`,
+  `plan-bugfix`, `plan-format`, `plan-card-*`); the agent signals with a small format (`Stage:`,
+  `## Area n of m`, `[N] text` lines with `(assumed)`, then `DONE`, `Reason:` and a JSON ticket
+  list) and nothing else is read from its prose. The interviewer runs in Ask mode (it may read the
+  open project for `feature` and `bug`, never change it). The plan is saved after every message in
+  `.prism/plans/<id>/plan.json`, with `plan/spec.md` and `plan/tickets.json` for the person.
+- **Build** (`prism build [PLAN]`, the Build button; `build.rs`, `cards.rs`): the cards run
+  one at a time in list order, each as an ordinary `prism run` (its own route and check), on a
+  branch `prism/plan-...` from the project's HEAD; each green card is one commit. A tests card
+  (T00) sets up the check first, a final card checks every acceptance line, a change over
+  `[build] split_over` lines is split, comments are read between cards, and a red card turns its
+  dependents red while the others go on. The state of every card is in the plan file, so a stopped
+  build or a closed Prism carries on from the first card that is not green. Gate files are held to
+  the build's snapshot across cards (see Trust boundary).
 
 ## Extensions (embedded JavaScript)
 Goal: like pi's TypeScript extensions, an agent can extend the prism by dropping a file in the
@@ -1247,9 +1276,17 @@ The agent runs with Edit, Write and Bash in the workspace, so it could rewrite t
 and permit it. Those files are: `prism.toml` (checks, allow list, permission mode),
 `agents/`, `prompts/`, `extensions/` and `mcp.json`. What holds, whatever the agent tries:
 1. **Snapshot per run.** `Setup::load` hashes the gate files when a run (or any command) starts.
-   Before every dispatch, every precheck and check, `prism run` compares them with the snapshot. A change blocks the run with
-   "gate files changed during the run: <files>"; nothing that the agent changed is ever used as a
-   verdict. This holds when the agent writes through Bash.
+   `run::run` compares them with the snapshot before every dispatch, after every agent call (so
+   before any precheck or check) and once more before it returns any outcome, so a green check
+   is never accepted on changed files. A change ends the run with `Outcome::GatesChanged`: "Gate
+   files changed during the run: <files>" and how to go on (look at the change; run again, or
+   `prism run --continue`, to approve the files as they are, else put them back). The words come
+   from the built-in `gate_files_changed` message, not the workspace's copy. Prism's own write of
+   `[check] cmd` (the tests card) takes a new snapshot. A build keeps one snapshot across its cards:
+   a card whose files changed turns red with the same words and the build stops; Retry, or building
+   again, approves them. This holds when the agent writes through Bash. Tests:
+   `tests/run.rs` (`a_gate_file_the_agent_changed_...`) and `tests/plan.rs`
+   (`a_build_stops_when_a_card_changes_a_gate_file`).
 2. **No Edit or Write on `.prism/`.** Every call passes `--disallowedTools Edit(.prism/**)
    Write(.prism/**)`, so the built-in edit tools cannot touch the folder at all . Bash is not blocked (it is how the agent builds and tests); item 1
    covers it.

@@ -556,6 +556,7 @@ let page;
     const sharedRows = sidePanel.getByRole('button', { name: /^Shared: \.prism\/uploads\/.*\.png$/ });
     await sharedRows.first().waitFor();
     check(await sharedRows.count() === 2, 'the files shared in this chat are listed');
+    check(await sharedRows.first().locator('.app-fileicon').getAttribute('data-icon') === 'image', 'a shared picture shows a picture icon, not a folder');
     const ctxText = await sidePanel.locator('[data-group=context]').innerText();
     check(/Model[\s\S]*Context[\s\S]*Cost[\s\S]*Topic[\s\S]*References/.test(ctxText), `the context names model, context, cost, topic and references (${ctxText.slice(0, 200)})`);
     await shot(page, 'side-panel');

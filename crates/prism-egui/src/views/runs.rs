@@ -437,7 +437,10 @@ impl App {
                     ),
                     Outcome::NeedsYou { why }
                     | Outcome::NoTests { why }
-                    | Outcome::Install { why } => (false, format!("Needs you: {why} Cost {cost}.")),
+                    | Outcome::Install { why }
+                    | Outcome::GatesChanged { why } => {
+                        (false, format!("Needs you: {why} Cost {cost}."))
+                    }
                     Outcome::Choose(_) => (
                         false,
                         format!("Needs you: pick the next step above. Cost {cost}."),

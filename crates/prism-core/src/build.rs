@@ -67,6 +67,9 @@ pub enum Verdict {
     Red(String),
     /// Red, with Prism's plain line and, behind it, the agent's or the check's own words.
     RedBecause { why: String, detail: String },
+    /// A gate file changed since the build started (or since the last card): the card turns red
+    /// with why, and the build stops; Retry (or building again) approves the files as they are.
+    GatesChanged(String),
 }
 
 /// A commit of a green card.
@@ -321,6 +324,11 @@ fn build_cards(
             Ok(Verdict::RedBecause { why, detail }) => {
                 finish_red(ws, plan_id, r, &id, &why, &detail)?
             }
+            // Changed gate files stop every card, not just this one: nothing more runs on them.
+            Ok(Verdict::GatesChanged(why)) => {
+                finish_red(ws, plan_id, r, &id, &why, "")?;
+                return Ok(End::NeedsYou);
+            }
             Ok(Verdict::Green(evidence)) => {
                 let lines = r.changed_lines().unwrap_or(0);
                 let piece = Plan::load(ws, plan_id).is_some_and(|p| p.card(&id).piece);
@@ -518,6 +526,7 @@ fn ask_how_tests_run(tests: crate::run::Tests, red: Verdict) -> Verdict {
     }
     let detail = match red {
         Verdict::Green(s) => return Verdict::Green(s),
+        Verdict::GatesChanged(s) => return Verdict::GatesChanged(s),
         Verdict::Red(s) => s,
         Verdict::RedBecause { why, detail } => format!("{why}\n{detail}").trim().to_string(),
     };
@@ -621,8 +630,12 @@ impl Runner for RealRunner {
 
     fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict> {
         use crate::run::{self, Choice, Opts, Outcome, Tests};
-        // The first card sets the check up, so what the project says now is read afresh.
+        // The first card sets the check up, so what the project says now is read afresh; the gate
+        // files are still judged against the build's snapshot, so a change one card (or anything
+        // between cards) made is not taken as approved by the next.
+        let gates = self.setup.gates.clone();
         self.setup = crate::setup::Setup::load(&self.ws)?;
+        self.setup.gates = gates;
         let tests = match card.id.as_str() {
             TESTS_ID => Tests::Setup,
             FINAL_ID => Tests::Final,
@@ -645,6 +658,11 @@ impl Runner for RealRunner {
         self.cost = 0.0;
         for _ in 0..4 {
             let out = run::run(&self.ws, &self.setup, &opts, &mut log)?;
+            // The run checked the gate files up to its end; what is there now (with Prism's own
+            // write of the check command) is the snapshot for the rest of the build.
+            if !matches!(out, Outcome::GatesChanged { .. }) {
+                self.setup.gates = crate::trust::Gates::take(&self.ws);
+            }
             // The run's own total so far (a size-up carries on from it).
             if let Some(s) = crate::runstate::RunState::load(&self.ws, 0, "run") {
                 self.cost = s.spent_usd;
@@ -670,6 +688,7 @@ impl Runner for RealRunner {
                     };
                     return Ok(Verdict::Green(format!("{what} (run cost ${spent:.2})")));
                 }
+                Outcome::GatesChanged { why } => return Ok(Verdict::GatesChanged(why)),
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
                 Outcome::NoTests { why } | Outcome::Install { why } => {
                     return Ok(ask_how_tests_run(tests, Verdict::Red(why)))

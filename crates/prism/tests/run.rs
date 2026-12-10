@@ -588,3 +588,43 @@ fn the_agent_is_told_how_the_request_is_checked_by_kind_and_override() {
     assert!(p.contains("\n\nquick fix") && !p.contains("/test:"), "{p}");
     assert!(p.contains("Check: run `test -f built` once"), "{p}");
 }
+
+/// The trust boundary: the agent can reach `.prism/` through Bash, so a gate file it changes
+/// stops the run before anything is checked; an unchanged one does not, and a new run (here
+/// `--continue`) approves the files as they are now.
+#[test]
+fn a_gate_file_the_agent_changed_stops_the_run_and_a_new_run_approves_it() {
+    let check = "touch checked && test -f built";
+    // Unchanged gate files: the run is judged by the check as usual.
+    let ok = Env::new(Some(check));
+    ok.write("CLAUDE.md", GOOD_RULES);
+    ok.hook(1, "touch built");
+    ok.ok(&["run", "build it"]);
+    assert!(ok.workspace().join("checked").exists());
+
+    let env = Env::new(Some(check));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(1, "touch built; echo 'Say done.' >> .prism/agents/run.md");
+    let out = env.with(&["run", "build it"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("Gate files changed during the run: .prism/agents/run.md"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("to approve the files"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        !env.workspace().join("checked").exists(),
+        "no check runs on changed gate files"
+    );
+    assert_eq!(env.calls(), 1, "no escalation either");
+    // The person looked and keeps the change: a new run takes it as approved.
+    let out = env.ok(&["run", "--continue", "carry on"]);
+    assert!(out.contains("done"), "{out}");
+    assert!(env.workspace().join("checked").exists());
+    assert_eq!(env.calls(), 2);
+}

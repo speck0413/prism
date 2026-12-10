@@ -481,9 +481,9 @@ pub fn run_ended(ws: &Workspace, request: &str, out: &Result<crate::run::Outcome
             say("push_run_done", &[("request", &request)]),
         ),
         Ok(O::Left) => return,
-        Ok(O::NeedsYou { why } | O::NoTests { why } | O::Install { why }) => {
-            (Kind::NeedsYou, why.clone())
-        }
+        Ok(
+            O::NeedsYou { why } | O::NoTests { why } | O::Install { why } | O::GatesChanged { why },
+        ) => (Kind::NeedsYou, why.clone()),
         Ok(O::Choose(_)) => (Kind::NeedsYou, say("push_run_choose", &[])),
         Err(e) => (
             Kind::Failed,

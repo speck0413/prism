@@ -318,6 +318,9 @@ pub enum Outcome {
     Choose(Box<Recommendation>),
     /// The check passed, or there was none, but no test ran: Prism cannot tell if it works.
     NoTests { why: String },
+    /// A gate file (`.prism/prism.toml`, agents, prompts, extensions, `mcp.json`) changed since
+    /// the run's snapshot: nothing was accepted. Why, in plain words; a new run approves them.
+    GatesChanged { why: String },
 }
 
 /// The check that judges the run, and that the agent did not write: `[checks] e2e` when the owner
@@ -416,17 +419,37 @@ pub fn run(
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let _lock = RunLock::take(ws)?;
-    let out = run_locked(ws, setup, opts, log);
+    let mut gates = setup.gates.clone();
+    let out = match run_locked(ws, setup, opts, &mut gates, log) {
+        // However the run ended, an outcome reached after a gate file changed is not used.
+        Ok(o) if !matches!(o, Outcome::GatesChanged { .. }) => {
+            Ok(refuse_changed_gates(ws, &gates).unwrap_or(o))
+        }
+        other => other,
+    };
     // The person's phone hears how it ended (Settings > Notifications).
     #[cfg(feature = "tls")]
     crate::push::run_ended(ws, &opts.request, &out);
     out
 }
 
+/// `Some` refusal when a gate file changed since `gates` was taken (see `trust::Gates`). The run
+/// state keeps no options: the person looks at the change, and a new run (or `--continue`)
+/// takes a new snapshot, which is how the files are approved again.
+fn refuse_changed_gates(ws: &Workspace, gates: &trust::Gates) -> Option<Outcome> {
+    let why = gates.verify(ws).err()?;
+    if let Some(mut s) = RunState::load(ws, 0, "run") {
+        s.needs_you = None;
+        s.save(ws);
+    }
+    Some(Outcome::GatesChanged { why })
+}
+
 fn run_locked(
     ws: &Workspace,
     setup: &Setup,
     opts: &Opts,
+    gates: &mut trust::Gates,
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let cfg = &setup.config;
@@ -579,6 +602,11 @@ fn run_locked(
                 ),
             });
         }
+        // Nothing is sent to an agent after a gate file changed (by the last call, its check, or
+        // anything else since the run's snapshot).
+        if let Some(refused) = refuse_changed_gates(ws, gates) {
+            return Ok(refused);
+        }
         let per_call = cfg.guard.max_budget_usd_per_call;
         let max_budget_usd = left.filter(|l| per_call <= 0.0 || *l < per_call);
         // A session continues only on the model it ran on.
@@ -668,6 +696,11 @@ fn run_locked(
             }
             return held(format!("the call failed: {e}"), "");
         }
+        // The agent may have rewritten what judges it (Bash can reach `.prism/`): no precheck,
+        // check or verdict runs on changed gate files.
+        if let Some(refused) = refuse_changed_gates(ws, gates) {
+            return Ok(refused);
+        }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
             let bad = changed(
@@ -695,7 +728,10 @@ fn run_locked(
         }
         let need = need_with_missing(opts.tests, missing.is_some());
         let now = if need == Tests::Setup {
-            use_check_script(ws)
+            let cmd = use_check_script(ws);
+            // Prism's own write of `[check] cmd` is not a change behind the person's back.
+            *gates = trust::Gates::take(ws);
+            cmd
         } else {
             gate.clone()
         };

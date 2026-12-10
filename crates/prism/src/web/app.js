@@ -42,6 +42,8 @@ const ICONS = {
   list: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   files: '<path d="M4 6h6l2 2h8v11H4z"/>',
+  file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+  image: '<rect x="4" y="5" width="16" height="14" rx="1.5"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
   more: '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
@@ -427,7 +429,7 @@ function sideOpen(kind, rel) {
 function sideFileRow(rel, label, kind, extra) {
   const cut = rel.lastIndexOf('/');
   return h('button', { class: 'app-frow app-sidefile', type: 'button', 'aria-label': `${label}: ${rel}`, onclick: () => sideOpen(kind, rel) },
-    extra && extra.mark ? h('span', { class: 'app-fmark ' + extra.mark[0], 'aria-hidden': 'true' }, extra.mark[1]) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+    extra && extra.mark ? h('span', { class: 'app-fmark ' + extra.mark[0], 'aria-hidden': 'true' }, extra.mark[1]) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true', 'data-icon': fileIcon(rel) }, icon(fileIcon(rel))),
     h('span', { class: 'app-sidename' }, h('span', { class: 'app-fname' }, rel.slice(cut + 1)), cut > 0 ? h('span', { class: 'app-sidedir' }, rel.slice(0, cut)) : null),
     extra && extra.counts ? h('span', { class: 'app-counts ui-num' }, h('span', { class: 'add' }, `+${extra.counts[0]}`), h('span', { class: 'del' }, `−${extra.counts[1]}`)) : null,
     extra && extra.note ? h('span', { class: 'app-sidenote' }, extra.note) : null);
@@ -747,12 +749,14 @@ function answer(text, partial) {
 }
 // A sent file in a message: a picture as its thumbnail, anything else as a chip with its name.
 const PICTURE = /\.(png|jpe?g|gif|webp)$/i;
+// A file's icon (a picture or a page; the folder icon is for folders and the Files tab).
+const fileIcon = (name) => (PICTURE.test(name) || /\.(svg|bmp|avif|heic)$/i.test(name) ? 'image' : 'file');
 function sentFile(path) {
   const name = path.split('/').pop();
   const pic = PICTURE.test(path);
   return h('span', { class: 'app-chip' + (pic ? ' pic' : ''), title: name },
     pic ? h('img', { class: 'app-thumb', alt: name, src: `/api/file?path=${encodeURIComponent(chat.path)}&file=${encodeURIComponent(path)}` })
-      : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+      : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(name))),
     pic ? null : h('span', { class: 'app-chipname' }, name));
 }
 // The person's answer to a question the session asked (Auto wants another model).
@@ -1182,7 +1186,7 @@ function attachChip(a, remove) {
   const image = a.file && a.file.type.startsWith('image/');
   if (image && !a.url) a.url = URL.createObjectURL(a.file);
   return h('span', { class: 'app-chip' + (image ? ' pic' : '') + (a.state === 'error' ? ' failed' : '') + (a.state === 'uploading' ? ' up' : ''), title: a.name },
-    image ? h('img', { class: 'app-thumb', src: a.url, alt: '' }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+    image ? h('img', { class: 'app-thumb', src: a.url, alt: '' }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')),
     h('span', { class: 'app-chipname' }, a.name),
     a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,

@@ -122,15 +122,20 @@ impl Gates {
         out
     }
 
-    /// `Err` with the reason when a gate file changed since the snapshot.
+    /// `Err` with the reason, in plain words, when a gate file changed since the snapshot: which
+    /// files, and how to accept them (a new run takes a new snapshot) or put them back. The words
+    /// come from the built-in messages, never the workspace's own copy: that copy is a gate file
+    /// too, and the agent may be the one that changed it.
     pub fn verify(&self, ws: &Workspace) -> Result<(), String> {
         let changed = self.changed(ws);
         if changed.is_empty() {
             Ok(())
         } else {
-            Err(format!(
-                "gate files changed during the run: {} (restore them or start a new run)",
-                changed.join(", ")
+            let files: Vec<String> = changed.iter().map(|f| format!(".prism/{f}")).collect();
+            Err(crate::templates::message(
+                None,
+                "gate_files_changed",
+                &[("files", &files.join(", "))],
             ))
         }
     }

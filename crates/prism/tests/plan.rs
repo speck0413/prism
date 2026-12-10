@@ -11,6 +11,7 @@ D="$PRISM_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
 n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/n"
 cat > "$D/prompt.$n"; printf '%s\0' "$@" > "$D/argv.$n"
+[ -f "$D/hook.$n" ] && bash "$D/hook.$n"
 text=$(cat "$D/reply.$n")
 echo '{"type":"system","subtype":"init","session_id":"s'$n'","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$text"'"}],"usage":{"input_tokens":3,"output_tokens":4}}}'
@@ -390,4 +391,55 @@ fn the_plan_is_built_on_a_branch_from_head_and_a_card_that_cannot_pass_needs_you
     );
     let none = cmd(dir, tmp.path()).arg("build").output().unwrap();
     assert!(!none.status.success());
+}
+
+/// A card's agent that rewrites a gate file (here the run agent, through Bash) turns the card red
+/// with the plain reason and stops the build: no check runs and no other card starts.
+#[test]
+fn a_build_stops_when_a_card_changes_a_gate_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    let git = |a: &[&str]| {
+        let o = Command::new("git")
+            .args(a)
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "T"]);
+    git(&["config", "user.email", "t@t"]);
+    std::fs::write(ws.join("README.md"), "x\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-qm", "the project"]);
+    reply(dir, 1, DONE);
+    plan(dir, &ws, &["--mode", "feature", "a tag filter"], "\n");
+    for n in 2..8 {
+        reply(dir, n, "SIGNAL: done ok");
+    }
+    std::fs::write(
+        dir.join("t/hook.2"),
+        "echo 'Say done.' >> .prism/agents/run.md\n",
+    )
+    .unwrap();
+    let out = cmd(dir, &ws).arg("build").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains("Gate files changed during the run: .prism/agents/run.md"),
+        "{said}"
+    );
+    let calls: u32 = std::fs::read_to_string(dir.join("t/n"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(calls, 2, "the plan, then the one card: {said}");
 }

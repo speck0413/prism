@@ -254,9 +254,12 @@ impl App {
                 true,
                 format!("Stopped. Your files stay as they are. Cost {cost}."),
             ),
-            Ok(Outcome::NeedsYou { why } | Outcome::NoTests { why } | Outcome::Install { why }) => {
-                (false, format!("The run needs you: {why} Cost {cost}."))
-            }
+            Ok(
+                Outcome::NeedsYou { why }
+                | Outcome::NoTests { why }
+                | Outcome::Install { why }
+                | Outcome::GatesChanged { why },
+            ) => (false, format!("The run needs you: {why} Cost {cost}.")),
             Ok(Outcome::Choose(_)) => (
                 false,
                 format!("The run needs you: pick the next step. Cost {cost}."),

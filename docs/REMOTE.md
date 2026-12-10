@@ -3,9 +3,11 @@
 Run a workspace on another machine over SSH and talk to a live session from here. The session lives
 on the remote, so closing the laptop, losing Wi-Fi or quitting the terminal does not stop it.
 
-When ssh is not available there is a second transport, an encrypted direct connection (see "Direct
-TLS transport" below). It carries the same `prism rpc` messages; every `remote` command accepts
-`HOST:PATH` (ssh) or `tls://HOST:PORT/PATH` (TLS), and the dashboard lists both.
+Prism has no transport of its own (owner decision 2026-12-10). Remote control is ssh: every
+`remote` command takes `HOST:PATH`. Over a tailnet, use the machine's tailnet name with plain ssh or
+Tailscale SSH. The web app (your phone's Prism) is reached over Tailscale, where `tailscale serve`
+gives it HTTPS (see "Remote access" below). The direct TLS transport Prism once had is dropped (see
+"Dropped: Prism's own TLS transport").
 
 Any OS can be the host (Linux, macOS or Windows) and any OS can be the client. The transport is the
 system OpenSSH client, and the client runs exactly one thing on the host: `prism rpc`. Everything
@@ -199,12 +201,9 @@ status, live `watch`, sessions, chat, stop session, logs. View code never asks w
 
 How the bytes travel is one more seam, `prism_core::client::Transport` (`launch(host, command)`
 returns a `Link`: a writer, a reader, and a handle on the far end). `SshTransport` is the system
-`ssh`; `prism_core::tls::TlsTransport` is the direct TLS connection (see below); another transport
-only has to give back a `Link`. `AutoTransport` picks by address: `tls://host:port` is TLS, anything
-else is ssh, and it is what both UIs and the `remote` commands use, so reconnect, several viewers and
-live events work the same over either. A `tls://` address that was never paired is not an error to
-retry: the connect dialog (egui) and Open remote (TUI) say to pair first and show
-`prism remote pair HOST:PORT` to copy; pairing itself is only ever done in a terminal. One connection is shared by all
+`ssh`, the one transport in the spec; another transport only has to give back a `Link`. Both UIs and
+the `remote` commands go through it, so reconnect, several viewers and live events work the same
+everywhere. One connection is shared by all
 callers; a reader thread routes each answer to the request waiting for it and each notification to
 the stream named in `stream`.
 
@@ -295,133 +294,34 @@ Passwords, keys, tokens, `~/.claude` or any Claude credentials, and environment 
 file `prism` sends to a host is its own binary, only after you confirm (or pass `--yes`). The
 tmux launch forwards no `ANTHROPIC_*` or other credential variables.
 
-## Direct TLS transport
-For hosts where ssh is not an option. **Use it on a private network** (a tailnet or other VPN, a
-home LAN), not on the open internet: it is meant to be reachable only by machines you already trust,
-with the pairing code and certificate pin as a second lock. Example on a tailnet:
+## Dropped: Prism's own TLS transport
+Owner decision 2026-12-10: Prism does not carry a transport of its own. Remote control is ssh (above);
+the web app goes over Tailscale (`tailscale serve` for HTTPS) or a trusted network (below). The
+`tls://` transport with SPAKE2 pairing and a pinned self-signed certificate is no longer part of the
+spec, and it should not be offered to people. Its code is still in the tree until it is removed:
 
-    # on the host
-    prism serve --listen 100.64.1.2:7443
-    # on the client, once
-    prism remote pair 100.64.1.2:7443        # type the code the server printed
-    # afterwards, as with ssh but with a tls:// address
-    prism remote chat tls://100.64.1.2:7443/srv/app
-    prism remote sessions tls://100.64.1.2:7443/~/app    # ~/ paths: tls://HOST:PORT/~/app
+- `crates/prism-core/src/tls.rs` (the server, pairing, pinning verifier, `TlsTransport`; about 1,800
+  lines) and the `rustls`, `rcgen`, `spake2` dependencies of feature `tls`;
+- `crates/prism-core/src/client.rs` (`AutoTransport` sends `tls://` addresses to it) and the
+  `TLS_SCHEME` in `registry.rs`;
+- `prism serve` and `prism remote pair` (`crates/prism/src/main.rs`), and remote control hosting in
+  `crates/prism/src/hosting.rs` (`serve-host.lock`);
+- the `[remote] control` and `control_port` settings (`access/`), shown as "Remote control" in
+  Settings > Remote access of the web app (`src/web/app.js`), the desktop app
+  (`prism-egui/src/views/remote.rs`, and the pair hint in `connect.rs`) and the terminal app
+  (`tui/remote.rs`, `tui/remote_view.rs`);
+- tests: `crates/prism/tests/tls.rs`, `remote_tls_ws.rs` and the remote control part of
+  `tests/web-e2e/remote.cjs`.
 
-`prism serve` listens on `127.0.0.1:7443` unless `--listen ADDRESS:PORT` says otherwise. The
-address is canonicalised first (so `[::ffff:0.0.0.0]` is the wildcard it is), and only private
-addresses are accepted: loopback, RFC 1918 (10/8, 172.16/12, 192.168/16), CGNAT 100.64.0.0/10
-(tailnets), link-local, and IPv6 unique-local `fc00::/7`. The wildcard (`0.0.0.0`, `::`) and any
-public address are refused unless `--allow-public` is also given. It prints the
-certificate's SHA-256 fingerprint and, when no client is paired yet (or with `--pair`; or Enter on a
-terminal), a pairing code. `prism serve --list-clients` shows the paired clients; `prism serve
---revoke NAME` removes one (new connections are refused at once and open ones end within a few
-seconds; there is no need to restart the server). `remote check`, `init`, `chat`, `attach`,
-`sessions`, `run`, `logs` and `stop` work over either transport; `remote install` is ssh only.
+Feature `tls` also builds things that stay: the web app's pairing (`access/pairing.rs` uses the
+random and file helpers in `tls.rs`) and Web Push (`push.rs` posts over HTTPS with `rustls`). Those
+helpers move out of `tls.rs` when it is removed.
 
-### How it works
-- **TLS 1.3 only** (`rustls`, `ring` provider; the crate is built without TLS 1.2 support at all).
-  The server's identity is one self-signed ECDSA P-256 certificate made on first start (`rcgen`)
-  and kept in the user state directory (`serve-cert.pem`, `serve-key.pem`, mode 0600). There is no
-  CA: clients **pin** the certificate's SHA-256 fingerprint and accept exactly that certificate
-  (a custom verifier; names and dates are ignored, the handshake signature is checked). A changed
-  certificate is refused with a message saying so; re-pair if you caused the change.
-- **Pairing** (the first connection only). The server holds one code in memory: 8 characters from
-  `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no 0/O/1/I), valid 10 minutes, 5 attempts, one use. The client
-  and server run **SPAKE2** (the `spake2` crate) with that code as the password *inside* the TLS
-  connection. The code never crosses the wire and cannot be guessed offline from a recording or from
-  a fake server's replies; each attempt gives an attacker exactly one guess. The PAKE identities
-  include the server certificate's fingerprint and a value exported from this TLS session (RFC 5705
-  exporter), so a man in the middle, who must show its own certificate and has its own TLS sessions,
-  derives a different key and fails. Both sides then confirm the key with HMAC-SHA256, the server
-  first, so a fake server learns nothing that can be tested offline.
-- **The credential** is a random-looking 32-byte token derived from the PAKE key (HMAC-SHA256). The
-  client keeps it with the pinned fingerprint in `remote-tls.json` (state directory, mode 0600).
-  The server stores only its SHA-256 (`serve-clients.json`, mode 0600), so a copy of the server's
-  files does not let anyone act as a client. A token was chosen over a client certificate because
-  it needs no second certificate path to verify, revoke or rotate on the server, and travels only
-  inside TLS to a server whose certificate is already pinned.
-- **Later connections** pin-check the certificate, then send `{"auth":"token","name":...,"token":...}`
-  as the first line; only after it is accepted do any JSON-RPC lines flow. Anything else first gets
-  one generic error (`authentication failed`, or `pairing failed` on the pairing path) and the
-  connection ends; the reason is only in the server's log. On the pairing path the peer cannot tell
-  whether a client name is taken or a code is live: with a well-formed first message the server
-  answers exactly as for a real attempt (a random SPAKE2 reply, then waits for the confirmation),
-  using a random password when the name is taken or no code is live, and ends in the same refusal
-  line, byte for byte, as for a wrong code. (The SPAKE2 reply itself is random each time. A message
-  that is not well-formed is refused at once for every state, and that reveals nothing about the
-  server's state. A decoy attempt also uses up one of the code's attempts when a code is live.) Failures are counted per address (IPv6 per /64): five failures in a minute lock that
-  address out for a minute. A failed or timed-out TLS handshake counts as a failure too; a pairing
-  client that merely goes quiet mid-exchange does not. One 10 s deadline covers the TLS handshake and
-  authentication together, lines before authentication are limited to 4 KiB, and at most 64
-  authenticated connections are open. Connections that have not authenticated are budgeted apart:
-  4 per address and 16 in total. `prism remote pair` asks for the code before it connects, so a
-  slow typist never runs into that deadline.
-- **Pairing messages are checked before they cost anything**: the SPAKE2 message must be 33 bytes of
-  hex and a valid point before an attempt is used, so junk from a stranger cannot burn the code.
-  The code is cleared only once a client has been added.
-- **The client list** (`serve-clients.json`) is changed under a file lock, through a uniquely named
-  temporary file, so `--revoke` and concurrent pairings never undo each other. If the file exists
-  but cannot be parsed, `serve`, pairing and `--revoke` refuse to run (and never overwrite it)
-  until you fix or move it; connections fail closed meanwhile. The same applies to `remote-tls.json`
-  on the client: `prism remote pair` reads it before it connects or asks for the code, so a damaged
-  file stops it with a message and no server code is spent, and other commands report the damage
-  instead of saying "not paired".
-- The key exchange is classical (X25519, P-256); the `ring` provider has no post-quantum groups.
-
-### Threat model
-What it protects against, assuming the pairing code was typed from the server's own screen:
-- **Eavesdroppers and tampering** on the network: TLS 1.3 encrypts and authenticates everything.
-- **Impostor servers** (DNS or routing tricks): the pinned fingerprint must match exactly.
-- **Man in the middle at pairing time**: the PAKE is bound to the certificate and the TLS session.
-- **Guessing the code**: 5 attempts, 10 minutes, one use, plus the per-address lockout.
-- **Exposing the port by accident**: only private addresses can be listened on without
-  `--allow-public` (see above).
-- **Idle-socket floods from one address**: pre-authentication connections are capped (4 per
-  address, 16 in total), cut off after 10 s and counted toward the lockout; paired clients are
-  counted apart and keep their own 64 slots.
-- **Unknown clients**: nothing runs, not even `hello`, before authentication.
-
-What it does **not** protect against:
-- **A compromised host.** The server runs as the user who started it, and a paired client can start
-  claude sessions and run prism commands as that user (exactly like ssh).
-- **A stolen client credential file** (`remote-tls.json`): whoever holds it is that client until you
-  `--revoke` it. Keep the file private, keep the disk encrypted, and revoke a lost laptop at once.
-- **Someone who sees the pairing code on your screen** (or shoulder-surfs it) within its 10 minutes
-  and reaches the port before you do. Pair promptly, on a network you control.
-- **Anyone who can reach the port can deny pairing** by connecting enough times (the lockout and
-  caps limit the rate, they do not stop it), and a flood from at least four addresses can fill the
-  16 pre-authentication slots for a while. Clients already paired are unaffected once connected.
-  Addresses behind one NAT, proxy or `ssh -L` share one lockout bucket.
-- **Revocation does not reach into what already runs**: requests in flight finish, and detached
-  sessions and `run` jobs that a revoked client started keep running; stop them with
-  `prism remote stop` or locally.
-- **Traffic recorded today and decrypted by a future quantum computer** (classical key exchange),
-  which would reveal a token that stays valid until revoked; rotate by revoking and pairing again.
-  The `spake2` crate has not been independently audited.
-- The pairing code is printed to stdout; when `serve` runs as a service it lands in the journal.
-- **Exposure to the internet.** There is no CA and no revocation list for certificates, and a
-  denial-of-service from many addresses is not prevented. Do not publish the port.
-- **A server whose state directory is stolen**: the private key lets an impostor pose as that
-  server to clients that pinned it (delete `serve-cert.pem` and `serve-key.pem` and re-pair).
-- **A trojaned prism binary or a compromised client machine.**
-- Windows: files are created in the user's profile, but 0600 is a Unix mode; rely on the profile's
-  permissions there.
-
-`PRISM_PAIR_TTL_SECS` can only shorten the 10 minutes (it exists for tests).
-
-### Where the code lives
-`prism_core::tls` (feature `tls`, which `prism` and `prism-egui` turn on) holds the server, the
-pairing, the pinning verifier and `TlsTransport`, so the egui app can dial `tls://` without depending
-on the `prism` crate and with one copy of the security-reviewed code. The rpc loop is the only
-thing it does not own: `prism serve` hands it in (`ServeOptions::serve_rpc`). Build `prism-core`
-without the feature and `tls://` addresses fail with a message; no crypto crates are compiled.
-
-## Remote access (web app and remote control, hosted by any Prism)
+## Remote access (the web app, hosted by any Prism)
 
 Settings > Remote access (web app, desktop app and terminal app alike) turns on this computer's
-web app (your phone's Prism) and remote control (`prism serve`, for Prism on another computer).
-They are settings of this computer, kept in your user file only:
+web app (your phone's Prism). Remote control from another computer is `prism remote` over ssh
+(above). These are settings of this computer, kept in your user file only:
 
     [remote]
     web = true
@@ -429,13 +329,11 @@ They are settings of this computer, kept in your user file only:
     web_port = 6080
     # web_address = "192.168.1.20"   # By IP: which address (default: the first IPv4 one that is not loopback)
     # web_hostname = "devai.local"   # By hostname: which name
-    control = false
-    control_port = 7443
 
 A project's `.prism/prism.toml` cannot set them.
 
 **Who hosts.** Whichever Prism is open hosts what is on: the terminal app, the desktop app (through
-a helper that ends with the window), or `prism web start` / `prism serve start` in a terminal or a
+a helper that ends with the window), or `prism web start` in a terminal or a
 service. Only one can hold the port; the others show "Running in another Prism (pid N)". Every
 Prism checks once an hour and starts what is on but not running (after a crash, say). Stop pauses
 it until you press Start again, wherever you press it.
@@ -444,7 +342,6 @@ it until you press Start again, wherever you press it.
     prism web status           # who hosts it, the address, the pairing code, paired browsers
     prism web restart          # picks up changed settings
     prism web stop             # stops it, wherever it runs, and pauses it
-    prism serve start|stop|restart|status     # the same for remote control
 
 `prism web --listen ADDRESS:PORT` still works as before (no pairing) and also takes the host lock,
 so `prism web stop` stops it too.
@@ -489,7 +386,3 @@ The key pair that signs them and the list of browsers stay in your user settings
 (`push/` beside `prism.toml`). Messages are end-to-end encrypted for the phone and go through its
 push service (Apple, Google, Mozilla), so this computer needs outbound internet. Removing a paired
 browser stops its notifications too.
-
-**Remote control hosted.** With `control` on, the hosting Prism serves remote control on
-`control_port` (on the Tailscale address with the Tailscale recipe, else the chosen address) and
-Settings shows its pairing code for `prism remote pair HOST:PORT`.
