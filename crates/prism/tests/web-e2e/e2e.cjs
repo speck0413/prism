@@ -64,10 +64,38 @@ let page;
     await demo.waitFor();
     await page.getByRole('button', { name: /^Open project other/ }).waitFor();
     check(await page.getByRole('button', { name: 'Idle 4' }).isVisible(), 'filter chips count the projects');
-    for (const t of ['Home', 'Chat', 'Runs', 'Settings', 'Plan']) {
+    for (const t of ['Chat', 'Runs', 'Plan']) {
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }
+    check(await page.locator('.ui-bottombar button').count() === 3, 'three tabs: Home and Settings are in the menu');
+    check(await page.locator('#project').count() === 0, 'no project picker in the top bar');
+    const tb = await page.locator('.ui-bottombar').boundingBox();
+    check(tb.height <= 50 && Math.abs(tb.y + tb.height - page.viewportSize().height) < 1, `a tight tab bar on the bottom edge (${JSON.stringify(tb)})`);
     await shot(page, 'dashboard');
+    // The menu: by a swipe in from the left edge, and by the button; Home, projects, Settings.
+    const menu = page.locator('#nav');
+    await page.evaluate(() => {
+      const at = (x) => new Touch({ identifier: 1, target: document.body, clientX: x, clientY: 300 });
+      dispatchEvent(new TouchEvent('touchstart', { touches: [at(4)], changedTouches: [at(4)] }));
+      dispatchEvent(new TouchEvent('touchend', { touches: [], changedTouches: [at(160)] }));
+    });
+    await menu.waitFor();
+    check(await menu.locator('.app-navproject', { hasText: /^demo$/ }).isVisible() && await menu.locator('.app-navtop', { hasText: 'Settings' }).isVisible(), 'a swipe from the left edge opens the menu');
+    await shot(page, 'menu');
+    await page.evaluate(() => {
+      const at = (x) => new Touch({ identifier: 1, target: document.body, clientX: x, clientY: 300 });
+      dispatchEvent(new TouchEvent('touchstart', { touches: [at(200)], changedTouches: [at(200)] }));
+      dispatchEvent(new TouchEvent('touchend', { touches: [], changedTouches: [at(40)] }));
+    });
+    await menu.waitFor({ state: 'hidden' });
+    const openMenu = async () => {
+      await page.evaluate(() => document.activeElement && document.activeElement.blur());
+      if (await menu.isHidden()) await page.locator('#nav-open').click();
+      await menu.waitFor();
+    };
+    const openProject = async (name) => { await openMenu(); await menu.locator('.app-navproject', { hasText: new RegExp(`^${name}$`) }).click(); };
+    const navChat = (name) => menu.locator('.app-navchat', { hasText: new RegExp(`^${name}$`) });
+    const crumbs = page.locator('#crumbs');
     // The bars are solid, and the scrolling area sits between them, never under them.
     const bars = await page.evaluate(() => {
       const r = (s) => document.querySelector(s).getBoundingClientRect();
@@ -82,7 +110,7 @@ let page;
     const box = page.getByRole('textbox', { name: 'Message' });
     await box.waitFor();
     await page.getByText('Ask Claude about demo').waitFor();
-    check(await page.locator('#project').inputValue() !== '', 'the picker shows the open project');
+    check((await crumbs.innerText()).startsWith('demo'), 'the top bar says where you are');
     await shot(page, 'chat-empty');
 
     // The box grows to four lines, then scrolls inside itself; typing hides the tab bar.
@@ -173,11 +201,10 @@ let page;
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'the reload shows the conversation once');
 
-    // The picker switches project; coming back shows the conversation again.
-    const pick = page.getByRole('combobox', { name: 'Project' });
-    await pick.selectOption({ label: 'other' });
+    // The menu switches project; coming back shows the conversation again.
+    await openProject('other');
     await page.getByText('Ask Claude about other').waitFor();
-    await pick.selectOption({ label: 'demo' });
+    await openProject('demo');
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'switching back shows the conversation once');
 
@@ -247,26 +274,26 @@ let page;
     check(!(await pop.isVisible()), 'the popup closes');
     await shot(page, 'slash-help');
 
-    // Topics: a new topic from the header, then back to the first one.
-    const topicChip = page.locator('#topic-chip');
-    await topicChip.click();
+    // Topics: a new topic from the menu, then back to the first one.
+    await openMenu();
+    await menu.getByRole('button', { name: 'Unfold hello' }).click();
+    await menu.getByRole('button', { name: 'New topic in hello' }).click();
     const tsheet = page.getByRole('dialog', { name: 'Topics' });
     await tsheet.waitFor();
     await tsheet.getByLabel('Name of the new topic').fill('gear');
     await shot(page, 'topic-sheet');
     await tsheet.getByRole('button', { name: 'Start new topic' }).click();
-    await page.locator('#topic-chip', { hasText: 'gear' }).waitFor({ timeout: 20000 });
+    await crumbs.getByText('Topic: gear').waitFor({ timeout: 20000 });
     await shot(page, 'topic-new');
-    await topicChip.click();
-    await tsheet.waitFor();
-    check(await tsheet.getByRole('menuitemradio').count() >= 3, 'the switcher lists Auto and both topics');
-    await tsheet.getByRole('menuitemradio', { name: 'hello', exact: true }).click();
-    await page.locator('#topic-chip', { hasText: 'hello' }).waitFor({ timeout: 20000 });
+    await openMenu();
+    await menu.locator('.app-navtopic', { hasText: /^hello$/ }).click();
+    await crumbs.getByText('Topic: hello').waitFor({ timeout: 20000 });
 
     // Chats: a new chat, the list, back to the first, and a delete that asks first.
-    await page.getByRole('button', { name: 'New chat' }).first().click();
+    await openMenu();
+    await menu.locator('.app-navnew', { hasText: 'New chat' }).first().click();
     await page.getByText('Ask Claude about demo').waitFor();
-    check((await page.locator('#chat-title .lbl').innerText()) === 'New chat', 'a new chat is empty');
+    check((await crumbs.innerText()).includes('New chat'), 'a new chat is empty');
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
@@ -274,23 +301,22 @@ let page;
     await box.fill('slow');
     await box.press('Enter');
     await log.locator('details.app-tool').waitFor({ timeout: 20000 });
-    check(await page.locator('#chat-title .lbl').isVisible() && (await page.locator('#chat-title .lbl').innerText()) === 'second', 'the chat selector names the chat on a phone');
-    await page.locator('#chat-title').click();
-    const csheet = page.getByRole('dialog', { name: 'Chats' });
-    await csheet.getByRole('button', { name: /^Open chat second/ }).waitFor();
-    check(await csheet.locator('.app-chatitem[data-state=running]', { hasText: 'second' }).count() === 1, 'a chat that is answering says Running');
-    check(await csheet.getByRole('button', { name: /^Open chat hello/ }).count() === 1, 'the first chat is listed');
+    check((await crumbs.innerText()).includes('second'), 'the top bar names the chat');
+    await openMenu();
+    await navChat('second').waitFor();
+    check(await menu.locator('.app-navchat[data-status=running]', { hasText: /^second$/ }).count() === 1, 'a chat that is answering is yellow');
+    check(await navChat('hello').count() === 1, 'the first chat is listed');
     await shot(page, 'chats-list');
-    await csheet.getByRole('button', { name: /^Open chat hello/ }).click();
+    await navChat('hello').click();
     await log.getByText('echo hello').waitFor({ timeout: 20000 });
     check(await log.getByText('echo second').count() === 0, 'switching shows the other chat');
     await shot(page, 'chat-switched-back');
     // Back in the second chat, its answer finished while it was not on screen.
-    await page.locator('#chat-title').click();
-    await csheet.getByRole('button', { name: /^Open chat second/ }).click();
+    await openMenu();
+    await navChat('second').click();
     await log.getByText('handled slow', { exact: false }).waitFor({ timeout: 30000 });
-    await page.locator('#chat-title').click();
-    await csheet.getByRole('button', { name: /^Open chat hello/ }).click();
+    await openMenu();
+    await navChat('hello').click();
     await log.getByText('echo hello').waitFor({ timeout: 20000 });
     // @ points to a topic of another chat: a chip, and the message names where to read it.
     await box.fill('@sec');
@@ -308,21 +334,23 @@ let page;
     check(await page.locator('#refs .app-ref').count() === 0, 'the chip goes with that message only');
     const sent = await log.locator('.app-msg', { hasText: 'points you to the topic second' }).last().innerText();
     check(sent.includes('look at it') && /topics\/t\d+\.md/.test(sent) && !sent.includes('echo second'), `a pointer, not the other chat's text (${sent})`);
-    await page.getByRole('button', { name: 'Chats' }).click();
-    await csheet.getByRole('button', { name: /^Delete chat second/ }).click();
+    await openMenu();
+    await menu.getByRole('button', { name: 'Unfold second' }).click();
+    await menu.getByRole('button', { name: 'Delete chat second' }).click();
     const conf = page.getByRole('dialog', { name: 'Delete this chat?' });
     await conf.waitFor();
     await shot(page, 'chat-delete-confirm');
     await conf.getByRole('button', { name: 'Delete' }).click();
     await page.locator('.ui-toast', { hasText: 'Chat deleted' }).waitFor();
-    await page.getByRole('button', { name: 'Chats' }).click();
-    await csheet.getByRole('button', { name: /^Open chat hello/ }).waitFor();
-    check(await csheet.getByRole('button', { name: /^Open chat second/ }).count() === 0, 'the deleted chat is gone');
-    await csheet.getByRole('button', { name: 'Close' }).click();
+    await openMenu();
+    await navChat('hello').waitFor();
+    check(await navChat('second').count() === 0, 'the deleted chat is gone');
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
 
     // Runs: a run in `build` goes through (the fake agent makes the file the check looks for).
     const nextShot = () => Number(fs.existsSync(`${D}/oneshot`) ? fs.readFileSync(`${D}/oneshot`, 'utf8') : 0) + 1;
-    await pick.selectOption({ label: 'build' });
+    await openProject('build');
     await tab('Runs');
     await page.getByText('Nothing has run yet').waitFor();
     check(await page.getByText('Check: test -f built').count() === 0, 'the check is not shown until asked for');
@@ -346,7 +374,7 @@ let page;
     await shot(page, 'runs-details');
 
     // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
-    await pick.selectOption({ label: 'stuck' });
+    await openProject('stuck');
     await tab('Runs');
     await page.getByText('Nothing has run yet').waitFor();
     k = nextShot();
@@ -371,8 +399,10 @@ let page;
     await shot(page, 'runs-stopped');
 
     // Settings: a memory is listed, added and removed; Check setup; theme.
-    await pick.selectOption({ label: 'demo' });
-    await tab('Settings');
+    await openProject('demo');
+    await openMenu();
+    await menu.locator('.app-navtop', { hasText: 'Settings' }).click();
+    check((await crumbs.innerText()).includes('Settings'), 'Settings from the menu');
     await page.getByText('Check setup').first().waitFor();
     await shot(page, 'settings');
     check(await page.locator('details[data-sec=mcp] summary', { hasText: 'MCP servers' }).isVisible(), 'Settings names MCP servers');
@@ -404,7 +434,9 @@ let page;
     await shot(page, 'settings-checkup');
     await page.getByRole('button', { name: 'Dark' }).click();
     await shot(page, 'settings-dark');
-    await page.locator('.ui-bottombar').getByRole('button', { name: 'Home' }).click();
+    await openMenu();
+    await shot(page, 'menu-dark');
+    await menu.locator('.app-navtop', { hasText: 'Home' }).click();
     await demo.waitFor();
     await shot(page, 'dashboard-dark');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();

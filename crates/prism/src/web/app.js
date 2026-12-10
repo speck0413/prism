@@ -121,8 +121,9 @@ function setLink(text, st) {
 }
 
 // ------------------------------------------------------------------ app state and shell
+// The tabs of the bottom bar; Home and Settings live in the menu panel.
 const TABS = [
-  ['home', 'Home'], ['chat', 'Chat'], ['runs', 'Runs'], ['settings', 'Settings'], ['plan', 'Plan'],
+  ['chat', 'Chat'], ['runs', 'Runs'], ['plan', 'Plan'],
 ];
 const saved = JSON.parse(localStorage.getItem('prism.view') || '{}');
 const app = {
@@ -150,6 +151,7 @@ function buildTabs() {
 function show(tab) {
   app.tab = tab;
   save();
+  crumbs();
   for (const el of document.querySelectorAll('[data-tab]')) {
     if (el.dataset.tab === tab) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
   }
@@ -162,8 +164,136 @@ function show(tab) {
 function setProject(path) {
   app.project = path;
   save();
-  $('#project').value = path;
+  crumbs();
 }
+
+// ------------------------------------------------------------------ the menu panel
+// Home, then Project > Chat > Topic (each layer folds and remembers it), then Settings. It
+// slides in from the left: the menu button, or a swipe from the left edge.
+const nav = { open: new Set(JSON.parse(localStorage.getItem('prism.nav') || '[]')), chats: new Map() };
+function navSave() { localStorage.setItem('prism.nav', JSON.stringify([...nav.open])); }
+function navShow(on) {
+  const el = $('#nav');
+  el.hidden = !on;
+  $('#nav-scrim').hidden = !on;
+  $('#nav-open').setAttribute('aria-expanded', String(on));
+  if (on) {
+    if (app.project) nav.open.add(app.project);
+    renderNav();
+    navLoad();
+    const f = $('#nav .app-navitem.here') || $('#nav button');
+    if (f) f.focus();
+  }
+}
+async function navLoad() {
+  await Promise.all(app.projects.filter((p) => nav.open.has(p.path) && !p.missing).map(async (p) => {
+    try { nav.chats.set(p.path, (await rpc.call('chats', { path: p.path })).chats || []); } catch (e) { /* kept as it was */ }
+  }));
+  if (!$('#nav').hidden) renderNav();
+}
+// Running yellow, needs you red, failed red, the rest grey.
+const NAV_STATE = { running: 'running', needs_you: 'needsYou', failed: 'error' };
+function renderNav() {
+  const el = $('#nav');
+  const here = chat.topics && chat.topics.chat;
+  const fold = (key, label) => {
+    const on = nav.open.has(key);
+    return h('button', {
+      class: 'ui-btn ui-btn-quiet app-fold', type: 'button', 'aria-expanded': String(on), 'aria-label': `${on ? 'Fold' : 'Unfold'} ${label}`,
+      onclick: () => { if (on) nav.open.delete(key); else nav.open.add(key); navSave(); renderNav(); if (!on) navLoad(); },
+    }, on ? '▾' : '▸');
+  };
+  const item = (label, cls, current, status, onclick, name) => h('button', {
+    class: `ui-btn ui-btn-quiet app-navitem ${cls}` + (current ? ' here' : ''), type: 'button', 'aria-current': current ? 'page' : null, 'aria-label': name || null,
+    'data-status': status || null, onclick,
+  }, status ? h('span', { class: 'app-dot', 'aria-hidden': 'true' }) : null, h('span', { class: 'lbl' }, label));
+  const projects = app.projects.map((p) => {
+    const s = app.summaries.get(p.path) || {};
+    const pst = NAV_STATE[s.state] || 'waiting';
+    const open = nav.open.has(p.path);
+    const chats = (nav.chats.get(p.path) || []).slice().sort((a, b) => b.last_used - a.last_used);
+    const rows = open ? [
+      item('New chat', 'app-navnew', false, null, () => { navShow(false); setProject(p.path); show('chat'); newChat(); }),
+      ...chats.map((c) => {
+        const key = `${p.path}\n${c.id}`;
+        const copen = nav.open.has(key);
+        const cur = p.path === chat.path && c.id === here;
+        const st = c.state === 'running' ? 'running' : 'waiting';
+        return h('div', { class: 'app-navgroup' },
+          h('div', { class: 'app-navrow' }, fold(key, c.title),
+            item(c.title, 'app-navchat', cur && app.tab === 'chat', st, () => navChat(p.path, c))),
+          copen ? h('div', { class: 'app-navkids' },
+            (c.threads || []).map((t) => item(t.label, 'app-navtopic', cur && chat.topics.current === t.label, null, () => navChat(p.path, c, t.label))),
+            item('New topic', 'app-navnew', false, null, async () => { await navChat(p.path, c); topicSheet(); }, `New topic in ${c.title}`),
+            item('Delete chat', 'app-navnew', false, null, () => { navShow(false); deleteChat(p.path, c); }, `Delete chat ${c.title}`)) : null);
+      })] : [];
+    return h('div', { class: 'app-navgroup' },
+      h('div', { class: 'app-navrow' }, fold(p.path, p.name),
+        item(p.name, 'app-navproject', p.path === app.project && app.tab !== 'home' && app.tab !== 'settings', pst,
+          () => { navShow(false); setProject(p.path); show('chat'); })),
+      open ? h('div', { class: 'app-navkids' }, rows) : null);
+  });
+  el.replaceChildren(
+    item('Home', 'app-navtop', app.tab === 'home', null, () => { navShow(false); show('home'); }),
+    h('div', { class: 'app-navtree' }, projects),
+    item('Settings', 'app-navtop app-navsettings', app.tab === 'settings', null, () => { navShow(false); show('settings'); }));
+}
+// Open a chat of a project, and a topic of it when one is named.
+async function navChat(path, c, topic) {
+  navShow(false);
+  if (app.project !== path) setProject(path);
+  if (app.tab !== 'chat') show('chat'); else await openChat();
+  if (!(chat.topics && chat.topics.chat === c.id)) switchChat(c);
+  chat.wantTopic = topic || null;
+  pickWanted();
+}
+// A topic chosen in the menu: picked as soon as the chat says which topics it has.
+function pickWanted() {
+  const t = chat.topics;
+  if (!chat.wantTopic || !t || !t.choices) return;
+  const want = chat.wantTopic;
+  chat.wantTopic = null;
+  if (t.current === want) return;
+  const c = t.choices.find((x) => x.label === want && x.key !== 'auto');
+  if (c) send(`/topic:pick ${c.key}`, true);
+}
+// Where you are, as plain words: project › chat › topic. A tap opens the menu.
+function crumbs() {
+  const el = $('#crumbs');
+  if (!el) return;
+  const parts = [];
+  if (app.tab === 'home' || !app.project) parts.push('Home');
+  else {
+    parts.push(projectName(app.project));
+    if (app.tab === 'settings') parts.push('Settings');
+    else if (app.tab === 'runs') parts.push('Runs');
+    else if (app.tab === 'plan') parts.push('Plan');
+    else {
+      parts.push(chatTitle());
+      if (chat.topics && chat.topics.current) parts.push(`Topic: ${chat.topics.current}`);
+    }
+  }
+  el.replaceChildren(...parts.flatMap((p, n) => [n ? h('span', { class: 'app-sep', 'aria-hidden': 'true' }, '›') : null, h('span', { class: 'app-crumb' }, p)]).filter(Boolean));
+  el.setAttribute('aria-label', `${parts.join(', ')}. Open the menu`);
+}
+// A swipe in from the left edge opens the menu; a swipe back to the left closes it.
+(function swipe() {
+  let x0 = null; let y0 = 0; let fromEdge = false;
+  addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    x0 = t.clientX; y0 = t.clientY;
+    fromEdge = x0 < 24 && $('#nav').hidden;
+  }, { passive: true });
+  addEventListener('touchend', (e) => {
+    if (x0 === null) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - x0; const dy = Math.abs(t.clientY - y0);
+    if (fromEdge && dx > 60 && dy < 60) navShow(true);
+    else if (!$('#nav').hidden && dx < -60 && dy < 60) navShow(false);
+    x0 = null;
+  }, { passive: true });
+})();
+
 
 // ------------------------------------------------------------------ home (dashboard)
 const STATE = {
@@ -189,14 +319,7 @@ async function loadProjects() {
   } catch (e) {
     return;
   }
-  const pick = $('#project');
-  const keep = app.project;
-  pick.replaceChildren(h('option', { value: '' }, 'All projects'),
-    ...app.projects.map((p) => h('option', { value: p.path }, p.name)));
-  if (keep && !app.projects.some((p) => p.path === keep)) {
-    pick.append(h('option', { value: keep }, projectName(keep)));
-  }
-  pick.value = keep;
+  crumbs();
   await Promise.all(app.projects.map(async (p) => {
     if (p.missing) {
       app.summaries.set(p.path, { name: p.name, path: p.path, state: 'missing', cost_today_usd: 0 });
@@ -210,6 +333,7 @@ async function loadProjects() {
   }));
   app.loaded = true;
   if (app.tab === 'home') renderHome();
+  if (!$('#nav').hidden) renderNav();
 }
 
 function activity(s) {
@@ -564,13 +688,6 @@ function chatTitle() {
   const t = chat.topics;
   return (t && t.name) || (chat.id || chat.want !== 'new' ? 'Chat' : 'New chat');
 }
-function topicWords() {
-  const t = chat.topics;
-  if (!t || !t.choices) return 'Topic: New';
-  const auto = t.choices.length && t.choices[0].on;
-  const now = t.current || 'New';
-  return auto ? `Topic: Auto (${now})` : `Topic: ${now}`;
-}
 
 function chatView() {
   const view = $('#view-chat');
@@ -607,10 +724,6 @@ function chatView() {
   box.addEventListener('blur', () => setTimeout(() => keyboard(document.activeElement === box), 0));
   view.replaceChildren(
     h('div', { class: 'app-chathead' },
-      h('div', { class: 'app-chatrow' },
-        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chats-open', 'aria-label': 'Chats', onclick: chatsSheet }, icon('list'), h('span', { class: 'lbl' }, 'Chats')),
-        h('button', { class: 'ui-btn ui-btn-quiet app-chattitle', type: 'button', id: 'chat-title', 'aria-label': 'Switch chat', onclick: chatsSheet }),
-        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chat-new', 'aria-label': 'New chat', onclick: newChat }, icon('plus'), h('span', { class: 'lbl' }, 'New chat'))),
       h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
     h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); submit(); } },
@@ -652,8 +765,7 @@ function note(text, error, details) {
 function status() {
   const el = $('#chat-status');
   if (!el) return;
-  $('#chat-title').replaceChildren(h('span', { class: 'lbl' }, chatTitle()), ' ▾');
-  $('#chat-title').setAttribute('aria-label', `Chat: ${chatTitle()}. Switch chat`);
+  crumbs();
   const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
@@ -664,7 +776,6 @@ function status() {
   else { word = 'Not started'; st = 'waiting'; }
   el.replaceChildren(...[
     h('span', { class: 'ui-status', 'data-status': st }, st === 'running' ? h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }) : null, word),
-    h('button', { class: 'ui-btn ui-btn-quiet app-topicchip', type: 'button', id: 'topic-chip', onclick: topicSheet, 'aria-label': `${topicWords()}. Change topic` }, h('span', { class: 'lbl' }, topicWords()), h('span', { 'aria-hidden': 'true' }, '▾')),
     h('span', { class: 'grow' }),
     pct !== null ? h('span', { class: 'ui-num' }, `Context ${pct}%`) : null,
     h('span', { class: 'ui-num' }, `${usd(chat.cost)} this session`)].filter(Boolean));
@@ -867,8 +978,6 @@ async function flush(open) {
 function leaveChat() {}
 function newChat() {
   if (!chat.path) return;
-  const d = $('#chats-sheet');
-  if (d) d.close();
   leaveChat();
   resetChat(chat.path, 'new');
   chatView();
@@ -877,8 +986,6 @@ function newChat() {
   if (box) box.focus();
 }
 function switchChat(c) {
-  const d = $('#chats-sheet');
-  if (d) d.close();
   if (chat.topics && chat.topics.chat === c.id) return;
   leaveChat();
   resetChat(chat.path, c.id);
@@ -886,45 +993,17 @@ function switchChat(c) {
   if (c.session) { chat.id = c.session; attach(chat.gen); } else flush(true);
 }
 
-async function chatsSheet() {
-  if (!chat.path) return;
-  const body = h('div', { class: 'app-sheet-list' }, h('div', { class: 'ui-skeleton' }));
-  const d = sheet('chats-sheet', 'Chats', body);
-  let list;
-  try { list = (await rpc.call('chats', { path: chat.path })).chats || []; } catch (e) {
-    body.replaceChildren(errorBox("The list of chats couldn't be read.", e.link ? null : e.message));
-    return;
-  }
-  if (!d.open) return;
-  list.sort((a, b) => b.last_used - a.last_used);
-  const here = chat.topics && chat.topics.chat;
-  // Running yellow, open and waiting plain; the one on screen is marked.
-  const state = (c) => c.state === 'running' ? h('span', { class: 'ui-status', 'data-status': 'running' }, icon('running'), 'Running') : null;
-  const row = (c) => h('div', { class: 'app-chatitem' + (c.id === here ? ' here' : ''), 'data-state': c.state || 'none' },
-    h('button', { class: 'ui-menu-item app-chatpick', type: 'button', 'aria-label': `Open chat ${c.title}`, onclick: () => switchChat(c) },
-      h('span', { class: 'app-choice-main' },
-        h('span', { class: 'app-chatname' }, c.title),
-        h('span', { class: 'app-choice-cap ui-num' },
-          state(c), [c.id === here ? 'Open now' : c.state === 'idle' ? 'Open' : null, c.last_used ? ago(c.last_used * 1000) : null, usd(c.cost_usd),
-            c.topics > 1 ? `${c.topics} topics` : null].filter(Boolean).join(' · ')))),
-    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Delete chat ${c.title}`, onclick: () => deleteChat(c) }, 'Delete'));
-  // New chat on top, then the chats, newest first.
-  body.replaceChildren(h('button', { class: 'ui-btn ui-btn-primary app-newchat', type: 'button', onclick: newChat }, icon('plus'), 'New chat'),
-    list.length ? h('div', { class: 'app-chatlist' }, list.map(row))
-      : h('p', { class: 'ui-secondary' }, 'No saved chats yet. A chat is saved once you send its first message.'));
-}
-async function deleteChat(c) {
-  const sh = $('#chats-sheet');
-  if (sh) sh.close();
+async function deleteChat(path, c) {
   if (!(await confirmIt('Delete this chat?', `"${c.title}" and all its topics are deleted. This can't be undone.`, 'Delete'))) return;
   try {
-    await rpc.call('chat.delete', { path: chat.path, chat: c.id });
+    await rpc.call('chat.delete', { path, chat: c.id });
   } catch (e) {
-    if (e.link) toast('Reconnecting. Try again in a moment.'); else note("That chat couldn't be deleted.", true, e.message);
+    if (e.link) toast('Reconnecting. Try again in a moment.'); else toast("That chat couldn't be deleted.");
     return;
   }
   toast('Chat deleted');
-  if (chat.topics && chat.topics.chat === c.id) {
+  nav.chats.set(path, (nav.chats.get(path) || []).filter((x) => x.id !== c.id));
+  if (path === chat.path && chat.topics && chat.topics.chat === c.id) {
     resetChat(chat.path, 'new');
     chatView();
   }
@@ -1174,6 +1253,8 @@ function onEvent(e) {
       const before = chat.topics && chat.topics.current;
       chat.topics = e;
       if (before && e.current && before !== e.current) add(h('div', { class: 'app-divider', role: 'separator' }, h('span', {}, `Topic: ${e.current}`)));
+      crumbs();
+      pickWanted();
       break;
     }
     case 'tool_use': {
@@ -1831,10 +1912,10 @@ function renderSettings() {
 // ------------------------------------------------------------------ start
 buildTabs();
 soon('plan', 'Plan it with me');
-$('#project').addEventListener('change', (e) => {
-  setProject(e.target.value);
-  show(e.target.value ? 'chat' : 'home');
-});
+$('#nav-open').addEventListener('click', () => navShow($('#nav').hidden));
+$('#crumbs').addEventListener('click', () => navShow(true));
+$('#nav-scrim').addEventListener('click', () => navShow(false));
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#nav').hidden) navShow(false); });
 $('#stop-keep').addEventListener('click', () => $('#confirm-stop').close());
 $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {

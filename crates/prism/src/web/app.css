@@ -60,7 +60,6 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-chathead { display: grid; gap: 2px; padding: 2px var(--ui-space-2) var(--ui-space-1); background: var(--ui-surface-paper); border-bottom: 1px solid var(--ui-border-hairline); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-chatrow { display: flex; align-items: center; gap: var(--ui-space-2); min-width: 0; min-height: 32px; }
 .app-chatrow .ui-btn { flex: none; min-height: 32px; padding: 0 var(--ui-space-2); gap: var(--ui-space-1); }
-.app-chattitle { flex: 1; min-width: 0; justify-content: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ui-type-title); color: var(--ui-text-primary); text-align: center; }
 .app-chatstat { flex-wrap: wrap; row-gap: 0; padding: 0 var(--ui-space-1); }
 .app-chathead .ui-status { font: var(--ui-type-label); }
 .app-chathead .grow, .app-composer-row .grow { flex: 1; }
@@ -73,7 +72,6 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-divider::before, .app-divider::after { content: ''; flex: 1; border-top: 1px solid var(--ui-border-hairline); }
 .app-note.prism { white-space: pre-wrap; overflow-wrap: anywhere; }
 .app-msg.user.command { font: var(--ui-type-mono); }
-@media (max-width: 599px) { .app-chatrow .ui-btn:not(.app-topicchip):not(.app-chattitle) .lbl { display: none; } .app-chatrow .ui-btn:not(.app-topicchip):not(.app-chattitle) { min-width: var(--ui-touch); justify-content: center; } }
 
 /* the answers' markdown */
 .app-msg.md { white-space: normal; display: grid; gap: var(--ui-space-2); width: 100%; }
@@ -228,7 +226,37 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-ref { display: inline-flex; align-items: center; gap: 2px; padding: 0 var(--ui-space-2); border: 1px solid var(--ui-border-hairline); border-radius: var(--ui-radius-pill); font: var(--ui-type-caption); background: var(--ui-surface-paper); }
 .app-refs { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); margin-bottom: var(--ui-space-1); }
 .app-ref-x { min-height: 28px !important; min-width: 28px; padding: 0 !important; }
-.app-chattitle .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Typing on a phone: the tab bar steps aside so only the message box sits above the keyboard. */
 @media (max-width: 599px) { body.app-typing .ui-bottombar { display: none; } }
 #message { overflow-y: auto; overscroll-behavior: contain; resize: none; }
+/* The top bar: the menu button and where you are, in plain words. */
+.app-menu { flex: none; min-width: var(--ui-touch); padding: 0 !important; justify-content: center; }
+.app-crumbs { flex: 1; min-width: 0; justify-content: flex-start; gap: var(--ui-space-1); font: var(--ui-type-label); color: var(--ui-text-primary); overflow: hidden; white-space: nowrap; }
+.app-crumb { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.app-crumb:last-child { flex: 0 1 auto; }
+.app-sep { color: var(--ui-text-secondary); flex: none; }
+/* The menu panel: slides over from the left, a scrim behind it. */
+.app-navscrim { position: fixed; inset: 0; background: var(--ui-scrim); z-index: var(--ui-z-panel); }
+.app-nav { position: fixed; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); z-index: calc(var(--ui-z-panel) + 1); display: flex; flex-direction: column; gap: 2px;
+  padding: calc(var(--ui-safe-top) + var(--ui-space-2)) var(--ui-space-2) calc(var(--ui-safe-bottom) + var(--ui-space-2));
+  background: var(--ui-surface-paper); border-right: 1px solid var(--ui-border-hairline); overflow-y: auto; overscroll-behavior: contain; }
+.app-nav[hidden], .app-navscrim[hidden] { display: none; }
+.app-navtree { flex: 1; }
+.app-navrow { display: flex; align-items: center; }
+.app-navkids { display: flex; flex-direction: column; align-items: stretch; padding-left: var(--ui-space-4); }
+.app-fold { flex: none; min-width: 32px !important; padding: 0 !important; color: var(--ui-text-secondary); }
+.app-navitem { flex: 1; min-width: 0; justify-content: flex-start; gap: var(--ui-space-2); text-align: left; }
+.app-navitem .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-navitem.here { background: var(--ui-accent-bg, var(--ui-surface-sunken)); font-weight: 600; }
+.app-navtop { width: 100%; }
+.app-navsettings { border-top: 1px solid var(--ui-border-hairline); }
+.app-navnew { color: var(--ui-text-secondary); }
+.app-navtopic, .app-navnew { min-height: 36px !important; }
+.app-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ui-cur-status-fg); }
+.app-navitem[data-status=waiting] .app-dot { background: var(--ui-text-disabled); }
+/* A tighter tab bar: smaller icons and words, only the safe area below. */
+@media (max-width: 599px) {
+  .ui-bottombar { min-height: calc(48px + var(--ui-safe-bottom)); }
+  .ui-bottombar-item { min-height: 48px; gap: 0; font-size: 11px; }
+  .ui-bottombar-item svg { width: 20px; height: 20px; }
+}

@@ -699,6 +699,12 @@ cost), **Runs** (live dispatch table, totals by model),
   first, then real model names only (families by their newest model, "Sonnet 5.5", and your own
   models, "qwen4"); the chip says "Auto" while Auto is on, and each answer is tagged with the model
   that gave it. Run sizes name their model ("Try Sonnet 5.5 (the medium size)").
+  Web (phone first): a menu panel slides in from the left (the menu button, or a swipe from the
+  left edge) with Home, a folding tree Project > Chat > Topic (state colours: running yellow, needs
+  you red, idle grey; New chat under a project, New topic under a chat; each layer remembers if it
+  is open) and Settings; the top bar says where you are ("demo › Chat › Topic: web app"); the tab
+  bar holds Chat, Runs and Plan. The desktop GUI should get the same Project > Chat > Topic tree in
+  its left side panel (a later task).
   `[ui] show_models` (default on) is the switch to hide them; Setup > Options ("Show models") flips it
   through `edit::set_show_models`.
   Edits to workspace

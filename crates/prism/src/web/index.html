@@ -31,11 +31,8 @@
 <body>
 <div class="ui-app">
   <header class="ui-appbar">
-    <span class="app-mark" aria-hidden="true"></span>
-    <label class="ui-sr-only" for="project">Project</label>
-    <select id="project" class="ui-select app-picker" aria-label="Project">
-      <option value="">All projects</option>
-    </select>
+    <button class="ui-btn ui-btn-quiet app-menu" id="nav-open" type="button" aria-label="Menu" aria-controls="nav" aria-expanded="false"><span class="app-mark" aria-hidden="true"></span></button>
+    <button class="ui-btn ui-btn-quiet app-crumbs" id="crumbs" type="button" aria-label="Where you are. Open the menu"></button>
     <nav class="ui-tabs" aria-label="Sections" id="toptabs"></nav>
     <span id="link" class="app-link" role="status" aria-live="polite"></span>
   </header>
@@ -58,6 +55,8 @@
     <button class="ui-btn ui-btn-danger" id="stop-yes" type="button">Stop</button>
   </div>
 </dialog>
+<div class="app-navscrim" id="nav-scrim" hidden></div>
+<nav class="app-nav" id="nav" aria-label="Projects and chats" hidden></nav>
 <div class="ui-toasts" id="toasts" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>
