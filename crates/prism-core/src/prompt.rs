@@ -273,6 +273,9 @@ mod tests {
         assert!(out.contains("<file path=\"CLAUDE.md\">\nroot rules"));
         assert!(!out.contains("nested"));
         assert!(out.contains("- Agent: Delegate a task to a subagent"));
-        assert!(out.contains("- design:ui: "));
+        assert!(
+            !out.contains("design:ui"),
+            "the guides are the owner pack's"
+        );
     }
 }

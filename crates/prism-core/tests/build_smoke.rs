@@ -101,7 +101,7 @@ fn a_check_that_runs_no_tests_turns_the_card_red() {
     p.save(&ws).unwrap();
     // The first card (the tests) is held, so the card runs against the check as the project has it.
     prism_core::build::edit(&ws, &p.id, |p| {
-        p.ensure_tests_card();
+        p.ensure_tests_card(&ws);
         p.hold("T00", true);
     })
     .unwrap();

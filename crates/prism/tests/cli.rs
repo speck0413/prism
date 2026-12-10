@@ -716,6 +716,14 @@ impl Env {
         .unwrap();
     }
 
+    /// Turn the owner pack on (design guides, council prompts): `[packs] owner = true`.
+    fn owner_pack(&self) {
+        let cfg = self.workspace().join(".prism/prism.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("owner = false"), "template changed");
+        std::fs::write(&cfg, text.replacen("owner = false", "owner = true", 1)).unwrap();
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         let out = self.prism(args);
         assert!(
@@ -2003,6 +2011,7 @@ fn a_raised_inline_limit_moves_large_rules_into_the_prompt() {
 fn design_guides_are_built_in_and_a_workspace_file_wins() {
     let env = Env::new();
     env.init_plain();
+    env.owner_pack();
     let ui = env.ok(&["ctx", "load", "design:ui"]);
     for id in ["UI-01", "UI-50", "UI-99"] {
         assert!(ui.contains(&format!("**{id}**")), "{id}");
@@ -4147,13 +4156,11 @@ fn design_prints_the_prism_kit_and_the_shell_passes_ui_check() {
 
 // ---- design kit, usability guide and the UI kickoff ----
 
-const KIT_FILES: [&str; 13] = [
+const KIT_FILES: [&str; 11] = [
     "guide/ui-guide.md",
     "guide/markdown-guide.md",
     "guide/usability.md",
     "guide/egui.md",
-    "cards/ui-card.md",
-    "cards/egui-card.md",
     "web/tokens.css",
     "web/base.css",
     "web/shell.html",
@@ -4167,6 +4174,7 @@ const KIT_FILES: [&str; 13] = [
 fn design_kit_writes_every_file_and_refuses_to_overwrite_without_force() {
     let env = Env::new();
     env.init_plain();
+    env.owner_pack();
     let dir = env.path("kit");
     let d = dir.to_str().unwrap();
     env.ok(&["design", "kit", d]);
@@ -4267,40 +4275,13 @@ fn the_kit_tokens_ts_and_theme_rs_carry_the_same_colours_as_tokens_css() {
 fn design_usability_is_a_built_in_item_with_ids_and_sources() {
     let env = Env::new();
     env.init_plain();
+    env.owner_pack();
     assert!(env.ok(&["ctx", "list"]).contains("- design:usability: "));
     let g = env.ok(&["ctx", "load", "design:usability"]);
     for n in 1..=39 {
         assert!(g.contains(&format!("**UX-{n:02}**")), "UX-{n:02}");
     }
     assert!(g.contains("## 5. Sources") && g.contains("[S1]"));
-}
-
-#[test]
-fn both_cards_end_with_a_short_usability_must_list() {
-    let env = Env::new();
-    env.init_plain();
-    let dir = env.path("kit");
-    env.ok(&["design", "kit", dir.to_str().unwrap()]);
-    for card in ["cards/ui-card.md", "cards/egui-card.md"] {
-        let text = std::fs::read_to_string(dir.join(card)).unwrap();
-        let (_, tail) = text.split_once("Usability (must").expect(card);
-        assert!(tail.trim().lines().count() <= 8, "{card}: {tail}");
-        let lower = tail.to_lowercase();
-        for w in [
-            "2 clicks",
-            "palette",
-            "search",
-            "keyboard",
-            "focus",
-            "shortcut",
-            "disclosure",
-            "undo",
-            "error",
-        ] {
-            assert!(lower.contains(w), "{card} lacks {w}");
-        }
-        assert!(text.contains("design:usability"), "{card}");
-    }
 }
 
 fn detect_ui_in(files: &[(&str, &str)]) -> String {
@@ -5260,4 +5241,21 @@ fn line_chat_with_a_pi_model_runs_pi_and_a_switch_from_claude_starts_fresh() {
         !argv.iter().any(|a| a == "live-1"),
         "pi was asked to resume Claude's session: {argv:?}"
     );
+}
+
+#[test]
+fn the_design_guides_are_offered_only_while_the_owner_pack_is_on() {
+    let env = Env::new();
+    env.init_plain();
+    assert!(!env.ok(&["ctx", "list"]).contains("design:"));
+    assert!(!env.prism(&["ctx", "load", "design:ui"]).status.success());
+    assert!(!env.workspace().join(".prism/design/ui.md").exists());
+    assert!(!env
+        .workspace()
+        .join(".prism/prompts/council-chair.md")
+        .exists());
+    assert!(!env
+        .workspace()
+        .join(".prism/agents/council-chair.md")
+        .exists());
 }

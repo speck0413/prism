@@ -1,11 +1,6 @@
 === ctx list ===
 Load an item with `prism ctx load <name>` when the task needs it.
 - skill:deploy: How to deploy
-- design:ui: GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark
-- design:markdown: markdown editing and display rules (MD-nn)
-- design:egui: UI guide for egui: tokens as Visuals/Style, which rules apply
-- design:usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
-- design:video: narrated demo video rules (VD-nn): live capture, narration, captions, self-check
 - mcp:fs: MCP server (stdio npx server); loading it enables the server for the session
 === ctx load mcp:fs ===
 mcp:fs will be enabled; end your turn and you will be resumed with it.

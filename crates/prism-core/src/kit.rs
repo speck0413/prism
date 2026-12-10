@@ -18,8 +18,6 @@ pub fn files() -> Vec<(&'static str, &'static str)> {
         ("guide/markdown-guide.md", design("markdown")),
         ("guide/usability.md", design("usability")),
         ("guide/egui.md", design("egui")),
-        ("cards/ui-card.md", context::UI_CARD),
-        ("cards/egui-card.md", context::EGUI_CARD),
         ("web/tokens.css", context::UI_TOKENS),
         ("web/base.css", context::UI_BASE),
         ("web/shell.html", context::UI_SHELL),

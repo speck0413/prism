@@ -101,6 +101,13 @@ depth_feature = "quick"          # the same for Add a feature
 depth_bugfix = "quick"           # the same for Fix a bug
 import_skip = ["node_modules/", "vendor/", "target/", "dist/", "build/", ".venv/", "__pycache__/", "*.lock", "package-lock.json", "*.min.js", "*.map", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.ico", "*.pdf", "*.zip", "*.gz", "*.tar", "*.jar", "*.woff", "*.woff2", "*.ttf", "*.otf", "*.mp4", "*.mp3", "*.wav", "*.bin", "*.exe", "*.dll", "*.so", "*.dylib"]  # what Import app leaves out of its file list: folder/ anywhere, *.ext, or a file name
 
+[review]
+enabled = true                   # after a run's check passes (and a build's last card) a fresh read-only model checks the change against the request; false: no review
+model = ""                       # a family word, an id or one of your [models.*]; empty = the small model of [route]
+
+[packs]
+owner = false                    # optional prompt bundles, set in your user settings file. The owner pack: narrated-video and end-to-end rules for Plan and Build, the design guides, the council retro prompts
+
 [escalate]                       # what a failed check does
 auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
 default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop

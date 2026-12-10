@@ -250,8 +250,8 @@ fn build_cards(
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
         p.recover();
-        p.ensure_tests_card();
-        p.ensure_final();
+        p.ensure_tests_card(ws);
+        p.ensure_final(ws);
         if p.build_branch.is_empty() {
             p.build_branch = branch_name(&p);
         }
@@ -274,8 +274,8 @@ fn build_cards(
             roll_in(ws, plan_id, r)?;
         }
         let next = edit(ws, plan_id, |p| {
-            p.ensure_tests_card();
-            p.ensure_final();
+            p.ensure_tests_card(ws);
+            p.ensure_final(ws);
             match pick(p) {
                 Pick::Card(t) => {
                     let c = p.cards.entry(t.id.clone()).or_default();
@@ -394,7 +394,7 @@ fn try_split(ws: &Workspace, plan_id: &str, r: &mut dyn Runner, id: &str) -> Res
             c.status = Status::NotStarted;
         }
         p.split(id, pieces);
-        p.ensure_final();
+        p.ensure_final(ws);
     })?;
     Ok(Some(()))
 }
@@ -425,7 +425,7 @@ fn roll_in(ws: &Workspace, plan_id: &str, r: &mut dyn Runner) -> Result<()> {
                         changed.push(e.id.clone());
                     }
                 }
-                p.ensure_final();
+                p.ensure_final(ws);
                 p.build_note = if changed.is_empty() {
                     if o.note.trim().is_empty() {
                         crate::templates::message(None, "build_comments_none", &[])
@@ -495,9 +495,9 @@ fn discard_changes(root: &std::path::Path) -> Result<()> {
 // ---- the real runner --------------------------------------------------------------------
 
 /// The words of a card's run: what to build, and how a tester looks at it.
-pub fn card_request(t: &Ticket) -> String {
+pub fn card_request(ws: &Workspace, t: &Ticket) -> String {
     crate::templates::text(
-        None,
+        Some(ws),
         "build-card",
         &[
             ("title", t.title.trim()),
@@ -649,7 +649,7 @@ impl Runner for RealRunner {
             String::new()
         };
         let mut opts = Opts {
-            request: card_request(card),
+            request: card_request(&self.ws, card),
             tests,
             own: own.clone(),
             ..Opts::default()

@@ -24,32 +24,29 @@ pub fn breakdown(
 /// Files read from the workspace root as `rules:<file>`.
 pub const RULES_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
-/// Built-in design guides: `(name, text)`; their manifest lines are `design_<name>` in
-/// `prompts/messages.md`.
+/// Built-in design guides of the owner pack: `(name, text)`; their manifest lines are
+/// `design_<name>` in `prompts/owner-rules.md`. They are offered only while `[packs] owner` is on.
 const DESIGN: [(&str, &str); 5] = [
-    ("ui", include_str!("defaults/design/ui.md")),
-    ("markdown", include_str!("defaults/design/markdown.md")),
-    ("egui", include_str!("defaults/design/egui.md")),
-    ("usability", include_str!("defaults/design/usability.md")),
-    ("video", include_str!("defaults/design/video.md")),
+    ("ui", include_str!("defaults/owner/design/ui.md")),
+    (
+        "markdown",
+        include_str!("defaults/owner/design/markdown.md"),
+    ),
+    ("egui", include_str!("defaults/owner/design/egui.md")),
+    (
+        "usability",
+        include_str!("defaults/owner/design/usability.md"),
+    ),
+    ("video", include_str!("defaults/owner/design/video.md")),
 ];
 
-/// The design guides and cards `prism init` writes to `.prism/design/`, where they can be
-/// edited: `(name, text)`.
+/// The design guides `prism init` writes to `.prism/design/` when the owner pack is on, where
+/// they can be edited: `(name, text)`.
 pub fn design_defaults() -> Vec<(&'static str, &'static str)> {
-    let mut all: Vec<(&str, &str)> = DESIGN.to_vec();
-    all.push(("ui-card", UI_CARD));
-    all.push(("egui-card", EGUI_CARD));
-    all
+    DESIGN.to_vec()
 }
 
-/// The cards sit beside the guides but are not items of their own.
-const CARDS: [&str; 2] = ["ui-card", "egui-card"];
-
-/// The condensed UI rules put in front of agents working on a `ui: true` task, and the files
-/// `prism design` prints.
-pub const UI_CARD: &str = include_str!("defaults/design/ui-card.md");
-pub const EGUI_CARD: &str = include_str!("defaults/design/egui-card.md");
+/// The files `prism design` prints.
 pub const UI_TOKENS: &str = include_str!("defaults/design/tokens.css");
 pub const UI_BASE: &str = include_str!("defaults/design/base.css");
 pub const UI_SHELL: &str = include_str!("defaults/design/shell.html");
@@ -72,25 +69,6 @@ pub fn ui_shots(paths: &str) -> Result<String> {
 /// The built-in text of the design guide `name` (`ui`, `markdown`, `egui`, `usability`).
 pub fn builtin_design(name: &str) -> Option<&'static str> {
     DESIGN.iter().find(|(n, _)| *n == name).map(|d| d.1)
-}
-
-/// The UI card for the project: the egui one when `[design] ui = "egui"`, or, with nothing
-/// recorded, when `Cargo.toml` names egui or eframe; else the web one. A
-/// `.prism/design/<name>.md` file with the card's name replaces the built-in text.
-pub fn ui_card(ws: &Workspace) -> String {
-    let egui = match crate::config::Config::load(ws).map(|c| c.design.ui) {
-        Ok(ui) if matches!(ui.as_str(), "egui") => true,
-        Ok(ui) if matches!(ui.as_str(), "web" | "web-react") => false,
-        _ => crate::text::read(ws.root.join("Cargo.toml"))
-            .is_ok_and(|t| t.contains("eframe") || t.contains("egui")),
-    };
-    let (name, built_in) = if egui {
-        ("egui-card", EGUI_CARD)
-    } else {
-        ("ui-card", UI_CARD)
-    };
-    crate::text::read(ws.design_dir().join(format!("{name}.md")))
-        .unwrap_or_else(|_| built_in.to_string())
 }
 
 /// Environment variable naming the session a `prism` command runs under (set by the backend).
@@ -190,14 +168,16 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
     for s in crate::skills::list(ws)? {
         out.push(Entry::plain(format!("skill:{}", s.name), s.description));
     }
-    for (name, _) in DESIGN {
-        out.push(Entry::plain(
-            format!("design:{name}"),
-            msg(ws, &format!("design_{name}"), &[]),
-        ));
+    if crate::templates::owner_pack(ws) {
+        for (name, _) in DESIGN {
+            out.push(Entry::plain(
+                format!("design:{name}"),
+                crate::templates::entry(Some(ws), "owner-rules", &format!("design_{name}"), &[]),
+            ));
+        }
     }
     for name in workspace_designs(ws) {
-        if !DESIGN.iter().any(|(n, _)| *n == name) && !CARDS.contains(&name.as_str()) {
+        if !DESIGN.iter().any(|(n, _)| *n == name) || !crate::templates::owner_pack(ws) {
             out.push(Entry::plain(
                 format!("design:{name}"),
                 msg(ws, "ctx_design_workspace", &[]),
@@ -322,7 +302,10 @@ fn design(ws: &Workspace, name: &str) -> Result<String> {
     if path.is_file() {
         return crate::text::read(&path).with_context(|| format!("reading {}", path.display()));
     }
-    match DESIGN.iter().find(|(n, _)| *n == name) {
+    match DESIGN
+        .iter()
+        .find(|(n, _)| *n == name && crate::templates::owner_pack(ws))
+    {
         Some((_, text)) => Ok((*text).to_string()),
         None => bail!("no design guide {name:?}"),
     }

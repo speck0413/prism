@@ -40,46 +40,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/mcp-continue.md"),
     ),
     (
-        "council-member",
-        include_str!("defaults/prompts/council-member.md"),
-    ),
-    (
-        "council-chair",
-        include_str!("defaults/prompts/council-chair.md"),
-    ),
-    (
-        "council-reply",
-        include_str!("defaults/prompts/council-reply.md"),
-    ),
-    (
-        "council-evidence",
-        include_str!("defaults/prompts/council-evidence.md"),
-    ),
-    (
-        "council-table",
-        include_str!("defaults/prompts/council-table.md"),
-    ),
-    (
-        "company/README",
-        include_str!("defaults/prompts/company/README.md"),
-    ),
-    (
-        "company/record",
-        include_str!("defaults/prompts/company/record.md"),
-    ),
-    (
-        "company/retro",
-        include_str!("defaults/prompts/company/retro.md"),
-    ),
-    (
-        "company/make-company-specific",
-        include_str!("defaults/prompts/company/make-company-specific.md"),
-    ),
-    (
-        "company/benchmark-from-records",
-        include_str!("defaults/prompts/company/benchmark-from-records.md"),
-    ),
-    (
         "topic-access",
         include_str!("defaults/prompts/topic-access.md"),
     ),
@@ -158,6 +118,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "plan-history",
         include_str!("defaults/prompts/plan-history.md"),
     ),
+    ("review", include_str!("defaults/prompts/review.md")),
+    ("review-fix", include_str!("defaults/prompts/review-fix.md")),
     ("check-run", include_str!("defaults/prompts/check-run.md")),
     ("check-e2e", include_str!("defaults/prompts/check-e2e.md")),
     (
@@ -221,9 +183,56 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The templates of the owner pack (`[packs] owner = true`): `prism init` writes them only then.
+/// They are still built in, so a workspace that edits one keeps the file's text.
+pub const OWNER: &[(&str, &str)] = &[
+    (
+        "owner-rules",
+        include_str!("defaults/owner/prompts/owner-rules.md"),
+    ),
+    (
+        "council-member",
+        include_str!("defaults/owner/prompts/council-member.md"),
+    ),
+    (
+        "council-chair",
+        include_str!("defaults/owner/prompts/council-chair.md"),
+    ),
+    (
+        "council-reply",
+        include_str!("defaults/owner/prompts/council-reply.md"),
+    ),
+    (
+        "council-evidence",
+        include_str!("defaults/owner/prompts/council-evidence.md"),
+    ),
+    (
+        "council-table",
+        include_str!("defaults/owner/prompts/council-table.md"),
+    ),
+];
+
 /// The built-in text of template `name`.
 pub fn default_text(name: &str) -> Option<&'static str> {
-    DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+    DEFAULTS
+        .iter()
+        .chain(OWNER)
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| *t)
+}
+
+/// Whether the owner pack is on for `ws` (`[packs] owner`, usually set in the user settings file).
+pub fn owner_pack(ws: &Workspace) -> bool {
+    crate::config::Config::load(ws).is_ok_and(|c| c.packs.owner)
+}
+
+/// The owner pack's rules for Plan and Build: empty while the pack is off.
+pub fn owner_rules(ws: &Workspace) -> String {
+    if owner_pack(ws) {
+        text(Some(ws), "owner-rules", &[]).trim().to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// A template: its settings and its body.
@@ -377,7 +386,8 @@ fn fill<'a>(line: &str, get: &dyn Fn(&str) -> Option<&'a str>) -> String {
 /// Existing files are never touched.
 pub fn write_defaults(ws: &Workspace) -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut created = Vec::new();
-    for (name, text) in DEFAULTS {
+    let owner: &[(&str, &str)] = if owner_pack(ws) { OWNER } else { &[] };
+    for (name, text) in DEFAULTS.iter().chain(owner) {
         let path = ws.dir().join("prompts").join(format!("{name}.md"));
         if path.exists() {
             continue;
@@ -524,7 +534,7 @@ mod tests {
         for (name, _) in DEFAULTS {
             let base = name.rsplit('/').next().unwrap();
             // The prompts the prism writes for its own files are read by other paths.
-            if matches!(*name, "messages" | "ui-check") || name.starts_with("company/") {
+            if matches!(*name, "messages" | "ui-check") {
                 continue;
             }
             assert!(

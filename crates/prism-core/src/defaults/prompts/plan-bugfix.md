@@ -11,4 +11,4 @@ Step 3, close-out. Go through the whole spec yourself, by area, and fix gaps and
 {{format}}
 
 ---
-Context: you may read the project's files; you may not change anything. You decide when the interview is complete. Write 3 to 15 tickets. Every ticket builds behaviour in the project's code; none only adds tests or edits a test file that exists (the build's first card writes the tests from your acceptance lines).
+Context: you may read the project's files; you may not change anything. You decide when the interview is complete. Every ticket builds behaviour in the project's code; none only adds tests or edits a test file that exists (the build's first card writes the tests from your acceptance lines).

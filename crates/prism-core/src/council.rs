@@ -158,6 +158,9 @@ pub fn retro(
     since: Option<&str>,
     log: &mut dyn FnMut(&str),
 ) -> Result<PathBuf> {
+    if !setup.config.packs.owner {
+        bail!(templates::message(Some(ws), "retro_needs_pack", &[]));
+    }
     let council = setup
         .config
         .council

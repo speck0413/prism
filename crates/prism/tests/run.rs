@@ -69,6 +69,8 @@ impl Env {
         if let Some(t) = test {
             text = set_toml(&text, "checks", "test", &format!("{t:?}"));
         }
+        // The review is its own call; the tests that count calls leave it off (see the review test).
+        text = set_toml(&text, "review", "enabled", "false");
         std::fs::write(&cfg, text).unwrap();
         env
     }
@@ -773,4 +775,72 @@ fn without_a_fallback_list_a_usage_limit_stops_the_run_as_before() {
     assert_eq!(env.agy_calls(), 0, "no fallback");
     assert!(!t.contains("Fallback"), "{t}");
     assert!(env.fallbacks().is_empty());
+}
+
+#[test]
+fn a_passing_check_is_followed_by_one_read_only_review_whose_findings_go_back_once() {
+    let env = Env::new(Some("test -f built"));
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, set_toml(&t, "review", "enabled", "true")).unwrap();
+    env.hook(1, "touch built");
+    // The reviewer's signal names the line; the agent is sent what it wrote, once.
+    std::fs::write(
+        env.path("t/reply.2"),
+        "2: the empty state is missing.\\nSIGNAL: changes_needed 2",
+    )
+    .unwrap();
+    env.ok(&["run", "add the list view"]);
+    assert_eq!(
+        env.calls(),
+        3,
+        "run, review, fix; the second review never happens"
+    );
+    assert!(
+        env.stdin(2).contains("add the list view"),
+        "{}",
+        env.stdin(2)
+    );
+    let argv = env.call(2);
+    let tools = flag(&argv, "--tools");
+    assert!(
+        !tools.contains("Edit") && !tools.contains("Write"),
+        "the reviewer is read-only: {tools}"
+    );
+    assert!(env.stdin(3).contains("the empty state is missing"));
+    assert!(env.call(3).contains(&"--resume".to_string()));
+    // A review that finds nothing ends the run with no extra call.
+    let env = Env::new(Some("test -f built"));
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, set_toml(&t, "review", "enabled", "true")).unwrap();
+    env.hook(1, "touch built");
+    env.ok(&["run", "add the list view"]);
+    assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn a_run_is_not_told_about_subagents_it_cannot_use() {
+    let env = Env::new(Some("test -f built"));
+    env.hook(1, "touch built");
+    env.ok(&["run", "fix it"]);
+    let argv = env.call(1);
+    let system = flag(&argv, "--system-prompt").to_lowercase();
+    assert!(!system.contains("subagent"), "{system}");
+    assert!(!system.contains("- agent:"), "{system}");
+}
+
+#[test]
+fn a_missing_fact_is_stored_as_one_line() {
+    let (env, _) = stopped_env();
+    env.ok(&[
+        "run",
+        "--continue",
+        "--option",
+        "add-fact",
+        "--text",
+        "ids are u16\n  in wire.rs",
+    ]);
+    let rules = std::fs::read_to_string(env.workspace().join("CLAUDE.md")).unwrap();
+    assert!(rules.ends_with("\nids are u16 in wire.rs\n"), "{rules}");
 }

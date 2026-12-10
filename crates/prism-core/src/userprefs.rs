@@ -143,6 +143,18 @@ fn strip_protected(project: &mut toml::Value) -> Vec<String> {
             }
         }
     }
+    // `[chat] router` runs a shell command to pick a model: only the user's file may name one.
+    // `auto` and `off` are words, not commands, so a project (and `prism init`'s file) may keep them.
+    if let Some(toml::Value::Table(chat)) = project.get_mut("chat") {
+        let command = chat
+            .get("router")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| !matches!(r.trim(), "auto" | "off" | ""));
+        if command {
+            chat.remove("router");
+            out.push("chat.router".into());
+        }
+    }
     for (table, key) in PROTECTED {
         let Some(toml::Value::Table(entries)) = project.get_mut(table) else {
             continue;
@@ -323,5 +335,33 @@ mod tests {
         assert!(warn.iter().any(|w| w.contains("models.qwen4.base_url")
             && w.contains("u.toml")
             && w.contains("p.toml")));
+    }
+
+    #[test]
+    fn a_project_router_command_is_dropped_and_never_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let (u, p) = (t.path().join("u.toml"), t.path().join("p.toml"));
+        w(&u, "[chat]\nrouter = \"auto\"\n");
+        w(&p, "[chat]\nrouter = \"touch ran.txt\"\neffort = \"low\"\n");
+        let (text, warn) = layered_at(None, &u, &p).unwrap();
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.chat.router, "auto");
+        assert_eq!(
+            c.chat.effort, "low",
+            "the rest of [chat] stays the project's"
+        );
+        assert_eq!(warn.len(), 1);
+        assert!(warn[0].contains("chat.router") && warn[0].contains("u.toml"));
+        assert!(!t.path().join("ran.txt").exists());
+        // The words `auto` and `off` are not commands: a project may keep them, silently.
+        w(&p, "[chat]\nrouter = \"off\"\n");
+        let (text, warn) = layered_at(None, &u, &p).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().chat.router, "off");
+        assert!(warn.is_empty());
+        // The user's own file may name a command.
+        w(&u, "[chat]\nrouter = \"my-router\"\n");
+        w(&p, "");
+        let (text, _) = layered_at(None, &u, &p).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().chat.router, "my-router");
     }
 }

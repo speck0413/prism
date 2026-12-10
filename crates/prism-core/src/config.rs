@@ -44,6 +44,8 @@ pub struct Config {
     pub topics: TopicsConfig,
     pub chat: ChatConfig,
     pub plan: PlanConfig,
+    pub review: ReviewConfig,
+    pub packs: PacksConfig,
     /// `[fallback]`: where a chat or run goes when its harness is unavailable (user file only).
     pub fallback: crate::fallback::FallbackConfig,
 }
@@ -484,6 +486,36 @@ impl Default for BuildConfig {
     }
 }
 
+/// `[review]`: the fresh, read-only look at a finished change that a run's passing check (and a
+/// build's final card) is followed by.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ReviewConfig {
+    /// False turns the review off.
+    pub enabled: bool,
+    /// The reviewer's model (a family word, an id or a `[models.<name>]` entry); empty uses the
+    /// small model of `[route]`.
+    pub model: String,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: String::new(),
+        }
+    }
+}
+
+/// `[packs]`: optional bundles of prompts, off by default.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PacksConfig {
+    /// The owner pack: the narrated-video and end-to-end rules for Plan and Build, the design
+    /// guides and the council retro prompts. Set it in the user settings file.
+    pub owner: bool,
+}
+
 /// `[budget]`: what a whole run may spend, over all its rounds.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
@@ -910,6 +942,8 @@ impl Default for Config {
             topics: TopicsConfig::default(),
             chat: ChatConfig::default(),
             plan: PlanConfig::default(),
+            review: ReviewConfig::default(),
+            packs: PacksConfig::default(),
             fallback: Default::default(),
         }
     }
@@ -1063,6 +1097,8 @@ mod tests {
             ("route", format!("{:?}", d.route)),
             ("chat", format!("{:?}", d.chat)),
             ("plan", format!("{:?}", d.plan)),
+            ("review", format!("{:?}", d.review)),
+            ("packs", format!("{:?}", d.packs)),
         ];
         for (section, debug) in sections {
             let body = template

@@ -93,6 +93,11 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     if call.no_subagents {
         req.spec.agents.clear();
+        // The system prompt was rendered with the workspace's subagents: render it again
+        // without their rules and the Agent tool line, which this call cannot use.
+        if !setup.agents.is_empty() {
+            req.spec.system_prompt = crate::prompt::render_workspace(ws, &setup.config, false)?;
+        }
     }
     if let Some(n) = call.max_turns {
         req.spec.guard.max_turns_per_call = n;

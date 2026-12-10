@@ -9,23 +9,27 @@ const SYSTEM: &str = include_str!("defaults/system.md");
 /// Whether `name` is one of the helpers `prism init` writes (they keep runs and the council
 /// working, so the windows offer no Remove for them).
 pub fn is_builtin_agent(name: &str) -> bool {
-    AGENTS.iter().any(|(n, _)| *n == name)
+    AGENTS.iter().chain(&OWNER_AGENTS).any(|(n, _)| *n == name)
 }
 
-pub(crate) const AGENTS: [(&str, &str); 6] = [
-    ("run", include_str!("defaults/agents/run.md")),
+/// The council's agents: written only while the owner pack is on.
+pub(crate) const OWNER_AGENTS: [(&str, &str); 3] = [
     (
         "council-economist",
-        include_str!("defaults/agents/council-economist.md"),
+        include_str!("defaults/owner/agents/council-economist.md"),
     ),
     (
         "council-skeptic",
-        include_str!("defaults/agents/council-skeptic.md"),
+        include_str!("defaults/owner/agents/council-skeptic.md"),
     ),
     (
         "council-chair",
-        include_str!("defaults/agents/council-chair.md"),
+        include_str!("defaults/owner/agents/council-chair.md"),
     ),
+];
+
+pub(crate) const AGENTS: [(&str, &str); 3] = [
+    ("run", include_str!("defaults/agents/run.md")),
     ("worker", include_str!("defaults/agents/worker.md")),
     ("explorer", include_str!("defaults/agents/explorer.md")),
 ];
@@ -46,15 +50,19 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
     write_new(&ws.mcp_path(), MCP, &mut created)?;
     write_new(&ws.dir().join(".gitignore"), GITIGNORE, &mut created)?;
     created.extend(crate::templates::write_defaults(&ws)?);
+    let owner = crate::templates::owner_pack(&ws);
     make_dir(&ws.design_dir(), &mut created)?;
-    for (name, text) in crate::context::design_defaults() {
-        write_new(
-            &ws.design_dir().join(format!("{name}.md")),
-            text,
-            &mut created,
-        )?;
+    if owner {
+        for (name, text) in crate::context::design_defaults() {
+            write_new(
+                &ws.design_dir().join(format!("{name}.md")),
+                text,
+                &mut created,
+            )?;
+        }
     }
-    for (name, text) in AGENTS {
+    let owner_agents: &[(&str, &str)] = if owner { &OWNER_AGENTS } else { &[] };
+    for (name, text) in AGENTS.iter().chain(owner_agents) {
         write_new(
             &ws.agents_dir().join(format!("{name}.md")),
             text,
@@ -302,6 +310,42 @@ mod tests {
         assert!(std::fs::read_to_string(h.join("prism.toml"))
             .unwrap()
             .contains("permission_mode"));
+    }
+
+    #[test]
+    fn the_owner_pack_is_written_only_when_it_is_on_and_the_dead_prompts_are_gone() {
+        let off = tempfile::tempdir().unwrap();
+        init(off.path()).unwrap();
+        let h = off.path().join(".prism");
+        for f in [
+            "design/ui.md",
+            "design/ui-card.md",
+            "prompts/council-chair.md",
+            "prompts/owner-rules.md",
+            "agents/council-chair.md",
+            "prompts/company/README.md",
+        ] {
+            assert!(!h.join(f).exists(), "{f}");
+        }
+        assert!(h.join("prompts/review.md").exists());
+        let on = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(on.path().join(".prism")).unwrap();
+        std::fs::write(
+            on.path().join(".prism/prism.toml"),
+            "[packs]\nowner = true\n",
+        )
+        .unwrap();
+        init(on.path()).unwrap();
+        let h = on.path().join(".prism");
+        for f in [
+            "design/ui.md",
+            "prompts/council-chair.md",
+            "prompts/owner-rules.md",
+            "agents/council-chair.md",
+        ] {
+            assert!(h.join(f).exists(), "{f}");
+        }
+        assert!(!h.join("design/ui-card.md").exists());
     }
 
     #[test]

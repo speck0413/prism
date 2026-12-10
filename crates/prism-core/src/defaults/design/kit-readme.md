@@ -10,7 +10,6 @@ truth, so change the built-in files there, not here.
 | `guide/usability.md` | The usability guide: rules `UX-nn` with sources |
 | `guide/markdown-guide.md` | Rules `MD-nn` for editing and showing markdown |
 | `guide/egui.md` | The same tokens and rules translated for egui 0.35 |
-| `cards/ui-card.md`, `cards/egui-card.md` | The short cards agents get on every UI task |
 | `web/tokens.css` | Design tokens as `--ui-*` variables, light and dark |
 | `web/base.css` | The `ui-*` component classes |
 | `web/shell.html` | The app frame: tab row, ribbon, sidebar, tabbed main, bottom panel, status bar |

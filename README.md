@@ -14,8 +14,8 @@ only from `<workspace>/.prism/`, and records every call (tokens, cache, cost, to
 
 Context is lazy: the system prompt carries a manifest of skills, rules, memory, design guides and MCP
 servers, and the agent loads an item with `prism ctx load <name>` when it needs it. MCP servers are
-attached only when enabled for a session. Built-in design guides (`design:ui`, `design:markdown`,
-`design:egui`, `design:usability`) can be overridden per workspace in `.prism/design/`. `prism init` records the project's UI type (`[design] ui`), and for a UI project the agent starts from the house-style kit (`prism design kit DIR`).
+attached only when enabled for a session. The owner pack (`[packs] owner = true` in the user settings file, off by default) adds the built-in design guides (`design:ui`, `design:markdown`,
+`design:egui`, `design:usability`), which can be overridden per workspace in `.prism/design/`. `prism init` records the project's UI type (`[design] ui`), and for a UI project the agent starts from the house-style kit (`prism design kit DIR`).
 
 Everything a model reads is an editable markdown file under `.prism/` (the system prompt, the
 run and council prompts, every canary question); `prism init`

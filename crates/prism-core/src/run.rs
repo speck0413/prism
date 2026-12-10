@@ -297,7 +297,8 @@ fn add_fact(ws: &Workspace, fact: &str) -> Result<()> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(fact.trim());
+    // A fact is one line of the rules file, however the person typed it.
+    text.push_str(&fact.split_whitespace().collect::<Vec<_>>().join(" "));
     text.push('\n');
     std::fs::write(&path, text)?;
     Ok(())
@@ -536,6 +537,11 @@ fn run_locked(
         format!("{request}\n\n{check_line}")
     };
     let mut resume = None;
+    // The review reads a passing change once; its findings go to the agent once.
+    let mut reviewed = !(cfg.review.enabled
+        && matches!(opts.tests, Tests::Off | Tests::Final)
+        && !opts.unfrozen
+        && !opts.blind);
     // The list keys of the harnesses that said they are unavailable during this run.
     let mut unavailable: Vec<String> = Vec::new();
     let mut ri = 0usize;
@@ -801,6 +807,22 @@ fn run_locked(
             }
             let zero = matches!(result, CheckResult::Exit(0));
             match judge(need, zero, read_report(ws)) {
+                Judged::Pass if !reviewed => {
+                    reviewed = true;
+                    let left = (cfg.budget.run_usd > 0.0)
+                        .then_some(cfg.budget.run_usd - state.spent_usd)
+                        .filter(|l| *l > 0.0);
+                    let found = review(ws, setup, opts, &request, left, &mut state, log);
+                    if crate::stop::cancelled() {
+                        return Ok(stopped_by_person(ws));
+                    }
+                    let Some(findings) = found else {
+                        return Ok(Outcome::Done);
+                    };
+                    prompt = templates::text(Some(ws), "review-fix", &[("findings", &findings)]);
+                    resume = Some((state.session_id.clone(), state.session_model.clone()));
+                    continue;
+                }
                 Judged::Pass => return Ok(Outcome::Done),
                 Judged::NoTests => lacking = Some(("build_no_tests", "run_no_tests_tail")),
                 Judged::Skipped => {
@@ -854,6 +876,82 @@ fn run_locked(
         state.save(ws);
         return Ok(Outcome::Choose(Box::new(rec)));
     }
+}
+
+/// The fresh, read-only look at a change whose check passed: the findings when the reviewer
+/// signals `changes_needed`, else `None` (also when the review itself could not run: it only
+/// ever adds, it never blocks). Prism reads the signal; the findings are passed on as written.
+fn review(
+    ws: &Workspace,
+    setup: &Setup,
+    opts: &Opts,
+    request: &str,
+    left: Option<f64>,
+    state: &mut RunState,
+    log: &mut dyn FnMut(&str),
+) -> Option<String> {
+    let cfg = &setup.config;
+    let model = match cfg.review.model.trim() {
+        "" => cfg.route.small.clone(),
+        m => m.to_string(),
+    };
+    log(&templates::message(
+        Some(ws),
+        "run_review",
+        &[("model", &setup.model_words(&model))],
+    ));
+    let agent = agents::Agent {
+        name: "review".into(),
+        description: String::new(),
+        model: Some(model.clone()),
+        tools: Some(["Read", "Grep", "Glob", "Bash"].map(String::from).to_vec()),
+        subagent: false,
+        backend: None,
+        compaction: None,
+        allow: Some(Vec::new()),
+        max_turns: None,
+        prompt: String::new(),
+    };
+    let spec_file = if opts.tests == Tests::Final {
+        "plan/spec.md"
+    } else {
+        ""
+    };
+    let per_call = cfg.guard.max_budget_usd_per_call;
+    let call = Call {
+        prompt: templates::text(
+            Some(ws),
+            "review",
+            &[("request", request), ("spec_file", spec_file)],
+        ),
+        agent: Some(agent),
+        model: Some(model),
+        effort: Some(cfg.route.effort_small.clone()).filter(|e| !e.is_empty()),
+        no_subagents: true,
+        max_budget_usd: left.filter(|l| per_call <= 0.0 || *l < per_call),
+        meta: Meta {
+            agent: Some("review".into()),
+            label: Some(request.chars().take(120).collect()),
+            ..Meta::default()
+        },
+        ..Call::default()
+    };
+    let out = dispatch(ws, setup, call).ok()?;
+    state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+    state.save(ws);
+    if out.error.is_some() || out.unavailable.is_some() || out.guard_tripped.is_some() {
+        return None;
+    }
+    let (signal, note) = parse_signal(&out.last_text);
+    if signal != Signal::ChangesNeeded {
+        return None;
+    }
+    log(&templates::message(
+        Some(ws),
+        "run_review_found",
+        &[("lines", &note)],
+    ));
+    Some(out.last_text.trim().to_string())
 }
 
 /// With `auto` on the last size there is no retry: the first failure stops.

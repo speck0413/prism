@@ -499,7 +499,7 @@ impl Plan {
 
     /// The last card: the acceptance lines of all the others, to run as one check. Made (or
     /// brought up to date) before the build starts and after the list changed.
-    pub fn ensure_final(&mut self) {
+    pub fn ensure_final(&mut self, ws: &Workspace) {
         let acc: Vec<String> = self
             .build_tickets()
             .iter()
@@ -509,9 +509,14 @@ impl Plan {
         if acc.is_empty() {
             return;
         }
-        let spec = crate::templates::text(None, "build-final", &[("checks", &acc.join("\n"))])
-            .trim()
-            .to_string();
+        let mut spec =
+            crate::templates::text(Some(ws), "build-final", &[("checks", &acc.join("\n"))])
+                .trim()
+                .to_string();
+        let owner = crate::templates::owner_rules(ws);
+        if !owner.is_empty() {
+            spec = format!("{spec}\n{owner}");
+        }
         if self.started(FINAL_ID) {
             return;
         }
@@ -530,7 +535,7 @@ impl Plan {
 
     /// The first card: the tests are set up before anything is built. Made once, at the front,
     /// when the plan has acceptance lines to turn into tests.
-    pub fn ensure_tests_card(&mut self) {
+    pub fn ensure_tests_card(&mut self, ws: &Workspace) {
         if self.tickets.iter().any(|t| t.id == TESTS_ID)
             || self
                 .build_tickets()
@@ -545,7 +550,7 @@ impl Plan {
                 id: TESTS_ID.into(),
                 title: "Set up the tests".into(),
                 acceptance: crate::templates::message(None, "build_tests_acceptance", &[]),
-                spec: crate::templates::text(None, "build-tests", &[])
+                spec: crate::templates::text(Some(ws), "build-tests", &[])
                     .trim()
                     .to_string(),
                 ..Ticket::default()
@@ -764,9 +769,33 @@ mod tests {
     }
 
     #[test]
+    fn the_build_cards_use_the_workspaces_own_copies_of_their_prompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::init::init(tmp.path()).unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::write(ws.dir().join("prompts/build-tests.md"), "MY TESTS\n").unwrap();
+        std::fs::write(
+            ws.dir().join("prompts/build-final.md"),
+            "MY FINAL {{checks}}\n",
+        )
+        .unwrap();
+        let mut p = Plan::new("x");
+        p.tickets = vec![Ticket {
+            id: "T01".into(),
+            title: "a".into(),
+            acceptance: "it works".into(),
+            ..Ticket::default()
+        }];
+        p.ensure_tests_card(&ws);
+        p.ensure_final(&ws);
+        assert_eq!(p.tickets[0].spec, "MY TESTS");
+        assert!(p.tickets.last().unwrap().spec.starts_with("MY FINAL"));
+    }
+
+    #[test]
     fn the_test_setup_card_is_made_once_at_the_front_when_there_is_something_to_test() {
         let mut p = Plan::new("x");
-        p.ensure_tests_card();
+        p.ensure_tests_card(&Workspace::at(std::path::Path::new("/nonexistent")));
         assert!(
             p.tickets.is_empty(),
             "no acceptance lines, no tests to set up"
@@ -777,8 +806,8 @@ mod tests {
             acceptance: "it works".into(),
             ..Ticket::default()
         }];
-        p.ensure_tests_card();
-        p.ensure_tests_card();
+        p.ensure_tests_card(&Workspace::at(std::path::Path::new("/nonexistent")));
+        p.ensure_tests_card(&Workspace::at(std::path::Path::new("/nonexistent")));
         assert_eq!(p.tickets.iter().filter(|t| t.id == TESTS_ID).count(), 1);
         assert_eq!(p.tickets[0].id, TESTS_ID);
         assert!(

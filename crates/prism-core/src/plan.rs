@@ -1530,7 +1530,7 @@ fn system_prompt(ws: &Workspace, plan: &Plan) -> String {
     let (batches, behaviours) = plan.depth.vars();
     let g = plan.import.clone().unwrap_or_default();
     let listed = g.listed.to_string();
-    templates::text(
+    let prompt = templates::text(
         Some(ws),
         plan.mode.template(),
         &[
@@ -1546,7 +1546,12 @@ fn system_prompt(ws: &Workspace, plan: &Plan) -> String {
             ("no_issues", &g.no_issues),
             ("note", &plan.idea),
         ],
-    )
+    );
+    // The owner pack's rules go to Plan and Build only (empty while the pack is off).
+    match templates::owner_rules(ws) {
+        rules if rules.is_empty() => prompt,
+        rules => format!("{prompt}\n\n{rules}"),
+    }
 }
 
 fn ask(

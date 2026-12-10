@@ -1012,7 +1012,7 @@ fn context_items_come_from_the_host_and_load_wrapped() {
         names.contains(&"skill:release") && names.contains(&"memory"),
         "{names:?}"
     );
-    assert!(names.iter().any(|n| n.starts_with("design:")), "{names:?}");
+    assert!(names.iter().all(|n| !n.starts_with("design:")), "{names:?}");
     let text = r.call("context.item", json!({"path": p, "name": "memory"}))["text"]
         .as_str()
         .unwrap()

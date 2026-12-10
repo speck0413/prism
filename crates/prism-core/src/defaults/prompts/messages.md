@@ -5,11 +5,6 @@ ctx_memory_desc: remembered facts, {{lines}} lines
 ctx_design_workspace: workspace design guide
 ctx_mcp_desc: MCP server ({{summary}}); loading it enables the server for the session
 ctx_mcp_requested: mcp:{{name}} will be enabled; end your turn and you will be resumed with it.
-design_ui: GUI rules (UI-nn): wording, layout, phone width, keyboard, light/dark
-design_markdown: markdown editing and display rules (MD-nn)
-design_egui: UI guide for egui: tokens as Visuals/Style, which rules apply
-design_usability: usability rules (UX-nn): reach, settings, keyboard, errors, undo, with sources
-design_video: narrated demo video rules (VD-nn): live capture, narration, captions, self-check
 mcp_enabled: mcp:{{name}} is now enabled
 check_needs_bash: Prism needs Git for Windows' bash to run this project's check.
 run_locked: Another `prism flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
@@ -31,6 +26,9 @@ guard_write_outside: {{path}} is outside the workspace ({{root}}); write and rem
 hook_denied: denied by {{ext}}
 hook_handler_failed: pre_tool handler in {{ext}} failed: {{error}}
 hook_failed: pre_tool hook failed: {{error}}
+retro_needs_pack: The council retro is part of the owner pack, which is off. Set `owner = true` under `[packs]` in your user settings file, then run `prism init` again to write its files.
+run_review: Reading the change against the request ({{model}}).
+run_review_found: The review found lines not met ({{lines}}). The agent fixes them once.
 run_escalated: Trying again in a new session on {{model}}.
 run_retry: The check `{{cmd}}` failed. Trying once more at the same size, in a new session.
 run_check_failed: The check `{{cmd}}` still fails after {{model}}.

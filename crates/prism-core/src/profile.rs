@@ -63,7 +63,10 @@ pub fn effective_allow(
 }
 
 fn shipped(name: &str) -> Option<Vec<String>> {
-    let (_, text) = crate::init::AGENTS.iter().find(|(n, _)| *n == name)?;
+    let (_, text) = crate::init::AGENTS
+        .iter()
+        .chain(&crate::init::OWNER_AGENTS)
+        .find(|(n, _)| *n == name)?;
     let (fields, _) = crate::frontmatter::parse(text);
     fields.get("allow").map(|a| {
         a.split(',')

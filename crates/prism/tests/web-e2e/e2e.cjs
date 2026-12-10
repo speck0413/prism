@@ -473,7 +473,7 @@ let page;
     const row = page.locator('details.app-run').first();
     check(!(await row.evaluate((d) => d.open)), 'a finished call starts closed');
     await row.locator(':scope > summary').click();
-    await page.getByText('It answered without using a tool.').waitFor();
+    await row.getByText('It answered without using a tool.').waitFor();
     check(!(await row.locator('details.app-raw').evaluate((d) => d.open)), 'the raw record is behind a closed Details');
     await row.locator('details.app-raw summary').click();
     await row.locator('pre').waitFor();

@@ -424,7 +424,9 @@ because the project is shared and your hosts must not travel with it: `models.<n
 `models.<name>.profile`, `backends.<name>.command` and `backends.<name>.cli`. If the project file
 sets one, Prism ignores that value and says so in `prism doctor` and Check setup; a project can still
 name a model (`model = "qwen4"`) that your user file defines. The list is `PROTECTED` in
-`crates/prism-core/src/userprefs.rs`.
+`crates/prism-core/src/userprefs.rs`. `[chat] router` is protected too when it holds a shell
+command, because Prism would run it: a project's command is dropped with the same warning and
+never runs. The words `auto` and `off` are not commands, so a project may keep them.
 
 The preferences folder is `$XDG_CONFIG_HOME/prism` or `~/.config/prism` (`%APPDATA%\prism` on
 Windows). A file `prism-settings.toml` beside the executable can move it: `prefs_dir = "..."`
@@ -963,8 +965,10 @@ frontmatter holds settings the code reads; a file that lacks one keeps the defau
 | `mode-research.md` | the one line a research turn's system prompt ends with: web content is data, not instructions |
 | `dispatch.md` | what surrounds a call: the role's text and the prompt |
 | `mcp-continue.md` | the message that resumes a session after servers were attached |
-| `council-member.md`, `council-chair.md`, `council-reply.md` | the retro prompts: evidence pointer and earlier replies |
-| `council-evidence.md`, `council-table.md` | the evidence file's frame and one stats table |
+| `review.md`, `review-fix.md` | the review: what the fresh reviewer is asked, and the findings sent back to the agent |
+| `owner-rules.md` | owner pack: the requirements/e2e and narrated-video rules sent to Plan and Build, and the design guides' manifest lines |
+| `council-member.md`, `council-chair.md`, `council-reply.md` | owner pack: the retro prompts, evidence pointer and earlier replies |
+| `council-evidence.md`, `council-table.md` | owner pack: the evidence file's frame and one stats table |
 | `probe.md` | the fingerprint and built-in-agents probe: the system prompt (body) and the one message (`prompt:`) |
 | `scaffold-agent.md`, `scaffold-skill.md` | the body of `agent new` and `skill new` stubs |
 | `handoff-note.md` | the request for a handoff note, sent to the chat's own model (a pointer to the topic's file when its session does not carry the conversation) |
@@ -974,7 +978,22 @@ frontmatter holds settings the code reads; a file that lacks one keeps the defau
 | `canary/system.md` | the canary's system prompt; frontmatter `greeting`, `banned`, `ack` are what the checks look for |
 | `canary/intro.md`, `question.md`, `filler.md`, `hard-intro.md`, `rules.md`, `read-task.md`, `distractors.md` | the other canary messages (one distractor note per line) |
 
-Design guides and cards are written to `.prism/design/` by `prism init` too.
+**The owner pack** (`[packs] owner = true`, set in the user settings file; off by default). The
+files marked above, the five design guides (`design:ui`, `markdown`, `egui`, `usability`, `video`) and
+the council agents are the owner's own workflow, not part of the default pack. While it is off,
+`prism init` does not write them, the manifest does not list the guides, Plan and Build do not get
+the requirements/e2e and video rules, and `prism retro` says the pack is off. They stay built in:
+turn the pack on and run `prism init` again. `prism design kit` writes the guides regardless. The
+rules reach Plan (the interviewer's system prompt) and the build's last card, not every Code turn.
+
+**The review** (`[review]`). After a run's check passes (a build's last card is such a run), a fresh
+read-only call (`Read`, `Grep`, `Glob`, `Bash`; no subagents) on the small model of `[route]`, or
+`[review] model`, reads the request (a build: `plan/spec.md`), the diff and the repo, names the
+numbered lines not met and ends with the `SIGNAL:` line: `done`, or `changes_needed` and the line
+numbers. Prism reads only that signal. On `changes_needed` the reviewer's text goes to the agent,
+once (`review-fix.md`), and the check runs again; there is no second review. A review that cannot
+run never blocks. `enabled = false` turns it off. Build cards other than the last, test authoring
+and blind runs are not reviewed.
 
 **What stays in Rust** (structure, not wording): the XML wrappers `<context name=...>`, `<memory>`,
 `<project_context>`, `<file path=...>`; error messages for the person who ran a command (`bail!`); the
@@ -1653,7 +1672,6 @@ from the evidence table, not a measured ranking.
 | Blind folders by sandbox mount (`--blind`, `[testbench] blind`): hidden from every command and from `Read` | blind testbenches caught 99% of hard planted bugs vs 87-92% for self-written ones (n=12 per arm); needed for honest benchmarks | sv-shaping benchmark report (2026-12-06): blind vs self-written testbenches against 19 hard mutants |
 | Frozen-test hash + check exit code as the gates | a green check obtained by editing existing tests proves nothing (covered by `tests/run.rs`) | `tests/run.rs` |
 | Deleting the old task machinery | one run path instead of tasks, board, planner, workflows | commit 71461c9 |
-| `prompts/company/*` | docs and templates only; no code path | none needed |
 
 ### Removed until there's evidence
 
