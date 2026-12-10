@@ -183,6 +183,23 @@ fn flag<'a>(argv: &'a [String], f: &str) -> &'a str {
 const GOOD_RULES: &str = "# Rules\nThe parser rejects ids over 255. Keep the public API stable.\n";
 
 #[test]
+fn an_unattended_run_with_the_owner_pack_on_is_not_sent_the_video_rule_and_ends_done() {
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(1, "touch built");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let toml = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, set_toml(&toml, "packs", "owner", "true")).unwrap();
+    let out = env.with(&["run", "--headless", "change the page title"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        !env.stdin(1).to_lowercase().contains("video"),
+        "{}",
+        env.stdin(1)
+    );
+}
+
+#[test]
 fn the_users_words_reach_the_agent_unchanged_with_the_search_line_and_the_run_is_judged_by_the_check(
 ) {
     let env = Env::new(Some("test -f built"));

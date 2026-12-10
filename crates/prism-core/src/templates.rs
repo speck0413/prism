@@ -458,6 +458,22 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_video_rule_lets_an_unattended_run_finish_done_with_no_video() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        assert_eq!(owner_rules(&ws), "", "off by default");
+        std::fs::write(ws.config_path(), "[packs]\nowner = true\n").unwrap();
+        let rules = owner_rules(&ws);
+        assert!(rules.contains("narrated video"), "{rules}");
+        assert!(
+            rules.contains("finish done and say \"no video\"")
+                && rules.contains("never a reason to stop and ask"),
+            "{rules}"
+        );
+    }
+
+    #[test]
     fn a_workspace_file_wins_and_keeps_the_defaults_settings() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = Workspace::at(tmp.path());

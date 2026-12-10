@@ -824,14 +824,22 @@ pub fn gate_command(
     mode: &GateMode,
     cmd: &str,
 ) -> Command {
+    // The call's own folder may lie outside the workspace (a short one, see `tmp`).
+    let rules = || {
+        let mut r = GateRules::resolve(cfg, ws);
+        if tmp.is_dir() && !r.writable.iter().any(|w| tmp.starts_with(w)) {
+            r.writable.push(tmp.to_path_buf());
+        }
+        r
+    };
     let mut c = match mode {
         GateMode::Bwrap => {
             let mut c = Command::new("bwrap");
-            c.args(bwrap_args(&GateRules::resolve(cfg, ws), cmd));
+            c.args(bwrap_args(&rules(), cmd));
             c
         }
         GateMode::Seatbelt => {
-            let r = GateRules::resolve(cfg, ws);
+            let r = rules();
             let mut c = Command::new(SANDBOX_EXEC);
             c.args(["-p", &seatbelt_profile(&r), "sh", "-c", cmd]);
             c.current_dir(&r.root);
@@ -839,10 +847,7 @@ pub fn gate_command(
         }
         GateMode::LowIl => {
             let sh = crate::shell::posix_shell().unwrap_or_else(|| "sh".into());
-            let (bin, args) = lowil_wrap(
-                &GateRules::resolve(cfg, ws),
-                vec![sh, "-c".into(), cmd.into()],
-            );
+            let (bin, args) = lowil_wrap(&rules(), vec![sh, "-c".into(), cmd.into()]);
             let mut c = Command::new(bin);
             c.args(args);
             c
@@ -1441,22 +1446,6 @@ mod tests {
         };
         let plan = Plan::resolve(&SandboxConfig::default(), &ws, &a).unwrap();
         assert_eq!(plan.settings()["network"]["allowAllUnixSockets"], true);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_deep_workspace_gets_a_short_tmpdir_that_leads_to_its_call_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let deep = dir.path().join("a".repeat(30)).join("b".repeat(30));
-        std::fs::create_dir_all(&deep).unwrap();
-        let ws = Workspace::at(&deep);
-        let t = crate::tmp::CallTmp::new(&ws);
-        let env = t.env_path().to_path_buf();
-        assert!(env.as_os_str().len() <= 40, "{env:?}");
-        std::fs::write(env.join("f"), "x").unwrap();
-        assert!(t.dir().join("f").exists() && t.dir().starts_with(tmp_dir(&ws)));
-        drop(t);
-        assert!(std::fs::symlink_metadata(&env).is_err(), "link left behind");
     }
 
     #[test]

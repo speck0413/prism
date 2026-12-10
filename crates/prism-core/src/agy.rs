@@ -154,16 +154,17 @@ impl Backend for AgyCli {
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
         let spec = &req.spec;
         let shims = crate::shim::install(&spec.ws, &spec.deny);
-        let mut sandbox =
-            AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide, &self.profile_dirs())
-                .map_err(anyhow::Error::new)?;
+        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        let mut writable = self.profile_dirs();
+        writable.push(call_tmp.dir().to_path_buf());
+        let mut sandbox = AgentSandbox::resolve(&self.sandbox, &spec.ws, &spec.hide, &writable)
+            .map_err(anyhow::Error::new)?;
         if !spec.tools.iter().any(|t| WRITE_TOOLS.contains(&t.as_str())) {
             // Read-only call (a chat's Ask mode): the project itself is read-only; the call's
             // scratch folder stays writable (mounted again on top).
             sandbox.rules.read_only.push(sandbox.rules.root.clone());
         }
         let (binary, argv) = sandbox.wrap(&self.binary, &self.args(spec));
-        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         let mut env = vec![(
             "TMPDIR".to_string(),
             call_tmp.env_path().display().to_string(),

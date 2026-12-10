@@ -12,13 +12,41 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WAIT_POLL: Duration = Duration::from_millis(5);
+
+/// Calls whose stream is still being read and recorded.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// One call in [`ACTIVE`] until dropped (when its record has been written).
+struct InFlight;
+
+impl InFlight {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait (at most `max`) until every call has written its record: a call whose process was just
+/// killed records the usage its stream showed, and that must happen before the prism exits.
+pub(crate) fn wait_idle(max: Duration) {
+    let start = Instant::now();
+    while ACTIVE.load(Ordering::SeqCst) > 0 && start.elapsed() < max {
+        thread::sleep(WAIT_POLL);
+    }
+}
 /// How long a one-shot turn's process may linger after its result event before the prism kills
 /// the process group it started (`[guard] kill_grace_secs`; `$PRISM_KILL_GRACE_MS` overrides,
 /// for tests).
@@ -348,7 +376,9 @@ fn spawn(
         watch.clone(),
     );
     thread::spawn(move || reap_group(&monitored, &seen, &flag, one_shot, &w));
+    let in_flight = InFlight::new();
     let reader = thread::spawn(move || {
+        let _in_flight = in_flight;
         let end = Ending {
             result_at: &result_at,
             reaped: &reaped,

@@ -5,9 +5,11 @@
 //! request. Only folders with the marker file written here (and links in the link folder) are
 //! ever removed.
 //!
-//! Claude's sandbox needs `TMPDIR` short (a unix socket path holds at most 107 bytes), so a long
-//! folder gets a short symlink in `~/.prism-t` (on disk), or `$XDG_RUNTIME_DIR` when that
-//! folder cannot be made.
+//! Claude's sandbox needs `TMPDIR` short (a unix socket path holds at most 107 bytes), so when the
+//! folder's path is long the call folder is made in `~/.prism-t` instead (on disk), or in
+//! `$XDG_RUNTIME_DIR` when that folder cannot be made. It is a real folder, never a symlink: the
+//! sandbox's `bwrap` cannot make a mount point below a path that goes through a link, so every
+//! command failed once Claude needed one.
 
 use crate::config::TempConfig;
 use crate::workspace::Workspace;
@@ -18,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 /// The file that marks a folder as the prism's own; it holds the owning process's id.
 pub const MARKER: &str = ".prism-call";
-/// Overrides the folder of the short links (tests; it defaults to `~/.prism-t`).
+/// Overrides the folder of the short call folders (tests; it defaults to `~/.prism-t`).
 pub const LINK_DIR_ENV: &str = "PRISM_LINK_DIR";
 
 /// Longest path (bytes) used as `TMPDIR` as it is.
@@ -56,7 +58,7 @@ pub fn base_dir(ws: &Workspace) -> PathBuf {
     }
 }
 
-/// The folder of the short links.
+/// The folder of the short call folders.
 pub fn link_root() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os(LINK_DIR_ENV) {
         return Some(PathBuf::from(d));
@@ -65,11 +67,10 @@ pub fn link_root() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".prism-t"))
 }
 
-/// One call's temp folder (and short link). Dropping it removes both.
+/// One call's temp folder. Dropping it removes it.
 #[derive(Debug)]
 pub struct CallTmp {
     dir: PathBuf,
-    link: Option<PathBuf>,
     owned: bool,
 }
 
@@ -86,32 +87,27 @@ impl CallTmp {
             "{:08x}",
             fnv(&format!("{}-{n}-{nanos}", std::process::id())) as u32
         );
-        let dir = base.join(&id);
-        let made = std::fs::create_dir_all(&dir).is_ok()
-            && std::fs::write(dir.join(MARKER), std::process::id().to_string()).is_ok();
-        if !made {
-            let _ = std::fs::remove_dir_all(&dir);
+        let long = base.join(&id);
+        let dir = short_dirs(&long, &id)
+            .into_iter()
+            .chain([long])
+            .find(|d| make_dir(d));
+        let Some(dir) = dir else {
             return Self {
                 dir: base,
-                link: None,
                 owned: false,
             };
-        }
+        };
         held(&LIVE).push(dir.clone());
-        let link = short_link(&dir, &id);
-        Self {
-            dir,
-            link,
-            owned: true,
-        }
+        Self { dir, owned: true }
     }
 
-    /// What `TMPDIR` is set to: the short link when there is one, else the folder.
+    /// What `TMPDIR` is set to.
     pub fn env_path(&self) -> &Path {
-        self.link.as_deref().unwrap_or(&self.dir)
+        &self.dir
     }
 
-    /// The folder itself.
+    /// The folder itself (the same as [`CallTmp::env_path`]).
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -122,16 +118,13 @@ impl Drop for CallTmp {
         if !self.owned {
             return;
         }
-        if let Some(l) = &self.link {
-            let _ = std::fs::remove_file(l);
-        }
         let _ = std::fs::remove_dir_all(&self.dir);
         held(&LIVE).retain(|d| d != &self.dir);
     }
 }
 
 /// Remove every call folder of this process (the run is being stopped by a signal, where drops
-/// do not run). Links that lead to them are removed by the next start's sweep.
+/// do not run).
 pub fn remove_live() {
     for d in held(&LIVE).clone() {
         let _ = std::fs::remove_dir_all(d);
@@ -146,33 +139,41 @@ fn fnv(s: &str) -> u64 {
     h
 }
 
+/// Folders for a call where the path is short enough for `TMPDIR`, best first; none when `long` is
+/// short enough already.
 #[cfg(unix)]
-fn short_link(real: &Path, id: &str) -> Option<PathBuf> {
-    if real.as_os_str().len() <= MAX_TMP_PATH {
-        return None;
+fn short_dirs(long: &Path, id: &str) -> Vec<PathBuf> {
+    if long.as_os_str().len() <= MAX_TMP_PATH {
+        return Vec::new();
     }
-    let mut roots: Vec<(PathBuf, String)> = Vec::new();
+    let mut out = Vec::new();
     if let Some(r) = link_root() {
-        roots.push((r, id.to_string()));
+        out.push(r.join(id));
     }
     if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        roots.push((x, format!("hx{id}")));
+        out.push(x.join(format!("hx{id}")));
     }
-    for (root, name) in roots {
-        let link = root.join(name);
-        if link.as_os_str().len() > MAX_TMP_PATH || std::fs::create_dir_all(&root).is_err() {
-            continue;
-        }
-        if std::os::unix::fs::symlink(real, &link).is_ok() {
-            return Some(link);
-        }
-    }
-    None
+    out.retain(|d| d.as_os_str().len() <= MAX_TMP_PATH);
+    out
 }
 
 #[cfg(not(unix))]
-fn short_link(_real: &Path, _id: &str) -> Option<PathBuf> {
-    None
+fn short_dirs(_long: &Path, _id: &str) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Make the call folder (and its parents) with its marker. A folder that is already there is not
+/// ours, so it is refused and left alone.
+fn make_dir(dir: &Path) -> bool {
+    let made = dir
+        .parent()
+        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
+        && std::fs::create_dir(dir).is_ok();
+    if made && std::fs::write(dir.join(MARKER), std::process::id().to_string()).is_err() {
+        let _ = std::fs::remove_dir_all(dir);
+        return false;
+    }
+    made
 }
 
 /// One stale thing the prism made.
@@ -224,14 +225,26 @@ pub fn dir_size(p: &Path) -> u64 {
     }
 }
 
-/// What is stale in `bases` (call-folder parents) and in the link folder.
+/// What is stale in `bases` (call-folder parents) and in the short-folder root.
 pub fn find_stale(bases: &[PathBuf], links: Option<&Path>, max_age: Duration) -> Vec<Stale> {
     let mut out: Vec<Stale> = Vec::new();
     if let Some(root) = links {
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let p = e.path();
-            // Only symlinks are ours; anything else in that folder is left alone.
-            if !e.file_type().is_ok_and(|t| t.is_symlink()) {
+            let ft = e.file_type();
+            // A call folder made here (a stale one is swept like any other); anything else in
+            // that folder, but the links an older prism left, is not ours.
+            if ft.as_ref().is_ok_and(|t| t.is_dir()) {
+                if stale_dir(&p, max_age) {
+                    out.push(Stale {
+                        bytes: dir_size(&p),
+                        path: p,
+                        is_link: false,
+                    });
+                }
+                continue;
+            }
+            if !ft.is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             let target = std::fs::read_link(&p).unwrap_or_default();
@@ -299,6 +312,15 @@ pub fn sweep(ws: &Workspace) {
     });
 }
 
+/// Remove what is stale now (tests drive the sweep without its once-per-process guard).
+#[cfg(test)]
+fn sweep_now(ws: &Workspace, age: Duration) {
+    let links = link_root();
+    for s in find_stale(&[base_dir(ws)], links.as_deref(), age) {
+        remove(&s);
+    }
+}
+
 /// The `[temp]` folders of the workspaces the user has opened on this machine.
 pub fn known_bases() -> Vec<PathBuf> {
     crate::registry::Registry::user()
@@ -359,20 +381,91 @@ pub fn size_text(b: u64) -> String {
 mod tests {
     use super::*;
 
+    /// Tests that point the short folders somewhere (they share the process's environment).
+    static ENV: Mutex<()> = Mutex::new(());
+
+    fn deep_ws(d: &Path) -> Workspace {
+        let ws = Workspace::at(d.join("a-long-workspace-folder-name-for-a-long-path"));
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        ws
+    }
+
     #[test]
-    fn a_call_folder_is_made_and_removed_with_its_link() {
+    fn a_long_path_gets_a_short_real_call_folder_never_a_link() {
+        let _g = held(&ENV);
         let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::at(
-            d.path()
-                .join("a-long-workspace-folder-name-for-a-long-path"),
-        );
+        let ws = deep_ws(d.path());
+        let short = d.path().join("s");
+        std::env::set_var(LINK_DIR_ENV, &short);
+        let t = CallTmp::new(&ws);
+        let dir = t.dir().to_path_buf();
+        assert_eq!(t.env_path(), dir);
+        assert!(dir.starts_with(&short) && dir.join(MARKER).exists());
+        let m = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(m.is_dir() && !m.file_type().is_symlink(), "{m:?}");
+        drop(t);
+        assert!(!dir.exists());
+        std::env::remove_var(LINK_DIR_ENV);
+    }
+
+    #[test]
+    fn a_short_path_keeps_the_call_folder_in_the_workspace() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
         let t = CallTmp::new(&ws);
         let dir = t.dir().to_path_buf();
-        assert!(dir.join(MARKER).exists() && dir.starts_with(base_dir(&ws)));
-        let link = t.env_path().to_path_buf();
+        assert!(dir.starts_with(base_dir(&ws)) && dir.join(MARKER).exists());
         drop(t);
-        assert!(!dir.exists() && std::fs::symlink_metadata(&link).is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn many_calls_at_once_each_keep_a_working_folder_while_others_start_and_end() {
+        let _g = held(&ENV);
+        let d = tempfile::tempdir().unwrap();
+        let ws = std::sync::Arc::new(deep_ws(d.path()));
+        std::env::set_var(LINK_DIR_ENV, d.path().join("s"));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let ws = ws.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        let t = CallTmp::new(&ws);
+                        // A sweep by another start must never take a live call's folder.
+                        sweep_now(&ws, Duration::ZERO);
+                        assert!(t.dir().join(MARKER).exists(), "{:?}", t.dir());
+                        std::fs::write(t.env_path().join("f"), "x").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        std::env::remove_var(LINK_DIR_ENV);
+    }
+
+    #[test]
+    fn a_stale_short_folder_and_an_old_link_are_both_swept_but_a_live_one_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("s");
+        std::fs::create_dir_all(root.join("dead")).unwrap();
+        std::fs::write(root.join("dead").join(MARKER), "4294967290").unwrap();
+        std::fs::create_dir_all(root.join("live")).unwrap();
+        std::fs::write(
+            root.join("live").join(MARKER),
+            std::process::id().to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("gone"), root.join("old")).unwrap();
+        let mut found: Vec<String> = find_stale(&[], Some(&root), Duration::ZERO)
+            .iter()
+            .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["dead", "old"]);
     }
 
     #[test]

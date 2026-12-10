@@ -235,11 +235,13 @@ impl Backend for PiCli {
         if let Some(dir) = self.install_dir() {
             cfg.read_folders.push(dir.display().to_string());
         }
-        let sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &self.profile_dirs())
+        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        let mut writable = self.profile_dirs();
+        writable.push(call_tmp.dir().to_path_buf());
+        let sandbox = AgentSandbox::resolve(&cfg, &spec.ws, &spec.hide, &writable)
             .map_err(anyhow::Error::new)?;
         line.extend(self.args(spec));
         let (binary, argv) = sandbox.wrap(&bin, &line);
-        let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         let tmp = call_tmp.env_path().display().to_string();
         let mut env: Vec<(String, String)> = [
             ("PI_OFFLINE", "1"),

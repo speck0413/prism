@@ -80,10 +80,10 @@ fn allow(reason: &str) -> String {
     .to_string()
 }
 
-/// True when `path` is the short `TMPDIR` link outside the workspace (the call's `TMPDIR`, see `tmp`) or
-/// lies below it, and really ends up inside the workspace's scratch folder: Claude's file tools
-/// refuse a path outside the workspace, which kept the agent from reading its own screenshots.
-/// Links made inside the scratch folder that lead elsewhere do not widen this.
+/// True when `path` is the call's `TMPDIR` (see `tmp`) outside the workspace, or lies below it,
+/// and really ends up inside that folder: Claude's file tools refuse a path outside the
+/// workspace, which kept the agent from reading its own screenshots. Links made inside the
+/// scratch folder that lead elsewhere do not widen this.
 fn in_scratch_link(path: &str) -> bool {
     let Some(ws) = std::env::current_dir()
         .ok()
@@ -94,16 +94,18 @@ fn in_scratch_link(path: &str) -> bool {
     let Some(link) = std::env::var_os("TMPDIR").map(std::path::PathBuf::from) else {
         return false;
     };
-    let real = crate::sandbox::tmp_dir(&ws);
+    // A short call folder is a real folder of its own; a deep one is the workspace's scratch folder.
+    let real = if link.starts_with(crate::sandbox::tmp_dir(&ws)) {
+        crate::sandbox::tmp_dir(&ws)
+    } else {
+        link.clone()
+    };
     scratch_path_ok(std::path::Path::new(path), &link, &real)
 }
 
 fn scratch_path_ok(path: &std::path::Path, link: &std::path::Path, real: &std::path::Path) -> bool {
     use std::path::Component;
-    if link == real
-        || !path.starts_with(link)
-        || path.components().any(|c| c == Component::ParentDir)
-    {
+    if !path.starts_with(link) || path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
     let Ok(real) = real.canonicalize() else {
@@ -163,9 +165,12 @@ mod tests {
             !ok(&real.join("shots/a.png")),
             "no link: the normal rules apply"
         );
-        assert!(
-            !scratch_path_ok(&link.join("x"), &real, &real),
-            "no link in use"
-        );
+        // A short call folder is real: its own files are fine, a link out of it is not.
+        let short = d.path().join("short");
+        std::fs::create_dir_all(&short).unwrap();
+        std::fs::write(short.join("a.png"), "x").unwrap();
+        symlink(&secret, short.join("escape")).unwrap();
+        assert!(scratch_path_ok(&short.join("a.png"), &short, &short));
+        assert!(!scratch_path_ok(&short.join("escape/f"), &short, &short));
     }
 }

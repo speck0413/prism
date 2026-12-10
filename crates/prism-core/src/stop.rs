@@ -116,10 +116,17 @@ pub(crate) fn checkpoint() {
     }
 }
 
-fn stop_now(signal: i32) -> ! {
-    for g in held(&GROUPS).clone() {
-        crate::engine::kill_group(g);
+/// Kill these process groups and give the calls reading them time to record what their stream
+/// showed (tokens spent so far), which the prism's exit would otherwise lose.
+fn halt(groups: &[u32]) {
+    for g in groups {
+        crate::engine::kill_group(*g);
     }
+    crate::engine::wait_idle(Duration::from_secs(10));
+}
+
+fn stop_now(signal: i32) -> ! {
+    halt(&held(&GROUPS).clone());
     crate::tmp::remove_live();
     if let Some(path) = held(&LOCK).take() {
         let mine = std::process::id().to_string();
@@ -193,4 +200,63 @@ pub fn install() {
             std::thread::sleep(Duration::from_millis(20));
         });
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use crate::engine::{DispatchRecord, ProcessSpec};
+
+    /// A call killed by the stop signal (the run's time limit) still records the tokens its
+    /// stream had shown, before the prism exits.
+    #[test]
+    fn a_stopped_call_records_the_usage_it_had_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = crate::workspace::Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let usage = r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":7,"output_tokens":11,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}},"session_id":"s1"}"#;
+        let pidfile = tmp.path().join("pid");
+        let script = tmp.path().join("fake.sh");
+        let body = format!(
+            "echo $$ > {}\necho '{usage}'\nsleep 60\n",
+            pidfile.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let spec = ProcessSpec {
+            ws: ws.clone(),
+            backend: "claude".into(),
+            binary: "sh".into(),
+            argv: vec![script.display().to_string()],
+            stdin: None,
+            env: vec![],
+            model: "haiku".into(),
+            meta: Default::default(),
+            ext: crate::ext::Extensions::none(),
+            parse: crate::claude::parse::parse_line,
+            stderr_events: None,
+            guard: Default::default(),
+            window: None,
+            price: None,
+            tmp: None,
+        };
+        let handle = crate::engine::spawn_turn(spec).unwrap();
+        // The stream has shown its usage once its text arrives.
+        let mut seen = false;
+        for e in &handle.events {
+            if matches!(e, crate::stream::Event::Text { .. }) {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen);
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        super::halt(&[pid]);
+        let text = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        let rec: DispatchRecord = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!((rec.input_tokens, rec.output_tokens), (7, 11), "{text}");
+        assert_eq!(rec.cache_read_tokens, 5);
+    }
 }
