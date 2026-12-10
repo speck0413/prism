@@ -33,9 +33,12 @@ fn pick(sh_on_path: bool, git_bash: Option<String>) -> Option<String> {
 }
 
 /// The first file `name.<ext>` (for each of `exts`, in order) in a folder of PATH; `name` itself
-/// when it is a path to such a file.
+/// when it is a path to such a file. With no `exts` (Unix), the file `name` itself.
 pub fn find_on_path(name: &str, exts: &[&str]) -> Option<PathBuf> {
     let with = |base: &Path| {
+        if exts.is_empty() {
+            return base.is_file().then(|| base.to_path_buf());
+        }
         exts.iter()
             .map(|e| base.with_extension(e))
             .find(|p| p.is_file())
@@ -101,6 +104,13 @@ fn git_bash() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn with_no_extensions_a_bare_name_is_found_on_path() {
+        assert!(find_on_path("sh", &[]).is_some());
+        assert!(find_on_path("no-such-command-here", &[]).is_none());
+    }
 
     #[test]
     fn the_install_root_is_found_walking_up_from_the_exec_path() {
