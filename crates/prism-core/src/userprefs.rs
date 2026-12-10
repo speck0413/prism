@@ -21,6 +21,15 @@ pub const PROTECTED: [(&str, &str); 4] = [
     ("backends", "cli"),
 ];
 
+/// Keys of a table only the user file may set, as (table, key): what Auto may route to and spend
+/// is the person's own cost setting, never a shared project's.
+pub const PROTECTED_KEYS: [(&str, &str); 4] = [
+    ("route", "auto"),
+    ("route", "pick"),
+    ("route", "hidden"),
+    ("route", "above_pick_usd_per_day"),
+];
+
 /// Tables only the user file may hold at all: `[remote]` (what this computer listens on),
 /// `[notify]` (which notifications this person's browsers get) and `[fallback]` (the person's own
 /// harnesses to fall back through).
@@ -124,6 +133,13 @@ fn strip_protected(project: &mut toml::Value) -> Vec<String> {
         for table in PROTECTED_TABLES {
             if let Some(toml::Value::Table(keys)) = top.remove(table) {
                 out.extend(keys.keys().map(|k| format!("{table}.{k}")));
+            }
+        }
+    }
+    for (table, key) in PROTECTED_KEYS {
+        if let Some(toml::Value::Table(keys)) = project.get_mut(table) {
+            if keys.remove(key).is_some() {
+                out.push(format!("{table}.{key}"));
             }
         }
     }
@@ -262,6 +278,25 @@ mod tests {
         let mut project: toml::Value = "[fallback]\norder = [\"agy\"]\n".parse().unwrap();
         assert_eq!(strip_protected(&mut project), ["fallback.order"]);
         assert!(project.get("fallback").is_none());
+    }
+
+    #[test]
+    fn only_the_user_file_says_what_auto_may_route_to_and_spend() {
+        let mut project: toml::Value =
+            "[route]\nauto = [\"fable\"]\npick = []\nhidden = [\"haiku\"]\nabove_pick_usd_per_day = 99.0\nsmall = \"qwen4\"\n"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            strip_protected(&mut project),
+            [
+                "route.auto",
+                "route.pick",
+                "route.hidden",
+                "route.above_pick_usd_per_day"
+            ]
+        );
+        // The run sizes stay the project's own.
+        assert_eq!(project["route"]["small"].as_str(), Some("qwen4"));
     }
 
     #[test]

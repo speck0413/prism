@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
+/// How often an idle holder looks whether its conversation should be compacted.
+const IDLE_TICK: Duration = Duration::from_secs(20);
 
 #[cfg(unix)]
 fn which(name: &str) -> Option<PathBuf> {
@@ -537,6 +539,12 @@ struct Live {
     /// Where the next session starts: a fork of an earlier session at one of its messages
     /// (Branch from here, Edit and Resend), taken by the next start.
     start_from: Option<prism_core::topics::ForkFrom>,
+    /// When the last turn ended (seconds since 1970; 0: none yet), for the cache's age.
+    last_done: u64,
+    /// The cache tier the last turn wrote (`Some(true)`: one hour), from its usage fields.
+    ttl_1h: Option<bool>,
+    /// The conversation was compacted since Auto last routed a message (a free point).
+    compacted: bool,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -601,6 +609,14 @@ impl Routed {
             note: None,
             compacting: false,
             pointer: false,
+            rated: None,
+            troubled: 0,
+            turn_errors: 0,
+            route_asked: None,
+            after_note: None,
+            probe_asked: None,
+            room_retry: None,
+            idle_done: false,
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat);
@@ -612,7 +628,16 @@ impl Routed {
         }
         std::thread::spawn(move || {
             let mut w = worker;
-            for item in rx {
+            loop {
+                // A tick while nothing comes: an idle conversation is compacted in the background.
+                let item = match rx.recv_timeout(IDLE_TICK) {
+                    Ok(i) => i,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        w.idle_tick();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 match item {
                     Work::Line(text, cid, opts) => w.handle(&text, cid, opts),
                     Work::Seen(e) => w.seen(e),
@@ -769,6 +794,24 @@ struct Worker {
     /// The next message carries a line that says where what was said before it is (a session
     /// that starts fresh after an Edit or Resend).
     pointer: bool,
+    /// Auto's router already rated this message (with the topic judge's `changed`).
+    rated: Option<(String, prism_core::autoroute::Rated)>,
+    /// Troubled turns in a row (failed, tool errors, a message sent again): Auto's counters.
+    troubled: u32,
+    /// Tool calls of the running turn that failed.
+    turn_errors: u32,
+    /// The routing record of the card that waits, and when it was asked.
+    route_asked: Option<(prism_core::autoroute::Record, u64)>,
+    /// A bigger model the person accepted that starts fresh from a handoff note: the message
+    /// waits for the note.
+    after_note: Option<Pending>,
+    /// The question "can't reach the model: try again?", while it waits: id, message, kind.
+    probe_asked: Option<(String, String, Kind)>,
+    /// A pi turn ran out of room thinking and is tried once more with thinking off: the chat's
+    /// own effort to put back after it.
+    room_retry: Option<Option<String>>,
+    /// The idle conversation was compacted already (until the next turn).
+    idle_done: bool,
 }
 
 /// The fallback question waiting for the person's answer: where it goes, what was unavailable.
@@ -987,6 +1030,13 @@ impl Worker {
         if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
             self.choose(&id, "keep");
         }
+        // ... so is the question about a model that could not be reached.
+        if let Some((id, _, _)) = self.probe_asked.take() {
+            self.cx.emit(&Event::Answered {
+                id,
+                key: "stop".into(),
+            });
+        }
         // ... and a fallback question is closed: the new message goes to the chat's model.
         if let Some(id) = self.fallback.as_ref().map(|f| f.id.clone()) {
             self.choose(&id, "stop");
@@ -1112,6 +1162,15 @@ impl Worker {
         });
         if is_command {
             return self.slash(&line[1..]);
+        }
+        // On Auto one router call rates the message, and its `changed` answers for the topic
+        // judge, so the topics ask no second call.
+        self.rated = None;
+        if let Some(r) = self.rate(&line) {
+            if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+                t.preset_judge(Some(r.traits.changed()));
+            }
+            self.rated = Some((line.clone(), r));
         }
         let reply = self
             .chat
@@ -1364,50 +1423,116 @@ impl Worker {
         self.turn(&prompt, kind);
     }
 
-    /// On Auto, the router sizes the message: the same model goes on, another one is switched to
-    /// at once when nothing is carried yet, else the person is asked first (true: the message
-    /// waits for the answer).
-    fn auto_route(&mut self, text: &str, prompt: &str, kind: Kind) -> bool {
-        use prism_core::autoroute::{self, Decision};
-        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
-            return false;
-        };
-        let (override_, switched) = {
-            let l = self.live.lock().unwrap();
-            (l.model_override.clone(), l.auto_model.clone())
-        };
-        if !autoroute::is_auto(&cfg, override_.as_deref()) {
-            return false;
-        }
+    /// What Prism knows of the chat now (hard facts for Auto).
+    fn facts(&self, cfg: &prism_core::config::Config) -> prism_core::autoroute::Facts {
         let topic = self
             .chat
             .as_ref()
             .and_then(|c| c.topics.as_ref())
             .map(|t| t.index.current().clone());
-        let recent = topic
+        let l = self.live.lock().unwrap();
+        let tokens = match &topic {
+            Some(t) if l.ctx_tokens == 0 => t.tokens,
+            _ => l.ctx_tokens,
+        };
+        let last = if l.last_done > 0 {
+            l.last_done
+        } else {
+            topic.as_ref().map_or(0, |t| t.last_used)
+        };
+        prism_core::autoroute::Facts {
+            model: prism_core::autoroute::current(cfg, l.auto_model.as_deref()),
+            tokens,
+            cache_age_secs: (last > 0).then(|| prism_core::topics::now().saturating_sub(last)),
+            ttl_1h: l.ttl_1h,
+            compacted: l.compacted,
+            troubled: self.troubled,
+        }
+    }
+
+    /// On Auto (and not while a turn runs): the router's traits for `text`, `None` off Auto or
+    /// without an answer.
+    fn rate(&self, text: &str) -> Option<prism_core::autoroute::Rated> {
+        use prism_core::autoroute;
+        let cfg = prism_core::config::Config::load(&self.ws).ok()?;
+        let override_ = self.live.lock().unwrap().model_override.clone();
+        if !autoroute::is_auto(&cfg, override_.as_deref()) || self.busy() {
+            return None;
+        }
+        let recent = self
+            .chat
             .as_ref()
-            .map(|t| autoroute::recent(&t.messages, text))
+            .and_then(|c| c.topics.as_ref())
+            .map(|t| autoroute::recent(&t.index.current().messages, text))
             .unwrap_or_default();
-        let Some(size) = autoroute::pick(&self.ws, &cfg, text, &recent) else {
+        autoroute::rate(&self.ws, &cfg, text, &recent, &self.facts(&cfg))
+    }
+
+    /// Keep a routing record: in `.prism/runs/routing.jsonl` and as an event of the chat.
+    fn record(&self, rec: prism_core::autoroute::Record) -> prism_core::autoroute::Record {
+        let rec = rec.append(&self.ws);
+        if let Ok(v) = serde_json::to_value(&rec) {
+            self.cx.emit(&Event::Routing { record: v });
+        }
+        rec
+    }
+
+    /// On Auto: the router's traits (or the behaviour counters) and Prism's table pick the
+    /// model; at a free point a switch with nothing carried happens at once, else the person is
+    /// asked first with what staying and switching cost (true: the message waits for the
+    /// answer). Every decision is recorded.
+    fn auto_route(&mut self, text: &str, prompt: &str, kind: Kind) -> bool {
+        use prism_core::autoroute::{self, Decision};
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
             return false;
         };
-        let tokens = {
-            let l = self.live.lock().unwrap();
-            match &topic {
-                Some(t) if l.ctx_tokens == 0 => t.tokens,
-                _ => l.ctx_tokens,
-            }
+        let override_ = self.live.lock().unwrap().model_override.clone();
+        if !autoroute::is_auto(&cfg, override_.as_deref()) {
+            return false;
+        }
+        let rated = match self.rated.take() {
+            // The topics may put lines in front of the message; the words are the same.
+            Some((t, r)) if text.contains(t.as_str()) => Some(r),
+            _ => self.rate(text),
         };
-        let current = autoroute::current(&cfg, switched.as_deref());
-        match autoroute::decide(Some(&self.ws), &cfg, &current, size, tokens) {
-            Decision::Stay => false,
+        let facts = self.facts(&cfg);
+        let escalate = cfg.escalate.chat_after > 0 && self.troubled >= cfg.escalate.chat_after;
+        if rated.is_none() && !escalate {
+            return false;
+        }
+        let traits = rated.as_ref().map(|r| r.traits.clone()).unwrap_or_default();
+        let d = autoroute::decide(
+            Some(&self.ws),
+            &cfg,
+            &facts,
+            &traits,
+            escalate,
+            autoroute::spent_above_pick_today(),
+        );
+        self.live.lock().unwrap().compacted = false;
+        let (chat, topic) = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.topics.as_ref())
+            .map(|t| (t.index.chat.clone(), t.index.current().label.clone()))
+            .unwrap_or_default();
+        let mut rec = autoroute::Record::of(&cfg, &chat, &topic, &facts, rated.as_ref(), &d);
+        match d.decision {
+            Decision::Stay => {
+                self.record(rec);
+                false
+            }
             Decision::Switch(to) => {
+                self.record(rec);
                 self.live.lock().unwrap().auto_model = Some(to);
                 false
             }
             Decision::Ask(offer) => {
                 self.asked += 1;
                 let id = format!("switch-{}", self.asked);
+                rec.id = id.clone();
+                let rec = self.record(rec);
+                self.route_asked = Some((rec, prism_core::topics::now()));
                 self.cx.emit(&Event::Ask {
                     id: id.clone(),
                     text: offer.text.clone(),
@@ -1496,18 +1621,55 @@ impl Worker {
                 _ => {}
             };
         }
+        if self.probe_asked.as_ref().is_some_and(|(p, _, _)| p == id) {
+            let Some((id, text, kind)) = self.probe_asked.take() else {
+                return;
+            };
+            let again = key == "retry";
+            self.cx.emit(&Event::Answered {
+                id,
+                key: if again { "retry" } else { "stop" }.into(),
+            });
+            if !again {
+                let model = prism_core::words::model_name(&self.chat_model());
+                return self.say("probe_stopped", &[("model", &model)]);
+            }
+            self.cx.set_status(Status::Working);
+            return self.turn(&text, kind);
+        }
         if self.pending.as_ref().is_none_or(|p| p.id != id) {
             return;
         }
         let Some(p) = self.pending.take() else { return };
         let switch = key == "switch";
-        if switch {
-            self.live.lock().unwrap().auto_model = Some(p.offer.to.clone());
-        }
         self.cx.emit(&Event::Answered {
             id: p.id.clone(),
             key: if switch { "switch" } else { "keep" }.into(),
         });
+        if let Some((rec, at)) = self.route_asked.take() {
+            let a = prism_core::autoroute::Answer {
+                ts: prism_core::topics::now(),
+                id: rec.id,
+                answer: if switch { "switch" } else { "keep" }.into(),
+                answer_secs: prism_core::topics::now().saturating_sub(at),
+            };
+            a.append(&self.ws);
+            if let Ok(v) = serde_json::to_value(&a) {
+                self.cx.emit(&Event::Routing { record: v });
+            }
+        }
+        if !switch {
+            // Kept: the counters start again, so the offer is not made on the next message.
+            self.troubled = 0;
+        } else if p.offer.quote.handoff {
+            // Too much to reload: the chat's model writes a handoff note and the bigger model
+            // starts fresh from it; the message waits for the note.
+            self.after_note = Some(p);
+            return self.start_note("here");
+        } else {
+            self.troubled = 0;
+            self.live.lock().unwrap().auto_model = Some(p.offer.to.clone());
+        }
         self.cx.set_status(Status::Working);
         self.turn(&p.prompt, p.kind);
     }
@@ -1643,9 +1805,104 @@ impl Worker {
     }
 
     /// An event of the live session: what a chat's topics keep of the turn, recorded when it ends.
+    /// After a turn: Auto's counters, the spend on models above the picker, and the one retry
+    /// with thinking off of a pi turn that ran out of room. True: the turn is tried again.
+    fn after_turn(&mut self, d: &prism_core::stream::Done) -> bool {
+        self.idle_done = false;
+        let troubled = d.is_error || self.turn_errors > 0;
+        self.turn_errors = 0;
+        self.troubled = if troubled { self.troubled + 1 } else { 0 };
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return false;
+        };
+        let model = self.chat_model();
+        if prism_core::autoroute::above_pick(&cfg, &model) {
+            prism_core::autoroute::spend_above_pick(&model, d.cost_usd);
+        }
+        if let Some(effort) = self.room_retry.take() {
+            // The retry is over: the chat's own effort again.
+            self.live.lock().unwrap().effort_override = effort;
+            return false;
+        }
+        // pi says the model stopped at its length limit (`stopReason` = length) with no answer:
+        // the thinking used all the room. Once more with thinking off, said in plain words.
+        if self.chat_on_pi() && d.stop_reason == "length" && d.result.trim().is_empty() {
+            let Some((text, kind)) = self.last_turn.clone() else {
+                return false;
+            };
+            let name = prism_core::words::model_name(&model);
+            self.say("room_retry", &[("model", &name)]);
+            let before = {
+                let mut l = self.live.lock().unwrap();
+                l.effort_override.replace("off".into())
+            };
+            self.room_retry = Some(before);
+            if let Some(c) = self.chat.as_mut() {
+                c.turn_text.clear();
+                c.turn_tools.clear();
+                c.turn_msg.clear();
+                c.turn_tokens = None;
+            }
+            self.cx.set_status(Status::Working);
+            self.turn(&text, kind);
+            return true;
+        }
+        false
+    }
+
+    /// While nothing happens: a Claude conversation idle `[chat] idle_compact_minutes` (inside
+    /// its cache window, so the compaction reads cached tokens) is compacted in the background,
+    /// so the next message does not read the whole history again. A chat on pi starts each
+    /// message fresh and has nothing to compact.
+    fn idle_tick(&mut self) {
+        if self.idle_done
+            || self.chat.is_none()
+            || self.busy()
+            || self.compacting
+            || self.pending.is_some()
+            || self.note.is_some()
+            || self.handoff_asked.is_some()
+            || self.chat_on_pi()
+        {
+            return;
+        }
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        let mins = cfg.chat.idle_compact_minutes;
+        let (last, tokens, live, ttl_1h) = {
+            let l = self.live.lock().unwrap();
+            (l.last_done, l.ctx_tokens, l.control.is_some(), l.ttl_1h)
+        };
+        let warm = if ttl_1h == Some(false) {
+            300
+        } else {
+            cfg.topics.warm_secs
+        };
+        let idle = prism_core::topics::now().saturating_sub(last);
+        if mins == 0
+            || !live
+            || last == 0
+            || tokens < cfg.chat.idle_compact_tokens
+            || idle < mins * 60
+            || idle >= warm
+        {
+            return;
+        }
+        self.idle_done = true;
+        self.say("idle_compacted", &[]);
+        self.compact();
+    }
+
     fn seen(&mut self, e: Event) {
+        match &e {
+            Event::ToolResult { is_error: true, .. } => self.turn_errors += 1,
+            Event::Done(d) if !self.compacting && self.after_turn(d) => return,
+            _ => {}
+        }
         let Some(c) = self.chat.as_mut() else { return };
         match e {
+            Event::ToolResult { .. } => {}
             Event::Text { text } => {
                 c.turn_text.push_str(&text);
                 c.turn_text.push('\n');
@@ -1893,7 +2150,7 @@ impl Worker {
         prism_core::config::Config::load(&self.ws)
             .map(|c| {
                 if c.model == "auto" {
-                    c.route.small.clone()
+                    prism_core::autoroute::current(&c, None)
                 } else {
                     c.model.clone()
                 }
@@ -1921,8 +2178,15 @@ impl Worker {
             return self.say("rewind_wait", &[]);
         }
         match a {
-            Action::Edit { n, text, later } => self.rewind(n, Some(text), later),
-            Action::Resend { n, later } => self.rewind(n, None, later),
+            Action::Edit { n, text, later } => {
+                // A message sent again counts as trouble for Auto's counters.
+                self.troubled += 1;
+                self.rewind(n, Some(text), later)
+            }
+            Action::Resend { n, later } => {
+                self.troubled += 1;
+                self.rewind(n, None, later)
+            }
             Action::Branch { n } => self.branch(n),
             Action::Handoff => {
                 let model = prism_core::words::model_name(&self.chat_model());
@@ -2308,6 +2572,10 @@ impl Worker {
             Err(why) => {
                 self.note = None;
                 self.say("handoff_failed", &[("why", &why)]);
+                if let Some(p) = self.after_note.take() {
+                    self.cx.set_status(Status::Working);
+                    self.turn(&p.prompt, p.kind);
+                }
             }
         }
     }
@@ -2330,7 +2598,13 @@ impl Worker {
             note.trim().to_string()
         };
         if key != "use" {
-            return self.say("handoff_cancelled", &[]);
+            self.say("handoff_cancelled", &[]);
+            // An escalation waited for this note: its message goes on the current model.
+            if let Some(p) = self.after_note.take() {
+                self.cx.set_status(Status::Working);
+                self.turn(&p.prompt, p.kind);
+            }
+            return;
         }
         let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
             return;
@@ -2358,6 +2632,13 @@ impl Worker {
             self.cx
                 .emit(&Event::Usage(prism_core::stream::Usage::default()));
             self.topics_event();
+            // An escalation waited for this note: the bigger model starts fresh from it.
+            if let Some(p) = self.after_note.take() {
+                self.troubled = 0;
+                self.live.lock().unwrap().auto_model = Some(p.offer.to.clone());
+                self.cx.set_status(Status::Working);
+                self.turn(&p.prompt, p.kind);
+            }
         } else {
             match ed.hand_off_new(&chat, &topic, &note) {
                 Ok(done) => {
@@ -2404,6 +2685,24 @@ impl Worker {
     fn deliver(&mut self, setup: &Setup, text: &str, kind: Kind) {
         self.last_turn = Some((text.to_string(), kind));
         self.turn_unavailable = false;
+        // Before the turn: can the model be reached at all? Never a silent switch: the fallback
+        // list's question when there is a list, else a card.
+        let model = self.chat_model();
+        if let Err(why) = prism_core::reach::check(&setup.config, &model) {
+            let u = prism_core::fallback::Unavailable {
+                reason: prism_core::fallback::UNREACHABLE.into(),
+                detail: why.clone(),
+                ..Default::default()
+            };
+            if !setup.config.fallback.order.is_empty() {
+                self.turn_unavailable = false;
+                self.unavailable(u);
+                if self.fallback.is_some() {
+                    return self.cx.set_status(Status::Idle);
+                }
+            }
+            return self.probe_card(&model, &why, text, kind);
+        }
         let (control, crossed) = match self.ensure(setup, kind) {
             Ok(c) => c,
             Err(e) => return self.say_error(&format!("{e:#}")),
@@ -2445,6 +2744,19 @@ impl Worker {
         if let Err(e) = control.send(&text) {
             self.say_error(&format!("{e:#}"));
         }
+    }
+
+    /// The card when the chat's model can't be reached: Try again / Stop here.
+    fn probe_card(&mut self, model: &str, why: &str, text: &str, kind: Kind) {
+        let name = prism_core::words::model_name(model);
+        let msg = self.words("probe_unreachable", &[("model", &name), ("why", why)]);
+        let choices = [
+            ("retry", self.words("probe_retry", &[])),
+            ("stop", self.words("probe_stop", &[])),
+        ];
+        let id = self.ask_card("probe", msg, &choices, None);
+        self.probe_asked = Some((id, text.to_string(), kind));
+        self.cx.set_status(Status::Idle);
     }
 
     /// The live session for a turn of `kind`, and `(from, to)` when it had to start anew on
@@ -2557,6 +2869,10 @@ impl Worker {
         let (seen, end_live, end_cx) = (self.live.clone(), self.live.clone(), self.cx.clone());
         let work = self.work.clone();
         let chat = self.chat.is_some();
+        let on_claude = setup
+            .config
+            .model_entry(&chat_model)
+            .is_none_or(|e| !e.is_other_harness());
         self.cx.pump(
             control.clone(),
             events,
@@ -2564,11 +2880,20 @@ impl Worker {
                 match e {
                     Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
                     Event::Usage(u) => {
-                        seen.lock().unwrap().ctx_tokens =
-                            u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                        let mut l = seen.lock().unwrap();
+                        l.ctx_tokens =
+                            u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens;
+                        // Which cache tier the turn wrote, from Claude's own usage fields.
+                        if u.cache_write_1h_tokens > 0 {
+                            l.ttl_1h = Some(true);
+                        } else if u.cache_creation_tokens > 0 && on_claude {
+                            l.ttl_1h = Some(false);
+                        }
                     }
+                    Event::Compacted { .. } => seen.lock().unwrap().compacted = true,
                     Event::Done(d) => {
                         let mut l = seen.lock().unwrap();
+                        l.last_done = prism_core::topics::now();
                         if l.ctx_tokens == 0 {
                             let u = &d.usage;
                             l.ctx_tokens =
@@ -2589,6 +2914,7 @@ impl Worker {
                         e,
                         Event::Text { .. }
                             | Event::ToolUse { .. }
+                            | Event::ToolResult { .. }
                             | Event::Usage(_)
                             | Event::Done(_)
                             | Event::MessageId { .. }

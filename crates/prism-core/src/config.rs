@@ -60,12 +60,13 @@ pub struct TopicsConfig {
     /// The one-line offer is made only at or above this much carried context (continuing is cheap
     /// below it, even for an unrelated topic).
     pub offer_tokens: u64,
-    /// The prompt cache counts as warm this many seconds after the last turn.
+    /// The prompt cache counts as warm this many seconds after the last turn (Claude Code writes
+    /// the one-hour cache).
     pub warm_secs: u64,
     /// After this long idle, a message that shares nothing with the thread is a new topic.
     pub idle_secs: u64,
     /// Price of one million uncached input tokens, in dollars, for the cost figure. A cache read
-    /// costs a tenth of it, a cache write a quarter more.
+    /// costs a tenth of it, a cache write twice it (Claude Code writes the one-hour cache).
     pub input_usd_per_mtok: f64,
     /// Tokens a new thread starts with (the system prompt and tools).
     pub base_tokens: u64,
@@ -93,7 +94,7 @@ impl Default for TopicsConfig {
             enabled: true,
             min_tokens: 2000,
             offer_tokens: 40_000,
-            warm_secs: 300,
+            warm_secs: 3600,
             idle_secs: 3600,
             input_usd_per_mtok: 3.0,
             base_tokens: 4000,
@@ -114,10 +115,15 @@ pub struct ChatConfig {
     /// Claude Code's effort for a chat (`low`, `medium`, `high`, `xhigh`, `max`); empty leaves it
     /// to Claude Code.
     pub effort: String,
-    /// What picks the size of each message when the chat is on Auto: `auto` (one minimal Haiku
-    /// call), `off` (Auto stays on the small size), or a shell command that reads the prompt on
-    /// stdin and answers SMALL, MEDIUM or LARGE.
+    /// What rates each message when the chat is on Auto: `auto` (one minimal Haiku call), `off`
+    /// (Auto stays on the first model of `[route] auto`), or a shell command that reads the prompt on
+    /// stdin and answers its `TRAITS:` line.
     pub router: String,
+    /// A Claude chat idle this many minutes is compacted in the background while its cache is
+    /// still warm, so the next message does not read the whole history again (0 = off).
+    pub idle_compact_minutes: u64,
+    /// ... but only when it carries at least this many tokens.
+    pub idle_compact_tokens: u64,
 }
 
 impl Default for ChatConfig {
@@ -125,6 +131,8 @@ impl Default for ChatConfig {
         Self {
             effort: String::new(),
             router: "auto".into(),
+            idle_compact_minutes: 45,
+            idle_compact_tokens: 20_000,
         }
     }
 }
@@ -225,6 +233,9 @@ pub struct EscalateConfig {
     /// True (the default): step up a size on the first failed check without asking. False: the
     /// recommend mode: stop after two failed checks on one size and show the options.
     pub auto: bool,
+    /// A chat on Auto is offered the next model up `[route] auto` after this many troubled turns
+    /// in a row (a turn that failed, or had tool errors, or a message sent again); 0 = never.
+    pub chat_after: u32,
 }
 
 impl Default for EscalateConfig {
@@ -232,6 +243,7 @@ impl Default for EscalateConfig {
         Self {
             default: "add-fact".into(),
             auto: true,
+            chat_after: 2,
         }
     }
 }
@@ -519,6 +531,28 @@ pub struct RouteConfig {
     pub effort_small: String,
     pub effort_medium: String,
     pub effort_large: String,
+    /// The models Auto may route a chat to, cheapest first (any model, e.g. `opus` or `fable`).
+    /// Empty: the sizes above, small to large. User settings only (protected).
+    pub auto: Vec<String>,
+    /// The models the chat's picker offers by hand. Empty: every model the harnesses on this
+    /// computer reach (the newest of each family). Auto may still propose a model above it, always
+    /// with a cost card. User settings only (protected).
+    pub pick: Vec<String>,
+    /// Models switched off in the picker (Settings > Models). User settings only (protected).
+    pub hidden: Vec<String>,
+    /// What Auto may spend in a day on models the picker does not offer (0 = never proposes
+    /// them). User settings only (protected).
+    pub above_pick_usd_per_day: f64,
+    /// Below this much history a bigger model reloads the conversation; at or above it a
+    /// written handoff note starts it fresh.
+    pub handoff_tokens: u64,
+    /// Mid-conversation (the cache warm), Auto offers a switch only when the traits call for a
+    /// model at least this many steps up `auto`; smaller changes wait for a free point.
+    pub jump: usize,
+    /// Which model each trait the router rates calls for: a size word (`small`, `medium`,
+    /// `large`), a model, or `next` (one step up `auto` from the chat's model). No trait: the
+    /// first of `auto`. The most expensive call wins.
+    pub traits: BTreeMap<String, String>,
 }
 
 impl Default for RouteConfig {
@@ -530,6 +564,22 @@ impl Default for RouteConfig {
             effort_small: "low".into(),
             effort_medium: "medium".into(),
             effort_large: "high".into(),
+            auto: Vec::new(),
+            pick: Vec::new(),
+            hidden: Vec::new(),
+            above_pick_usd_per_day: 2.0,
+            handoff_tokens: 45_000,
+            jump: 2,
+            traits: [
+                ("cross_file", "medium"),
+                ("multi_defect", "large"),
+                ("concurrency", "large"),
+                ("design", "medium"),
+                ("repeated_failure", "next"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
         }
     }
 }
@@ -654,6 +704,10 @@ pub struct ModelEntry {
     /// US dollars per million input and output tokens. Without them a call costs nothing.
     pub price_in: f64,
     pub price_out: f64,
+    /// How many calls its server takes at once. 0: one when `base_url` is on this computer
+    /// (a local server with a single slot), else no limit. With one, calls from every chat and
+    /// front end take turns, and a waiting chat says the model is busy.
+    pub slots: u32,
 }
 
 impl ModelEntry {

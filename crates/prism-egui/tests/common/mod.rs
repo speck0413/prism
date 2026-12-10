@@ -35,13 +35,14 @@ case " $* " in
   *)
     prompt=$(cat)
     case "$prompt" in
-      *"Reply with one word: SMALL"*)
-        # Auto's router: answers the size in "$D/size" (SMALL without one), logged as route.N.
+      *"TRAITS: cross_file="*)
+        # Auto's router: answers the traits of the size in "$D/size" (SMALL without one), logged as route.N.
         r=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 )); echo $r > "$D/routes"
         printf '%s' "$prompt" > "$D/route.$r"
         size=$(cat "$D/size" 2>/dev/null || echo SMALL)
         # A one-shot answers in plain text (`--output-format text`).
-        echo "$size"
+        # A size word in the file stands for traits the table maps to that size.
+        case "$size" in SMALL) echo "TRAITS: ";; MEDIUM) echo "TRAITS: design=yes";; LARGE) echo "TRAITS: multi_defect=yes";; *) echo "$size";; esac
         exit 0;;
     esac
     total=$(cat "$D/overhead" 2>/dev/null || echo 9000)
@@ -205,7 +206,7 @@ impl Env {
         std::fs::write(&cfg, text).unwrap();
     }
 
-    /// Turn Auto's router back on (the fake answers the size in `t/size`).
+    /// Turn Auto's router back on (the fake answers the traits of the size in `t/size`).
     pub fn router_on(&self) {
         let cfg = self.ws_root().join(".prism/prism.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();

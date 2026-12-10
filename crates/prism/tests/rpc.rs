@@ -1391,8 +1391,26 @@ fn session_model_changes_the_model_and_effort_from_the_next_message() {
 #[test]
 fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
     let t = T::new();
+    // Prices, so the card can say what each choice costs.
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3}},
+  "claude-opus-9-1": {"name": "O1", "release_date": "2026-10-03", "cost": {"input": 15.0, "output": 75.0, "cache_read": 1.5}}}}}"#,
+    )
+    .unwrap();
     let mut r = Rpc::open(&t);
     let p = path(&t);
+    // Auto may route to Opus; one step up is enough for a card mid-chat (the default waits for
+    // two, see `autoroute`'s own tests).
+    let cfg = t.proj().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let text = text
+        .replacen("\nlarge = \"\"", "\nlarge = \"opus\"", 1)
+        .replacen("\njump = 2", "\njump = 1", 1);
+    assert!(text.contains("jump = 1") && text.contains("large = \"opus\""));
+    std::fs::write(&cfg, text).unwrap();
     // The conversation carries 40k tokens from its first answer on.
     std::fs::write(t.p("t/ctx"), "40000").unwrap();
     let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
@@ -1405,16 +1423,17 @@ fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
             .map(|i| a[i + 1].clone())
             .unwrap_or_default()
     };
-    // The router says small: the chat starts on the small size.
+    let routing =
+        || std::fs::read_to_string(t.proj().join(".prism/runs/routing.jsonl")).unwrap_or_default();
+    // The router rates traits (no trait): the chat starts on the first model of Auto.
     r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
     t.wait_text(&t.proj(), &id, "echo hi");
     let asked = std::fs::read_to_string(t.p("t/route.1")).unwrap();
-    assert!(
-        asked.contains("hi") && asked.contains("SMALL or MEDIUM"),
-        "{asked}"
-    );
+    assert!(asked.contains("hi") && asked.contains("TRAITS:"), "{asked}");
     assert!(model(&argv(&t, 1)).contains("haiku"), "{:?}", argv(&t, 1));
-    // Medium is another model and the chat carries a conversation: it asks first.
+    assert!(routing().contains(r#""trigger":"first""#), "{}", routing());
+    // Design work on a conversation that carries 40k, cache warm: it asks first, with both
+    // prices and the cache state.
     std::fs::write(t.p("t/size"), "MEDIUM").unwrap();
     r.call(
         "session.send",
@@ -1423,16 +1442,13 @@ fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
     let ask = wait_event(&t, &id, "ask", |e| e["type"] == "ask");
     let text = ask["text"].as_str().unwrap();
     assert!(
-        text.contains("Switch to Sonnet") && text.contains("reloads"),
+        text.contains("S1") && text.contains("cache is warm") && text.contains("(now $"),
         "{ask}"
     );
     assert_eq!(ask["choices"][0]["key"], "switch", "{ask}");
     assert_eq!(ask["choices"][1]["key"], "keep", "{ask}");
     assert!(
-        ask["choices"][1]["label"]
-            .as_str()
-            .unwrap()
-            .contains("Haiku"),
+        ask["choices"][1]["label"].as_str().unwrap().contains("H1"),
         "{ask}"
     );
     t.wait_status(&t.proj(), &id, "idle");
@@ -1458,33 +1474,45 @@ fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
     let b = argv(&t, 2);
     assert!(model(&b).contains("sonnet"), "{b:?}");
     assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
+    // The decision and the answer are both recorded, in the file and in the chat's events.
+    let log = routing();
+    assert!(
+        log.contains(r#""decision":"ask""#) && log.contains(r#""answer":"switch""#),
+        "{log}"
+    );
+    wait_event(&t, &id, "routing record", |e| e["type"] == "routing");
     // On the medium model a medium message just goes.
     r.call("session.send", json!({"path": p, "id": id, "text": "more"}));
     t.wait_text(&t.proj(), &id, "echo more");
     assert_eq!(t.fake_calls(), 2);
-    // Small now: asked again; Keep stays on the medium model.
+    // Small mid-chat, cache warm: a step down waits for a free point, no question.
     std::fs::write(t.p("t/size"), "SMALL").unwrap();
     r.call(
         "session.send",
         json!({"path": p, "id": id, "text": "thanks"}),
     );
+    t.wait_text(&t.proj(), &id, "echo thanks");
+    assert_eq!(t.fake_calls(), 2, "stayed: no restart");
+    assert!(
+        routing().contains(r#""why":"step_down_waits""#),
+        "{}",
+        routing()
+    );
+    // A new message while a question waits sends the waiting one as it is.
+    std::fs::write(t.p("t/size"), "LARGE").unwrap();
+    r.call("session.send", json!({"path": p, "id": id, "text": "a"}));
     let ask2 = wait_event(&t, &id, "second ask", |e| {
         e["type"] == "ask" && e["id"] != ask_id.as_str()
     });
-    assert!(ask2["text"].as_str().unwrap().contains("Haiku"), "{ask2}");
-    r.call(
-        "session.control",
-        json!({"path": p, "id": id, "cmd": "choose", "ask": ask2["id"], "key": "keep"}),
-    );
-    t.wait_text(&t.proj(), &id, "echo thanks");
-    assert_eq!(t.fake_calls(), 2, "kept: no restart");
-    // A new message while a question waits sends the waiting one as it is.
-    r.call("session.send", json!({"path": p, "id": id, "text": "a"}));
-    wait_event(&t, &id, "third ask", |e| {
-        e["type"] == "ask" && e["id"] != ask_id.as_str() && e["id"] != ask2["id"]
-    });
+    assert!(ask2["text"].as_str().unwrap().contains("O1"), "{ask2}");
+    // The next message stays on Sonnet whether it joins the running turn or is routed itself.
+    std::fs::write(t.p("t/size"), "MEDIUM").unwrap();
     r.call("session.send", json!({"path": p, "id": id, "text": "b"}));
     t.wait_text(&t.proj(), &id, "echo a");
+    // Both messages are handled before the router's calls are counted (the old race: "b" was
+    // still being routed when the count was taken).
+    t.wait_text(&t.proj(), &id, "echo b");
+    t.wait_status(&t.proj(), &id, "idle");
     assert_eq!(t.fake_calls(), 2);
     // Picking a model ends Auto: no more questions.
     r.call(
@@ -1499,6 +1527,103 @@ fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
         routes,
         "no router call off Auto"
     );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn a_hidden_model_leaves_the_picker_and_comes_back_in_your_own_settings() {
+    let t = T::new();
+    std::fs::write(
+        t.p("catalogue.json"),
+        r#"{"anthropic": {"models": {
+  "claude-haiku-9-1": {"name": "H1", "release_date": "2026-10-01", "cost": {"input": 1.0}},
+  "claude-sonnet-9-1": {"name": "S1", "release_date": "2026-10-02", "cost": {"input": 3.0}}}}}"#,
+    )
+    .unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let pick = |r: &mut Rpc| {
+        let c = r.call("chat.choices", json!({"path": p}));
+        let m = c["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["value"] == "sonnet")
+            .cloned()
+            .unwrap_or_else(|| panic!("{c}"));
+        (m["pick"].as_bool().unwrap(), m["auto"].clone(), c)
+    };
+    assert!(pick(&mut r).0);
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "route.hidden", "value": ["sonnet"]}),
+    );
+    let (on, auto, c) = pick(&mut r);
+    assert!(!on, "{c}");
+    assert_eq!(auto, json!(1), "Auto keeps it: {c}");
+    assert_eq!(c["hidden"], json!(["sonnet"]));
+    r.call(
+        "settings.set",
+        json!({"path": p, "key": "route.hidden", "value": []}),
+    );
+    assert!(pick(&mut r).0);
+    let user = std::fs::read_to_string(t.p("state/prefs/prism.toml")).unwrap();
+    assert!(user.contains("hidden = []"), "{user}");
+    let proj = std::fs::read_to_string(t.proj().join(".prism/prism.toml")).unwrap();
+    assert!(
+        !proj.contains("\"sonnet\"]"),
+        "the project file is not touched"
+    );
+    r.close();
+}
+
+#[test]
+fn a_model_that_cannot_be_reached_asks_before_anything_is_sent() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    // A server of your own (user settings: a project may not name servers) that nothing answers
+    // at: port 1 on this computer.
+    let prefs = t.p("state/prefs/prism.toml");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    let text = std::fs::read_to_string(&prefs).unwrap_or_default();
+    std::fs::write(
+        &prefs,
+        format!("{text}\n[models.dead]\nmodel = \"dead-1\"\nbase_url = \"http://127.0.0.1:1\"\n"),
+    )
+    .unwrap();
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "dead"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    let ask = wait_event(&t, &id, "probe card", |e| {
+        e["type"] == "ask" && e["id"].as_str().unwrap_or("").starts_with("probe")
+    });
+    let text = ask["text"].as_str().unwrap();
+    assert!(
+        text.contains("can't be reached")
+            && text.contains("127.0.0.1:1")
+            && text.contains("Nothing was sent"),
+        "{ask}"
+    );
+    assert_eq!(ask["choices"][0]["key"], "retry", "{ask}");
+    assert_eq!(ask["choices"][1]["key"], "stop", "{ask}");
+    assert_eq!(t.fake_calls(), 0, "no silent switch to another model");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "choose", "ask": ask["id"], "key": "stop"}),
+    );
+    wait_event(&t, &id, "stopped note", |e| note_has(e, "Not sent."));
+    assert_eq!(t.fake_calls(), 0);
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),
@@ -1932,7 +2057,8 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
 // ---- a model of your own runs on pi in a chat holder ----
 
 /// A fake `pi --mode json`: call N logs its argv and prompt (`pi-argv.N`, `pi-stdin.N`) and
-/// answers "pi says hi".
+/// answers "pi says hi" (or, when `pi-length.N` exists, runs out of room thinking: no text,
+/// `stopReason` length).
 const FAKE_PI: &str = r#"#!/bin/sh
 D="$PRISM_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
@@ -1941,7 +2067,11 @@ echo $n > "$D/pn"
 printf '%s\0' "$@" > "$D/pi-argv.$n"
 cat > "$D/pi-stdin.$n"
 echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+if [ -f "$D/pi-length.$n" ]; then
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}],"usage":{"input":120,"output":4000},"stopReason":"length"}}'
+else
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+fi
 echo '{"type":"agent_settled","aborted":false}'
 "#;
 
@@ -2006,6 +2136,88 @@ fn a_chat_holder_runs_a_picked_pi_model_on_pi() {
         json!({"path": p, "id": id, "cmd": "stop"}),
     );
     r.close();
+}
+
+#[test]
+fn a_pi_answer_that_ran_out_of_room_thinking_is_tried_once_more_with_thinking_off() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    std::fs::write(t.p("t/pi-length.1"), "").unwrap();
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "qwen4", "effort": "high"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    wait_event(&t, &id, "retry note", |e| {
+        note_has(e, "Trying once more with thinking off")
+    });
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    let level = |a: Vec<String>| {
+        a.iter()
+            .position(|x| x == "--thinking")
+            .map(|i| a[i + 1].clone())
+    };
+    assert_eq!(level(pi_argv(&t, 1)).as_deref(), Some("high"));
+    assert_eq!(level(pi_argv(&t, 2)).as_deref(), Some("off"));
+    assert!(tfile(&t, "pi-stdin.2").contains("one"));
+    // Once only, and the chat's own effort is back for the next message.
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    poll("third call", || {
+        (!tfile(&t, "pi-argv.3").is_empty()).then_some(())
+    });
+    assert_eq!(level(pi_argv(&t, 3)).as_deref(), Some("high"));
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn a_local_single_slot_server_takes_turns_and_a_waiting_chat_says_it_is_busy() {
+    let t = pi_project(false);
+    // A server of your own on this computer (one call at a time); something answers there.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let prefs = t.p("state/prefs/prism.toml");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs,
+        format!("[models.solo]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\nmodel = \"solo-1\"\n"),
+    )
+    .unwrap();
+    // Another program (any front end or process) holds the slot.
+    let lock = t.p(&format!("state/slots/127.0.0.1_{port}.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let held = std::fs::File::create(&lock).unwrap();
+    held.try_lock().unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "solo"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    wait_event(&t, &id, "busy", |e| {
+        e["type"] == "status" && e["status"] == "busy:solo"
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(tfile(&t, "pi-argv.1").is_empty(), "it waited for the slot");
+    drop(held);
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+    drop(server);
 }
 
 #[test]

@@ -33,6 +33,8 @@ const LABEL_WORDS: usize = 6;
 const LABEL_CHARS: usize = 80;
 /// The one-line system prompts of the small-model calls (the task is in `prompts/topic-*.md`).
 pub(crate) const JUDGE_SYSTEM: &str = "Answer with one word.";
+/// The system line of Auto's router call.
+pub(crate) const ROUTER_SYSTEM: &str = "Answer with one line.";
 const LABEL_SYSTEM: &str = "Answer with the label only.";
 const BRIEF_SYSTEM: &str = "Answer with the brief only.";
 
@@ -533,6 +535,51 @@ fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<St
     run_with_input(c, input, dir)
 }
 
+/// [`claude_oneshot`] that also says what the call cost: its JSON result's `result` and
+/// `total_cost_usd` (a plain-text answer counts as free).
+fn claude_oneshot_priced(
+    system: &str,
+    input: &str,
+    dir: &std::path::Path,
+) -> Option<(String, f64)> {
+    let bin = crate::claude::cli::resolve("latest").ok()?;
+    let mut c = std::process::Command::new(bin);
+    c.args([
+        "-p",
+        "--model",
+        "haiku",
+        "--tools",
+        "",
+        "--system-prompt",
+        system,
+    ])
+    .args(["--setting-sources", "", "--disable-slash-commands"])
+    .args(["--strict-mcp-config", "--no-session-persistence"])
+    .args(["--output-format", "json"])
+    .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    let out = run_with_input(c, input, dir)?;
+    match serde_json::from_str::<serde_json::Value>(&out) {
+        Ok(v) if v["result"].is_string() => Some((
+            v["result"].as_str().unwrap_or_default().to_string(),
+            v["total_cost_usd"].as_f64().unwrap_or(0.0),
+        )),
+        _ => Some((out, 0.0)),
+    }
+}
+
+/// [`run_command`] with what the call cost (a shell command counts as free).
+pub(crate) fn run_command_priced(
+    cmd: &str,
+    system: &str,
+    input: &str,
+    dir: &std::path::Path,
+) -> Option<(String, f64)> {
+    if cmd == "claude" || cmd == "auto" {
+        return claude_oneshot_priced(system, input, dir);
+    }
+    run_command(cmd, system, input, dir).map(|s| (s, 0.0))
+}
+
 /// Run what `[topics] judge|brief|label` names: `claude` (or `auto`) is the minimal one-shot call,
 /// anything else a shell command that reads the prompt on stdin.
 pub(crate) fn run_command(
@@ -553,6 +600,19 @@ pub(crate) fn run_command(
     #[cfg(not(unix))]
     c.arg("/C").arg(cmd);
     run_with_input(c, input, dir)
+}
+
+/// A judge whose answer was given already (Auto's router rated `changed`).
+struct Preset(bool);
+
+impl Judge for Preset {
+    fn judge(&self, _: &str, _: &[String], _: &str) -> Option<Verdict> {
+        Some(if self.0 {
+            Verdict::Changed
+        } else {
+            Verdict::Same
+        })
+    }
 }
 
 /// A judge that asks the configured command (`[topics] judge`).
@@ -589,20 +649,26 @@ impl Judge for CommandJudge {
 // ---- cost ---------------------------------------------------------------------------------
 
 /// Dollars to send one more turn on a thread of `tokens`: a warm cache reads at a tenth of the
-/// input price, a cold one writes at a quarter more.
+/// input price, a cold one writes at twice it (Claude Code writes the one-hour cache).
 pub fn carry_cost(cfg: &TopicsConfig, tokens: u64, warm: bool) -> f64 {
     tokens_cost(tokens, cfg.input_usd_per_mtok, warm)
 }
 
 /// Dollars to send `tokens` of context at `usd_per_mtok` of input: a warm cache reads at a tenth
-/// of the price, a cold one (a new model, a new session) writes at a quarter more.
+/// of the price, a cold one (a new model, a new session) writes at the one-hour tier, twice it.
 pub fn tokens_cost(tokens: u64, usd_per_mtok: f64, warm: bool) -> f64 {
-    tokens as f64 / 1e6 * usd_per_mtok * if warm { 0.1 } else { 1.25 }
+    tokens as f64 / 1e6
+        * usd_per_mtok
+        * if warm {
+            0.1
+        } else {
+            crate::autoroute::WRITE_1H
+        }
 }
 
 /// Dollars to send the first turn of a new thread.
 pub fn fresh_cost(cfg: &TopicsConfig) -> f64 {
-    cfg.base_tokens as f64 / 1e6 * cfg.input_usd_per_mtok * 1.25
+    cfg.base_tokens as f64 / 1e6 * cfg.input_usd_per_mtok * crate::autoroute::WRITE_1H
 }
 
 // ---- topic files ----------------------------------------------------------------------------
@@ -941,6 +1007,8 @@ pub struct Topics {
     pinned: Option<String>,
     detector: Box<dyn Detector>,
     judge: Option<Box<dyn Judge>>,
+    /// The judge's answer for the next message, already given by Auto's router.
+    preset: Option<bool>,
     /// The access line each thread's session last got: a changed one rides again, so the agent
     /// always knows the topics it may search ("we talked about ..." needs no `@`).
     told: std::collections::BTreeMap<String, String>,
@@ -997,6 +1065,7 @@ impl Topics {
                 idle_secs: cfg.idle_secs,
             }),
             judge,
+            preset: None,
             told: Default::default(),
         }
     }
@@ -1059,6 +1128,12 @@ impl Topics {
     pub fn with_detector(mut self, d: Box<dyn Detector>) -> Self {
         self.detector = d;
         self
+    }
+
+    /// The next message's judge answer (`true`: the subject changed), from Auto's router, so the
+    /// judge is not asked again.
+    pub fn preset_judge(&mut self, changed: Option<bool>) {
+        self.preset = changed;
     }
 
     pub fn with_judge(mut self, j: Option<Box<dyn Judge>>) -> Self {
@@ -1383,10 +1458,15 @@ impl Topics {
         }
         let thread = self.index.current().clone();
         // The small model is asked only where a clean start could pay (a big thread).
-        let judge = if thread.tokens >= self.cfg.offer_tokens {
-            self.judge.as_deref()
-        } else {
+        // Auto's router already rated this message: its `changed` answers for the judge (one
+        // call for both).
+        let preset = self.preset.take().map(Preset);
+        let judge = if thread.tokens < self.cfg.offer_tokens {
             None
+        } else if let Some(p) = preset.as_ref() {
+            Some(p as &dyn Judge)
+        } else {
+            self.judge.as_deref()
         };
         let verdict = decide(
             self.detector.as_ref(),
@@ -2584,11 +2664,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_cache_costs_more_to_carry_and_a_new_thread_is_cheap() {
+    fn a_cold_cache_costs_more_to_carry_at_the_one_hour_write_and_a_new_thread_is_cheap() {
         let cfg = TopicsConfig::default();
         let warm = carry_cost(&cfg, 100_000, true);
         let cold = carry_cost(&cfg, 100_000, false);
-        assert!((warm - 0.03).abs() < 1e-9 && (cold - 0.375).abs() < 1e-9);
+        assert!((warm - 0.03).abs() < 1e-9 && (cold - 0.6).abs() < 1e-9);
         assert!(fresh_cost(&cfg) < warm);
     }
 

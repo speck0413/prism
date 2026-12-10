@@ -115,6 +115,9 @@ fn usage(v: &Value) -> Usage {
         output_tokens: n("output_tokens"),
         cache_read_tokens: n("cache_read_input_tokens"),
         cache_creation_tokens: n("cache_creation_input_tokens"),
+        cache_write_1h_tokens: v["cache_creation"]["ephemeral_1h_input_tokens"]
+            .as_u64()
+            .unwrap_or(0),
     }
 }
 
@@ -248,6 +251,7 @@ fn model_usage(v: &Value) -> BTreeMap<String, ModelUsage> {
                     output_tokens: n(m, "outputTokens"),
                     cache_read_tokens: n(m, "cacheReadInputTokens"),
                     cache_creation_tokens: n(m, "cacheCreationInputTokens"),
+                    ..Usage::default()
                 },
                 cost_usd: m["costUSD"].as_f64().unwrap_or(0.0),
             };
@@ -271,11 +275,14 @@ fn done(v: &Value) -> Done {
             t.cache_read_tokens += m.usage.cache_read_tokens;
             t.cache_creation_tokens += m.usage.cache_creation_tokens;
         }
+        // The per-model map has no cache tier; the call's own usage does.
+        t.cache_write_1h_tokens = usage(&v["usage"]).cache_write_1h_tokens;
         (t, models.values().map(|m| m.cost_usd).sum())
     };
     Done {
         models,
         model_rejected: model_rejected(v),
+        stop_reason: String::new(),
         session_id: str_of(&v["session_id"]),
         is_error: v["is_error"].as_bool().unwrap_or(false),
         num_turns: v["num_turns"].as_u64().unwrap_or(0),
