@@ -1802,6 +1802,94 @@ pub fn dashboard(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// `prism setup fallback`: show, set or clear `[fallback] order` in the user's settings file;
+/// with nothing given on a terminal, list the harnesses found here and ask for the order.
+pub fn setup_fallback(order: Option<&str>, clear: bool, show: bool) -> Result<()> {
+    use prism_core::fallback;
+    let cwd = std::env::current_dir()?;
+    let ws = Workspace::find(&cwd).unwrap_or_else(|_| Workspace::at(&cwd));
+    // Outside a project only the user's own settings count.
+    let setup = match Setup::load(&ws) {
+        Ok(s) => s,
+        Err(_) => Setup::from_config(Config::load(&ws)?),
+    };
+    let found = fallback::harnesses(&setup);
+    let list = |found: &[fallback::Harness]| {
+        for (i, h) in found.iter().enumerate() {
+            println!(
+                "  {}. {:<8} {} via {}{}",
+                i + 1,
+                h.key,
+                h.model,
+                h.harness,
+                if h.installed { "" } else { " (not installed)" }
+            );
+        }
+    };
+    let current = &setup.config.fallback.order;
+    if show {
+        println!(
+            "Fallback order: {}",
+            if current.is_empty() {
+                "none (no fallback)".to_string()
+            } else {
+                current.join(" -> ")
+            }
+        );
+        println!("Harnesses on this computer:");
+        list(&found);
+        if ws.dir().is_dir() {
+            println!("Fallbacks in this project so far: {}", fallback::count(&ws));
+        }
+        return Ok(());
+    }
+    let chosen: Vec<String> = if clear {
+        Vec::new()
+    } else if let Some(o) = order {
+        fallback::parse_list(o)
+    } else {
+        use std::io::{BufRead, IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("give the order, e.g. prism setup fallback \"claude, agy, qwen4\", or --clear");
+        }
+        println!("When a harness is out of tokens or can't be reached, Prism can move to the next one on your list. A chat asks you first; a run follows the list and logs it.");
+        println!("Harnesses on this computer:");
+        list(&found);
+        print!("Type the numbers or names in order (e.g. 1 2 3), or press Enter to skip: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        let picked: Vec<String> = fallback::parse_list(&line)
+            .into_iter()
+            .map(|w| match w.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= found.len() => found[n - 1].key.clone(),
+                _ => w,
+            })
+            .collect();
+        if picked.is_empty() {
+            println!("Skipped: no fallback list.");
+            return Ok(());
+        }
+        picked
+    };
+    let known: Vec<&str> = found.iter().map(|h| h.key.as_str()).collect();
+    if let Some(bad) = chosen.iter().find(|k| !known.contains(&k.as_str())) {
+        bail!(
+            "{bad} is not a harness Prism knows; choose from {}",
+            known.join(", ")
+        );
+    }
+    fallback::set_order(&chosen)?;
+    if chosen.is_empty() {
+        println!(
+            "No fallback list: a harness that is out of tokens stops the chat or run, as before."
+        );
+    } else {
+        println!("Fallback order: {}", chosen.join(" -> "));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

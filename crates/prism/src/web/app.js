@@ -2538,7 +2538,7 @@ const CHECK_LEVEL = {
 
 async function openSettings() {
   renderSettings();
-  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif()]);
+  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback()]);
 }
 async function loadSettings() {
   if (!app.project) return;
@@ -3128,6 +3128,61 @@ function notifSection() {
   return section('notify', 'Notifications', sum, settings.open.notify ?? !app.project, body);
 }
 
+// ------------------------------------------------------------------ harnesses
+// Settings > Harnesses > Fallback order: the user's own list (empty: no fallback). When a harness
+// is out of tokens or can't be reached, a chat asks before it moves to the next one; a run
+// follows the list and logs it.
+const fallback = { data: null, failed: false, error: null };
+async function loadFallback() {
+  try {
+    fallback.data = await rpc.call('fallback.get', app.project ? { path: app.project } : {});
+    fallback.failed = false;
+  } catch (e) {
+    if (e.link) return;
+    fallback.failed = true;
+  }
+  if (app.tab === 'settings') renderSettings();
+}
+async function saveFallback(order) {
+  try {
+    const r = await rpc.call('fallback.set', app.project ? { path: app.project, order } : { order });
+    toast(r.message || 'Saved');
+    fallback.error = null;
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+    fallback.error = { text: "The fallback order couldn't be saved.", details: e.message };
+  }
+  await loadFallback();
+}
+function harnessSection() {
+  const d = fallback.data;
+  const open = settings.open.harnesses ?? false;
+  if (fallback.failed) return section('harnesses', 'Harnesses', '', true, [errorBox("The harnesses couldn't be read.")]);
+  if (!d) return section('harnesses', 'Harnesses', '', open, [h('div', { class: 'ui-skeleton' })]);
+  const order = d.order || [];
+  const byKey = Object.fromEntries((d.harnesses || []).map((x) => [x.key, x]));
+  const words = (k) => (byKey[k] ? `${byKey[k].model} via ${byKey[k].harness}` : k);
+  const body = [h('div', { class: 'app-sub' }, 'Fallback order'),
+    h('p', { class: 'ui-secondary' }, "When a harness is out of tokens or can't be reached, Prism moves to the next one on this list. A chat asks you first; a run follows the list and logs it. Empty: no fallback. Your own setting, for every project.")];
+  if (fallback.error) body.push(errorBox(fallback.error.text, fallback.error.details));
+  if (!order.length) body.push(h('span', { class: 'ui-secondary', 'data-fallback': 'none' }, 'No fallback list.'));
+  const move = (i, j) => { const o = order.slice(); [o[i], o[j]] = [o[j], o[i]]; saveFallback(o); };
+  body.push(h('div', { class: 'app-items', 'data-fallback': 'order' }, order.map((k, i) => h('div', { class: 'app-item', 'data-fallback-key': k },
+    h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, `${i + 1}. ${k}`), h('span', { class: 'app-item-detail' }, words(k))),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', disabled: i === 0, 'aria-label': `Move ${k} up`, onclick: () => move(i, i - 1) }, 'Up'),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Remove ${k} from the fallback order`, onclick: () => saveFallback(order.filter((x) => x !== k)) }, 'Remove')))));
+  const rest = (d.harnesses || []).filter((x) => !order.includes(x.key));
+  if (rest.length) {
+    body.push(h('div', { class: 'app-actions' }, rest.map((x) => h('button', {
+      class: 'ui-btn', type: 'button', 'data-fallback-add': x.key, title: x.installed ? '' : 'Not installed on this computer',
+      onclick: () => saveFallback([...order, x.key]),
+    }, `Add ${x.key} (${x.model} via ${x.harness}${x.installed ? '' : ', not installed'})`))));
+  }
+  if (order.length) body.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => saveFallback([]) }, 'Clear the list')));
+  if (d.count != null) body.push(h('span', { class: 'ui-secondary', 'data-fallback': 'count' }, `Fallbacks in this project so far: ${d.count}`));
+  return section('harnesses', 'Harnesses', order.length ? order.join(' → ') : 'No fallback', open, body);
+}
+
 // A notification's tap opens what it is about: a project's chat, its runs or a plan.
 async function openTarget(href) {
   let q;
@@ -3156,13 +3211,13 @@ function renderSettings() {
   const view = $('#view-settings');
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(),
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), harnessSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-  const kids = [themeSetting(), remoteSection(), notifSection()];
+  const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
@@ -4502,7 +4557,7 @@ rpc.onUp(async () => {
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
-  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); }
+  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); }
   if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
 });

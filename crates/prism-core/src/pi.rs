@@ -271,6 +271,7 @@ impl Backend for PiCli {
             meta: spec.meta.clone(),
             ext: spec.ext.clone(),
             parse: parse_line,
+            stderr_events: None,
             guard: spec.guard.clone(),
             window: None,
             tmp: Some(call_tmp),
@@ -451,7 +452,16 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             }],
             Some("agent_settled") => {
                 let failed = acc.error.is_some() && acc.last_text.is_empty();
-                vec![Event::Done(Done {
+                let mut out: Vec<Event> = if failed {
+                    acc.error
+                        .as_deref()
+                        .and_then(unavailable)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                out.push(Event::Done(Done {
                     session_id: acc.session_id.clone(),
                     is_error: failed,
                     num_turns: acc.turns,
@@ -464,10 +474,33 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                         acc.last_text.clone()
                     },
                     ..Done::default()
-                })]
+                }));
+                out
             }
             _ => Vec::new(),
         }
+    })
+}
+
+/// pi's last error, when it says the server cannot serve the call: pi writes an HTTP failure as
+/// `<status>: <body>` (429 is a usage or rate limit; 502, 503, 504 a server that is down) and a
+/// server it cannot reach as `Connection error.` (its OpenAI client's fixed message).
+fn unavailable(error: &str) -> Option<Event> {
+    let status = error
+        .split_once(':')
+        .map(|(code, _)| code.trim())
+        .filter(|c| c.len() == 3 && c.chars().all(|d| d.is_ascii_digit()));
+    let reason = match status {
+        Some("429") => crate::fallback::USAGE_LIMIT,
+        Some("502" | "503" | "504") => crate::fallback::UNREACHABLE,
+        None if error.starts_with("Connection error.") => crate::fallback::UNREACHABLE,
+        _ => return None,
+    };
+    Some(Event::Unavailable {
+        reason: reason.into(),
+        resets_at: None,
+        resets: String::new(),
+        detail: error.chars().take(400).collect(),
     })
 }
 
@@ -680,6 +713,49 @@ mod tests {
         };
         assert!(d.is_error);
         assert_eq!(d.result, "Connection error.");
+    }
+
+    /// Recorded from pi 1.6.0: a closed port, then a server answering 429.
+    #[test]
+    fn a_server_pi_cannot_reach_or_that_says_429_is_unavailable() {
+        let failed = |msg: &str| {
+            let end = format!(
+                r#"{{"type":"message_end","message":{{"role":"assistant","content":[],"usage":{{"input":0,"output":0}},"stopReason":"error","errorMessage":{}}}}}"#,
+                serde_json::to_string(msg).unwrap()
+            );
+            run(&[
+                r#"{"type":"session","id":"s4"}"#,
+                &end,
+                r#"{"type":"agent_settled","aborted":false}"#,
+            ])
+        };
+        let reason = |ev: &[Event]| {
+            ev.iter().find_map(|e| match e {
+                Event::Unavailable { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            reason(&failed("Connection error.: bad port")).as_deref(),
+            Some("unreachable")
+        );
+        assert_eq!(
+            reason(&failed(
+                r#"429: {"message":"busy","type":"rate_limit_error","code":429}"#
+            ))
+            .as_deref(),
+            Some("usage_limit")
+        );
+        assert_eq!(
+            reason(&failed("503: loading")).as_deref(),
+            Some("unreachable")
+        );
+        assert_eq!(reason(&failed("400: bad request")), None);
+        assert_eq!(
+            reason(&failed("the model ran out of rate limit words")),
+            None
+        );
+        assert!(matches!(failed("Connection error.").last(), Some(Event::Done(d)) if d.is_error));
     }
 
     #[test]

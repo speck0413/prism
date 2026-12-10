@@ -346,6 +346,7 @@ fn stop_on_the_runs_page_ends_the_whole_tree_including_a_background_child() {
         meta: Default::default(),
         ext: prism_core::ext::Extensions::none(),
         parse: |_| vec![],
+        stderr_events: None,
         guard: Default::default(),
         window: None,
         price: None,

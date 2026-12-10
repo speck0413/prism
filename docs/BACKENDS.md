@@ -1,8 +1,9 @@
 # Backends
 
 A backend runs one coding-agent runtime. The core (engine, dispatch, flow, council, stats, CLI)
-knows only the `Backend` trait and the normalized `Event`s. Claude Code (`claude-cli`) is the one
-implemented backend; its flags and stream-json parsing live in `crates/prism-core/src/claude/`.
+knows only the `Backend` trait and the normalized `Event`s. Three are implemented: Claude Code
+(`claude-cli`, `crates/prism-core/src/claude/`), pi (`pi.rs`) and Google Antigravity's CLI
+(`agy.rs`); pi and agy are chosen by a `[models.<name>]` entry's `backend` (see DESIGN.md).
 
 ## Configuration
 ```toml
@@ -64,9 +65,53 @@ fallback (mid-turn messages become the next turn).
 {"type":"compacted","pre_tokens":65000,"post_tokens":9000,"duration_ms":11600,"trigger":"auto"}
 {"type":"guard_tripped","rule":"max_budget_usd_per_call","message":"..."}
 {"type":"error","message":"something failed"}
+{"type":"unavailable","reason":"usage_limit","resets_at":1796900400,"detail":"{...}"}
+{"type":"fallback","from":"claude","to":"agy","model":"gemini-4-neon-medium","reason":"usage_limit","asked":true,"n":1}
 ```
 A turn ends with exactly one `done` (or an `error`). `text_delta` pieces come before their `text`
 only when the caller sets `Meta::partial_text` (the desktop window's chat does).
+
+## Unavailable: the structured signals each backend reads
+`unavailable` says the harness cannot serve the call now: `reason` is `usage_limit` (out of tokens,
+a usage or rate limit) or `unreachable`. It is read only from structured output, never from the
+model's or the CLI's prose; `resets_at` (unix seconds) only when the harness gives a machine-readable
+time, else `resets` keeps the harness's reset words as given. The tiered fallback (DESIGN.md) acts on
+it. What each backend relies on, as recorded:
+
+- **Claude Code** (`claude/parse.rs`): a `rate_limit_event` whose `rate_limit_info.status` is
+  `rejected` (with `resetsAt`, unix seconds), or a failed `result` (`is_error: true`) with
+  `api_error_status: 429`. Source: Claude Code 2.1.326's own record of a real weekly limit
+  (2026-11-19, a session transcript): `"error":"rate_limit"`, `"apiError":"usage_limit_reached"`,
+  `"apiErrorStatus":429`, `apiErrorParams.rate_limit_info = {"status":"rejected","resetsAt":1795086000,
+  "rateLimitType":"seven_day",...}`, and the text "You've hit your weekly limit · resets 5am
+  (America/Chicago)". The text is shown, never parsed. Headless `-p` output at a real limit has not
+  been captured yet; the stream-json fields above are what the CLI emits for the same state.
+- **agy** (`agy.rs`): agy 1.5.28 exits 3 and prints on stderr
+  `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}` and a line
+  `Resets in 79h51m36s` (captured 2026-11-30). The JSON is parsed: `RESOURCE_EXHAUSTED` or 429 is
+  `usage_limit`, `UNAVAILABLE` or 503 `unreachable`. The reset is taken only as `Resets in <Go
+  duration>` (`79h51m36s`, a fixed machine format); anything else is kept raw. The same
+  `AGY_ERROR:` JSON inside a failed `result`'s `error` counts too. (The engine hands a failed
+  process's stderr to the backend's `stderr_events` before its `error`.)
+- **pi** (`pi.rs`): a call whose last assistant message failed (`stopReason: "error"`, no text).
+  pi 1.6.0 writes an HTTP failure as `<status>: <body>` in `errorMessage` (429 is `usage_limit`;
+  502, 503, 504 `unreachable`) and a server it cannot reach as `Connection error.` (its OpenAI
+  client's fixed message; `unreachable`). Recorded against a closed port and a server answering
+  429.
+
+## agy wire format (agy 1.5.28)
+`agy --output-format stream-json --input-format stream-json --disable-slash-commands
+--dangerously-skip-permissions --model <id> [--conversation <id>] -p=` with one line on stdin:
+`{"event":"user","message":{"role":"user","content":"<text>"}}`. Out:
+```json
+{"event":"init","conversation_id":"c1","init":{"cwd":"/w","tools":[...],"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"po"}}
+{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ng","usage":{"input_tokens":9150,"output_tokens":20,"thinking_tokens":18,"cache_read_tokens":0}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/a.txt"},"output":"1 lines, 6 bytes"}}}
+{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"pong","num_turns":1,"duration_seconds":2.2,"usage":{...}}}
+```
+`output_tokens` already holds the thinking tokens. A failed call has `status: "ERROR"` and `error`.
+The init names no model: the engine tags the answer with the model the call was started on.
 
 ## jsonl-adapter (reserved, not implemented yet)
 `kind = "jsonl-adapter"` resolves but every call fails with "not implemented yet". The planned

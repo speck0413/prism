@@ -114,6 +114,33 @@ pub enum Event {
         #[serde(default)]
         resets_at: Option<u64>,
     },
+    /// The harness cannot serve the call now, read only from its structured output (see
+    /// docs/BACKENDS.md): `reason` is `usage_limit` (out of tokens, a usage or rate limit) or
+    /// `unreachable` (its server did not answer). `resets_at` (unix seconds) when the harness gave
+    /// a machine-readable reset time; `resets` is its reset words as given, when it gave only
+    /// those; `detail` is the structured error itself, for the log.
+    Unavailable {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        resets: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// Prism moved a chat or a run to the next entry of the fallback list (`[fallback] order`)
+    /// after `from` was unavailable; `n` counts the fallbacks so far in this workspace and `asked`
+    /// says whether a person chose it (a chat) or the list was followed (a run).
+    Fallback {
+        from: String,
+        to: String,
+        model: String,
+        reason: String,
+        #[serde(default)]
+        asked: bool,
+        #[serde(default)]
+        n: u64,
+    },
     Done(Done),
     /// The backend's state changed, e.g. `compacting`; `None` when the state was cleared.
     Status {

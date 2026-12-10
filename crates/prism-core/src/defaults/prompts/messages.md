@@ -184,6 +184,14 @@ handoff_where_new: a new chat
 actions_keys_mine: c Copy · e Edit · r Resend · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
 actions_keys_answer: c Copy · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
 model_switch_context: This conversation began on another model. What was said so far is in {{path}}; read it if you need it.
+fallback_out_of_tokens: {{from}} is out of tokens{{until}}.
+fallback_unreachable: {{from}} can't be reached.
+fallback_ask: {{why}} Continue on {{model}} via {{harness}}?
+fallback_yes: Continue on {{model}}
+fallback_no: Stop here
+fallback_moved: Fallback {{n}}: {{why}} Moved to {{model}} via {{harness}}.
+fallback_stopped: {{why}} Stopped here; send the message again when you want to try again.
+fallback_none_left: {{why}} The fallback list has nothing left to try.
 auto_kept: Staying on {{from}}.
 auto_switch_keys: S = switch | K = keep {{from}}
 topic_reference: The user points you to the topic {{label}}. Its messages are in {{path}}; read it only if you need it.

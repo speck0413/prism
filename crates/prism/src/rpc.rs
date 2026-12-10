@@ -318,6 +318,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "push.set" => push_set(c),
         "push.test" => push_test(c),
         "push.forget" => push_forget(c),
+        "fallback.get" => fallback_get(c),
+        "fallback.set" => fallback_set(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -910,10 +912,11 @@ fn session_control(c: &Call) -> Res {
                 !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
             };
             // The keys of the holder's cards: Auto's switch, gate files, an Edit's later
-            // messages (with `-undo` when the box was ticked), the replay and the handoff.
-            const KEYS: [&str; 13] = [
+            // messages (with `-undo` when the box was ticked), the replay, the handoff and the
+            // fallback.
+            const KEYS: [&str; 14] = [
                 "switch", "keep", "restore", "delete", "replay", "cancel", "go", "stop", "compact",
-                "here", "new", "later", "use",
+                "here", "new", "later", "use", "continue",
             ];
             let base = key.strip_suffix("-undo").unwrap_or(key);
             if !word(ask) || !KEYS.contains(&base) {
@@ -1347,6 +1350,63 @@ fn push_forget(c: &Call) -> Res {
         .remove(c.str("id")?)
         .map_err(plain)?;
     Ok(json!({ "removed": gone }))
+}
+
+/// The setup Settings > Harnesses reads the fallback list with: the project's when the call names
+/// one, else the user's own settings alone.
+fn fallback_setup(c: &Call) -> Result<(Option<Workspace>, prism_core::setup::Setup), RpcError> {
+    use prism_core::setup::Setup;
+    let ws = c.params.get("path").and_then(|_| c.ws().ok());
+    let setup = match &ws {
+        Some(w) => Setup::load(w).map_err(plain)?,
+        None => {
+            let here = Workspace::at(prism_core::userprefs::prefs_dir());
+            Setup::from_config(prism_core::config::Config::load(&here).map_err(plain)?)
+        }
+    };
+    Ok((ws, setup))
+}
+
+/// Settings > Harnesses > Fallback order: the user's list, the harnesses this computer can run,
+/// and how many fallbacks the project had.
+fn fallback_get(c: &Call) -> Res {
+    use prism_core::fallback;
+    let (ws, setup) = fallback_setup(c)?;
+    Ok(json!({
+        "order": setup.config.fallback.order,
+        "harnesses": fallback::harnesses(&setup),
+        "count": ws.as_ref().map(fallback::count),
+    }))
+}
+
+/// Save the fallback list (the user's own settings; empty: no fallback). Only names the
+/// harness list knows are taken.
+fn fallback_set(c: &Call) -> Res {
+    use prism_core::fallback;
+    let order: Vec<String> = c
+        .params
+        .get("order")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err(ErrorKind::BadParams, "order is a list of names".to_string()))?
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_string())
+        .collect();
+    let (_, setup) = fallback_setup(c)?;
+    let known: Vec<String> = fallback::harnesses(&setup)
+        .into_iter()
+        .map(|h| h.key)
+        .collect();
+    if let Some(bad) = order.iter().find(|k| !known.contains(k)) {
+        return Err(err(
+            ErrorKind::BadParams,
+            format!("{bad} is not a harness this computer knows"),
+        ));
+    }
+    fallback::set_order(&order).map_err(plain)?;
+    Ok(json!({
+        "order": order,
+        "message": if order.is_empty() { "No fallback list.".to_string() } else { format!("Fallback order: {}", order.join(" → ")) },
+    }))
 }
 
 fn settings_add(c: &Call) -> Res {

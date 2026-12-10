@@ -320,12 +320,13 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Whether the chat's model runs on pi (no session to continue, nothing to compact).
+    /// Whether the chat's model runs outside Claude Code (pi, agy): no session Prism can fork
+    /// or compact.
     fn chat_on_pi(&self) -> bool {
         let m = self.chat_model_setting();
         self.ws()
             .and_then(|ws| prism_core::config::Config::load(ws).ok())
-            .and_then(|c| c.model_entry(&m).map(|e| e.is_pi()))
+            .and_then(|c| c.model_entry(&m).map(|e| e.is_other_harness()))
             .unwrap_or(false)
     }
 

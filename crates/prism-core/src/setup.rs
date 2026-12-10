@@ -90,6 +90,20 @@ impl Setup {
         })
     }
 
+    /// A setup made from `config` alone (no system prompt, agents or extensions): what knows
+    /// models and harnesses outside a project (`prism setup`), and tests.
+    pub fn from_config(config: Config) -> Self {
+        let models = Models::new(&config);
+        Self {
+            config,
+            system_prompt: String::new(),
+            agents: Vec::new(),
+            ext: Extensions::none(),
+            models,
+            gates: Gates::default(),
+        }
+    }
+
     /// The model for a call: the override if given, else the configured one.
     pub fn model(&self, model: Option<&str>) -> String {
         model.unwrap_or(&self.config.model).to_string()

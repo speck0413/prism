@@ -409,7 +409,8 @@ Two files hold settings, and the project one wins where both say something.
 - **Project settings**: `.prism/prism.toml`, kept with the project (and in git).
 
 Prism reads the built-in defaults, then the user file, then the project file, key by key, so a
-project can override a single value and leave the rest. Four keys may only come from the user file,
+project can override a single value and leave the rest. The tables `[remote]`, `[notify]` and
+`[fallback]` may only come from the user file. Four keys may only come from the user file,
 because the project is shared and your hosts must not travel with it: `models.<name>.base_url`,
 `models.<name>.profile`, `backends.<name>.command` and `backends.<name>.cli`. If the project file
 sets one, Prism ignores that value and says so in `prism doctor` and Check setup; a project can still
@@ -489,6 +490,46 @@ min_p 0), a large `max_tokens` because thinking counts toward it, one request at
 (`-np 1`, so its prompt cache stays warm), a stable prompt prefix, and a nudge to start editing early
 (`floor_first_edit_calls`). The commented block in the `prism.toml` template has all of these.
 `pi` is looked up on PATH; `$PRISM_PI_BIN` overrides it (tests use a fake).
+
+**`backend = "agy"`** runs Google Antigravity's CLI (`agy --print`, stream-json in and out) headless
+in the workspace. The model setting `agy` needs no entry: it is Antigravity with
+`gemini-4-neon-medium`; `[models.<name>] backend = "agy"` with `model = "<id from agy models>"`
+picks another (agy's ids carry their effort, e.g. `gemini-4-neon-high`). The message goes on stdin
+as one stream-json line, with the prism's system prompt in front of a conversation's first message
+(agy has no flag for it). agy reports its `conversation_id`, so a session resumes with
+`--conversation` (capability `resume`), and real usage per request; its tool calls arrive as steps
+and get Claude's tool names. Like pi it has no hooks, so it runs in the same agent sandbox with
+`--dangerously-skip-permissions` (print mode must never stop to ask; the sandbox is the wall), its
+own folder `~/.gemini` writable; a call given no write tools (a chat's Ask mode) gets the project
+itself read-only. `agy` is looked up on PATH, then `~/.local/bin/agy`; `$PRISM_AGY_BIN` overrides it.
+Details and the recorded wire format: `docs/BACKENDS.md`.
+
+## Tiered fallback (`[fallback] order`)
+When the harness a chat or run is on says it cannot serve the call, read only from its structured
+output (`Event::Unavailable`, `reason` `usage_limit` or `unreachable`; the signals per backend are in
+`docs/BACKENDS.md`), Prism can move to the next entry of the person's own list:
+```toml
+[fallback]                # user settings file only (a protected table)
+order = ["claude", "agy", "qwen4"]   # claude, agy or a [models.<name>] entry; empty: no fallback
+```
+The list is empty by default, so nothing changes until a person sets one: the first-run helper
+(desktop, after "Set up this folder"), `prism setup fallback` and Settings > Harnesses > Fallback
+order build it from the harnesses found on the computer. With a list:
+- **A chat asks first**: a card names the real model it moves to ("Claude is out of tokens until
+  6:50. Continue on gemini-4-neon-medium via Antigravity?", Continue / Stop here). Continue starts a
+  fresh session on the next harness (a session never crosses backends) pointed at the topic's
+  messages, and sends the message again.
+- **An unattended run follows the list** and says so in its log ("Fallback 1: ... Moved to ..."),
+  starting a fresh session on the next entry with the same request; the rest of the size ladder
+  is dropped (it was on the harness that is out). When the list has nothing left it stops for the
+  person.
+- **Every move is counted** (the D22 counter): one line in `.prism/runs/fallbacks.jsonl`
+  (`ts`, `place` chat/run, `from`, `to`, `model`, `reason`, `resets_at`, `asked`) and, in a chat, a
+  `fallback` event with the running count `n`. Never silent.
+The list is walked downwards from the harness that was out; entries already out since the
+person's last message are skipped; a name that is neither `claude` nor a model entry is skipped.
+`claude` in the list means Claude Code with the first Claude model of `model`, `[route]` medium,
+small, large (else Sonnet).
 
 ## Guard
 `[guard]` stops runaway calls on every backend. The defaults are generous: they catch loops, not

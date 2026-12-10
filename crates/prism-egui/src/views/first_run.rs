@@ -8,7 +8,138 @@ use crate::theme;
 use crate::widgets::*;
 use egui::{RichText, Ui};
 
+/// The first-run step "Fallback order": the harnesses found on this computer and the order the
+/// person builds from them (empty: no fallback, the default). Saved in the user's settings.
+pub(crate) struct FallbackStep {
+    pub harnesses: Vec<prism_core::fallback::Harness>,
+    pub order: Vec<String>,
+    pub error: Option<String>,
+}
+
 impl App {
+    /// After a folder is set up: offer the fallback step, unless the person already has a list.
+    pub(crate) fn offer_fallback_step(&mut self, root: &std::path::Path) {
+        let ws = prism_core::workspace::Workspace::at(root);
+        let Ok(config) = prism_core::config::Config::load(&ws) else {
+            return;
+        };
+        if !config.fallback.order.is_empty() {
+            return;
+        }
+        let setup = prism_core::setup::Setup::from_config(config);
+        self.fallback_step = Some(FallbackStep {
+            harnesses: prism_core::fallback::harnesses(&setup),
+            order: Vec::new(),
+            error: None,
+        });
+    }
+
+    /// The fallback step's dialog: add harnesses in order, remove one, save or skip.
+    pub(crate) fn fallback_dialog(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.fallback_step.as_mut() else {
+            return;
+        };
+        let (mut save, mut skip) = (false, false);
+        let has_order = !step.order.is_empty();
+        let out = dialog(
+            ctx,
+            "fallback_dialog",
+            560.0,
+            "Fallback order",
+            |ui| {
+                help(
+                    ui,
+                    "When a harness is out of tokens or can't be reached, Prism can move to the next one on your list. A chat asks you first; a run follows the list and logs it. You can skip this and set it later in Settings.",
+                );
+                ui.add_space(6.0);
+                if step.order.is_empty() {
+                    help(
+                        ui,
+                        "No fallback list yet: add harnesses in the order to try them.",
+                    );
+                }
+                let mut remove = None;
+                for (i, key) in step.order.iter().enumerate() {
+                    let words = step
+                        .harnesses
+                        .iter()
+                        .find(|h| &h.key == key)
+                        .map(|h| format!("{} via {}", h.model, h.harness))
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}. {key}  {words}", i + 1))
+                                .text_style(theme::dense()),
+                        );
+                        if button_compact(ui, &format!("Remove {key}"), true).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    step.order.remove(i);
+                }
+                ui.add_space(6.0);
+                let mut add = None;
+                for h in step
+                    .harnesses
+                    .iter()
+                    .filter(|h| !step.order.contains(&h.key))
+                {
+                    ui.horizontal(|ui| {
+                        if button_compact(ui, &format!("Add {}", h.key), true).clicked() {
+                            add = Some(h.key.clone());
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} via {}{}",
+                                h.model,
+                                h.harness,
+                                if h.installed { "" } else { " (not installed)" }
+                            ))
+                            .text_style(theme::dense()),
+                        );
+                    });
+                }
+                if let Some(k) = add {
+                    step.order.push(k);
+                }
+                if let Some(e) = &step.error {
+                    error_text(ui, e);
+                }
+            },
+            |ui| {
+                if primary_button_enabled(ui, "Save the order", has_order).clicked() {
+                    save = true;
+                }
+                if quiet_button(ui, "Skip").clicked() {
+                    skip = true;
+                }
+            },
+        );
+        if out.closed {
+            skip = true;
+        }
+        if save {
+            let order = step.order.clone();
+            match prism_core::fallback::set_order(&order) {
+                Ok(()) => {
+                    self.log(format!("fallback order saved: {}", order.join(" -> ")));
+                    self.toast("Fallback order saved");
+                    self.fallback_step = None;
+                }
+                Err(e) => {
+                    if let Some(s) = self.fallback_step.as_mut() {
+                        s.error = Some(format!("The fallback order couldn't be saved: {e:#}"));
+                    }
+                }
+            }
+        } else if skip {
+            self.log("skipped the fallback order");
+            self.fallback_step = None;
+        }
+    }
+
     pub(crate) fn not_set_up(&mut self, ui: &mut Ui) {
         let name = self
             .ws()

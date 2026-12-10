@@ -5,6 +5,7 @@
 pub mod access;
 pub mod advisor;
 pub mod agents;
+pub mod agy;
 pub mod api;
 pub mod autoroute;
 pub mod backend;
@@ -31,6 +32,7 @@ pub mod edit;
 pub mod engine;
 pub mod events;
 pub mod ext;
+pub mod fallback;
 pub mod fingerprint;
 pub mod frontmatter;
 pub mod gate;

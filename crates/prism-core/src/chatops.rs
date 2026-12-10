@@ -230,9 +230,13 @@ pub fn undo_cut(
 
 /// The session a chat starts after a rewind or a branch: continue `from` up to its message
 /// (Claude: `--resume --resume-session-at --fork-session`) when it ran on `backend`; `None`
-/// when it starts fresh (another backend, or no message id).
+/// when it starts fresh (another backend, no message id, or a harness that cannot fork: pi has
+/// no session, agy can only continue a conversation in place).
 pub fn fork_spec(spec: &mut CallSpec, from: &crate::topics::ForkFrom, backend: &str) -> bool {
-    if (!from.backend.is_empty() && from.backend != backend) || from.session.is_empty() {
+    if (!from.backend.is_empty() && from.backend != backend)
+        || from.session.is_empty()
+        || backend != "claude"
+    {
         return false;
     }
     spec.resume = Some(from.session.clone());

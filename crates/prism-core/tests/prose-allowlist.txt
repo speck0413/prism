@@ -70,3 +70,8 @@ crates/prism-core/src/words.rs :: Plans a change with you, then makes the spec a
 # The in-app viewer (`/open`, links, HTML files): why something cannot be opened, read by a person.
 crates/prism-core/src/viewer.rs :: *
 crates/prism/src/sessions.rs :: Pages open in the app
+# `prism setup fallback`, read by a person (the fallback list's prompt, its count and its result).
+crates/prism/src/commands.rs :: Fallbacks in this project so far
+crates/prism/src/commands.rs :: When a harness is out of tokens or can't be reached
+crates/prism/src/commands.rs :: Type the numbers or names in order
+crates/prism/src/commands.rs :: No fallback list: a harness that is out of tokens

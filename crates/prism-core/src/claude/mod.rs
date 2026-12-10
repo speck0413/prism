@@ -269,6 +269,7 @@ impl ClaudeCli {
             },
             ext: spec.ext.clone(),
             parse: parse::parse_line,
+            stderr_events: None,
             guard: spec.guard.clone(),
             window: match spec.compaction {
                 Compaction::Window(n) => Some(n),

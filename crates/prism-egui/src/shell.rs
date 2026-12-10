@@ -1065,6 +1065,8 @@ impl App {
         }
         if self.sign_in_visible() {
             self.sign_in_dialog(ctx);
+        } else if self.fallback_step.is_some() {
+            self.fallback_dialog(ctx);
         }
         if let Some(key) = self.forget_confirm.clone() {
             let mut result: Option<bool> = None;

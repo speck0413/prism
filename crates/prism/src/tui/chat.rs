@@ -798,7 +798,11 @@ impl App {
                 self.chat_close_tools(true);
                 self.chat_error(message)
             }
-            Event::RateLimit { .. } | Event::Status { .. } => {}
+            // A holder says what it does about these in its own notes and questions.
+            Event::RateLimit { .. }
+            | Event::Status { .. }
+            | Event::Unavailable { .. }
+            | Event::Fallback { .. } => {}
             Event::Done(d) => self.chat_done(d),
             Event::User { text, cid, .. } => self.remote_user_event(text, cid),
             Event::Routed { route } => self.remote_routed(&route),
