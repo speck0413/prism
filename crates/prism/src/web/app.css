@@ -419,3 +419,18 @@ dialog.ui-sheet { border-radius: 24px; }
 
 .app-nav > .app-navitem { flex: none; }
 .app-navtree { flex: 1 1 auto; }
+
+/* Under an answer: one compact row, Copy then the model that answered and the cost. */
+.app-foot { display: flex; align-items: center; gap: var(--ui-space-2); margin-top: 0; font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-msg.md > .app-foot { margin-top: calc(-1 * var(--ui-space-1)); }
+.app-foot .app-act { min-width: 28px; min-height: 28px !important; margin-left: calc(-1 * var(--ui-space-1)); }
+.app-foot .app-act svg { width: 16px; height: 16px; }
+.app-foot .app-model-tag { margin-right: 0; }
+.app-foot .app-cost { align-self: auto; }
+.app-foot.alone { align-self: flex-start; margin-top: calc(-1 * var(--ui-space-1)); }
+/* A question the chat asks (Auto wants another model): needs you until answered. */
+.app-ask { align-self: stretch; max-width: var(--ui-reading-w); padding: var(--ui-space-2) var(--ui-space-3); gap: var(--ui-space-2); }
+.app-ask-text { margin: 0; font: var(--ui-type-dense); color: var(--ui-text-primary); }
+.app-ask .app-actions { margin-top: 0; flex-wrap: wrap; }
+.app-ask.done { background: var(--ui-surface-sunken); border-color: var(--ui-border-hairline); }
+.app-ask.done .app-ask-text { color: var(--ui-text-secondary); }

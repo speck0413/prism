@@ -699,6 +699,19 @@ cost), **Runs** (live dispatch table, totals by model),
   first, then real model names only (families by their newest model, "Sonnet 5.5", and your own
   models, "qwen4"); the chip says "Auto" while Auto is on, and each answer is tagged with the model
   that gave it. Run sizes name their model ("Try Sonnet 5.5 (the medium size)").
+  Auto routing (`autoroute.rs`): on Auto, each message (not one that joins a running turn) first
+  goes to `[chat] router` (`auto`: one minimal Haiku call with the `chat-route` prompt; `off`; or a
+  shell command), which answers SMALL, MEDIUM or LARGE; Prism maps the word to that `[route]`
+  size's model (an empty medium/large falls down the ladder; no call when every size is one model).
+  The same model goes on; another one is taken at once while the chat carries nothing yet, else the
+  person is asked first, since the new model reads the conversation again: a Needs-you card "Switch
+  to Sonnet 5.5 for this? The conversation reloads: about $0.11." [Switch] [Keep Haiku 5.5] (cost =
+  tokens carried x the new model's catalogue input price x 1.25, a cold cache write, as the topic
+  carry cost; no amount for a model without a price). The message waits for the answer; a new
+  message keeps the model and sends the waiting one. The holder emits `ask`/`answered` events and
+  takes `choose <id> switch|keep` on its control (`session.control` cmd `choose`); the TUI (S/K)
+  and the desktop GUI run the router off their drawing thread and show their own card. Picking a
+  model ends Auto for the chat; wording in `messages.md` (`auto_*`).
   Web (phone first): a menu panel slides in from the left (the menu button, or a swipe from the
   left edge) with Home, a folding tree Project > Chat > Topic (state colours: running yellow, needs
   you red, idle grey; New chat under a project, New topic under a chat; each layer remembers if it

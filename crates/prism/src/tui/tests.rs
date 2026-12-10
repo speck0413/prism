@@ -79,6 +79,16 @@ case "$*" in
   exit 0 ;;
 esac
 prompt=$(cat)
+case "$prompt" in
+  *"Reply with one word: SMALL"*)
+    # Auto's router: answers the size in "$D/size" (SMALL without one), logged as route.N.
+    r=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 )); echo $r > "$D/routes"
+    printf '%s' "$prompt" > "$D/route.$r"
+    size=$(cat "$D/size" 2>/dev/null || echo SMALL)
+    # A one-shot answers in plain text (`--output-format text`).
+    echo "$size"
+    exit 0 ;;
+esac
 sys=""; prev=""; model=""
 for a in "$@"; do
   [ "$prev" = "--system-prompt" ] && sys="$a"
@@ -165,6 +175,8 @@ impl T {
         let text = text.replace("fail_if_unavailable = true ", "fail_if_unavailable = false");
         // The topic judge is a real Haiku call; the tests keep to the rules.
         let text = text.replace("judge = \"auto\"", "judge = \"off\"");
+        // Auto's router is asked only by the test about it.
+        let text = text.replace("router = \"auto\"", "router = \"off\"");
         std::fs::write(&cfg, text).unwrap();
         let ws = Workspace::find(&root).unwrap();
         // The dashboard reads a registry of this test, never the user's.
@@ -876,6 +888,50 @@ fn the_message_line_shows_the_topic_and_the_selector_lists_auto_first() {
     t.ctrl('o');
     t.wait_frame("Topic: Auto (");
     t.shot("chat-topic-selector");
+}
+
+#[test]
+fn auto_asks_before_it_switches_the_model_s_switches_and_k_keeps() {
+    let mut t = T::new();
+    let cfg = t.ws.root.join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text.replace("router = \"off\"", "router = \"auto\"")).unwrap();
+    t.app.reload(&prism_core::reload::Item::ALL);
+    send(&mut t, "hi");
+    t.wait_frame("echo hi");
+    t.wait("the first turn's end", |a| !a.chat_busy());
+    // Medium with a conversation carried: the card asks, nothing is sent yet.
+    std::fs::write(t.path("t/size"), "MEDIUM").unwrap();
+    send(&mut t, "design the schema");
+    let frame = t.wait_frame("Switch to S1 for this? The conversation reloads");
+    assert!(frame.contains("S = switch | K = keep H1"), "{frame}");
+    assert!(frame.contains("Your message: design the schema"), "{frame}");
+    assert_eq!(
+        std::fs::read_to_string(t.path("t/starts")).unwrap().trim(),
+        "1"
+    );
+    t.shot("chat-auto-switch-card");
+    t.key(KeyCode::Char('s'));
+    t.wait_frame("echo design the schema");
+    let argv = std::fs::read_to_string(t.path("t/argv.live.2")).unwrap();
+    assert!(
+        argv.contains("claude-sonnet-9-1") || argv.contains("\0sonnet\0"),
+        "{argv:?}"
+    );
+    assert!(argv.contains("--resume"), "{argv:?}");
+    t.assert_frame("Now on S1.");
+    t.wait("turn end", |a| !a.chat_busy());
+    // Small: asked again; K keeps Sonnet.
+    std::fs::write(t.path("t/size"), "SMALL").unwrap();
+    send(&mut t, "thanks");
+    t.wait_frame("Switch to H1 for this?");
+    t.key(KeyCode::Char('k'));
+    t.wait_frame("echo thanks");
+    t.assert_frame("Staying on S1.");
+    assert_eq!(
+        std::fs::read_to_string(t.path("t/starts")).unwrap().trim(),
+        "2"
+    );
 }
 
 /// A big chat about TVs, then another subject: the topic card waits.

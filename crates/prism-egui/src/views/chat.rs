@@ -135,6 +135,20 @@ pub struct ChatState {
     /// Message selection (the Select toggle, or "Select from here"): checkboxes on the topic's
     /// messages and an action bar.
     pub(crate) select: Option<Selection>,
+    /// The model Auto switched the chat to (`None`: the small size).
+    pub(crate) auto_model: Option<String>,
+    /// A message waiting for Auto's router (its number, so a late answer is dropped).
+    routing: Option<(u64, Held)>,
+    route_gen: u64,
+    /// Auto wants another model for a message: the question, until Switch or Keep.
+    switch_card: Option<(prism_core::autoroute::Offer, Held)>,
+}
+
+/// A message held back while Auto decides its model.
+pub(crate) struct Held {
+    prompt: String,
+    kind: Kind,
+    shown: Option<String>,
 }
 
 /// Picked messages, by position among the topic's messages (from 0).
@@ -168,6 +182,13 @@ impl ChatState {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// The model the session runs: the one chosen for the chat, else the one Auto switched to.
+    fn session_model(&self) -> Option<String> {
+        self.model_override
+            .clone()
+            .or_else(|| self.auto_model.clone())
     }
 
     /// The kind of call the live session runs now (ask when there is none).
@@ -301,7 +322,7 @@ impl App {
     fn ensure_profile(&mut self, kind: Kind) {
         let wanted = (
             kind,
-            self.chat.model_override.clone(),
+            self.chat.session_model(),
             self.chat.effort_override.clone(),
         );
         match self.chat.conn {
@@ -326,12 +347,12 @@ impl App {
         self.chat.conn = Conn::Starting;
         self.chat.profile = Some((
             kind,
-            self.chat.model_override.clone(),
+            self.chat.session_model(),
             self.chat.effort_override.clone(),
         ));
         let (gen, bus) = (self.chat.gen, self.bus.clone());
         self.log("starting the assistant (live session)");
-        let model = self.chat.model_override.clone();
+        let model = self.chat.session_model();
         let effort = self.chat.effort_override.clone();
         let hide = self
             .chat
@@ -434,7 +455,7 @@ impl App {
                     self.save_profile();
                 }
             }
-            Event::User { text, cid } => {
+            Event::User { text, cid, .. } => {
                 // What this window sent is on screen already; what others send is added.
                 if cid.as_deref() != Some(prism_core::remote::OWN) {
                     c.items.push(Item::User {
@@ -600,7 +621,9 @@ impl App {
             }
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => c.notice(text, false),
-            Event::Topics { .. } => {}
+            Event::Topics { .. } | Event::Answered { .. } => {}
+            // A host's holder asks before Auto changes the model; the next message keeps it.
+            Event::Ask { text, .. } => c.notice(text, false),
             Event::SandboxUnavailable { why } => {
                 c.busy = false;
                 c.partial.clear();
@@ -802,6 +825,10 @@ impl App {
             // The host runs it: its catalogue, its auth, its profiles.
             return self.remote_message(&text_for_router(&prompt), prompt, web, None);
         }
+        // A message that waits for Auto goes on as it is when another one comes.
+        let mine = self.chat.shown.take();
+        self.release_held();
+        self.chat.shown = mine;
         let kind = if web {
             Kind::Research
         } else if self.chat.busy {
@@ -810,8 +837,152 @@ impl App {
             Kind::Ask
         };
         self.chat.last_route = Some(kind);
+        if kind == Kind::Ask && !self.chat.busy && self.auto_route(&prompt) {
+            return;
+        }
         self.send_as(kind, &prompt);
         self.save_profile();
+    }
+
+    /// On Auto, ask the router (off the drawing thread) which size fits the message; it is held
+    /// until the answer. False: not on Auto, the message goes now.
+    fn auto_route(&mut self, prompt: &str) -> bool {
+        let Some(ws) = self.ws().cloned() else {
+            return false;
+        };
+        let Ok(cfg) = prism_core::config::Config::load(&ws) else {
+            return false;
+        };
+        if !prism_core::autoroute::is_auto(&cfg, self.chat.model_override.as_deref())
+            || cfg.chat.router.trim() == "off"
+        {
+            return false;
+        }
+        let topic = self.chat.topics.as_ref().map(|t| t.index.current().clone());
+        let text = text_for_router(prompt);
+        let recent = topic
+            .as_ref()
+            .map(|t| prism_core::autoroute::recent(&t.messages, &text))
+            .unwrap_or_default();
+        let tokens = self
+            .chat
+            .context_tokens
+            .filter(|t| *t > 0)
+            .or_else(|| topic.as_ref().map(|t| t.tokens))
+            .unwrap_or(0);
+        let current = prism_core::autoroute::current(&cfg, self.chat.auto_model.as_deref());
+        self.chat.route_gen += 1;
+        let gen = self.chat.route_gen;
+        self.chat.routing = Some((
+            gen,
+            Held {
+                prompt: prompt.to_string(),
+                kind: Kind::Ask,
+                shown: self.chat.shown.take(),
+            },
+        ));
+        let bus = self.bus.clone();
+        std::thread::spawn(move || {
+            let d = prism_core::autoroute::route(&ws, &cfg, &text, &recent, &current, tokens);
+            bus.send(Msg::Routed(gen, d));
+        });
+        true
+    }
+
+    /// The router's answer for the held message `gen`.
+    pub(crate) fn on_routed(&mut self, gen: u64, d: Option<prism_core::autoroute::Decision>) {
+        use prism_core::autoroute::Decision;
+        if self.chat.routing.as_ref().is_none_or(|(g, _)| *g != gen) {
+            return;
+        }
+        let Some((_, held)) = self.chat.routing.take() else {
+            return;
+        };
+        match d {
+            Some(Decision::Ask(offer)) => self.chat.switch_card = Some((offer, held)),
+            Some(Decision::Switch(to)) => {
+                self.chat.auto_model = Some(to);
+                self.send_held(held);
+            }
+            Some(Decision::Stay) | None => self.send_held(held),
+        }
+    }
+
+    fn send_held(&mut self, held: Held) {
+        self.chat.shown = held.shown;
+        self.send_as(held.kind, &held.prompt);
+        self.save_profile();
+    }
+
+    /// Send what waits for Auto (the router or the switch card) as it is.
+    fn release_held(&mut self) {
+        if let Some((_, held)) = self.chat.routing.take() {
+            self.send_held(held);
+        }
+        if self.chat.switch_card.is_some() {
+            self.answer_switch(false);
+        }
+    }
+
+    /// The person's answer to the switch card.
+    fn answer_switch(&mut self, switch: bool) {
+        let Some((offer, held)) = self.chat.switch_card.take() else {
+            return;
+        };
+        if switch {
+            self.chat.auto_model = Some(offer.to.clone());
+        }
+        let note = prism_core::autoroute::answered(self.ws(), &offer, switch);
+        self.chat.notice(note, false);
+        self.send_held(held);
+    }
+
+    /// Auto's switch card: the question with its cost, the message that waits, and Switch or
+    /// Keep. Needs-you colours: nothing goes on until the person answers (or sends another
+    /// message, which keeps the model).
+    fn switch_card(&mut self, ui: &mut Ui) {
+        let Some((offer, held)) = &self.chat.switch_card else {
+            return;
+        };
+        let (text, yes, keep) = (offer.text.clone(), offer.switch.clone(), offer.keep.clone());
+        let shown = held
+            .shown
+            .clone()
+            .unwrap_or_else(|| text_for_router(&held.prompt));
+        let t = *theme::current(ui.ctx());
+        let mut answer = None;
+        egui::Frame::new()
+            .fill(t.needs_you.bg)
+            .stroke(egui::Stroke::new(1.0, t.needs_you.border))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
+                    ui.add(egui::Label::new(RichText::new(&text).color(t.text_primary)).wrap());
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Your message: {}", fmt::clip(&shown, 120)))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    )
+                    .truncate(),
+                );
+                ui.horizontal(|ui| {
+                    if primary_button(ui, &yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if button(ui, &keep).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(a) = answer {
+            self.answer_switch(a);
+        }
     }
 
     /// What this chat says about a message the host runs: a profile it already knows and `/web`.
@@ -996,6 +1167,7 @@ impl App {
             "reload" => self.reload_everything(),
             "model" if arg.trim() == "auto" => {
                 self.chat.model_override = None;
+                self.chat.auto_model = None;
                 self.chat
                     .notice("Back to Auto: Prism picks the model.", false);
             }
@@ -2009,6 +2181,7 @@ impl App {
     fn chat_input(&mut self, ui: &mut Ui) {
         let who = self.answering();
         let t = *theme::current(ui.ctx());
+        self.switch_card(ui);
         self.sandbox_card(ui);
         self.topic_card(ui);
         if self.chat.select.is_some() {

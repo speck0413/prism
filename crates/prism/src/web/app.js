@@ -56,12 +56,21 @@ const newCid = () => 'w' + Date.now().toString(36) + Math.random().toString(36).
 // A short notice sits just above the message box (or the tab bar), never over the top bar or
 // the panel; only the newest shows, and it goes after about 2 s.
 function toast(text) {
+  // Placed by `top`, from the message box's own rectangle (the same coordinates whatever the
+  // keyboard or the viewport does), and placed again every frame while it shows, so a box that
+  // grows or a view drawn anew never ends up under it.
   const box = $('#toasts');
-  const anchors = ['.app-composer', '.ui-bottombar'].map((q) => $(q)).filter((el) => el && el.offsetParent !== null);
-  const top = anchors.length ? Math.min(...anchors.map((el) => el.getBoundingClientRect().top)) : innerHeight;
-  box.style.bottom = `${Math.max(8, innerHeight - top + 8)}px`;
-  const t = h('div', { class: 'ui-toast' }, text);
+  const t = h('div', { class: 'ui-toast', role: 'status' }, text);
   box.replaceChildren(t);
+  box.style.bottom = 'auto';
+  const place = () => {
+    if (!t.isConnected) return;
+    const anchor = ['.app-box', '.ui-bottombar'].map((q) => $(q)).find((el) => el && el.offsetParent !== null);
+    const top = anchor ? anchor.getBoundingClientRect().top : innerHeight;
+    box.style.top = `${Math.max(8, top - box.offsetHeight - 6)}px`;
+    requestAnimationFrame(place);
+  };
+  place();
   setTimeout(() => t.remove(), 2000);
 }
 
@@ -578,10 +587,31 @@ function markdown(text) {
 function answer(text, partial) {
   const el = h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
   if (!partial) {
-    el.append(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn ui-btn-quiet app-act', type: 'button', 'aria-label': 'Copy answer',
+    el.append(h('div', { class: 'app-actions app-foot' }, h('button', { class: 'ui-btn ui-btn-quiet app-act', type: 'button', 'aria-label': 'Copy answer',
       onclick: () => { copyText(text); toast('Copied'); } }, icon('copy'))));
   }
   return el;
+}
+// A sent file in a message: a picture as its thumbnail, anything else as a chip with its name.
+const PICTURE = /\.(png|jpe?g|gif|webp)$/i;
+function sentFile(path) {
+  const name = path.split('/').pop();
+  const pic = PICTURE.test(path);
+  return h('span', { class: 'app-chip' + (pic ? ' pic' : ''), title: name },
+    pic ? h('img', { class: 'app-thumb', alt: name, src: `/api/file?path=${encodeURIComponent(chat.path)}&file=${encodeURIComponent(path)}` })
+      : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+    pic ? null : h('span', { class: 'app-chipname' }, name));
+}
+// The person's answer to a question the session asked (Auto wants another model).
+async function choose(ask, key) {
+  const a = chat.asks.get(ask);
+  if (a) for (const b of a.el.querySelectorAll('button')) b.disabled = true;
+  try {
+    await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'choose', ask, key });
+  } catch (e) {
+    if (a) for (const b of a.el.querySelectorAll('button')) b.disabled = false;
+    failed(e);
+  }
 }
 
 // ------------------------------------------------------------------ chat
@@ -591,7 +621,7 @@ function answer(text, partial) {
 const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
   outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
-  tools: new Map(), partial: null, partialText: '', frame: 0, el: null,
+  tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
   // The saved chat to open with the next session (`new` or its id), and what the session says.
   want: 'new', topics: null,
 };
@@ -651,7 +681,7 @@ function updateSend() {
   const b = $('#send');
   const box = $('#message');
   if (!b || !box) return;
-  const has = box.value.trim() !== '';
+  const has = box.value.trim() !== '' || chat.attach.some((a) => a.state === 'done');
   const stop = chat.busy && !has;
   const mode = stop ? 'stop' : 'send';
   if (b.dataset.mode !== mode) {
@@ -857,7 +887,7 @@ function resetChat(path, want) {
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
     starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
-    want: want || 'new', topics: null, pickedTopic: false,
+    want: want || 'new', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
   });
   $('#view-chat').dataset.built = '-';
 }
@@ -958,10 +988,8 @@ if (window.visualViewport) visualViewport.addEventListener('resize', () => keybo
 function submit() {
   const box = $('#message');
   const text = box.value.trim();
-  if (!text || !chat.path) {
-    if (!text && chat.attach.length) toast('Add a message to go with the file.');
-    return;
-  }
+  const files = chat.attach.filter((a) => a.state === 'done');
+  if ((!text && !files.length) || !chat.path) return;
   if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
   box.value = '';
   box.style.height = 'auto';
@@ -1035,7 +1063,7 @@ function send(text, quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid },
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
-      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text, queued));
+      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text || null, queued));
   }
   chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path) });
   flush();
@@ -1347,7 +1375,37 @@ function onEvent(e) {
   switch (e.type) {
     case 'user': {
       const mine = e.cid && chat.own.has(e.cid);
-      if (!mine) add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') }, e.text));
+      const files = e.files || [];
+      if (!mine) {
+        add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only') },
+          files.length ? h('span', { class: 'app-sentfiles' }, files.map(sentFile)) : null, e.text));
+      }
+      chat.lastAnswer = null;
+      break;
+    }
+    case 'ask': {
+      // Needs you: the question with its choices as buttons, until it is answered.
+      const card = h('div', { class: 'ui-card app-need app-ask', 'data-status': 'needsYou', role: 'group', 'aria-label': 'Needs you', 'data-ask': e.id },
+        h('p', { class: 'app-ask-text' }, e.text),
+        h('div', { class: 'app-actions' }, (e.choices || []).map((c, i) => h('button', {
+          class: 'ui-btn' + (i === 0 ? ' ui-btn-primary' : ''), type: 'button', 'data-key': c.key, onclick: () => choose(e.id, c.key),
+        }, c.label))));
+      chat.asks.set(e.id, { el: card });
+      chat.busy = false;
+      add(card);
+      break;
+    }
+    case 'answered': {
+      const a = chat.asks.get(e.id);
+      if (a) {
+        a.el.classList.add('done');
+        a.el.dataset.status = 'done';
+        for (const b of a.el.querySelectorAll('button')) {
+          b.disabled = true;
+          if (b.dataset.key === e.key) { b.setAttribute('aria-pressed', 'true'); b.prepend('✓ '); } else b.remove();
+        }
+      }
+      chat.busy = true;
       break;
     }
     case 'routed':
@@ -1363,7 +1421,7 @@ function onEvent(e) {
       break;
     case 'text':
       dropPartial();
-      add(answer(e.text));
+      chat.lastAnswer = add(answer(e.text));
       break;
     case 'note':
       add(h('div', { class: 'app-note prism' }, e.text));
@@ -1401,12 +1459,17 @@ function onEvent(e) {
       dropPartial();
       finishTools();
       chat.cost += e.cost_usd || 0;
-      // Which model answered, and what it cost.
+      // Which model answered, and what it cost: on the answer's own row, beside Copy.
       if (chat.lastModel || e.cost_usd) {
-        add(h('div', { class: 'app-cost ui-num' },
+        const tags = [
           chat.lastModel ? h('span', { class: 'app-model-tag' }, modelName(chat.path, chat.lastModel)) : null,
-          e.cost_usd ? usd(e.cost_usd) : null));
+          e.cost_usd ? h('span', { class: 'app-cost ui-num' }, usd(e.cost_usd)) : null,
+        ].filter(Boolean);
+        const foot = chat.lastAnswer && chat.lastAnswer.isConnected ? $('.app-foot', chat.lastAnswer) : null;
+        if (foot) foot.append(...tags);
+        else add(h('div', { class: 'app-actions app-foot alone' }, tags));
       }
+      chat.lastAnswer = null;
       for (const q of document.querySelectorAll('.app-queued')) q.remove();
       if (e.model_rejected) note("Your account can't use this model. Pick another one with the model button below.", true);
       else if (e.is_error) note("That didn't work. Try sending it again.", true, e.result || null);

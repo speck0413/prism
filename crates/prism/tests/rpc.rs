@@ -1372,6 +1372,177 @@ fn session_model_changes_the_model_and_effort_from_the_next_message() {
 }
 
 #[test]
+fn auto_sizes_each_message_and_asks_before_it_changes_the_model() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    // The conversation carries 40k tokens from its first answer on.
+    std::fs::write(t.p("t/ctx"), "40000").unwrap();
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let model = |a: &[String]| {
+        a.iter()
+            .position(|x| x == "--model")
+            .map(|i| a[i + 1].clone())
+            .unwrap_or_default()
+    };
+    // The router says small: the chat starts on the small size.
+    r.call("session.send", json!({"path": p, "id": id, "text": "hi"}));
+    t.wait_text(&t.proj(), &id, "echo hi");
+    let asked = std::fs::read_to_string(t.p("t/route.1")).unwrap();
+    assert!(
+        asked.contains("hi") && asked.contains("SMALL or MEDIUM"),
+        "{asked}"
+    );
+    assert!(model(&argv(&t, 1)).contains("haiku"), "{:?}", argv(&t, 1));
+    // Medium is another model and the chat carries a conversation: it asks first.
+    std::fs::write(t.p("t/size"), "MEDIUM").unwrap();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "design the schema"}),
+    );
+    let ask = wait_event(&t, &id, "ask", |e| e["type"] == "ask");
+    let text = ask["text"].as_str().unwrap();
+    assert!(
+        text.contains("Switch to Sonnet") && text.contains("reloads"),
+        "{ask}"
+    );
+    assert_eq!(ask["choices"][0]["key"], "switch", "{ask}");
+    assert_eq!(ask["choices"][1]["key"], "keep", "{ask}");
+    assert!(
+        ask["choices"][1]["label"]
+            .as_str()
+            .unwrap()
+            .contains("Haiku"),
+        "{ask}"
+    );
+    t.wait_status(&t.proj(), &id, "idle");
+    assert_eq!(t.fake_calls(), 1, "nothing is sent before the answer");
+    let ask_id = ask["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        r.fail(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "choose", "ask": ask_id, "key": "maybe"})
+        )
+        .0,
+        "bad_params"
+    );
+    // Switch: the session restarts on the medium model, resuming the conversation.
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "choose", "ask": ask_id, "key": "switch"}),
+    );
+    wait_event(&t, &id, "answered", |e| {
+        e["type"] == "answered" && e["key"] == "switch"
+    });
+    t.wait_text(&t.proj(), &id, "echo design the schema");
+    let b = argv(&t, 2);
+    assert!(model(&b).contains("sonnet"), "{b:?}");
+    assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
+    // On the medium model a medium message just goes.
+    r.call("session.send", json!({"path": p, "id": id, "text": "more"}));
+    t.wait_text(&t.proj(), &id, "echo more");
+    assert_eq!(t.fake_calls(), 2);
+    // Small now: asked again; Keep stays on the medium model.
+    std::fs::write(t.p("t/size"), "SMALL").unwrap();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "thanks"}),
+    );
+    let ask2 = wait_event(&t, &id, "second ask", |e| {
+        e["type"] == "ask" && e["id"] != ask_id.as_str()
+    });
+    assert!(ask2["text"].as_str().unwrap().contains("Haiku"), "{ask2}");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "choose", "ask": ask2["id"], "key": "keep"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo thanks");
+    assert_eq!(t.fake_calls(), 2, "kept: no restart");
+    // A new message while a question waits sends the waiting one as it is.
+    r.call("session.send", json!({"path": p, "id": id, "text": "a"}));
+    wait_event(&t, &id, "third ask", |e| {
+        e["type"] == "ask" && e["id"] != ask_id.as_str() && e["id"] != ask2["id"]
+    });
+    r.call("session.send", json!({"path": p, "id": id, "text": "b"}));
+    t.wait_text(&t.proj(), &id, "echo a");
+    assert_eq!(t.fake_calls(), 2);
+    // Picking a model ends Auto: no more questions.
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "opus"}),
+    );
+    let routes = std::fs::read_to_string(t.p("t/routes")).unwrap();
+    r.call("session.send", json!({"path": p, "id": id, "text": "c"}));
+    t.wait_text(&t.proj(), &id, "echo c");
+    assert_eq!(
+        std::fs::read_to_string(t.p("t/routes")).unwrap(),
+        routes,
+        "no router call off Auto"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn attached_files_reach_the_agent_by_path_and_show_as_files_again() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    std::fs::create_dir_all(t.proj().join(".prism/uploads/d")).unwrap();
+    std::fs::write(t.proj().join(".prism/uploads/d/pic.png"), "x").unwrap();
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Files alone, without words.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "", "files": [".prism/uploads/d/pic.png"]}),
+    );
+    let user = wait_event(&t, &id, "user", |e| e["type"] == "user");
+    assert_eq!(user["text"], "", "{user}");
+    assert_eq!(user["files"], json!([".prism/uploads/d/pic.png"]), "{user}");
+    // The agent got the lines that name the file and say there is no message.
+    poll("the agent's message", || {
+        t.texts(&t.proj(), &id)
+            .into_iter()
+            .find(|x| x.contains("pic.png") && x.contains("without a message"))
+    });
+    let chat = t.state(&t.proj(), &id)["chat"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        r.fail("session.send", json!({"path": p, "id": id, "text": " "}))
+            .0,
+        "bad_params"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    // Reopened, the message shows as the file again, without the lines for the agent.
+    let again = r.call("session.start", json!({"path": p, "chat": chat}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let replayed = wait_event(&t, &again, "replayed", |e| e["type"] == "user");
+    assert_eq!(replayed["text"], "", "{replayed}");
+    assert_eq!(
+        replayed["files"],
+        json!([".prism/uploads/d/pic.png"]),
+        "{replayed}"
+    );
+    r.close();
+}
+
+#[test]
 fn chat_choices_offer_auto_the_families_and_your_own_models_with_their_efforts() {
     let t = T::new();
     let mut r = Rpc::open(&t);

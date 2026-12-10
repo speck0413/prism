@@ -331,12 +331,14 @@ impl App {
                 self.chat.effort_override = Some(String::new());
             }
             self.chat.model_override = Some(m);
+            self.chat.auto_model = None;
         }
         if let Some(e) = next_effort {
             self.chat.effort_override = Some(e);
         }
         if back {
             self.chat.model_override = None;
+            self.chat.auto_model = None;
             self.chat.effort_override = None;
         }
         if make_default {

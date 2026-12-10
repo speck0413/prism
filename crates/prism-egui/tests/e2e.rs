@@ -542,6 +542,58 @@ fn card_env() -> (Env, egui_kittest::Harness<'static, prism_egui::App>) {
 }
 
 #[test]
+fn auto_asks_before_it_switches_the_model_and_keep_stays() {
+    let env = Env::new();
+    env.init_workspace();
+    env.router_on();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    // Small: the chat starts on the small size without asking.
+    send_msg(&mut h, "hi");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("echo hi").is_some()
+    });
+    wait_until(&mut h, "the first turn's end", |h| !h.state().chat_busy());
+    assert!(env.t("route.1").contains("hi"));
+    // Medium, with a conversation carried: a Needs-you card asks first; nothing is sent yet.
+    std::fs::write(env.path("t/size"), "MEDIUM").unwrap();
+    send_msg(&mut h, "design the schema");
+    wait_until(&mut h, "switch card", |h| {
+        h.query_by_label_contains("Switch to Sonnet 9.1 for this? The conversation reloads")
+            .is_some()
+    });
+    assert_eq!(env.t("starts").trim(), "1");
+    shot(&mut h, "47-chat-auto-switch-card");
+    click(&mut h, "Switch");
+    wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
+    wait_until(&mut h, "reply", |h| {
+        h.query_by_label_contains("echo design the schema")
+            .is_some()
+    });
+    let argv = env.t("argv.live.2");
+    assert!(
+        argv.contains("--model\0claude-sonnet-9-1") || argv.contains("--model\0sonnet"),
+        "{argv:?}"
+    );
+    assert!(argv.contains("--resume"), "{argv:?}");
+    assert!(h.query_by_label_contains("Now on Sonnet 9.1").is_some());
+    wait_until(&mut h, "turn end", |h| !h.state().chat_busy());
+    // Small again: asked again; Keep stays on Sonnet.
+    std::fs::write(env.path("t/size"), "SMALL").unwrap();
+    send_msg(&mut h, "thanks");
+    wait_until(&mut h, "switch card", |h| {
+        h.query_by_label_contains("Switch to Haiku 9.1").is_some()
+    });
+    click(&mut h, "Keep Sonnet 9.1");
+    wait_until(&mut h, "kept", |h| {
+        h.query_by_label_contains("echo thanks").is_some()
+    });
+    assert_eq!(env.t("starts").trim(), "2", "no restart");
+    assert!(h.query_by_label_contains("Staying on Sonnet 9.1").is_some());
+}
+
+#[test]
 fn the_topic_card_starts_a_named_topic_and_brings_the_ticked_ones() {
     let (env, mut h) = card_env();
     assert!(h

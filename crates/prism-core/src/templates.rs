@@ -161,6 +161,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "topic-judge",
         include_str!("defaults/prompts/topic-judge.md"),
     ),
+    ("chat-route", include_str!("defaults/prompts/chat-route.md")),
     (
         "topic-label",
         include_str!("defaults/prompts/topic-label.md"),

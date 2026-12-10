@@ -225,6 +225,25 @@ fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
         std::fs::read(app.join(v2["path"].as_str().unwrap())).unwrap(),
         b"one"
     );
+    // An uploaded picture is served back for the message's thumbnail; nothing else is.
+    let proj = app.canonicalize().unwrap().display().to_string();
+    let get = |file: &str| w.get(&format!("/api/file?path={proj}&file={file}"));
+    let (head, body) = get(v2["path"].as_str().unwrap());
+    assert!(
+        head.starts_with("HTTP/1.1 200") && head.contains("image/png"),
+        "{head}"
+    );
+    assert_eq!(body, "one");
+    std::fs::write(app.join(".prism/uploads/notes.txt"), "secret").unwrap();
+    for bad in [
+        ".prism/uploads/notes.txt",
+        ".prism/uploads/../prism.toml",
+        ".prism/prism.toml",
+        "CLAUDE.md",
+    ] {
+        let (head, _) = get(bad);
+        assert!(head.starts_with("HTTP/1.1 404"), "{bad}: {head}");
+    }
 }
 
 #[test]

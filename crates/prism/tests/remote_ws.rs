@@ -81,7 +81,7 @@ fn chat_starts_a_session_on_the_host_and_replays_it_to_a_late_viewer() {
     let seen = collect(&a.events, |s| has_text(s, "echo hello"));
     // The holder records the message; this client's own is marked, not shown twice.
     assert!(seen.iter().any(
-        |e| matches!(e, Event::User { text, cid } if text == "hello" && cid.as_deref() == Some("self"))
+        |e| matches!(e, Event::User { text, cid, .. } if text == "hello" && cid.as_deref() == Some("self"))
     ));
     let rows = ws.sessions().unwrap();
     assert_eq!(rows.len(), 1);
@@ -93,7 +93,7 @@ fn chat_starts_a_session_on_the_host_and_replays_it_to_a_late_viewer() {
     let b = ws2.attach_active().unwrap().expect("a session is running");
     let seen = collect(&b.events, |s| has_text(s, "echo hello"));
     assert!(seen.iter().any(
-        |e| matches!(e, Event::User { text, cid } if text == "hello" && cid.as_deref() != Some("self"))
+        |e| matches!(e, Event::User { text, cid, .. } if text == "hello" && cid.as_deref() != Some("self"))
     ));
 }
 
@@ -112,12 +112,12 @@ fn two_viewers_see_the_same_events_and_each_others_messages() {
     a.control.send("from a").unwrap();
     let on_b = collect(&b.events, |s| has_text(s, "echo from a"));
     assert!(on_b.iter().any(
-        |e| matches!(e, Event::User { text, cid } if text == "from a" && cid.as_deref() != Some("self"))
+        |e| matches!(e, Event::User { text, cid, .. } if text == "from a" && cid.as_deref() != Some("self"))
     ));
     b.control.send("from b").unwrap();
     let on_a = collect(&a.events, |s| has_text(s, "echo from b"));
     assert!(on_a.iter().any(
-        |e| matches!(e, Event::User { text, cid } if text == "from b" && cid.as_deref() != Some("self"))
+        |e| matches!(e, Event::User { text, cid, .. } if text == "from b" && cid.as_deref() != Some("self"))
     ));
     // Both inboxes are the host's one inbox: the model saw both, in order.
     let texts = f.t.texts(&f.t.proj(), &a.id);

@@ -34,6 +34,16 @@ case " $* " in
   *" --input-format "*) ;;
   *)
     prompt=$(cat)
+    case "$prompt" in
+      *"Reply with one word: SMALL"*)
+        # Auto's router: answers the size in "$D/size" (SMALL without one), logged as route.N.
+        r=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 )); echo $r > "$D/routes"
+        printf '%s' "$prompt" > "$D/route.$r"
+        size=$(cat "$D/size" 2>/dev/null || echo SMALL)
+        # A one-shot answers in plain text (`--output-format text`).
+        echo "$size"
+        exit 0;;
+    esac
     total=$(cat "$D/overhead" 2>/dev/null || echo 9000)
     text=ok
     if [ "$prompt" != ok ]; then
@@ -176,7 +186,18 @@ impl Env {
         // The topic judge is a real Haiku call; the tests keep to the rules.
         let cfg = self.ws_root().join(".prism/prism.toml");
         let text = std::fs::read_to_string(&cfg).unwrap();
-        std::fs::write(&cfg, text.replace("judge = \"auto\"", "judge = \"off\"")).unwrap();
+        // Auto's router is asked only by the tests about it (`router_on`).
+        let text = text
+            .replace("judge = \"auto\"", "judge = \"off\"")
+            .replace("router = \"auto\"", "router = \"off\"");
+        std::fs::write(&cfg, text).unwrap();
+    }
+
+    /// Turn Auto's router back on (the fake answers the size in `t/size`).
+    pub fn router_on(&self) {
+        let cfg = self.ws_root().join(".prism/prism.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, text.replace("router = \"off\"", "router = \"auto\"")).unwrap();
     }
 
     pub fn sign_in(&self) {

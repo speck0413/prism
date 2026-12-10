@@ -143,6 +143,9 @@ pub enum Event {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cid: Option<String>,
+        /// Files the person attached (paths in the project); `text` is then only their own words.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// What the holder decided for the message it just took (`ask` or `research`).
     Routed {
@@ -152,6 +155,20 @@ pub enum Event {
     /// `prompts/messages.md` or the commands file; never sent by a backend.
     Note {
         text: String,
+    },
+    /// A holder asks the person before it goes on (Auto wants another model for the message it
+    /// holds): the question and its choices as buttons. The answer comes back as `choose <id>
+    /// <key>` on the holder's control; [`Event::Answered`] closes it for every viewer.
+    Ask {
+        id: String,
+        text: String,
+        #[serde(default)]
+        choices: Vec<TopicChoice>,
+    },
+    /// The question `id` was answered with `key`.
+    Answered {
+        id: String,
+        key: String,
     },
     /// The topics of the chat a holder runs, as its selector shows them, after every line it
     /// handled: the chat (id and name), the topic messages go to now, and the choices (Auto first).

@@ -199,6 +199,9 @@ fn handle(mut sock: TcpStream, root: &Path) -> Result<()> {
     if req.path == "/api/upload" {
         return upload(&mut sock, &mut reader, &req, root);
     }
+    if req.path == "/api/file" {
+        return uploaded(&mut sock, &req, root);
+    }
     if req.method == "POST" {
         return respond(
             &mut sock,
@@ -285,6 +288,58 @@ fn safe_name(raw: &str) -> String {
     }
 }
 
+/// The project of a request's `path`, when it is one under `root`.
+fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspace> {
+    let project = query_value(&req.query, "path").unwrap_or_default();
+    Path::new(&project)
+        .canonicalize()
+        .ok()
+        .filter(|p| p.starts_with(root))
+        .and_then(|p| prism_core::workspace::Workspace::find(&p).ok())
+        .filter(|ws| ws.root.canonicalize().is_ok_and(|r| r.starts_with(root)))
+}
+
+/// An uploaded picture, for the thumbnails of a sent message: `file` is its project path, which
+/// must be under `.prism/uploads/` and end in a picture's extension. A request another site
+/// makes (`Sec-Fetch-Site`) is refused.
+fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
+    let no = |sock: &mut TcpStream| {
+        respond(
+            sock,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found",
+        )
+    };
+    let cross = req
+        .header("Sec-Fetch-Site")
+        .is_some_and(|v| !matches!(v, "same-origin" | "none"));
+    if req.method != "GET" || cross {
+        return no(sock);
+    }
+    let (Some(ws), Some(file)) = (project(req, root), query_value(&req.query, "file")) else {
+        return no(sock);
+    };
+    let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    let ctype = match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => return no(sock),
+    };
+    let uploads = ws.dir().join("uploads");
+    let path = file
+        .strip_prefix(".prism/uploads/")
+        .filter(|rest| !rest.split('/').any(|c| c == ".." || c.is_empty()))
+        .and_then(|rest| uploads.join(rest).canonicalize().ok())
+        .filter(|p| uploads.canonicalize().is_ok_and(|u| p.starts_with(u)));
+    match path.and_then(|p| std::fs::read(p).ok()) {
+        Some(body) if body.len() <= MAX_UPLOAD => respond(sock, "200 OK", ctype, &body),
+        _ => no(sock),
+    }
+}
+
 /// Save an upload under the project's `.prism/uploads/<date>/` (git-ignored) and answer with its
 /// project-relative path. Same origin check as the WebSocket; one file per request.
 fn upload(
@@ -323,14 +378,7 @@ fn upload(
     if len == 0 {
         return say(sock, "400 Bad Request", "That file is empty.");
     }
-    let project = query_value(&req.query, "path").unwrap_or_default();
-    let ws = Path::new(&project)
-        .canonicalize()
-        .ok()
-        .filter(|p| p.starts_with(root))
-        .and_then(|p| prism_core::workspace::Workspace::find(&p).ok())
-        .filter(|ws| ws.root.canonicalize().is_ok_and(|r| r.starts_with(root)));
-    let Some(ws) = ws else {
+    let Some(ws) = project(req, root) else {
         return say(sock, "404 Not Found", "That project is not here.");
     };
     sock.set_read_timeout(Some(UPLOAD_TIMEOUT))?;

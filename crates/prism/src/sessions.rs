@@ -448,6 +448,7 @@ impl Driver for Plain {
         self.cx.emit(&Event::User {
             text: text.clone(),
             cid: detached::inbox_cid(line),
+            files: Vec::new(),
         });
         let _ = self.control.send(&text);
     }
@@ -483,6 +484,10 @@ struct Live {
     /// `reload` was asked: the next message restarts the session.
     stale: bool,
     stopping: bool,
+    /// The model Auto switched the chat to (`None`: the small size).
+    auto_model: Option<String>,
+    /// The context the live session carries (its last message's input, cache reads and writes).
+    ctx_tokens: u64,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -490,6 +495,8 @@ struct Live {
 enum Work {
     Line(String, Option<String>, SendOpts),
     Seen(Event),
+    /// The person answered the question `id` with `key`.
+    Choose(String, String),
 }
 
 /// A holder that does what a chat on this machine does with each message: a question or a web
@@ -517,6 +524,8 @@ impl Routed {
             live: live.clone(),
             work: work.clone(),
             chat: None,
+            pending: None,
+            asked: 0,
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat);
@@ -527,6 +536,7 @@ impl Routed {
                 match item {
                     Work::Line(text, cid, opts) => w.handle(&text, cid, opts),
                     Work::Seen(e) => w.seen(e),
+                    Work::Choose(id, key) => w.choose(&id, &key),
                 }
             }
         });
@@ -537,19 +547,19 @@ impl Routed {
 impl Driver for Routed {
     fn line(&mut self, line: &str) {
         let text = detached::inbox_text(line);
-        if text.trim().is_empty() || self.live.lock().unwrap().stopping {
+        let opts = detached::inbox_opts(line);
+        if (text.trim().is_empty() && opts.files.is_empty()) || self.live.lock().unwrap().stopping {
             return;
         }
         self.cx.set_status(Status::Working);
         self.cx.emit(&Event::User {
             text: text.clone(),
             cid: detached::inbox_cid(line),
+            files: opts.files.clone(),
         });
-        let _ = self.work.send(Work::Line(
-            text,
-            detached::inbox_cid(line),
-            detached::inbox_opts(line),
-        ));
+        let _ = self
+            .work
+            .send(Work::Line(text, detached::inbox_cid(line), opts));
     }
 
     fn control(&mut self, cmd: &str) {
@@ -561,6 +571,13 @@ impl Driver for Routed {
                 }
             }
             "reload" => l.stale = true,
+            c if c.starts_with("choose ") => {
+                // `choose <id> <key>`: the answer to a question the holder asked (`Event::Ask`).
+                let mut w = c.split_whitespace().skip(1);
+                if let (Some(id), Some(key)) = (w.next(), w.next()) {
+                    let _ = self.work.send(Work::Choose(id.into(), key.into()));
+                }
+            }
             "stop" if !l.stopping => {
                 l.stopping = true;
                 // The session's own end marks the holder stopped, once it is told.
@@ -578,6 +595,7 @@ impl Driver for Routed {
                 {
                     let model = v["model"].as_str().unwrap_or("");
                     l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
+                    l.auto_model = None;
                     l.effort_override = v["effort"].as_str().map(String::from);
                     touch(&self.cx.state, |s| s.model = model.to_string());
                     persist(&self.cx.paths, &self.cx.state);
@@ -609,6 +627,18 @@ struct Worker {
     live: Arc<Mutex<Live>>,
     work: mpsc::Sender<Work>,
     chat: Option<Chat>,
+    /// A message held while the person is asked whether Auto may switch the model for it.
+    pending: Option<Pending>,
+    /// Questions asked so far (their ids).
+    asked: u64,
+}
+
+/// A message Auto wants another model for, waiting for the person's answer.
+struct Pending {
+    id: String,
+    offer: prism_core::autoroute::Offer,
+    prompt: String,
+    kind: Kind,
 }
 
 /// One line about a tool call, for the topic file.
@@ -671,9 +701,12 @@ impl Worker {
             match b {
                 Block::Turn { user, answer, .. } => {
                     if !user.trim().is_empty() {
+                        // The lines that named attached files show as the files again.
+                        let (files, text) = modes::split_attachments(Some(&self.ws), &user);
                         self.cx.emit(&Event::User {
-                            text: user,
+                            text,
                             cid: None,
+                            files,
                         });
                     }
                     if !answer.trim().is_empty() {
@@ -723,6 +756,10 @@ impl Worker {
     }
 
     fn handle(&mut self, text: &str, _cid: Option<String>, opts: SendOpts) {
+        // A new message while a question waits: the held message goes on as it is.
+        if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
+            self.choose(&id, "keep");
+        }
         {
             let mut l = self.live.lock().unwrap();
             for m in &opts.mcp {
@@ -731,28 +768,23 @@ impl Worker {
                 }
             }
         }
-        // Attached files: a line each that names the file's path, before the text.
+        // Attached files: a line each that names the file's path, before the text (or a line
+        // that says there is no text).
+        let files: &[String] = if text.trim_start().starts_with('/') {
+            &[]
+        } else {
+            &opts.files
+        };
+        let text = modes::with_attachments(Some(&self.ws), files, text);
+        let text = text.as_str();
         let mut lines: Vec<String> = Vec::new();
-        if !text.trim_start().starts_with('/') {
-            for f in &opts.files {
-                lines.push(prism_core::templates::message(
-                    Some(&self.ws),
-                    "attached_file",
-                    &[("path", f.as_str())],
-                ));
-            }
-        }
         if self.chat.is_none() || opts.routed() {
             let kind = if opts.web {
                 Kind::Research
             } else {
                 opts.profile.unwrap_or(Kind::Ask)
             };
-            if lines.is_empty() {
-                return self.turn(text, kind);
-            }
-            lines.push(text.to_string());
-            return self.turn(&lines.join("\n"), kind);
+            return self.turn(text, kind);
         }
         // `@` references: a line each that says where the topic can be read, before the text.
         if let Some(c) = self
@@ -886,6 +918,7 @@ impl Worker {
             c.close();
         }
         l.profile = None;
+        l.ctx_tokens = 0;
         l.succeeded = session.is_some();
         l.sid = session.unwrap_or_default();
     }
@@ -1041,7 +1074,101 @@ impl Worker {
         } else {
             Kind::Ask
         };
+        if !busy && self.auto_route(text, &prompt, kind) {
+            return;
+        }
         self.turn(&prompt, kind);
+    }
+
+    /// On Auto, the router sizes the message: the same model goes on, another one is switched to
+    /// at once when nothing is carried yet, else the person is asked first (true: the message
+    /// waits for the answer).
+    fn auto_route(&mut self, text: &str, prompt: &str, kind: Kind) -> bool {
+        use prism_core::autoroute::{self, Decision};
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return false;
+        };
+        let (override_, switched) = {
+            let l = self.live.lock().unwrap();
+            (l.model_override.clone(), l.auto_model.clone())
+        };
+        if !autoroute::is_auto(&cfg, override_.as_deref()) {
+            return false;
+        }
+        let topic = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.topics.as_ref())
+            .map(|t| t.index.current().clone());
+        let recent = topic
+            .as_ref()
+            .map(|t| autoroute::recent(&t.messages, text))
+            .unwrap_or_default();
+        let Some(size) = autoroute::pick(&self.ws, &cfg, text, &recent) else {
+            return false;
+        };
+        let tokens = {
+            let l = self.live.lock().unwrap();
+            match &topic {
+                Some(t) if l.ctx_tokens == 0 => t.tokens,
+                _ => l.ctx_tokens,
+            }
+        };
+        let current = autoroute::current(&cfg, switched.as_deref());
+        match autoroute::decide(Some(&self.ws), &cfg, &current, size, tokens) {
+            Decision::Stay => false,
+            Decision::Switch(to) => {
+                self.live.lock().unwrap().auto_model = Some(to);
+                false
+            }
+            Decision::Ask(offer) => {
+                self.asked += 1;
+                let id = format!("switch-{}", self.asked);
+                self.cx.emit(&Event::Ask {
+                    id: id.clone(),
+                    text: offer.text.clone(),
+                    choices: vec![
+                        prism_core::stream::TopicChoice {
+                            key: "switch".into(),
+                            label: offer.switch.clone(),
+                            on: false,
+                        },
+                        prism_core::stream::TopicChoice {
+                            key: "keep".into(),
+                            label: offer.keep.clone(),
+                            on: true,
+                        },
+                    ],
+                });
+                self.pending = Some(Pending {
+                    id,
+                    offer,
+                    prompt: prompt.to_string(),
+                    kind,
+                });
+                self.cx.set_status(Status::Idle);
+                true
+            }
+        }
+    }
+
+    /// The answer to the question `id`: `switch` moves the chat to the offered model, anything
+    /// else keeps it; the held message goes on either way.
+    fn choose(&mut self, id: &str, key: &str) {
+        if self.pending.as_ref().is_none_or(|p| p.id != id) {
+            return;
+        }
+        let Some(p) = self.pending.take() else { return };
+        let switch = key == "switch";
+        if switch {
+            self.live.lock().unwrap().auto_model = Some(p.offer.to.clone());
+        }
+        self.cx.emit(&Event::Answered {
+            id: p.id.clone(),
+            key: if switch { "switch" } else { "keep" }.into(),
+        });
+        self.cx.set_status(Status::Working);
+        self.turn(&p.prompt, p.kind);
     }
 
     /// Run `text` as a turn of `kind`, and say so.
@@ -1147,7 +1274,10 @@ impl Worker {
             .map(|t| t.hide_paths())
             .unwrap_or_default();
         let mut l = self.live.lock().unwrap();
-        let (override_, enabled) = (l.model_override.clone(), l.enabled.clone());
+        let (override_, enabled) = (
+            l.model_override.clone().or_else(|| l.auto_model.clone()),
+            l.enabled.clone(),
+        );
         let effort = l
             .effort_override
             .clone()
@@ -1206,8 +1336,17 @@ impl Worker {
             move |e| {
                 match e {
                     Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
+                    Event::Usage(u) => {
+                        seen.lock().unwrap().ctx_tokens =
+                            u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens
+                    }
                     Event::Done(d) => {
                         let mut l = seen.lock().unwrap();
+                        if l.ctx_tokens == 0 {
+                            let u = &d.usage;
+                            l.ctx_tokens =
+                                u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens;
+                        }
                         if !d.session_id.is_empty() {
                             l.sid = d.session_id.clone();
                         }

@@ -82,6 +82,7 @@ effort_large = "high"
 
 [chat]                           # how hard the chat thinks (its model is `model` at the top)
 effort = ""                      # low | medium | high | xhigh | max (Claude Code); empty = Claude Code's own default
+router = "auto"                  # on Auto, what picks the smallest [route] size for each message: auto = one minimal Haiku call (skipped offline); off = always small; or a shell command (prompt on stdin, answers SMALL, MEDIUM or LARGE)
 
 [plan]                           # the interviewer of Plan it with me
 model = ""                       # a family word, an id or one of your [models.*]; empty = the chat's model

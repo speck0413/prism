@@ -104,13 +104,27 @@ impl Default for TopicsConfig {
     }
 }
 
-/// `[chat]`: how hard the chat's model thinks. The chat's model is the top-level `model`.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+/// `[chat]`: how hard the chat's model thinks, and how Auto picks a size. The chat's model is the
+/// top-level `model`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct ChatConfig {
     /// Claude Code's effort for a chat (`low`, `medium`, `high`, `xhigh`, `max`); empty leaves it
     /// to Claude Code.
     pub effort: String,
+    /// What picks the size of each message when the chat is on Auto: `auto` (one minimal Haiku
+    /// call), `off` (Auto stays on the small size), or a shell command that reads the prompt on
+    /// stdin and answers SMALL, MEDIUM or LARGE.
+    pub router: String,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            effort: String::new(),
+            router: "auto".into(),
+        }
+    }
 }
 
 /// `[plan]`: the interviewer of "Plan it with me".

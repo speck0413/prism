@@ -136,6 +136,14 @@ topic_searchable: {{topics}} from other chats can now be searched here.
 topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
 attached_file: The user attached the file {{path}}. Read it with your Read tool if it matters.
+attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
+auto_switch: Switch to {{to}} for this? The conversation reloads: about ${{cost}}.
+auto_switch_free: Switch to {{to}} for this? The conversation reloads.
+auto_switch_yes: Switch
+auto_switch_keep: Keep {{from}}
+auto_switched: Now on {{to}}.
+auto_kept: Staying on {{from}}.
+auto_switch_keys: S = switch | K = keep {{from}}
 topic_reference: The user points you to the topic {{label}}. Its messages are in {{path}}; read it only if you need it.
 topic_import_empty: No other topics to bring from.
 topic_import_chat_none: No chat here is called {{chat}}.

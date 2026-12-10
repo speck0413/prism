@@ -764,8 +764,9 @@ fn session_send(c: &Call) -> Res {
         }
     }
     let (_, paths) = c.session()?;
-    let text = c.str("text")?;
-    if text.trim().is_empty() {
+    // Attached files may go alone, without words.
+    let text = c.opt_str("text")?.unwrap_or("");
+    if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
     if paths.read_state().is_some_and(|s| s.status.is_over()) {
@@ -791,9 +792,34 @@ fn session_control(c: &Call) -> Res {
             let message = sessions::stop_in(&ws, c.session_id()?).map_err(internal)?;
             Ok(json!({ "ok": true, "message": message }))
         }
+        // The answer to a question the session asked (`ask` event): `ask` is its id, `key` the
+        // choice (`switch` or `keep`).
+        "choose" => {
+            let ask = c.str("ask")?;
+            let key = c.str("key")?;
+            let word = |w: &str| {
+                !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            };
+            if !word(ask) || !matches!(key, "switch" | "keep") {
+                return Err(err(
+                    ErrorKind::BadParams,
+                    "`ask` is the question's id and `key` is switch or keep",
+                ));
+            }
+            if paths.read_state().is_some_and(|s| s.status.is_over()) {
+                return Err(err(
+                    ErrorKind::SessionEnded,
+                    format!("session {} has ended", c.session_id()?),
+                ));
+            }
+            paths
+                .command(&format!("choose {ask} {key}"))
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
         other => Err(err(
             ErrorKind::BadParams,
-            format!("`cmd` must be interrupt or stop, not {other:?}"),
+            format!("`cmd` must be interrupt, stop or choose, not {other:?}"),
         )),
     }
 }

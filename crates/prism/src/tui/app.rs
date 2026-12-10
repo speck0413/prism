@@ -203,6 +203,8 @@ pub enum Msg {
     RunLine(String),
     /// A run (started, or a stopped one answered) ended: how.
     RunAnswered(Result<prism_core::run::Outcome, String>),
+    /// Auto's router answered for the held message of this number.
+    Routed(u64, Option<prism_core::autoroute::Decision>),
 }
 
 pub(super) struct Flash {
@@ -440,6 +442,7 @@ impl App {
             Msg::Attached(gen, r) => self.on_attached(gen, r),
             Msg::RunAnswered(r) => self.on_run_answered(r),
             Msg::RunLine(l) => self.on_run_line(l),
+            Msg::Routed(gen, d) => self.chat_routed(gen, d),
         }
     }
 

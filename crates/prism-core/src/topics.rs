@@ -32,7 +32,7 @@ const MAX_FILES: usize = 60;
 const LABEL_WORDS: usize = 6;
 const LABEL_CHARS: usize = 80;
 /// The one-line system prompts of the small-model calls (the task is in `prompts/topic-*.md`).
-const JUDGE_SYSTEM: &str = "Answer with one word.";
+pub(crate) const JUDGE_SYSTEM: &str = "Answer with one word.";
 const LABEL_SYSTEM: &str = "Answer with the label only.";
 const BRIEF_SYSTEM: &str = "Answer with the brief only.";
 
@@ -493,7 +493,12 @@ fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<St
 
 /// Run what `[topics] judge|brief|label` names: `claude` (or `auto`) is the minimal one-shot call,
 /// anything else a shell command that reads the prompt on stdin.
-fn run_command(cmd: &str, system: &str, input: &str, dir: &std::path::Path) -> Option<String> {
+pub(crate) fn run_command(
+    cmd: &str,
+    system: &str,
+    input: &str,
+    dir: &std::path::Path,
+) -> Option<String> {
     if cmd == "claude" || cmd == "auto" {
         return claude_oneshot(system, input, dir);
     }
@@ -544,7 +549,13 @@ impl Judge for CommandJudge {
 /// Dollars to send one more turn on a thread of `tokens`: a warm cache reads at a tenth of the
 /// input price, a cold one writes at a quarter more.
 pub fn carry_cost(cfg: &TopicsConfig, tokens: u64, warm: bool) -> f64 {
-    tokens as f64 / 1e6 * cfg.input_usd_per_mtok * if warm { 0.1 } else { 1.25 }
+    tokens_cost(tokens, cfg.input_usd_per_mtok, warm)
+}
+
+/// Dollars to send `tokens` of context at `usd_per_mtok` of input: a warm cache reads at a tenth
+/// of the price, a cold one (a new model, a new session) writes at a quarter more.
+pub fn tokens_cost(tokens: u64, usd_per_mtok: f64, warm: bool) -> f64 {
+    tokens as f64 / 1e6 * usd_per_mtok * if warm { 0.1 } else { 1.25 }
 }
 
 /// Dollars to send the first turn of a new thread.

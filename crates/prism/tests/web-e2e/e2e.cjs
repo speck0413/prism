@@ -607,6 +607,108 @@ let page;
     await log.getByText('echo again').waitFor();
     await shot(page, 'chat-dark');
 
+    // ---- Auto routing: the router sizes each message; another model asks first.
+    await openProject('stuck');
+    await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
+    await page.getByText('Ask Claude about stuck').waitFor();
+    // The conversation carries 30k tokens from its first answer on (under the topic offer).
+    fs.writeFileSync(`${D}/ctx`, '30000');
+    fs.writeFileSync(`${D}/size`, 'SMALL');
+    const auRoutesBefore = Number(fs.existsSync(`${D}/routes`) ? fs.readFileSync(`${D}/routes`, 'utf8') : 0);
+    await box.fill('first');
+    await box.press('Enter');
+    await log.getByText('echo first').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    check(Number(fs.readFileSync(`${D}/routes`, 'utf8')) === auRoutesBefore + 1, 'Auto asked the router once for the message');
+    check(fs.readFileSync(`${D}/route.${auRoutesBefore + 1}`, 'utf8').includes('first'), 'the router saw the message');
+    const auStartsAuto = Number(fs.readFileSync(`${D}/starts`, 'utf8'));
+    check(/haiku/.test(fs.readFileSync(`${D}/argv.${auStartsAuto}`, 'utf8').split('\0').find((x, i, a) => a[i - 1] === '--model')), 'small runs on the small model');
+    fs.writeFileSync(`${D}/size`, 'MEDIUM');
+    await box.fill('design the schema');
+    await box.press('Enter');
+    const auAsk = log.locator('.app-ask').last();
+    await auAsk.waitFor({ timeout: 20000 });
+    const auAskText = await auAsk.locator('.app-ask-text').innerText();
+    check(auAskText === 'Switch to Sonnet 5.5 for this? The conversation reloads: about $0.11.', `the card asks with the cost (${auAskText})`);
+    check(await auAsk.getByRole('button', { name: 'Switch', exact: true }).isVisible() && await auAsk.getByRole('button', { name: 'Keep Haiku 5.5' }).isVisible(), 'Switch or Keep Haiku 5.5');
+    check(Number(fs.readFileSync(`${D}/starts`, 'utf8')) === auStartsAuto, 'nothing is sent before the answer');
+    const auAskBox = await auAsk.boundingBox();
+    const auCompTop = await page.evaluate(() => document.querySelector('.app-composer').getBoundingClientRect().top);
+    check(auAskBox.y + auAskBox.height <= auCompTop + 1, 'the card sits in the conversation, above the message box');
+    await shot(page, 'auto-switch-card');
+    await auAsk.getByRole('button', { name: 'Switch', exact: true }).click();
+    await log.getByText('echo design the schema').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    const auArgvSw = fs.readFileSync(`${D}/argv.${auStartsAuto + 1}`, 'utf8').split('\0');
+    check(/sonnet/.test(auArgvSw[auArgvSw.indexOf('--model') + 1]) && auArgvSw.includes('--resume'), 'Switch restarts on the medium model, same conversation');
+    const auLastTag = () => log.locator('.app-msg.assistant').last().locator('.app-model-tag').innerText();
+    check(await auLastTag() === 'Sonnet 5.5', 'the reply is tagged with the medium model');
+    check(await auAsk.locator('button[aria-pressed=true]', { hasText: 'Switch' }).count() === 1 && await auAsk.getByRole('button', { name: /Keep/ }).count() === 0, 'the card keeps the answer');
+    await shot(page, 'auto-switched');
+    // Small auAgain: asked auAgain; Keep stays on Sonnet.
+    fs.writeFileSync(`${D}/size`, 'SMALL');
+    await box.fill('thanks');
+    await box.press('Enter');
+    const auAsk2 = log.locator('.app-ask').nth(1);
+    await auAsk2.waitFor({ timeout: 20000 });
+    check((await auAsk2.innerText()).includes('Switch to Haiku 5.5'), 'going down asks too');
+    await auAsk2.getByRole('button', { name: 'Keep Sonnet 5.5' }).click();
+    await log.getByText('echo thanks').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    check(Number(fs.readFileSync(`${D}/starts`, 'utf8')) === auStartsAuto + 1, 'Keep: no restart');
+    check(await auLastTag() === 'Sonnet 5.5', 'the kept reply is tagged with the model it stayed on');
+    await shot(page, 'auto-kept');
+
+    // Under an answer: one compact row, Copy then the model and the cost, close to the text.
+    const auFoot = await page.evaluate(() => {
+      const a = [...document.querySelectorAll('#transcript .app-msg.assistant')].pop();
+      const f = a.querySelector('.app-foot');
+      const r = (el) => el.getBoundingClientRect();
+      const text = [...a.children].filter((c) => c !== f).pop();
+      const mid = (el) => r(el).top + r(el).height / 2;
+      // A turn that cost nothing more (a session's split total) shows no amount; an earlier one does.
+      return { copy: !!f.querySelector('.app-act'), tag: !!f.querySelector('.app-model-tag'), cost: !!document.querySelector('#transcript .app-msg.assistant .app-foot .app-cost'),
+        row: Math.abs(mid(f.querySelector('.app-act')) - mid(f.querySelector('.app-model-tag'))), height: r(f).height,
+        gap: r(f).top - r(text).bottom, alone: document.querySelectorAll('#transcript .app-foot.alone').length };
+    });
+    check(auFoot.copy && auFoot.tag && auFoot.cost && auFoot.row < 3 && auFoot.height <= 30 && auFoot.gap <= 8, `one compact row under the answer (${JSON.stringify(auFoot)})`);
+    await shot(page, 'answer-footer');
+
+    // A auNotice from Copy hangs above the message box and never covers the model pill.
+    await log.locator('.app-msg.assistant').last().getByRole('button', { name: 'Copy answer' }).click();
+    const auNotice = page.locator('.ui-toast', { hasText: /Copied|copy/ }).first();
+    await auNotice.waitFor();
+    const auNp = await page.evaluate(() => {
+      const r = (s) => document.querySelector(s).getBoundingClientRect();
+      return { t: r('.ui-toast'), box: r('.app-box'), pill: r('#model-chip') };
+    });
+    check(auNp.t.bottom <= auNp.box.top && auNp.t.bottom <= auNp.pill.top && auNp.t.height <= 28, `the auNotice is small and above the box (${JSON.stringify(auNp)})`);
+    await shot(page, 'notice-above-box');
+    await auNotice.waitFor({ state: 'detached', timeout: 3500 });
+
+    // Files alone: the person's auBubble shows the thumbnail, never the line for the agent.
+    fs.writeFileSync(`${D}/size`, 'MEDIUM');
+    await page.locator('#file-input').setInputFiles({ name: 'alone.png', mimeType: 'image/png', buffer: PNG });
+    await page.waitForFunction(() => document.querySelector('#attached .app-chip[title="alone.png"]') && !document.querySelector('#attached .up'));
+    check(await page.locator('#send').isEnabled(), 'send is enabled with a file and no words');
+    await box.press('Enter');
+    await log.getByText(/without a message/).first().waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    const auBubble = log.locator('.app-msg.user').last();
+    check(await auBubble.locator('img.app-thumb').count() === 1, 'the bubble shows the picture');
+    check(await log.locator('.app-msg.user', { hasText: 'The user attached' }).count() === 0 && await log.locator('.app-msg.user', { hasText: 'without a message' }).count() === 0, 'no line for the agent in a bubble');
+    await shot(page, 'attach-only');
+    await page.reload();
+    await log.getByText(/without a message/).first().waitFor({ timeout: 20000 });
+    const auAgain = log.locator('.app-msg.user').last();
+    await auAgain.locator('img.app-thumb').waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll('#transcript .app-msg.user img.app-thumb')].every((i) => i.complete && i.naturalWidth > 0));
+    check(await log.locator('.app-msg.user', { hasText: 'The user attached' }).count() === 0, 'after a reload too: no line for the agent');
+    check(await log.locator('.app-msg.user img.app-thumb').count() >= 1, 'after a reload the bubble shows the picture from the project');
+    await shot(page, 'attach-only-reload');
+    fs.unlinkSync(`${D}/ctx`);
+    fs.unlinkSync(`${D}/size`);
+
     // Desktop width: the tabs move to the top bar.
     const wide = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
     const dp = await wide.newPage();

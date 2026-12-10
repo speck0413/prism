@@ -15,6 +15,17 @@ case " $* " in
     # A one-shot call (the router, the planner): logged, answered from reply.N, with side
     # effects from hook.N.
     prompt=$(cat)
+    case "$prompt" in
+      *"Reply with one word: SMALL"*)
+        # Auto's router: answers the size in "$D/size" (SMALL without one); logged as route.N,
+        # never counted with the other one-shots.
+        r=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 )); echo $r > "$D/routes"
+        printf '%s' "$prompt" > "$D/route.$r"
+        size=$(cat "$D/size" 2>/dev/null || echo SMALL)
+        # A one-shot answers in plain text (`--output-format text`).
+        echo "$size"
+        exit 0;;
+    esac
     k=$(( $(cat "$D/oneshot" 2>/dev/null || echo 0) + 1 )); echo $k > "$D/oneshot"
     printf '%s' "$prompt" > "$D/prompt.$k"; printf '%s\0' "$@" > "$D/oargv.$k"
     [ -f "$D/hook.$k" ] && sh "$D/hook.$k"
@@ -57,5 +68,7 @@ while IFS= read -r line; do
     reply="echo $text"
   fi
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
-  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
+  # The context the turn carried: "$D/ctx" tokens when the test sets it.
+  ctx=$(cat "$D/ctx" 2>/dev/null || echo 10)
+  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":'$ctx',"output_tokens":5},"result":"x"}'
 done

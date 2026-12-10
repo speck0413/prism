@@ -70,6 +70,57 @@ impl SendOpts {
     }
 }
 
+/// The message the agent gets for what the person sent with attached files: a line per file
+/// naming its path (`attached_file`), then the person's text, or `attached_only` when they wrote
+/// nothing. Without files, the text as it is.
+pub fn with_attachments(ws: Option<&Workspace>, files: &[String], text: &str) -> String {
+    if files.is_empty() {
+        return text.to_string();
+    }
+    let mut lines: Vec<String> = files
+        .iter()
+        .map(|f| crate::templates::message(ws, "attached_file", &[("path", f.as_str())]))
+        .collect();
+    lines.push(if text.trim().is_empty() {
+        crate::templates::message(ws, "attached_only", &[])
+    } else {
+        text.to_string()
+    });
+    lines.join("\n")
+}
+
+/// The other way round, for showing a message again: the attached files' paths and the person's
+/// own text, without the lines Prism added for the agent.
+pub fn split_attachments(ws: Option<&Workspace>, message: &str) -> (Vec<String>, String) {
+    const MARK: &str = "\u{1}";
+    let line = crate::templates::message(ws, "attached_file", &[("path", MARK)]);
+    let only = crate::templates::message(ws, "attached_only", &[]);
+    let Some((pre, post)) = line.split_once(MARK) else {
+        return (Vec::new(), message.to_string());
+    };
+    let mut files = Vec::new();
+    let mut rest = message;
+    while !rest.is_empty() {
+        let (first, more) = rest.split_once('\n').unwrap_or((rest, ""));
+        let path = first
+            .strip_prefix(pre)
+            .and_then(|r| r.strip_suffix(post))
+            .filter(|p| !pre.is_empty() && !p.is_empty());
+        let Some(p) = path else { break };
+        files.push(p.to_string());
+        rest = more;
+    }
+    if files.is_empty() {
+        return (files, message.to_string());
+    }
+    let text = if rest.trim() == only.trim() {
+        String::new()
+    } else {
+        rest.to_string()
+    };
+    (files, text)
+}
+
 /// `/web <question>`: the question, `Some("")` for a bare `/web`, `None` for anything else.
 pub fn web_question(line: &str) -> Option<&str> {
     let rest = line.trim().strip_prefix("/web")?;
@@ -195,6 +246,33 @@ pub fn recall(ws: &Workspace, session_id: &str) -> Option<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_lines_go_to_the_agent_and_come_off_again_for_people() {
+        let files = vec![
+            ".prism/uploads/a b.png".to_string(),
+            "notes.txt".to_string(),
+        ];
+        let sent = with_attachments(None, &files, "what is this?\nsecond line");
+        assert!(sent.contains("Read it with your Read tool"), "{sent}");
+        assert_eq!(
+            split_attachments(None, &sent),
+            (files.clone(), "what is this?\nsecond line".to_string())
+        );
+        // Files alone: the agent gets a line that says so; people see no text.
+        let alone = with_attachments(None, &files[..1], "");
+        assert!(alone.contains("without a message"), "{alone}");
+        assert_eq!(
+            split_attachments(None, &alone),
+            (files[..1].to_vec(), String::new())
+        );
+        // A message without files is left as it is.
+        assert_eq!(with_attachments(None, &[], "hi"), "hi");
+        assert_eq!(
+            split_attachments(None, "hi"),
+            (Vec::new(), "hi".to_string())
+        );
+    }
 
     #[test]
     fn web_needs_the_whole_word() {

@@ -93,6 +93,8 @@ pub(crate) enum Msg {
     RunAnswered(Result<(prism_core::run::Outcome, Vec<String>), String>),
     /// A turn of "Plan it with me": a piece of the answer, or the whole of it.
     Plan(u64, PlanMsg),
+    /// Auto's router answered for the held message of this number.
+    Routed(u64, Option<prism_core::autoroute::Decision>),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -827,6 +829,7 @@ impl App {
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
+                Msg::Routed(g, d) => self.on_routed(g, d),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),

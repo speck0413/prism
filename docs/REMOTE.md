@@ -98,8 +98,8 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `slash.list` | `path`, `filter`? | `{commands:[{name,category,args,about,completion}]}` from commands.md, best match first |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
-| `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`?, `refs`?, `files`? | `{ok}`; `files` are project-relative paths of attached files (`bad_path` when one is not a file of the project), each named to the agent in one line before the message; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
-| `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
+| `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`?, `refs`?, `files`? | `{ok}`; `files` are project-relative paths of attached files (`bad_path` when one is not a file of the project), each named to the agent in one line before the message (`text` may be empty when there are files); a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
+| `session.control` | `path`, `id`, `cmd`: `interrupt`, `stop` or `choose` (with `ask`, the id of an `ask` event, and `key`: `switch` or `keep`) | `{ok}`; `stop` waits for the session and adds `message` |
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached prism command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
 | `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |

@@ -4,6 +4,7 @@
 pub mod advisor;
 pub mod agents;
 pub mod api;
+pub mod autoroute;
 pub mod backend;
 pub mod breakdown;
 pub mod build;
