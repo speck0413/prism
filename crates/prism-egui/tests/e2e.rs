@@ -2835,3 +2835,28 @@ fn settings_remote_access_shows_the_web_app_its_address_status_and_pairing() {
     });
     drop(held);
 }
+
+/// First run: setting up a folder offers the fallback order (the person's own list, saved in
+/// their settings); Skip leaves no list.
+#[test]
+fn setting_up_a_folder_offers_the_fallback_order_step() {
+    let env = Env::new();
+    env.sign_in();
+    std::env::set_var("PRISM_AGY_BIN", env.path("no-agy"));
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "set-up", |h| h.state().stage_name() == "set-up");
+    click(&mut h, "Set up this folder");
+    wait_until(&mut h, "fallback step", |h| has(h, "Fallback order"));
+    assert!(has(&h, "Add claude") && has(&h, "Add agy"));
+    click(&mut h, "Add claude");
+    h.run_ok();
+    click(&mut h, "Add agy");
+    h.run_ok();
+    assert!(has(&h, "Remove agy"));
+    shot(&mut h, "first-run-fallback-order");
+    click(&mut h, "Save the order");
+    wait_until(&mut h, "saved", |h| !has(h, "Save the order"));
+    let prefs = std::fs::read_to_string(prism_core::userprefs::user_file()).unwrap();
+    assert!(prefs.contains(r#"order = ["claude", "agy"]"#), "{prefs}");
+    std::env::remove_var("PRISM_AGY_BIN");
+}

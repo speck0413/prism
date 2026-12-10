@@ -231,6 +231,8 @@ pub struct App {
     pub(crate) palette: Option<Palette>,
     pub(crate) dash: crate::views::dashboard::DashState,
     pub(crate) sign_in_open: bool,
+    /// The first-run step that sets up the fallback order, while it is open.
+    pub(crate) fallback_step: Option<crate::views::first_run::FallbackStep>,
     pub(crate) log_times: Vec<String>,
     pub(crate) forget_confirm: Option<String>,
     /// The "Open a folder" path box: the typed path, and whether the folder dialog failed.
@@ -306,6 +308,7 @@ impl App {
             palette: None,
             dash: Default::default(),
             sign_in_open: false,
+            fallback_step: None,
             log_times: Vec::new(),
             forget_confirm: None,
             path_dialog: None,
@@ -812,6 +815,7 @@ impl App {
                     w.initialised = true;
                 }
                 self.toast("This folder is ready");
+                self.offer_fallback_step(&root);
             }
             Err(e) => self.problem(Problem::new(
                 "We couldn't set up this folder. Check that you're allowed to write to it.",

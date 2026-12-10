@@ -121,6 +121,9 @@ enum Command {
     },
     /// Show the workspace, the Claude call and what it would load
     Doctor,
+    /// First-time setup steps you can run again
+    #[command(subcommand)]
+    Setup(SetupCommand),
     /// Windows: try the sandbox (a write and a read outside this folder must be blocked), or
     /// with --undo give this folder (and, when no other folder uses it, your user folder) its
     /// usual file labels back
@@ -477,6 +480,22 @@ enum RemoteCommand {
 }
 
 #[derive(Subcommand)]
+enum SetupCommand {
+    /// Where chats and runs go when a harness is out of tokens or unreachable (your own list;
+    /// empty: no fallback). Asks when given nothing.
+    Fallback {
+        /// The order, e.g. "claude, agy, qwen4" (claude, agy or a [models.<name>] entry)
+        order: Option<String>,
+        /// Remove the list: no fallback
+        #[arg(long)]
+        clear: bool,
+        /// Show the list, the harnesses found and how many fallbacks happened
+        #[arg(long)]
+        show: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ModelsCommand {
     /// Write the currently resolved model of a family into prism.toml (or an agent's file)
     Pin {
@@ -611,6 +630,9 @@ fn main() -> Result<()> {
             check,
         }),
         Some(Command::Doctor) => commands::doctor(),
+        Some(Command::Setup(SetupCommand::Fallback { order, clear, show })) => {
+            commands::setup_fallback(order.as_deref(), clear, show)
+        }
         Some(Command::Sandbox { undo }) => commands::sandbox(undo),
         Some(Command::Clean {
             dry_run,

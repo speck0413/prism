@@ -2061,3 +2061,179 @@ fn a_switch_from_haiku_to_a_pi_model_starts_fresh_on_pi_and_says_so() {
     );
     r.close();
 }
+
+// ---- tiered fallback in a chat: the holder asks before it moves to the next harness ----
+
+/// A fake `agy` (stream-json in and out): logs its arguments and stdin, answers "agy says hi".
+const FAKE_AGY: &str = r#"#!/bin/sh
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/an" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/an"
+printf '%s\0' "$@" > "$D/agy-argv.$n"
+cat > "$D/agy-stdin.$n"
+echo '{"event":"init","conversation_id":"agy-'$n'","init":{"cwd":".","tools":[]}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-'$n'","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"agy says "}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-'$n'","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"hi","usage":{"input_tokens":20,"output_tokens":4,"cache_read_tokens":0}}}'
+echo '{"event":"result","result":{"conversation_id":"agy-'$n'","status":"SUCCESS","response":"agy says hi","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":20,"output_tokens":4}}}'
+"#;
+
+/// A project whose chat runs on Sonnet, a fake agy, no sandbox (the fakes log to t/), and the
+/// message `limit` answered by Claude's stream-json usage limit; `order` is the user's fallback
+/// list (none: no list).
+fn fallback_project(order: Option<&str>) -> T {
+    let mut t = T::new();
+    std::fs::write(t.p("bin/agy"), FAKE_AGY).unwrap();
+    make_executable(&t.p("bin/agy"));
+    t.extra_env
+        .push(("PRISM_AGY_BIN".into(), t.p("bin/agy").display().to_string()));
+    let toml = t.proj().join(".prism/prism.toml");
+    let text =
+        std::fs::read_to_string(&toml)
+            .unwrap()
+            .replacen("enabled = true", "enabled = false", 1);
+    std::fs::write(&toml, text).unwrap();
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    std::fs::write(
+        t.p("t/tools.limit"),
+        format!("{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"resetsAt\":{at}}}}}\n"),
+    )
+    .unwrap();
+    if let Some(o) = order {
+        std::fs::create_dir_all(t.p("state/prefs")).unwrap();
+        std::fs::write(
+            t.p("state/prefs/prism.toml"),
+            format!("[fallback]\norder = {o}\n"),
+        )
+        .unwrap();
+    }
+    t
+}
+
+fn fallback_lines(t: &T) -> Vec<Value> {
+    std::fs::read_to_string(t.proj().join(".prism/runs/fallbacks.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_chat_out_of_tokens_asks_before_it_moves_down_the_fallback_list() {
+    let t = fallback_project(Some(r#"["claude", "agy", "qwen4"]"#));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "sonnet"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "limit"}),
+    );
+    let ask = wait_event(&t, &id, "fallback ask", |e| e["type"] == "ask");
+    let text = ask["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Claude is out of tokens until ")
+            && text.ends_with("Continue on gemini-4-neon-medium via Antigravity?"),
+        "the real model, named: {ask}"
+    );
+    assert_eq!(ask["choices"][0]["key"], "continue", "{ask}");
+    assert_eq!(ask["choices"][1]["key"], "stop", "{ask}");
+    assert_eq!(tfile(&t, "an"), "", "nothing moves before the answer");
+    // Stop: nothing moves, nothing is counted.
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "choose", "ask": ask["id"], "key": "stop"}),
+    );
+    wait_event(&t, &id, "stopped note", |e| note_has(e, "Stopped here"));
+    assert!(fallback_lines(&t).is_empty());
+    // Again, and Continue: a new session on agy with the same message, counted and said.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "limit"}),
+    );
+    let ask2 = wait_event(&t, &id, "second ask", |e| {
+        e["type"] == "ask" && e["id"] != ask["id"]
+    });
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "choose", "ask": ask2["id"], "key": "continue"}),
+    );
+    wait_event(&t, &id, "answered", |e| {
+        e["type"] == "answered" && e["key"] == "continue"
+    });
+    let moved = wait_event(&t, &id, "fallback event", |e| e["type"] == "fallback");
+    assert_eq!(moved["n"], 1, "{moved}");
+    assert_eq!(moved["to"], "agy");
+    assert_eq!(moved["model"], "gemini-4-neon-medium");
+    wait_event(&t, &id, "moved note", |e| {
+        note_has(e, "Fallback 1: Claude is out of tokens")
+            && note_has(e, "Moved to gemini-4-neon-medium via Antigravity.")
+    });
+    t.wait_text(&t.proj(), &id, "agy says hi");
+    let a: Vec<String> = tfile(&t, "agy-argv.1")
+        .split('\0')
+        .map(String::from)
+        .collect();
+    assert_eq!(model_of(&a), "gemini-4-neon-medium", "{a:?}");
+    assert!(!a.iter().any(|x| x == "--conversation"), "fresh: {a:?}");
+    assert!(tfile(&t, "agy-stdin.1").contains("limit"));
+    let f = fallback_lines(&t);
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(
+        (f[0]["place"].as_str(), f[0]["asked"].as_bool()),
+        (Some("chat"), Some(true))
+    );
+    // The answer is tagged with the model that gave it.
+    let init = wait_event(&t, &id, "agy init", |e| {
+        e["type"] == "init" && e["session_id"] == "agy-1"
+    });
+    assert_eq!(init["model"], "gemini-4-neon-medium");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn a_chat_without_a_fallback_list_never_moves() {
+    let t = fallback_project(None);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "sonnet"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "limit"}),
+    );
+    t.wait_text(&t.proj(), &id, "done limit");
+    t.wait_status(&t.proj(), &id, "idle");
+    let events = t.events(&t.proj(), &id);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e["event"]["type"].as_str(), Some("ask" | "fallback"))),
+        "{events:?}"
+    );
+    assert_eq!(tfile(&t, "an"), "");
+    assert!(fallback_lines(&t).is_empty());
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}

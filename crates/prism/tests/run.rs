@@ -628,3 +628,149 @@ fn a_gate_file_the_agent_changed_stops_the_run_and_a_new_run_approves_it() {
     assert!(env.workspace().join("checked").exists());
     assert_eq!(env.calls(), 2);
 }
+
+// ---- tiered fallback: a run whose harness is out of tokens follows the person's list ----
+
+/// A fake `agy`: logs its arguments and stdin; out of quota (agy's real exit 3 and structured
+/// stderr) while `t/agy-limit` exists, else answers in agy's stream-json.
+const FAKE_AGY: &str = r#"#!/bin/sh
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/an" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/an"
+printf '%s\0' "$@" > "$D/agy-argv.$n"
+cat > "$D/agy-stdin.$n"
+if [ -f "$D/agy-limit" ]; then
+  echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":true}' >&2
+  echo 'Resets in 1h2m3s' >&2
+  exit 3
+fi
+echo '{"event":"init","conversation_id":"agy-'$n'","init":{"cwd":".","tools":[]}}'
+echo '{"event":"step_update","step_update":{"conversation_id":"agy-'$n'","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"SIGNAL: done ok","usage":{"input_tokens":20,"output_tokens":4,"cache_read_tokens":0}}}'
+echo '{"event":"result","result":{"conversation_id":"agy-'$n'","status":"SUCCESS","response":"SIGNAL: done ok","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":20,"output_tokens":4}}}'
+"#;
+
+/// Claude's stream-json report of a usage limit (status `rejected`, reset in an hour).
+fn claude_limit_line() -> String {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    format!(
+        "{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"rejected\",\"resetsAt\":{at},\"rateLimitType\":\"five_hour\"}}}}\n"
+    )
+}
+
+impl Env {
+    /// The fake agy on PRISM_AGY_BIN, no sandbox (the fakes log outside the project), and the
+    /// user's fallback list `order` (none: no list).
+    fn fallback(&self, order: Option<&str>) {
+        let agy = self.path("fake-agy");
+        std::fs::write(&agy, FAKE_AGY).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = self.workspace().join(".prism/prism.toml");
+        let t = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, t.replacen("enabled = true", "enabled = false", 1)).unwrap();
+        if let Some(o) = order {
+            let prefs = self.path("state/prefs");
+            std::fs::create_dir_all(&prefs).unwrap();
+            std::fs::write(
+                prefs.join("prism.toml"),
+                format!("[fallback]\norder = {o}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    fn with_agy(&self, args: &[&str]) -> Output {
+        self.command(args)
+            .env("PRISM_AGY_BIN", self.path("fake-agy"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn agy_calls(&self) -> usize {
+        std::fs::read_to_string(self.path("t/an")).map_or(0, |n| n.trim().parse().unwrap())
+    }
+
+    fn fallbacks(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.workspace().join(".prism/runs/fallbacks.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn a_run_out_of_tokens_follows_the_fallback_list_says_so_and_counts_it() {
+    let env = Env::new(Some("true"));
+    env.fallback(Some(r#"["claude", "agy", "qwen4"]"#));
+    std::fs::write(env.path("t/pre.1"), claude_limit_line()).unwrap();
+    let out = env.with_agy(&["run", "fix the parser"]);
+    let t = text(&out);
+    assert!(out.status.success(), "{t}");
+    assert_eq!(env.calls(), 1, "claude once");
+    assert_eq!(env.agy_calls(), 1, "then agy, fresh: {t}");
+    let a: Vec<String> = std::fs::read_to_string(env.path("t/agy-argv.1"))
+        .unwrap()
+        .split('\0')
+        .map(String::from)
+        .collect();
+    assert_eq!(flag(&a, "--model"), "gemini-4-neon-medium", "{a:?}");
+    assert!(
+        !a.contains(&"--conversation".to_string()),
+        "a fresh session"
+    );
+    let stdin = std::fs::read_to_string(env.path("t/agy-stdin.1")).unwrap();
+    assert!(stdin.contains("fix the parser"), "{stdin}");
+    assert!(
+        t.contains("Fallback 1: Claude is out of tokens until ")
+            && t.contains("Moved to gemini-4-neon-medium via Antigravity."),
+        "never silent: {t}"
+    );
+    let f = env.fallbacks();
+    assert_eq!(f.len(), 1, "{f:?}");
+    assert_eq!(f[0]["place"], "run");
+    assert_eq!(
+        (f[0]["from"].as_str(), f[0]["to"].as_str()),
+        (Some("claude"), Some("agy"))
+    );
+    assert_eq!(f[0]["asked"], false);
+    assert_eq!(f[0]["reason"], "usage_limit");
+}
+
+#[test]
+fn a_run_whose_whole_list_is_out_stops_for_the_person() {
+    let env = Env::new(Some("true"));
+    env.fallback(Some(r#"["claude", "agy"]"#));
+    std::fs::write(env.path("t/pre.1"), claude_limit_line()).unwrap();
+    std::fs::write(env.path("t/agy-limit"), "").unwrap();
+    let out = env.with_agy(&["run", "fix the parser"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(2), "needs you: {t}");
+    assert_eq!((env.calls(), env.agy_calls()), (1, 1), "{t}");
+    assert!(
+        t.contains("Antigravity is out of tokens until ")
+            && t.contains("The fallback list has nothing left to try."),
+        "{t}"
+    );
+    assert_eq!(env.fallbacks().len(), 1, "one move, counted once");
+}
+
+#[test]
+fn without_a_fallback_list_a_usage_limit_stops_the_run_as_before() {
+    let env = Env::new(Some("true"));
+    env.fallback(None);
+    std::fs::write(env.path("t/pre.1"), claude_limit_line()).unwrap();
+    let out = env.with_agy(&["run", "fix the parser"]);
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(2), "needs you: {t}");
+    assert!(t.contains("usage limit"), "{t}");
+    assert_eq!(env.agy_calls(), 0, "no fallback");
+    assert!(!t.contains("Fallback"), "{t}");
+    assert!(env.fallbacks().is_empty());
+}

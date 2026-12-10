@@ -141,6 +141,9 @@ pub struct ProcessSpec {
     pub ext: Extensions,
     /// Turns one stdout line into normalized events.
     pub parse: fn(&str) -> Vec<Event>,
+    /// Turns the stderr of a process that failed into events, sent before the failure's
+    /// `Error` (a harness that reports a usage limit only there, as structured text).
+    pub stderr_events: Option<fn(&str) -> Vec<Event>>,
     /// Runaway-guard limits for the call.
     pub guard: GuardConfig,
     /// The auto-compaction window the process was started with, for calibration.
@@ -168,6 +171,8 @@ pub struct TurnOutcome {
     pub edits: u64,
     /// The backend refused the call for a usage limit: `(status, reset time as unix seconds)`.
     pub rate_limit: Option<(String, Option<u64>)>,
+    /// The harness said it cannot serve the call now (the first such event of the turn).
+    pub unavailable: Option<crate::fallback::Unavailable>,
 }
 
 /// One line of `runs/dispatches.jsonl`.
@@ -399,6 +404,11 @@ pub fn run_turn(
                     outcome.rate_limit = Some((status, resets_at));
                 }
             }
+            Event::Unavailable { .. } => {
+                if outcome.unavailable.is_none() {
+                    outcome.unavailable = crate::fallback::Unavailable::of(&event);
+                }
+            }
             Event::Done(d) => {
                 outcome.session_id = d.session_id.clone();
                 outcome.done = Some(d);
@@ -512,6 +522,7 @@ fn pump(
     let result_at = end.result_at;
     let name = spec.backend.clone();
     let parse = spec.parse;
+    let stderr_events = spec.stderr_events;
     let model = spec.model.clone();
     let price = spec.price;
     let ext = spec.ext.clone();
@@ -640,6 +651,11 @@ fn pump(
     };
     if let Some(live) = &live {
         live.busy.store(false, Ordering::SeqCst);
+    }
+    if let (Some(_), Some(read)) = (&failure, stderr_events) {
+        for e in read(&stderr) {
+            let _ = tx.send(e);
+        }
     }
     if let Some(message) = failure {
         // No result came for this call; it still cost something, so it still gets a record.
@@ -1195,6 +1211,7 @@ mod tests {
             meta,
             ext: Extensions::none(),
             parse: crate::claude::parse::parse_line,
+            stderr_events: None,
             guard: GuardConfig::default(),
             window: None,
             price: None,

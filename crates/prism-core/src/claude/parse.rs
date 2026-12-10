@@ -21,7 +21,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         Some("system") if v["subtype"] == "compact_boundary" => vec![compacted(&v)],
         Some("assistant") => assistant(&v),
         Some("user") => tool_results(&v),
-        Some("rate_limit_event") => vec![rate_limit(&v)],
+        Some("rate_limit_event") => rate_limit(&v),
         Some("result") => result(&v),
         Some("stream_event") => delta(&v).into_iter().collect(),
         _ => Vec::new(),
@@ -67,6 +67,7 @@ fn result(v: &Value) -> Vec<Event> {
         })
         .into_iter()
         .collect();
+    events.extend(limited_result(v));
     events.push(Event::Done(done(v)));
     events
 }
@@ -179,12 +180,41 @@ fn content_text(content: &Value) -> String {
     }
 }
 
-fn rate_limit(v: &Value) -> Event {
+/// Claude Code's rate-limit report; status `rejected` is its usage limit (the call was refused),
+/// which is also an [`Event::Unavailable`] with the reset time it gives (`resetsAt`, unix seconds).
+fn rate_limit(v: &Value) -> Vec<Event> {
     let info = &v["rate_limit_info"];
-    Event::RateLimit {
-        status: str_of(&info["status"]),
-        resets_at: info["resetsAt"].as_u64(),
+    let status = str_of(&info["status"]);
+    let resets_at = info["resetsAt"].as_u64();
+    let mut out = vec![Event::RateLimit {
+        status: status.clone(),
+        resets_at,
+    }];
+    if status == "rejected" {
+        out.push(Event::Unavailable {
+            reason: crate::fallback::USAGE_LIMIT.into(),
+            resets_at,
+            resets: String::new(),
+            detail: info.to_string(),
+        });
     }
+    out
+}
+
+/// A failed result whose API status is 429 (`api_error_status`): Claude's usage or rate limit.
+fn limited_result(v: &Value) -> Option<Event> {
+    (v["is_error"].as_bool() == Some(true) && v["api_error_status"].as_u64() == Some(429)).then(
+        || Event::Unavailable {
+            reason: crate::fallback::USAGE_LIMIT.into(),
+            resets_at: None,
+            resets: String::new(),
+            detail: serde_json::json!({
+                "subtype": v["subtype"],
+                "api_error_status": v["api_error_status"],
+            })
+            .to_string(),
+        },
+    )
 }
 
 /// The free rejection of an unknown or unavailable model: an API error (status 404, reason
@@ -427,6 +457,37 @@ mod tests {
             panic!()
         };
         assert_eq!(mcp_servers, &vec!["fs".to_string()]);
+    }
+
+    /// Claude Code 2.1.326's own record of a usage limit (a session transcript, 2026-11-19):
+    /// `rate_limit_info.status` `rejected` with `resetsAt`, `apiErrorStatus` 429. In stream-json
+    /// the same facts arrive as a `rate_limit_event` and a failed result with
+    /// `api_error_status` 429.
+    #[test]
+    fn claudes_usage_limit_is_unavailable_with_its_reset() {
+        let ev = parse_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795086000,"rateLimitType":"seven_day","overageStatus":"rejected","isUsingOverage":false}}"#,
+        );
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::RateLimit { status, .. } if status == "rejected")));
+        assert!(ev.iter().any(|e| matches!(e, Event::Unavailable { reason, resets_at: Some(1795086000), .. } if reason == "usage_limit")));
+        let ev = parse_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795086000}}"#,
+        );
+        assert!(!ev.iter().any(|e| matches!(e, Event::Unavailable { .. })));
+        let ev = parse_line(
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You've hit your weekly limit · resets 5am (America/Chicago)","session_id":"s","total_cost_usd":0}"#,
+        );
+        assert!(
+            matches!(&ev[0], Event::Unavailable { reason, resets_at: None, .. } if reason == "usage_limit")
+        );
+        assert!(matches!(ev.last(), Some(Event::Done(d)) if d.is_error));
+        // Another failure is not a usage limit, whatever its words say.
+        let ev = parse_line(
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":500,"result":"usage limit","session_id":"s"}"#,
+        );
+        assert!(!ev.iter().any(|e| matches!(e, Event::Unavailable { .. })));
     }
 
     #[test]

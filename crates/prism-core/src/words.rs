@@ -125,7 +125,10 @@ pub fn answering(config: &crate::config::Config) -> (String, bool) {
     // The name a setting is answered under, or None when it is Claude.
     let other = |setting: &str| -> Option<String> {
         if let Some(e) = config.model_entry(setting) {
-            if e.is_pi() || !e.base_url.is_empty() {
+            if e.is_agy() {
+                return Some(crate::agy::LABEL.to_string());
+            }
+            if e.is_other_harness() || !e.base_url.is_empty() {
                 return Some(
                     word(setting)
                         .or_else(|| word(&e.model))

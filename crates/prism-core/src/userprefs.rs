@@ -21,9 +21,10 @@ pub const PROTECTED: [(&str, &str); 4] = [
     ("backends", "cli"),
 ];
 
-/// Tables only the user file may hold at all: `[remote]` (what this computer listens on) and
-/// `[notify]` (which notifications this person's browsers get).
-pub const PROTECTED_TABLES: [&str; 2] = ["remote", "notify"];
+/// Tables only the user file may hold at all: `[remote]` (what this computer listens on),
+/// `[notify]` (which notifications this person's browsers get) and `[fallback]` (the person's own
+/// harnesses to fall back through).
+pub const PROTECTED_TABLES: [&str; 3] = ["remote", "notify", "fallback"];
 
 fn env(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)
@@ -254,6 +255,13 @@ mod tests {
         // A missing user file is just the project.
         let (text, _) = layered_at(None, &t.path().join("none.toml"), &p).unwrap();
         assert_eq!(Config::parse(&text).unwrap().guard.max_turns_per_call, 3);
+    }
+
+    #[test]
+    fn only_the_user_file_holds_the_fallback_list() {
+        let mut project: toml::Value = "[fallback]\norder = [\"agy\"]\n".parse().unwrap();
+        assert_eq!(strip_protected(&mut project), ["fallback.order"]);
+        assert!(project.get("fallback").is_none());
     }
 
     #[test]

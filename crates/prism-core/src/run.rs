@@ -480,7 +480,7 @@ fn run_locked(
             .trim()
             .to_string()
     };
-    let rungs: Vec<Rung> = match opts
+    let mut rungs: Vec<Rung> = match opts
         .model
         .as_deref()
         .or(Some(cfg.model.as_str()).filter(|m| *m != "auto"))
@@ -534,6 +534,8 @@ fn run_locked(
         format!("{request}\n\n{check_line}")
     };
     let mut resume = None;
+    // The list keys of the harnesses that said they are unavailable during this run.
+    let mut unavailable: Vec<String> = Vec::new();
     let mut ri = 0usize;
     let mut strikes = 0u32;
     if let Some(choice) = &opts.choice {
@@ -652,6 +654,43 @@ fn run_locked(
         state.session_model = Some(rung.model.clone());
         state.needs_you = None;
         state.save(ws);
+        // The harness is out of tokens or unreachable: an unattended run follows the person's
+        // fallback list (`[fallback] order`), says so in its log and counts it; a fresh session
+        // starts on the next entry with the same request. No list: as before.
+        if let Some(u) = &out.unavailable {
+            let current = crate::fallback::key_of(cfg, &rungs[ri].model);
+            unavailable.push(current.clone());
+            let from = crate::fallback::display_name(cfg, &current);
+            let why = crate::fallback::why_words(Some(ws), &from, u);
+            if let Some(to) = crate::fallback::next(setup, &current, &unavailable) {
+                let n = match crate::fallback::record(ws, "run", &current, &to, u, false) {
+                    crate::stream::Event::Fallback { n, .. } => n,
+                    _ => 0,
+                };
+                log(&say(
+                    "fallback_moved",
+                    &[
+                        ("n", &n.to_string()),
+                        ("why", &why),
+                        ("model", &to.model),
+                        ("harness", &to.harness),
+                    ],
+                ));
+                // The rest of the ladder was on the harness that is out: the fallback is the
+                // last rung.
+                rungs.truncate(ri);
+                rungs.push(Rung {
+                    model: to.setting.clone(),
+                    effort: String::new(),
+                });
+                continue;
+            }
+            if !cfg.fallback.order.is_empty() {
+                return Ok(Outcome::NeedsYou {
+                    why: say("fallback_none_left", &[("why", &why)]),
+                });
+            }
+        }
         if let Some((_, resets)) = &out.rate_limit {
             return Ok(Outcome::NeedsYou {
                 why: format!(

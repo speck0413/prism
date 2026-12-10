@@ -547,6 +547,8 @@ enum Work {
     Mode(String),
     /// "Undo this turn": the Code turn of checkpoint `id`.
     Undo(String),
+    /// The live session's harness said it cannot serve the turn (out of tokens, unreachable).
+    Unavailable(prism_core::fallback::Unavailable),
 }
 
 /// A holder that does what a chat on this machine does with each message: a question or a web
@@ -575,6 +577,10 @@ impl Routed {
             work: work.clone(),
             chat: None,
             pending: None,
+            fallback: None,
+            last_turn: None,
+            turn_unavailable: false,
+            unavailable_keys: Vec::new(),
             asked: 0,
             mode: modes::ChatMode::default(),
             mode_key: String::new(),
@@ -598,6 +604,7 @@ impl Routed {
                     Work::Choose(id, key) => w.choose(&id, &key),
                     Work::Mode(word) => w.set_mode(&word, true),
                     Work::Undo(id) => w.undo(Some(&id)),
+                    Work::Unavailable(u) => w.unavailable(u),
                 }
             }
         });
@@ -698,6 +705,14 @@ struct Worker {
     chat: Option<Chat>,
     /// A message held while the person is asked whether Auto may switch the model for it.
     pending: Option<Pending>,
+    /// The question whether to go on with the next harness of the fallback list.
+    fallback: Option<FallbackAsk>,
+    /// The last message sent to the live session and its kind (what a fallback sends again).
+    last_turn: Option<(String, Kind)>,
+    /// The running turn already said it is unavailable (one question per turn).
+    turn_unavailable: bool,
+    /// The list keys of the harnesses that said so since the person's last message.
+    unavailable_keys: Vec<String>,
     /// Questions asked so far (their ids).
     asked: u64,
     /// The chat's mode (Ask, Code or Plan) and the plan its Plan mode is on, kept per chat.
@@ -708,6 +723,16 @@ struct Worker {
     code_turn: Option<prism_core::checkpoint::CodeTurn>,
     /// The question about changed gate files, while it waits: its id and the files as they were.
     gates_asked: Option<(String, prism_core::checkpoint::GateCopy)>,
+}
+
+/// The fallback question waiting for the person's answer: where it goes, what was unavailable.
+struct FallbackAsk {
+    id: String,
+    from: String,
+    to: prism_core::fallback::Target,
+    why: prism_core::fallback::Unavailable,
+    text: String,
+    kind: Kind,
 }
 
 /// A message Auto wants another model for, waiting for the person's answer.
@@ -902,6 +927,11 @@ impl Worker {
         if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
             self.choose(&id, "keep");
         }
+        // ... and a fallback question is closed: the new message goes to the chat's model.
+        if let Some(id) = self.fallback.as_ref().map(|f| f.id.clone()) {
+            self.choose(&id, "stop");
+        }
+        self.unavailable_keys.clear();
         {
             let mut l = self.live.lock().unwrap();
             for m in &opts.mcp {
@@ -1332,6 +1362,9 @@ impl Worker {
             });
             return self.say(if keep { "gates_kept" } else { "gates_put_back" }, &[]);
         }
+        if self.fallback.as_ref().is_some_and(|f| f.id == id) {
+            return self.fallback_answer(key);
+        }
         if self.pending.as_ref().is_none_or(|p| p.id != id) {
             return;
         }
@@ -1532,6 +1565,109 @@ impl Worker {
         }
     }
 
+    /// The harness of the running turn cannot serve it. With a fallback list the person is asked
+    /// whether to go on with the next entry (naming its real model); without one nothing changes.
+    fn unavailable(&mut self, u: prism_core::fallback::Unavailable) {
+        use prism_core::fallback;
+        if std::mem::replace(&mut self.turn_unavailable, true) || self.fallback.is_some() {
+            return;
+        }
+        let Some((text, kind)) = self.last_turn.clone() else {
+            return;
+        };
+        let Ok(setup) = Setup::load(&self.ws) else {
+            return;
+        };
+        let current = {
+            let backend = self.live.lock().unwrap().backend.clone();
+            fallback::key_of(&setup.config, &backend)
+        };
+        self.unavailable_keys.push(current.clone());
+        let from = fallback::display_name(&setup.config, &current);
+        let Some(to) = fallback::next(&setup, &current, &self.unavailable_keys) else {
+            if !setup.config.fallback.order.is_empty() {
+                let why = fallback::why_words(Some(&self.ws), &from, &u);
+                self.say("fallback_none_left", &[("why", &why)]);
+            }
+            return;
+        };
+        self.asked += 1;
+        let id = format!("fallback-{}", self.asked);
+        let msg = |key: &str| {
+            prism_core::templates::message(Some(&self.ws), key, &[("model", &to.model)])
+        };
+        self.cx.emit(&Event::Ask {
+            id: id.clone(),
+            text: fallback::ask_text(Some(&self.ws), &from, &u, &to),
+            choices: vec![
+                prism_core::stream::TopicChoice {
+                    key: "continue".into(),
+                    label: msg("fallback_yes"),
+                    on: true,
+                },
+                prism_core::stream::TopicChoice {
+                    key: "stop".into(),
+                    label: msg("fallback_no"),
+                    on: false,
+                },
+            ],
+        });
+        self.fallback = Some(FallbackAsk {
+            id,
+            from: current,
+            to,
+            why: u,
+            text,
+            kind,
+        });
+    }
+
+    /// The answer to the fallback question: `continue` moves the chat to the next harness (a new
+    /// session there, pointed to the topic's messages) and sends the message again; anything else
+    /// stops here.
+    fn fallback_answer(&mut self, key: &str) {
+        use prism_core::fallback;
+        let Some(f) = self.fallback.take() else {
+            return;
+        };
+        let go = key == "continue";
+        self.cx.emit(&Event::Answered {
+            id: f.id.clone(),
+            key: if go { "continue" } else { "stop" }.into(),
+        });
+        let from = prism_core::config::Config::load(&self.ws)
+            .map(|c| fallback::display_name(&c, &f.from))
+            .unwrap_or_else(|_| f.from.clone());
+        let why = fallback::why_words(Some(&self.ws), &from, &f.why);
+        if !go {
+            return self.say("fallback_stopped", &[("why", &why)]);
+        }
+        let event = fallback::record(&self.ws, "chat", &f.from, &f.to, &f.why, true);
+        let n = match &event {
+            Event::Fallback { n, .. } => *n,
+            _ => 0,
+        };
+        self.cx.emit(&event);
+        self.say(
+            "fallback_moved",
+            &[
+                ("n", &n.to_string()),
+                ("why", &why),
+                ("model", &f.to.model),
+                ("harness", &f.to.harness),
+            ],
+        );
+        {
+            let mut l = self.live.lock().unwrap();
+            l.model_override = Some(f.to.setting.clone());
+            l.auto_model = None;
+        }
+        touch(&self.cx.state, |s| s.model = f.to.setting.clone());
+        persist(&self.cx.paths, &self.cx.state);
+        self.cx.set_status(Status::Working);
+        self.turn(&f.text, f.kind);
+    }
+
     fn say_error(&self, message: &str) {
         self.cx.emit(&Event::Error {
             message: message.to_string(),
@@ -1559,6 +1695,8 @@ impl Worker {
     /// Run `text` as a turn of `kind`: start the session, or restart it with `--resume` when
     /// (and only when) the profile differs.
     fn deliver(&mut self, setup: &Setup, text: &str, kind: Kind) {
+        self.last_turn = Some((text.to_string(), kind));
+        self.turn_unavailable = false;
         let (control, crossed) = match self.ensure(setup, kind) {
             Ok(c) => c,
             Err(e) => return self.say_error(&format!("{e:#}")),
@@ -1710,6 +1848,9 @@ impl Worker {
                         l.succeeded |= !d.is_error;
                     }
                     _ => {}
+                }
+                if let Some(u) = prism_core::fallback::Unavailable::of(e) {
+                    let _ = work.send(Work::Unavailable(u));
                 }
                 if chat
                     && matches!(

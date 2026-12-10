@@ -244,6 +244,13 @@ fn resolve_model(
             &config.sandbox,
         )));
     }
+    if model.is_agy() {
+        return Ok(Arc::new(crate::agy::AgyCli::new(
+            name,
+            model,
+            &config.sandbox,
+        )));
+    }
     let cli = config.backends.get("claude").and_then(|b| b.cli.as_deref());
     if model.base_url.is_empty() {
         return Ok(Arc::new(
@@ -334,7 +341,14 @@ pub fn capability_warnings(spec: &CallSpec, backend: &str, caps: &Capabilities) 
 /// Kind of the configured backend `name` (`claude-cli` for the built-in default).
 pub fn kind_of(config: &Config, name: &str) -> String {
     if let Some(m) = config.model_entry(name) {
-        return if m.is_pi() { "pi" } else { "claude-cli" }.to_string();
+        return if m.is_pi() {
+            "pi"
+        } else if m.is_agy() {
+            "agy"
+        } else {
+            "claude-cli"
+        }
+        .to_string();
     }
     match config.backends.get(name) {
         Some(b) if !(b.kind.is_empty() && name == "claude") => b.kind.clone(),
@@ -352,7 +366,7 @@ pub fn provider_of(config: &Config, name: &str) -> Option<&'static str> {
     // A server of your own has no catalogue: its model names are used as written.
     if config
         .model_entry(name)
-        .is_some_and(|m| !m.base_url.is_empty() || m.is_pi())
+        .is_some_and(|m| !m.base_url.is_empty() || m.is_other_harness())
     {
         return None;
     }

@@ -67,3 +67,9 @@ crates/prism/src/web.rs :: No code is showing on the computer
 crates/prism-core/src/words.rs :: Answers questions. It can read the project but never changes it.
 crates/prism-core/src/words.rs :: Edits files and runs commands in the sandbox. You can undo each turn.
 crates/prism-core/src/words.rs :: Plans a change with you, then makes the spec and the cards.
+
+# `prism setup fallback`, read by a person (the fallback list's prompt, its count and its result).
+crates/prism/src/commands.rs :: Fallbacks in this project so far
+crates/prism/src/commands.rs :: When a harness is out of tokens or can't be reached
+crates/prism/src/commands.rs :: Type the numbers or names in order
+crates/prism/src/commands.rs :: No fallback list: a harness that is out of tokens

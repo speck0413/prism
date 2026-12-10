@@ -44,6 +44,8 @@ pub struct Config {
     pub topics: TopicsConfig,
     pub chat: ChatConfig,
     pub plan: PlanConfig,
+    /// `[fallback]`: where a chat or run goes when its harness is unavailable (user file only).
+    pub fallback: crate::fallback::FallbackConfig,
 }
 
 /// `[topics]`: topics in a long chat (see DESIGN.md, "Topics"). On by default; `enabled = false`
@@ -578,7 +580,7 @@ pub struct ModelsConfig {
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct ModelEntry {
-    /// `claude` (default) or `pi`.
+    /// `claude` (default), `pi` or `agy` (Google Antigravity's CLI).
     pub backend: String,
     /// The model name on the wire; the entry's own name when empty.
     pub model: String,
@@ -615,6 +617,27 @@ impl ModelEntry {
     pub fn is_pi(&self) -> bool {
         self.backend == "pi"
     }
+
+    /// Run by Google Antigravity's CLI (`agy`).
+    pub fn is_agy(&self) -> bool {
+        self.backend == "agy"
+    }
+
+    /// Run by a harness other than Claude Code (pi or agy).
+    pub fn is_other_harness(&self) -> bool {
+        self.is_pi() || self.is_agy()
+    }
+}
+
+/// The model `agy` names when `prism.toml` has no `[models.agy]`: Antigravity with its
+/// [`crate::agy::DEFAULT_MODEL`].
+fn builtin_agy() -> &'static ModelEntry {
+    static E: std::sync::OnceLock<ModelEntry> = std::sync::OnceLock::new();
+    E.get_or_init(|| ModelEntry {
+        backend: "agy".into(),
+        model: crate::agy::DEFAULT_MODEL.into(),
+        ..ModelEntry::default()
+    })
 }
 
 impl Default for ModelsConfig {
@@ -790,6 +813,7 @@ impl Default for Config {
             topics: TopicsConfig::default(),
             chat: ChatConfig::default(),
             plan: PlanConfig::default(),
+            fallback: Default::default(),
         }
     }
 }
@@ -806,7 +830,10 @@ impl Config {
 
     /// The `[models.<name>]` entry a model setting names.
     pub fn model_entry(&self, name: &str) -> Option<&ModelEntry> {
-        self.models.entries.get(name)
+        self.models
+            .entries
+            .get(name)
+            .or_else(|| (name == crate::agy::NAME).then(builtin_agy))
     }
 
     /// Entries must say how to reach their model; the ladder may only name models that exist.
@@ -821,8 +848,12 @@ impl Config {
                     "[models.{name}]: a pi model needs exactly one of `base_url` and `provider`"
                 ),
                 "pi" => {}
+                "agy" if !e.base_url.is_empty() || !e.provider.is_empty() => anyhow::bail!(
+                    "[models.{name}]: an agy model takes no `base_url` or `provider`; agy reaches its own models"
+                ),
+                "agy" => {}
                 other => anyhow::bail!(
-                    "[models.{name}]: unknown backend {other:?}; use \"claude\" or \"pi\""
+                    "[models.{name}]: unknown backend {other:?}; use \"claude\", \"pi\" or \"agy\""
                 ),
             }
         }

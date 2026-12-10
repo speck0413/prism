@@ -744,7 +744,11 @@ impl App {
                     true,
                 );
             }
-            Event::RateLimit { .. } | Event::Status { .. } => {}
+            // A holder says what it does about these in its own notes and questions.
+            Event::RateLimit { .. }
+            | Event::Status { .. }
+            | Event::Unavailable { .. }
+            | Event::Fallback { .. } => {}
             Event::Compacted {
                 pre_tokens,
                 post_tokens,
