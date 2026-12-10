@@ -84,6 +84,11 @@ pub struct CallSpec {
     pub agents: Vec<Agent>,
     /// Continue this session.
     pub resume: Option<String>,
+    /// With `resume`: continue it only up to this message (the backend's id of an assistant
+    /// message, [`crate::stream::Event::MessageId`]); what came after is left out.
+    pub resume_at: Option<String>,
+    /// With `resume`: continue under a new session id, leaving the resumed one as it was.
+    pub fork_session: bool,
     /// The id a new session is created with, so everything the agent does under it (context
     /// loads, MCP requests) names its session from the first turn. Set by the backend.
     pub session_id: Option<String>,

@@ -90,7 +90,12 @@ fn process_env(spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> 
         &["TMPDIR"]
     };
     env.extend(names.iter().map(|n| (n.to_string(), tmp.clone())));
-    if let Some(id) = spec.resume.as_ref().or(spec.session_id.as_ref()) {
+    let id = if spec.fork_session {
+        spec.session_id.as_ref()
+    } else {
+        spec.resume.as_ref().or(spec.session_id.as_ref())
+    };
+    if let Some(id) = id {
         env.push((crate::context::SESSION_ENV.to_string(), id.clone()));
     }
     // A task's call tells `prism ctx load` which task it serves and what the task lists, so a
@@ -492,7 +497,7 @@ impl Backend for ClaudeCli {
 /// id already). Claude creates the session under that id, so it is known from the first turn.
 pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
     let mut spec = spec.clone();
-    if spec.resume.is_none() {
+    if spec.resume.is_none() || spec.fork_session {
         spec.session_id = Some(crate::context::new_session_id());
     }
     spec
@@ -578,6 +583,19 @@ fn argv_with(
     }
     if let Some(id) = &spec.resume {
         a.extend([s("--resume"), s(id)]);
+        // Verified (claude 2.1.341, print mode and live stream-json input): `--resume-session-at`
+        // (not in --help; the SDK's resumeSessionAt) keeps the session up to that assistant
+        // message, and `--fork-session` with `--session-id` continues under the id given,
+        // leaving the resumed session as it was.
+        if let Some(at) = &spec.resume_at {
+            a.extend([s("--resume-session-at"), s(at)]);
+        }
+        if spec.fork_session {
+            a.push(s("--fork-session"));
+            if let Some(new) = &spec.session_id {
+                a.extend([s("--session-id"), s(new)]);
+            }
+        }
     } else if let Some(id) = &spec.session_id {
         a.extend([s("--session-id"), s(id)]);
     }
@@ -682,6 +700,8 @@ mod tests {
             enabled_mcp: vec![],
             agents: vec![],
             resume: None,
+            resume_at: None,
+            fork_session: false,
             session_id: None,
             meta: Meta::default(),
             ext: crate::ext::Extensions::none(),

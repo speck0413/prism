@@ -216,6 +216,41 @@ fn expected_trigger(n: u64, points: &[Point]) -> u64 {
     (u128::from(n) * u128::from(trig) / u128::from(set.max(1))) as u64
 }
 
+/// Where a chat's conversation shortens itself, as a share of the model's whole window (owner,
+/// 2026-12-10: compaction at 70%, the handoff suggested at 60%).
+pub const CHAT_COMPACT_PERCENT: u64 = 70;
+/// The share of the window at which a handoff is suggested.
+pub const CHAT_HANDOFF_PERCENT: u64 = 60;
+/// Below this many tokens a chat's 70% point is left to the backend's own window (a model with a
+/// tiny window would compact on every message).
+pub const CHAT_MIN_TRIGGER: u64 = 20_000;
+
+/// The window setting expected to fire at `trigger` tokens: the inverse of
+/// [`expected_trigger`] (the best observed ratio, else the probe's 40000/65000).
+pub fn setting_for_trigger(trigger: u64, points: &[Point]) -> u64 {
+    let (set, trig) = points
+        .iter()
+        .min_by_key(|p| p.observed_pre_tokens)
+        .map_or((PROBE_SETTING, PROBE_TRIGGER), |p| {
+            (p.setting, p.observed_pre_tokens)
+        });
+    (u128::from(trigger) * u128::from(set) / u128::from(trig.max(1))) as u64
+}
+
+/// The compaction a chat asks of a backend that can set it, for a model whose whole window is
+/// `window` tokens: an explicit setting stays as it is; otherwise the window that fires at 70%
+/// (none for a model too small for that to make sense).
+pub fn for_chat(current: Compaction, window: u64, points: &[Point]) -> Compaction {
+    if current != Compaction::Default {
+        return current;
+    }
+    let trigger = window * CHAT_COMPACT_PERCENT / 100;
+    if trigger < CHAT_MIN_TRIGGER {
+        return Compaction::Default;
+    }
+    Compaction::Window(setting_for_trigger(trigger, points))
+}
+
 /// Resolve the setting for `model` (a resolved id). Precedence: the task's or agent's own
 /// setting (`inputs.over`), then `[compaction.<family-or-id>]`, then `[compaction] default`.
 pub fn effective(cfg: &CompactionConfig, model: &str, inputs: &Inputs) -> Effective {
@@ -333,6 +368,27 @@ mod tests {
         );
         assert_eq!(e.compaction, Compaction::Default);
         assert!(e.source.starts_with("task 0001 frontmatter: off"));
+    }
+
+    #[test]
+    fn a_chat_compacts_at_seventy_percent_unless_set_or_too_small() {
+        // The probe: a setting of 40000 fires at 65000, so 140000 (70% of 200k) needs 86153.
+        assert_eq!(
+            for_chat(Compaction::Default, 200_000, &[]),
+            Compaction::Window(86_153)
+        );
+        assert_eq!(
+            expected_trigger(setting_for_trigger(140_000, &[]), &[]),
+            139_998
+        );
+        assert_eq!(
+            for_chat(Compaction::Window(90_000), 200_000, &[]),
+            Compaction::Window(90_000)
+        );
+        assert_eq!(
+            for_chat(Compaction::Default, 4_000, &[]),
+            Compaction::Default
+        );
     }
 
     #[test]

@@ -211,6 +211,8 @@ pub enum Msg {
     Routed(u64, Option<prism_core::autoroute::Decision>),
     /// The planner answered a Plan-mode message.
     Planned(Result<prism_core::plan::ChatReply, String>),
+    /// The chat's model wrote a handoff note (`here` or `new`).
+    HandoffNote(String, Result<String, String>),
 }
 
 pub(super) struct Flash {
@@ -450,6 +452,7 @@ impl App {
             Msg::RunLine(l) => self.on_run_line(l),
             Msg::Routed(gen, d) => self.chat_routed(gen, d),
             Msg::Planned(r) => self.chat_planned(r),
+            Msg::HandoffNote(action, r) => self.act_note_ready(action, r),
         }
     }
 

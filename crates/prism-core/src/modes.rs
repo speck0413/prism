@@ -412,6 +412,13 @@ impl Setup {
             },
         );
         req.spec.agents.clear();
+        // A chat shortens itself at 70% of its model's window (where the backend can be told).
+        if crate::backend::kind_of(&self.config, &req.spec.backend) == "claude-cli" {
+            let window =
+                crate::settings::model_window(&self.config, model.unwrap_or(&self.config.model));
+            let points = crate::compaction::points(&req.spec.model);
+            req.spec.compaction = crate::compaction::for_chat(req.spec.compaction, window, &points);
+        }
         if let Some(a) = &run_role {
             req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
         }

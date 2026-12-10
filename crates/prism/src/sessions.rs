@@ -534,6 +534,9 @@ struct Live {
     ctx_tokens: u64,
     /// The backend that runs `sid`: a session resumes only on its own backend.
     backend: String,
+    /// Where the next session starts: a fork of an earlier session at one of its messages
+    /// (Branch from here, Edit and Resend), taken by the next start.
+    start_from: Option<prism_core::topics::ForkFrom>,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -547,6 +550,10 @@ enum Work {
     Mode(String),
     /// "Undo this turn": the Code turn of checkpoint `id`.
     Undo(String),
+    /// The handoff note `id` for `action` (`here`, `new`) was written, or why not.
+    NoteReady(String, String, Result<String, String>),
+    /// The person's answer to the handoff note `id`: `use` (with the note as edited) or `cancel`.
+    Handoff(String, String, String),
 }
 
 /// A holder that does what a chat on this machine does with each message: a question or a web
@@ -580,6 +587,14 @@ impl Routed {
             mode_key: String::new(),
             code_turn: None,
             gates_asked: None,
+            cid: None,
+            replay: std::collections::VecDeque::new(),
+            replay_asked: None,
+            rewind_asked: None,
+            handoff_asked: None,
+            note: None,
+            compacting: false,
+            pointer: false,
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat);
@@ -598,6 +613,8 @@ impl Routed {
                     Work::Choose(id, key) => w.choose(&id, &key),
                     Work::Mode(word) => w.set_mode(&word, true),
                     Work::Undo(id) => w.undo(Some(&id)),
+                    Work::NoteReady(id, action, r) => w.note_ready(id, action, r),
+                    Work::Handoff(id, key, note) => w.handoff_answer(&id, &key, &note),
                 }
             }
         });
@@ -637,6 +654,15 @@ impl Driver for Routed {
             }
             c if c.starts_with("undo ") => {
                 let _ = self.work.send(Work::Undo(c[5..].trim().to_string()));
+            }
+            c if c.starts_with("handoff ") => {
+                // `handoff {"id": .., "key": "use" | "cancel", "note": ..}`.
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c[8..]) {
+                    let word = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                    let _ = self
+                        .work
+                        .send(Work::Handoff(word("id"), word("key"), word("note")));
+                }
             }
             c if c.starts_with("choose ") => {
                 // `choose <id> <key>`: the answer to a question the holder asked (`Event::Ask`).
@@ -686,6 +712,8 @@ struct Chat {
     turn_tools: Vec<(String, String)>,
     turn_tokens: Option<u64>,
     turn_asked: u64,
+    /// The backend's id of the turn's last assistant message so far.
+    turn_msg: String,
     /// What the settings were when the chat opened, for `/reload`.
     reloadable: Option<prism_core::reload::Reloadable>,
 }
@@ -708,6 +736,24 @@ struct Worker {
     code_turn: Option<prism_core::checkpoint::CodeTurn>,
     /// The question about changed gate files, while it waits: its id and the files as they were.
     gates_asked: Option<(String, prism_core::checkpoint::GateCopy)>,
+    /// The sender's id of the message being handled.
+    cid: Option<String>,
+    /// The person's later messages an Edit or Resend sends again, oldest first.
+    replay: std::collections::VecDeque<String>,
+    /// The question "go on with the replay?", while it waits.
+    replay_asked: Option<String>,
+    /// The question about the later messages of an Edit or Resend: its id, the message's
+    /// number and the text to run.
+    rewind_asked: Option<(String, usize, String)>,
+    /// The question "compact or hand off?", while it waits.
+    handoff_asked: Option<String>,
+    /// The handoff note being written or waiting for the person: id, action and the note.
+    note: Option<(String, String, String)>,
+    /// A `/compact` runs: its end is no turn of the topic.
+    compacting: bool,
+    /// The next message carries a line that says where what was said before it is (a session
+    /// that starts fresh after an Edit or Resend).
+    pointer: bool,
 }
 
 /// A message Auto wants another model for, waiting for the person's answer.
@@ -761,9 +807,14 @@ impl Worker {
             touch(&self.cx.state, |s| s.chat = id);
             persist(&self.cx.paths, &self.cx.state);
             let backend = t.index.current().backend.clone();
+            let fork = t.index.current().fork_from.clone();
             {
                 let mut l = self.live.lock().unwrap();
                 l.succeeded = !session.is_empty();
+                // A branch (or a topic an Edit cut) starts by forking the session it came from.
+                if session.is_empty() {
+                    l.start_from = fork;
+                }
                 l.sid = session;
                 l.backend = backend;
             }
@@ -826,6 +877,8 @@ impl Worker {
     /// The current topic's conversation so far, as the events a viewer shows.
     fn replay(&self, t: &prism_core::topics::Topics) {
         use prism_core::topic_edit::Block;
+        let topic = t.index.current.clone();
+        let mut n = 0;
         for b in t.blocks() {
             match b {
                 Block::Turn { user, answer, meta } => {
@@ -838,6 +891,12 @@ impl Worker {
                             files,
                         });
                     }
+                    self.cx.emit(&Event::Turn {
+                        cid: None,
+                        topic: topic.clone(),
+                        n,
+                    });
+                    n += 1;
                     // What the turn did, as its one-line row (with Undo while it can be undone).
                     if let Some(m) = prism_core::topic_edit::TurnMeta::parse(&meta) {
                         let chat = t.index.chat.clone();
@@ -897,7 +956,8 @@ impl Worker {
             .is_some_and(|c| c.is_busy())
     }
 
-    fn handle(&mut self, text: &str, _cid: Option<String>, opts: SendOpts) {
+    fn handle(&mut self, text: &str, cid: Option<String>, opts: SendOpts) {
+        self.cid = cid;
         // A new message while a question waits: the held message goes on as it is.
         if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
             self.choose(&id, "keep");
@@ -982,6 +1042,20 @@ impl Worker {
         }
         if let Some(turn) = modes::undo_command(&line) {
             return self.undo(turn);
+        }
+        let last = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.topics.as_ref())
+            .and_then(|t| t.last_turn());
+        if let Some(action) = prism_core::chatops::parse(&line, last) {
+            return match action {
+                Ok(a) => self.action(a),
+                Err(key) => {
+                    let n = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    self.say(key, &[("n", &n)])
+                }
+            };
         }
         if let Some(q) = modes::web_question(&line) {
             if q.is_empty() {
@@ -1100,6 +1174,7 @@ impl Worker {
             }
         }
         if let Some(text) = reply.send {
+            self.placed(self.cid.clone());
             self.message(&text, false);
         }
         if let Some(again) = reply.again {
@@ -1199,6 +1274,12 @@ impl Worker {
     /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
     /// turn runs joins it, on the profile it has). What waits to ride along goes in front.
     fn message(&mut self, text: &str, web: bool) {
+        self.message_as(text, web, true)
+    }
+
+    /// [`Self::message`]; `route` false runs it on the chosen model without Auto's question (an
+    /// Edit, a Resend or a replayed message: choosing it was the consent).
+    fn message_as(&mut self, text: &str, web: bool, route: bool) {
         // Changed gate files not answered for: put back before anything else runs.
         if let Some((id, copy)) = self.gates_asked.take() {
             let _ = copy.restore(&self.ws);
@@ -1214,6 +1295,10 @@ impl Worker {
         let mut prompt = text.to_string();
         let busy = self.busy();
         if let Some(c) = self.chat.as_mut() {
+            // A handoff note rides with the first message of the fresh session.
+            if let Some(seed) = c.topics.as_mut().and_then(|t| t.take_seed()) {
+                c.forced.push(seed);
+            }
             if !c.forced.is_empty() {
                 let mut parts = std::mem::take(&mut c.forced);
                 parts.push(prompt);
@@ -1235,7 +1320,7 @@ impl Worker {
         } else {
             self.mode.mode.kind()
         };
-        if !busy && self.auto_route(text, &prompt, kind) {
+        if route && !busy && self.auto_route(text, &prompt, kind) {
             return;
         }
         self.turn(&prompt, kind);
@@ -1300,6 +1385,7 @@ impl Worker {
                             on: true,
                         },
                     ],
+                    option: None,
                 });
                 self.pending = Some(Pending {
                     id,
@@ -1331,6 +1417,43 @@ impl Worker {
                 key: if keep { "keep" } else { "restore" }.into(),
             });
             return self.say(if keep { "gates_kept" } else { "gates_put_back" }, &[]);
+        }
+        if self.rewind_asked.as_ref().is_some_and(|(r, _, _)| r == id) {
+            let Some((id, n, text)) = self.rewind_asked.take() else {
+                return;
+            };
+            self.cx.emit(&Event::Answered {
+                id,
+                key: key.to_string(),
+            });
+            return match prism_core::chatops::Later::from_key(key) {
+                Some(later) => self.rewind_run(n, &text, later),
+                None => self.say("rewind_cancelled", &[]),
+            };
+        }
+        if self.replay_asked.as_deref() == Some(id) {
+            self.replay_asked = None;
+            self.cx.emit(&Event::Answered {
+                id: id.to_string(),
+                key: key.to_string(),
+            });
+            if key == "go" {
+                return self.replay_next();
+            }
+            return self.stop_replay();
+        }
+        if self.handoff_asked.as_deref() == Some(id) {
+            self.handoff_asked = None;
+            self.cx.emit(&Event::Answered {
+                id: id.to_string(),
+                key: key.to_string(),
+            });
+            return match key {
+                "compact" => self.compact(),
+                "here" => self.start_note("here"),
+                "new" => self.start_note("new"),
+                _ => {}
+            };
         }
         if self.pending.as_ref().is_none_or(|p| p.id != id) {
             return;
@@ -1410,6 +1533,7 @@ impl Worker {
                         on: false,
                     },
                 ],
+                option: None,
             });
             self.gates_asked = Some((id, end.gates));
         }
@@ -1499,9 +1623,26 @@ impl Worker {
             Event::Usage(u) => {
                 c.turn_tokens = Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
             }
+            Event::MessageId { id } => c.turn_msg = id,
+            Event::Compacted { .. } => {
+                // Compacted: the handoff may be suggested again when the context climbs back.
+                if let Some(t) = c.topics.as_mut() {
+                    t.set_handoff_offered(false);
+                }
+            }
+            Event::Error { .. } if !self.replay.is_empty() => self.pause_replay(),
+            Event::Done(_) if self.compacting => {
+                // The end of `/compact` is no turn of the topic.
+                self.compacting = false;
+                c.turn_text.clear();
+                c.turn_tools.clear();
+                c.turn_msg.clear();
+                c.turn_tokens = None;
+            }
             Event::Done(d) => {
                 let checkpoint = self.end_code_turn();
                 let Some(c) = self.chat.as_mut() else { return };
+                let msg = std::mem::take(&mut c.turn_msg);
                 let text = std::mem::take(&mut c.turn_text);
                 let files = std::mem::take(&mut c.turn_files);
                 let changed = std::mem::take(&mut c.turn_changed);
@@ -1521,14 +1662,570 @@ impl Worker {
                         output_tokens: d.usage.output_tokens,
                         tools,
                         checkpoint,
+                        session: d.session_id.clone(),
+                        backend: self.live.lock().unwrap().backend.clone(),
+                        msg,
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
-                    let backend = self.live.lock().unwrap().backend.clone();
-                    t.record_turn(&d.session_id, &backend, &changed);
+                    t.record_turn(&d.session_id, &meta.backend, &changed);
                     self.topics_event();
+                }
+                if !self.replay.is_empty() {
+                    if d.is_error || self.gates_asked.is_some() {
+                        self.pause_replay();
+                    } else {
+                        self.replay_next();
+                    }
+                } else {
+                    self.suggest_handoff();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The current topic's file, as the agent is told it (absolute: Claude's Read wants that).
+    fn topic_path(&self) -> Option<String> {
+        let t = self.chat.as_ref()?.topics.as_ref()?;
+        let rel = prism_core::topics::topic_file_rel(&t.index.chat, &t.index.current);
+        Some(self.ws.root.join(rel).display().to_string())
+    }
+
+    /// The message just recorded is the current topic's last turn: say so, for the actions menu.
+    fn placed(&self, cid: Option<String>) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        if let Some(n) = t.last_turn() {
+            self.cx.emit(&Event::Turn {
+                cid,
+                topic: t.index.current.clone(),
+                n,
+            });
+        }
+    }
+
+    /// Ask the person: a card with `choices` (`(key, messages.md key)`, the first is the
+    /// default) and maybe a box to tick. Its id.
+    fn ask_card(
+        &mut self,
+        kind: &str,
+        text: String,
+        choices: &[(&str, String)],
+        option: Option<prism_core::stream::TopicChoice>,
+    ) -> String {
+        self.asked += 1;
+        let id = format!("{kind}-{}", self.asked);
+        self.cx.emit(&Event::Ask {
+            id: id.clone(),
+            text,
+            choices: choices
+                .iter()
+                .enumerate()
+                .map(|(i, (key, label))| prism_core::stream::TopicChoice {
+                    key: key.to_string(),
+                    label: label.clone(),
+                    on: i == 0,
+                })
+                .collect(),
+            option,
+        });
+        self.cx.set_status(Status::Idle);
+        id
+    }
+
+    fn words(&self, key: &str, vars: &[(&str, &str)]) -> String {
+        prism_core::templates::message(Some(&self.ws), key, vars)
+    }
+
+    /// The model the chat's next message runs on, as a setting (`auto`'s current pick for Auto).
+    fn chat_model(&self) -> String {
+        let l = self.live.lock().unwrap();
+        if let Some(m) = l.model_override.clone().or_else(|| l.auto_model.clone()) {
+            return m;
+        }
+        drop(l);
+        prism_core::config::Config::load(&self.ws)
+            .map(|c| {
+                if c.model == "auto" {
+                    c.route.small.clone()
+                } else {
+                    c.model.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the chat's model runs on pi (no session to continue, nothing to compact).
+    fn chat_on_pi(&self) -> bool {
+        let m = self.chat_model();
+        prism_core::config::Config::load(&self.ws)
+            .ok()
+            .and_then(|c| c.model_entry(&m).map(|e| e.is_pi()))
+            .unwrap_or(false)
+    }
+
+    /// One of the actions of the messages menu (and its slash command).
+    fn action(&mut self, a: prism_core::chatops::Action) {
+        use prism_core::chatops::Action;
+        if self.chat.as_ref().and_then(|c| c.topics.as_ref()).is_none() {
+            return self.say("actions_no_topics", &[]);
+        }
+        if self.busy() || self.note.is_some() || !self.replay.is_empty() {
+            return self.say("rewind_wait", &[]);
+        }
+        match a {
+            Action::Edit { n, text, later } => self.rewind(n, Some(text), later),
+            Action::Resend { n, later } => self.rewind(n, None, later),
+            Action::Branch { n } => self.branch(n),
+            Action::Handoff => {
+                let model = prism_core::words::model_name(&self.chat_model());
+                let text = self.words("handoff_ask", &[("model", &model)]);
+                self.handoff_card(text);
+            }
+            Action::Compact => self.compact(),
+            Action::SummarizeFork => self.start_note("new"),
+            Action::SummarizeClear => self.start_note("here"),
+        }
+    }
+
+    /// Edit (`text`) or Resend message `n`: with later messages of the person's after it, they
+    /// choose (unless `later` says) what happens to them first.
+    fn rewind(
+        &mut self,
+        n: usize,
+        text: Option<String>,
+        later: Option<prism_core::chatops::Later>,
+    ) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let (chat, topic) = (t.index.chat.clone(), t.index.current.clone());
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        let ed = prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics);
+        let last = t.last_turn().unwrap_or(n);
+        let Some(plan) = prism_core::chatops::rewind_plan(
+            &self.ws,
+            &ed,
+            &chat,
+            &topic,
+            n,
+            last,
+            text.as_deref(),
+        ) else {
+            return self.say("rewind_no_message", &[("n", &(n + 1).to_string())]);
+        };
+        let prism_core::chatops::Rewind {
+            text,
+            mine_after,
+            undoable,
+        } = plan;
+        if let Some(later) = later {
+            return self.rewind_run(n, &text, later);
+        }
+        if mine_after == 0 {
+            return self.rewind_run(
+                n,
+                &text,
+                prism_core::chatops::Later {
+                    replay: false,
+                    undo: false,
+                },
+            );
+        }
+        let (what, them) = prism_core::chatops::messages_word(mine_after);
+        let text_q = self.words(
+            "rewind_ask",
+            &[
+                ("count", &mine_after.to_string()),
+                ("what", what),
+                ("them", them),
+            ],
+        );
+        let option = (undoable > 0).then(|| prism_core::stream::TopicChoice {
+            key: "undo".into(),
+            label: self.words(
+                "rewind_undo",
+                &[
+                    ("n", &undoable.to_string()),
+                    ("turns", if undoable == 1 { "turn" } else { "turns" }),
+                ],
+            ),
+            on: true,
+        });
+        let choices = [
+            ("delete", self.words("rewind_delete", &[])),
+            ("replay", self.words("rewind_replay", &[])),
+            ("cancel", self.words("rewind_cancel", &[])),
+        ];
+        let id = self.ask_card("rewind", text_q, &choices, option);
+        self.rewind_asked = Some((id, n, text));
+    }
+
+    /// Cut message `n` and everything after it from the topic, then run `text` in its place on
+    /// the chosen model; the later messages of the person are sent again after it when `later`
+    /// says so.
+    fn rewind_run(&mut self, n: usize, text: &str, later: prism_core::chatops::Later) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let (chat, topic) = (t.index.chat.clone(), t.index.current.clone());
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        let cut = match prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics)
+            .rewind(&chat, &topic, n)
+        {
+            Ok(c) => c,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        self.cx.emit(&Event::Rewound {
+            topic: topic.clone(),
+            n,
+        });
+        if later.undo {
+            for (words, undone) in
+                prism_core::chatops::undo_cut(&self.ws, &self.mode_key, &chat, &cut)
+            {
+                if let Some((id, files)) = undone {
+                    self.cx.emit(&Event::Undone { id, files });
+                }
+                self.note(words);
+            }
+        }
+        self.replay = if later.replay {
+            prism_core::chatops::replay_list(&cut)
+        } else {
+            Default::default()
+        };
+        if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+            t.reload();
+            t.forget_told();
+        }
+        // The next session continues the old one up to the turn before (or starts fresh, told
+        // where the earlier messages are).
+        self.switch(None);
+        self.live.lock().unwrap().start_from = cut.from.clone();
+        self.pointer = cut.had_history && cut.from.is_none();
+        self.topics_event();
+        self.rerun(text);
+    }
+
+    /// Run one of the person's messages again in the current topic, shown as theirs.
+    fn rerun(&mut self, text: &str) {
+        let (files, shown) = modes::split_attachments(Some(&self.ws), text);
+        self.cx.emit(&Event::User {
+            text: shown,
+            cid: None,
+            files,
+        });
+        self.cx.set_status(Status::Working);
+        let sent = self
+            .chat
+            .as_mut()
+            .and_then(|c| c.topics.as_mut())
+            .map(|t| t.message_here(text))
+            .unwrap_or_else(|| text.to_string());
+        self.placed(None);
+        self.message_as(&sent, false, false);
+        self.topics_event();
+        self.idle_if_quiet();
+    }
+
+    /// Send the next replayed message.
+    fn replay_next(&mut self) {
+        if let Some(text) = self.replay.pop_front() {
+            self.rerun(&text);
+        }
+    }
+
+    /// A question, an approval or an error stops the replay until the person says go on.
+    fn pause_replay(&mut self) {
+        if self.replay_asked.is_some() || self.replay.is_empty() {
+            return;
+        }
+        let n = self.replay.len();
+        let (what, _) = prism_core::chatops::messages_word(n);
+        let text = self.words(
+            "replay_paused",
+            &[("count", &n.to_string()), ("what", what)],
+        );
+        let choices = [
+            ("go", self.words("replay_go", &[])),
+            ("stop", self.words("replay_stop", &[])),
+        ];
+        let id = self.ask_card("replay", text, &choices, None);
+        self.replay_asked = Some(id);
+    }
+
+    fn stop_replay(&mut self) {
+        let n = std::mem::take(&mut self.replay).len();
+        if n > 0 {
+            let (what, _) = prism_core::chatops::messages_word(n);
+            self.say(
+                "replay_stopped",
+                &[("count", &n.to_string()), ("what", what)],
+            );
+        }
+    }
+
+    /// Branch from message `n`: a new chat with the conversation up to it.
+    fn branch(&mut self, n: usize) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let (chat, topic) = (t.index.chat.clone(), t.index.current.clone());
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        match prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics)
+            .branch_chat(&chat, &topic, n)
+        {
+            Ok(done) => {
+                let name = prism_core::topics::Index::load(&self.ws, &done.chat)
+                    .map(|i| i.name())
+                    .unwrap_or_default();
+                self.say("branched", &[("name", &name)]);
+                self.cx.emit(&Event::Branched {
+                    chat: done.chat,
+                    name,
+                });
+            }
+            Err(_) => self.say("rewind_no_message", &[("n", &(n + 1).to_string())]),
+        }
+    }
+
+    /// The card that offers Compact (where the model can), Hand off here, Hand off to a new
+    /// chat and Not now.
+    fn handoff_card(&mut self, text: String) {
+        let mut choices = Vec::new();
+        if !self.chat_on_pi() {
+            choices.push(("compact", self.words("handoff_compact", &[])));
+        }
+        choices.push(("here", self.words("handoff_here", &[])));
+        choices.push(("new", self.words("handoff_new", &[])));
+        choices.push(("later", self.words("handoff_later", &[])));
+        let id = self.ask_card("handoff", text, &choices, None);
+        self.handoff_asked = Some(id);
+    }
+
+    /// After a turn: past 60% of the model's window, the handoff is suggested once (again only
+    /// after the conversation was compacted).
+    fn suggest_handoff(&mut self) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let cur = t.index.current();
+        let (tokens, mut offered) = (cur.tokens, cur.handoff_offered);
+        // Once per stretch: not while another question waits.
+        offered |=
+            self.handoff_asked.is_some() || self.pending.is_some() || self.gates_asked.is_some();
+        let model = self.chat_model();
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        let window = prism_core::settings::model_window(&cfg, &model);
+        self.cx.emit(&Event::Window { tokens: window });
+        let Some(pct) = prism_core::chatops::handoff_due(tokens, window, offered) else {
+            return;
+        };
+        if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+            t.set_handoff_offered(true);
+        }
+        let text = self.words(
+            "handoff_suggest",
+            &[
+                ("pct", &pct.to_string()),
+                ("model", &prism_core::words::model_name(&model)),
+                ("window", &prism_core::chatops::window_words(window)),
+            ],
+        );
+        self.handoff_card(text);
+    }
+
+    /// Compact: the backend shortens the conversation in place (Claude's `/compact`).
+    fn compact(&mut self) {
+        if self.busy() {
+            return self.say("compact_wait", &[]);
+        }
+        let model = prism_core::words::model_name(&self.chat_model());
+        if self.chat_on_pi() {
+            return self.say("compact_none", &[("model", &model)]);
+        }
+        let has = {
+            let l = self.live.lock().unwrap();
+            l.control.is_some() || (l.succeeded && !l.sid.is_empty())
+        };
+        if !has {
+            return self.say("compact_none", &[("model", &model)]);
+        }
+        let setup = match Setup::load(&self.ws) {
+            Ok(s) => s,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        let kind = self.mode.mode.kind();
+        match self.ensure(&setup, kind) {
+            Ok((control, _)) => {
+                self.compacting = true;
+                self.cx.set_status(Status::Working);
+                self.cx.emit(&Event::Routed {
+                    route: "compact".into(),
+                });
+                if let Err(e) = control.send("/compact") {
+                    self.compacting = false;
+                    self.say_error(&format!("{e:#}"));
+                }
+            }
+            Err(e) => self.say_error(&format!("{e:#}")),
+        }
+    }
+
+    /// Ask the chat's own model for a handoff note (`action`: `here` or `new`), on its own
+    /// thread; the note comes back as [`Work::NoteReady`].
+    fn start_note(&mut self, action: &str) {
+        if self.busy() || self.note.is_some() {
+            return self.say("rewind_wait", &[]);
+        }
+        let Some(path) = self.topic_path() else {
+            return;
+        };
+        let setup = match Setup::load(&self.ws) {
+            Ok(s) => s,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        let (override_, enabled, sid, succeeded, backend_now) = {
+            let l = self.live.lock().unwrap();
+            (
+                l.model_override.clone().or_else(|| l.auto_model.clone()),
+                l.enabled.clone(),
+                l.sid.clone(),
+                l.succeeded,
+                l.backend.clone(),
+            )
+        };
+        let kind = self.mode.mode.kind();
+        let spec = match setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled) {
+            Ok((_, req)) => req.spec,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        // The session carries the conversation when it runs on the same backend; else the
+        // model reads the topic's file.
+        let carries =
+            succeeded && !sid.is_empty() && backend_now == spec.backend && !self.chat_on_pi();
+        let spec = prism_core::chatops::note_spec(spec, carries.then_some(sid.as_str()));
+        let prompt =
+            prism_core::chatops::note_prompt(&self.ws, (!carries).then_some(path.as_str()));
+        let backend = match setup.backend(Some(&spec.backend)) {
+            Ok(b) => b,
+            Err(e) => return self.say_error(&format!("{e:#}")),
+        };
+        self.asked += 1;
+        let id = format!("note-{}", self.asked);
+        let model = prism_core::words::model_name(&self.chat_model());
+        self.say("handoff_writing", &[("model", &model)]);
+        self.note = Some((id.clone(), action.to_string(), String::new()));
+        self.cx.set_status(Status::Working);
+        self.cx.emit(&Event::Status {
+            status: Some("writing".into()),
+        });
+        let work = self.work.clone();
+        let action = action.to_string();
+        std::thread::spawn(move || {
+            let r = prism_core::chatops::write_note(&backend, spec, prompt)
+                .map_err(|e| format!("{e:#}"));
+            let _ = work.send(Work::NoteReady(id, action, r));
+        });
+    }
+
+    /// The note is written: shown for the person to check (unattended, nobody looking: used as
+    /// written).
+    fn note_ready(&mut self, id: String, action: String, r: Result<String, String>) {
+        self.cx.emit(&Event::Status { status: None });
+        self.cx.set_status(Status::Idle);
+        match r {
+            Ok(note) => {
+                if self.cx.paths.count_viewers() == 0 {
+                    self.note = Some((id.clone(), action, note.clone()));
+                    return self.handoff_answer(&id, "use", &note);
+                }
+                let model = prism_core::words::model_name(&self.chat_model());
+                self.cx.emit(&Event::Handoff {
+                    id: id.clone(),
+                    action: action.clone(),
+                    note: note.clone(),
+                    model,
+                });
+                self.note = Some((id, action, note));
+            }
+            Err(why) => {
+                self.note = None;
+                self.say("handoff_failed", &[("why", &why)]);
+            }
+        }
+    }
+
+    /// "Use this" (with the note as the person left it) or "Cancel" on the handoff note.
+    fn handoff_answer(&mut self, id: &str, key: &str, note: &str) {
+        if self.note.as_ref().is_none_or(|(n, _, _)| n != id) {
+            return;
+        }
+        let Some((id, action, written)) = self.note.take() else {
+            return;
+        };
+        self.cx.emit(&Event::HandoffDone {
+            id,
+            key: key.to_string(),
+        });
+        let note = if note.trim().is_empty() {
+            written
+        } else {
+            note.trim().to_string()
+        };
+        if key != "use" {
+            return self.say("handoff_cancelled", &[]);
+        }
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let (chat, topic) = (t.index.chat.clone(), t.index.current.clone());
+        let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
+            return;
+        };
+        let ed = prism_core::topic_edit::Editor::new(&self.ws, &cfg.topics);
+        if action == "here" {
+            if let Err(e) = ed.hand_off_here(&chat, &topic, &note) {
+                return self.say_error(&format!("{e:#}"));
+            }
+            if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+                t.reload();
+                t.forget_told();
+            }
+            self.switch(None);
+            self.live.lock().unwrap().start_from = None;
+            self.note(self.words(
+                "handoff_note_here",
+                &[("note", &note), ("note_break", "\n\n")],
+            ));
+            // A fresh session: nothing carried yet.
+            self.cx
+                .emit(&Event::Usage(prism_core::stream::Usage::default()));
+            self.topics_event();
+        } else {
+            match ed.hand_off_new(&chat, &topic, &note) {
+                Ok(done) => {
+                    let name = prism_core::topics::Index::load(&self.ws, &done.chat)
+                        .map(|i| i.name())
+                        .unwrap_or_default();
+                    self.say("handoff_new_done", &[("name", &name)]);
+                    self.cx.emit(&Event::Branched {
+                        chat: done.chat,
+                        name,
+                    });
+                }
+                Err(e) => self.say_error(&format!("{e:#}")),
+            }
         }
     }
 
@@ -1564,6 +2261,21 @@ impl Worker {
             Err(e) => return self.say_error(&format!("{e:#}")),
         };
         let mut text = text.to_string();
+        let pointer = std::mem::take(&mut self.pointer);
+        if pointer && crossed.is_none() {
+            // A session that starts fresh after an Edit or Resend: what was said before is in
+            // the topic's file.
+            if let Some(path) = self.topic_path() {
+                text = format!(
+                    "{}\n{text}",
+                    prism_core::templates::message(
+                        Some(&self.ws),
+                        "rewind_context",
+                        &[("path", &path)]
+                    )
+                );
+            }
+        }
         if let Some((from, to)) = crossed {
             let msg = |key: &str, vars: &[(&str, &str)]| {
                 prism_core::templates::message(Some(&self.ws), key, vars)
@@ -1639,13 +2351,23 @@ impl Worker {
         )?;
         // Another backend (Claude Code to pi, or back) cannot resume this session: a new one
         // starts there, and the message points it to the topic's file.
-        let crossed =
+        let mut crossed =
             req.spec.resume.is_some() && !l.backend.is_empty() && l.backend != req.spec.backend;
+        // A fork of an earlier session (a branch, an Edit or a Resend): only its own backend
+        // can continue it; another starts fresh, pointed at the topic's file.
+        if let Some(f) = l.start_from.take() {
+            let backend = req.spec.backend.clone();
+            if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
+                req.spec.resume = None;
+                l.backend = f.backend;
+                crossed = true;
+            }
+        }
         let from = l
             .profile
             .as_ref()
             .map(|p| p.model.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| prism_core::words::model_name(&l.backend));
         if crossed {
             req.spec.resume = None;
         }
@@ -1718,6 +2440,9 @@ impl Worker {
                             | Event::ToolUse { .. }
                             | Event::Usage(_)
                             | Event::Done(_)
+                            | Event::MessageId { .. }
+                            | Event::Compacted { .. }
+                            | Event::Error { .. }
                     )
                 {
                     let _ = work.send(Work::Seen(e.clone()));

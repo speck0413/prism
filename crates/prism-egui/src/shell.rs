@@ -543,12 +543,26 @@ impl App {
                 "Needs you",
                 "A run stopped and waits for your choice".to_string(),
             )
+        } else if busy && self.chat.compacting() {
+            (
+                t.running,
+                Icon::Running,
+                "Working",
+                "Shortening the conversation".to_string(),
+            )
         } else if busy {
             (
                 t.running,
                 Icon::Running,
                 "Working",
                 format!("{who} is answering your message"),
+            )
+        } else if self.chat.writing_note() {
+            (
+                t.running,
+                Icon::Running,
+                "Working",
+                format!("{who} is writing the handoff note"),
             )
         } else if run_busy {
             (

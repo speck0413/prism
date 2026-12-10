@@ -21,6 +21,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::collections::HashSet;
 
+mod msgactions;
+
 /// A clickable word in the chat: (line, column, width, command).
 type ClickWord = (usize, u16, u16, Cmd);
 
@@ -31,14 +33,17 @@ pub(super) struct ToolResult {
 }
 
 pub(super) enum Entry {
+    /// `turn`: the message's number in its topic (from 0), what its actions act on.
     User {
         text: String,
         queued: bool,
         at: String,
+        turn: Option<usize>,
     },
     Assistant {
         text: String,
         at: String,
+        turn: Option<usize>,
     },
     Tool {
         id: String,
@@ -136,6 +141,8 @@ pub(super) struct Chat {
     pub(super) topics: Option<Topics>,
     /// What the agent said and the files it touched in the turn that is running (for the topic file).
     turn_text: String,
+    /// The backend's id of the turn's last assistant message (Edit, Resend and Branch resume there).
+    turn_msg: String,
     turn_files: Vec<String>,
     /// The words to show for the next message (what the user typed, without the access line).
     shown: Option<String>,
@@ -166,6 +173,8 @@ pub(super) struct Chat {
     gates: Option<prism_core::checkpoint::GateCopy>,
     /// A Plan-mode message is with the planner.
     planning: bool,
+    /// The messages' actions (Edit, Resend, Branch, the handoff) and what they wait for.
+    pub(super) acts: msgactions::Acts,
 }
 
 /// A message held back while Auto decides its model.
@@ -213,6 +222,7 @@ impl Chat {
             held: Vec::new(),
             topics: None,
             turn_text: String::new(),
+            turn_msg: String::new(),
             turn_files: Vec::new(),
             shown: None,
             last_event: None,
@@ -230,6 +240,7 @@ impl Chat {
             code_turn: None,
             gates: None,
             planning: false,
+            acts: Default::default(),
         }
     }
 
@@ -413,15 +424,15 @@ impl App {
                 Some(m.name.clone())
             })
             .unwrap_or_default();
-        self.chat.limit = setup.backend(Some(&spec.backend)).ok().and_then(|b| {
-            let p = b.provider()?;
-            setup
-                .models
-                .catalogue()
-                .find(p, &spec.model)
-                .map(|m| m.context)
-                .filter(|c| *c > 0)
-        });
+        // The model's own window: its entry's `context_window`, else the catalogue's.
+        let setting = self
+            .chat
+            .model_override
+            .clone()
+            .or_else(|| self.chat.auto_model.clone())
+            .unwrap_or_else(|| setup.config.model.clone());
+        self.chat.limit =
+            Some(prism_core::settings::model_window(&setup.config, &setting)).filter(|w| *w > 0);
     }
 
     pub(super) fn chat_note(&mut self, text: String) {
@@ -473,6 +484,16 @@ impl App {
         )?;
         // The thinking comes in pieces; the answer's pieces are dropped (the whole one follows).
         req.spec.meta.partial_text = true;
+        // After an Edit, a Resend or on a branch: fork the session it came from (its own backend
+        // only; another starts fresh, told where the earlier messages are).
+        if let Some(f) = self.chat.acts.start_from.take() {
+            let backend = req.spec.backend.clone();
+            if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
+                req.spec.resume = None;
+                self.chat.acts.pointer = true;
+            }
+        }
+        self.chat.acts.backend = req.spec.backend.clone();
         if let Some(t) = &self.chat.topics {
             // The wall between chats: other chats' topic folders are hidden from the agent.
             for p in t.hide_paths() {
@@ -694,6 +715,7 @@ impl App {
             return;
         }
         self.chat.last_event = Some(std::time::Instant::now());
+        self.act_seen(&event);
         match event {
             // The TUI shows whole answers; the pieces are only asked for the thinking.
             Event::TextDelta { .. } => {}
@@ -712,6 +734,7 @@ impl App {
                 self.chat.items.push(Entry::Assistant {
                     text,
                     at: super::words::clock_now(),
+                    turn: self.chat.acts.cur_turn,
                 });
             }
             Event::ToolUse { id, name, input } => {
@@ -821,6 +844,13 @@ impl App {
             }
             // A host's holder asks before Auto changes the model; the next message keeps it.
             Event::Ask { text, .. } => self.chat_note(text),
+            Event::MessageId { id } => self.chat.turn_msg = id,
+            Event::Handoff { note, .. } => self.chat_note(note),
+            Event::Branched { name, .. } => self.chat_note(name),
+            Event::Turn { .. }
+            | Event::Rewound { .. }
+            | Event::HandoffDone { .. }
+            | Event::Window { .. } => {}
         }
     }
 
@@ -848,8 +878,13 @@ impl App {
             return;
         }
         self.chat.succeeded = true;
+        if self.act_compact_done() {
+            return;
+        }
         let checkpoint = self.chat_end_code_turn();
-        self.chat.fold_turn(checkpoint);
+        self.chat.fold_turn(checkpoint.clone());
+        let msg = std::mem::take(&mut self.chat.acts.msg);
+        let backend = self.chat.acts.backend.clone();
         if let Some(t) = self.chat.topics.as_mut() {
             let u = &d.usage;
             let ctx = self
@@ -860,7 +895,22 @@ impl App {
                 std::mem::take(&mut self.chat.turn_text),
                 std::mem::take(&mut self.chat.turn_files),
             );
-            t.turn_done(&d.session_id, ctx, &files, &text, topics::now());
+            // The turn's session and its last message id: where an Edit or a Branch forks.
+            let at = topics::now();
+            let meta = prism_core::topic_edit::TurnMeta {
+                asked: at,
+                at,
+                cost_usd: d.cost_usd,
+                input_tokens: d.usage.input_tokens,
+                output_tokens: d.usage.output_tokens,
+                checkpoint,
+                session: d.session_id.clone(),
+                backend: backend.clone(),
+                msg,
+                ..Default::default()
+            };
+            t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+            t.record_turn(&d.session_id, &backend, &[]);
         }
         let model = self.chat.model.clone();
         if catalogue::availability(&model) != Some(true) {
@@ -894,6 +944,7 @@ impl App {
         } else if self.chat.restart_when_idle {
             self.chat_restart();
         }
+        self.act_after_turn(d.is_error);
     }
 
     /// The backend refused the model for free: mark it, then retry once with the fallback when
@@ -972,6 +1023,7 @@ impl App {
             || self.switch_card_key(k)
             || self.sandbox_card_key(k)
             || self.topic_card_key(k)
+            || self.act_key(k)
         {
             return;
         }
@@ -996,7 +1048,9 @@ impl App {
                     None | Some(Key::Interrupt | Key::Eof) => {}
                     Some(key) => {
                         if let Action::Submit(text) = self.chat.input.apply(key) {
-                            self.chat_submit(text.trim());
+                            if !self.act_submit(text.trim()) {
+                                self.chat_submit(text.trim());
+                            }
                         }
                     }
                 }
@@ -1504,6 +1558,9 @@ impl App {
         if self.chat_answer_gates(line.trim()) {
             return;
         }
+        if self.act_command(line) {
+            return;
+        }
         if line.is_empty() && !self.chat.topics.as_ref().is_some_and(|t| t.waiting()) {
             return;
         }
@@ -1670,6 +1727,22 @@ impl App {
             tools: Vec::new(),
         };
         self.rl.setup.ext.fire_before_turn(&mut turn);
+        // A handoff note rides with the first message of the fresh session; after a rewind
+        // that could not fork, the session is told where the earlier messages are.
+        if let Some(seed) = self.chat.topics.as_mut().and_then(|t| t.take_seed()) {
+            self.chat.forced.push(seed);
+        }
+        if std::mem::take(&mut self.chat.acts.pointer) {
+            if let Some(t) = &self.chat.topics {
+                let rel = topics::topic_file_rel(&t.index.chat, &t.index.current);
+                let path = self.ws.root.join(rel).display().to_string();
+                self.chat.forced.push(prism_core::templates::message(
+                    Some(&self.ws),
+                    "rewind_context",
+                    &[("path", &path)],
+                ));
+            }
+        }
         if !self.chat.forced.is_empty() {
             let mut parts = std::mem::take(&mut self.chat.forced);
             parts.push(std::mem::take(&mut turn.prompt));
@@ -1696,10 +1769,14 @@ impl App {
             Some(Ok(d)) => {
                 self.chat.scroll = 0;
                 let shown = self.chat.shown.take();
+                // The number the topic gave the message (its last one now).
+                let turn = self.chat.topics.as_ref().and_then(|t| t.last_turn());
+                self.chat.acts.cur_turn = turn;
                 self.chat.items.push(Entry::User {
                     text: shown.unwrap_or_else(|| text.to_string()),
                     queued: d == Delivery::Queued,
                     at: super::words::clock_now(),
+                    turn,
                 });
             }
             Some(Err(e)) => self.chat_error(format!("{e:#}")),
@@ -1825,6 +1902,7 @@ impl App {
             text: self.chat.shown.take().unwrap_or_else(|| text.to_string()),
             queued: false,
             at: super::words::clock_now(),
+            turn: None,
         });
         let (tx, ws, typed) = (self.tx.clone(), self.ws.clone(), text.to_string());
         let (plan, kind, model) = (
@@ -1857,6 +1935,7 @@ impl App {
                 self.chat.items.push(Entry::Assistant {
                     text: reply.text.clone(),
                     at: super::words::clock_now(),
+                    turn: None,
                 });
                 if let Some(e) = reply.error {
                     self.chat_error(e);
@@ -1990,9 +2069,18 @@ impl App {
         let mut claude_spoke = false;
         for (n, item) in self.chat.items.iter().enumerate() {
             match item {
-                Entry::User { text, queued, at } => {
+                Entry::User {
+                    text, queued, at, ..
+                } => {
                     claude_spoke = false;
-                    out.push(Line::styled(format!("  You {at}"), dim));
+                    if self.chat.acts.sel == Some(n) {
+                        out.push(Line::styled(
+                            format!("› You {at} · Enter: actions"),
+                            th.bold(Tok::Accent),
+                        ));
+                    } else {
+                        out.push(Line::styled(format!("  You {at}"), dim));
+                    }
                     let lines = wrap(text, width.saturating_sub(3));
                     for (i, l) in lines.iter().enumerate() {
                         let mut spans = vec![Span::styled(
@@ -2006,8 +2094,14 @@ impl App {
                         out.push(Line::styled(format!("  {}", words::QUEUED_NOTE), th.dim()));
                     }
                 }
-                Entry::Assistant { text, at } => {
-                    if !claude_spoke {
+                Entry::Assistant { text, at, .. } => {
+                    if self.chat.acts.sel == Some(n) {
+                        out.push(Line::styled(
+                            format!("› Claude {at} · Enter: actions"),
+                            th.bold(Tok::Accent),
+                        ));
+                        claude_spoke = true;
+                    } else if !claude_spoke {
                         out.push(Line::styled(format!("  Claude {at}"), dim));
                         claude_spoke = true;
                     }
@@ -2180,6 +2274,9 @@ impl App {
         }
         if card.is_empty() {
             card = self.card_lines(width);
+        }
+        if card.is_empty() {
+            card = self.act_card_lines(width);
         }
         let card_h = (card.len() as u16).min(area.height / 2);
         let split = Layout::vertical([Constraint::Min(2), Constraint::Length(card_h)]).split(area);

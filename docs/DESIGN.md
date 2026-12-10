@@ -849,6 +849,8 @@ frontmatter holds settings the code reads; a file that lacks one keeps the defau
 | `council-evidence.md`, `council-table.md` | the evidence file's frame and one stats table |
 | `probe.md` | the fingerprint and built-in-agents probe: the system prompt (body) and the one message (`prompt:`) |
 | `scaffold-agent.md`, `scaffold-skill.md` | the body of `agent new` and `skill new` stubs |
+| `handoff-note.md` | the request for a handoff note, sent to the chat's own model (a pointer to the topic's file when its session does not carry the conversation) |
+| `handoff-start.md` | what rides with the first message after a handoff: the note and where the old conversation is |
 | `messages.md` | one line each: manifest lines and descriptions, `ctx load` results, the tool lines of the system prompt, compaction notes ( rate limit), feedback lines (agent reported, step failed), retry reasons, hook denials |
 | `ui-check.md` | the sentence of each `prism ui-check` finding |
 | `canary/system.md` | the canary's system prompt; frontmatter `greeting`, `banned`, `ack` are what the checks look for |
@@ -1070,6 +1072,58 @@ inside its card and Copy (input, output, both) copies the full text. Thinking co
 structured fields (Claude's `thinking_delta` and `thinking` blocks, which the CLI fills only with
 `showThinkingSummaries`, set for live sessions that ask for partial messages; pi's `thinking_delta`
 and `thinking` blocks), shows live and folds when the turn is done; it never goes into topic files.
+
+## Message actions, Edit/Resend, Branch and the handoff
+Owner rules (2026-12-10). One menu acts on any message: a long press (touch) or a right-click
+(mouse) in the web app (also its "…" button), a right-click in the window (a long touch there too),
+Alt+↑/↓ then Enter in the terminal. Your messages: Copy, Edit, Resend, Branch from here,
+Summarize and fork, Summarize and clear, Hand off; answers: Copy, Branch from here and the last
+three. Words already selected keep the system's own menu (Copy). Each action is a slash command
+(`prompts/commands.md`): `/msg:edit N words`, `/msg:resend N`, `/msg:branch N` (numbers from 1 as
+`/msg:list` shows them, or `last`), `/chat:handoff`, `/chat:compact`, `/chat:summarize-fork`,
+`/chat:summarize-clear`. `chatops.rs` parses them and holds the front-end-neutral parts; the topic
+files are changed by `topic_edit.rs`; the holder (`sessions.rs`), the terminal and the window run
+the turns. Each turn's meta line (`<!-- prism-turn {...} -->`) now keeps its `session`, `backend`
+and `msg` (the backend's id of the turn's last assistant message: Claude's stream-json `uuid`,
+`Event::MessageId`), so a turn can be forked later.
+- **Edit / Resend.** With later messages of yours in the topic a card asks: "Delete the later ones"
+  or "Replay them" (or Cancel); no question when it is the latest. In Code mode, when the cut turns
+  have checkpoints that can still be undone, the same card has "Also undo their file changes",
+  ticked. `Editor::rewind` cuts the topic file before message N (its answers and later messages go);
+  the edited or resent message runs on the model picked in the composer now (no switch question;
+  another backend still starts fresh with the topic-file pointer, as before). Replay re-sends the
+  later messages in their order, each after the answer before it, and pauses with a card (Go on /
+  Stop the replay) on a question, an approval or an error. History is redone (accepted).
+- **How the session continues.** Claude: the next session forks the turn before N with
+  `--resume <session> --resume-session-at <msg> --fork-session --session-id <new>` (verified on
+  claude 2.1.341; `--resume-session-at` is a hidden flag, the old session stays as it was); the
+  structured ids only, never prose. Anything else (pi chats are stateless per turn: `--no-session`,
+  or no message id): a fresh session whose next message says where the earlier messages are
+  (`rewind_context`).
+- **Branch from here.** `Editor::branch_chat` makes a new chat (`<name> (branch)`) with the topic's
+  messages up to N and their answers and a note line; the original is untouched. The new thread's
+  `fork_from` makes its first session a Claude fork at message N; otherwise it starts fresh with
+  the file pointer (`moved_in`). The new chat shows in the left tree (`Event::Branched`); the web
+  opens it when it asked for it.
+- **Topic handoff (H1-H4).** After each answer, past **60%** of the model's whole window the chat
+  suggests a handoff once (`handoff_offered` on the thread; it re-arms after a compaction:
+  Claude's `compact_boundary`, pi's `compaction_end`, and the next pass of 60%). Chats compact
+  automatically at **70%**: Claude through `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (`compaction::for_chat`,
+  the window that makes the calibrated trigger land at 70%; unless `[compaction]` sets one, and not
+  below 20k); pi through its own `compaction.reserveTokens` = 30% of the entry's `context_window`
+  (written to the agent dir's `settings.json` for `base_url` entries; pi compacts when
+  `contextTokens > contextWindow - reserveTokens`). The card: Compact (in place; Claude's
+  `/compact` sent in its session; not offered on pi, whose chat turns carry no session), Hand off
+  here (= Summarize and clear), Hand off to a new chat (= Summarize and fork), Not now. The note is
+  written by the chat's own model (`prompts/handoff-note.md`; a Claude chat forks its session so
+  the cache is warm and the chat's own session is untouched; pi reads the topic file) and shown in
+  an editor with Use this / Cancel; with nobody watching (an unattended holder) it is used as
+  written. Here: a note block in the topic, the next session starts fresh and the note
+  (`prompts/handoff-start.md`) rides with the next message; the old messages stay readable. New: a
+  chat `<name> (continued)` seeded the same way, with the old topic imported.
+- **Context bar.** Every front end measures against the model's own whole window
+  (`settings::model_window`: the entry's `context_window`, else the catalogue's, else 200k); the
+  holder sends it after each answer (`Event::Window`).
 
 ## Extensions (embedded JavaScript)
 Goal: like pi's TypeScript extensions, an agent can extend the prism by dropping a file in the

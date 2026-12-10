@@ -100,6 +100,8 @@ pub(crate) enum Msg {
     Routed(u64, Option<prism_core::autoroute::Decision>),
     /// The planner answered a Plan-mode message.
     Planned(Result<prism_core::plan::ChatReply, String>),
+    /// The chat's model wrote the handoff note of this number (or why it could not).
+    NoteReady(u64, Result<String, String>),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -842,6 +844,7 @@ impl App {
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
                 Msg::Routed(g, d) => self.on_routed(g, d),
                 Msg::Planned(r) => self.on_planned(r),
+                Msg::NoteReady(g, r) => self.on_note_ready(g, r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),

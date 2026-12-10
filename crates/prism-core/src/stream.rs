@@ -174,6 +174,10 @@ pub enum Event {
         text: String,
         #[serde(default)]
         choices: Vec<TopicChoice>,
+        /// A box to tick that goes with whichever choice is made (`key` gets `-<option key>` added
+        /// when it is ticked), e.g. "Also undo their file changes". `on`: ticked at first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<TopicChoice>,
     },
     /// The question `id` was answered with `key`.
     Answered {
@@ -205,6 +209,53 @@ pub enum Event {
         tools: Vec<(String, String)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<String>,
+    },
+    /// The id the backend gave the assistant message that just ended (Claude's `uuid`): the point
+    /// a later Edit, Resend or Branch can resume the session at. Never sent by pi.
+    MessageId {
+        id: String,
+    },
+    /// A message the holder took is turn `n` (from 0) of the chat's topic `topic`: `cid` names the
+    /// sender's message (none for a message the holder sent itself, or one shown again when the
+    /// chat opened: then it is the last message shown). What the actions menu acts on.
+    Turn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cid: Option<String>,
+        topic: String,
+        n: usize,
+    },
+    /// Turn `n` of topic `topic` and everything after it are gone from the chat (an Edit or a
+    /// Resend runs again from there): viewers remove them.
+    Rewound {
+        topic: String,
+        n: usize,
+    },
+    /// A handoff note the chat's model wrote, waiting for the person: "Use this" (maybe edited) or
+    /// "Cancel". `action` is `here` (a fresh session in this chat) or `new` (a new chat);
+    /// `model` is the model that wrote it, as people read it.
+    Handoff {
+        id: String,
+        action: String,
+        note: String,
+        #[serde(default)]
+        model: String,
+    },
+    /// The handoff note `id` was used or cancelled (`key`: `use` or `cancel`).
+    HandoffDone {
+        id: String,
+        key: String,
+    },
+    /// A new chat was made from this one (Branch from here, Hand off to a new chat): viewers
+    /// list it and may open it.
+    Branched {
+        chat: String,
+        #[serde(default)]
+        name: String,
+    },
+    /// The whole context window of the model the chat runs on (what its context bar measures
+    /// against), sent by a holder after each answer.
+    Window {
+        tokens: u64,
     },
     /// The topics of the chat a holder runs, as its selector shows them, after every line it
     /// handled: the chat (id and name), the topic messages go to now, and the choices (Auto first).

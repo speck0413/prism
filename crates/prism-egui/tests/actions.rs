@@ -1,0 +1,357 @@
+//! The actions of a chat's messages, end to end: the right-click menu, Edit and Resend with the
+//! later messages deleted or replayed, Branch from here, and the handoff (suggested past 60% of
+//! the window, its note written by the chat's model, changed and used). A fake `claude`.
+
+// Unix only: every test drives a shell-script fake `claude` (see `common`).
+#![cfg(unix)]
+
+mod common;
+use common::*;
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+use prism_core::topic_edit::Block;
+use prism_egui::App;
+
+fn open_main(env: &Env) -> Harness<'static, App> {
+    env.init_workspace();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h
+}
+
+/// A shot in `target/egui-shots/`, and a copy where `PRISM_ACTION_SHOTS` says (if it does).
+fn keep(h: &mut Harness<'static, App>, name: &str) {
+    shot(h, &format!("actions-{name}"));
+    if let Some(dir) = std::env::var_os("PRISM_ACTION_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::copy(
+            shots_dir().join(format!("actions-{name}.png")),
+            dir.join(format!("egui-{name}.png")),
+        );
+    }
+}
+
+fn contains(h: &Harness<'static, App>, text: &str) -> bool {
+    h.query_all_by_label_contains(text).next().is_some()
+}
+
+/// Send `text` and wait for its answer to end.
+fn say(h: &mut Harness<'static, App>, text: &str) {
+    type_into(h, "Message", text);
+    click(h, "Send");
+    let want = format!("echo {text}");
+    wait_until(h, "the answer", move |h| {
+        contains(h, &want) && !h.state().chat_busy()
+    });
+}
+
+/// Send `text` and wait until the fake has answered it (the answer may carry more than the
+/// words: an access line, a handoff note).
+fn say_loose(h: &mut Harness<'static, App>, env: &Env, text: &str) {
+    let before = received(env).len();
+    line(h, text);
+    let want = text.to_string();
+    wait_until(h, "the answer", |h| {
+        let got = received(env);
+        got.len() > before
+            && got.last().is_some_and(|l| l.ends_with(&want))
+            && !h.state().chat_busy()
+    });
+}
+
+/// Type a line in the message box and send it, without waiting.
+fn line(h: &mut Harness<'static, App>, text: &str) {
+    type_into(h, "Message", text);
+    click(h, "Send");
+}
+
+/// The chats in the workspace, newest last as the index lists them.
+fn chats(env: &Env) -> Vec<prism_core::topics::Index> {
+    prism_core::topics::Index::all(&env.ws())
+}
+
+/// The person's messages in the current topic's file of `chat`.
+fn users(env: &Env, idx: &prism_core::topics::Index) -> Vec<String> {
+    prism_core::topic_edit::read_blocks(&env.ws(), &idx.chat, &idx.current)
+        .into_iter()
+        .filter_map(|b| match b {
+            Block::Turn { user, .. } => Some(user),
+            Block::Note(_) => None,
+        })
+        .collect()
+}
+
+fn notes(env: &Env, idx: &prism_core::topics::Index) -> Vec<String> {
+    prism_core::topic_edit::read_blocks(&env.ws(), &idx.chat, &idx.current)
+        .into_iter()
+        .filter_map(|b| match b {
+            Block::Note(n) => Some(n),
+            Block::Turn { .. } => None,
+        })
+        .collect()
+}
+
+/// What the live fake received, as the last word of each message.
+fn received(env: &Env) -> Vec<String> {
+    env.t("order.log")
+        .lines()
+        .map(|l| {
+            let text = l.strip_prefix("recv:").unwrap_or(l);
+            text.rsplit("\\n").next().unwrap_or("").to_string()
+        })
+        .collect()
+}
+
+const MINE: [&str; 7] = [
+    "Copy",
+    "Edit",
+    "Resend",
+    "Branch from here",
+    "Summarize and fork",
+    "Summarize and clear",
+    "Hand off",
+];
+
+#[test]
+fn the_menu_of_a_message_and_of_an_answer_offers_their_actions() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    say(&mut h, "alpha");
+    for label in MINE {
+        assert!(!has(&h, label), "{label} shows before the menu opens");
+    }
+    click_secondary(&mut h, "Your message 1");
+    wait_until(&mut h, "the menu", |h| has(h, "Branch from here"));
+    for label in MINE {
+        assert!(has(&h, label), "your message's menu has {label}");
+    }
+    keep(&mut h, "menu-mine");
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    wait_until(&mut h, "closed", |h| !has(h, "Branch from here"));
+    click_secondary(&mut h, "Answer 1");
+    wait_until(&mut h, "the menu", |h| has(h, "Branch from here"));
+    for label in [
+        "Copy",
+        "Branch from here",
+        "Summarize and fork",
+        "Summarize and clear",
+        "Hand off",
+    ] {
+        assert!(has(&h, label), "the answer's menu has {label}");
+    }
+    assert!(
+        !has(&h, "Edit") && !has(&h, "Resend"),
+        "an answer is not edited"
+    );
+    keep(&mut h, "menu-answer");
+    // Copy puts the answer's words on the clipboard.
+    click(&mut h, "Copy");
+    wait_until(&mut h, "copied", |h| has(h, "Copied"));
+}
+
+#[test]
+fn edit_of_an_earlier_message_deletes_the_later_ones_from_the_file_and_the_view() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    for m in ["alpha", "beta", "gamma"] {
+        say(&mut h, m);
+    }
+    // Edit from the menu: the words go in the box with a bar; Esc cancels.
+    click_secondary(&mut h, "Your message 1");
+    wait_until(&mut h, "the menu", |h| has(h, "Edit"));
+    click(&mut h, "Edit");
+    wait_until(&mut h, "the edit bar", |h| contains(h, "Editing message 1"));
+    assert_eq!(h.state().chat_input_text(), "alpha");
+    keep(&mut h, "editing");
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    wait_until(&mut h, "cancelled", |h| !contains(h, "Editing message 1"));
+    assert_eq!(h.state().chat_input_text(), "");
+    // The command does the same: two later messages, so the card asks first.
+    line(&mut h, "/msg:edit 1 omega");
+    wait_until(&mut h, "the card", |h| {
+        contains(h, "You sent 2 more messages after this one")
+    });
+    keep(&mut h, "rewind-card");
+    click(&mut h, "Delete the later ones");
+    wait_until(&mut h, "the edited message's answer", |h| {
+        contains(h, "omega") && !h.state().chat_busy() && contains(h, "echo")
+    });
+    wait_until(&mut h, "answered", |h| {
+        h.query_all_by_label_contains("omega").count() >= 2 && !h.state().chat_busy()
+    });
+    // Only the edited path is left, on screen and in the topic's file.
+    for gone in ["echo alpha", "echo beta", "echo gamma"] {
+        assert!(!contains(&h, gone), "{gone} is still shown");
+    }
+    let all = chats(&env);
+    assert_eq!(all.len(), 1);
+    let u = users(&env, &all[0]);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].ends_with("omega"), "{u:?}");
+    keep(&mut h, "edited");
+}
+
+#[test]
+fn resend_with_replay_sends_the_later_messages_again_in_order() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    for m in ["alpha", "beta", "gamma"] {
+        say(&mut h, m);
+    }
+    click_secondary(&mut h, "Your message 1");
+    wait_until(&mut h, "the menu", |h| has(h, "Resend"));
+    click(&mut h, "Resend");
+    wait_until(&mut h, "the card", |h| has(h, "Replay them"));
+    click(&mut h, "Replay them");
+    wait_until(&mut h, "replayed", |_| received(&env).len() >= 6);
+    wait_until(&mut h, "the last answer", |h| !h.state().chat_busy());
+    let got = received(&env);
+    let tail: Vec<&str> = got[got.len() - 3..].iter().map(String::as_str).collect();
+    assert!(
+        tail[0].ends_with("alpha") && tail[1].ends_with("beta") && tail[2].ends_with("gamma"),
+        "{got:?}"
+    );
+    let all = chats(&env);
+    let u = users(&env, &all[0]);
+    assert_eq!(u.len(), 3, "{u:?}");
+    assert!(
+        u[0].ends_with("alpha") && u[1].ends_with("beta") && u[2].ends_with("gamma"),
+        "{u:?}"
+    );
+    // Each message shows once.
+    assert_eq!(h.query_all_by_label("echo beta").count(), 1);
+    keep(&mut h, "replayed");
+}
+
+#[test]
+fn branch_from_here_opens_a_new_chat_with_the_conversation_up_to_that_message() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    for m in ["alpha", "beta"] {
+        say(&mut h, m);
+    }
+    click_secondary(&mut h, "Answer 1");
+    wait_until(&mut h, "the menu", |h| has(h, "Branch from here"));
+    click(&mut h, "Branch from here");
+    wait_until(&mut h, "the branch", |h| {
+        contains(h, "Branched into a new chat") && !contains(h, "echo beta")
+    });
+    assert!(contains(&h, "echo alpha"));
+    let all = chats(&env);
+    assert_eq!(all.len(), 2);
+    let branch = all
+        .iter()
+        .find(|i| i.name().contains("(branch)"))
+        .expect("a branch");
+    let u = users(&env, branch);
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].ends_with("alpha"));
+    let name = branch.name();
+    wait_until(&mut h, "listed", move |h| {
+        h.query_by_label_contains(&format!("Open chat {name}"))
+            .is_some()
+    });
+    keep(&mut h, "branched");
+    // The original is untouched.
+    let orig = all.iter().find(|i| i.chat != branch.chat).unwrap();
+    assert_eq!(users(&env, orig).len(), 2);
+    // The branch goes on from there.
+    say_loose(&mut h, &env, "delta");
+    let b = prism_core::topics::Index::load(&env.ws(), &branch.chat).unwrap();
+    assert_eq!(users(&env, &b).len(), 2);
+}
+
+#[test]
+fn the_handoff_is_suggested_past_sixty_percent_and_its_note_can_be_changed_and_used() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    // 2000 + 130000 of a 200k window: 66%.
+    std::fs::write(env.path("t/tokens"), "130000").unwrap();
+    for n in 1..6 {
+        std::fs::write(
+            env.path(&format!("t/reply.{n}")),
+            "Goal: plan the garden. Next: tulips in autumn.",
+        )
+        .unwrap();
+    }
+    say(&mut h, "alpha");
+    wait_until(&mut h, "the suggestion", |h| {
+        contains(h, "This conversation is long: 66%")
+    });
+    keep(&mut h, "handoff-suggested");
+    click(&mut h, "Not now");
+    wait_until(&mut h, "gone", |h| {
+        !contains(h, "This conversation is long")
+    });
+    // Once only: the next answer does not ask again.
+    say(&mut h, "beta");
+    assert!(!contains(&h, "This conversation is long"));
+    // Hand off from the menu: the choice, then the note the chat's model wrote.
+    click_secondary(&mut h, "Answer 2");
+    wait_until(&mut h, "the menu", |h| has(h, "Hand off"));
+    click(&mut h, "Hand off");
+    wait_until(&mut h, "the choice", |h| has(h, "Hand off here"));
+    assert!(has(&h, "Compact") && has(&h, "Hand off to a new chat"));
+    click(&mut h, "Hand off here");
+    wait_until(&mut h, "the note", |h| has(h, "Handoff note"));
+    // Changed before it is used.
+    click(&mut h, "Handoff note");
+    h.key_press(egui::Key::End);
+    h.run_ok();
+    type_into_focused(&mut h, " Ask about roses.");
+    keep(&mut h, "handoff-note");
+    click(&mut h, "Use this");
+    wait_until(&mut h, "handed off", |h| {
+        !has(h, "Handoff note") && contains(h, "Handed off")
+    });
+    let all = chats(&env);
+    let idx = &all[0];
+    let n = notes(&env, idx).join("\n");
+    assert!(n.contains("Goal: plan the garden"), "{n}");
+    assert!(n.contains("Ask about roses."), "{n}");
+    assert!(
+        !idx.current().seed.is_empty(),
+        "the note waits for the next message"
+    );
+    assert!(idx.current().session.is_empty(), "a fresh session starts");
+    keep(&mut h, "handed-off");
+    // The note rides with the next message, once, in a fresh session.
+    std::fs::remove_file(env.path("t/tokens")).unwrap();
+    say_loose(&mut h, &env, "gamma");
+    let idx = prism_core::topics::Index::load(&env.ws(), &idx.chat).unwrap();
+    assert!(idx.current().seed.is_empty());
+    assert!(env.t("starts").trim().parse::<u32>().unwrap() >= 2);
+    assert!(!env.t("argv.live.2").contains("--resume"));
+}
+
+#[test]
+fn summarize_and_fork_writes_a_note_and_opens_a_new_chat_from_it() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    for n in 1..6 {
+        std::fs::write(
+            env.path(&format!("t/reply.{n}")),
+            "Goal: plan the garden. Next: tulips in autumn.",
+        )
+        .unwrap();
+    }
+    say(&mut h, "alpha");
+    line(&mut h, "/chat:summarize-fork");
+    wait_until(&mut h, "the note", |h| has(h, "Handoff note"));
+    click(&mut h, "Use this");
+    wait_until(&mut h, "the new chat", |h| {
+        contains(h, "Handed off to a new chat") && !contains(h, "echo alpha")
+    });
+    let all = chats(&env);
+    assert_eq!(all.len(), 2);
+    let new = all
+        .iter()
+        .find(|i| i.name().contains("(continued)"))
+        .unwrap();
+    assert!(!new.current().seed.is_empty());
+    assert!(notes(&env, new).join("\n").contains("tulips in autumn"));
+}

@@ -207,7 +207,7 @@ fn status_note(v: &access::ServiceView) -> String {
 }
 
 /// Copy text to the clipboard of the terminal (OSC 52; most terminals take it).
-fn copy(text: &str) {
+pub(super) fn copy(text: &str) {
     use std::io::Write as _;
     const B: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

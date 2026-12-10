@@ -13,6 +13,9 @@ topic:delete | | [number] | Delete a topic and its messages (asks first)
 msg:list | | | Number this topic's messages
 msg:move | | which to N, new [name], newchat [name] or chat name | Move messages (last, 3, 2-4, 1,3) to another topic or chat
 msg:delete | | which | Delete messages of this topic (asks first)
+msg:edit | | number words | Change one of your messages and run it again from there
+msg:resend | | number | Send one of your messages again from there
+msg:branch | | number | A new chat with the conversation up to that message; this one stays
 memory:add | /remember | fact | Remember a one-line fact for every new conversation
 context:memory | /memory | | Add the remembered facts to your next message
 model:auto | /model auto | | The next messages use the automatic model again
@@ -28,6 +31,10 @@ test:run | | "command" | In front of a run: check it with this command
 test:e2e | | | In front of a run: cover it with an end-to-end test
 test:none | | | In front of a run: no check
 test:write | | | In front of a run: write new tests first
+chat:handoff | | | Shorten this conversation: compact it, or hand it off to a fresh start
+chat:compact | | | Shorten this conversation in place
+chat:summarize-fork | | | A new chat that starts from a note of this one (a handoff to a new chat)
+chat:summarize-clear | | | Start fresh in this chat from a note of it (a handoff here)
 chat:stop | /interrupt | | Stop the answer that is running
 settings:reload | /reload | [item or all] | Read the settings files again
 help | /help | | List the commands
