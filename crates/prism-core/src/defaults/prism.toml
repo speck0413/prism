@@ -137,6 +137,8 @@ catalogue_url = "https://models.dev/api.json"   # prices, limits and release dat
 catalogue_ttl_hours = 24         # a cached catalogue is used this long before it is fetched again
 
 # Models of your own. haiku, sonnet and opus need no entry; name an entry in [route] or an agent's `model:`.
+# Define them in your user settings file (`prism doctor` says where), not in the project: a project's
+# `base_url`, `profile`, backend `command` and `cli` are ignored, so a shared repo never holds your hosts.
 # Qwen4-35B-A3B on a llama.cpp server, run by the pi agent inside the sandbox (settings from docs/research):
 # [models.qwen4]
 # backend = "pi"
@@ -158,7 +160,7 @@ catalogue_ttl_hours = 24         # a cached catalogue is used this long before i
 # price_out = 0.0
 
 [backends.claude]
-cli = "latest"                # latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path
+# cli = "latest"             # only your user settings file may set this: latest (claude on PATH), a version kept in ~/.local/share/claude/versions, or a path
 
 [advisor]                     # thresholds of `prism advise` and the hints in chat (recommend only)
 scan_sessions = 50               # how many recent sessions the transcript rules read

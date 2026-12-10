@@ -1,6 +1,6 @@
 //! The workspaces this user has opened, local paths and remote `host:path`, with when each was
 //! last opened. Stored per user (never inside a project) in `workspaces.json` in the state
-//! directory: `$PRISM_STATE_DIR`, `$XDG_STATE_HOME/prism`, `%LOCALAPPDATA%\prism` or
+//! directory: `$PRISM_STATE_DIR`, `<prefs folder>/state` when a settings pointer names one, `$XDG_STATE_HOME/prism`, `%LOCALAPPDATA%\prism` or
 //! `~/.local/state/prism`. Every UI and CLI command that opens a workspace records it here;
 //! the dashboard reads it.
 
@@ -125,6 +125,11 @@ pub fn spec(host: &str, path: &str) -> String {
     }
 }
 
+/// The state folder under a preferences folder that a pointer (or `$PRISM_PREFS_DIR`) names.
+pub(crate) fn prefs_state() -> Option<PathBuf> {
+    crate::userprefs::pointed_dir().map(|d| d.join("state"))
+}
+
 /// The per-user state directory (also holds the remote sequence numbers).
 pub fn state_dir() -> PathBuf {
     let env = |k: &str| {
@@ -133,6 +138,10 @@ pub fn state_dir() -> PathBuf {
             .map(PathBuf::from)
     };
     if let Some(d) = env("PRISM_STATE_DIR") {
+        return d;
+    }
+    // A preferences folder chosen by the settings pointer keeps the state with it.
+    if let Some(d) = prefs_state() {
         return d;
     }
     let base = if let Some(d) = env("XDG_STATE_HOME") {

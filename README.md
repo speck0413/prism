@@ -147,6 +147,16 @@ push and pull request, `release.yml` on a `v*` tag: it first runs the same check
 draft release). Windows CI runs the full suite; the tests that need Unix shell-script fakes
 (claude, ssh, scp) are `cfg(unix)`-gated.
 
+## Settings: user and project
+
+Project settings live in `.prism/prism.toml` and go with the project. Settings that are yours (your
+local inference server, which backends to use) live in your user file, `prism.toml` in the
+preferences folder: `~/.config/prism` (`%APPDATA%\prism` on Windows). `prism doctor` prints where it is.
+The project overrides the user file key by key, except `base_url` and `profile` of a model and
+`command` and `cli` of a backend: only the user file may set those, so they never end up in git.
+A portable copy can choose the folder with a `prism-settings.toml` beside the program containing
+`prefs_dir = "some/folder"`; your state then lives in its `state` subfolder.
+
 ## Build and test
 
     cargo build

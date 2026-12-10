@@ -77,6 +77,9 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
     }
     out.push(line(Level::Ok, say("check_folder_ok", &[]), None));
     let cfg = Config::load(ws).unwrap_or_default();
+    if let Ok((_, warnings)) = crate::userprefs::layered(ws) {
+        out.extend(warnings.into_iter().map(|w| line(Level::Warn, w, None)));
+    }
     out.extend(sandbox_lines(ws, &cfg));
     match crate::run::gate_command(&ws.root, &cfg) {
         Some(cmd) => out.push(line(

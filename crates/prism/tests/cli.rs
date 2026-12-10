@@ -1275,6 +1275,13 @@ fn memory_is_written_only_on_request_and_reaches_the_prompt() {
     assert!(!flag_of(&env.argv(), "--system-prompt").contains("<memory>"));
 }
 
+/// Settings only the user file may hold (a backend's command, a model's address).
+fn set_user_config(env: &Env, text: &str) {
+    let dir = env.path("state").join("prefs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prism.toml"), text).unwrap();
+}
+
 fn set_config(env: &Env, extra: &str) {
     let cfg = env.workspace().join(".prism/prism.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -1330,9 +1337,10 @@ fn jsonl_adapter_is_reserved_and_warns_about_missing_capabilities() {
     let env = Env::new();
     env.init_plain();
     env.ok(&["agent", "new", "reviewer", "--description", "d"]);
-    set_config(
+    set_config(&env, "backend = \"mine\"\n");
+    set_user_config(
         &env,
-        "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"my-adapter\", \"--json\"]\n",
+        "[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"my-adapter\", \"--json\"]\n",
     );
     let doctor = env.ok(&["doctor"]);
     assert!(doctor.contains("backend: mine (jsonl-adapter)"), "{doctor}");
@@ -1891,9 +1899,10 @@ fn hook_pre_tool_allows_by_silence_and_denies_with_a_reason() {
 fn doctor_warns_when_the_backend_lacks_mcp_or_hooks_for_extensions() {
     let env = Env::new();
     env.init_plain();
-    set_config(
+    set_config(&env, "backend = \"mine\"\n");
+    set_user_config(
         &env,
-        "backend = \"mine\"\n[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"x\"]\n",
+        "[backends.mine]\nkind = \"jsonl-adapter\"\ncommand = [\"x\"]\n",
     );
     write_ext(
         &env,
@@ -2213,10 +2222,7 @@ fn claude_cli_pins_to_an_installed_version_and_doctor_lists_them() {
         std::fs::write(versions.join(v), script).unwrap();
         make_executable(&versions.join(v));
     }
-    set_toml(
-        &env,
-        &toml_text(&env).replace("cli = \"latest\"", "cli = \"2.1.9\""),
-    );
+    set_user_config(&env, "[backends.claude]\ncli = \"2.1.9\"\n");
     env.ok(&["ask", "hi"]);
     assert!(env.path("t/ran-2.1.9").exists() && !env.path("t/ran-2.1.10").exists());
     let doctor = env.ok(&["doctor"]);
@@ -2225,10 +2231,7 @@ fn claude_cli_pins_to_an_installed_version_and_doctor_lists_them() {
         "{doctor}"
     );
     // A missing version is an error that lists what is installed.
-    set_toml(
-        &env,
-        &toml_text(&env).replace("cli = \"2.1.9\"", "cli = \"2.1.5\""),
-    );
+    set_user_config(&env, "[backends.claude]\ncli = \"2.1.5\"\n");
     let out = env.prism(&["ask", "hi"]);
     assert!(!out.status.success());
     let err = stderr(&out);
@@ -2238,9 +2241,9 @@ fn claude_cli_pins_to_an_installed_version_and_doctor_lists_them() {
     );
     // A path works too.
     let path = versions.join("2.1.10");
-    set_toml(
+    set_user_config(
         &env,
-        &toml_text(&env).replace("cli = \"2.1.5\"", &format!("cli = \"{}\"", path.display())),
+        &format!("[backends.claude]\ncli = \"{}\"\n", path.display()),
     );
     env.ok(&["ask", "hi"]);
     assert!(env.path("t/ran-2.1.10").exists());

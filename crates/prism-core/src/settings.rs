@@ -122,7 +122,8 @@ pub const SECTIONS: [&str; 5] = ["mcp", "agents", "skills", "extensions", "memor
 /// Read everything the Settings views show.
 pub fn read(ws: &Workspace) -> Result<Settings> {
     let config = Config::load(ws)?;
-    let toml_text = std::fs::read_to_string(ws.config_path()).unwrap_or_default();
+    // What the views show is what runs: the user's settings under the project's.
+    let toml_text = crate::userprefs::layered(ws)?.0;
     let structured = toml::from_str::<toml::Value>(&toml_text)
         .ok()
         .and_then(|v| serde_json::to_value(v).ok())

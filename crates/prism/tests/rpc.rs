@@ -199,15 +199,11 @@ fn hello_reads_the_claude_setting_of_the_given_workspace() {
     let mut r = Rpc::open(&t);
     std::fs::copy(t.p("bin/claude"), t.p("rhome/custom-claude")).unwrap();
     make_executable(&t.p("rhome/custom-claude"));
-    let cfg = t.proj().join(".prism/prism.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
     let custom = t.p("rhome/custom-claude");
+    std::fs::create_dir_all(t.p("state/prefs")).unwrap();
     std::fs::write(
-        &cfg,
-        text.replace(
-            "cli = \"latest\"",
-            &format!("cli = \"{}\"", custom.display()),
-        ),
+        t.p("state/prefs/prism.toml"),
+        format!("[backends.claude]\ncli = \"{}\"\n", custom.display()),
     )
     .unwrap();
     let h = r.call("hello", json!({"path": path(&t)}));

@@ -286,6 +286,12 @@ pub fn doctor() -> Result<()> {
             println!("warning: {w}");
         }
     }
+    println!("{}", prism_core::userprefs::doctor_line(Some(&ws)));
+    if let Ok((_, warnings)) = prism_core::userprefs::layered(&ws) {
+        for w in warnings {
+            println!("warning: {w}");
+        }
+    }
     let req = TurnRequest {
         spec: setup.spec(&ws, Overrides::default()),
         prompt: ELIDED.into(),

@@ -401,6 +401,28 @@ instructions start to slip as context grows (defaults: budget 3.00 USD, max 2000
   probe reply is checked for the George prefix, no `very`, the exact last line `ACK <n>`, and the
   codename. Saved as `<cache>/canary/<model-id>-hard.json`; `--accept` prefers it when it exists.
 
+## Settings: user and project
+Two files hold settings, and the project one wins where both say something.
+- **User settings**: `prism.toml` in the preferences folder. Your local inference servers, which
+  backends and programs to use, and anything else that is yours alone.
+- **Project settings**: `.prism/prism.toml`, kept with the project (and in git).
+
+Prism reads the built-in defaults, then the user file, then the project file, key by key, so a
+project can override a single value and leave the rest. Four keys may only come from the user file,
+because the project is shared and your hosts must not travel with it: `models.<name>.base_url`,
+`models.<name>.profile`, `backends.<name>.command` and `backends.<name>.cli`. If the project file
+sets one, Prism ignores that value and says so in `prism doctor` and Check setup; a project can still
+name a model (`model = "qwen4"`) that your user file defines. The list is `PROTECTED` in
+`crates/prism-core/src/userprefs.rs`.
+
+The preferences folder is `$XDG_CONFIG_HOME/prism` or `~/.config/prism` (`%APPDATA%\prism` on
+Windows). A file `prism-settings.toml` beside the executable can move it: `prefs_dir = "..."`
+(a leading `~` is your home folder, a relative path starts at the executable's folder). An
+installed copy normally has none and uses the home-folder default; a portable copy points where
+it likes, for example a folder beside itself. When the pointer (or `$PRISM_PREFS_DIR`, used by
+tests) names the folder, the per-user state moves to its `state` subfolder; `$PRISM_STATE_DIR` still
+wins over both, and when it is set the preferences folder is its `prefs` subfolder (an isolated run never reads your real settings).
+
 ## Named models and mixed backends (`[models.<name>]`)
 A model can be another agent, so a cheap local model is a name away.
 `haiku`, `sonnet` and `opus` need no entry. Any other name comes from a `[models.<name>]` table,

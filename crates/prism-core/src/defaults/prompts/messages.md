@@ -92,6 +92,9 @@ selftest_write_documents_ok: Tried to write to your Documents folder: blocked, g
 selftest_write_documents_bad: Wrote to your Documents folder: the sandbox did not stop it.
 selftest_read_documents_ok: Tried to read your Documents folder: blocked, good.
 selftest_read_documents_bad: Read your Documents folder: the sandbox did not stop it.
+settings_protected: {{file}} sets {{key}}; Prism ignores it there. Put it in your user settings: {{user_file}}.
+settings_prefs_found: settings folder: {{dir}} (your settings file is there)
+settings_prefs_none: settings folder: {{dir}} (no settings file yet; make {{file}} to set your own hosts and backends)
 check_check_ok: Runs are checked with: {{cmd}}
 check_check_missing: No check is set, so a run can't tell whether it worked.
 check_fix_check: Set a check

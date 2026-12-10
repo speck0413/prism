@@ -814,15 +814,15 @@ impl Config {
         Ok(())
     }
 
-    /// Load the workspace config; a missing file means all defaults.
+    /// Load the workspace config: defaults, then the user's settings file, then the project's
+    /// `.prism/prism.toml`. A project's protected keys are ignored with a warning on stderr.
     pub fn load(ws: &Workspace) -> Result<Self> {
-        let path = ws.config_path();
-        if !path.exists() {
-            return Ok(Self::default());
+        let (text, warnings) = crate::userprefs::layered(ws)?;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if !warnings.is_empty() {
+            ONCE.call_once(|| warnings.iter().for_each(|w| eprintln!("{w}")));
         }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        Self::parse(&text).with_context(|| path.display().to_string())
+        Self::parse(&text).with_context(|| ws.config_path().display().to_string())
     }
 
     /// Whether front ends show models (`[ui] show_models`, default false).
@@ -1042,7 +1042,7 @@ mod tests {
         );
         assert_eq!(shipped.advisor, AdvisorConfig::default());
         assert_eq!(shipped.models, ModelsConfig::default());
-        assert_eq!(shipped.backends["claude"].cli.as_deref(), Some("latest"));
+        assert_eq!(shipped.backends["claude"].cli, None); // `latest` is the built-in default
     }
 
     #[test]

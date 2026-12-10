@@ -474,15 +474,13 @@ fn remote_check_uses_the_backends_claude_resolution_and_names_the_path() {
     // A workspace `[backends.claude] cli` wins, and `check HOST:PATH` reads it.
     std::fs::copy(t.p("bin/claude"), t.p("rhome/custom-claude")).unwrap();
     make_executable(&t.p("rhome/custom-claude"));
-    let cfg = t.proj().join(".prism/prism.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
     let custom = t.p("rhome/custom-claude");
-    let edited = text.replace(
-        "cli = \"latest\"",
-        &format!("cli = \"{}\"", custom.display()),
-    );
-    assert_ne!(edited, text);
-    std::fs::write(&cfg, edited).unwrap();
+    std::fs::create_dir_all(t.p("state/prefs")).unwrap();
+    std::fs::write(
+        t.p("state/prefs/prism.toml"),
+        format!("[backends.claude]\ncli = \"{}\"\n", custom.display()),
+    )
+    .unwrap();
     let out = t.ok(&["remote", "check", &t.target()]);
     assert!(
         out.contains("claude: 9.9.9") && out.contains("custom-claude"),

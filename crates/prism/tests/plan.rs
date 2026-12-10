@@ -58,7 +58,14 @@ fn setup(dir: &Path, local: bool) -> std::path::PathBuf {
     if local {
         text = text.replacen("model = \"auto\"", "model = \"qwen\"", 1);
         text = text.replacen("backend = \"claude\"", "backend = \"qwen\"", 1);
-        text.push_str("\n[models.qwen]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen-test\"\n");
+        // The address is the user's own, so it lives in the user settings file.
+        let prefs = dir.join("state/prefs");
+        std::fs::create_dir_all(&prefs).unwrap();
+        std::fs::write(
+            prefs.join("prism.toml"),
+            "[models.qwen]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen-test\"\n",
+        )
+        .unwrap();
     } else {
         text = text.replacen("model = \"auto\"", "model = \"sonnet\"", 1);
     }

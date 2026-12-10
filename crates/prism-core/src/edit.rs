@@ -68,21 +68,32 @@ pub fn set_sandbox_folders(ws: &Workspace, folders: &[std::path::PathBuf]) -> Re
 
 /// Set `[models.<name>] profile`: the folder that model's backend keeps its settings and sign-in
 /// in (empty: its own default). The entry must exist; the sandbox lets the backend write there.
+/// Saved in the user's settings file, since a project may not set it.
 pub fn set_model_profile(ws: &Workspace, name: &str, folder: &str) -> Result<()> {
     let folder = folder.trim();
     checked(name)?;
     if folder.contains(['\n', '\r']) || folder.contains('#') {
         bail!("a folder name with a line break or # cannot be saved");
     }
-    let has_entry = std::fs::read_to_string(ws.config_path())
-        .unwrap_or_default()
-        .lines()
-        .any(|l| l.split('#').next().unwrap_or("").trim() == format!("[models.{name}]"));
+    let has_entry = crate::config::Config::load(ws)?
+        .models
+        .entries
+        .contains_key(name);
     if !has_entry {
         bail!("there is no model called {name}");
     }
     let value = toml::Value::String(folder.to_string()).to_string();
-    set_toml_value(ws, &format!("models.{name}"), "profile", &value)
+    // A sign-in folder is the user's own, so it is saved in the user's settings file.
+    let path = crate::userprefs::user_file();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(
+        &path,
+        with_value(&text, &format!("models.{name}"), "profile", &value),
+    )
+    .with_context(|| format!("writing {}", path.display()))
 }
 
 /// Set the check runs are judged by (`[check] cmd`; the kind stays).
@@ -181,6 +192,18 @@ fn with_show_models(text: &str, on: bool) -> String {
 mod tests {
     use super::*;
 
+    /// Two models of the user's own, in a user settings file inside `dir`.
+    fn user_models(dir: &std::path::Path) {
+        let prefs = dir.join("prefs");
+        std::fs::create_dir_all(&prefs).unwrap();
+        std::fs::write(
+            prefs.join("prism.toml"),
+            "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
+        )
+        .unwrap();
+        crate::userprefs::TEST_PREFS.with(|t| *t.borrow_mut() = Some(prefs));
+    }
+
     fn ws() -> (tempfile::TempDir, Workspace) {
         let d = tempfile::tempdir().unwrap();
         crate::init::init(d.path()).unwrap();
@@ -270,13 +293,8 @@ mod tests {
     #[test]
     fn effort_options_follow_the_backend_of_the_model() {
         use crate::settings::{effort_levels, read};
-        let (_d, ws) = ws();
-        let text = std::fs::read_to_string(ws.config_path()).unwrap();
-        std::fs::write(
-            ws.config_path(),
-            format!("{text}\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"),
-        )
-        .unwrap();
+        let (d, ws) = ws();
+        user_models(d.path());
         let cfg = read(&ws).unwrap().config;
         assert_eq!(
             effort_levels(&cfg, "auto"),
@@ -309,14 +327,7 @@ mod tests {
     #[test]
     fn a_models_profile_folder_is_set_in_its_own_table_and_the_sandbox_follows_it() {
         let (d, ws) = ws();
-        let text = std::fs::read_to_string(ws.config_path()).unwrap();
-        std::fs::write(
-            ws.config_path(),
-            format!(
-                "{text}\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"
-            ),
-        )
-        .unwrap();
+        user_models(d.path());
         let folder = d.path().join("profiles").join("a b");
         set_model_profile(&ws, "work", &folder.display().to_string()).unwrap();
         let c = crate::config::Config::load(&ws).unwrap();
@@ -330,7 +341,7 @@ mod tests {
         );
         // Changing it again rewrites the one line; empty puts the usual folder back.
         set_model_profile(&ws, "work", "").unwrap();
-        let t = std::fs::read_to_string(ws.config_path()).unwrap();
+        let t = std::fs::read_to_string(crate::userprefs::user_file()).unwrap();
         assert_eq!(
             t.lines().filter(|l| l.starts_with("profile =")).count(),
             1,

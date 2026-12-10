@@ -1321,6 +1321,13 @@ fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
     wait_until(&mut h, "options", |h| has(h, "Reduce motion"));
 }
 
+/// Models of the user's own go in the user settings file, which a project may not hold.
+fn user_settings(env: &Env, text: &str) {
+    let dir = env.path("state/prefs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("prism.toml"), text).unwrap();
+}
+
 const LOCAL: &str = "\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen4-35b\"\ncontext_window = 131072\n";
 
 #[test]
@@ -1344,7 +1351,8 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
         .filter(|l| !l.trim_start().starts_with("model ="))
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&cfg, format!("model = \"qwen4\"\n{text}{LOCAL}")).unwrap();
+    std::fs::write(&cfg, format!("model = \"qwen4\"\n{text}")).unwrap();
+    user_settings(&env, LOCAL);
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main (local)", |h| h.state().stage_name() == "main");
     wait_until(&mut h, "named", |h| has(h, "Ask Qwen about this project"));
@@ -2269,13 +2277,10 @@ fn a_sandbox_that_cannot_start_shows_a_red_card_and_nothing_runs_until_the_perso
 fn each_models_sign_in_folder_is_set_in_settings_and_saved_in_prism_toml() {
     let env = Env::new();
     env.init_workspace();
-    let cfg = env.ws_root().join(".prism/prism.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(
-        &cfg,
-        format!("{text}\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n"),
-    )
-    .unwrap();
+    user_settings(
+        &env,
+        "\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
+    );
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
@@ -2398,9 +2403,7 @@ fn after_flag(argv: &[String], flag: &str) -> Option<String> {
 fn open_with_local_model() -> (Env, egui_kittest::Harness<'static, prism_egui::App>) {
     let env = Env::new();
     env.init_workspace();
-    let cfg = env.ws_root().join(".prism/prism.toml");
-    let text = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(&cfg, format!("{text}{LOCAL}")).unwrap();
+    user_settings(&env, LOCAL);
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");

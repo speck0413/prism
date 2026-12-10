@@ -71,6 +71,7 @@ pub mod topic_edit;
 pub mod topics;
 pub mod trust;
 pub mod uicheck;
+pub mod userprefs;
 pub mod watch;
 pub mod words;
 pub mod workspace;
