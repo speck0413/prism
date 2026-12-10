@@ -303,6 +303,8 @@ mod tests {
                 enabled_mcp: vec![],
                 agents: vec![],
                 resume: None,
+                resume_at: None,
+                fork_session: false,
                 session_id: None,
                 meta: Meta::default(),
                 ext: crate::ext::Extensions::none(),

@@ -699,3 +699,20 @@ dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
 .app-sidesub { margin: var(--ui-space-2) 0 var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-undorow { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; }
 .app-undorow .app-sidename { flex: 1; min-width: 0; display: grid; }
+
+/* ---- message actions: a long press must not start the phone's own callout on a message
+   (text that is already selected keeps it: the menu then stays shut). */
+.app-msg { -webkit-user-select: text; user-select: text; }
+.app-msg.user { touch-action: manipulation; }
+/* The box that ticks with a choice of a question ("Also undo their file changes"). */
+.app-ask-option { display: flex; align-items: center; gap: var(--ui-space-2); font: var(--ui-type-dense); min-height: 28px; }
+.app-ask-option input { width: 18px; height: 18px; margin: 0; accent-color: var(--ui-accent); }
+@media (pointer: coarse) { .app-ask-option { min-height: 44px; } }
+/* Editing one of your messages: a bar above the box says which, with Cancel. */
+.app-editbar { display: flex; align-items: center; gap: var(--ui-space-2); padding: 0 var(--ui-space-1) var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-editbar[hidden] { display: none; }
+.app-editbar .app-icon-wrap svg { width: 14px; height: 14px; }
+/* The handoff note: a box to change it before it is used. */
+.app-handoff .app-notebox { width: 100%; min-height: 160px; resize: vertical; font: var(--ui-type-body); overscroll-behavior: none; }
+.app-handoff .app-model-tag { margin-left: var(--ui-space-2); }
+.app-handoff.done .app-notebox { color: var(--ui-text-secondary); }

@@ -241,6 +241,8 @@ impl Setup {
             enabled_mcp: Vec::new(),
             agents,
             resume: o.resume.map(String::from),
+            resume_at: None,
+            fork_session: false,
             session_id: None,
             meta: o.meta,
             ext: self.ext.clone(),

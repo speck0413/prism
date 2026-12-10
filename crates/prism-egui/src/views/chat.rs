@@ -15,11 +15,16 @@ use prism_core::words;
 use prism_core::workspace::Workspace;
 use std::collections::HashSet;
 
+mod actions;
+
 pub(crate) enum Item {
     User {
         text: String,
         queued: bool,
         when: String,
+        /// The topic and its turn number (from 0) this message is, when known: what the
+        /// message's actions (Edit, Resend, Branch from here) act on.
+        turn: Option<(String, usize)>,
     },
     Assistant {
         text: String,
@@ -65,6 +70,14 @@ pub(crate) struct Started {
     control: SessionControl,
     model: String,
     limits: std::collections::BTreeMap<String, u64>,
+    /// The whole context window of the model the chat was opened on (its own entry's
+    /// `context_window`, else the catalogue's).
+    window: u64,
+    /// The backend the session runs on.
+    backend: String,
+    /// The session was to fork an earlier one and could not (another backend): the first
+    /// message is pointed at the topic's file instead.
+    pointer: bool,
 }
 
 #[derive(Default)]
@@ -135,6 +148,8 @@ pub struct ChatState {
     /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
     turn_asked: u64,
     turn_tools: Vec<(String, String)>,
+    /// The backend's id of the turn's last assistant message (Edit, Resend and Branch resume there).
+    turn_msg: String,
     /// What to show for the next message (what was typed, without the access line).
     shown: Option<String>,
     /// When the running turn last showed a sign of life (a send or any event).
@@ -171,6 +186,12 @@ pub struct ChatState {
     planning: bool,
     /// Numbers for the rows this window makes (thinking, activity).
     next_row: u64,
+    /// The backend the live session runs on (`claude`, `pi`), for the topic file's records.
+    backend: String,
+    /// The topic and turn number of the message about to be shown (it was just recorded).
+    placed: Option<(String, usize)>,
+    /// The message actions (Edit, Resend, Branch, the handoff) and what they wait for.
+    pub(crate) acts: actions::Acts,
 }
 
 /// A message held back while Auto decides its model.
@@ -178,6 +199,7 @@ pub(crate) struct Held {
     prompt: String,
     kind: Kind,
     shown: Option<String>,
+    placed: Option<(String, usize)>,
 }
 
 /// Picked messages, by position among the topic's messages (from 0).
@@ -211,6 +233,16 @@ impl ChatState {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// The chat's model is writing a handoff note.
+    pub fn writing_note(&self) -> bool {
+        self.acts.writing_note()
+    }
+
+    /// `/compact` runs.
+    pub fn compacting(&self) -> bool {
+        self.acts.compacting
     }
 
     /// The model the session runs: the one chosen for the chat, else the one Auto switched to.
@@ -404,6 +436,9 @@ impl App {
                             control: a.control,
                             model: a.model,
                             limits: Default::default(),
+                            window: 0,
+                            backend: String::new(),
+                            pointer: false,
                         }),
                     ));
                     for e in a.events {
@@ -487,6 +522,13 @@ impl App {
             .as_ref()
             .map(|t| t.hide_paths())
             .unwrap_or_default();
+        // A branch, an Edit or a Resend: the new session forks the one it came from.
+        let from = self
+            .chat
+            .acts
+            .start_from
+            .take()
+            .filter(|_| resume.is_none());
         std::thread::spawn(move || {
             match open(
                 &ws,
@@ -495,6 +537,7 @@ impl App {
                 effort.as_deref(),
                 kind,
                 &hide,
+                from,
             ) {
                 Ok((started, events)) => {
                     bus.send(Msg::ChatStarted(gen, Ok(started)));
@@ -517,11 +560,21 @@ impl App {
         }
         match r {
             Ok(s) => {
-                self.chat.limit = s.limits.get(&s.model).copied();
+                self.chat.limit = (s.window > 0)
+                    .then_some(s.window)
+                    .or_else(|| s.limits.get(&s.model).copied());
                 self.chat.model = s.model;
                 self.chat.limits = s.limits;
+                if !s.backend.is_empty() {
+                    self.chat.backend = s.backend;
+                }
                 self.chat.conn = Conn::Ready(s.control);
                 self.log("the assistant is ready");
+                // A session that starts fresh after an Edit or a Resend (or a fork another
+                // backend can't continue): what was said before is in the topic's file.
+                if std::mem::take(&mut self.chat.acts.pointer) | s.pointer {
+                    self.point_to_topic_file();
+                }
                 for (text, opts) in std::mem::take(&mut self.chat.pending) {
                     self.send_now_with(&text, opts);
                 }
@@ -575,7 +628,11 @@ impl App {
             } => {
                 c.session_id = session_id;
                 if !model.is_empty() {
-                    c.limit = c.limits.get(&model).copied();
+                    // The window the session was opened with is the model's own; the catalogue
+                    // is only asked when there is none.
+                    if c.limit.is_none() {
+                        c.limit = c.limits.get(&model).copied();
+                    }
                     c.model = model;
                 }
                 if !self.is_remote() {
@@ -589,6 +646,7 @@ impl App {
                         text,
                         queued: false,
                         when: clock(),
+                        turn: None,
                     });
                 }
                 if !c.busy {
@@ -704,7 +762,14 @@ impl App {
                     c.session_id = d.session_id.clone();
                 }
                 let tools = std::mem::take(&mut c.turn_tools);
-                if let Some(t) = c.topics.as_mut() {
+                // The end of `/compact` is no turn of the topic.
+                let compacting = std::mem::take(&mut c.acts.compacting);
+                if compacting {
+                    c.turn_text.clear();
+                    c.turn_files.clear();
+                    c.turn_changed.clear();
+                    c.turn_msg.clear();
+                } else if let Some(t) = c.topics.as_mut() {
                     let u = &d.usage;
                     let ctx = c
                         .context_tokens
@@ -722,9 +787,16 @@ impl App {
                         output_tokens: d.usage.output_tokens,
                         tools,
                         checkpoint: checkpoint.clone(),
+                        session: d.session_id.clone(),
+                        backend: c.backend.clone(),
+                        msg: std::mem::take(&mut c.turn_msg),
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
-                    t.record_turn(&d.session_id, "", &std::mem::take(&mut c.turn_changed));
+                    t.record_turn(
+                        &d.session_id,
+                        &meta.backend,
+                        &std::mem::take(&mut c.turn_changed),
+                    );
                 }
                 c.fold_turn(checkpoint);
                 if d.model_rejected {
@@ -735,6 +807,9 @@ impl App {
                 }
                 self.refresh_hints();
                 self.context.dirty = true;
+                if !compacting && !self.is_remote() {
+                    self.after_turn(d.is_error);
+                }
             }
             Event::RateLimit { status, .. }
                 if status != "allowed" && status != "allowed_warning" =>
@@ -754,6 +829,10 @@ impl App {
                 post_tokens,
                 ..
             } => {
+                // Compacted: the handoff may be suggested again when the context climbs back.
+                if let Some(t) = c.topics.as_mut() {
+                    t.set_handoff_offered(false);
+                }
                 c.notice(
                     format!(
                         "The conversation was shortened to keep going ({} to {} tokens).",
@@ -796,10 +875,26 @@ impl App {
             }
             // A host's holder asks before Auto changes the model; the next message keeps it.
             Event::Ask { text, .. } => c.notice(text, false),
+            Event::MessageId { id } => c.turn_msg = id,
+            // A host's holder: the note its model wrote (it is answered where it was asked).
+            Event::Handoff { note, .. } => c.notice(note, false),
+            // A host's holder says the branch's name in a note of its own.
+            Event::Branched { .. } | Event::HandoffDone { .. } => {}
+            // A host's chat: which message of its topic the last one shown is.
+            Event::Turn { topic, n, .. } => c.acts.turn_seen(&mut c.items, topic, n),
+            Event::Rewound { topic, n } => {
+                c.rewound(&topic, n);
+            }
+            Event::Window { tokens } => {
+                if tokens > 0 {
+                    c.limit = Some(tokens);
+                }
+            }
             Event::SandboxUnavailable { why } => {
                 c.busy = false;
                 c.partial.clear();
                 c.sandbox_card = Some(why.clone());
+                c.acts.pause_replay();
                 self.log(format!(
                     "the sandbox could not start: {}",
                     fmt::clip(&why, 300)
@@ -808,6 +903,7 @@ impl App {
             Event::Error { message } => {
                 c.busy = false;
                 c.partial.clear();
+                c.acts.pause_replay();
                 c.notice(
                     format!(
                         "Something went wrong while talking to {who}. It may help to try again."
@@ -927,6 +1023,7 @@ impl App {
         }
         if let Some(text) = reply.send {
             self.chat.shown = reply.shown;
+            self.place();
             self.message(text, false);
         }
         if let Some(again) = reply.again {
@@ -942,6 +1039,10 @@ impl App {
         if text.is_empty() && !asked {
             return;
         }
+        // An edited message waits (in the box, still being edited) until the answer is done.
+        if self.chat.acts.editing.is_some() && self.chat.busy && !text.starts_with('/') {
+            return self.say("rewind_wait", &[]);
+        }
         self.chat.input.clear();
         self.chat.focus_input = true;
         // `category:command` names run as the old lines; an old name says its new one.
@@ -949,7 +1050,16 @@ impl App {
         if let Some(h) = &r.hint {
             self.chat.notice(h.clone(), false);
         }
-        let text = r.line;
+        let mut text = r.line;
+        // Enter on an edited message runs it again from there: `/msg:edit N words`.
+        if let Some(n) = self.chat.acts.editing.take() {
+            if !text.starts_with('/') {
+                text = format!("/msg:edit {} {text}", n + 1);
+            }
+        }
+        if self.action_line(&text) {
+            return;
+        }
         if self.front_end_command(&text) {
             return;
         }
@@ -984,9 +1094,23 @@ impl App {
     /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
     /// turn runs joins it, on the profile it has).
     fn message(&mut self, text: String, web: bool) {
+        self.message_as(text, web, true)
+    }
+
+    /// [`Self::message`]; `route` false runs it on the chosen model without Auto's question (an
+    /// Edit, a Resend or a replayed message: choosing it was the consent).
+    fn message_as(&mut self, text: String, web: bool, route: bool) {
         // Changed gate files not answered for: put back before anything else runs.
         if self.chat.gates.is_some() {
             self.answer_gates(false);
+        }
+        let mut text = text;
+        // A handoff note rides with the first message of the fresh session.
+        if let Some(seed) = self.chat.topics.as_mut().and_then(|t| t.take_seed()) {
+            if self.chat.shown.is_none() {
+                self.chat.shown = Some(text.clone());
+            }
+            text = format!("{seed}\n\n{text}");
         }
         let mut prompt = text.clone();
         if !self.chat.forced.is_empty() {
@@ -1017,7 +1141,7 @@ impl App {
             self.chat.mode.mode.kind()
         };
         self.chat.last_route = Some(kind);
-        if kind != Kind::Research && !self.chat.busy && self.auto_route(&prompt, kind) {
+        if route && kind != Kind::Research && !self.chat.busy && self.auto_route(&prompt, kind) {
             return;
         }
         self.send_as(kind, &prompt);
@@ -1059,6 +1183,7 @@ impl App {
                 prompt: prompt.to_string(),
                 kind,
                 shown: self.chat.shown.take(),
+                placed: self.chat.placed.take(),
             },
         ));
         let bus = self.bus.clone();
@@ -1090,6 +1215,7 @@ impl App {
 
     fn send_held(&mut self, held: Held) {
         self.chat.shown = held.shown;
+        self.chat.placed = held.placed;
         self.send_as(held.kind, &held.prompt);
         self.save_profile();
     }
@@ -1185,6 +1311,7 @@ impl App {
             text: shown.to_string(),
             queued: false,
             when: clock(),
+            turn: None,
         });
         match self.chat.conn {
             Conn::Ready(_) => self.send_now_with(&prompt, opts),
@@ -1299,10 +1426,12 @@ impl App {
             .shown
             .take()
             .unwrap_or_else(|| text_for_router(prompt));
+        let turn = self.chat.placed.take();
         self.chat.items.push(Item::User {
             text: shown,
             queued: false,
             when: clock(),
+            turn,
         });
         self.chat.planning = true;
         self.chat.busy = true;
@@ -1447,31 +1576,21 @@ impl App {
                 .unwrap_or(prompt)
                 .to_string()
         });
+        let turn = self.chat.placed.take();
+        self.chat.items.push(Item::User {
+            text: shown,
+            queued: false,
+            when: clock(),
+            turn,
+        });
         match &self.chat.conn {
-            Conn::Ready(_) => {
-                self.chat.items.push(Item::User {
-                    text: shown,
-                    queued: false,
-                    when: clock(),
-                });
-                self.send_now(prompt);
-            }
+            Conn::Ready(_) => self.send_now(prompt),
             Conn::Starting => {
-                self.chat.items.push(Item::User {
-                    text: shown,
-                    queued: false,
-                    when: clock(),
-                });
                 self.chat
                     .pending
                     .push((prompt.to_string(), SendOpts::default()));
             }
             Conn::None | Conn::Failed => {
-                self.chat.items.push(Item::User {
-                    text: shown,
-                    queued: false,
-                    when: clock(),
-                });
                 self.chat
                     .pending
                     .push((prompt.to_string(), SendOpts::default()));
@@ -1683,10 +1802,16 @@ impl App {
             ..ChatState::default()
         };
         let key = topics.index.chat.clone();
-        self.chat.items = items_from_blocks(topics.blocks(), |id| {
+        let topic = topics.index.current.clone();
+        self.chat.items = items_from_blocks(topics.blocks(), &topic, |id| {
             prism_core::checkpoint::can_undo(&ws.root, &key, id)
         });
         self.chat.session_id = topics.index.current().session.clone();
+        // A branch (or a topic an Edit cut) starts by forking the session it came from.
+        if self.chat.session_id.is_empty() {
+            self.chat.acts.start_from = topics.index.current().fork_from.clone();
+        }
+        self.chat.backend = topics.index.current().backend.clone();
         self.chat.shown_topic = Some(topics.index.current().label.clone());
         self.chat.topics = Some(topics);
         // The session resumes with the next message.
@@ -1720,7 +1845,8 @@ impl App {
             self.chat.session_id = now_on.1;
         }
         let root = self.ws().map(|w| w.root.clone());
-        self.chat.items = items_from_blocks(blocks, |id| {
+        let topic = now_on.0.clone();
+        self.chat.items = items_from_blocks(blocks, &topic, |id| {
             root.as_ref()
                 .is_some_and(|r| prism_core::checkpoint::can_undo(r, &key, id))
         });
@@ -1809,8 +1935,10 @@ impl App {
                         }
                         let mut toggle: Option<String> = None;
                         let mut link: Option<String> = None;
-                        let mut select_from: Option<(bool, String)> = None;
-                        let selectable = self.chat.topics.is_some() && !self.chat.busy;
+                        let mut menu: Option<actions::MenuAct> = None;
+                        let cx = self.chat.menu_ctx(self.is_remote());
+                        // The message the answers that follow belong to.
+                        let mut cur: Option<(String, usize)> = None;
                         for (n, item) in self.chat.items.iter().enumerate() {
                             let top = ui.cursor().min.y;
                             if let Some(id) =
@@ -1818,28 +1946,58 @@ impl App {
                             {
                                 toggle = Some(id);
                             }
-                            // Right-click on a message: "Select from here". The area sits on the
-                            // person's message (no links there) and on an answer's header line.
-                            let (mine, text) = match item {
-                                Item::User { text, .. } => (true, text),
-                                Item::Assistant { text, .. } => (false, text),
+                            // Right-click (a long press on touch) on a message: its actions. The
+                            // click area sits on the person's message (no links there) and on an
+                            // answer's header line; a right-click anywhere on an answer opens the
+                            // same menu, without taking its links' clicks.
+                            let (mine, text, turn) = match item {
+                                Item::User { text, turn, .. } => {
+                                    cur = turn.clone();
+                                    (true, text, turn.clone())
+                                }
+                                Item::Assistant { text, .. } => (false, text, cur.clone()),
                                 _ => continue,
                             };
-                            if !selectable {
-                                continue;
-                            }
                             let x = ui.min_rect().x_range();
-                            let bottom = if mine { ui.cursor().min.y } else { top + 30.0 };
-                            let rect = Rect::from_x_y_ranges(x, top..=bottom);
+                            let whole = Rect::from_x_y_ranges(x, top..=ui.cursor().min.y);
+                            let rect = if mine {
+                                whole
+                            } else {
+                                Rect::from_x_y_ranges(x, top..=top + 30.0)
+                            };
                             let r = ui.interact(rect, ui.id().with(("msg", n)), Sense::click());
-                            r.context_menu(|ui| {
-                                if menu_item(ui, Some(Icon::Check), "Select from here", true)
-                                    .clicked()
-                                {
-                                    select_from = Some((mine, text.clone()));
-                                    ui.close();
-                                }
-                            });
+                            let num = turn
+                                .as_ref()
+                                .map_or(String::new(), |(_, n)| format!(" {}", n + 1));
+                            let name = if mine {
+                                format!("Your message{num}")
+                            } else {
+                                format!("Answer{num}")
+                            };
+                            accessible_name(ui.ctx(), &r, &name);
+                            let body = !mine
+                                && ui.rect_contains_pointer(whole)
+                                && ui.input(|i| i.pointer.secondary_clicked());
+                            let open = if r.secondary_clicked() || body {
+                                Some(egui::SetOpenCommand::Bool(true))
+                            } else if r.clicked() {
+                                Some(egui::SetOpenCommand::Bool(false))
+                            } else {
+                                None
+                            };
+                            egui::Popup::menu(&r)
+                                .open_memory(open)
+                                .at_pointer_fixed()
+                                .show(|ui| {
+                                    actions::message_menu(
+                                        ui,
+                                        mine,
+                                        text,
+                                        turn.as_ref(),
+                                        &cx,
+                                        &mut menu,
+                                    )
+                                });
                         }
                         if !self.chat.partial.is_empty() {
                             let item = Item::Assistant {
@@ -1848,8 +2006,8 @@ impl App {
                             };
                             chat_item(ui, &item, &t, &self.chat.open_tools, &mut link, &who);
                         }
-                        if let Some((mine, text)) = select_from {
-                            self.select_from(mine, &text);
+                        if let Some(a) = menu {
+                            self.menu_act(a);
                         }
                         if let Some(url) = link {
                             (self.cfg.open_url)(&url);
@@ -1939,6 +2097,7 @@ impl App {
                                         text: user,
                                         queued: false,
                                         when: String::new(),
+                                        turn: None,
                                     };
                                     chat_item(ui, &item, t, &none, &mut link, &who);
                                 }
@@ -2600,11 +2759,13 @@ impl App {
         self.switch_card(ui);
         self.gates_card(ui);
         self.sandbox_card(ui);
+        self.action_cards(ui);
         self.topic_card(ui);
         if self.chat.select.is_some() {
             self.select_bar(ui, &t);
         }
         self.topic_bar(ui);
+        self.edit_bar(ui);
         let id = ui.id().with("chat_input_field");
         let ctx = ui.ctx().clone();
         let focused = ctx.memory(|m| m.has_focus(id));
@@ -3137,13 +3298,17 @@ fn activity_row(c: &mut ChatState, tools: &[(String, String)], checkpoint: Optio
 
 fn items_from_blocks(
     blocks: Vec<prism_core::topic_edit::Block>,
+    topic: &str,
     can_undo: impl Fn(&str) -> bool,
 ) -> Vec<Item> {
     use prism_core::topic_edit::Block;
     let mut out = Vec::new();
+    let mut n = 0;
     for b in blocks {
         match b {
             Block::Turn { user, answer, meta } => {
+                let turn = Some((topic.to_string(), n));
+                n += 1;
                 // Times, cost and tool rows when a window kept them (C-12).
                 let meta = prism_core::topic_edit::TurnMeta::parse(&meta);
                 let clock_at = |secs: u64| {
@@ -3160,6 +3325,7 @@ fn items_from_blocks(
                         text: user,
                         queued: false,
                         when: asked,
+                        turn,
                     });
                 }
                 // What the turn did, as its one row (Undo while it can be undone).
@@ -3201,7 +3367,9 @@ fn chat_item(
     who: &str,
 ) -> Option<String> {
     match item {
-        Item::User { text, queued, when } => {
+        Item::User {
+            text, queued, when, ..
+        } => {
             let rule_x = ui.cursor().min.x;
             let top = ui.cursor().min.y;
             ui.add_space(6.0);
@@ -3617,9 +3785,20 @@ fn open(
     effort: Option<&str>,
     kind: Kind,
     hide: &[std::path::PathBuf],
+    from: Option<prism_core::topics::ForkFrom>,
 ) -> anyhow::Result<(Started, std::sync::mpsc::Receiver<Event>)> {
     let setup = Setup::load(ws)?;
+    let model_setting = model;
     let (_, mut req) = setup.chat_session(ws, kind, model, resume, &[])?;
+    // Only the backend that ran the session can continue it; another starts fresh.
+    let mut pointer = false;
+    if let Some(f) = from {
+        let backend = req.spec.backend.clone();
+        if !prism_core::chatops::fork_spec(&mut req.spec, &f, &backend) {
+            req.spec.resume = None;
+            pointer = true;
+        }
+    }
     if let Some(e) = effort {
         req.spec.effort = e.to_string();
     }
@@ -3650,12 +3829,19 @@ fn open(
                 .collect()
         })
         .unwrap_or_default();
+    let window = prism_core::settings::model_window(
+        &setup.config,
+        model_setting.unwrap_or(&setup.config.model),
+    );
     let (control, events) = prism_core::session::start(&backend, &req)?.into_parts();
     Ok((
         Started {
             control,
             model,
             limits,
+            window,
+            backend: req.spec.backend.clone(),
+            pointer,
         },
         events,
     ))

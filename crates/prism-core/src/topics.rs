@@ -71,6 +71,30 @@ pub struct Thread {
     /// Messages were moved into this topic from elsewhere: its session never saw them, so its
     /// own file is named in the access line (they reach the agent by search, not by replay).
     pub moved_in: bool,
+    /// Where the topic's next session starts when it has none yet: a fork of this session at
+    /// this message (Branch from here, an Edit or a Resend of an earlier message).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<ForkFrom>,
+    /// Text for the agent that rides with the topic's next message (a handoff note), once.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub seed: String,
+    /// The handoff was suggested for this session and not taken: not again until the
+    /// conversation is compacted (or handed off).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handoff_offered: bool,
+}
+
+/// A session and one of its assistant messages: a new session continues it up to there, under
+/// its own id (the old one stays as it was).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ForkFrom {
+    pub session: String,
+    /// The backend that ran `session` (only that backend can continue it).
+    #[serde(default)]
+    pub backend: String,
+    /// The backend's id of the assistant message to stop at; empty: the whole session.
+    #[serde(default)]
+    pub at: String,
 }
 
 /// A chat's threads. Topics belong to this chat only: a new chat starts a new index.
@@ -1082,6 +1106,7 @@ impl Topics {
         let t = &mut self.index.threads[pos];
         if !session.is_empty() {
             t.session = session.into();
+            t.fork_from = None;
         }
         t.tokens = tokens;
         t.last_used = at;
@@ -1262,6 +1287,50 @@ impl Topics {
         }
         self.told.insert(cur, line.clone());
         format!("{line}\n\n{text}")
+    }
+
+    /// A message that goes to the current topic whatever its subject (an Edit, a Resend, a
+    /// replayed message): recorded, and the text to send (with the access line when due).
+    pub fn message_here(&mut self, text: &str) -> String {
+        let first = self.index.current().messages.is_empty();
+        self.record(text);
+        self.with_access(text, first)
+    }
+
+    /// The current topic's session starts again: the next message tells it the topics again.
+    pub fn forget_told(&mut self) {
+        let cur = self.index.current.clone();
+        self.told.remove(&cur);
+    }
+
+    /// The text that rides with the current topic's next message (a handoff note), taken once.
+    pub fn take_seed(&mut self) -> Option<String> {
+        let t = self.index.current_mut();
+        if t.seed.is_empty() {
+            return None;
+        }
+        let seed = std::mem::take(&mut t.seed);
+        self.save();
+        Some(seed)
+    }
+
+    /// Mark the handoff as suggested (`true`) for the current topic, or allow it again.
+    pub fn set_handoff_offered(&mut self, on: bool) {
+        let t = self.index.current_mut();
+        if t.handoff_offered != on {
+            t.handoff_offered = on;
+            self.save();
+        }
+    }
+
+    /// The number (from 0) of the current topic's last message, as its file has it.
+    pub fn last_turn(&self) -> Option<usize> {
+        let n = self
+            .blocks()
+            .iter()
+            .filter(|b| matches!(b, crate::topic_edit::Block::Turn { .. }))
+            .count();
+        n.checked_sub(1)
     }
 
     /// A message the user typed (not a command).

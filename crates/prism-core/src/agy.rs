@@ -644,6 +644,8 @@ mod tests {
             guard: Default::default(),
             hide: vec![],
             effort: String::new(),
+            resume_at: None,
+            fork_session: false,
         };
         let a = agy.args(&spec);
         let i = a.iter().position(|x| x == "--model").unwrap();
@@ -659,5 +661,21 @@ mod tests {
         assert_eq!(a[i + 1], "c1");
         let line: Value = serde_json::from_str(AgyCli::input(&spec, "hi").trim()).unwrap();
         assert_eq!(line["message"]["content"], "hi");
+        // agy cannot fork a conversation: a branch or an Edit starts fresh instead of
+        // continuing (and so changing) the chat's own conversation.
+        let from = crate::topics::ForkFrom {
+            session: "c1".into(),
+            backend: "agy".into(),
+            at: String::new(),
+        };
+        spec.resume = None;
+        assert!(!crate::chatops::fork_spec(&mut spec, &from, "agy"));
+        assert_eq!(spec.resume, None);
+        let from = crate::topics::ForkFrom {
+            backend: "claude".into(),
+            ..from
+        };
+        assert!(crate::chatops::fork_spec(&mut spec, &from, "claude"));
+        assert!(spec.fork_session);
     }
 }

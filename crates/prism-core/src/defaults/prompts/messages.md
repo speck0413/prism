@@ -144,6 +144,45 @@ auto_switch_yes: Switch
 auto_switch_keep: Keep {{from}}
 auto_switched: Now on {{to}}.
 model_switch_fresh: {{to}} starts a new conversation: it can't continue the one {{from}} had, so it is pointed to this topic's messages instead.
+actions_no_topics: This chat keeps no topics, so its messages have no actions.
+rewind_context: What was said before this message is in {{path}}; read it if you need it.
+rewind_ask: You sent {{count}} more {{what}} after this one. What happens to {{them}}?
+rewind_delete: Delete the later ones
+rewind_replay: Replay them
+rewind_cancel: Cancel
+rewind_undo: Also undo their file changes ({{n}} Code {{turns}})
+rewind_cancelled: Nothing changed.
+rewind_no_message: There is no message {{n}} in this topic. /msg:list numbers them.
+rewind_no_text: Type the new words after the number: /msg:edit 2 new words
+rewind_wait: Wait until the answer is finished, then try again.
+replay_paused: Replay paused: {{count}} {{what}} still to send.
+replay_go: Go on
+replay_stop: Stop the replay
+replay_stopped: Replay stopped: {{count}} {{what}} not sent.
+branch_name: {{name}} (branch)
+branch_note: Branched from {{place}} after message {{n}}.
+branched: Branched into a new chat: {{name}}
+handoff_suggest: This conversation is long: {{pct}}% of {{model}}'s {{window}} context. It shortens itself at 70%. Hand it off to a fresh start?
+handoff_ask: Shorten this conversation? Compact shortens it in place; a handoff starts fresh from a note {{model}} writes.
+handoff_compact: Compact
+handoff_here: Hand off here
+handoff_new: Hand off to a new chat
+handoff_later: Not now
+handoff_writing: {{model}} is writing the handoff note.
+handoff_note_here: Handed off: a fresh conversation starts here from this note.{{note_break}}{{note}}
+handoff_note_new: Started from a handoff note of {{place}}.{{note_break}}{{note}}
+handoff_name: {{name}} (continued)
+handoff_cancelled: Handoff cancelled. The conversation goes on as it was.
+handoff_failed: The handoff note couldn't be written: {{why}}
+handoff_new_done: Handed off to a new chat: {{name}}
+compact_none: {{model}} starts each message fresh, so there is nothing to compact.
+compact_wait: Wait until the answer is finished, then compact.
+edit_bar: Editing message {{n}}. Enter runs it again from there; Esc cancels.
+handoff_edit: Handoff note for {{where}}, written by {{model}}. Change it below if you like: Enter uses it, Esc cancels.
+handoff_where_here: a fresh start in this chat
+handoff_where_new: a new chat
+actions_keys_mine: c Copy · e Edit · r Resend · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
+actions_keys_answer: c Copy · b Branch from here · f Summarize and fork · l Summarize and clear · h Hand off · any other key closes
 model_switch_context: This conversation began on another model. What was said so far is in {{path}}; read it if you need it.
 fallback_out_of_tokens: {{from}} is out of tokens{{until}}.
 fallback_unreachable: {{from}} can't be reached.

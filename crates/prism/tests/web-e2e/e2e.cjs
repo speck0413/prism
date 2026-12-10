@@ -355,6 +355,30 @@ let page;
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
+    // The actions of a message: a right-click opens one menu; Edit an earlier message and
+    // delete the later ones, so only the edited path stays.
+    for (const w of ['alpha', 'beta']) {
+      await box.fill(w); await box.press('Enter');
+      await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
+      await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    }
+    const mine = log.locator('.app-msg.user:not(.command)');
+    await mine.nth(1).click({ button: 'right' });
+    const acts = page.getByRole('menu', { name: 'Message actions' });
+    await acts.waitFor();
+    const items = await acts.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.querySelector('.app-choice-main > span').textContent));
+    check(items.join('|') === 'Copy|Edit|Resend|Branch from here|Summarize and fork|Summarize and clear|Hand off', 'your message offers its actions: ' + items.join(', '));
+    await shot(page, 'message-actions');
+    await acts.getByRole('menuitem', { name: /^Edit/ }).click();
+    check((await box.inputValue()) === 'alpha', 'Edit puts the words in the box');
+    await box.fill('gamma'); await box.press('Enter');
+    const later = log.locator('.app-ask').last();
+    await later.getByRole('button', { name: 'Delete the later ones' }).click();
+    // The fake has no message ids, so the session starts fresh, told where the earlier messages are.
+    await log.locator('.app-msg.assistant', { hasText: /read it if you need it\.\s*gamma/ }).waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    const left = await mine.evaluateAll((els) => els.map((e) => e.dataset.text));
+    check(left.join('|') === 'second|gamma' && await log.getByText('echo beta').count() === 0, 'only the edited path stays: ' + left.join(', '));
     // The second chat goes on working while the person looks at the first one.
     await box.fill('slow');
     await box.press('Enter');

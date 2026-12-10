@@ -316,6 +316,7 @@ impl App {
             text: text.to_string(),
             queued: self.chat.busy(),
             at: super::words::clock_now(),
+            turn: None,
         });
         match &self.chat.live {
             Some(c) => {
@@ -458,6 +459,7 @@ impl App {
             text,
             queued: false,
             at: super::words::clock_now(),
+            turn: None,
         });
     }
 }

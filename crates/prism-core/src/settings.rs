@@ -391,6 +391,40 @@ pub struct ModelChoice {
     /// Its thinking is only on or off (`off` and one level that means on).
     #[serde(default)]
     pub on_off: bool,
+    /// Its whole context window in tokens ([`model_window`]): what the chat's context bar and
+    /// the handoff suggestion measure against.
+    #[serde(default)]
+    pub window: u64,
+}
+
+/// The whole context window of a model setting (`auto` is the small size, a family, an id or a
+/// model of your own): its entry's `context_window` when set, else the model catalogue's, else
+/// 200k.
+pub fn model_window(config: &Config, setting: &str) -> u64 {
+    let setting = if setting.is_empty() || setting == "auto" {
+        config.route.small.as_str()
+    } else {
+        setting
+    };
+    let mut id = setting.to_string();
+    if let Some(e) = config.model_entry(setting) {
+        if e.context_window > 0 {
+            return e.context_window;
+        }
+        if e.is_pi() || !e.base_url.is_empty() {
+            return crate::compaction::DEFAULT_WINDOW;
+        }
+        if !e.model.is_empty() {
+            id = e.model.clone();
+        }
+    }
+    let m = models::Models::new(config);
+    let r = m.resolve(crate::claude::PROVIDER, &id);
+    m.catalogue()
+        .find(crate::claude::PROVIDER, &r.id)
+        .map(|x| x.context)
+        .filter(|c| *c > 0)
+        .unwrap_or(crate::compaction::DEFAULT_WINDOW)
 }
 
 /// What a chat's Model and effort picker offers, and the defaults a chat starts on.
@@ -467,6 +501,7 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
         own: false,
         efforts: efforts("auto"),
         on_off: thinking_on_off(&structured["models"][&small]),
+        window: model_window(&config, "auto"),
     }];
     for r in &rows {
         models.push(ModelChoice {
@@ -477,6 +512,7 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             own: false,
             efforts: efforts(&r.family),
             on_off: false,
+            window: model_window(&config, &r.family),
         });
     }
     if let Some(own) = structured["models"].as_object() {
@@ -491,6 +527,7 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
                     own: true,
                     efforts: efforts(name),
                     on_off: thinking_on_off(e),
+                    window: model_window(&config, name),
                 });
             }
         }

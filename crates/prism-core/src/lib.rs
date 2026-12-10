@@ -13,6 +13,7 @@ pub mod breakdown;
 pub mod build;
 pub mod canary;
 pub mod catalogue;
+pub mod chatops;
 pub mod check;
 pub mod checkpoint;
 pub mod checkup;

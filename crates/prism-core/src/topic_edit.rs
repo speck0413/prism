@@ -12,8 +12,8 @@
 use crate::config::TopicsConfig;
 use crate::templates;
 use crate::topics::{
-    chats_dir, header, make_brief, now, topic_file, Index, Thread, MAX_MESSAGES, MAX_MESSAGE_CHARS,
-    TURN_MARK,
+    chats_dir, header, make_brief, now, topic_file, topic_file_rel, ForkFrom, Index, Thread,
+    MAX_MESSAGES, MAX_MESSAGE_CHARS, TURN_MARK,
 };
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
@@ -43,6 +43,16 @@ pub enum Target {
     NewChat { label: String },
     /// Gone: removed from the topic file, a note left in their place.
     Delete,
+}
+
+/// What [`Editor::rewind`] took out of a topic: the turns, oldest first (what the person wrote
+/// and the turn's meta), whether anything was said before them, and where the next session
+/// continues from (`None`: a fresh one).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cut {
+    pub dropped: Vec<(String, Option<TurnMeta>)>,
+    pub had_history: bool,
+    pub from: Option<ForkFrom>,
 }
 
 /// Where an edit put things: the chat and topic (empty for a delete) and how many messages.
@@ -80,6 +90,15 @@ pub struct TurnMeta {
     /// The checkpoint taken before a Code turn that changed files (see `checkpoint.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
+    /// The backend session that answered, and the backend that ran it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
+    /// The backend's id of the turn's last assistant message (Claude only): a session can be
+    /// continued up to here (Edit, Resend and Branch from here).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msg: String,
 }
 
 impl TurnMeta {
@@ -597,6 +616,188 @@ impl<'a> Editor<'a> {
 
     /// The topic and its file are gone; links to it are dropped. A chat left with no topic gets
     /// one empty topic (it no longer shows in the chat list).
+    /// The turn `n` (from 0) of a topic: what the person wrote and its meta (when known).
+    pub fn turn(&self, chat: &str, topic: &str, n: usize) -> Option<(String, Option<TurnMeta>)> {
+        turns(&self.blocks(chat, topic))
+            .nth(n)
+            .and_then(|b| match b {
+                Block::Turn { user, meta, .. } => Some((user.clone(), TurnMeta::parse(meta))),
+                Block::Note(_) => None,
+            })
+    }
+
+    /// Turn `n` (from 0) of the topic and every turn after it leave its file (no note is left:
+    /// an Edit or a Resend runs again from there). The topic's next session continues the old
+    /// one up to the turn before (`fork_from`) when that turn's message id is known, else it
+    /// starts fresh. What was cut: the turns, oldest first.
+    pub fn rewind(&self, chat: &str, topic: &str, n: usize) -> Result<Cut> {
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        let backend = idx.thread(topic).context("no such topic")?.backend.clone();
+        let blocks = self.blocks(chat, topic);
+        let pos = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b, Block::Turn { .. }))
+            .nth(n)
+            .map(|(i, _)| i)
+            .context("no such message")?;
+        let kept = blocks[..pos].to_vec();
+        let dropped: Vec<(String, Option<TurnMeta>)> = turns(&blocks[pos..])
+            .filter_map(|b| match b {
+                Block::Turn { user, meta, .. } => Some((user.clone(), TurnMeta::parse(meta))),
+                Block::Note(_) => None,
+            })
+            .collect();
+        let before = turns(&kept).last().and_then(|b| match b {
+            Block::Turn { meta, .. } => TurnMeta::parse(meta),
+            Block::Note(_) => None,
+        });
+        let from = before
+            .as_ref()
+            .filter(|m| !m.session.is_empty() && !m.msg.is_empty())
+            .map(|m| ForkFrom {
+                session: m.session.clone(),
+                backend: if m.backend.is_empty() {
+                    backend.clone()
+                } else {
+                    m.backend.clone()
+                },
+                at: m.msg.clone(),
+            });
+        self.write(&mut idx, topic, &kept);
+        if let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) {
+            t.session.clear();
+            t.tokens = 0;
+            t.fork_from = from.clone();
+        }
+        idx.save(self.ws)?;
+        Ok(Cut {
+            dropped,
+            had_history: turns(&kept).count() > 0,
+            from,
+        })
+    }
+
+    /// A new chat with the topic's conversation up to and including turn `n` (from 0); the
+    /// original stays as it is. Its session forks the original's at that turn's message when
+    /// the id is known; otherwise it is pointed at its own copy of the messages.
+    pub fn branch_chat(&self, chat: &str, topic: &str, n: usize) -> Result<Done> {
+        let src = Index::load(self.ws, chat).context("no such chat")?;
+        let thread = src.thread(topic).context("no such topic")?.clone();
+        let blocks = self.blocks(chat, topic);
+        let end = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b, Block::Turn { .. }))
+            .nth(n)
+            .map(|(i, _)| i)
+            .context("no such message")?;
+        let mut kept = blocks[..=end].to_vec();
+        let meta = match &blocks[end] {
+            Block::Turn { meta, .. } => TurnMeta::parse(meta),
+            Block::Note(_) => None,
+        };
+        let id = self.new_chat_id();
+        let mut idx = Index::fresh(&id, &thread.backend, "");
+        idx.name = self.msg("branch_name", &[("name", &src.name())]);
+        idx.imported = src.imported.clone();
+        {
+            let t = &mut idx.threads[0];
+            t.label = thread.label.clone();
+            t.files = thread.files.clone();
+            t.last_used = now();
+            t.fork_from = meta
+                .as_ref()
+                .filter(|m| !m.session.is_empty() && !m.msg.is_empty())
+                .map(|m| ForkFrom {
+                    session: m.session.clone(),
+                    backend: if m.backend.is_empty() {
+                        thread.backend.clone()
+                    } else {
+                        m.backend.clone()
+                    },
+                    at: m.msg.clone(),
+                });
+            // No session to fork: the agent finds what was said in the topic's own file.
+            t.moved_in = t.fork_from.is_none();
+        }
+        let place = self.place(&src, topic);
+        kept.push(Block::Note(self.msg(
+            "branch_note",
+            &[("place", &place), ("n", &(n + 1).to_string())],
+        )));
+        self.write(&mut idx, "t1", &kept);
+        idx.save(self.ws)?;
+        Ok(Done {
+            count: n + 1,
+            chat: id,
+            topic: "t1".into(),
+        })
+    }
+
+    /// Hand the topic off in place: a note in its file, and its next session starts fresh from
+    /// the note (`seed`); what was said stays in the file.
+    pub fn hand_off_here(&self, chat: &str, topic: &str, note: &str) -> Result<()> {
+        let mut idx = Index::load(self.ws, chat).context("no such chat")?;
+        idx.thread(topic).context("no such topic")?;
+        let note = &safe_note(note);
+        let mut blocks = self.blocks(chat, topic);
+        blocks.push(Block::Note(self.msg(
+            "handoff_note_here",
+            &[("note", note), ("note_break", "\n\n")],
+        )));
+        let path = self.ws.root.join(topic_file_rel(chat, topic));
+        let seed = templates::text(
+            Some(self.ws),
+            "handoff-start",
+            &[("note", note), ("path", &path.display().to_string())],
+        );
+        self.write(&mut idx, topic, &blocks);
+        if let Some(t) = idx.threads.iter_mut().find(|t| t.id == topic) {
+            t.session.clear();
+            t.tokens = 0;
+            t.fork_from = None;
+            t.handoff_offered = false;
+            t.seed = seed;
+        }
+        idx.save(self.ws)
+    }
+
+    /// A new chat that starts from the topic's handoff note: the note rides with its first
+    /// message, and the old topic is imported (readable, never pasted). The original is kept.
+    pub fn hand_off_new(&self, chat: &str, topic: &str, note: &str) -> Result<Done> {
+        let src = Index::load(self.ws, chat).context("no such chat")?;
+        let thread = src.thread(topic).context("no such topic")?.clone();
+        let note = &safe_note(note);
+        let id = self.new_chat_id();
+        let mut idx = Index::fresh(&id, &thread.backend, "");
+        idx.name = self.msg("handoff_name", &[("name", &src.name())]);
+        idx.imported = vec![format!("{chat}/{topic}")];
+        let path = self.ws.root.join(topic_file_rel(chat, topic));
+        {
+            let t = &mut idx.threads[0];
+            t.label = thread.label.clone();
+            t.last_used = now();
+            t.seed = templates::text(
+                Some(self.ws),
+                "handoff-start",
+                &[("note", note), ("path", &path.display().to_string())],
+            );
+        }
+        let place = self.place(&src, topic);
+        let blocks = vec![Block::Note(self.msg(
+            "handoff_note_new",
+            &[("place", &place), ("note", note), ("note_break", "\n\n")],
+        ))];
+        self.write(&mut idx, "t1", &blocks);
+        idx.save(self.ws)?;
+        Ok(Done {
+            count: 0,
+            chat: id,
+            topic: "t1".into(),
+        })
+    }
+
     pub fn delete_topic(&self, chat: &str, topic: &str) -> Result<()> {
         let mut idx = Index::load(self.ws, chat).context("no such chat")?;
         idx.thread(topic).context("no such topic")?;
@@ -605,6 +806,18 @@ impl<'a> Editor<'a> {
         idx.save(self.ws)?;
         self.forget_imports(|r| r == format!("{chat}/{topic}"))
     }
+}
+
+/// A note's lines that would read as a heading of the topic file get a space in front.
+fn safe_note(note: &str) -> String {
+    note.trim()
+        .lines()
+        .map(|l| match l.trim_end() {
+            "## user" | "## assistant" | "## note" => format!(" {l}"),
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn backend_of(idx: &Index) -> String {
