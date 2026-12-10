@@ -28,12 +28,16 @@ n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/starts"
 printf '%s\0' "$@" > "$D/argv.$n"
 sid="live-$n"
+# The init names the model it was started on, as claude does.
+model=fake
+prev=
+for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
 inited=0
 content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
   if [ $inited = 0 ]; then
-    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"fake","tools":[],"mcp_servers":[]}'
+    echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"'$model'","tools":[],"mcp_servers":[]}'
     inited=1
   fi
   if [ "$text" = slow ]; then
@@ -44,6 +48,9 @@ while IFS= read -r line; do
     else
       reply="handled slow"
     fi
+  elif [ -f "$D/say.$text" ]; then
+    # A reply of the test's own (already escaped for JSON), e.g. markdown.
+    reply=$(cat "$D/say.$text")
   else
     reply="echo $text"
   fi

@@ -301,7 +301,7 @@ impl App {
             forget_confirm: None,
             path_dialog: None,
             log: Vec::new(),
-            show_models: false,
+            show_models: true,
             toasts: Vec::new(),
             main_rect: egui::Rect::NOTHING,
             toast_lift: 0.0,
@@ -753,7 +753,7 @@ impl App {
             stop,
             initialised: true,
         });
-        self.show_models = false;
+        self.show_models = true;
         self.refresh_show_models();
         self.preload_reloadable();
         self.on_view_shown(Main::Chat);
@@ -1131,7 +1131,7 @@ impl App {
 }
 
 impl App {
-    /// Model choices are shown (Options, "Show model choices"); tests read it.
+    /// Model choices are shown (Options, "Show models"); tests read it.
     pub fn models_shown(&self) -> bool {
         self.show_models
     }

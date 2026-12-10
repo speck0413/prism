@@ -367,7 +367,8 @@ impl Default for SandboxConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Show model lists, pickers and model columns (default off: auto mode picks the model).
+    /// Show the model and effort where you chat and run, with their pickers, model lists and
+    /// model columns (default on; off hides them).
     /// The TUI and egui read it through [`Config::show_models`].
     pub show_models: bool,
     /// Characters of a tool result shown in a conversation view.
@@ -377,7 +378,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            show_models: false,
+            show_models: true,
             preview_chars: 200,
         }
     }
@@ -825,7 +826,7 @@ impl Config {
         Self::parse(&text).with_context(|| ws.config_path().display().to_string())
     }
 
-    /// Whether front ends show models (`[ui] show_models`, default false).
+    /// Whether front ends show models (`[ui] show_models`, default true).
     pub fn show_models(&self) -> bool {
         self.ui.show_models
     }
@@ -1011,7 +1012,7 @@ mod tests {
         assert_eq!(council.members[1].name, "skeptic");
         assert_eq!(council.chair.agent, "council-chair");
         assert_eq!(c.model, "auto");
-        assert!(!c.show_models());
+        assert!(c.show_models());
     }
 
     #[test]

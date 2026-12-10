@@ -249,6 +249,11 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "session.detach" => session_detach(c),
         "session.send" => session_send(c),
         "session.control" => session_control(c),
+        "session.model" => session_model(c),
+        "chats" => chats_list(c),
+        "chat.delete" => chat_delete(c),
+        "chat.choices" => chat_choices(c),
+        "slash.list" => slash_list(c),
         "run" => run(c),
         "logs" => logs(c),
         "context" => context_breakdown(c),
@@ -435,12 +440,160 @@ fn sessions_list(c: &Call) -> Res {
     Ok(json!({ "sessions": sessions::rows(&ws) }))
 }
 
+/// `effort` of a request: one of the levels Claude Code takes, or empty for its default.
+fn effort_param(c: &Call) -> Result<Option<&str>, RpcError> {
+    let e = c.opt_str("effort")?;
+    if let Some(e) = e {
+        if !e.is_empty() && !prism_core::settings::EFFORTS.contains(&e) {
+            return Err(err(
+                ErrorKind::BadParams,
+                format!(
+                    "`effort` is empty or one of {}",
+                    prism_core::settings::EFFORTS.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(e)
+}
+
+/// `chat` of a request: `new`, or a saved chat of the workspace.
+fn chat_param<'a>(c: &'a Call, ws: &Workspace) -> Result<Option<&'a str>, RpcError> {
+    let Some(chat) = c.opt_str("chat")? else {
+        return Ok(None);
+    };
+    if chat != "new" {
+        check_name(chat).map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+        if prism_core::topics::Index::load(ws, chat).is_none() {
+            return Err(err(ErrorKind::NotFound, format!("no chat {chat}")));
+        }
+    }
+    Ok(Some(chat))
+}
+
 fn session_start(c: &Call) -> Res {
     let ws = c.ws()?;
     let model = c.opt_str("model")?;
+    let effort = effort_param(c)?;
+    let chat = chat_param(c, &ws)?;
     check_claude(c, &ws)?;
-    let id = sessions::start_in(&ws, model, c.flag("routed", false)).map_err(internal)?;
+    let id = sessions::start_in(
+        &ws,
+        &sessions::StartOpts {
+            model,
+            effort,
+            routed: c.flag("routed", false),
+            chat,
+        },
+    )
+    .map_err(internal)?;
     Ok(json!({ "id": id }))
+}
+
+/// The chat's model and effort from its next message on (a routed holder restarts its session
+/// with `--resume` when they differ from what it runs).
+fn session_model(c: &Call) -> Res {
+    let (_, paths) = c.session()?;
+    let model = c.opt_str("model")?.unwrap_or("auto");
+    let effort = effort_param(c)?;
+    if paths.read_state().is_some_and(|s| s.status.is_over()) {
+        return Err(err(
+            ErrorKind::SessionEnded,
+            format!("session {} has ended", c.session_id()?),
+        ));
+    }
+    let line = json!({ "model": model, "effort": effort });
+    paths.command(&format!("model {line}")).map_err(internal)?;
+    Ok(json!({ "ok": true }))
+}
+
+/// The saved chats of the workspace that have a message, most recently used first: a title (the
+/// chat's first topic), when it was last used, what it cost, and the live session running it.
+fn chats_list(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let records = prism_core::stats::load(&ws, None).unwrap_or_default();
+    let cfg = detached::settings(&ws);
+    let live: HashMap<String, String> = detached::list(&ws)
+        .into_iter()
+        .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
+        .map(|s| (s.chat, s.id))
+        .collect();
+    let chats: Vec<Value> = prism_core::topics::Index::all(&ws)
+        .into_iter()
+        .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
+        .map(|i| {
+            let sessions: Vec<&str> = i
+                .threads
+                .iter()
+                .map(|t| t.session.as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let cost: f64 = records
+                .iter()
+                .filter(|r| sessions.contains(&r.session_id.as_str()))
+                .map(|r| r.cost_usd)
+                .sum();
+            let topics = i.threads.iter().filter(|t| !t.messages.is_empty()).count();
+            json!({
+                "id": i.chat,
+                "title": i.name(),
+                "last_used": i.last_used(),
+                "cost_usd": cost,
+                "topics": topics,
+                "session": live.get(&i.chat),
+            })
+        })
+        .collect();
+    Ok(json!({ "chats": chats }))
+}
+
+/// Delete a saved chat and its topic files; a session running it is stopped first.
+fn chat_delete(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let chat = c.str("chat")?;
+    check_name(chat).map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    if prism_core::topics::Index::load(&ws, chat).is_none() {
+        return Err(err(ErrorKind::NotFound, format!("no chat {chat}")));
+    }
+    for s in detached::list(&ws)
+        .into_iter()
+        .filter(|s| s.chat == chat && !s.status.is_over())
+    {
+        sessions::stop_in(&ws, &s.id).map_err(internal)?;
+    }
+    let cfg = Config::load(&ws).map_err(internal)?;
+    prism_core::topic_edit::Editor::new(&ws, &cfg.topics)
+        .delete_chat(chat)
+        .map_err(internal)?;
+    Ok(json!({ "ok": true }))
+}
+
+/// What a chat's Model and effort picker offers.
+fn chat_choices(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let choices = prism_core::settings::chat_choices(&ws).map_err(internal)?;
+    serde_json::to_value(choices).map_err(internal)
+}
+
+/// The slash commands of `prompts/commands.md` that match what is typed after `/` (all for an
+/// empty query), best first, the way the chat windows' popup lists them.
+fn slash_list(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let cmds = prism_core::slash::all(Some(&ws));
+    let query = c.opt_str("query")?.unwrap_or("");
+    let list: Vec<Value> = prism_core::slash::matching(&cmds, query)
+        .into_iter()
+        .map(|k| {
+            json!({
+                "name": k.name,
+                "category": k.category(),
+                "args": k.args,
+                "about": k.about,
+                "completion": prism_core::slash::completion(k),
+            })
+        })
+        .collect();
+    Ok(json!({ "commands": list }))
 }
 
 fn session_attach(c: &Call) -> Res {

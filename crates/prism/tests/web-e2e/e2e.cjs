@@ -136,9 +136,116 @@ let page;
     check(await log.getByText('echo hello').count() === 1, 'switching back shows the conversation once');
 
     const tab = (t) => page.locator('.ui-bottombar').getByRole('button', { name: t }).click();
+    const D = process.env.PRISM_TEST_DIR;
+
+    // Markdown: headings, lists, code with Copy, tables and links are drawn, never raw.
+    const md = ['# Plan', 'Some **bold** and *soft* words with `code` and a [link](https://example.com).', '',
+      '- first item', '- second item', '  1. nested one', '', '```rust', 'fn main() {}', '```', '',
+      '| Name | Cost |', '|---|---:|', '| haiku | $1 |', '| opus | $5 |', '', '> a quote', '',
+      'Not a tag: <script>alert(1)</script>'].join('\n');
+    fs.writeFileSync(`${D}/say.md`, JSON.stringify(md).slice(1, -1));
+    await box.fill('md');
+    await box.press('Enter');
+    const ans = log.locator('.app-msg.assistant.md').last();
+    await ans.locator('h3', { hasText: 'Plan' }).waitFor({ timeout: 20000 });
+    check(await ans.locator('strong', { hasText: 'bold' }).count() === 1, 'bold is drawn');
+    check(await ans.locator('ul > li').first().innerText() === 'first item', 'a list is drawn');
+    check(await ans.locator('ol li', { hasText: 'nested one' }).count() === 1, 'a nested list is drawn');
+    check(await ans.locator('table td', { hasText: 'opus' }).count() === 1, 'a table is drawn');
+    check(await ans.locator('a[href="https://example.com"][target=_blank]').count() === 1, 'a link opens in a new tab');
+    check(await ans.locator('script').count() === 0 && (await ans.innerText()).includes('<script>'), 'HTML from the model stays text');
+    check(!(await ans.innerText()).includes('**'), 'no raw markdown marks');
+    await ans.getByRole('button', { name: 'Copy rust' }).click();
+    await page.locator('.ui-toast', { hasText: /Copied|copy/ }).first().waitFor();
+    await shot(page, 'chat-markdown');
+
+    // Model and effort: the chip shows the real model; the sheet changes it for the next message.
+    const chip = page.locator('#model-chip');
+    await chip.waitFor();
+    const chipText = await chip.innerText();
+    check(/^Auto · Default/.test(chipText.trim()), `the chip says Auto (${chipText.trim()})`);
+    check(await log.locator('.app-model-tag', { hasText: 'Haiku 5.5' }).count() > 0, 'a reply says which model answered');
+    await chip.click();
+    const msheet = page.getByRole('dialog', { name: 'Model and effort' });
+    await msheet.waitFor();
+    check(await msheet.getByRole('menuitemradio', { name: 'Auto', exact: true }).isVisible(), 'Auto comes first, on its own');
+    await shot(page, 'model-sheet');
+    const sonnet = msheet.getByRole('menuitemradio', { name: /Sonnet 5\.5/ });
+    check(await sonnet.count() === 1, 'the families are listed by their real names');
+    await sonnet.click();
+    await msheet.getByRole('menuitemradio', { name: 'High', exact: true }).click();
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    check(/^Sonnet 5\.5 · High/.test((await chip.innerText()).trim()), 'the chip shows the new choice by its real name');
+    await shot(page, 'model-chip-changed');
+    await box.fill('after');
+    await box.press('Enter');
+    await log.getByText('echo after').waitFor({ timeout: 20000 });
+    const starts = Number(fs.readFileSync(`${D}/starts`, 'utf8'));
+    const argv = fs.readFileSync(`${D}/argv.${starts}`, 'utf8').split('\0');
+    check(argv[argv.indexOf('--effort') + 1] === 'high', 'the next message ran with the chosen effort');
+    check(argv.includes('--resume'), 'the session went on with the same conversation');
+    check(/sonnet/.test(argv[argv.indexOf('--model') + 1]), 'the next message ran on the chosen model');
+    await log.locator('.app-model-tag', { hasText: 'Sonnet 5.5' }).waitFor();
+
+    // The command popup: / lists the commands by group; typing filters; Enter runs /help.
+    await box.fill('/');
+    const pop = page.getByRole('listbox', { name: 'Commands' });
+    await pop.waitFor();
+    check(await pop.getByText('Topic', { exact: true }).isVisible(), 'the commands are grouped');
+    await shot(page, 'slash-popup');
+    await box.fill('/hel');
+    await page.waitForFunction(() => document.querySelectorAll('#slash [role=option]').length < 5);
+    check((await pop.getByRole('option').first().innerText()).startsWith('/help'), 'typing filters the commands, best first');
+    await box.press('Enter');
+    await log.locator('.app-note.prism', { hasText: '/topic:new' }).waitFor({ timeout: 20000 });
+    check(!(await pop.isVisible()), 'the popup closes');
+    await shot(page, 'slash-help');
+
+    // Topics: a new topic from the header, then back to the first one.
+    const topicChip = page.locator('#topic-chip');
+    await topicChip.click();
+    const tsheet = page.getByRole('dialog', { name: 'Topics' });
+    await tsheet.waitFor();
+    await tsheet.getByLabel('Name of the new topic').fill('gear');
+    await shot(page, 'topic-sheet');
+    await tsheet.getByRole('button', { name: 'Start new topic' }).click();
+    await page.locator('#topic-chip', { hasText: 'gear' }).waitFor({ timeout: 20000 });
+    await shot(page, 'topic-new');
+    await topicChip.click();
+    await tsheet.waitFor();
+    check(await tsheet.getByRole('menuitemradio').count() >= 3, 'the switcher lists Auto and both topics');
+    await tsheet.getByRole('menuitemradio', { name: 'hello', exact: true }).click();
+    await page.locator('#topic-chip', { hasText: 'hello' }).waitFor({ timeout: 20000 });
+
+    // Chats: a new chat, the list, back to the first, and a delete that asks first.
+    await page.getByRole('button', { name: 'New chat' }).first().click();
+    await page.getByText('Ask Claude about demo').waitFor();
+    check((await page.locator('#chat-title').innerText()) === 'New chat', 'a new chat is empty');
+    await box.fill('second');
+    await box.press('Enter');
+    await log.getByText('echo second').waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: 'Chats' }).click();
+    const csheet = page.getByRole('dialog', { name: 'Chats' });
+    await csheet.getByRole('button', { name: /^Open chat second/ }).waitFor();
+    check(await csheet.getByRole('button', { name: /^Open chat hello/ }).count() === 1, 'the first chat is listed');
+    await shot(page, 'chats-list');
+    await csheet.getByRole('button', { name: /^Open chat hello/ }).click();
+    await log.getByText('echo hello').waitFor({ timeout: 20000 });
+    check(await log.getByText('echo second').count() === 0, 'switching shows the other chat');
+    await shot(page, 'chat-switched-back');
+    await page.getByRole('button', { name: 'Chats' }).click();
+    await csheet.getByRole('button', { name: /^Delete chat second/ }).click();
+    const conf = page.getByRole('dialog', { name: 'Delete this chat?' });
+    await conf.waitFor();
+    await shot(page, 'chat-delete-confirm');
+    await conf.getByRole('button', { name: 'Delete' }).click();
+    await page.locator('.ui-toast', { hasText: 'Chat deleted' }).waitFor();
+    await page.getByRole('button', { name: 'Chats' }).click();
+    await csheet.getByRole('button', { name: /^Open chat hello/ }).waitFor();
+    check(await csheet.getByRole('button', { name: /^Open chat second/ }).count() === 0, 'the deleted chat is gone');
+    await csheet.getByRole('button', { name: 'Close' }).click();
 
     // Runs: a run in `build` goes through (the fake agent makes the file the check looks for).
-    const D = process.env.PRISM_TEST_DIR;
     const nextShot = () => Number(fs.existsSync(`${D}/oneshot`) ? fs.readFileSync(`${D}/oneshot`, 'utf8') : 0) + 1;
     await pick.selectOption({ label: 'build' });
     await tab('Runs');
@@ -176,6 +283,8 @@ let page;
     check(await need.getByText('Choose next step').isVisible(), 'the needs-you card names the next step');
     check(await need.getByText('Task: make it work').isVisible(), 'the card says which task');
     for (const w of ['Add the missing fact', 'Split it', 'Stop here']) check(await need.getByRole('button', { name: w }).isVisible(), `option ${w}`);
+    check(await need.getByRole('button', { name: 'Try Sonnet 5.5 (the medium size)' }).isVisible(), 'the next size names its real model');
+    check(await need.getByText(/failed twice on Haiku 5\.5 \(the small size\)/).isVisible(), 'the card names the model that ran');
     await shot(page, 'runs-needs-you');
     await need.getByRole('button', { name: 'Split it' }).click();
     check(await need.getByRole('button', { name: 'Go on' }).isDisabled(), 'Go on waits for the line');
@@ -191,6 +300,20 @@ let page;
     await tab('Settings');
     await page.getByText('Check setup').first().waitFor();
     await shot(page, 'settings');
+    check(await page.locator('details[data-sec=mcp] summary', { hasText: 'MCP servers' }).isVisible(), 'Settings names MCP servers');
+    // Model sizes: real models, each with the efforts it takes.
+    const sizes = page.locator('details[data-sec=sizes]');
+    check(await sizes.locator('summary').innerText().then((s) => /Model sizes[\s\S]*Haiku 5\.5 · Sonnet 5\.5/.test(s)), 'the sizes name their models');
+    await sizes.locator('summary').click();
+    const small = sizes.getByLabel('Small model');
+    check((await small.locator('option').allInnerTexts()).join('|') === 'Haiku 5.5|Sonnet 5.5|Opus 5.5', 'the sizes list real models only');
+    check(await sizes.getByLabel('Small effort').locator('option').count() === 6, 'a Claude model offers its effort levels');
+    await small.selectOption({ label: 'Opus 5.5' });
+    await page.locator('.ui-toast', { hasText: 'Small: Opus 5.5' }).waitFor();
+    check(/small = "opus"/.test(fs.readFileSync(path.join(ROOT, 'demo/.prism/prism.toml'), 'utf8')), 'the project keeps its own size');
+    await shot(page, 'settings-sizes');
+    await small.selectOption({ label: 'Haiku 5.5' });
+    await page.locator('.ui-toast', { hasText: 'Small: Haiku 5.5' }).waitFor();
     await page.locator('details[data-sec=memory] summary').click();
     await page.getByText('Nothing is remembered yet.').waitFor();
     await page.getByLabel('New memory').fill('we use tabs');

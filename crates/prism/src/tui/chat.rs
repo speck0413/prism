@@ -62,6 +62,10 @@ pub(super) struct Chat {
     sid: String,
     succeeded: bool,
     pub(super) model: String,
+    /// The model's name for people ("Haiku 5.5"), from the catalogue; empty when unknown.
+    name: String,
+    /// The effort the next call asks for; empty is the model's default.
+    effort: String,
     family: Option<String>,
     model_override: Option<String>,
     limit: Option<u64>,
@@ -121,6 +125,8 @@ impl Chat {
             sid: String::new(),
             succeeded: false,
             model: String::new(),
+            name: String::new(),
+            effort: String::new(),
             family: None,
             model_override: None,
             limit: None,
@@ -168,12 +174,22 @@ impl Chat {
         self.live.as_ref().is_some_and(|c| c.is_busy())
     }
 
-    /// The model slot's words: its real family name.
-    pub fn model_label(&self, _show_models: bool) -> String {
+    /// The model slot's words: the real model and the effort ("Haiku 5.5 · Default"); under
+    /// Auto, "Auto · " and the model it picked.
+    pub fn model_label(&self, auto: bool) -> String {
+        let auto = auto && self.model_override.is_none();
+        if auto {
+            return format!("Auto · {}", words::effort(&self.effort));
+        }
         if self.model.is_empty() {
             return String::new();
         }
-        words::model_name(&self.model)
+        let name = if self.name.is_empty() {
+            words::model_name(&self.model)
+        } else {
+            self.name.clone()
+        };
+        format!("{name} · {}", words::effort(&self.effort))
     }
 
     /// How full the chat's window is, from the session's last call; `None` before the first.
@@ -203,6 +219,20 @@ impl Chat {
 }
 
 impl App {
+    /// A model id for people: its catalogue name ("Haiku 5.5"), else its family word.
+    pub(super) fn model_display(&self, id: &str) -> String {
+        let setup = &self.rl.setup;
+        setup
+            .backend(None)
+            .ok()
+            .and_then(|b| {
+                let m = setup.models.catalogue().find(b.provider()?, id)?;
+                Some(m.name.clone())
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| words::model_name(id))
+    }
+
     /// Work out the model the next session will use (and the context limit) without starting it.
     pub(super) fn refresh_model(&mut self) {
         let setup = &self.rl.setup;
@@ -215,6 +245,16 @@ impl App {
         );
         self.chat.model = spec.model.clone();
         self.chat.family = spec.family.clone();
+        self.chat.effort = spec.effort.clone();
+        self.chat.name = setup
+            .backend(Some(&spec.backend))
+            .ok()
+            .and_then(|b| {
+                let p = b.provider()?;
+                let m = setup.models.catalogue().find(p, &spec.model)?;
+                Some(m.name.clone())
+            })
+            .unwrap_or_default();
         self.chat.limit = setup.backend(None).ok().and_then(|b| {
             let p = b.provider()?;
             setup
@@ -290,6 +330,12 @@ impl App {
         let backend = setup.backend(Some(&req.spec.backend))?;
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
+        self.chat.effort = req.spec.effort.clone();
+        self.chat.name = backend
+            .provider()
+            .and_then(|p| setup.models.catalogue().find(p, &req.spec.model))
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
         self.chat.profile = Some(profile);
         let (control, events) = session::start(&backend, &req)?.into_parts();
         self.chat.gen += 1;
@@ -561,6 +607,9 @@ impl App {
             Event::Done(d) => self.chat_done(d),
             Event::User { text, cid } => self.remote_user_event(text, cid),
             Event::Routed { route } => self.remote_routed(&route),
+            // What a host's chat holder says (topics, help); its topic list is the host's.
+            Event::Note { text } => self.chat_note(text),
+            Event::Topics { .. } => {}
         }
     }
 
@@ -1301,7 +1350,7 @@ impl App {
                 )),
             },
             "model" if args.is_empty() => {
-                let label = self.chat.model_label(self.rl.setup.config.show_models());
+                let label = self.chat.model_label(self.rl.setup.config.model == "auto");
                 self.chat_note(format!("model: {label}"));
             }
             "web" if args.is_empty() => {
@@ -1317,7 +1366,7 @@ impl App {
             "model" => {
                 self.chat.model_override = Some(args.to_string());
                 self.refresh_model();
-                let label = self.chat.model_label(self.rl.setup.config.show_models());
+                let label = self.chat.model_label(self.rl.setup.config.model == "auto");
                 self.chat_note(format!("model: {label}"));
                 self.chat_restart_when_idle();
             }
@@ -1672,7 +1721,7 @@ fn tool_title(name: &str) -> String {
         "Write" => "Write file".into(),
         "Grep" | "Glob" => "Search".into(),
         "WebFetch" | "WebSearch" => "Web lookup".into(),
-        "Task" | "Agent" => "Helper".into(),
+        "Task" | "Agent" => "Subagent".into(),
         other => other.to_string(),
     }
 }

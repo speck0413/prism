@@ -27,6 +27,24 @@ const SECTIONS: [(Section, &str); 8] = [
     (Section::Options, "Options"),
 ];
 
+/// The one line under a section's title that says what it is.
+fn about(s: Section) -> &'static str {
+    match s {
+        Section::Checkup => "What works on this computer and in this folder.",
+        Section::Memory => "Facts Claude should always know about this project.",
+        Section::Mcp => "MCP servers give Claude extra tools, such as files or databases.",
+        Section::Agents => {
+            "Subagents are helpers with their own instructions, for jobs like reviewing."
+        }
+        Section::Skills => "Written know-how Claude loads only when a task needs it.",
+        Section::Extensions => "Extensions are small programs that add commands to Prism.",
+        Section::Models => {
+            "A family name such as \"haiku\" follows the newest model; pinning fixes one."
+        }
+        Section::Options => "How Prism looks and what it shows.",
+    }
+}
+
 /// The lists shown: the Models list only while `[ui] show_models` is on.
 fn visible(show_models: bool) -> Vec<(Section, &'static str)> {
     SECTIONS
@@ -167,10 +185,7 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
             let mut v = vec![
                 row("Theme", String::new(), "theme"),
                 row(
-                    &format!(
-                        "Show model choices (advanced): {}",
-                        if st.show_models { "on" } else { "off" }
-                    ),
+                    &format!("Show models: {}", if st.show_models { "on" } else { "off" }),
                     String::new(),
                     "show_models",
                 ),
@@ -187,8 +202,29 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
             ];
             if st.show_models {
                 let auto = st.model == "auto";
+                // The real model: the newest of a family, a model of your own, or the id.
+                let name = |m: &str| {
+                    st.models
+                        .iter()
+                        .find(|r| r.family == m && !r.name.is_empty())
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| {
+                            if st.config["models"][m].is_object() {
+                                m.to_string()
+                            } else {
+                                prism_core::words::model_name(m)
+                            }
+                        })
+                };
                 v.push(row(
-                    &format!("Model: {}", if auto { "Auto" } else { &st.model }),
+                    &format!(
+                        "Model: {}",
+                        if auto {
+                            "Auto".to_string()
+                        } else {
+                            name(&st.model)
+                        }
+                    ),
                     if auto {
                         "Auto: Prism picks the model for each step.".to_string()
                     } else {
@@ -544,7 +580,15 @@ impl App {
         let warn = if s.section == Section::Extensions {
             1 + 2 * u16::from(code.is_some())
         } else {
-            0
+            f.render_widget(
+                Paragraph::new(trunc(
+                    &format!(" {}", about(s.section)),
+                    inner.width as usize,
+                ))
+                .style(th.dim()),
+                Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            );
+            1
         };
         if let Some(h) = &code {
             // The whole hash, on a line of its own: it is what trusting would trust.
@@ -557,7 +601,7 @@ impl App {
                 Rect::new(inner.x, inner.y + 3, inner.width, 1),
             );
         }
-        if warn >= 1 {
+        if s.section == Section::Extensions {
             let where_ = self.api.host().map_or_else(
                 || "your rights".to_string(),
                 |h| format!("your rights on {h}"),

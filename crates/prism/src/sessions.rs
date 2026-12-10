@@ -166,21 +166,48 @@ fn write_env_file(path: &Path) -> std::io::Result<()> {
 
 /// Start a detached holder and wait until it has written its state. Returns the session id.
 pub fn start(model: Option<&str>) -> Result<String> {
-    start_in(&workspace()?, model, false)
+    start_in(
+        &workspace()?,
+        &StartOpts {
+            model,
+            ..StartOpts::default()
+        },
+    )
 }
 
-/// [`start`] in a given workspace. A `routed` holder runs each message on the profile it asks
-/// for (a plain chat turn, or `/web` research), the way a chat on this machine does (see
-/// [`Routed`]).
-pub fn start_in(ws: &Workspace, model: Option<&str>, routed: bool) -> Result<String> {
+/// How a holder starts.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StartOpts<'a> {
+    /// A model setting (family, id or a model of your own); `None`: the configured one.
+    pub model: Option<&'a str>,
+    /// The chat's effort; `None`: `[chat] effort`.
+    pub effort: Option<&'a str>,
+    /// Run each message on the profile it asks for (a plain chat turn, or `/web` research), the
+    /// way a chat on this machine does (see [`Routed`]).
+    pub routed: bool,
+    /// Run a saved chat (its id), or `new` for a new one: the holder keeps the chat's topics and
+    /// runs each line the way the chat windows do (slash commands, topics). Implies `routed`.
+    pub chat: Option<&'a str>,
+}
+
+/// [`start`] in a given workspace.
+pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
-    if let Some(m) = model {
+    if let Some(m) = o.model {
         args.push("--model".into());
         args.push(m.into());
     }
-    if routed {
+    if let Some(e) = o.effort {
+        args.push("--effort".into());
+        args.push(e.into());
+    }
+    if o.routed || o.chat.is_some() {
         args.push("--routed".into());
+    }
+    if let Some(c) = o.chat {
+        args.push("--chat".into());
+        args.push(c.into());
     }
     spawn_detached(
         &std::env::current_exe()?,
@@ -284,13 +311,23 @@ trait Driver {
     fn control(&mut self, cmd: &str);
 }
 
+/// What a holder was started with (`session serve`).
+#[derive(Debug, Default, Clone)]
+pub struct Serve {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub routed: bool,
+    pub chat: Option<String>,
+}
+
 /// The holder: owns one live backend session and serves it through the session files. A
-/// `routed` holder runs every message on the profile it asks for.
-pub fn serve(id: &str, model: Option<String>, routed: bool) -> Result<()> {
+/// `routed` holder runs every message on the profile it asks for; with a `chat` it also keeps
+/// that chat's topics and runs slash commands.
+pub fn serve(id: &str, o: Serve) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
     let log = Arc::new(Mutex::new(EventLog::open(&paths)));
-    let initial = State::new(id, model.as_deref().unwrap_or(""));
+    let initial = State::new(id, o.model.as_deref().unwrap_or(""));
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     let cx = Ctx {
@@ -300,19 +337,19 @@ pub fn serve(id: &str, model: Option<String>, routed: bool) -> Result<()> {
         ended: Arc::new(AtomicBool::new(false)),
     };
     let beat = detached::settings(&ws).heartbeat_secs;
-    if routed {
+    if o.routed || o.chat.is_some() {
         let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
         return match start {
             Ok(_) => {
-                touch(&state, |s| s.model = model.clone().unwrap_or_default());
+                touch(&state, |s| s.model = o.model.clone().unwrap_or_default());
+                let driver = Routed::new(cx.clone(), ws, o);
                 cx.set_status(Status::Idle);
-                let driver = Routed::new(cx.clone(), ws, model);
                 hold(&cx, beat, driver)
             }
             Err(e) => fail(&cx, &e),
         };
     }
-    match open_session(&ws, model.as_deref()) {
+    match open_session(&ws, o.model.as_deref()) {
         Ok((control, events, model_name)) => {
             touch(&state, |s| s.model = model_name);
             persist(&paths, &state);
@@ -433,43 +470,64 @@ impl Driver for Plain {
 struct Live {
     control: Option<session::SessionControl>,
     profile: Option<Profile>,
+    /// The effort the live session runs with.
+    effort: String,
     /// Bumped for every session started, so the end of a replaced one is not the end of the holder.
     gen: u64,
     sid: String,
     succeeded: bool,
     model_override: Option<String>,
+    /// The chat's own effort (`session.model`); `None`: `[chat] effort`.
+    effort_override: Option<String>,
     enabled: Vec<String>,
     /// `reload` was asked: the next message restarts the session.
     stale: bool,
     stopping: bool,
 }
 
+/// What the holder's worker gets: a line from the inbox, or an event of the live session (a
+/// chat's topics record each finished turn).
+enum Work {
+    Line(String, Option<String>, SendOpts),
+    Seen(Event),
+}
+
 /// A holder that does what a chat on this machine does with each message: a question or a web
 /// lookup (`/web`); a turn runs on the profile of its kind, restarting the session with `--resume`
-/// only when the profile differs. Every wire of it goes through the session's events, so every
-/// viewer sees the route.
+/// only when the profile (or the chosen model or effort) differs. With a chat it also runs slash
+/// commands and keeps the chat's topics, the way the chat windows do. Every wire of it goes
+/// through the session's events, so every viewer sees the route.
 struct Routed {
     cx: Ctx,
     live: Arc<Mutex<Live>>,
-    work: mpsc::Sender<(String, Option<String>, SendOpts)>,
+    work: mpsc::Sender<Work>,
 }
 
 impl Routed {
-    fn new(cx: Ctx, ws: Workspace, model: Option<String>) -> Self {
+    fn new(cx: Ctx, ws: Workspace, o: Serve) -> Self {
         let live = Arc::new(Mutex::new(Live {
-            model_override: model,
+            model_override: o.model.filter(|m| !m.is_empty() && m != "auto"),
+            effort_override: o.effort,
             ..Live::default()
         }));
-        let (work, rx) = mpsc::channel::<(String, Option<String>, SendOpts)>();
-        let worker = Worker {
+        let (work, rx) = mpsc::channel::<Work>();
+        let mut worker = Worker {
             cx: cx.clone(),
             ws,
             live: live.clone(),
+            work: work.clone(),
+            chat: None,
         };
+        if let Some(chat) = o.chat {
+            worker.open_chat(&chat);
+        }
         std::thread::spawn(move || {
             let mut w = worker;
-            for (text, cid, opts) in rx {
-                w.handle(&text, cid, opts);
+            for item in rx {
+                match item {
+                    Work::Line(text, cid, opts) => w.handle(&text, cid, opts),
+                    Work::Seen(e) => w.seen(e),
+                }
             }
         });
         Self { cx, live, work }
@@ -487,9 +545,11 @@ impl Driver for Routed {
             text: text.clone(),
             cid: detached::inbox_cid(line),
         });
-        let _ = self
-            .work
-            .send((text, detached::inbox_cid(line), detached::inbox_opts(line)));
+        let _ = self.work.send(Work::Line(
+            text,
+            detached::inbox_cid(line),
+            detached::inbox_opts(line),
+        ));
     }
 
     fn control(&mut self, cmd: &str) {
@@ -509,18 +569,159 @@ impl Driver for Routed {
                     None => self.cx.session_ended(),
                 }
             }
-            _ => {}
+            _ => {
+                // `model {"model": .., "effort": ..}`: the chat's model and effort from the next
+                // message on (`session.model`).
+                if let Some(v) = cmd
+                    .strip_prefix("model ")
+                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+                {
+                    let model = v["model"].as_str().unwrap_or("");
+                    l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
+                    l.effort_override = v["effort"].as_str().map(String::from);
+                    touch(&self.cx.state, |s| s.model = model.to_string());
+                    persist(&self.cx.paths, &self.cx.state);
+                }
+            }
         }
     }
+}
+
+/// A chat the holder runs: its topics (when `[topics] enabled`), what rides with the next message,
+/// and what the running turn said and did (for the topic file).
+#[derive(Default)]
+struct Chat {
+    topics: Option<prism_core::topics::Topics>,
+    /// Lines for the agent that ride with the next message (topics, added context).
+    forced: Vec<String>,
+    turn_text: String,
+    turn_files: Vec<String>,
+    turn_tools: Vec<(String, String)>,
+    turn_tokens: Option<u64>,
+    turn_asked: u64,
+    /// What the settings were when the chat opened, for `/reload`.
+    reloadable: Option<prism_core::reload::Reloadable>,
 }
 
 struct Worker {
     cx: Ctx,
     ws: Workspace,
     live: Arc<Mutex<Live>>,
+    work: mpsc::Sender<Work>,
+    chat: Option<Chat>,
+}
+
+/// One line about a tool call, for the topic file.
+fn tool_line(name: &str, input: &serde_json::Value) -> String {
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| input.get(k).and_then(|x| x.as_str()))
+            .map(str::to_string)
+    };
+    let s = match name {
+        "Bash" => pick(&["command"]),
+        "Grep" | "Glob" => pick(&["pattern"]),
+        _ => pick(&["file_path", "path", "command", "pattern", "url"]),
+    };
+    let s = s.unwrap_or_else(|| input.to_string());
+    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 120 {
+        s.chars().take(119).collect::<String>() + "…"
+    } else {
+        s
+    }
 }
 
 impl Worker {
+    /// Open the chat (`new`, or a saved chat's id): its topics, the conversation so far of its
+    /// topic (as events, so every viewer sees it), and the topic selector.
+    fn open_chat(&mut self, chat: &str) {
+        let mut c = Chat {
+            reloadable: prism_core::reload::Reloadable::load(&self.ws).ok(),
+            ..Chat::default()
+        };
+        if let Ok(cfg) = prism_core::config::Config::load(&self.ws) {
+            if cfg.topics.enabled {
+                c.topics = if chat == "new" {
+                    prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, None).ok()
+                } else {
+                    prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
+                };
+            }
+        }
+        if let Some(t) = &c.topics {
+            let (id, session) = (t.index.chat.clone(), t.index.current().session.clone());
+            touch(&self.cx.state, |s| s.chat = id);
+            persist(&self.cx.paths, &self.cx.state);
+            {
+                let mut l = self.live.lock().unwrap();
+                l.succeeded = !session.is_empty();
+                l.sid = session;
+            }
+            self.replay(t);
+        }
+        self.chat = Some(c);
+        self.topics_event();
+    }
+
+    /// The current topic's conversation so far, as the events a viewer shows.
+    fn replay(&self, t: &prism_core::topics::Topics) {
+        use prism_core::topic_edit::Block;
+        for b in t.blocks() {
+            match b {
+                Block::Turn { user, answer, .. } => {
+                    if !user.trim().is_empty() {
+                        self.cx.emit(&Event::User {
+                            text: user,
+                            cid: None,
+                        });
+                    }
+                    if !answer.trim().is_empty() {
+                        self.cx.emit(&Event::Text { text: answer });
+                    }
+                }
+                Block::Note(n) => {
+                    self.cx.emit(&Event::Note { text: n });
+                }
+            }
+        }
+    }
+
+    /// The topic selector, for every viewer.
+    fn topics_event(&self) {
+        let Some(t) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) else {
+            return;
+        };
+        let name = t.index.name();
+        self.cx.emit(&Event::Topics {
+            chat: t.index.chat.clone(),
+            name: if name == t.index.chat {
+                String::new()
+            } else {
+                name
+            },
+            current: t.index.current().label.clone(),
+            choices: t
+                .selector()
+                .into_iter()
+                .map(|(key, label, _, on)| prism_core::stream::TopicChoice { key, label, on })
+                .collect(),
+        });
+    }
+
+    fn note(&self, text: impl Into<String>) {
+        self.cx.emit(&Event::Note { text: text.into() });
+    }
+
+    fn busy(&self) -> bool {
+        self.live
+            .lock()
+            .unwrap()
+            .control
+            .as_ref()
+            .is_some_and(|c| c.is_busy())
+    }
+
     fn handle(&mut self, text: &str, _cid: Option<String>, opts: SendOpts) {
         {
             let mut l = self.live.lock().unwrap();
@@ -530,20 +731,341 @@ impl Worker {
                 }
             }
         }
+        if self.chat.is_none() || opts.routed() {
+            let kind = if opts.web {
+                Kind::Research
+            } else {
+                opts.profile.unwrap_or(Kind::Ask)
+            };
+            return self.turn(text, kind);
+        }
+        self.chat_line(text);
+        self.topics_event();
+        self.idle_if_quiet();
+    }
+
+    /// A typed line of a chat, the way the chat windows take it: a renamed command says its new
+    /// name, `/help` lists the commands, `/web` asks with a search, topics take their commands and
+    /// answers, the other slash commands run here, and a message goes to its topic.
+    fn chat_line(&mut self, text: &str) {
+        let r = prism_core::slash::resolve(Some(&self.ws), text.trim());
+        if let Some(h) = r.hint {
+            self.note(h);
+        }
+        let line = r.line.trim().to_string();
+        let name = line.split_whitespace().next().unwrap_or("");
+        match name {
+            "/help" => {
+                return self.note(prism_core::slash::help_lines(Some(&self.ws)).join("\n"));
+            }
+            "/run:start" | "/run:answer" => {
+                return self.note("Runs start and wait for you on the Runs screen.");
+            }
+            n if n.starts_with("/test:") => {
+                return self
+                    .note("Put it in front of a run: /run:start /test:none tidy the readme");
+            }
+            _ => {}
+        }
+        if let Some(q) = modes::web_question(&line) {
+            if q.is_empty() {
+                self.note("Type your question after /web.");
+            } else {
+                self.message(q, true);
+            }
+            return;
+        }
+        if self.topics_line(&line) {
+            return;
+        }
+        let is_command = line.strip_prefix('/').is_some_and(|rest| {
+            let word = rest.split_whitespace().next().unwrap_or("");
+            !word.is_empty() && !word.contains('/')
+        });
+        if is_command {
+            return self.slash(&line[1..]);
+        }
+        let reply = self
+            .chat
+            .as_mut()
+            .and_then(|c| c.topics.as_mut())
+            .map(|t| t.message(&line, prism_core::topics::now()));
+        match reply {
+            Some(r) => self.topics_apply(r),
+            None => self.message(&line, false),
+        }
+    }
+
+    /// A line for topics: the answer to an offer, or one of its commands. False when it is neither.
+    fn topics_line(&mut self, line: &str) -> bool {
+        use prism_core::topics::is_edit_command;
+        let busy = self.busy();
+        let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) else {
+            return false;
+        };
+        if is_edit_command(line) && busy {
+            self.note("Wait until the answer is finished, then try again.");
+            return true;
+        }
+        let reply = if t.waiting() {
+            t.answer(line)
+        } else if line.starts_with('/') {
+            t.command(line)
+        } else {
+            None
+        };
+        let Some(r) = reply else {
+            return false;
+        };
+        let edited = is_edit_command(line);
+        self.topics_apply(r);
+        if edited {
+            self.after_edit();
+        }
+        true
+    }
+
+    /// After a topic edit on disk: read the index again; a deleted chat becomes a new one, and the
+    /// session follows the topic when it is another one now.
+    fn after_edit(&mut self) {
+        let Some(c) = self.chat.as_mut() else { return };
+        let Some(t) = c.topics.as_mut() else { return };
+        let before = t.index.current().session.clone();
+        if !t.reload() {
+            c.topics = None;
+            self.switch(None);
+            self.open_chat("new");
+            return;
+        }
+        let now_on = t.index.current().session.clone();
+        if before != now_on {
+            self.switch(Some(now_on).filter(|s| !s.is_empty()));
+        }
+    }
+
+    /// Close the live session; the next message starts one that resumes `session` (or a fresh one).
+    fn switch(&self, session: Option<String>) {
+        let mut l = self.live.lock().unwrap();
+        l.gen += 1;
+        if let Some(c) = l.control.take() {
+            c.close();
+        }
+        l.profile = None;
+        l.succeeded = session.is_some();
+        l.sid = session.unwrap_or_default();
+    }
+
+    /// Do what topics asked for: its lines as notes, the switch of thread, a restart that takes
+    /// new readable folders, text for the next message, and the message itself.
+    fn topics_apply(&mut self, reply: prism_core::topics::Reply) {
+        use prism_core::topics::Switch;
+        if !reply.say.is_empty() {
+            self.note(reply.say.join("\n"));
+        }
+        if let Some(ask) = &reply.ask {
+            self.note(ask.clone());
+        }
+        if let Some(sw) = &reply.switch {
+            self.switch(match sw {
+                Switch::Resume(s) => Some(s.clone()),
+                Switch::Fresh => None,
+            });
+        }
+        if reply.restart {
+            self.live.lock().unwrap().stale = true;
+        }
+        if reply.topic.is_some() {
+            self.topics_event();
+        }
+        if let Some(text) = reply.attach {
+            if let Some(c) = self.chat.as_mut() {
+                c.forced.push(text);
+            }
+        }
+        if let Some(text) = reply.send {
+            self.message(&text, false);
+        }
+        if let Some(again) = reply.again {
+            self.chat_line(&again);
+        }
+    }
+
+    /// The slash commands a chat runs itself (the topic ones are taken by topics before).
+    fn slash(&mut self, cmd: &str) {
+        let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+        let arg = arg.trim();
+        match name {
+            "interrupt" => {
+                if let Some(c) = &self.live.lock().unwrap().control {
+                    c.interrupt();
+                }
+                self.note("Stopped. You can send a new message.");
+            }
+            "model" if arg.is_empty() => {
+                let model = self
+                    .cx
+                    .state
+                    .lock()
+                    .map(|s| s.model.clone())
+                    .unwrap_or_default();
+                let words = if model.is_empty() || model == "auto" {
+                    "Auto".to_string()
+                } else {
+                    prism_core::words::model_name(&model)
+                };
+                self.note(format!("Model: {words}"));
+            }
+            "model" if arg == "auto" => {
+                self.live.lock().unwrap().model_override = None;
+                self.note("Back to Auto: Prism picks the model.");
+            }
+            "remember" => match prism_core::settings::add(&self.ws, "memory", arg) {
+                Ok(_) => self.note("Remembered"),
+                Err(_) => {
+                    self.note("That couldn't be saved as a memory. A memory is one line of text.")
+                }
+            },
+            "reload" => self.reload(arg),
+            n if n == "memory"
+                || n.starts_with("skill:")
+                || n.starts_with("rules:")
+                || n.starts_with("design:") =>
+            {
+                match prism_core::settings::context_item(&self.ws, n) {
+                    Ok(wrapped) => {
+                        if let Some(c) = self.chat.as_mut() {
+                            c.forced.push(wrapped);
+                        }
+                        self.note(format!(
+                            "Claude will also read {} with your next message",
+                            context_words(n)
+                        ));
+                    }
+                    Err(_) => self.note("That couldn't be added."),
+                }
+            }
+            _ => self.note(format!("I don't know /{name}. Type / to see the commands.")),
+        }
+    }
+
+    /// `/reload [items]`: read the settings again against what the chat last saw; a change the
+    /// session must restart for restarts it (resuming) at the next message.
+    fn reload(&mut self, arg: &str) {
+        let names: Vec<String> = arg.split_whitespace().map(String::from).collect();
+        let items = match prism_core::settings::parse_items(&names) {
+            Ok(i) => i,
+            Err(_) => return self.note("Use /reload alone, or name what to read again."),
+        };
+        let Some(rl) = self.chat.as_mut().and_then(|c| c.reloadable.as_mut()) else {
+            return;
+        };
+        match rl.reload(&items) {
+            Ok(rep) if !rep.warnings.is_empty() => {
+                self.note("Some settings couldn't be reloaded. The old ones are still in use.")
+            }
+            Ok(rep) => {
+                if rep.restart {
+                    self.live.lock().unwrap().stale = true;
+                }
+                self.note(match rep.changes.len() {
+                    0 => "Everything is up to date".to_string(),
+                    1 => "Reloaded: 1 thing changed".to_string(),
+                    n => format!("Reloaded: {n} things changed"),
+                });
+            }
+            Err(_) => {
+                self.note("Some settings couldn't be reloaded. The old ones are still in use.")
+            }
+        }
+    }
+
+    /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
+    /// turn runs joins it, on the profile it has). What waits to ride along goes in front.
+    fn message(&mut self, text: &str, web: bool) {
+        let mut prompt = text.to_string();
+        let busy = self.busy();
+        if let Some(c) = self.chat.as_mut() {
+            if !c.forced.is_empty() {
+                let mut parts = std::mem::take(&mut c.forced);
+                parts.push(prompt);
+                prompt = parts.join("\n\n");
+            }
+            if !busy {
+                c.turn_asked = prism_core::topics::now();
+            }
+        }
+        let kind = if web {
+            Kind::Research
+        } else if busy {
+            self.live
+                .lock()
+                .unwrap()
+                .profile
+                .as_ref()
+                .map_or(Kind::Ask, |p| p.kind)
+        } else {
+            Kind::Ask
+        };
+        self.turn(&prompt, kind);
+    }
+
+    /// Run `text` as a turn of `kind`, and say so.
+    fn turn(&mut self, text: &str, kind: Kind) {
         let setup = match Setup::load(&self.ws) {
             Ok(s) => s,
             Err(e) => return self.say_error(&format!("{e:#}")),
-        };
-        let kind = if opts.web {
-            Kind::Research
-        } else {
-            opts.profile.unwrap_or(Kind::Ask)
         };
         self.cx.emit(&Event::Routed {
             route: kind.word().to_string(),
         });
         self.deliver(&setup, text, kind);
         self.save_profile();
+    }
+
+    /// An event of the live session: what a chat's topics keep of the turn, recorded when it ends.
+    fn seen(&mut self, e: Event) {
+        let Some(c) = self.chat.as_mut() else { return };
+        match e {
+            Event::Text { text } => {
+                c.turn_text.push_str(&text);
+                c.turn_text.push('\n');
+            }
+            Event::ToolUse { name, input, .. } => {
+                for k in ["file_path", "path"] {
+                    if let Some(p) = input.get(k).and_then(|v| v.as_str()) {
+                        c.turn_files.push(p.to_string());
+                    }
+                }
+                c.turn_tools.push((name.clone(), tool_line(&name, &input)));
+            }
+            Event::Usage(u) => {
+                c.turn_tokens = Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
+            }
+            Event::Done(d) => {
+                let text = std::mem::take(&mut c.turn_text);
+                let files = std::mem::take(&mut c.turn_files);
+                let tools = std::mem::take(&mut c.turn_tools);
+                let asked = std::mem::take(&mut c.turn_asked);
+                let tokens = c.turn_tokens.take();
+                if let Some(t) = c.topics.as_mut() {
+                    let u = &d.usage;
+                    let ctx = tokens
+                        .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+                    let at = prism_core::topics::now();
+                    let meta = prism_core::topic_edit::TurnMeta {
+                        asked: if asked > 0 { asked } else { at },
+                        at,
+                        cost_usd: d.cost_usd,
+                        input_tokens: d.usage.input_tokens,
+                        output_tokens: d.usage.output_tokens,
+                        tools,
+                    };
+                    t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+                    self.topics_event();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn say_error(&self, message: &str) {
@@ -554,14 +1076,7 @@ impl Worker {
     }
 
     fn idle_if_quiet(&self) {
-        let busy = self
-            .live
-            .lock()
-            .unwrap()
-            .control
-            .as_ref()
-            .is_some_and(|c| c.is_busy());
-        if !busy {
+        if !self.busy() {
             self.cx.set_status(Status::Idle);
         }
     }
@@ -590,24 +1105,50 @@ impl Worker {
     }
 
     fn ensure(&mut self, setup: &Setup, kind: Kind) -> Result<session::SessionControl> {
+        let hide = self
+            .chat
+            .as_ref()
+            .and_then(|c| c.topics.as_ref())
+            .map(|t| t.hide_paths())
+            .unwrap_or_default();
         let mut l = self.live.lock().unwrap();
         let (override_, enabled) = (l.model_override.clone(), l.enabled.clone());
+        let effort = l
+            .effort_override
+            .clone()
+            .unwrap_or_else(|| setup.config.chat.effort.clone());
         let (wanted, _) =
             setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled)?;
         if let (Some(c), false) = (&l.control, l.stale) {
-            if l.profile.as_ref() == Some(&wanted) {
+            if l.profile.as_ref() == Some(&wanted) && l.effort == effort {
                 return Ok(c.clone());
             }
         }
-        let backend = setup.backend(None)?;
         let resume = (l.succeeded && !l.sid.is_empty()).then(|| l.sid.clone());
-        let (profile, req) = setup.chat_session(
+        let (profile, mut req) = setup.chat_session(
             &self.ws,
             kind,
             override_.as_deref(),
             resume.as_deref(),
             &enabled,
         )?;
+        req.spec.effort = effort.clone();
+        // The answer shows while it is written.
+        req.spec.meta.partial_text = true;
+        // The wall between chats: other chats' topic folders are hidden from the agent.
+        for p in hide {
+            let rel = p
+                .strip_prefix(&self.ws.root)
+                .unwrap_or(&p)
+                .display()
+                .to_string();
+            let rel = rel.replace('\\', "/");
+            req.spec.hide.push(p.display().to_string());
+            req.spec.deny.push(format!("Read(./{rel})"));
+            req.spec.deny.push(format!("Read(./{rel}/**)"));
+        }
+        // The model chosen for the chat brings its own backend (a model of your own runs on pi).
+        let backend = setup.backend(Some(&req.spec.backend))?;
         if l.control.is_none() {
             backend::preflight(backend.as_ref(), &req.spec)?;
         }
@@ -619,21 +1160,37 @@ impl Worker {
         l.stale = false;
         let (control, events) = session::start(&backend, &req)?.into_parts();
         l.profile = Some(profile);
+        l.effort = effort;
         touch(&self.cx.state, |s| s.model = req.spec.model.clone());
         let (seen, end_live, end_cx) = (self.live.clone(), self.live.clone(), self.cx.clone());
+        let work = self.work.clone();
+        let chat = self.chat.is_some();
         self.cx.pump(
             control.clone(),
             events,
-            move |e| match e {
-                Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
-                Event::Done(d) => {
-                    let mut l = seen.lock().unwrap();
-                    if !d.session_id.is_empty() {
-                        l.sid = d.session_id.clone();
+            move |e| {
+                match e {
+                    Event::Init { session_id, .. } => seen.lock().unwrap().sid = session_id.clone(),
+                    Event::Done(d) => {
+                        let mut l = seen.lock().unwrap();
+                        if !d.session_id.is_empty() {
+                            l.sid = d.session_id.clone();
+                        }
+                        l.succeeded |= !d.is_error;
                     }
-                    l.succeeded |= !d.is_error;
+                    _ => {}
                 }
-                _ => {}
+                if chat
+                    && matches!(
+                        e,
+                        Event::Text { .. }
+                            | Event::ToolUse { .. }
+                            | Event::Usage(_)
+                            | Event::Done(_)
+                    )
+                {
+                    let _ = work.send(Work::Seen(e.clone()));
+                }
             },
             move || {
                 // Only the newest session's end ends the holder.
@@ -644,6 +1201,17 @@ impl Worker {
         );
         l.control = Some(control.clone());
         Ok(control)
+    }
+}
+
+/// What an added context item is called in a note.
+fn context_words(item: &str) -> String {
+    match item.split_once(':') {
+        None if item == "memory" => "the remembered facts".into(),
+        Some(("design", n)) => format!("the design guide {n}"),
+        Some(("skill", n)) => format!("the skill {n}"),
+        Some(("rules", n)) => format!("the project rules ({n})"),
+        _ => item.to_string(),
     }
 }
 

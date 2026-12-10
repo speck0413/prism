@@ -354,9 +354,15 @@ enum SessionCommand {
         id: String,
         #[arg(long)]
         model: Option<String>,
+        /// The chat's effort (low, medium, high, xhigh, max; empty: the backend's default)
+        #[arg(long)]
+        effort: Option<String>,
         /// Run each message on the profile it asks for (a chat turn, or `/web` research)
         #[arg(long)]
         routed: bool,
+        /// Run a saved chat (its id, or `new`): its topics and the chat's slash commands
+        #[arg(long)]
+        chat: Option<String>,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -604,7 +610,21 @@ fn main() -> Result<()> {
                 println!("{}", sessions::start(model.as_deref())?);
                 Ok(())
             }
-            SessionCommand::Serve { id, model, routed } => sessions::serve(&id, model, routed),
+            SessionCommand::Serve {
+                id,
+                model,
+                effort,
+                routed,
+                chat,
+            } => sessions::serve(
+                &id,
+                sessions::Serve {
+                    model,
+                    effort,
+                    routed,
+                    chat,
+                },
+            ),
             SessionCommand::List => sessions::list(),
             SessionCommand::Attach { id, from, json } => sessions::attach(&id, from, json),
             SessionCommand::Stop { id } => sessions::stop(&id),

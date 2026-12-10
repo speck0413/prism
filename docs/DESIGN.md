@@ -695,8 +695,12 @@ cost), **Runs** (live dispatch table, totals by model),
   context breakdown, advisor) go in over one channel, `draw` renders a frame; the terminal loop and the
   end-to-end tests (fake `claude`, `TestBackend`, SVG shots in `target/tui-shots/`) drive the same methods.
   Setup removals come from `prism-core/src/edit.rs`. Edits to workspace
-  `[ui] show_models` (default off) hides every model id in the TUI; Setup > Options flips it through
-  `edit::set_show_models`.
+  Every front end names the model and effort where you chat and start runs: pickers list "Auto"
+  first, then real model names only (families by their newest model, "Sonnet 5.5", and your own
+  models, "qwen4"); the chip says "Auto" while Auto is on, and each answer is tagged with the model
+  that gave it. Run sizes name their model ("Try Sonnet 5.5 (the medium size)").
+  `[ui] show_models` (default on) is the switch to hide them; Setup > Options ("Show models") flips it
+  through `edit::set_show_models`.
   Edits to workspace
   files only mark the reload indicator ("reload pending: ..."); `/reload` or Setup `R` applies them.
   Sign-in: `claude auth status --json` (only `loggedIn` is read); `S` suspends the TUI for `claude auth login`.
@@ -1233,8 +1237,8 @@ later is justified only by the blind benchmark at the end of this section.
      `CLAUDE.md`), and the run retries on the same size. Evidence: a person-written rules line moved
      results 6/18 -> 18/18, and agents do not ask for missing facts on their own.
   2. Try the next size: a fresh session with a compact handoff (brief, failing log tail, ruled-out
-     note). Shown in plain words ("medium"), with "about 5 to 8 times the cost of a run at this size"
-     (small -> medium; models stay hidden unless advanced choices are on). Absent on the last size.
+     note). Shown with its real model ("Try Sonnet 5.5 (the medium size)", from prompts/messages.md),
+     with "about 5 to 8 times the cost of a run at this size" (small -> medium). Absent on the last size.
   3. Split it: the user names a smaller first step, which becomes the request.
   4. Stop here: nothing more runs; the tree is the user's.
 - Enter takes the default: `add-fact`, or `[escalate] default = "add-fact" | "size-up" | "stop"`.

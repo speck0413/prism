@@ -114,9 +114,9 @@ fn the_context_panel_shows_the_session_numbers() {
     click(&mut h, "Details");
     assert!(h.query_by_label_contains("Auto-compact at").is_some());
     assert!(has(&h, "Free space"));
-    // No model names and no technical source in the panel itself.
+    // The model by its name, and no technical source in the panel itself.
     assert!(h.query_by_label_contains("default_window").is_none());
-    assert!(!has(&h, "This chat (haiku)"));
+    assert!(has(&h, "This chat (Haiku 9.1)"));
     shot(&mut h, "50b-context-details");
 
     // Measure what the fixed part costs (one small call to the fake).
@@ -151,18 +151,20 @@ fn runs_lists_dispatches_and_totals() {
     .unwrap();
     click(&mut h, "Runs");
     wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 calls"));
-    // No model names by default: totals only.
-    assert!(!has(&h, "Total for claude-sonnet-9-1: $0.20"));
-    shot_both(&mut h, "60-runs");
-    click(&mut h, "Settings");
-    click(&mut h, "Options section");
-    click(&mut h, "Show model choices (advanced)");
-    click(&mut h, "Home");
-    click(&mut h, "Runs");
+    // Models show by default: totals by model too.
     wait_until(&mut h, "totals by model", |h| {
         has(h, "Total for claude-sonnet-9-1: $0.20")
     });
-    shot(&mut h, "61-runs-with-models");
+    shot_both(&mut h, "60-runs");
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    click(&mut h, "Show models");
+    click(&mut h, "Home");
+    click(&mut h, "Runs");
+    wait_until(&mut h, "totals only", |h| {
+        !has(h, "Total for claude-sonnet-9-1: $0.20")
+    });
+    shot(&mut h, "61-runs-without-models");
 }
 
 #[test]
@@ -226,7 +228,7 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
             .contains("we use tabs")
     );
     // MCP server.
-    click(&mut h, "Extra tools section");
+    click(&mut h, "MCP servers section");
     type_into(&mut h, "Name", "files");
     type_into(&mut h, "Command or web address", "npx -y some-server");
     click(&mut h, "Add tool");
@@ -240,16 +242,16 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     );
     click(&mut h, "Remove tool files");
     wait_until(&mut h, "mcp gone", |h| !has(h, "Remove tool files"));
-    click(&mut h, "Add-ons section");
+    click(&mut h, "Extensions section");
     // An extension is code: it loads only after the trust click, and the page warns about that.
     prism_core::ext::new_extension(&env.ws(), "hello").unwrap();
-    click(&mut h, "Add-ons section");
+    click(&mut h, "Extensions section");
     click(&mut h, "Reload everything");
     wait_until(&mut h, "warning", |h| {
         h.query_by_label_contains("runs with your rights").is_some()
     });
-    click(&mut h, "Trust add-ons");
-    wait_until(&mut h, "trusted", |h| has(h, "Add-ons are trusted"));
+    click(&mut h, "Trust extensions");
+    wait_until(&mut h, "trusted", |h| has(h, "Extensions are trusted"));
     shot(&mut h, "71-setup-extensions");
 }
 
@@ -282,31 +284,26 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     click(&mut h, "Settings");
     click(&mut h, "Options section");
     wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
-    assert!(
-        !has(&h, "Model versions section"),
-        "no model section by default"
-    );
-    assert!(has(&h, "Show model choices (advanced)"));
-    shot(&mut h, "72-setup-models-hidden");
-    click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "models section", |h| {
+    wait_until(&mut h, "models section by default", |h| {
         has(h, "Model versions section")
     });
-    let toml = std::fs::read_to_string(env.ws_root().join(".prism/prism.toml")).unwrap();
-    assert!(
-        toml.contains("[ui]") && toml.contains("show_models = true"),
-        "{toml}"
-    );
+    assert!(has(&h, "Show models"));
     assert!(
         h.state().status_text().contains("Model: Haiku"),
         "{}",
         h.state().status_text()
     );
     shot(&mut h, "73-setup-models-shown");
-    click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "hidden again", |h| {
-        !has(h, "Model versions section")
-    });
+    click(&mut h, "Show models");
+    wait_until(&mut h, "hidden", |h| !has(h, "Model versions section"));
+    let toml = std::fs::read_to_string(env.ws_root().join(".prism/prism.toml")).unwrap();
+    assert!(
+        toml.contains("[ui]") && toml.contains("show_models = false"),
+        "{toml}"
+    );
+    shot(&mut h, "72-setup-models-hidden");
+    click(&mut h, "Show models");
+    wait_until(&mut h, "shown again", |h| has(h, "Model versions section"));
 }
 
 #[test]
@@ -352,11 +349,11 @@ fn the_safety_group_toggles_the_sandbox_and_the_status_bar_warns() {
         .unwrap()
         .contains(&"config".to_string()));
     // S-01: the helpers Prism needs cannot be removed from the window.
-    click(&mut h, "Helpers section");
+    click(&mut h, "Subagents section");
     wait_until(&mut h, "helpers", |h| {
         h.query_all_by_label_contains("Built in").next().is_some()
     });
-    assert!(!has(&h, "Remove helper run"));
+    assert!(!has(&h, "Remove subagent run"));
 }
 
 #[test]
@@ -408,7 +405,7 @@ fn settings_search_filters_the_categories_live() {
     wait_until(&mut h, "settings", |h| has(h, "Memory section"));
     type_into(&mut h, "Search settings", "mcp");
     wait_until(&mut h, "filtered", |h| !has(h, "Memory section"));
-    assert!(has(&h, "Extra tools section"));
+    assert!(has(&h, "MCP servers section"));
     shot(&mut h, "74-setup-search");
     type_into(&mut h, "Search settings", "zzzz");
     wait_until(&mut h, "none", |h| has(h, "No setting matches."));
@@ -730,7 +727,6 @@ fn the_models_page_opens_after_model_choices_are_turned_on() {
     let mut h = open_main(&env);
     click(&mut h, "Settings");
     click(&mut h, "Options section");
-    click(&mut h, "Show model choices (advanced)");
     wait_until(&mut h, "models section", |h| {
         has(h, "Model versions section")
     });
@@ -1228,10 +1224,10 @@ fn a_tour_of_every_page_leaves_a_picture_of_each() {
     for s in [
         "Check setup",
         "Memory",
-        "Extra tools",
-        "Helpers",
+        "MCP servers",
+        "Subagents",
         "Skills",
-        "Add-ons",
+        "Extensions",
         "Options",
     ] {
         let label = format!("{s} section");
@@ -1307,7 +1303,7 @@ fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
         "Context use",
         "Dark theme",
         "Larger text",
-        "Show model choices",
+        "Hide models",
         "Type a folder path…",
     ] {
         assert!(has(&h, &format!("Run command {all}")), "{all}");
@@ -2415,19 +2411,21 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
     let env = Env::new();
     let mut h = open_main(&env);
     click(&mut h, "Settings");
-    // Model choices are off, and the page is there anyway.
-    assert!(!h.state().models_shown());
+    // With model choices off, the page is there anyway.
+    click(&mut h, "Options section");
+    click(&mut h, "Show models");
+    wait_until(&mut h, "off", |h| !h.state().models_shown());
     click(&mut h, "Models & effort section");
     wait_until(&mut h, "page", |h| {
         has(h, "Chat model") && has(h, "Interviewer model")
     });
     assert!(
         !has(&h, "Model versions section"),
-        "the pinning page stays behind Show model choices"
+        "the pinning page stays behind Show models"
     );
     shot_both(&mut h, "90-models-effort");
     click(&mut h, "Chat model");
-    click(&mut h, "Sonnet");
+    click(&mut h, "Sonnet 9.1");
     wait_until(&mut h, "model saved", |_| {
         toml_of(&env).contains("model = \"sonnet\"")
     });
@@ -2439,13 +2437,13 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
             .nth(1)
             .is_some_and(|t| t.contains("effort = \"high\""))
     });
-    click(&mut h, "Run starts on");
-    click(&mut h, "Sonnet");
-    click(&mut h, "Then steps up to");
-    click(&mut h, "Haiku");
+    click(&mut h, "Small model");
+    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Medium model");
+    click(&mut h, "Haiku 9.1");
     click(&mut h, "A failed check steps up by itself");
     click(&mut h, "Interviewer model");
-    click(&mut h, "Sonnet");
+    click(&mut h, "Sonnet 9.1");
     wait_until(&mut h, "all saved", |_| {
         let t = toml_of(&env);
         t.contains("small = \"sonnet\"")
@@ -2489,7 +2487,7 @@ fn effort_options_follow_the_backend_of_the_chosen_model() {
     });
     // A model of your own (pi): no effort drop-down, one plain line instead.
     click(&mut h, "Chat model");
-    click(&mut h, "qwen4 (your own)");
+    click(&mut h, "qwen4");
     wait_until(&mut h, "own model", |h| {
         !has(h, "Chat effort")
             && h.query_all_by_label_contains("sets its own thinking")
@@ -2533,13 +2531,8 @@ fn open_main_ready(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App>
 fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
     let env = Env::new();
     let mut h = open_main(&env);
-    // Hidden while model choices are off.
-    assert!(h.query_by_label_contains("Model and effort:").is_none());
-    click(&mut h, "Settings");
-    click(&mut h, "Options section");
-    click(&mut h, "Show model choices (advanced)");
-    wait_until(&mut h, "on", |h| h.state().models_shown());
-    click(&mut h, "Home");
+    // Shown by default.
+    assert!(h.state().models_shown());
     click(&mut h, "Chat");
     wait_until(&mut h, "chip", |h| {
         has(h, "Model and effort: Auto · Default")
@@ -2547,7 +2540,7 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
     shot_both(&mut h, "92-chat-chip");
     click(&mut h, "Model and effort: Auto · Default");
     click(&mut h, "This chat's model");
-    click(&mut h, "Sonnet");
+    click(&mut h, "Sonnet 9.1");
     click(&mut h, "This chat's effort");
     click(&mut h, "High");
     shot_both(&mut h, "93-chat-chip-open");

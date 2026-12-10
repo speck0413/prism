@@ -796,12 +796,12 @@ fn settings_get_returns_the_hosts_config_as_data_and_every_list() {
     let mut r = Rpc::open(&t);
     let p = path(&t);
     let s = r.call("settings.get", json!({"path": p}));
-    assert_eq!(s["show_models"], false);
+    assert_eq!(s["show_models"], true);
     assert_eq!(
         s["config"]["run"]["tail_lines"], 40,
         "prism.toml as data: {s}"
     );
-    assert_eq!(s["config"]["ui"]["show_models"], false);
+    assert_eq!(s["config"]["ui"]["show_models"], true);
     for list in ["mcp", "agents", "skills", "extensions", "memory"] {
         assert!(s[list].is_array(), "{list}: {s}");
     }
@@ -820,9 +820,9 @@ fn settings_changes_are_made_on_the_host_with_the_edit_functions() {
     let p = path(&t);
     r.call(
         "settings.set",
-        json!({"path": p, "key": "show_models", "value": true}),
+        json!({"path": p, "key": "show_models", "value": false}),
     );
-    assert!(host_file(&t, "prism.toml").contains("show_models = true"));
+    assert!(host_file(&t, "prism.toml").contains("show_models = false"));
     r.call(
         "settings.set",
         json!({"path": p, "key": "model", "value": "sonnet"}),
@@ -1160,4 +1160,259 @@ fn the_method_list_names_every_new_method() {
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }
+}
+
+// ---- chats: a holder that runs a saved chat (topics, slash commands, model and effort) ----
+
+/// The first event of the session that `pred` accepts, waiting for it.
+fn wait_event(t: &T, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    poll(what, || {
+        t.events(&t.proj(), id)
+            .into_iter()
+            .map(|e| e["event"].clone())
+            .find(|e| pred(e))
+    })
+}
+
+fn note_has(e: &Value, text: &str) -> bool {
+    e["type"] == "note" && e["text"].as_str().is_some_and(|s| s.contains(text))
+}
+
+/// The arguments the fake claude got at its `n`th start.
+fn argv(t: &T, n: usize) -> Vec<String> {
+    std::fs::read_to_string(t.p(&format!("t/argv.{n}")))
+        .unwrap_or_default()
+        .split('\0')
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The chat is named in the holder's state and in its first topics event.
+    let first = wait_event(&t, &id, "topics", |e| e["type"] == "topics");
+    let chat = first["chat"].as_str().unwrap().to_string();
+    assert!(!chat.is_empty(), "{first}");
+    assert_eq!(first["choices"][0]["key"], "auto", "{first}");
+    assert_eq!(t.state(&t.proj(), &id)["chat"], chat.as_str());
+    // `/help` lists the commands of commands.md; nothing goes to claude.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/help"}),
+    );
+    wait_event(&t, &id, "help", |e| note_has(e, "/topic:new"));
+    // An old name runs and says its new one.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/model auto"}),
+    );
+    wait_event(&t, &id, "renamed", |e| note_has(e, "/model:auto"));
+    wait_event(&t, &id, "auto", |e| note_has(e, "Back to Auto"));
+    assert_eq!(t.fake_calls(), 0, "commands never reach claude");
+    t.wait_status(&t.proj(), &id, "idle");
+    // A message names the chat and its first topic.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "hello there"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo hello there");
+    wait_event(&t, &id, "named", |e| {
+        e["type"] == "topics" && e["name"] == "hello there" && e["current"] == "hello there"
+    });
+    // A new topic through the same path the windows use.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/topic:new gear"}),
+    );
+    let tp = wait_event(&t, &id, "new topic", |e| {
+        e["type"] == "topics" && e["current"] == "gear"
+    });
+    let labels: Vec<&str> = tp["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"hello there"), "{tp}");
+    // The chat list shows it, with the session that runs it.
+    let chats = r.call("chats", json!({"path": p}))["chats"].clone();
+    assert_eq!(chats.as_array().unwrap().len(), 1, "{chats}");
+    assert_eq!(chats[0]["id"], chat.as_str());
+    assert_eq!(chats[0]["title"], "hello there");
+    assert_eq!(chats[0]["session"], id.as_str());
+    assert!(chats[0]["last_used"].as_u64().unwrap() > 0, "{chats}");
+    // The selector's keys choose a topic.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/topic 1"}),
+    );
+    wait_event(&t, &id, "back on topic 1", |e| {
+        e["type"] == "topics"
+            && e["choices"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x["key"] == "1" && x["on"] == true))
+    });
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    // Reopened, the chat shows its conversation so far and goes on in it.
+    let again = r.call("session.start", json!({"path": p, "chat": chat}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_event(&t, &again, "replayed", |e| {
+        e["type"] == "user" && e["text"] == "hello there"
+    });
+    t.wait_text(&t.proj(), &again, "echo hello there");
+    // Deleting it stops the session that runs it; the list is empty again.
+    r.call("chat.delete", json!({"path": p, "chat": chat}));
+    t.wait_status(&t.proj(), &again, "stopped");
+    let chats = r.call("chats", json!({"path": p}));
+    assert_eq!(chats["chats"], json!([]), "{chats}");
+    assert_eq!(
+        r.fail("chat.delete", json!({"path": p, "chat": chat})).0,
+        "not_found"
+    );
+    assert_eq!(
+        r.fail("session.start", json!({"path": p, "chat": "nope"}))
+            .0,
+        "not_found"
+    );
+    assert_eq!(
+        r.fail("chat.delete", json!({"path": p, "chat": "../x"})).0,
+        "bad_params"
+    );
+    r.close();
+}
+
+#[test]
+fn session_model_changes_the_model_and_effort_from_the_next_message() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "effort": "low"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    let a = argv(&t, 1);
+    let effort = |a: &[String]| {
+        a.iter()
+            .position(|x| x == "--effort")
+            .map(|i| a[i + 1].clone())
+    };
+    assert_eq!(effort(&a).as_deref(), Some("low"), "{a:?}");
+    // The same choices again: no restart.
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "auto", "effort": "low"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    t.wait_text(&t.proj(), &id, "echo two");
+    assert_eq!(t.fake_calls(), 1);
+    // Another effort: the session restarts on it, resuming the conversation.
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "auto", "effort": "high"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo three");
+    assert_eq!(t.fake_calls(), 2);
+    let b = argv(&t, 2);
+    assert_eq!(effort(&b).as_deref(), Some("high"), "{b:?}");
+    assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
+    assert_eq!(
+        r.fail(
+            "session.model",
+            json!({"path": p, "id": id, "effort": "loud"})
+        )
+        .0,
+        "bad_params"
+    );
+    assert_eq!(
+        r.fail("session.start", json!({"path": p, "effort": "$(rm -rf ~)"}))
+            .0,
+        "bad_params"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    assert_eq!(
+        r.fail(
+            "session.model",
+            json!({"path": p, "id": id, "model": "opus"})
+        )
+        .0,
+        "session_ended"
+    );
+    r.close();
+}
+
+#[test]
+fn chat_choices_offer_auto_the_families_and_your_own_models_with_their_efforts() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let toml = t.proj().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        format!("{text}\n[models.qwen4]\nmodel = \"qwen4\"\n"),
+    )
+    .unwrap();
+    let c = r.call("chat.choices", json!({"path": p}));
+    assert_eq!(c["show"], true, "models are shown by default: {c}");
+    assert_eq!(c["model"], "auto");
+    let models = c["models"].as_array().unwrap();
+    assert_eq!(models[0]["value"], "auto");
+    assert_eq!(models[0]["label"], "Auto");
+    assert_eq!(models[0]["efforts"][0], "low", "{c}");
+    let own = models
+        .iter()
+        .find(|m| m["value"] == "qwen4")
+        .unwrap_or_else(|| panic!("{c}"));
+    assert_eq!(own["own"], true);
+    assert_eq!(
+        own["efforts"],
+        json!([]),
+        "a model of your own has no effort"
+    );
+    r.close();
+}
+
+#[test]
+fn slash_list_filters_the_commands_file_like_the_popup() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let all = r.call("slash.list", json!({"path": p}))["commands"].clone();
+    let all = all.as_array().unwrap();
+    assert!(all.len() > 20, "{all:?}");
+    assert_eq!(all[0]["name"], "topic:list");
+    assert_eq!(all[0]["category"], "topic");
+    let help = all.iter().find(|c| c["name"] == "help").unwrap();
+    assert_eq!(help["category"], "");
+    assert_eq!(help["completion"], "/help");
+    let some = r.call("slash.list", json!({"path": p, "query": "topic:n"}))["commands"].clone();
+    assert_eq!(some[0]["name"], "topic:new", "{some}");
+    assert_eq!(some[0]["completion"], "/topic:new ");
+    let none = r.call("slash.list", json!({"path": p, "query": "zzzz"}));
+    assert_eq!(none["commands"], json!([]));
+    r.close();
 }

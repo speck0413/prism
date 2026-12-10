@@ -1,5 +1,5 @@
 //! "Models & effort" in Settings (always shown) and the per-chat chip beside the answer box (shown
-//! with Options -> "Show model choices"). Both write what they change through `settings_set`, so
+//! unless Options -> "Show models" is turned off). Both write what they change through `settings_set`, so
 //! a folder on another computer works the same.
 
 use crate::app::App;
@@ -20,15 +20,7 @@ fn capital(s: &str) -> String {
 
 /// The effort levels in plain words.
 pub(crate) fn effort_words(level: &str) -> String {
-    match level {
-        "" => "Default".into(),
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra high".into(),
-        "max" => "Maximum".into(),
-        other => other.to_string(),
-    }
+    prism_core::words::effort(level)
 }
 
 /// The models a person can pick: the families of the catalogue, then the models of their own.
@@ -37,12 +29,12 @@ fn models_to_pick(d: &Settings, now: &str) -> Vec<Choice> {
     let mut v: Vec<Choice> = d
         .models
         .iter()
-        .map(|m| (m.family.clone(), capital(&m.family)))
+        .map(|m| (m.family.clone(), family_words(m)))
         .collect();
     if let Some(t) = d.config["models"].as_object() {
         for (name, e) in t {
             if e.is_object() {
-                v.push((name.clone(), format!("{name} (your own)")));
+                v.push((name.clone(), name.clone()));
             }
         }
     }
@@ -50,6 +42,20 @@ fn models_to_pick(d: &Settings, now: &str) -> Vec<Choice> {
         v.push((now.to_string(), now.to_string()));
     }
     v
+}
+
+/// A family for people: the newest model's name ("Sonnet 5.5"), else the family word.
+fn family_words(m: &prism_core::settings::ModelRow) -> String {
+    if m.name.is_empty() {
+        capital(&m.family)
+    } else {
+        m.name.clone()
+    }
+}
+
+/// Auto, the one meta choice: it picks a size of `[route]` for each message.
+fn auto_choice(_d: &Settings) -> Choice {
+    ("auto".to_string(), "Auto".to_string())
 }
 
 fn words_of(list: &[Choice], value: &str) -> String {
@@ -105,6 +111,20 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
 }
 
 impl App {
+    /// A model id for people: its catalogue name ("Sonnet 5.5"), else its family word; empty
+    /// when there is no id yet.
+    pub(crate) fn model_display(&self, id: &str) -> String {
+        if id.is_empty() {
+            return String::new();
+        }
+        self.setup
+            .data
+            .as_ref()
+            .and_then(|d| d.models.iter().find(|r| r.id == id && !r.name.is_empty()))
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| prism_core::words::model_name(id))
+    }
+
     /// Write one setting of this page; the page reads it back at the next frame.
     fn put(&mut self, key: &str, value: Value) {
         let k = key.to_string();
@@ -129,7 +149,7 @@ impl App {
         };
 
         section(ui, "Chat", |ui| {
-            let mut list = vec![("auto".to_string(), "Auto".to_string())];
+            let mut list = vec![auto_choice(&d)];
             list.extend(models_to_pick(&d, chat_model));
             set("model", pick(ui, "Chat model", chat_model, &list));
             set(
@@ -149,7 +169,7 @@ impl App {
             );
         });
 
-        section(ui, "Runs and builds", |ui| {
+        section(ui, "Model sizes", |ui| {
             let small = text(cfg, &["route", "small"]);
             let medium = text(cfg, &["route", "medium"]);
             let large = text(cfg, &["route", "large"]);
@@ -161,39 +181,39 @@ impl App {
             step.retain(|(k, _)| k != "auto");
             help(
                 ui,
-                "A run starts small and cheap. If its check fails, it steps up.",
+                "Auto and runs start on the smallest size that fits. A failed check moves a run up one size.",
             );
-            set("route.small", pick(ui, "Run starts on", small, &start));
+            set("route.small", pick(ui, "Small model", small, &start));
             set(
                 "route.effort_small",
                 pick_effort(
                     ui,
-                    "Run starts effort",
+                    "Small effort",
                     text(cfg, &["route", "effort_small"]),
                     cfg,
                     small,
                     "Default",
                 ),
             );
-            set("route.medium", pick(ui, "Then steps up to", medium, &step));
+            set("route.medium", pick(ui, "Medium model", medium, &step));
             set(
                 "route.effort_medium",
                 pick_effort(
                     ui,
-                    "Step up effort",
+                    "Medium effort",
                     text(cfg, &["route", "effort_medium"]),
                     cfg,
                     medium,
                     "Default",
                 ),
             );
-            set("route.large", pick(ui, "And then to", large, &more));
+            set("route.large", pick(ui, "Large model", large, &more));
             if !large.is_empty() {
                 set(
                     "route.effort_large",
                     pick_effort(
                         ui,
-                        "Last step effort",
+                        "Large effort",
                         text(cfg, &["route", "effort_large"]),
                         cfg,
                         large,
@@ -251,8 +271,8 @@ impl App {
         }
     }
 
-    /// The chip under the answer box: this chat's model and effort. Only with "Show model
-    /// choices" on, and only for a project on this computer.
+    /// The chip under the answer box: this chat's model and effort. Unless "Show models" is
+    /// off, and only for a project on this computer.
     pub(crate) fn model_chip(&mut self, ui: &mut Ui) {
         if !self.show_models || self.is_remote() {
             return;
@@ -275,7 +295,7 @@ impl App {
             .effort_override
             .clone()
             .unwrap_or_else(|| text(&d.config, &["chat", "effort"]).to_string());
-        let mut list = vec![("auto".to_string(), "Auto".to_string())];
+        let mut list = vec![auto_choice(&d)];
         list.extend(models_to_pick(&d, &model));
         let chip = format!("{} · {}", words_of(&list, &model), effort_words(&effort));
         if quiet_button(ui, &format!("Model and effort: {chip}")).clicked() {

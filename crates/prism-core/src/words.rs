@@ -11,6 +11,19 @@ pub fn kind(k: crate::modes::Kind) -> &'static str {
     }
 }
 
+/// An effort level in plain words ("Default" when none is set).
+pub fn effort(level: &str) -> String {
+    match level {
+        "" => "Default".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Maximum".into(),
+        other => other.to_string(),
+    }
+}
+
 /// A model for people: its family word in capitals ("Haiku"), else the id as it is.
 pub fn model_name(id: &str) -> String {
     match crate::catalogue::family_of(id) {

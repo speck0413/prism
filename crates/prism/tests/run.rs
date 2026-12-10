@@ -243,7 +243,7 @@ fn a_first_failed_check_retries_at_the_same_size_and_a_second_stops_for_the_user
     assert!(t.contains("the obvious fix"), "{t}");
     for w in [
         "Add the missing fact",
-        "Try the medium size",
+        "Try S1 (the medium size)",
         "Split it",
         "Stop here",
     ] {
@@ -251,8 +251,8 @@ fn a_first_failed_check_retries_at_the_same_size_and_a_second_stops_for_the_user
     }
     assert!(t.contains("5 to 8 times"), "{t}");
     assert!(
-        !t.contains("haiku") && !t.contains("sonnet"),
-        "models stay hidden: {t}"
+        t.contains("failed twice on H1 (the small size)"),
+        "the model that ran, by name: {t}"
     );
     // The run-state file carries the same for a script.
     let s = state(&env);

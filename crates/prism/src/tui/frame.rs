@@ -357,7 +357,10 @@ impl App {
             }
         }
         if self.show_models() && !self.api.is_remote() {
-            right.push_str(&format!("{}  ", self.chat.model_label(true)));
+            right.push_str(&format!(
+                "{}  ",
+                self.chat.model_label(self.rl.setup.config.model == "auto")
+            ));
         }
         // The context slot never drops out: a dash until the first measurement.
         match self.context_pct() {

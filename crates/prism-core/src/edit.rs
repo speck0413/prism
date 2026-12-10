@@ -127,9 +127,28 @@ pub fn set_choice(ws: &Workspace, c: &Choice, word: &str) -> Result<()> {
     if word.contains(['"', '\n', '\r', '\\', '#']) || (word.is_empty() && !c.empty) {
         bail!("{word:?} is not a choice for {}", c.key);
     }
-    let path = ws.config_path();
+    // A model size is yours across projects: it goes to your settings file, unless this
+    // project's prism.toml sets it (then the project's value is the one to change).
+    let project = ws.config_path();
+    let path = if c.table == "route"
+        && !has_value(
+            &std::fs::read_to_string(&project).unwrap_or_default(),
+            c.table,
+            c.key,
+        ) {
+        crate::userprefs::user_file()
+    } else {
+        project
+    };
     let before = std::fs::read_to_string(&path).unwrap_or_default();
-    set_toml_value(ws, c.table, c.key, &format!("\"{word}\""))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    }
+    std::fs::write(
+        &path,
+        with_value(&before, c.table, c.key, &format!("\"{word}\"")),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     if let Err(e) = crate::config::Config::load(ws) {
         std::fs::write(&path, before).with_context(|| format!("writing {}", path.display()))?;
         return Err(e.context(format!("{word:?} is not a choice for {}", c.key)));
@@ -152,6 +171,21 @@ fn set_toml_value(ws: &Workspace, table: &str, key: &str, value: &str) -> Result
 /// `text` with `key = value` set under `[table]` (`""`: the top level): the key's line is
 /// rewritten in place (its comment kept), or added at the end of the table, or the table is
 /// appended.
+/// Whether `text` sets `key` under `[table]`.
+fn has_value(text: &str, table: &str, key: &str) -> bool {
+    let header = format!("[{table}]");
+    let mut inside = table.is_empty();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            inside = t.split('#').next().unwrap_or("").trim() == header;
+        } else if inside && t.split('=').next().map(str::trim) == Some(key) {
+            return true;
+        }
+    }
+    false
+}
+
 fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
     let header = format!("[{table}]");
     let mut out: Vec<String> = Vec::new();
@@ -209,6 +243,36 @@ mod tests {
         crate::init::init(d.path()).unwrap();
         let ws = Workspace::find(d.path()).unwrap();
         (d, ws)
+    }
+
+    #[test]
+    fn a_model_size_the_project_does_not_set_is_saved_in_your_settings_file() {
+        use crate::settings::set;
+        use serde_json::json;
+        let (d, ws) = ws();
+        user_models(d.path());
+        let text = std::fs::read_to_string(ws.config_path()).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("small =") && !l.starts_with("effort_small ="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(ws.config_path(), &text).unwrap();
+        set(&ws, "route.small", &json!("qwen4")).unwrap();
+        set(&ws, "route.medium", &json!("opus")).unwrap();
+        let user = std::fs::read_to_string(d.path().join("prefs/prism.toml")).unwrap();
+        assert!(user.contains("[route]\nsmall = \"qwen4\""), "{user}");
+        let project = std::fs::read_to_string(ws.config_path()).unwrap();
+        assert!(!project.contains("small = \"qwen4\""), "{project}");
+        assert!(
+            project.contains("medium = \"opus\""),
+            "the project's own value: {project}"
+        );
+        let c = crate::config::Config::load(&ws).unwrap();
+        assert_eq!(
+            (c.route.small.as_str(), c.route.medium.as_str()),
+            ("qwen4", "opus")
+        );
     }
 
     #[test]

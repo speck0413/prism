@@ -51,7 +51,7 @@ pub const CMDS: &[CmdDef] = &[
         "Ctrl+T",
     ),
     d(Cmd::ToggleDetails, Ribbon::View, 2, "Details", "Ctrl+D"),
-    d(Cmd::ToggleModels, Ribbon::View, 2, "Show model choices", ""),
+    d(Cmd::ToggleModels, Ribbon::View, 2, "Show models", ""),
     d(
         Cmd::Section(Section::Memory),
         Ribbon::Settings,

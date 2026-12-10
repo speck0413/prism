@@ -34,14 +34,14 @@ hook_failed: pre_tool hook failed: {{error}}
 run_escalated: Trying again in a new session on {{model}}.
 run_retry: The check `{{cmd}}` failed. Trying once more at the same size, in a new session.
 run_check_failed: The check `{{cmd}}` still fails after {{model}}.
-esc_stopped: The check `{{cmd}}` failed twice on the {{size}} size. The run stopped and your files are as the agent left them.
+esc_stopped: The check `{{cmd}}` failed twice on {{model}} (the {{size}} size). The run stopped and your files are as the agent left them.
 esc_tried: The agent said it tried: {{tried}}
 esc_tail_head: The last lines of the check:
 esc_pick: Pick one (Enter takes {{default}}):
 esc_add_fact_title: Add the missing fact
 esc_add_fact_reason: One line you type goes into the rules file, then it tries again at the same size. A line a person wrote moved results from 6 of 18 to 18 of 18.
 esc_add_fact_cost: about the cost of one more run
-esc_size_up_title: Try the {{next}} size
+esc_size_up_title: Try {{next_model}} (the {{next}} size)
 esc_size_up_reason: A new session with a short handoff: your words, what failed and what was ruled out.
 esc_size_up_cost: about {{mult}} the cost of a run at this size
 esc_mult_first: 5 to 8 times
@@ -61,8 +61,8 @@ esc_bad_option: That option is not on offer here.
 esc_need_text: That option needs a line of text: add --text "...".
 run_install_failed: The agent couldn't install a package it needed ({{name}}). Reopen with a note to say what to use instead.
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
-route_start: Starting on the small size, low effort. A failed check goes up one size, in a new session.
-route_start_ask: Starting on the small size, low effort. A check that fails twice stops the run and asks you what next.
+route_start: Starting on {{model}} (the small size), low effort. A failed check goes up one size, in a new session.
+route_start_ask: Starting on {{model}} (the small size), low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
 init_check_found: Runs will be checked with `{{cmd}}` (found from {{from}}; kind: {{kind}}). Change it in Check setup or under [check] in .prism/prism.toml.
 init_check_none: No check was found for this project. Set one in Check setup, or as [check] cmd in .prism/prism.toml (for example "make sim" or "pytest").

@@ -29,6 +29,8 @@ pub(crate) enum Item {
     Cost {
         cost: String,
         detail: String,
+        /// The model that answered, by name; empty when not known (an older chat reopened).
+        model: String,
     },
     Tool {
         id: String,
@@ -81,7 +83,7 @@ pub struct ChatState {
     /// Why the sandbox could not start: the red Needs-you card shows it until answered.
     sandbox_card: Option<String>,
     busy: bool,
-    model: String,
+    pub(crate) model: String,
     limit: Option<u64>,
     limits: std::collections::BTreeMap<String, u64>,
     context_tokens: Option<u64>,
@@ -415,6 +417,8 @@ impl App {
             return;
         }
         let who = self.answering();
+        // The model that answered, by its name, for the line under the answer.
+        let answered_by = self.model_display(&self.chat.model);
         let c = &mut self.chat;
         c.last_event = Some(std::time::Instant::now());
         match e {
@@ -511,6 +515,7 @@ impl App {
                 if d.usage.input_tokens + d.usage.output_tokens > 0 {
                     c.items.push(Item::Cost {
                         cost: fmt::usd(d.cost_usd),
+                        model: answered_by.clone(),
                         detail: format!(
                             "{} in · {} out tokens",
                             fmt::thousands(d.usage.input_tokens),
@@ -593,6 +598,9 @@ impl App {
             Event::GuardTripped { message, .. } => {
                 c.notice(format!("Stopped to be safe: {message}"), true)
             }
+            // What a host's chat holder says (topics, help); its topic list is the host's.
+            Event::Note { text } => c.notice(text, false),
+            Event::Topics { .. } => {}
             Event::SandboxUnavailable { why } => {
                 c.busy = false;
                 c.partial.clear();
@@ -2534,6 +2542,7 @@ fn items_from_blocks(blocks: Vec<prism_core::topic_edit::Block>) -> Vec<Item> {
                 }
                 if let Some(m) = meta.filter(|m| m.input_tokens + m.output_tokens > 0) {
                     out.push(Item::Cost {
+                        model: String::new(),
                         cost: fmt::usd(m.cost_usd),
                         detail: format!(
                             "{} in · {} out tokens",
@@ -2631,10 +2640,17 @@ fn chat_item(
             ui.add_space(6.0);
             None
         }
-        Item::Cost { cost, detail } => {
+        Item::Cost {
+            cost,
+            detail,
+            model,
+        } => {
             // Under the answer it belongs to, not at the far edge of a wide window.
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
+                if !model.is_empty() {
+                    ui.label(RichText::new(model).size(12.0).color(t.text_secondary));
+                }
                 ui.label(RichText::new(cost).size(12.0).color(t.text_secondary))
                     .on_hover_text(detail.as_str());
             });
@@ -2816,7 +2832,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "Changed a file",
         "Grep" | "Glob" => "Searched the project",
         "WebSearch" | "WebFetch" => "Looked something up",
-        "Task" | "Agent" => "Asked a helper",
+        "Task" | "Agent" => "Asked a subagent",
         other => other,
     }
 }

@@ -54,7 +54,7 @@ folders = []                     # folders you let the agent write to for this w
 read_folders = []                # Windows: more folders inside your user folder the sandbox may read (the rest of it is shut; toolchain folders are open already)
 
 [ui]
-show_models = false              # front ends hide model lists and pickers; `prism models` always works
+show_models = true               # front ends show the model and effort where you chat and run, with a picker; false hides them
 preview_chars = 200              # characters of a tool result shown in a conversation view
 
 [prompt]                         # the system prompt of owned calls

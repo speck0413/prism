@@ -42,6 +42,9 @@ pub struct SessionRow {
     /// How many viewers are attached to it now.
     #[serde(default)]
     pub viewers: u32,
+    /// The saved chat the session runs (empty: none).
+    #[serde(default)]
+    pub chat: String,
 }
 
 impl SessionRow {
@@ -64,6 +67,7 @@ pub fn session_rows(ws: &Folder) -> Vec<SessionRow> {
             started: s.started,
             model: s.model,
             viewers: s.viewers,
+            chat: s.chat,
         })
         .collect()
 }

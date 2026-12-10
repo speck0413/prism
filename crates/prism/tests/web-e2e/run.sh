@@ -18,7 +18,13 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
-echo '{}' > "$work/catalogue.json"
+# Real model names, so the model chip and the picker can be checked for them.
+cat > "$work/catalogue.json" <<'JSON'
+{"anthropic": {"models": {
+ "claude-haiku-5-5": {"name": "Haiku 5.5", "release_date": "2026-10-01", "limit": {"context": 200000, "output": 8000}, "cost": {"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}},
+ "claude-sonnet-5-5": {"name": "Sonnet 5.5", "release_date": "2026-10-02", "limit": {"context": 1000000, "output": 64000}, "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75}},
+ "claude-opus-5-5": {"name": "Opus 5.5", "release_date": "2026-10-03", "limit": {"context": 1000000, "output": 64000}, "cost": {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25}}}}}
+JSON
 echo '{"label":"Claude Code","cli_version":"9.9.9","model":"seed","input_total":1,"ts":"t"}' > "$work/cache/prism/cli-fingerprints.jsonl"
 # The browsers stay where Playwright put them (the test moves XDG_CACHE_HOME).
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"

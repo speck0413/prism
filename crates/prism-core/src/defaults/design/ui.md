@@ -304,8 +304,10 @@ the one fix:
 - HS-20 (must) Plain words for steps and states:
   - "Writing tests", "Making it pass", "Reviewing", "Waiting for you"
   - never internal ids such as `tdd-red`, `redteam`, `0001` or `human_note`
-- HS-21 (must) Hide machinery by default. Model names, model pickers and per-model columns stay
-  behind a settings toggle ("Show model choices (advanced)"); by default the model reads "Auto".
+- HS-21 (must) Hide machinery by default, but not the model. Pickers list "Auto" first, then real
+  model names only ("Haiku 5.5", "Sonnet 5.5", "qwen4"); the chip reads "Auto" while Auto is on, and
+  each answer carries a small tag with the model that gave it. Size words say their model too
+  ("Try Sonnet 5.5 (medium)"). A settings toggle ("Show models", on by default) hides them.
   Raw config values, token formulas and log text go behind a "Details" toggle.
 - HS-22 (must) People who are nervous of command lines never meet one in the GUI:
   - sign-in is a button, then the browser, then an optional "Paste the code" box, then "You're signed in"

@@ -343,6 +343,117 @@ pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
     &EFFORTS
 }
 
+/// One row of a chat's model picker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    /// What the chat is set to: `auto`, a family, or a model of your own.
+    pub value: String,
+    /// Its words: "Auto", "Sonnet", or the name of a model of your own.
+    pub label: String,
+    /// The model id it runs now (what run records name), empty when unknown.
+    #[serde(default)]
+    pub id: String,
+    /// The model it runs now, for people ("Haiku 4.5"); empty when the catalogue does not say.
+    pub name: String,
+    /// A model of your own (`[models.<name>]` in a settings file).
+    pub own: bool,
+    /// The effort levels it takes (none: it has no effort of its own).
+    pub efforts: Vec<String>,
+}
+
+/// What a chat's Model and effort picker offers, and the defaults a chat starts on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatChoices {
+    /// `[ui] show_models`: whether the picker shows.
+    pub show: bool,
+    /// The chat's model setting (`model` at the top of prism.toml).
+    pub model: String,
+    /// `[chat] effort` (empty: the backend's own default).
+    pub effort: String,
+    /// Auto first, then the families, then the models of your own.
+    pub models: Vec<ModelChoice>,
+}
+
+/// The picker of a chat: Auto (named by its router model, the first size of `[route]`), the families of the catalogue, and the models
+/// of your own from the effective settings, each with the effort levels it takes.
+pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
+    let config = Config::load(ws)?;
+    let toml_text = crate::userprefs::layered(ws)?.0;
+    let structured = toml::from_str::<toml::Value>(&toml_text)
+        .ok()
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or(Value::Null);
+    let rows = model_rows(ws, &config).unwrap_or_default();
+    let named = |family: &str| {
+        rows.iter()
+            .find(|r| r.family == family)
+            .map(|r| r.name.clone())
+            .unwrap_or_default()
+    };
+    let capital = |s: &str| {
+        let mut c = s.chars();
+        c.next()
+            .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default()
+    };
+    let efforts = |m: &str| -> Vec<String> {
+        effort_levels(&structured, m)
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let small = config.route.small.clone();
+    let mut models = vec![ModelChoice {
+        value: "auto".into(),
+        label: "Auto".into(),
+        id: rows
+            .iter()
+            .find(|r| r.family == small)
+            .map(|r| r.id.clone())
+            .unwrap_or_default(),
+        name: {
+            let n = named(&small);
+            if n.is_empty() && !small.is_empty() {
+                capital(&crate::words::model_name(&small))
+            } else {
+                n
+            }
+        },
+        own: false,
+        efforts: efforts("auto"),
+    }];
+    for r in &rows {
+        models.push(ModelChoice {
+            value: r.family.clone(),
+            label: capital(&r.family),
+            id: r.id.clone(),
+            name: r.name.clone(),
+            own: false,
+            efforts: efforts(&r.family),
+        });
+    }
+    if let Some(own) = structured["models"].as_object() {
+        for (name, e) in own {
+            if e.is_object() {
+                models.push(ModelChoice {
+                    value: name.clone(),
+                    label: name.clone(),
+                    id: e["model"].as_str().unwrap_or(name).to_string(),
+                    name: String::new(),
+                    own: true,
+                    efforts: efforts(name),
+                });
+            }
+        }
+    }
+    Ok(ChatChoices {
+        show: config.show_models(),
+        model: config.model.clone(),
+        effort: config.chat.effort.clone(),
+        models,
+    })
+}
+
 /// Add to a list: `text` is `NAME | description` (`NAME COMMAND [ARGS]` or `NAME URL` for MCP,
 /// one line of fact for memory).
 pub fn add(ws: &Workspace, section: &str, text: &str) -> Result<String> {

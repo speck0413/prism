@@ -275,14 +275,11 @@ impl T {
         panic!("no {needle:?} in\n{frame}");
     }
 
-    /// Turn "Show model choices (advanced)" on through the Setup view, as a user would.
+    /// "Show models" is on by default; the Setup view says so, and a user can turn it off.
     fn show_models(&mut self) {
         self.key(KeyCode::F(4));
         self.app.select_section(Section::Options);
-        self.assert_frame("Show model choices (advanced): off");
-        self.key(KeyCode::Down);
-        self.key(KeyCode::Enter);
-        self.assert_frame("Show model choices (advanced): on");
+        self.assert_frame("Show models: on");
     }
 
     fn shot(&self, name: &str) {
@@ -361,7 +358,7 @@ fn slash_commands_remember_model_reload_and_unknown() {
         .contains("the build uses cargo"));
     t.type_text("/model");
     t.key(KeyCode::Enter);
-    t.wait_frame("model: Haiku");
+    t.wait_frame("model: Auto · Default");
     t.type_text("/model auto");
     t.key(KeyCode::Enter);
     t.wait_frame("Back to Auto: Prism picks the model.");
@@ -406,7 +403,8 @@ fn context_view_shows_the_breakdown_numbers() {
     write_transcript(&t, "ctx1", 6000);
     t.key(KeyCode::F(6));
     let frame = t.wait_frame("6,000 of 200,000 (3%)");
-    // One summary line and the bar: no formula, no model name, no category table.
+    // One summary line, the model by name and the bar: no formula, no id, no category table.
+    assert!(frame.contains("Model: H1"), "{frame}");
     for hidden in [
         "Auto-compact",
         "Messages",
@@ -664,7 +662,7 @@ fn shift_enter_alt_enter_and_ctrl_j_add_lines_and_enter_sends() {
     t.type_text("/model");
     t.key(KeyCode::Enter);
     assert_eq!(t.app.chat_input(), "");
-    t.wait_frame("model: Haiku");
+    t.wait_frame("model: Auto · Default");
 }
 
 #[test]
@@ -1087,7 +1085,7 @@ fn check_setup_lists_the_folder_and_sets_a_check() {
     let rows: Vec<&str> = frame
         .lines()
         .skip_while(|l| !l.contains("Check setup ·"))
-        .skip(1)
+        .skip(2)
         .collect();
     let i = rows
         .iter()

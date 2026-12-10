@@ -4034,23 +4034,23 @@ fn canary_prefers_the_workspaces_own_files() {
 }
 
 #[test]
-fn doctor_shows_one_model_line_unless_show_models_is_on() {
+fn doctor_shows_one_model_line_when_show_models_is_off() {
     let env = Env::new();
     env.catalogue(CATALOGUE);
     env.init_defaults();
     env.seed_fingerprint();
+    let out = env.ok(&["doctor"]);
+    assert!(out.contains("model: auto -> claude-haiku-9-1"), "{out}");
+    set_toml(
+        &env,
+        &toml_text(&env).replace("show_models = true", "show_models = false"),
+    );
     let out = env.ok(&["doctor"]);
     assert!(
         out.contains("model: auto (resolved: claude-haiku-9-1)"),
         "{out}"
     );
     assert!(!out.contains("model: auto ->"), "{out}");
-    set_toml(
-        &env,
-        &toml_text(&env).replace("show_models = false", "show_models = true"),
-    );
-    let out = env.ok(&["doctor"]);
-    assert!(out.contains("model: auto -> claude-haiku-9-1"), "{out}");
 }
 
 #[test]

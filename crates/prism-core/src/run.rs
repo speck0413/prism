@@ -454,15 +454,20 @@ pub fn run(
             effort: String::new(),
         }],
         None => {
+            let rungs = ladder(cfg);
+            let first = rungs
+                .first()
+                .map(|r| setup.model_words(&r.model))
+                .unwrap_or_default();
             log(&say(
                 if cfg.escalate.auto {
                     "route_start"
                 } else {
                     "route_start_ask"
                 },
-                &[],
+                &[("model", &first)],
             ));
-            ladder(cfg)
+            rungs
         }
     };
     let agent = agents::list(ws)?
@@ -523,7 +528,10 @@ pub fn run(
                     });
                 }
                 ri += 1;
-                log(&say("run_escalated", &[("model", &rungs[ri].model)]));
+                log(&say(
+                    "run_escalated",
+                    &[("model", &setup.model_words(&rungs[ri].model))],
+                ));
                 prompt = again(ws, &request);
             }
             Choice::Split(step) => {
@@ -618,7 +626,7 @@ pub fn run(
                 ws,
                 setup,
                 ri,
-                rungs.len(),
+                &rungs,
                 gate.as_deref().unwrap_or(""),
                 "",
                 tried,
@@ -639,7 +647,10 @@ pub fn run(
             if cfg.escalate.auto && !last_rung {
                 prompt = handoff(ws, &request, gate.as_deref().unwrap_or(""), "", e);
                 ri += 1;
-                log(&say("run_escalated", &[("model", &rungs[ri].model)]));
+                log(&say(
+                    "run_escalated",
+                    &[("model", &setup.model_words(&rungs[ri].model))],
+                ));
                 continue;
             }
             return held(format!("the call failed: {e}"), "");
@@ -731,7 +742,10 @@ pub fn run(
             ));
             ri += 1;
             strikes = 0;
-            log(&say("run_escalated", &[("model", &rungs[ri].model)]));
+            log(&say(
+                "run_escalated",
+                &[("model", &setup.model_words(&rungs[ri].model))],
+            ));
             continue;
         }
         if strikes < 2 && !last_rung_final(cfg.escalate.auto, last_rung) {
@@ -742,7 +756,7 @@ pub fn run(
             return Ok(Outcome::NoTests { why: say(why, &[]) });
         }
         let shown = lines[lines.len().saturating_sub(15)..].join("\n");
-        let rec = recommend(ws, setup, ri, rungs.len(), cmd, &shown, &tried);
+        let rec = recommend(ws, setup, ri, &rungs, cmd, &shown, &tried);
         state.needs_you = Some(rec.clone());
         state.save(ws);
         return Ok(Outcome::Choose(Box::new(rec)));
@@ -769,14 +783,23 @@ fn recommend(
     ws: &Workspace,
     setup: &Setup,
     ri: usize,
-    n: usize,
+    rungs: &[Rung],
     cmd: &str,
     tail: &str,
     tried: &str,
 ) -> Recommendation {
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
+    let n = rungs.len();
     let size = size_word(ri, n);
     let next = size_word(ri + 1, n);
+    // The real models, beside the size words of `[route]`.
+    let model_of = |i: usize| {
+        rungs
+            .get(i)
+            .map(|r| setup.model_words(&r.model))
+            .unwrap_or_default()
+    };
+    let (model, next_model) = (model_of(ri), model_of(ri + 1));
     let mult = say(
         if ri == 0 {
             "esc_mult_first"
@@ -787,7 +810,10 @@ fn recommend(
     );
     let opt = |id: &str, key: &str, text: bool| EscalateOption {
         id: id.into(),
-        title: say(&format!("esc_{key}_title"), &[("next", next)]),
+        title: say(
+            &format!("esc_{key}_title"),
+            &[("next", next), ("next_model", &next_model)],
+        ),
         reason: say(&format!("esc_{key}_reason"), &[]),
         cost: say(&format!("esc_{key}_cost"), &[("mult", &mult)]),
         needs_text: text,
@@ -810,7 +836,10 @@ fn recommend(
         options.insert(0, o);
     }
     Recommendation {
-        why: say("esc_stopped", &[("cmd", cmd), ("size", size)]),
+        why: say(
+            "esc_stopped",
+            &[("cmd", cmd), ("size", size), ("model", &model)],
+        ),
         cmd: cmd.into(),
         tail: tail.into(),
         tried: tried.into(),

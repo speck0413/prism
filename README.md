@@ -75,8 +75,9 @@ also `1`-`4`, `Tab`, `Shift+Tab`.
   signed in to Claude. Press S to sign in." shows; `S` leaves the alternate screen, runs
   `claude auth login` in the full terminal, comes back and checks again.
 
-Models are hidden by default (`[ui] show_models = false`): the status line and Runs show no model ids, and the Models list is not offered. Settings, Options,
-"Show model choices (advanced): off/on" flips the key in prism.toml.
+Models show by default (`[ui] show_models = true`): the status line names the real model and effort
+("Haiku 5.5 · Default"), Runs show totals by model, and the Models list is offered. Settings, Options,
+"Show models: on/off" flips the key in prism.toml.
 
 Tests drive the real app with keys and a fake `claude` and render to ratatui's `TestBackend`; each
 asserted frame is written as an SVG to `target/tui-shots/` (`PRISM_TUI_SNAPSHOT_DIR` changes the folder).
@@ -107,9 +108,11 @@ underneath.
 - **Chat** (live session; typing while the agent works says "Queued - will be read at the next step";
   tool calls are collapsible cards; Stop asks first), **Dashboard**, **Runs**, **Context**
   (Claude desktop style numbers from `context::breakdown`, with a per-model auto-compact override written
-  to `prism.toml`) and **Settings** (sections in the side panel: memory, extra tools (MCP servers), helpers
-  (subagents), skills, add-ons (extensions) with a trust button, options, "Reload everything").
-- Models are hidden until Settings > "Show model choices (advanced)".
+  to `prism.toml`) and **Settings** (sections in the side panel: memory, MCP servers, subagents,
+  skills, extensions with a trust button, options, "Reload everything").
+- The chip under the answer box names the model and effort ("Auto · Default", "Sonnet 5.5 · High"),
+  and each answer says which model gave it;
+  Settings > Options > "Show models" hides it.
 - Light and dark themes, keyboard and screen-reader names throughout.
 
 Tests (`cargo test -p prism-egui`) drive the real app with `egui_kittest` against a fake `claude`

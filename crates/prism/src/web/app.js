@@ -33,6 +33,8 @@ const ICONS = {
   ok: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>',
   send: '<path d="M4 12l16-8-6 16-2-6z"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
+  list: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
 };
 const icon = (name, cls = 'app-icon') =>
   h('span', { class: 'app-icon-wrap', 'aria-hidden': 'true', html: `<svg class="${cls}" viewBox="0 0 24 24">${ICONS[name]}</svg>` });
@@ -277,14 +279,298 @@ function renderHome() {
   if (focused) { const s = $('.app-search'); s.focus(); s.setSelectionRange(pos, pos); }
 }
 
+// ------------------------------------------------------------------ markdown
+// A small, safe renderer for the answers: every piece of text becomes a text node, no HTML from
+// the model is ever parsed. Headings, bold, italic, strike, inline and fenced code (with Copy),
+// links (http, https and mailto only, in a new tab), lists, tables, block quotes and rules.
+const SAFE_URL = /^(https?:|mailto:)/i;
+function copyText(text) {
+  const done = () => toast('Copied');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done, () => copyFallback(text, done));
+  } else copyFallback(text, done);
+}
+function copyFallback(text, done) {
+  const ta = h('textarea', { 'aria-hidden': 'true', style: 'position:fixed;left:-9999px;top:0' });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  ta.remove();
+  if (ok) done(); else toast("Couldn't copy. Select the text and copy it yourself.");
+}
+const INLINE = [
+  ['code', /`([^`\n]+)`/],
+  ['link', /\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/],
+  ['auto', /\bhttps?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/],
+  ['strong', /\*\*(?=\S)([\s\S]*?\S)\*\*|__(?=\S)([\s\S]*?\S)__/],
+  ['strike', /~~(?=\S)([\s\S]*?\S)~~/],
+  ['em', /\*(?=[^\s*])([^*\n]*?[^\s*])\*|(?<![\w])_(?=[^\s_])([^_\n]*?[^\s_])_(?![\w])/],
+];
+function inline(text) {
+  const out = [];
+  let rest = text;
+  while (rest) {
+    let best = null;
+    for (const [kind, re] of INLINE) {
+      const m = re.exec(rest);
+      if (m && (!best || m.index < best.m.index)) best = { kind, m };
+    }
+    if (!best) { out.push(document.createTextNode(rest)); break; }
+    const { kind, m } = best;
+    if (m.index) out.push(document.createTextNode(rest.slice(0, m.index)));
+    if (kind === 'code') out.push(h('code', {}, m[1]));
+    else if (kind === 'link' || kind === 'auto') {
+      const href = kind === 'link' ? m[2] : m[0];
+      const label = kind === 'link' ? inline(m[1]) : [m[0]];
+      out.push(SAFE_URL.test(href) ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : h('span', {}, label));
+    } else {
+      const inner = m[1] !== undefined ? m[1] : m[2];
+      out.push(h(kind === 'strong' ? 'strong' : kind === 'strike' ? 's' : 'em', {}, inline(inner)));
+    }
+    rest = rest.slice(m.index + m[0].length);
+  }
+  return out;
+}
+function para(lines) {
+  const kids = [];
+  lines.forEach((l, i) => { if (i) kids.push(h('br')); kids.push(...inline(l.trim())); });
+  return h('p', {}, kids);
+}
+function codeBlock(code, lang) {
+  return h('div', { class: 'md-code' },
+    h('div', { class: 'md-code-head' }, h('span', {}, lang || 'Code'),
+      h('button', { class: 'ui-btn ui-btn-quiet md-copy', type: 'button', 'aria-label': `Copy ${lang || 'code'}`, onclick: () => copyText(code) }, 'Copy')),
+    h('pre', {}, h('code', {}, code)));
+}
+const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+const isRule = (l) => /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l);
+const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+function mdBlocks(lines) {
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const fence = line.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (fence) {
+      const body = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith(fence[1])) body.push(lines[i++]);
+      i++;
+      out.push(codeBlock(body.join('\n'), fence[2]));
+      continue;
+    }
+    const head = line.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (head) { out.push(h(`h${Math.min(6, head[1].length + 2)}`, { class: 'md-h' }, inline(head[2]))); i++; continue; }
+    if (isRule(line)) { out.push(h('hr')); i++; continue; }
+    if (/^\s{0,3}>/.test(line)) {
+      const q = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) q.push(lines[i++].replace(/^\s{0,3}>\s?/, ''));
+      out.push(h('blockquote', {}, mdBlocks(q)));
+      continue;
+    }
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1])) {
+      const head2 = cells(line);
+      const align = cells(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : null));
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(cells(lines[i++]));
+      const td = (tag, c, n) => h(tag, { style: align[n] ? `text-align:${align[n]}` : null }, inline(c));
+      out.push(h('div', { class: 'md-table' }, h('table', {},
+        h('thead', {}, h('tr', {}, head2.map((c, n) => td('th', c, n)))),
+        h('tbody', {}, rows.map((r) => h('tr', {}, head2.map((_, n) => td('td', r[n] || '', n))))))));
+      continue;
+    }
+    const li = line.match(LIST);
+    if (li) {
+      const ordered = /\d/.test(li[2]);
+      const base = li[1].length;
+      const list = h(ordered ? 'ol' : 'ul', { start: ordered && parseInt(li[2], 10) !== 1 ? String(parseInt(li[2], 10)) : null });
+      while (i < lines.length) {
+        const m = lines[i].match(LIST);
+        if (!m || m[1].length !== base || /\d/.test(m[2]) !== ordered) break;
+        const body = [m[3]];
+        i++;
+        // The item goes on while lines are indented deeper than its marker (or are blank between).
+        while (i < lines.length) {
+          const l = lines[i];
+          const ind = l.match(/^\s*/)[0].length;
+          if (l.trim() && ind > base) { body.push(l.slice(Math.min(ind, base + 2))); i++; continue; }
+          if (!l.trim() && i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].match(/^\s*/)[0].length > base) { body.push(''); i++; continue; }
+          break;
+        }
+        const kids = mdBlocks(body);
+        // A one-paragraph item is its text, not a paragraph.
+        if (kids.length && kids[0].tagName === 'P') kids.splice(0, 1, ...kids[0].childNodes);
+        list.append(h('li', {}, kids));
+      }
+      out.push(list);
+      continue;
+    }
+    const p = [];
+    while (i < lines.length && lines[i].trim() && !LIST.test(lines[i]) && !/^\s*(```|~~~)/.test(lines[i])
+      && !/^\s{0,3}(#{1,6}\s|>)/.test(lines[i]) && !(p.length && isRule(lines[i]))) p.push(lines[i++]);
+    if (!p.length) p.push(lines[i++]);
+    out.push(para(p));
+  }
+  return out;
+}
+function markdown(text) {
+  return mdBlocks(String(text || '').replace(/\r\n?/g, '\n').split('\n'));
+}
+function answer(text, partial) {
+  return h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
+}
+
 // ------------------------------------------------------------------ chat
-// The chat of the chosen project: its running session (attached from the start, so the whole
-// conversation shows), or a new one started with the first message.
+// The chat of the chosen project: a session on the computer that runs Prism, which keeps the
+// chat's topics and runs its slash commands. The running one is attached from the start, so the
+// whole conversation shows; a new one starts with the first message.
 const chat = {
-  path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null,
+  path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
   outbox: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
-  tools: new Map(), partial: null, el: null,
+  tools: new Map(), partial: null, partialText: '', frame: 0, el: null,
+  // The saved chat to open with the next session (`new` or its id), and what the session says.
+  want: 'new', topics: null,
 };
+const models = { path: null, choices: null, byPath: new Map() };
+// A model id of a record as people read it ("Haiku 5.5"), from the picker of that project.
+function modelName(path, id) {
+  const c = models.byPath.get(path);
+  const m = c && c.models.find((x) => x.value !== 'auto' && ((x.id && x.id === id) || x.value === id));
+  return m ? (m.own ? m.label : m.name || m.label) : id;
+}
+async function choicesFor(path) {
+  if (models.byPath.has(path) || !rpc.up) return;
+  try { models.byPath.set(path, await rpc.call('chat.choices', { path })); } catch (e) { /* the ids show */ }
+}
+
+function pickKey() { return 'prism.chatmodel:' + (chat.path || ''); }
+function pick() {
+  try { return JSON.parse(localStorage.getItem(pickKey()) || 'null') || { model: 'auto', effort: null }; } catch (e) { return { model: 'auto', effort: null }; }
+}
+function setPick(p) {
+  localStorage.setItem(pickKey(), JSON.stringify(p));
+  chip();
+  if (chat.id && rpc.up) {
+    rpc.call('session.model', { path: chat.path, id: chat.id, model: p.model, effort: p.effort }).catch(() => {});
+  }
+}
+async function loadChoices() {
+  if (!chat.path || !rpc.up) return;
+  const path = chat.path;
+  try {
+    const c = await rpc.call('chat.choices', { path });
+    if (path !== chat.path) return;
+    models.path = path; models.choices = c; models.byPath.set(path, c);
+  } catch (e) { return; }
+  chip();
+}
+const EFFORT = { '': 'Default', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+function choiceOf(value) {
+  const c = models.choices;
+  return c && c.models.find((m) => m.value === value);
+}
+// Auto is the one meta choice; each answer carries the model that gave it.
+function modelWords(m) {
+  if (!m || m.value === 'auto') return 'Auto';
+  return m.name || m.label;
+}
+function chipText() {
+  const p = pick();
+  const m = choiceOf(p.model) || choiceOf('auto');
+  const effort = p.effort !== null && p.effort !== undefined ? p.effort : (models.choices ? models.choices.effort : '');
+  const words = modelWords(m || { value: p.model, label: p.model });
+  return m && !m.efforts.length ? words : `${words} · ${EFFORT[effort] || effort}`;
+}
+function chip() {
+  const el = $('#model-chip');
+  if (!el) return;
+  const c = models.choices;
+  el.hidden = !c || c.show === false;
+  $('.lbl', el).textContent = chipText();
+  el.setAttribute('aria-label', `Model and effort: ${chipText()}`);
+}
+
+// A bottom sheet on a phone, a small dialog on a wide screen; closed by a tap outside it.
+function sheet(id, title, body, foot) {
+  let d = document.getElementById(id);
+  if (d) d.remove();
+  d = h('dialog', { class: 'ui-sheet app-sheet', id, 'aria-labelledby': `${id}-title` },
+    h('div', { class: 'ui-dialog-head' }, h('h2', { id: `${id}-title` }, title),
+      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => d.close() }, 'Close')),
+    h('div', { class: 'ui-dialog-body' }, body),
+    foot ? h('div', { class: 'ui-dialog-foot' }, foot) : null);
+  d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+  d.addEventListener('close', () => d.remove());
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+// Ask before something that cannot be undone; resolves true for yes.
+function confirmIt(title, text, yes) {
+  return new Promise((resolve) => {
+    let answered = false;
+    const done = (v) => { answered = true; d.close(); resolve(v); };
+    const d = sheet('confirm', title, h('p', {}, text), [
+      h('button', { class: 'ui-btn', type: 'button', onclick: () => done(false) }, 'Keep it'),
+      h('button', { class: 'ui-btn ui-btn-danger', type: 'button', onclick: () => done(true) }, yes)]);
+    d.addEventListener('close', () => { if (!answered) resolve(false); });
+  });
+}
+
+function modelSheet() {
+  const c = models.choices;
+  if (!c) return;
+  const draw = () => {
+    const p = pick();
+    const m = choiceOf(p.model) || choiceOf('auto');
+    const item = (on, label, caption, onclick) => h('button', {
+      class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(on), onclick,
+    }, h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''),
+    h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
+    const one = (x) => item(x.value === (m ? m.value : 'auto'),
+      x.value === 'auto' ? 'Auto' : (x.own ? x.label : x.name || x.label),
+      null,
+      () => {
+        const fit = nearestEffort(p.effort, x.efforts);
+        if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort]}; effort is now ${EFFORT[fit]}.` : `${x.name || x.label} sets its own thinking.`);
+        setPick({ model: x.value, effort: fit }); draw();
+      });
+    const auto = c.models.filter((x) => x.value === 'auto').map(one);
+    const list = c.models.filter((x) => x.value !== 'auto').map(one);
+    const efforts = m ? m.efforts : [];
+    const effort = p.effort;
+    body.replaceChildren(
+      h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Auto' }, auto),
+      h('div', { class: 'ui-menu-heading' }, 'Model'),
+      h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Model' }, list),
+      efforts.length ? h('div', { class: 'ui-menu-heading' }, 'Effort') : null,
+      efforts.length ? h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Effort' },
+        item(effort === null || effort === undefined, 'Default', c.effort ? `Your setting: ${EFFORT[c.effort] || c.effort}` : null,
+          () => { setPick({ model: p.model, effort: null }); draw(); }),
+        efforts.map((e) => item(effort === e, EFFORT[e] || e, null, () => { setPick({ model: p.model, effort: e }); draw(); })))
+        : null,
+      h('p', { class: 'ui-secondary' }, 'Applies from your next message.'));
+  };
+  const body = h('div', { class: 'app-sheet-list' });
+  draw();
+  sheet('model-sheet', 'Model and effort', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => $('#model-sheet').close() }, 'Done')]);
+}
+
+function chatTitle() {
+  const t = chat.topics;
+  return (t && t.name) || (chat.id || chat.want !== 'new' ? 'Chat' : 'New chat');
+}
+function topicWords() {
+  const t = chat.topics;
+  if (!t || !t.choices) return 'Topic: New';
+  const auto = t.choices.length && t.choices[0].on;
+  const now = t.current || 'New';
+  return auto ? `Topic: Auto (${now})` : `Topic: ${now}`;
+}
 
 function chatView() {
   const view = $('#view-chat');
@@ -298,32 +584,45 @@ function chatView() {
     return;
   }
   const box = h('textarea', {
-    class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message', placeholder: 'Ask Claude',
-    enterkeyhint: 'send',
+    class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message', placeholder: 'Ask Claude, or type / for commands',
+    enterkeyhint: 'send', 'aria-controls': 'slash',
     onkeydown: (e) => {
       if (e.isComposing) return;
+      if (slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); submit(); }
       if (e.key === 'j' && e.ctrlKey) { e.preventDefault(); box.setRangeText('\n', box.selectionStart, box.selectionEnd, 'end'); grow(); }
     },
-    oninput: () => grow(),
+    oninput: () => { grow(); slashTyped(); },
+    onblur: () => setTimeout(() => { if (document.activeElement !== box) slashClose(); }, 150),
   });
   function grow() { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight + 2, window.innerHeight * 0.4) + 'px'; }
   view.replaceChildren(
-    h('div', { class: 'app-chathead', id: 'chat-status' }),
+    h('div', { class: 'app-chathead' },
+      h('div', { class: 'app-chatrow' },
+        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chats-open', 'aria-label': 'Chats', onclick: chatsSheet }, icon('list'), h('span', { class: 'lbl' }, 'Chats')),
+        h('span', { class: 'app-chattitle', id: 'chat-title' }),
+        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chat-new', 'aria-label': 'New chat', onclick: newChat }, icon('plus'), h('span', { class: 'lbl' }, 'New chat'))),
+      h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
     h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); submit(); } },
+      h('div', { class: 'app-slash ui-menu', id: 'slash', role: 'listbox', 'aria-label': 'Commands', hidden: true }),
       box,
-      h('button', { class: 'ui-btn ui-btn-danger', type: 'button', id: 'stop', hidden: true, onclick: askStop }, icon('stop'), 'Stop'),
-      h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)' }, icon('send'), h('span', { class: 'lbl' }, 'Send'))),
-    h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line.'));
+      h('div', { class: 'app-composer-row' },
+        h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', hidden: true, onclick: modelSheet },
+          h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
+        h('span', { class: 'grow' }),
+        h('button', { class: 'ui-btn ui-btn-danger', type: 'button', id: 'stop', hidden: true, onclick: askStop }, icon('stop'), 'Stop'),
+        h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)' }, icon('send'), h('span', { class: 'lbl' }, 'Send')))),
+    h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
   chat.el = $('#transcript');
   hello();
   status();
+  chip();
 }
 
 function hello() {
   if (chat.el && !chat.el.children.length) {
-    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `Ask Claude about ${projectName(chat.path)}`), 'Type below and press Enter.'));
+    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `Ask Claude about ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
   }
 }
 function add(el) {
@@ -343,6 +642,7 @@ function note(text, error, details) {
 function status() {
   const el = $('#chat-status');
   if (!el) return;
+  $('#chat-title').textContent = chatTitle();
   const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
@@ -353,6 +653,7 @@ function status() {
   else { word = 'Not started'; st = 'waiting'; }
   el.replaceChildren(...[
     h('span', { class: 'ui-status', 'data-status': st }, st === 'running' ? h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }) : null, word),
+    h('button', { class: 'ui-btn ui-btn-quiet app-topicchip', type: 'button', id: 'topic-chip', onclick: topicSheet, 'aria-label': `${topicWords()}. Change topic` }, h('span', { class: 'lbl' }, topicWords()), h('span', { 'aria-hidden': 'true' }, '▾')),
     h('span', { class: 'grow' }),
     pct !== null ? h('span', { class: 'ui-num' }, `Context ${pct}%`) : null,
     h('span', { class: 'ui-num' }, `${usd(chat.cost)} this session`)].filter(Boolean));
@@ -360,13 +661,15 @@ function status() {
   if (stop) stop.hidden = !chat.busy;
 }
 
-function resetChat(path) {
+function resetChat(path, want) {
   // Leave the old session's stream (the session itself keeps running).
   if (chat.id && chat.attached) rpc.call('session.detach', { id: chat.id }).catch(() => {});
   chat.gen++;
+  cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
-    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, own: new Set(), outbox: [],
+    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, attached: false,
+    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
+    want: want || 'new', topics: null,
   });
   $('#view-chat').dataset.built = '-';
 }
@@ -374,7 +677,10 @@ function resetChat(path) {
 async function openChat() {
   if (chat.path !== (app.project || null)) resetChat(app.project || null);
   chatView();
-  if (chat.path && rpc.up) await join();
+  if (chat.path && rpc.up) {
+    if (models.path !== chat.path) loadChoices();
+    await join();
+  }
   const box = $('#message');
   if (box && matchMedia('(pointer: fine)').matches) box.focus();
 }
@@ -384,6 +690,7 @@ async function join() {
   if (!chat.path || chat.attached || !rpc.up) return;
   const gen = chat.gen;
   if (!chat.id) {
+    if (chat.want !== 'new') { flush(true); return; }
     let rows;
     try { rows = (await rpc.call('sessions', { path: chat.path })).sessions || []; } catch (e) { return failed(e); }
     if (gen !== chat.gen) return;
@@ -408,7 +715,8 @@ function attach(gen) {
     chat.attached = false;
     if (r && r.end === 'stopped') {
       chat.id = null; chat.seq = 0; chat.busy = false;
-      note('This session has ended. Send a message to start a new one.');
+      if (chat.topics && chat.topics.chat) chat.want = chat.topics.chat;
+      note('This session has ended. Send a message to go on.');
       status();
     }
   }, (e) => {
@@ -426,9 +734,25 @@ function failed(e) {
     not_signed_in: 'Claude is not signed in on the computer that runs Prism. Sign in there, then try again.',
     not_initialised: 'This folder is not set up for Prism yet.',
     bad_path: 'This project folder was not found.',
+    not_found: 'That chat is gone.',
   };
   note(words[e.type] || 'That did not work. Try again.', true, words[e.type] ? null : e.message);
   status();
+}
+
+// What the composer runs itself, the way the desktop app does: runs live on the Runs screen.
+function frontEnd(text) {
+  const name = text.split(/\s+/)[0];
+  const arg = text.slice(name.length).trim();
+  if (name === '/run:start') {
+    if (!arg) { note('Type what the run should do after /run:start.'); return true; }
+    show('runs');
+    runs.request = arg;
+    startNow();
+    return true;
+  }
+  if (name === '/run:answer') { show('runs'); return true; }
+  return false;
 }
 
 function submit() {
@@ -437,38 +761,65 @@ function submit() {
   if (!text || !chat.path) return;
   box.value = '';
   box.style.height = 'auto';
+  slashClose();
+  if (frontEnd(text)) return;
+  if (/^\/model(:auto|\s+auto)\s*$/.test(text)) {
+    const p = pick();
+    localStorage.setItem(pickKey(), JSON.stringify({ model: 'auto', effort: p.effort }));
+    chip();
+  }
+  send(text, false);
+}
+// Queue a line for the session; a `quiet` one (a choice made in a sheet) shows no bubble.
+function send(text, quiet) {
   const cid = newCid();
   chat.own.add(cid);
-  const queued = chat.busy ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
-  add(h('div', { class: 'app-msg user', 'data-cid': cid }, text, queued));
+  const command = text.startsWith('/');
+  if (!quiet) {
+    const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
+    add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid }, text, queued));
+  }
   chat.outbox.push({ cid, text });
   flush();
 }
 
+// Start the session for the chat that is wanted (a new one, or a saved one).
+async function startSession(gen) {
+  chat.starting = true; status();
+  const p = pick();
+  try {
+    const params = { path: chat.path, routed: true, chat: chat.want || 'new' };
+    if (p.model && p.model !== 'auto') params.model = p.model;
+    if (p.effort !== null && p.effort !== undefined) params.effort = p.effort;
+    const r = await rpc.call('session.start', params);
+    if (gen !== chat.gen) return false;
+    chat.id = r.id; chat.seq = 0;
+  } finally { chat.starting = false; }
+  attach(gen);
+  return true;
+}
+
 // Send what is waiting, in order; a dropped connection keeps it for the reconnect. The holder
-// ignores a `cid` it already has, so a resend never doubles a message.
-async function flush() {
-  if (chat.flushing || !chat.outbox.length || !rpc.up || !chat.path) return;
+// ignores a `cid` it already has, so a resend never doubles a message. `open`: start the
+// session now even with nothing to send (a saved chat shows its conversation).
+async function flush(open) {
+  if (chat.flushing || (!chat.outbox.length && !open) || !rpc.up || !chat.path) return;
   chat.flushing = true;
   const gen = chat.gen;
   try {
+    if (open && !chat.id && !(await startSession(gen))) return;
     while (chat.outbox.length && gen === chat.gen) {
-      if (!chat.id) {
-        chat.starting = true; status();
-        try {
-          const r = await rpc.call('session.start', { path: chat.path, routed: true });
-          if (gen !== chat.gen) return;
-          chat.id = r.id; chat.seq = 0;
-        } finally { chat.starting = false; }
-        attach(gen);
-      }
+      if (!chat.id && !(await startSession(gen))) return;
       const m = chat.outbox[0];
       try {
         await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid });
         chat.outbox.shift();
-        if (!chat.busy) { chat.busy = true; status(); }
       } catch (e) {
-        if (e.type === 'session_ended' || e.type === 'not_found') { chat.id = null; continue; }
+        if (e.type === 'session_ended' || e.type === 'not_found') {
+          if (chat.topics && chat.topics.chat) chat.want = chat.topics.chat;
+          chat.id = null;
+          continue;
+        }
         throw e;
       }
     }
@@ -481,6 +832,164 @@ async function flush() {
     chat.flushing = false;
     status();
   }
+}
+
+// Leave the chat on screen: its session stops when it is not answering (a running answer is
+// left to finish; it shows as running in the list of chats).
+function leaveChat() {
+  if (chat.id && !chat.busy && rpc.up) rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'stop' }).catch(() => {});
+}
+function newChat() {
+  if (!chat.path) return;
+  const d = $('#chats-sheet');
+  if (d) d.close();
+  leaveChat();
+  resetChat(chat.path, 'new');
+  chatView();
+  toast('New chat');
+  const box = $('#message');
+  if (box) box.focus();
+}
+function switchChat(c) {
+  const d = $('#chats-sheet');
+  if (d) d.close();
+  if (chat.topics && chat.topics.chat === c.id) return;
+  leaveChat();
+  resetChat(chat.path, c.id);
+  chatView();
+  if (c.session) { chat.id = c.session; attach(chat.gen); } else flush(true);
+}
+
+async function chatsSheet() {
+  if (!chat.path) return;
+  const body = h('div', { class: 'app-sheet-list' }, h('div', { class: 'ui-skeleton' }));
+  const d = sheet('chats-sheet', 'Chats', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: newChat }, icon('plus'), 'New chat')]);
+  let list;
+  try { list = (await rpc.call('chats', { path: chat.path })).chats || []; } catch (e) {
+    body.replaceChildren(errorBox("The list of chats couldn't be read.", e.link ? null : e.message));
+    return;
+  }
+  if (!d.open) return;
+  list.sort((a, b) => b.last_used - a.last_used);
+  const here = chat.topics && chat.topics.chat;
+  const row = (c) => h('div', { class: 'app-chatitem' + (c.id === here ? ' here' : '') },
+    h('button', { class: 'ui-menu-item app-chatpick', type: 'button', 'aria-label': `Open chat ${c.title}`, onclick: () => switchChat(c) },
+      h('span', { class: 'app-choice-main' },
+        h('span', { class: 'app-chatname' }, c.title),
+        h('span', { class: 'app-choice-cap ui-num' },
+          [c.id === here ? 'Open now' : c.session ? 'Running' : null, c.last_used ? ago(c.last_used * 1000) : null, usd(c.cost_usd),
+            c.topics > 1 ? `${c.topics} topics` : null].filter(Boolean).join(' · ')))),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Delete chat ${c.title}`, onclick: () => deleteChat(c) }, 'Delete'));
+  body.replaceChildren(list.length ? h('div', { class: 'app-chatlist' }, list.map(row))
+    : h('p', { class: 'ui-secondary' }, 'No saved chats yet. A chat is saved once you send its first message.'));
+}
+async function deleteChat(c) {
+  const sh = $('#chats-sheet');
+  if (sh) sh.close();
+  if (!(await confirmIt('Delete this chat?', `"${c.title}" and all its topics are deleted. This can't be undone.`, 'Delete'))) return;
+  try {
+    await rpc.call('chat.delete', { path: chat.path, chat: c.id });
+  } catch (e) {
+    if (e.link) toast('Reconnecting. Try again in a moment.'); else note("That chat couldn't be deleted.", true, e.message);
+    return;
+  }
+  toast('Chat deleted');
+  if (chat.topics && chat.topics.chat === c.id) {
+    resetChat(chat.path, 'new');
+    chatView();
+  }
+}
+
+function topicSheet() {
+  const t = chat.topics;
+  const name = h('input', { class: 'ui-input', type: 'text', id: 'topic-name', 'aria-label': 'Name of the new topic', placeholder: 'Name (optional)', enterkeyhint: 'go',
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); start(); } } });
+  const start = () => {
+    const n = name.value.trim();
+    $('#topic-sheet').close();
+    send(n ? `/topic:new ${n}` : '/topic:new', true);
+  };
+  const choose = (key) => { $('#topic-sheet').close(); send(`/topic:pick ${key}`, true); };
+  const rows = t && t.choices ? t.choices.map((c) => h('button', {
+    class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(!!c.on), onclick: () => choose(c.key),
+  }, h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, c.on ? '✓' : ''),
+  h('span', { class: 'app-choice-main' }, h('span', {}, c.key === 'auto' ? 'Auto' : c.label),
+    c.key === 'auto' ? h('span', { class: 'app-choice-cap' }, 'Prism keeps each message with the topic it belongs to') : null))) : [];
+  sheet('topic-sheet', 'Topics', h('div', { class: 'app-sheet-list' },
+    rows.length > 1 ? [h('div', { class: 'ui-menu-heading' }, 'Your messages go to'), h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Topics' }, rows)]
+      : h('p', { class: 'ui-secondary' }, 'This chat has one topic so far. Start a new topic to talk about something else in the same chat.'),
+    h('div', { class: 'ui-menu-heading' }, 'New topic'),
+    h('div', { class: 'app-fixrow' }, name, h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: start }, 'Start new topic'))));
+}
+
+// ---- the command popup: typing / lists the commands of the chat, filtered as you type
+const slash = { list: [], at: 0, ask: 0, open: false };
+function slashClose() {
+  slash.open = false;
+  const el = $('#slash');
+  if (el) el.hidden = true;
+  const box = $('#message');
+  if (box) box.removeAttribute('aria-activedescendant');
+}
+async function slashTyped() {
+  const box = $('#message');
+  const m = box && box.value.match(/^\/(\S*)$/);
+  if (!m || !chat.path || !rpc.up) { slashClose(); return; }
+  const ask = ++slash.ask;
+  let list;
+  try { list = (await rpc.call('slash.list', { path: chat.path, query: m[1] })).commands || []; } catch (e) { return; }
+  if (ask !== slash.ask || !box.value.match(/^\/(\S*)$/)) return;
+  slash.list = list; slash.at = 0;
+  slashDraw();
+}
+function slashDraw() {
+  const el = $('#slash');
+  const box = $('#message');
+  if (!el) return;
+  if (!slash.list.length) {
+    el.replaceChildren(h('div', { class: 'ui-menu-heading' }, 'No command matches'));
+  } else {
+    const kids = [];
+    let last = null;
+    slash.list.forEach((c, n) => {
+      const cat = c.category || 'other';
+      if (cat !== last) {
+        kids.push(h('div', { class: 'ui-menu-heading', role: 'presentation' }, cat[0].toUpperCase() + cat.slice(1)));
+        last = cat;
+      }
+      kids.push(h('div', {
+        class: 'ui-menu-item app-slashitem', role: 'option', id: `slash-${n}`, 'aria-selected': String(n === slash.at),
+        onmousedown: (e) => e.preventDefault(), onclick: () => { slash.at = n; slashPick(true); },
+      }, h('span', { class: 'app-slashname' }, `/${c.name}`, c.args ? h('span', { class: 'app-slashargs' }, ` ${c.args}`) : null),
+      h('span', { class: 'app-slashabout' }, c.about)));
+    });
+    el.replaceChildren(...kids);
+  }
+  el.hidden = false;
+  slash.open = true;
+  if (slash.list.length) box.setAttribute('aria-activedescendant', `slash-${slash.at}`);
+  const sel = $(`#slash-${slash.at}`);
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+// Put the chosen command in the box; `go`: a command that takes no words is sent at once.
+function slashPick(go) {
+  const c = slash.list[slash.at];
+  const box = $('#message');
+  if (!c) return;
+  box.value = c.completion;
+  slashClose();
+  box.focus();
+  if (go && !c.completion.endsWith(' ')) submit();
+}
+function slashKey(e) {
+  if (!slash.open) return false;
+  const n = slash.list.length;
+  if (e.key === 'ArrowDown' && n) { e.preventDefault(); slash.at = (slash.at + 1) % n; slashDraw(); return true; }
+  if (e.key === 'ArrowUp' && n) { e.preventDefault(); slash.at = (slash.at + n - 1) % n; slashDraw(); return true; }
+  if (e.key === 'Tab' && n) { e.preventDefault(); slashPick(false); return true; }
+  if (e.key === 'Enter' && !e.shiftKey && n) { e.preventDefault(); slashPick(true); return true; }
+  if (e.key === 'Escape') { e.preventDefault(); slashClose(); return true; }
+  return false;
 }
 
 function askStop() {
@@ -498,11 +1007,11 @@ async function stopNow() {
 
 function toolSummary(name, input) {
   const v = input && typeof input === 'object' ? input : {};
-  const pick = (keys) => { for (const k of keys) if (typeof v[k] === 'string') return v[k]; return null; };
+  const pick1 = (keys) => { for (const k of keys) if (typeof v[k] === 'string') return v[k]; return null; };
   let s;
-  if (name === 'Bash') s = pick(['command']);
-  else if (name === 'Grep' || name === 'Glob') s = pick(['pattern']);
-  else s = pick(['file_path', 'path', 'command', 'pattern', 'url']);
+  if (name === 'Bash') s = pick1(['command']);
+  else if (name === 'Grep' || name === 'Glob') s = pick1(['pattern']);
+  else s = pick1(['file_path', 'path', 'command', 'pattern', 'url']);
   if (s === null) s = typeof input === 'string' ? input : JSON.stringify(input || {});
   s = s.replace(/\s+/g, ' ');
   return s.length > 120 ? s.slice(0, 119) + '…' : s;
@@ -518,25 +1027,52 @@ function setTool(t, isError, preview) {
   i.replaceWith(icon(isError ? 'error' : 'ok'));
   if (preview) t.el.append(h('pre', {}, preview));
 }
+// The answer while it is written: drawn again at most once a frame, so it never flickers.
+function drawPartial() {
+  chat.frame = 0;
+  if (!chat.partial || !chat.partial.isConnected) return;
+  const t = chat.el;
+  const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
+  chat.partial.replaceChildren(...markdown(chat.partialText));
+  if (stick) t.scrollTop = t.scrollHeight;
+}
+function dropPartial() {
+  if (chat.partial) { chat.partial.remove(); chat.partial = null; }
+  chat.partialText = '';
+  cancelAnimationFrame(chat.frame); chat.frame = 0;
+}
 
 function onEvent(e) {
   switch (e.type) {
     case 'user': {
       const mine = e.cid && chat.own.has(e.cid);
-      if (!mine) add(h('div', { class: 'app-msg user' }, e.text));
-      chat.busy = true;
+      if (!mine) add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') }, e.text));
       break;
     }
     case 'routed':
+      chat.busy = true;
+      break;
+    case 'init':
+      if (e.model) chat.lastModel = e.model;
       break;
     case 'text_delta':
-      if (!chat.partial || !chat.partial.isConnected) chat.partial = add(h('div', { class: 'app-msg assistant partial' }));
-      chat.partial.textContent += e.text;
+      if (!chat.partial || !chat.partial.isConnected) { chat.partialText = ''; chat.partial = add(answer('', true)); }
+      chat.partialText += e.text;
+      if (!chat.frame) chat.frame = requestAnimationFrame(drawPartial);
       break;
     case 'text':
-      if (chat.partial) { chat.partial.remove(); chat.partial = null; }
-      add(h('div', { class: 'app-msg assistant' }, e.text));
+      dropPartial();
+      add(answer(e.text));
       break;
+    case 'note':
+      add(h('div', { class: 'app-note prism' }, e.text));
+      break;
+    case 'topics': {
+      const before = chat.topics && chat.topics.current;
+      chat.topics = e;
+      if (before && e.current && before !== e.current) add(h('div', { class: 'app-divider', role: 'separator' }, h('span', {}, `Topic: ${e.current}`)));
+      break;
+    }
     case 'tool_use': {
       const el = h('details', { class: 'app-tool', 'data-status': 'running' },
         h('summary', {}, icon('running'), h('span', { class: 'name' }, e.name), h('span', { class: 'what' }, toolSummary(e.name, e.input))));
@@ -558,12 +1094,17 @@ function onEvent(e) {
     case 'done':
       chat.busy = false;
       chat.status = null;
-      if (chat.partial) { chat.partial.remove(); chat.partial = null; }
+      dropPartial();
       finishTools();
       chat.cost += e.cost_usd || 0;
-      if (e.cost_usd) add(h('div', { class: 'app-cost ui-num' }, usd(e.cost_usd)));
+      // Which model answered, and what it cost.
+      if (chat.lastModel || e.cost_usd) {
+        add(h('div', { class: 'app-cost ui-num' },
+          chat.lastModel ? h('span', { class: 'app-model-tag' }, modelName(chat.path, chat.lastModel)) : null,
+          e.cost_usd ? usd(e.cost_usd) : null));
+      }
       for (const q of document.querySelectorAll('.app-queued')) q.remove();
-      if (e.model_rejected) note("Your account can't use this model. Pick another one in Settings.", true);
+      if (e.model_rejected) note("Your account can't use this model. Pick another one with the model button below.", true);
       else if (e.is_error) note("That didn't work. Try sending it again.", true, e.result || null);
       break;
     case 'rate_limit':
@@ -582,7 +1123,7 @@ function onEvent(e) {
       break;
     case 'error':
       chat.busy = false;
-      if (chat.partial) { chat.partial.remove(); chat.partial = null; }
+      dropPartial();
       note('Something went wrong while talking to Claude. It may help to try again.', true, e.message);
       break;
     default:
@@ -638,7 +1179,7 @@ const RUN_STATE = {
 const DID = {
   Bash: 'Ran a command', Read: 'Read a file', Edit: 'Changed a file', Write: 'Changed a file', MultiEdit: 'Changed a file',
   NotebookEdit: 'Changed a file', Grep: 'Searched the project', Glob: 'Searched the project',
-  WebSearch: 'Looked something up', WebFetch: 'Looked something up', Task: 'Asked a helper', Agent: 'Asked a helper',
+  WebSearch: 'Looked something up', WebFetch: 'Looked something up', Task: 'Asked a subagent', Agent: 'Asked a subagent',
 };
 const runs = {
   path: null, records: [], state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
@@ -671,7 +1212,7 @@ async function loadRuns() {
   const path = runs.path;
   if (!path || !rpc.up) return;
   try {
-    const [r, st] = await Promise.all([rpc.call('runs', { path }), rpc.call('run.state', { path })]);
+    const [r, st] = await Promise.all([rpc.call('runs', { path }), rpc.call('run.state', { path }), choicesFor(path)]);
     if (path !== runs.path) return;
     runs.records = r.records || [];
     runs.state = st;
@@ -847,7 +1388,7 @@ function callRow(r) {
     h('p', {}, did.length ? `What it did: ${did.join(', ')}` : 'It answered without using a tool.'),
     r.num_turns > 1 ? h('p', {}, `${r.num_turns} steps`) : null,
     denied ? h('p', {}, denied === 1 ? '1 thing it was not allowed to do' : `${denied} things it was not allowed to do`) : null,
-    h('p', { class: 'ui-secondary' }, `${r.model} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
+    h('p', { class: 'ui-secondary' }, `${modelName(runs.path, r.model)} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
   ];
   const raw = h('details', { class: 'app-raw' }, h('summary', {}, 'Details'));
   let loaded = false;
@@ -905,17 +1446,17 @@ function renderRuns() {
 const settings = { path: null, data: null, checkup: null, selftest: null, open: {}, draft: {}, errors: {}, failed: false };
 const LISTS = {
   memory: { title: 'What Claude remembers', short: 'Memory', none: 'Nothing is remembered yet.', add: 'Add a memory' },
-  mcp: { title: 'Connected tools', short: 'Extra tools', none: 'No extra tools yet.', add: 'Add a tool' },
-  agents: { title: 'Your helpers', short: 'Helpers', none: 'No helpers yet.', add: 'Add a helper' },
+  mcp: { title: 'MCP servers', short: 'MCP servers', none: 'No MCP servers yet.', add: 'Add an MCP server' },
+  agents: { title: 'Subagents', short: 'Subagents', none: 'No subagents yet.', add: 'Add a subagent' },
   skills: { title: 'Your skills', short: 'Skills', none: 'No skills yet.', add: 'Add a skill' },
-  extensions: { title: 'Your add-ons', short: 'Add-ons', none: 'No add-ons yet.', add: 'Add an add-on' },
+  extensions: { title: 'Extensions', short: 'Extensions', none: 'No extensions yet.', add: 'Add an extension' },
 };
 const SETTING_HELP = {
   memory: 'Facts Claude should always know about this project. Nothing is remembered unless you add it here.',
-  mcp: 'Extra tools Claude can use, such as files or databases. Each one is a program or a web address.',
-  agents: 'Helpers with their own instructions, for jobs like reviewing or exploring.',
+  mcp: 'MCP servers give Claude extra tools, such as files or databases. Each one is a program or a web address.',
+  agents: 'Subagents are helpers with their own instructions, for jobs like reviewing or exploring.',
   skills: 'Written know-how Claude loads only when a task needs it.',
-  extensions: 'Small programs that add commands to Prism.',
+  extensions: 'Extensions are small programs that add commands to Prism.',
 };
 const CHECK_LEVEL = {
   problem: { word: 'Needs you', icon: 'error', status: 'error' },
@@ -932,9 +1473,9 @@ async function loadSettings() {
   const path = app.project;
   if (settings.path !== path) Object.assign(settings, { path, data: null, checkup: null, selftest: null, draft: {}, errors: {}, failed: false });
   try {
-    const [d, c] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path })]);
+    const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path }), rpc.call('chat.choices', { path })]);
     if (path !== app.project) return;
-    settings.data = d; settings.checkup = c.lines; settings.failed = false;
+    settings.data = d; settings.checkup = c.lines; settings.choices = m; settings.failed = false;
     } catch (e) {
     if (e.link) return;
     settings.failed = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The settings couldn't be read.";
@@ -1034,6 +1575,53 @@ function checkupSection() {
       ...lines.map(row)]);
 }
 
+// The effort a model takes nearest to `effort` (the same, or the closest level), or null when it
+// is unset or the model takes none.
+function nearestEffort(effort, levels) {
+  if (!effort || !levels.length || levels.includes(effort)) return levels.length ? effort || null : null;
+  const order = Object.keys(EFFORT).filter((k) => k);
+  const at = order.indexOf(effort);
+  return levels.slice().sort((a, b) => Math.abs(order.indexOf(a) - at) - Math.abs(order.indexOf(b) - at))[0];
+}
+
+// Model sizes: the models Auto and runs choose from, smallest first; a failed check moves up one.
+function sizesSection() {
+  const route = (settings.data.config && settings.data.config.route) || {};
+  const models = ((settings.choices && settings.choices.models) || []).filter((m) => m.value !== 'auto');
+  const set = (key, value, ok) => change(() => rpc.call('settings.set', { path: settings.path, key, value }), ok, "That setting couldn't be saved.", 'sizes');
+  const row = (size, word, optional) => {
+    const now = route[size] || '';
+    const m = models.find((x) => x.value === now);
+    const levels = m ? m.efforts : [];
+    const effort = route[`effort_${size}`] || '';
+    const pickModel = h('select', {
+      class: 'ui-input', 'aria-label': `${word} model`,
+      onchange: async (e) => {
+        const next = models.find((x) => x.value === e.target.value);
+        if (!(await set(`route.${size}`, e.target.value, `${word}: ${next ? next.name || next.label : 'nothing more'}`))) return;
+        // Keep the effort to what the new model takes.
+        const lv = next ? next.efforts : [];
+        const fit = nearestEffort(effort, lv);
+        if (effort && fit !== effort) {
+          await set(`route.effort_${size}`, fit || '', fit ? `${next.name || next.label} doesn't take ${EFFORT[effort] || effort}; effort is now ${EFFORT[fit]}.` : `${next ? next.name || next.label : 'It'} sets its own thinking, so effort is left to it.`);
+        }
+      },
+    }, optional ? h('option', { value: '', selected: !now }, 'Nothing more') : null,
+    models.map((x) => h('option', { value: x.value, selected: x.value === now }, x.own ? x.label : x.name || x.label)),
+    now && !m ? h('option', { value: now, selected: true }, now) : null);
+    const pickEffort = levels.length ? h('select', {
+      class: 'ui-input', 'aria-label': `${word} effort`,
+      onchange: (e) => set(`route.effort_${size}`, e.target.value, `${word} effort: ${EFFORT[e.target.value]}`),
+    }, ['', ...levels].map((l) => h('option', { value: l, selected: l === effort }, EFFORT[l] || l))) : null;
+    return h('div', { class: 'app-size' }, h('span', { class: 'ui-label' }, word), pickModel, pickEffort);
+  };
+  const name = (size) => { const m = models.find((x) => x.value === route[size]); return m ? m.name || m.label : route[size] || ''; };
+  return section('sizes', 'Model sizes', [name('small'), name('medium'), name('large')].filter(Boolean).join(' · '), settings.open.sizes ?? false,
+    [h('p', { class: 'ui-secondary' }, 'Auto and runs start on the smallest size that fits. A failed check moves a run up one size.'),
+      settings.errors.sizes ? errorBox(settings.errors.sizes.text, settings.errors.sizes.details) : null,
+      row('small', 'Small'), row('medium', 'Medium'), row('large', 'Large', true)]);
+}
+
 function listSection(key) {
   const L = LISTS[key];
   const d = settings.data;
@@ -1066,15 +1654,15 @@ function listSection(key) {
     form = [field('text', 'New memory', 'For example: we use tabs, not spaces'),
       add('Remember this', () => dv('text'), 'Remembered', "That couldn't be saved as a memory. A memory is one line of text.", ['text'])];
   } else if (key === 'mcp') {
-    items = d.mcp.map((m) => row(m.name, m.detail, rm(`tool ${m.name}`, m.name, `Tool ${m.name} removed`, "That tool couldn't be removed.")));
+    items = d.mcp.map((m) => row(m.name, m.detail, rm(`MCP server ${m.name}`, m.name, `MCP server ${m.name} removed`, "That MCP server couldn't be removed.")));
     form = [field('name', 'Name', 'files'), field('cmd', 'Command or web address', 'npx my-server, or https://example.com/mcp'),
-      add('Add tool', () => `${dv('name')} ${dv('cmd')}`, 'Tool added', "That tool couldn't be added. Give a name, then a command or a web address.", ['name', 'cmd'])];
+      add('Add MCP server', () => `${dv('name')} ${dv('cmd')}`, 'MCP server added', "That MCP server couldn't be added. Give a name, then a command or a web address.", ['name', 'cmd'])];
   } else if (key === 'agents') {
     items = d.agents.map((a) => row(a.name, (a.builtin ? 'Built in · ' : '') + a.description + (a.model ? ` · ${a.model}` : ''),
-      a.builtin ? null : rm(`helper ${a.name}`, a.name, `Helper ${a.name} removed`, "That helper couldn't be removed.")));
+      a.builtin ? null : rm(`subagent ${a.name}`, a.name, `Subagent ${a.name} removed`, "That subagent couldn't be removed.")));
     form = [field('name', 'Name', 'reviewer'), field('desc', 'What it is for', 'Reviews changes for mistakes'),
-      add('Add helper', () => `${dv('name')} | ${dv('desc')}`, 'Helper added',
-        `That helper ${nameFail}`, ['name', 'desc'])];
+      add('Add subagent', () => `${dv('name')} | ${dv('desc')}`, 'Subagent added',
+        `That subagent ${nameFail}`, ['name', 'desc'])];
   } else if (key === 'skills') {
     items = d.skills.map((s) => row(s.name, s.detail, rm(`skill ${s.name}`, s.name, `Skill ${s.name} removed`, "That skill couldn't be removed.")));
     form = [field('name', 'Name', 'release-checklist'), field('desc', 'When to use it', 'Use when preparing a release'),
@@ -1084,14 +1672,14 @@ function listSection(key) {
     items = d.extensions.map((e) => {
       const w = word[e.state] || word.untrusted;
       const name = e.file.replace(/\.js$/, '');
-      const el = row(name, null, rm(`add-on ${name}`, name, `Add-on ${name} removed`, "That add-on couldn't be removed."));
+      const el = row(name, null, rm(`extension ${name}`, name, `Extension ${name} removed`, "That extension couldn't be removed."));
       $('.app-item-main', el).append(h('span', { class: 'ui-status', 'data-status': w[2] }, icon(w[1]), w[0]));
       return el;
     });
-    form = [field('name', 'Name', 'my-add-on'),
-      add('Add add-on', () => dv('name'), 'Add-on added. It is not trusted yet.', `That add-on ${nameFail}`, ['name'])];
+    form = [field('name', 'Name', 'my-extension'),
+      add('Add extension', () => dv('name'), 'Extension added. It is not trusted yet.', `That extension ${nameFail}`, ['name'])];
     if (d.extensions.some((e) => e.state !== 'trusted')) {
-      form.push(h('p', { class: 'ui-secondary' }, 'Add-ons are code that runs with your rights on the computer that runs Prism. Read and trust them in the desktop app.'));
+      form.push(h('p', { class: 'ui-secondary' }, 'Extensions are code that runs with your rights on the computer that runs Prism. Read and trust them in the desktop app.'));
     }
   }
   const err = settings.errors[key];
@@ -1128,7 +1716,7 @@ function renderSettings() {
   const kids = [themeSetting()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
-  else kids.push(checkupSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
+  else kids.push(checkupSection(), sizesSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
   view.replaceChildren(h('div', { class: 'app-page' }, kids));
 }
 
@@ -1143,7 +1731,7 @@ $('#stop-keep').addEventListener('click', () => $('#confirm-stop').close());
 $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {
   await loadProjects();
-  if (chat.path) { await join(); status(); }
+  if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'settings') loadSettings();
 });

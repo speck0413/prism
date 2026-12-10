@@ -89,8 +89,13 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `hello` | `protocol`?, `path`?, `signin`? (default true) | `{protocol, version, os, arch, prism_path, claude:{path,version,error}, loggedIn}` |
 | `init` | `path` | `{created:[...], already_initialised}` |
 | `status` | `path` | the dashboard `Summary` of that workspace (name, state, needs_you_reason, task, tasks_done/total, cost_today_usd, context_pct, colour, ...) |
-| `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers}]}`, newest first; `viewers` is how many attach streams look at the session now |
-| `session.start` | `path`, `model`?, `task`?, `mode`? (`auto`, `chat`, `code`) | `{id}` (a detached holder; needs claude installed and signed in). With a `mode` the holder routes every message like a chat on this machine does |
+| `sessions` | `path` | `{sessions:[{id,status,stale,heartbeat_age,started,model,task,viewers,chat}]}`, newest first; `viewers` is how many attach streams look at the session now |
+| `session.start` | `path`, `model`?, `effort`?, `task`?, `mode`? (`auto`, `chat`, `code`), `routed`?, `chat`? (`new` or a saved chat's id) | `{id}` (a detached holder; needs claude installed and signed in). With a `mode` the holder routes every message like a chat on this machine does. With `chat` it is that saved chat: its topics and slash commands work as in the chat windows (`note` and `topics` events), and on reopening it replays the current topic |
+| `session.model` | `path`, `id`, `model` (`auto`, a family or a model of your own), `effort`? | `{ok}`: from the next message on; `session_ended` when the holder is gone |
+| `chats` | `path` | `{chats:[{id,title,last_used,cost_usd,topics,session}]}`, newest first; `session` is a live holder's id or null |
+| `chat.delete` | `path`, `chat` | `{ok}`: stops the chat's holders and deletes it; `not_found` when there is no such chat |
+| `chat.choices` | `path` | `{show,model,effort,models:[{value,label,name,id,own,efforts}]}`: Auto (named by its router model), the families and your own models, each with its effort levels |
+| `slash.list` | `path`, `filter`? | `{commands:[{name,category,args,about,completion}]}` from commands.md, best match first |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
 | `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |

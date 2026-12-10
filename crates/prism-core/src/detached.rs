@@ -62,6 +62,9 @@ pub struct State {
     /// How many attached viewers (rpc `session.attach` streams) look at the session now.
     #[serde(default)]
     pub viewers: u32,
+    /// The saved chat (topics index) this holder runs, when it was started for one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat: String,
 }
 
 impl State {
@@ -77,6 +80,7 @@ impl State {
             updated: t,
             heartbeat: t,
             viewers: 0,
+            chat: String::new(),
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.

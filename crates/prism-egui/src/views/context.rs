@@ -40,7 +40,7 @@ fn category_name(c: &Category) -> &str {
     match c.key.as_str() {
         "messages" => "Your conversation",
         "system_tools" => "Built-in tools",
-        "mcp_tools" => "Extra tools",
+        "mcp_tools" => "MCP servers",
         "system_prompt" => "Instructions",
         "skills" => "List of skills and context",
         "memory" => "Remembered facts",
@@ -151,8 +151,14 @@ impl App {
             let pct = b.total.percent;
             let limit = b.limit.map_or("an unknown size".to_string(), fmt::thousands);
             let who = if self.show_models {
-                let fam = prism_core::catalogue::family_of(&b.model).unwrap_or_else(|| b.model.clone());
-                format!("This chat ({fam})")
+                let name = self
+                    .setup
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.models.iter().find(|r| r.id == b.model && !r.name.is_empty()))
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| prism_core::words::model_name(&b.model));
+                format!("This chat ({name})")
             } else {
                 "This chat".to_string()
             };
@@ -250,9 +256,9 @@ impl App {
                     row(ui, &l.item, &format!("≈{}", fmt::thousands(l.tokens)), "", Color32::TRANSPARENT, &t);
                 }
             });
-            group(ui, format!("Extra tools ({})", b.mcp_servers.len()), &mut |ui| {
+            group(ui, format!("MCP servers ({})", b.mcp_servers.len()), &mut |ui| {
                 if b.mcp_servers.is_empty() {
-                    help(ui, "No extra tools are connected in this chat.");
+                    help(ui, "No MCP servers are connected in this chat.");
                 }
                 for s in &b.mcp_servers {
                     let tools = s.tools.map_or("not counted".to_string(), |n| format!("{n} tools"));

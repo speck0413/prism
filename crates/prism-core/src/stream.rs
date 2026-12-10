@@ -148,6 +148,32 @@ pub enum Event {
     Routed {
         route: String,
     },
+    /// Prism's own words in a chat a holder runs (a topic line, `/help`, a renamed command), from
+    /// `prompts/messages.md` or the commands file; never sent by a backend.
+    Note {
+        text: String,
+    },
+    /// The topics of the chat a holder runs, as its selector shows them, after every line it
+    /// handled: the chat (id and name), the topic messages go to now, and the choices (Auto first).
+    Topics {
+        chat: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        current: String,
+        #[serde(default)]
+        choices: Vec<TopicChoice>,
+    },
+}
+
+/// One row of a chat's topic selector: `auto` or a topic's number, its words, and whether it is
+/// the one chosen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopicChoice {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub on: bool,
 }
 
 #[cfg(test)]

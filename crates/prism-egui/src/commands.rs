@@ -163,9 +163,9 @@ impl App {
             out.push(spec(
                 Cmd::ShowModels,
                 if self.show_models {
-                    "Hide model choices"
+                    "Hide models"
                 } else {
-                    "Show model choices"
+                    "Show models"
                 },
                 Icon::Robot,
             ));

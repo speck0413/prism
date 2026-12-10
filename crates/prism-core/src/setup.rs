@@ -95,6 +95,37 @@ impl Setup {
         model.unwrap_or(&self.config.model).to_string()
     }
 
+    /// A model setting as people read it: the model it runs now by the catalogue's name ("Haiku
+    /// 5.5"), a model of your own by its name ("qwen4"). `auto` (and empty) is the small
+    /// rung of `[route]`. Falls back to the family word when the catalogue has no name.
+    pub fn model_words(&self, setting: &str) -> String {
+        let setting = if matches!(setting, "" | "auto") {
+            self.config.route.small.as_str()
+        } else {
+            setting
+        };
+        if self.config.model_entry(setting).is_some() {
+            return setting.to_string();
+        }
+        let backend = backend::name_for(&self.config, Some(setting), None).to_string();
+        let resolved = self.resolve_model(&backend, setting);
+        let named = backend::provider_of(&self.config, &backend)
+            .and_then(|p| {
+                self.models
+                    .catalogue()
+                    .find(p, &resolved.id)
+                    .map(|m| m.name.clone())
+            })
+            .filter(|n| !n.is_empty());
+        named.unwrap_or_else(|| {
+            let w = crate::words::model_name(&resolved.id);
+            let mut c = w.chars();
+            c.next()
+                .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+    }
+
     /// Resolve a model setting (family word or pinned id) for the named backend; warns once about
     /// a pinned id the catalogue does not list.
     pub fn resolve_model(&self, backend: &str, setting: &str) -> Resolved {

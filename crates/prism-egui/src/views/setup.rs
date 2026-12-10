@@ -52,10 +52,10 @@ impl Section {
         match self {
             Section::Checkup => "Check setup",
             Section::Memory => "Memory",
-            Section::Mcp => "Extra tools",
-            Section::Subagents => "Helpers",
+            Section::Mcp => "MCP servers",
+            Section::Subagents => "Subagents",
             Section::Skills => "Skills",
-            Section::Extensions => "Add-ons",
+            Section::Extensions => "Extensions",
             Section::ModelsEffort => "Models & effort",
             Section::Models => "Model versions",
             Section::Folders => "Folders",
@@ -80,10 +80,10 @@ impl Section {
         match self {
             Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
             Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
-            Section::Mcp => "Extra tools Claude can use, such as files or databases (MCP servers). Each one is a program or a web address.",
-            Section::Subagents => "Helpers (subagents) with their own instructions, for jobs like reviewing or exploring.",
+            Section::Mcp => "MCP servers give Claude extra tools, such as files or databases. Each one is a program or a web address.",
+            Section::Subagents => "Subagents are helpers with their own instructions, for jobs like reviewing or exploring.",
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
-            Section::Extensions => "Small programs (extensions) that add commands to Prism.",
+            Section::Extensions => "Extensions are small programs that add commands to Prism.",
             Section::ModelsEffort => "Which model answers the chat, does runs and builds, and asks the questions in Plan it with me, and how hard each thinks.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Folders => "The sandbox lets the agent change files only in this project. Here you can let it change another folder too, for one turn, this session, or always for this project.",
@@ -810,9 +810,9 @@ impl App {
     }
 
     fn mcp_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
-        section(ui, "Connected tools", |ui| {
+        section(ui, "MCP servers", |ui| {
             if list.is_empty() {
-                help(ui, "No extra tools yet.");
+                help(ui, "No MCP servers yet.");
             }
             for (name, summary) in list {
                 if list_row(
@@ -831,7 +831,7 @@ impl App {
                 }
             }
         });
-        section(ui, "Add a tool", |ui| {
+        section(ui, "Add an MCP server", |ui| {
             field(ui, "Name", &mut self.setup.mcp_name, "files");
             field(
                 ui,
@@ -860,9 +860,9 @@ impl App {
     }
 
     fn agents_section(&mut self, ui: &mut Ui, list: &[(String, String)]) {
-        section(ui, "Your helpers", |ui| {
+        section(ui, "Subagents", |ui| {
             if list.is_empty() {
-                help(ui, "No helpers yet.");
+                help(ui, "No subagents yet.");
             }
             for (name, desc) in list {
                 // S-01: the helpers Prism itself needs carry a tag and no Remove.
@@ -877,18 +877,18 @@ impl App {
                     name,
                     &detail,
                     if builtin { "" } else { "Remove" },
-                    &format!("Remove helper {name}"),
+                    &format!("Remove subagent {name}"),
                 ) {
                     let n = name.clone();
                     self.change(
-                        &format!("Helper {n} removed"),
+                        &format!("Subagent {n} removed"),
                         |api| api.settings_remove("agents", &n),
-                        "That helper couldn't be removed.",
+                        "That subagent couldn't be removed.",
                     );
                 }
             }
         });
-        section(ui, "Add a helper", |ui| {
+        section(ui, "Add a subagent", |ui| {
             field(ui, "Name", &mut self.setup.agent_name, "reviewer");
             field(
                 ui,
@@ -928,13 +928,13 @@ impl App {
             }
             let ok = !self.setup.agent_name.trim().is_empty()
                 && !self.setup.agent_desc.trim().is_empty();
-            if primary_compact(ui, "Add helper", ok).clicked() {
+            if primary_compact(ui, "Add subagent", ok).clicked() {
                 let (n, d, m) = (
                     self.setup.agent_name.trim().to_string(),
                     self.setup.agent_desc.trim().to_string(),
                     self.setup.agent_model.clone(),
                 );
-                let added = self.change(&format!("Helper {n} added"), |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That helper couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
+                let added = self.change(&format!("Subagent {n} added"), |api| api.settings_add("agents", &format!("{n} | {d} | {m}")), "That subagent couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.");
                 if added {
                     self.setup.agent_name.clear();
                     self.setup.agent_desc.clear();
@@ -989,7 +989,7 @@ impl App {
     }
 
     fn extensions_section(&mut self, ui: &mut Ui, exts: &[ExtRow], t: &Tokens) {
-        section(ui, "Your add-ons", |ui| {
+        section(ui, "Extensions", |ui| {
             if !exts.is_empty() {
                 let where_ = self
                     .api()
@@ -1000,11 +1000,11 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         crate::icons::icon_colored(ui, Icon::Warning, 16.0, t.text_secondary);
-                        ui.add(egui::Label::new(RichText::new(format!("Add-ons are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.text_primary)).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("Extensions are code that runs with your rights on {where_}. Only trust ones you wrote or have read.")).text_style(theme::dense()).color(t.text_primary)).wrap());
                     });
                 });
             } else {
-                help(ui, "No add-ons yet.");
+                help(ui, "No extensions yet.");
             }
             for e in exts {
                 let (file, trusted) = (&e.file, e.state == "trusted");
@@ -1030,9 +1030,11 @@ impl App {
                             chip_icon(ui, Some(Icon::Lock), "Not trusted yet", &t.waiting);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            remove =
-                                named(quiet_button(ui, "Remove"), &format!("Remove add-on {file}"))
-                                    .clicked();
+                            remove = named(
+                                quiet_button(ui, "Remove"),
+                                &format!("Remove extension {file}"),
+                            )
+                            .clicked();
                         });
                     },
                 );
@@ -1040,15 +1042,15 @@ impl App {
                 if remove {
                     let n = file.trim_end_matches(".js").to_string();
                     self.change(
-                        &format!("Add-on {n} removed"),
+                        &format!("Extension {n} removed"),
                         |api| api.settings_remove("extensions", &n),
-                        "That add-on couldn't be removed.",
+                        "That extension couldn't be removed.",
                     );
                 }
             }
             if exts.iter().any(|e| e.state != "trusted") {
-                if primary_compact(ui, "Trust add-ons", true)
-                    .on_hover_text("Trusts the add-on code listed here, exactly as it is now")
+                if primary_compact(ui, "Trust extensions", true)
+                    .on_hover_text("Trusts the extension code listed here, exactly as it is now")
                     .clicked()
                 {
                     let seen: std::collections::BTreeMap<String, String> = exts
@@ -1056,26 +1058,30 @@ impl App {
                         .map(|e| (e.file.clone(), e.hash.clone()))
                         .collect();
                     self.change(
-                        "Add-ons are now trusted. Reload to use them.",
+                        "Extensions are now trusted. Reload to use them.",
                         |api| api.settings_trust(Some(&seen)),
-                        "The add-ons couldn't be trusted.",
+                        "The extensions couldn't be trusted.",
                     );
                 }
             } else if !exts.is_empty() {
                 ui.label(
-                    RichText::new("Add-ons are trusted")
+                    RichText::new("Extensions are trusted")
                         .text_style(theme::label())
                         .color(t.ok.fg),
                 );
             }
         });
-        section(ui, "New add-on", |ui| {
-            field(ui, "Name", &mut self.setup.ext_name, "my-add-on");
-            if primary_compact(ui, "Create add-on", !self.setup.ext_name.trim().is_empty())
-                .clicked()
+        section(ui, "New extension", |ui| {
+            field(ui, "Name", &mut self.setup.ext_name, "my-extension");
+            if primary_compact(
+                ui,
+                "Create extension",
+                !self.setup.ext_name.trim().is_empty(),
+            )
+            .clicked()
             {
                 let n = self.setup.ext_name.trim().to_string();
-                if self.change(&format!("Starter add-on {n} created. Read it, then trust it."), |api| api.settings_add("extensions", &n), "That add-on couldn't be created. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
+                if self.change(&format!("Starter extension {n} created. Read it, then trust it."), |api| api.settings_add("extensions", &n), "That extension couldn't be created. Use letters, numbers, - and _ in the name, and pick one that isn't taken.") {
                     self.setup.ext_name.clear();
                 }
             }
@@ -1230,7 +1236,7 @@ impl App {
         section(ui, "What is shown", |ui| {
             let mut on = self.show_models;
             if ui
-                .checkbox(&mut on, "Show model choices (advanced)")
+                .checkbox(&mut on, "Show models")
                 .on_hover_text("Prism picks models for you. Turn this on to see and change them.")
                 .changed()
             {

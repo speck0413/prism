@@ -81,6 +81,10 @@ impl App {
         let th = self.theme;
         let details = self.details;
         let show_models = self.show_models();
+        let model_name = match &self.context.result {
+            Some(Ok(b)) => self.model_display(&b.model),
+            _ => String::new(),
+        };
         let c = &mut self.context;
         let dim = th.dim();
         let bold = th.bold(Tok::Text);
@@ -133,7 +137,7 @@ impl App {
                 head.push(Span::styled(note, dim));
                 lines.push(Line::from(head));
                 if show_models || details {
-                    lines.push(Line::styled(format!(" Model: {}", b.model), dim));
+                    lines.push(Line::styled(format!(" Model: {model_name}"), dim));
                 }
                 if !details {
                     lines.push(Line::styled(" d shows the details", dim));
