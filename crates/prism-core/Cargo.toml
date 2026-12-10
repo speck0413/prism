@@ -15,6 +15,8 @@ rustls = { version = "=0.23.48", default-features = false, features = ["ring", "
 rcgen = { version = "=0.14.11", default-features = false, features = ["ring", "pem"], optional = true }
 spake2 = { version = "=0.4.0", optional = true }
 ring = { version = "=0.17.14", optional = true }
+# Web push (src/push.rs) posts to the browsers' push services over HTTPS: the Mozilla roots.
+webpki-roots = { version = "1", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -34,7 +36,7 @@ features = [
 ]
 
 [features]
-tls = ["dep:rustls", "dep:rcgen", "dep:spake2", "dep:ring"]
+tls = ["dep:rustls", "dep:rcgen", "dep:spake2", "dep:ring", "dep:webpki-roots"]
 
 [dev-dependencies]
 tempfile = "3"

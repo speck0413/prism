@@ -7,6 +7,7 @@ use super::app::{App, Effect};
 use super::setup_view::Row;
 use prism_core::access::host::Host;
 use prism_core::access::{self, recipe, Overview, Recipe, Service};
+use prism_core::push;
 use serde_json::Value;
 
 /// The keys the footer shows in this section.
@@ -152,6 +153,44 @@ pub fn rows(o: &Overview) -> Vec<Row> {
     v
 }
 
+/// The Notifications rows: a switch per kind, Send test, and the browsers that turned them on (a
+/// browser turns them on itself, in the web app's Settings > Notifications, over HTTPS).
+pub fn push_rows(s: &push::Settings, browsers: &[push::Browser]) -> Vec<Row> {
+    let mut v: Vec<Row> = push::Kind::ALL
+        .iter()
+        .map(|k| Row {
+            label: format!(
+                "Notify: {}: {}",
+                k.label(),
+                if s.on(*k) { "On" } else { "Off" }
+            ),
+            detail: format!("Enter switches. {}", k.about()),
+            key: format!("notify:{}", k.word()),
+        })
+        .collect();
+    v.push(Row {
+        label: "Notify: Send test".into(),
+        detail: if browsers.is_empty() {
+            "No browser has notifications on yet: turn them on in the web app on the phone (Settings > Notifications, over the Tailscale HTTPS address).".into()
+        } else {
+            format!("Enter sends one to {} browser(s)", browsers.len())
+        },
+        key: "notify_test".into(),
+    });
+    for b in browsers {
+        v.push(Row {
+            label: format!("Notifies: {}", b.name),
+            detail: if b.last_error.is_empty() {
+                "d removes".to_string()
+            } else {
+                format!("Last one did not arrive: {}. d removes", b.last_error)
+            },
+            key: format!("pushb:{}", b.id),
+        });
+    }
+    v
+}
+
 fn status_note(v: &access::ServiceView) -> String {
     let mut parts = Vec::new();
     if v.needs_restart {
@@ -203,6 +242,7 @@ impl App {
     /// Read the overview again and rebuild the rows.
     pub(super) fn remote_refresh(&mut self) {
         self.setup.remote = Some(access::overview(&[std::process::id()]));
+        self.setup.push = Some(push::view());
         self.setup.rebuild_rows();
     }
 
@@ -262,7 +302,7 @@ impl App {
                 }
             }
             K::Char('d') => {
-                if key.starts_with("browser:") {
+                if key.starts_with("browser:") || key.starts_with("pushb:") {
                     self.setup.ask_confirm(&key);
                 } else {
                     self.set_flash("There is nothing to remove here.", true);
@@ -318,6 +358,19 @@ impl App {
                     .map(|c| format!("New pairing code {}.", access::pairing::show(&c)));
                 self.remote_said(r);
             }
+            k if k.starts_with("notify:") => {
+                let kind = &k[7..];
+                let on = push::Kind::ALL
+                    .iter()
+                    .find(|x| x.word() == kind)
+                    .is_some_and(|x| push::settings().on(*x));
+                let r = push::set(kind, !on);
+                self.remote_said(r);
+            }
+            "notify_test" => {
+                let said = push::send_test().1;
+                self.remote_said(Ok(said));
+            }
             k if k.starts_with("cmd:") => {
                 let id = &k[4..];
                 if o.commands
@@ -340,6 +393,17 @@ impl App {
 
     /// `y` on "Remove this browser?".
     pub(super) fn remote_remove(&mut self, key: &str) {
+        if let Some(id) = key.strip_prefix("pushb:") {
+            let r = push::Store::user().remove(id).map(|gone| {
+                if gone {
+                    "That browser gets no more notifications.".to_string()
+                } else {
+                    "That browser was already gone.".to_string()
+                }
+            });
+            self.remote_said(r);
+            return;
+        }
         if let Some(id) = key.strip_prefix("browser:") {
             let r = access::pairing::forget(id).map(|gone| {
                 if gone {

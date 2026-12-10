@@ -416,6 +416,19 @@ pub fn run(
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let _lock = RunLock::take(ws)?;
+    let out = run_locked(ws, setup, opts, log);
+    // The person's phone hears how it ended (Settings > Notifications).
+    #[cfg(feature = "tls")]
+    crate::push::run_ended(ws, &opts.request, &out);
+    out
+}
+
+fn run_locked(
+    ws: &Workspace,
+    setup: &Setup,
+    opts: &Opts,
+    log: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
     let cfg = &setup.config;
     let say = |k: &str, v: &[(&str, &str)]| templates::message(Some(ws), k, v);
     // A leading `/test:...` says how this request is checked (see check.rs).

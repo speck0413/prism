@@ -562,3 +562,4 @@ dialog.ui-sheet { border-radius: 24px; }
 .app-folder:last-child { border-bottom: 0; }
 .app-folderlist .app-frow { border-radius: 0 !important; }
 .app-folder .grow { flex: 1; }
+.app-push-error { color: var(--ui-status-error-fg); }

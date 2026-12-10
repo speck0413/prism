@@ -18,6 +18,9 @@ crates/prism-core/src/remote.rs :: Prism on
 crates/prism-core/src/remote.rs :: Claude isn't installed on
 crates/prism-core/src/remote.rs :: Claude isn't signed in on
 crates/prism-core/src/remote.rs :: This computer has not been paired
+# Settings > Notifications and its errors, read by a person; the notification texts themselves are
+# `push_*` in prompts/messages.md. Also the HTTP request line of a push (no model reads it).
+crates/prism-core/src/push.rs :: *
 # What a person reads after adding an extension in Settings.
 crates/prism-core/src/settings.rs :: Added {name}. It is not trusted yet
 

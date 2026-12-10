@@ -306,7 +306,9 @@ pub fn print_status(svc: Service) {
     if view.needs_restart {
         println!("note: the settings changed since it started; restart to use them");
     }
-    if svc == Service::Web {
+    if let Some(addr) = view.listen.as_ref().filter(|_| svc == Service::Web) {
+        println!("recipe: none (started with --listen {addr}; it serves only that address)");
+    } else if svc == Service::Web {
         println!("recipe: {}", o.settings.web_recipe.title());
         if o.pairing {
             match &o.code {

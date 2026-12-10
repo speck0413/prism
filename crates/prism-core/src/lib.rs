@@ -48,6 +48,8 @@ pub mod pi;
 pub mod plan;
 pub mod profile;
 pub mod prompt;
+#[cfg(feature = "tls")]
+pub mod push;
 pub mod registry;
 pub mod reload;
 pub mod remote;

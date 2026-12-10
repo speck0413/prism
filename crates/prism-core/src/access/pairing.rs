@@ -336,9 +336,11 @@ pub fn browsers() -> Vec<Browser> {
     Store::state().browsers()
 }
 
-/// [`Store::forget`] in the real state folder.
+/// [`Store::forget`] in the real state folder; the browser's notifications end too.
 pub fn forget(id: &str) -> Result<bool> {
-    Store::state().forget(id)
+    let gone = Store::state().forget(id)?;
+    crate::push::Store::user().forget_browser(id)?;
+    Ok(gone)
 }
 
 #[cfg(test)]

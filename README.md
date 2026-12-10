@@ -129,7 +129,9 @@ filter chips); tapping one opens its Chat, which joins the running session or st
 first message, streams the answer and reconnects by itself when the server restarts.
 `prism web stop|restart|status` do what they say. The old `prism web --listen 100.x.y.z:6080`
 still works (no pairing: listen on a private address you trust; `0.0.0.0` is refused unless you
-add `--any`). See `docs/REMOTE.md`, "Remote access".
+add `--any`). Over Tailscale (HTTPS) the phone can also get notifications when Prism needs you or a
+run finishes or fails (Settings > Notifications; on iPhone, from the Home Screen app). See
+`docs/REMOTE.md`, "Remote access".
 
 ## Install
 

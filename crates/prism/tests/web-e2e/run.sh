@@ -7,7 +7,8 @@
 #   WEB_E2E_TMP=DIR    parent of the work folder (default: $TMPDIR or /tmp)
 #   WEB_BROWSER=chromium|webkit (default chromium; webkit needs its system libraries)
 #   REMOTE_SHOTS=DIR   screenshots of Settings > Remote access (default: $WEB_SHOTS/remote)
-#   WEB_E2E_ONLY=main|remote  run one of the two scripts
+#   PUSH_SHOTS=DIR     screenshots of Settings > Notifications (default: $WEB_SHOTS/push)
+#   WEB_E2E_ONLY=main|remote|push  run one of the three scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -16,8 +17,21 @@ if [ -z "${PRISM_BIN:-}" ]; then
   PRISM_BIN="${CARGO_TARGET_DIR:-$repo/target}/debug/prism"
 fi
 work=$(mktemp -d "${WEB_E2E_TMP:-${TMPDIR:-/tmp}}/prism-web-e2e.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck,home/shop,home/.hidden}
+# Chats and runs started from the page outlive the server (they are detached on purpose): ask each
+# session holder to stop, then end what is still running from this work folder, and only that.
+cleanup() {
+  for c in "$work"/*/*/.prism/runs/live/*/control; do [ -e "$c" ] && echo stop >> "$c"; done
+  sleep 1
+  for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    [ "$pid" = "$$" ] && continue
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+    case "$cwd" in "$work"|"$work"/*) ;; *) continue ;; esac
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE "^($PRISM_BIN (session serve|run|flow)|/bin/(ba)?sh $work/bin/claude)" && kill "$pid" 2>/dev/null || true
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
 # Real model names, so the model chip and the picker can be checked for them.
@@ -53,8 +67,9 @@ export PRISM_TAILSCALE="$work/bin/tailscale" PRISM_ELEVATE_WITH="$work/bin/fake-
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -e "$d/claude" ] || printf '%s:' "$d"; done)
 export PATH="${PATH%:}"
 for p in demo other build stuck; do (cd "$work/root/$p" && "$PRISM_BIN" init >/dev/null); done
+(cd "$work/proot/notify" && "$PRISM_BIN" init >/dev/null)
 # `build` passes its check once the agent made the file; `stuck` never does and asks the person.
-python3 - "$work/root" <<'PY'
+python3 - "$work/root" "$work/proot" <<'PY'
 import sys, re
 root = sys.argv[1]
 rules = "# Rules\nThe parser rejects ids over 255. Keep the public API stable.\n"
@@ -68,11 +83,16 @@ def edit(name, check, ask):
     open(f"{root}/{name}/CLAUDE.md", "w").write(rules)
 edit("build", "test -f built", False)
 edit("stuck", "false", True)
+# The push run (push.cjs) has its own root, so the main run's dashboard counts stay as they are.
+root = sys.argv[2]
+edit("notify", "false", True)
 PY
 # The server's home folder, which the folder browser shows (never the real one).
 export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
-export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}"
-mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS"
-if [ "${WEB_E2E_ONLY:-}" != remote ]; then node "$here/e2e.cjs"; fi
-if [ "${WEB_E2E_ONLY:-}" != main ]; then HOME="$work/home" node "$here/remote.cjs"; fi
-echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS"
+export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}" PUSH_SHOTS="${PUSH_SHOTS:-$WEB_SHOTS/push}" PUSH_ROOT="$work/proot"
+mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS"
+only="${WEB_E2E_ONLY:-}"
+if [ -z "$only" ] || [ "$only" = main ]; then node "$here/e2e.cjs"; fi
+if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/remote.cjs"; fi
+if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
+echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS"

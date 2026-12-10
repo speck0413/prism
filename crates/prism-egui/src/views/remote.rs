@@ -16,6 +16,7 @@ use egui::{RichText, Ui};
 use prism_core::access::host::{Host, Place, Shared, Starter};
 use prism_core::access::recipe::{Cmd, Ran};
 use prism_core::access::{self, Overview, Recipe, RemoteSettings, Service, ServiceView, Status};
+use prism_core::push;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -154,6 +155,8 @@ pub struct RemoteState {
     confirm_run: Option<Cmd>,
     confirm_remove: Option<(String, String)>,
     ran: Arc<Mutex<HashMap<String, Ran>>>,
+    /// Settings > Notifications as last read: the switches and the browsers that turned them on.
+    push: Arc<Mutex<Option<push::View>>>,
 }
 
 impl Default for RemoteState {
@@ -170,6 +173,7 @@ impl Default for RemoteState {
             confirm_run: None,
             confirm_remove: None,
             ran: Default::default(),
+            push: Default::default(),
         }
     }
 }
@@ -191,8 +195,10 @@ impl RemoteState {
             .unwrap_or_else(|e| e.into_inner())
             .pids();
         let (out, loading, ctx) = (self.overview.clone(), self.loading.clone(), ctx.clone());
+        let pushed = self.push.clone();
         std::thread::spawn(move || {
             let o = access::overview(&pids);
+            *pushed.lock().unwrap_or_else(|e| e.into_inner()) = Some(push::view());
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(o);
             *loading.lock().unwrap_or_else(|e| e.into_inner()) = false;
             ctx.request_repaint();
@@ -534,6 +540,8 @@ impl App {
             }
         });
 
+        self.notify_section(ui, &ctx);
+
         if !o.commands.is_empty() {
             section(ui, "What this computer needs", |ui| {
                 let ran = self
@@ -601,6 +609,82 @@ impl App {
                 );
             });
         }
+    }
+
+    /// Settings > Notifications: a switch per kind, Send test, and the browsers that turned
+    /// notifications on (a browser turns them on itself, in the web app's Settings).
+    fn notify_section(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some((s, browsers)) = self
+            .hosting
+            .push
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let busy = self.hosting.busy();
+        section(ui, "Notifications", |ui| {
+            help(
+                ui,
+                "A notification on your phone when Prism needs you, finishes or fails. Turn them on in the web app on the phone (Settings > Notifications); it needs the Over Tailscale (HTTPS) address.",
+            );
+            for k in push::Kind::ALL {
+                let mut on = s.on(k);
+                if ui
+                    .checkbox(&mut on, k.label())
+                    .on_hover_text(k.about())
+                    .changed()
+                {
+                    self.writing("config");
+                    match push::set(k.word(), on) {
+                        Ok(m) => self.toast(m),
+                        Err(e) => self.toast(format!("That couldn't be saved: {e}")),
+                    }
+                    self.hosting.last = None;
+                }
+                help(ui, k.about());
+            }
+            let word = if busy.as_deref() == Some("push-test") {
+                "Sending…"
+            } else {
+                "Send test"
+            };
+            if button_enabled(ui, word, busy.is_none() && !browsers.is_empty()).clicked() {
+                self.hosting
+                    .act(ctx, "push-test", |_| Ok(push::send_test().1));
+            }
+            label_text(
+                ui,
+                &format!("Browsers with notifications ({})", browsers.len()),
+            );
+            if browsers.is_empty() {
+                help(ui, "None yet.");
+            }
+            for b in &browsers {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&b.name).text_style(theme::label()));
+                        help(ui, &format!("On since {}", when(b.created)));
+                        if !b.last_error.is_empty() {
+                            help(ui, &format!("Last one did not arrive: {}", b.last_error));
+                        }
+                    });
+                    if named(
+                        quiet_button(ui, "Remove"),
+                        &format!("Remove {} from notifications", b.name),
+                    )
+                    .clicked()
+                    {
+                        match push::Store::user().remove(&b.id) {
+                            Ok(_) => self.toast(format!("{} gets no more notifications.", b.name)),
+                            Err(e) => self.toast(format!("That browser couldn't be removed: {e}")),
+                        }
+                        self.hosting.last = None;
+                    }
+                });
+            }
+        });
     }
 
     fn set_remote(&mut self, key: &str, value: serde_json::Value) {

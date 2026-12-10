@@ -1852,7 +1852,7 @@ const CHECK_LEVEL = {
 
 async function openSettings() {
   renderSettings();
-  if (rpc.up) await Promise.all([loadSettings(), loadRemote()]);
+  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif()]);
 }
 async function loadSettings() {
   if (!app.project) return;
@@ -2135,7 +2135,8 @@ function remoteStatus(svc, v) {
   return h('div', { class: 'app-check', 'data-status': status, 'data-remote-status': svc },
     h('span', { class: 'ui-status' }, icon(status === 'running' ? 'running' : status === 'error' ? 'error' : 'idle'), word),
     v.needs_restart ? h('span', { class: 'app-check-text' }, 'The settings changed since it started. Restart to use them.') : null,
-    v.problem ? h('span', { class: 'app-check-text' }, v.problem) : null);
+    v.problem ? h('span', { class: 'app-check-text' }, v.problem) : null,
+    v.listen ? h('span', { class: 'app-check-text' }, `Started with --listen ${v.listen}: it serves that address only, whatever is chosen here.`) : null);
 }
 function remoteControls(svc, v) {
   const title = svc === 'web' ? 'the web app' : 'remote control';
@@ -2270,17 +2271,188 @@ function remoteSection() {
   return section('remote', 'Remote access', sum, settings.open.remote ?? !app.project, body);
 }
 
+// ------------------------------------------------------------------ notifications
+// Settings > Notifications: this computer's own (the user settings, like Remote access). Web push
+// needs HTTPS (the Over Tailscale recipe); on an iPhone, the app added to the Home Screen.
+const notif = { data: null, failed: false, sub: null, busy: false, error: null };
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function pushSupport() {
+  if (!window.isSecureContext) return 'http';
+  if (isIOS() && !standalone()) return 'ios';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'none';
+  return 'ok';
+}
+function b64bytes(s) {
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+async function loadNotif() {
+  try {
+    notif.data = await rpc.call('push.get', {});
+    notif.failed = false;
+  } catch (e) {
+    if (e.link) return;
+    notif.failed = true;
+  }
+  await thisBrowser();
+  if (app.tab === 'settings') renderSettings();
+}
+// Whether this browser has a subscription the computer still knows.
+async function thisBrowser() {
+  notif.sub = null;
+  if (pushSupport() !== 'ok' || !notif.data) return;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    const s = reg && await reg.pushManager.getSubscription();
+    const id = localStorage.getItem('prism.push');
+    if (s && id && notif.data.browsers.some((b) => b.id === id)) notif.sub = id;
+  } catch (e) { /* no service worker yet */ }
+}
+async function pushOn() {
+  // The permission is asked first, straight from the tap (iOS asks only from a tap).
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { notif.error = perm === 'denied' ? 'blocked' : null; renderSettings(); return; }
+  notif.busy = true; notif.error = null; renderSettings();
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    const key = b64bytes(notif.data.key);
+    let s = await reg.pushManager.getSubscription();
+    const old = s && s.options && s.options.applicationServerKey && new Uint8Array(s.options.applicationServerKey);
+    if (s && old && (old.length !== key.length || old.some((v, i) => v !== key[i]))) { await s.unsubscribe(); s = null; }
+    if (!s) s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    const r = await fetch('/api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ subscription: s.toJSON() }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    localStorage.setItem('prism.push', j.id);
+    toast('Notifications are on for this browser');
+  } catch (e) {
+    notif.error = { text: "Notifications couldn't be turned on.", details: e.message };
+  }
+  notif.busy = false;
+  await loadNotif();
+}
+async function pushOff() {
+  notif.busy = true; renderSettings();
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    const s = reg && await reg.pushManager.getSubscription();
+    if (s) await s.unsubscribe();
+    const id = localStorage.getItem('prism.push');
+    if (id) await fetch('/api/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ off: id }) });
+    localStorage.removeItem('prism.push');
+    toast('Notifications are off for this browser');
+  } catch (e) {
+    notif.error = { text: "Notifications couldn't be turned off.", details: e.message };
+  }
+  notif.busy = false;
+  await loadNotif();
+}
+async function notifDo(method, params, failText) {
+  try {
+    const r = await rpc.call(method, params);
+    toast((r && r.message) || 'Saved');
+    notif.error = null;
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+    notif.error = { text: failText, details: e.message };
+  }
+  await loadNotif();
+}
+function notifThisBrowser() {
+  const support = pushSupport();
+  if (support === 'http') {
+    const d = remote.data;
+    const ts = d && d.settings.web_recipe === 'tailscale' && /^https:/.test(d.web.address) ? d.web.address : '';
+    return [h('div', { class: 'app-note', 'data-push': 'http' },
+      h('strong', {}, 'Notifications need the Tailscale (HTTPS) address.'), ' ',
+      'This page is plain HTTP, and browsers only allow notifications over HTTPS.',
+      ts ? ` Open ${ts} on this phone and turn them on there.` : ' Choose Over Tailscale in Remote access, restart the web app, then open its https address here.'),
+    ts ? remoteAddress('HTTPS address', ts) : d ? h('div', { class: 'app-actions' },
+      h('button', { class: 'ui-btn', type: 'button', onclick: () => remoteDo('remote.set', { key: 'web_recipe', value: 'tailscale' }, "That recipe couldn't be saved.") }, 'Use Over Tailscale')) : null];
+  }
+  if (support === 'ios') {
+    return [h('div', { class: 'app-note', 'data-push': 'ios' },
+      h('strong', {}, 'On iPhone, add Prism to the Home Screen first.'), ' ',
+      'Tap Share, then Add to Home Screen. Open Prism from the Home Screen and turn notifications on here.')];
+  }
+  if (support === 'none') return [h('div', { class: 'app-note', 'data-push': 'none' }, "This browser can't show notifications.")];
+  const blocked = Notification.permission === 'denied';
+  const on = !!notif.sub;
+  const word = blocked ? 'Blocked in this browser\'s settings' : on ? 'On for this browser' : 'Off for this browser';
+  const status = blocked ? 'error' : on ? 'ok' : 'waiting';
+  return [h('div', { class: 'app-check', 'data-status': status, 'data-push': 'browser' },
+    h('span', { class: 'ui-status' }, icon(blocked ? 'error' : on ? 'ok' : 'idle'), word),
+    blocked ? h('span', { class: 'app-check-text' }, 'Allow notifications for this site in the browser or phone settings, then come back.') : null),
+  h('div', { class: 'app-actions' }, on
+    ? h('button', { class: 'ui-btn', type: 'button', disabled: notif.busy, onclick: pushOff }, 'Turn off for this browser')
+    : h('button', { class: 'ui-btn ui-btn-primary', type: 'button', disabled: notif.busy || blocked, onclick: pushOn }, notif.busy ? 'Turning on…' : 'Turn on notifications'))];
+}
+function notifSection() {
+  const d = notif.data;
+  if (notif.failed) return section('notify', 'Notifications', '', true, [errorBox("Notifications couldn't be read.")]);
+  if (!d) return section('notify', 'Notifications', '', settings.open.notify ?? !app.project, [h('div', { class: 'ui-skeleton' })]);
+  const support = pushSupport();
+  const sum = support === 'http' ? 'Needs HTTPS' : notif.sub ? 'On' : `${d.browsers.length} ${d.browsers.length === 1 ? 'browser' : 'browsers'}`;
+  const body = [h('p', { class: 'ui-secondary' }, "A notification on your phone or computer when Prism needs you, finishes or fails. This computer's own setting.")];
+  if (notif.error === 'blocked') body.push(errorBox('Notifications are blocked for this site. Allow them in the browser or phone settings.'));
+  else if (notif.error) body.push(errorBox(notif.error.text, notif.error.details));
+  body.push(...notifThisBrowser());
+  for (const k of d.kinds) {
+    body.push(h('label', { class: 'app-switch' },
+      h('input', { type: 'checkbox', role: 'switch', checked: k.on, 'aria-label': k.label, onchange: (e) => notifDo('push.set', { kind: k.key, on: e.target.checked }, "That switch couldn't be changed.") }),
+      h('span', { class: 'app-switch-main' }, h('span', { class: 'app-item-name' }, k.label), h('span', { class: 'app-item-detail' }, k.about))));
+  }
+  body.push(h('div', { class: 'app-actions' },
+    h('button', { class: 'ui-btn', type: 'button', disabled: !d.browsers.length, onclick: () => notifDo('push.test', {}, "The test couldn't be sent.") }, 'Send test')));
+  body.push(h('div', { class: 'app-sub' }, `Browsers with notifications (${d.browsers.length})`));
+  if (!d.browsers.length) body.push(h('span', { class: 'ui-secondary' }, 'None yet.'));
+  body.push(h('div', { class: 'app-items' }, d.browsers.map((b) => h('div', { class: 'app-item', 'data-push-browser': b.name },
+    h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, b.id === notif.sub ? `${b.name} (this one)` : b.name),
+      h('span', { class: 'app-item-detail' }, `On since ${whenText(b.created * 1000)}${b.last_sent ? ` · last sent ${ago(b.last_sent * 1000)}` : ''}`),
+      b.last_error ? h('span', { class: 'app-item-detail app-push-error' }, `Last one did not arrive: ${b.last_error}`) : null),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Remove ${b.name} from notifications`, onclick: async () => {
+      if (await confirmIt(`Stop notifications to ${b.name}?`, 'That browser gets no more notifications until it turns them on again.', 'Remove')) notifDo('push.forget', { id: b.id }, "That browser couldn't be removed.");
+    } }, 'Remove')))));
+  return section('notify', 'Notifications', sum, settings.open.notify ?? !app.project, body);
+}
+
+// A notification's tap opens what it is about: a project's chat, its runs or a plan.
+async function openTarget(href) {
+  let q;
+  try { q = new URL(href, location.origin).searchParams; } catch (e) { return; }
+  const open = q.get('open');
+  const path = q.get('path') || '';
+  if (open === 'settings') { show('settings'); return; }
+  if (!path || !['chat', 'runs', 'plan'].includes(open)) return;
+  navShow(false);
+  if (open === 'runs') { setProject(path); show('runs'); return; }
+  if (open === 'plan') {
+    setProject(path); show('plan');
+    if (q.get('plan')) await resumePlan(q.get('plan'));
+    return;
+  }
+  const id = q.get('chat') || '';
+  let c = { id, session: q.get('session') || '' };
+  try {
+    const list = (await rpc.call('chats', { path })).chats || [];
+    c = list.find((x) => x.id === id) || (id ? { id } : c);
+  } catch (e) { /* opened with what the notification said */ }
+  await navChat(path, c);
+}
+
 function renderSettings() {
   const view = $('#view-settings');
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(),
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-  const kids = [themeSetting(), remoteSection()];
+  const kids = [themeSetting(), remoteSection(), notifSection()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
@@ -3560,11 +3732,24 @@ rpc.onUp(async () => {
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
-  if (app.tab === 'settings') { loadSettings(); loadRemote(); }
+  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); }
+  if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
 });
 rpc.onDown(() => { status(); watched.clear(); });
 setInterval(() => { if (rpc.up && app.tab === 'home' && !document.hidden) loadProjects(); }, 10000);
+// Opened from a notification (`/?open=...`): go there once connected, and keep the address plain.
+if (new URLSearchParams(location.search).get('open')) {
+  app.wantOpen = location.href;
+  history.replaceState(null, '', '/');
+}
+if (window.isSecureContext && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (!e.data || e.data.type !== 'open') return;
+    if (rpc.up) openTarget(e.data.url); else app.wantOpen = e.data.url;
+  });
+}
 show(app.tab);
 setLink('Connecting…');
 rpc.connect();

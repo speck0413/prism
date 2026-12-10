@@ -229,6 +229,20 @@ pub fn build(
     ctl: &Ctl,
     split_over: u64,
 ) -> Result<End> {
+    let end = build_cards(ws, plan_id, r, ctl, split_over);
+    // The person's phone hears how it ended (Settings > Notifications).
+    #[cfg(feature = "tls")]
+    crate::push::build_ended(ws, plan_id, &end);
+    end
+}
+
+fn build_cards(
+    ws: &Workspace,
+    plan_id: &str,
+    r: &mut dyn Runner,
+    ctl: &Ctl,
+    split_over: u64,
+) -> Result<End> {
     let branch = {
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;

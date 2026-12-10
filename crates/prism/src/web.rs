@@ -35,6 +35,8 @@ const MAX_UPLOAD: usize = 20 * 1024 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// The biggest pairing request.
 const MAX_PAIR_BODY: usize = 1024;
+/// The biggest push subscription (an endpoint URL and two keys).
+const MAX_PUSH_BODY: usize = 4096;
 /// A paired browser's cookie lasts about 400 days (browsers cap it there) and is renewed on use.
 const COOKIE_AGE: u64 = 400 * 86400;
 
@@ -68,6 +70,11 @@ const FILES: &[(&str, &str, &[u8])] = &[
         "/base.css",
         "text/css; charset=utf-8",
         include_bytes!("../../prism-core/src/defaults/design/base.css"),
+    ),
+    (
+        "/sw.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/sw.js"),
     ),
     (
         "/manifest.webmanifest",
@@ -143,7 +150,11 @@ pub fn serve(opts: &Options) -> Result<()> {
     let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
     let local = listener.local_addr()?;
     let place = Place::state();
-    let info = LockInfo::new(local.port(), local.to_string(), "listen".into());
+    let info = LockInfo::new(
+        local.port(),
+        local.to_string(),
+        prism_core::access::LISTEN.into(),
+    );
     let held = place.acquire(Service::Web, &info).ok().flatten();
     println!("prism web: open http://{local}/");
     let _ = std::io::stdout().flush();
@@ -315,6 +326,9 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     if req.path == "/ws" {
         return websocket(sock, reader, &req, ctx);
     }
+    if req.path == "/api/push" {
+        return push(&mut sock, &mut reader, &req, ctx);
+    }
     if req.path == "/api/upload" {
         return upload(&mut sock, &mut reader, &req, ctx);
     }
@@ -408,6 +422,75 @@ fn pair(
             "403 Forbidden",
             "No code is showing on the computer. Open Settings > Remote access there (or run prism web status) to get one.",
         ),
+    }
+}
+
+/// `POST /api/push`: this browser turns notifications on (`{"subscription": {endpoint, keys:
+/// {p256dh, auth}}}`, the browser's own `PushSubscription` as JSON) or off (`{"off": id}`). A
+/// paired browser's subscription is tied to it, so removing the browser ends its notifications.
+fn push(
+    sock: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &Request,
+    ctx: &Ctx,
+) -> Result<()> {
+    let say = |sock: &mut TcpStream, status: &str, text: &str| {
+        respond(
+            sock,
+            status,
+            "application/json",
+            json!({ "error": text }).to_string().as_bytes(),
+        )
+    };
+    if req.method != "POST" {
+        return say(sock, "405 Method Not Allowed", "Use POST.");
+    }
+    if !same_origin(req, ctx) {
+        return say(sock, "403 Forbidden", "wrong origin");
+    }
+    let len = req
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if len == 0 || len > MAX_PUSH_BODY {
+        return say(sock, "400 Bad Request", "That is not a subscription.");
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let store = prism_core::push::Store::user();
+    if let Some(id) = v["off"].as_str() {
+        let gone = store.remove(id)?;
+        return respond(
+            sock,
+            "200 OK",
+            "application/json",
+            json!({ "removed": gone }).to_string().as_bytes(),
+        );
+    }
+    let s = &v["subscription"];
+    let (Some(endpoint), Some(key), Some(auth)) = (
+        s["endpoint"].as_str(),
+        s["keys"]["p256dh"].as_str(),
+        s["keys"]["auth"].as_str(),
+    ) else {
+        return say(sock, "400 Bad Request", "That is not a subscription.");
+    };
+    let browser = ctx
+        .pairing
+        .as_ref()
+        .and_then(|name| cookie(req, name))
+        .and_then(|t| pairing::Store::state().check(t))
+        .unwrap_or_default();
+    let agent = req.header("User-Agent").unwrap_or("");
+    match store.add(endpoint, key, auth, &browser, agent) {
+        Ok(id) => respond(
+            sock,
+            "200 OK",
+            "application/json",
+            json!({ "id": id }).to_string().as_bytes(),
+        ),
+        Err(e) => say(sock, "400 Bad Request", &format!("{e:#}")),
     }
 }
 

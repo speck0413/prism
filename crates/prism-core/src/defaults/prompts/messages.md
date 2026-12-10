@@ -200,6 +200,19 @@ build_green_one_test: The check passed and 1 test ran.
 run_no_tests_tail: The check exited 0 but reported no test run. The check script must write {"ran": N, "skipped": M} to the file named by $PRISM_TESTS from the test runner's own report, and a test for this card must run.
 run_skipped_tests_tail: Acceptance tests are still skipped. Un-skip each one and make it pass.
 run_no_check_tail: The project has no check yet. Make the check run the tests (the first card sets it up).
+push_needs_you_title: {{project}} needs you
+push_finished_title: {{project}}: finished
+push_failed_title: {{project}}: failed
+push_run_done: The run is done: {{request}}
+push_run_choose: The check failed twice. Choose what happens next.
+push_run_failed: The run failed: {{error}}
+push_build_done: Every card of "{{plan}}" is done.
+push_build_needs_you: Cards of "{{plan}}" need you.
+push_build_failed: The build of "{{plan}}" stopped: {{error}}
+push_chat_answered: {{chat}} has an answer.
+push_chat_failed: {{chat}} stopped: {{error}}
+push_test_title: Prism
+push_test_body: Notifications work on this browser.
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the prism fills in. A key you delete or leave

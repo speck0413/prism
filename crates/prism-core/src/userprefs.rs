@@ -21,8 +21,9 @@ pub const PROTECTED: [(&str, &str); 4] = [
     ("backends", "cli"),
 ];
 
-/// Tables only the user file may hold at all: `[remote]` (what this computer listens on).
-pub const PROTECTED_TABLES: [&str; 1] = ["remote"];
+/// Tables only the user file may hold at all: `[remote]` (what this computer listens on) and
+/// `[notify]` (which notifications this person's browsers get).
+pub const PROTECTED_TABLES: [&str; 2] = ["remote", "notify"];
 
 fn env(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)

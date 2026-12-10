@@ -471,6 +471,24 @@ then asks for your password in the system's own prompt (pkexec, the macOS admini
 Windows' User Account Control); Prism never runs `sudo` itself. Without a graphical prompt it says
 to run the command in a terminal.
 
+**Notifications.** The phone can get a notification when Prism needs you (a question, a run or
+cards that stopped for you), when a run or build finishes or a chat answers while you are away,
+and when something fails. Turn them on in the web app on the phone: Settings > Notifications >
+Turn on notifications (the phone asks once). This needs HTTPS, so use the **Over Tailscale**
+address; on an iPhone (iOS 16.4 or later) first add Prism to the Home Screen (Share, Add to Home
+Screen) and turn them on from the Home Screen app. Each kind has a switch; Send test sends one to
+every browser that turned them on. They are this computer's settings:
+
+    [notify]
+    needs_you = true
+    finished = true
+    failed = true
+
+The key pair that signs them and the list of browsers stay in your user settings folder
+(`push/` beside `prism.toml`). Messages are end-to-end encrypted for the phone and go through its
+push service (Apple, Google, Mozilla), so this computer needs outbound internet. Removing a paired
+browser stops its notifications too.
+
 **Remote control hosted.** With `control` on, the hosting Prism serves remote control on
 `control_port` (on the Tailscale address with the Tailscale recipe, else the chosen address) and
 Settings shows its pairing code for `prism remote pair HOST:PORT`.

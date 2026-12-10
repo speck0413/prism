@@ -778,6 +778,30 @@ cost), **Runs** (live dispatch table, totals by model),
   same in the web app, the desktop app and the terminal app; a setting changed while running says
   "restart to use it". Tests inject `PRISM_TAILSCALE` (a fake `tailscale`) and
   `PRISM_ELEVATE_WITH` (a fake password prompt). User guide: `docs/REMOTE.md`, "Remote access".
+  `prism web status` (and Settings) reports what a running `prism web --listen` serves (its
+  address, plain HTTP, recipe "none"), not the recipe in the settings.
+- Notifications (`prism-core/src/push.rs`, feature `tls`): standard Web Push, no async runtime and
+  no new crypto crate (ring). The VAPID key pair (RFC 8292, P-256) is made on first use and kept in
+  the user settings folder, `<prefs>/push/vapid.json` (0600), never in a project; subscriptions
+  are `<prefs>/push/subscriptions.json` (0600), one per browser, tied to its paired-browser id when
+  the recipe pairs (removing the browser removes them). Each message is encrypted for the browser
+  (RFC 8291 `aes128gcm`, a fresh ECDH key and salt per message) and posted with a 12-hour ES256
+  token over HTTPS (rustls, `webpki-roots`) to the browser's push service; only Apple, Google
+  (FCM), Mozilla and Windows push hosts are accepted (`PRISM_PUSH_LOOPBACK=1` lets a test post
+  plain HTTP to this computer). A 404 or 410 drops the subscription. `[notify]` in the user file
+  (protected like `[remote]`): `needs_you`, `finished`, `failed` (all on), `contact` (the VAPID
+  `sub`; default a neutral `mailto:`). Who sends: the session holder (an `Ask` at once; an answer
+  or an error only when nobody is attached), `run::run` (done, needs you, failed) and
+  `build::build` (finished, cards need you, failed); nothing is read or made when no browser
+  subscribed. Words are `push_*` in `prompts/messages.md`. The web app's service worker
+  (`src/web/sw.js`) only shows notifications (no cache); a tap opens `/?open=chat|runs|plan&path=`
+  (posted to the open app, or a new window). `POST /api/push` subscribes and unsubscribes the
+  browser (same-origin check, pairing cookie when paired); rpc `push.get|set|test|forget`. Push
+  needs a secure page: over plain HTTP Settings says "Notifications need the Tailscale (HTTPS)
+  address" and offers the recipe; iPhone Safari outside the Home Screen app gets the "add to Home
+  Screen" hint. Desktop and terminal Settings show the same switches, Send test and the browsers.
+  End-to-end: `tests/web-e2e/push.cjs` (a stub push service that decrypts each message and checks
+  the VAPID signature; the real service worker shows it and a tap opens the run).
 
 - Both: **Runs** starts a run (the window's "Start a run" box; `n` in the terminal app) and answers
   a stopped one (the needs-you card); **Settings > Check setup** is `prism doctor` in plain words

@@ -249,12 +249,52 @@ struct Ctx {
     log: Arc<Mutex<EventLog>>,
     state: Arc<Mutex<State>>,
     ended: Arc<AtomicBool>,
+    /// The project's folder, for notifications.
+    root: PathBuf,
 }
 
 impl Ctx {
     /// Log an event for every viewer.
     fn emit(&self, event: &Event) -> u64 {
-        self.log.lock().unwrap().append(event).unwrap_or(0)
+        let seq = self.log.lock().unwrap().append(event).unwrap_or(0);
+        self.tell(event);
+        seq
+    }
+
+    /// The person's phone hears a question at once, and an answer or an error when nobody is
+    /// looking at the chat (Settings > Notifications). Sent on its own thread.
+    fn tell(&self, event: &Event) {
+        use prism_core::push::{self, Kind};
+        let watched = || self.paths.count_viewers() > 0;
+        let kind = match event {
+            Event::Ask { .. } => Kind::NeedsYou,
+            Event::Done(_) if !watched() => Kind::Finished,
+            Event::Error { .. } if !watched() => Kind::Failed,
+            _ => return,
+        };
+        if !push::wanted(kind) {
+            return;
+        }
+        let ws = Workspace::at(&self.root);
+        let (id, chat) = self
+            .state
+            .lock()
+            .map(|s| (s.id.clone(), s.chat.clone()))
+            .unwrap_or_default();
+        let title = prism_core::topics::Index::load(&ws, &chat)
+            .map(|i| i.name())
+            .unwrap_or_else(|| "Chat".to_string());
+        let say = |k: &str, v: &[(&str, &str)]| prism_core::templates::message(Some(&ws), k, v);
+        let body = match event {
+            Event::Ask { text, .. } => text.clone(),
+            Event::Error { message } => {
+                say("push_chat_failed", &[("chat", &title), ("error", message)])
+            }
+            _ => say("push_chat_answered", &[("chat", &title)]),
+        };
+        let url = push::app_url("chat", &self.root, &[("chat", &chat), ("session", &id)]);
+        let tag = format!("chat:{}:{id}", self.root.display());
+        push::notify_later(push::notice(&ws, kind, body, url, tag));
     }
 
     fn set_status(&self, status: Status) {
@@ -335,6 +375,7 @@ pub fn serve(id: &str, o: Serve) -> Result<()> {
         log,
         state: state.clone(),
         ended: Arc::new(AtomicBool::new(false)),
+        root: ws.root.clone(),
     };
     let beat = detached::settings(&ws).heartbeat_secs;
     if o.routed || o.chat.is_some() {

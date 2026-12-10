@@ -216,6 +216,10 @@ pub struct ServiceView {
     /// Why the address cannot be worked out (no Tailscale, say), one sentence.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The running web server was started with `prism web --listen ADDRESS:PORT`: it serves
+    /// exactly that address over plain HTTP, whatever the recipe in the settings says.
+    #[serde(default)]
+    pub listen: Option<String>,
 }
 
 /// Everything Settings > Remote access shows.
@@ -270,17 +274,33 @@ pub fn overview(here: &[u32]) -> Overview {
                 .map(|a| format!("tls://{a}:{}", settings.control_port)),
         };
         let status = host::status(svc, &settings, here);
-        let needs_restart = match &status {
-            Status::RunningHere | Status::RunningElsewhere { .. } => host::holder(svc)
-                .is_some_and(|h| !h.matches(svc, &settings, &web_listen_word(&settings))),
-            _ => false,
+        let holder = match &status {
+            Status::RunningHere | Status::RunningElsewhere { .. } => host::holder(svc),
+            _ => None,
         };
+        // `prism web --listen`: report what that server serves, not what the settings say.
+        if let Some(h) = holder
+            .as_ref()
+            .filter(|h| svc == Service::Web && h.recipe == LISTEN)
+        {
+            return ServiceView {
+                words: status.words(h.port),
+                status,
+                address: format!("http://{}/", h.address),
+                needs_restart: false,
+                problem: None,
+                listen: Some(h.address.clone()),
+            };
+        }
+        let needs_restart =
+            holder.is_some_and(|h| !h.matches(svc, &settings, &web_listen_word(&settings)));
         ServiceView {
             words: status.words(settings.port(svc)),
             status,
             address: address.unwrap_or_default(),
             needs_restart,
             problem: addr.err().map(|e| e.to_string()),
+            listen: None,
         }
     };
     let pairing = settings.pairing();
@@ -307,6 +327,9 @@ pub fn overview(here: &[u32]) -> Overview {
         tailscale_problem,
     }
 }
+
+/// What `prism web --listen ADDRESS:PORT` records as its recipe: it follows no settings.
+pub const LISTEN: &str = "listen";
 
 /// What a running web server records as how it was reached, to tell a changed setting.
 pub fn web_listen_word(s: &RemoteSettings) -> String {

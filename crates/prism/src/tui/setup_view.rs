@@ -75,6 +75,8 @@ pub struct SetupState {
     pub checkup: Vec<prism_core::checkup::Line>,
     /// Settings > Remote access, as last read.
     pub remote: Option<prism_core::access::Overview>,
+    /// Settings > Remote access > Notifications, as last read: the switches and the browsers.
+    pub push: Option<prism_core::push::View>,
     /// The prompt is for this Remote access setting (a port), not an add.
     prompt_key: Option<String>,
 }
@@ -91,6 +93,7 @@ impl Default for SetupState {
             settings: None,
             checkup: Vec::new(),
             remote: None,
+            push: None,
             prompt_key: None,
         }
     }
@@ -140,6 +143,9 @@ impl SetupState {
                 .as_ref()
                 .map(super::remote_view::rows)
                 .unwrap_or_default();
+            if let Some((s, b)) = &self.push {
+                self.rows.extend(super::remote_view::push_rows(s, b));
+            }
             self.sel = self.sel.min(self.rows.len().saturating_sub(1));
             return;
         }
@@ -736,6 +742,8 @@ impl App {
         if let Some(key) = &s.confirm {
             let what = if key.starts_with("browser:") {
                 "this browser (it has to pair again)"
+            } else if key.starts_with("pushb:") {
+                "this browser's notifications"
             } else {
                 key.as_str()
             };

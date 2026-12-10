@@ -198,7 +198,7 @@ fn another_program_on_the_port_is_named() {
 
 #[test]
 fn the_old_listen_form_takes_the_lock_and_stops_when_asked() {
-    let t = T::new();
+    let mut t = T::new();
     std::fs::create_dir_all(t.p("root")).unwrap();
     let mut p = t.spawn(
         &t.p("root"),
@@ -210,9 +210,26 @@ fn the_old_listen_form_takes_the_lock_and_stops_when_asked() {
             t.p("root").to_str().unwrap(),
         ],
     );
-    p.wait_for("open http://");
+    let line = p.wait_for("open http://");
+    let url = line
+        .trim()
+        .trim_start_matches("prism web: open ")
+        .to_string();
+    // A Tailscale that works, and no [remote] in the settings (its default recipe is Tailscale):
+    // the status still names what this server serves, not what the settings would.
+    let ts = fake_tailscale(&t);
+    t.extra_env
+        .push(("PRISM_TAILSCALE".into(), ts.display().to_string()));
     let status = t.ok(&["web", "status"]);
     assert!(status.contains("Running in another Prism"), "{status}");
+    assert!(status.contains(&format!("address: {url}")), "{status}");
+    assert!(
+        status.contains("started with --listen 127.0.0.1:"),
+        "{status}"
+    );
+    assert!(!status.contains("Tailscale"), "{status}");
+    assert!(!status.contains("ts.net"), "{status}");
+    assert!(!status.contains("restart"), "{status}");
     t.ok(&["web", "stop"]);
     assert!(exits(&mut p));
 }

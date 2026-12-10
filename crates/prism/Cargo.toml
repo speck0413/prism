@@ -23,6 +23,8 @@ default = ["web"]
 web = ["dep:tungstenite"]
 
 [dev-dependencies]
+# The push test checks the VAPID signature (ring is already in the tree through prism-core).
+ring = "=0.17.14"
 # The TLS tests speak raw TLS to the server (a hostile client).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 spake2 = "0.4"

@@ -314,6 +314,10 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "remote.run" => remote_run(c),
         "remote.code" => remote_code(c),
         "remote.forget" => remote_forget(c),
+        "push.get" => push_get(c),
+        "push.set" => push_set(c),
+        "push.test" => push_test(c),
+        "push.forget" => push_forget(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -1181,6 +1185,47 @@ fn remote_code(c: &Call) -> Res {
 
 fn remote_forget(c: &Call) -> Res {
     let gone = prism_core::access::pairing::forget(c.str("id")?).map_err(plain)?;
+    Ok(json!({ "removed": gone }))
+}
+
+// ---- notifications (the user's own, like remote access) ----
+
+/// Settings > Notifications: the key browsers subscribe with, a switch per kind, and the
+/// browsers that turned notifications on.
+fn push_get(_c: &Call) -> Res {
+    use prism_core::push;
+    let s = push::settings();
+    let kinds: Vec<Value> = push::Kind::ALL
+        .iter()
+        .map(|k| json!({ "key": k.word(), "label": k.label(), "about": k.about(), "on": s.on(*k) }))
+        .collect();
+    Ok(json!({
+        "key": push::public_key().map_err(plain)?,
+        "kinds": kinds,
+        "browsers": push::browsers(),
+    }))
+}
+
+fn push_set(c: &Call) -> Res {
+    let on = c
+        .params
+        .get("on")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| err(ErrorKind::BadParams, "on is true or false".to_string()))?;
+    let message = prism_core::push::set(c.str("kind")?, on).map_err(plain)?;
+    Ok(json!({ "message": message }))
+}
+
+/// "Send test": one notification to every browser that turned them on, whatever the switches say.
+fn push_test(_c: &Call) -> Res {
+    let (sent, message) = prism_core::push::send_test();
+    Ok(json!({ "sent": sent.sent, "failed": sent.failed, "error": sent.error, "message": message }))
+}
+
+fn push_forget(c: &Call) -> Res {
+    let gone = prism_core::push::Store::user()
+        .remove(c.str("id")?)
+        .map_err(plain)?;
     Ok(json!({ "removed": gone }))
 }
 
