@@ -1030,6 +1030,14 @@ impl App {
                         self.plan_view(ui);
                     });
             }
+            Main::Board => {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(pad, 12))
+                    .show(ui, |ui| {
+                        self.banner_ui(ui);
+                        self.board_view(ui);
+                    });
+            }
             Main::Settings => {
                 self.settings_view(ui);
             }

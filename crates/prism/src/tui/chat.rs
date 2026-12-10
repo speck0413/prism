@@ -1971,6 +1971,12 @@ impl App {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
             "ask" | "code" | "plan" => self.chat_set_mode(&format!("{name} {args}")),
+            "import" => self.chat_set_mode("plan import"),
+            // The Board as a compact column list.
+            "board" => {
+                let b = prism_core::board::board(&self.ws, &|_| false);
+                self.chat_note(prism_core::board::text(&self.ws, &b));
+            }
             "undo" => self.chat_undo((!args.is_empty()).then_some(args)),
             "remember" => {
                 self.writing_memory();

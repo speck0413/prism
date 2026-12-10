@@ -232,10 +232,11 @@ plan_empty: The model sent back nothing. Send your message again.
 plan_no_task_list: Prism has no task list yet, so the tickets are saved as files in the plan folder.
 plan_cli_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call), or type text. `all` confirms the open lines. A blank line sends; /leave saves and quits.
 mode_unknown: The modes are Ask, Code and Plan.
-mode_plan_kind: After /plan you can say new, feature or bug, or nothing.
+mode_plan_kind: After /plan you can say new, feature, bug or import, or nothing.
 mode_now_ask: Ask mode: answers only. It can read the project but never changes it.
 mode_now_code: Code mode: it can edit files and run commands in the sandbox. Each turn can be undone.
 mode_now_plan: Plan mode: say what you want to build, change or fix. Prism plans it with you, then makes the spec and the cards.
+mode_now_import: Plan mode: your next message starts an import. The agent reads this project and drafts its plan (what is built, what is to do) for you to check. Write a note for it, or just "go".
 undo_wait: Wait until the answer is finished, then undo.
 undo_done: Undone: {{n}} file(s) are back as they were before that turn.
 undo_failed: That couldn't be undone: {{why}}
@@ -254,6 +255,21 @@ plan_chat_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call)
 plan_chat_done: Plan done: {{tickets}} cards, saved in {{files}}. They are on the Plan screen; your next message here starts a new plan.
 plan_chat_nothing: Answer a line by its number, or write something, then send.
 plan_cli_saved: Saved. Resume with: prism plan --resume {{id}}
+import_no_draft: There is no draft to accept yet. Wait for the agent's draft.
+import_send_first: Send your changes first; the agent puts them in the draft, then you accept it.
+import_accepted: Accepted the draft.
+import_idea: Import this project.
+import_quick_idea: A quick import before a feature or a fix: draft the plan of what is built and what is to do.
+import_quick_failed: The quick import drafted no cards. Use Import app first, then try again.
+import_built_evidence: Built before the import.
+import_cli_help: Draft: {{built}} cards built, {{todo}} to do. Type accept to save it, or answer lines by number (7: change: To do: ...) and send a blank line. /leave saves and quits.
+import_chat_help: Draft: {{built}} cards built, {{todo}} to do. Type accept to save it, or answer lines by number (7: change: To do: it only half works), then send.
+plan_no_new_here: This folder already has files, so New app is not offered here. Import app reads them into a plan; then add features to it.
+plan_greyed_empty: This folder is empty, so there is nothing to add to or fix yet. Start with New app.
+plan_note_import: Prism reads the project and drafts its plan: what is built and what is still to do. You check the draft before anything is saved.
+plan_note_quick_import: Prism reads the project first (a quick import), then plans this with you.
+plan_note_app_sized: A whole new app in this project is an app-sized feature: turn on App-sized.
+board_none: No plan yet, so the board is empty. Plan something or import the project first.
 build_waiting: Waiting on {{id}} {{title}}, which needs you.
 build_commit_failed: The work passed its check but could not be committed. Show evidence has the reason.
 build_comments_none: Comments read; no card needed to change.

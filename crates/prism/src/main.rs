@@ -158,9 +158,13 @@ enum Command {
     Plan {
         /// What you want to build, in one line
         idea: Option<String>,
-        /// What to plan: new (an app from one line), feature or bug (in this project)
-        #[arg(long, default_value = "new")]
+        /// What to plan: new (an app from one line), import (read this project into a plan),
+        /// feature or bug (in this project); none: the folder's first choice
+        #[arg(long, default_value = "")]
         mode: String,
+        /// A feature that is a whole new app inside this project: more areas, its own group
+        #[arg(long)]
+        app: bool,
         /// Up to 3 rounds of questions; the builder decides more on its own
         #[arg(long, conflicts_with = "thorough")]
         quick: bool,
@@ -177,6 +181,26 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Import app: set up the folder, let the agent read it and draft a plan of what is built
+    /// and what is to do; you check the numbered draft and accept it
+    Import {
+        /// The project folder (this one by default)
+        path: Option<std::path::PathBuf>,
+        /// A planning document from outside the project (a roadmap, handoff notes); repeatable
+        #[arg(long = "doc")]
+        docs: Vec<std::path::PathBuf>,
+        /// Do not read the project's open GitHub issues (read with `gh` when it works)
+        #[arg(long)]
+        no_issues: bool,
+        /// A note for the agent (what matters, what to leave out)
+        #[arg(long)]
+        note: Option<String>,
+        /// Override the configured model
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// The Board: every card of this project's plans by stage, as a compact column list
+    Board,
     /// Build the plan: its cards one at a time on a branch of this project, each checked
     Build {
         /// The plan to build (see `prism plan --list`); the newest finished one by default
@@ -619,6 +643,7 @@ fn main() -> Result<()> {
         Some(Command::Plan {
             idea,
             mode,
+            app,
             quick,
             thorough,
             resume,
@@ -635,7 +660,22 @@ fn main() -> Result<()> {
             resume,
             list,
             model,
+            plancmd::Opts {
+                app,
+                import: prism_core::import::Options {
+                    issues: true,
+                    ..Default::default()
+                },
+            },
         ),
+        Some(Command::Import {
+            path,
+            docs,
+            no_issues,
+            note,
+            model,
+        }) => plancmd::import(path, docs, !no_issues, note, model),
+        Some(Command::Board) => plancmd::board(),
         Some(Command::Build { plan }) => buildcmd::run(plan),
         Some(Command::Chat {
             resume,

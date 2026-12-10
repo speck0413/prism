@@ -188,3 +188,27 @@ impl RunState {
         let _ = std::fs::remove_file(state_path(ws));
     }
 }
+
+/// What a run is doing now, for the Board: `build` while the agent works, `check` while the
+/// check runs. Written by the run itself (a fact of its state machine), gone when it ends.
+fn step_path(ws: &Workspace) -> PathBuf {
+    ws.runs_dir().join("run-step")
+}
+
+pub fn set_step(ws: &Workspace, step: &str) {
+    let p = step_path(ws);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, step);
+}
+
+pub fn step(ws: &Workspace) -> Option<String> {
+    let s = std::fs::read_to_string(step_path(ws)).ok()?;
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+pub fn clear_step(ws: &Workspace) {
+    let _ = std::fs::remove_file(step_path(ws));
+}

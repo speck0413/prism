@@ -74,6 +74,18 @@ fn setup(dir: &Path, local: bool) -> std::path::PathBuf {
     ws
 }
 
+/// A finished plan with no cards, so the folder counts as planned and a feature or bug plan
+/// starts straight away (no quick import first).
+fn planned(ws: &Path) {
+    let d = ws.join(".prism/plans/0-earlier");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("plan.json"),
+        r#"{"id":"0-earlier","idea":"earlier","created":1,"updated":1,"messages":[],"lines":{},"finished":{"reason":"r","tickets":0,"files":[],"note":""}}"#,
+    )
+    .unwrap();
+}
+
 fn cmd(dir: &Path, ws: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_prism"));
     c.current_dir(ws)
@@ -176,6 +188,7 @@ fn a_bug_plan_uses_its_own_prompt_and_may_read_the_project() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let ws = setup(dir, false);
+    planned(&ws);
     reply(dir, 1, DRAFT);
     plan(
         dir,
@@ -227,6 +240,7 @@ fn the_depth_flag_sets_the_number_of_rounds_in_the_prompt_and_a_resume_keeps_it(
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let ws = setup(dir, false);
+    planned(&ws);
     reply(dir, 1, DRAFT);
     plan(dir, &ws, &["--mode", "feature", "a tag filter"], "/leave\n");
     let listed = plan(dir, &ws, &["--list"], "");
@@ -306,6 +320,7 @@ fn a_feature_plan_reads_the_open_project_but_may_not_change_it_and_asks_for_its_
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let ws = setup(dir, false);
+    planned(&ws);
     reply(dir, 1, DRAFT);
     plan(
         dir,
@@ -358,6 +373,7 @@ fn the_plan_is_built_on_a_branch_from_head_and_a_card_that_cannot_pass_needs_you
     git(&["add", "tests"]);
     git(&["commit", "-qm", "the project"]);
     let head = git(&["rev-parse", "HEAD"]);
+    planned(&ws);
     reply(dir, 1, DONE);
     plan(dir, &ws, &["--mode", "feature", "a tag filter"], "\n");
     // Nothing the fake agent says writes a check, so the first card (the tests) cannot pass.
@@ -414,6 +430,7 @@ fn a_build_stops_when_a_card_changes_a_gate_file() {
     std::fs::write(ws.join("README.md"), "x\n").unwrap();
     git(&["add", "README.md"]);
     git(&["commit", "-qm", "the project"]);
+    planned(&ws);
     reply(dir, 1, DONE);
     plan(dir, &ws, &["--mode", "feature", "a tag filter"], "\n");
     for n in 2..8 {
@@ -442,4 +459,32 @@ fn a_build_stops_when_a_card_changes_a_gate_file() {
         .parse()
         .unwrap();
     assert_eq!(calls, 2, "the plan, then the one card: {said}");
+}
+
+/// A feature in a folder with files and no plan runs a quick import first: the import's draft
+/// is accepted on its own (its built card is done), then the feature interview starts.
+#[test]
+fn a_feature_in_an_unplanned_folder_runs_a_quick_import_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ws = setup(dir, false);
+    std::fs::write(ws.join("notes.py"), "print('notes')\n").unwrap();
+    reply(
+        dir,
+        1,
+        "[1] Built: notes print.\\n[2] To do: tags.\\nDONE\\nReason: read\\n```json\\n[{\\\"id\\\":\\\"T01\\\",\\\"title\\\":\\\"Print\\\",\\\"acceptance\\\":\\\"a\\\",\\\"spec\\\":\\\"s\\\",\\\"lines\\\":[1],\\\"est_lines\\\":5,\\\"done\\\":true}]\\n```",
+    );
+    reply(dir, 2, DRAFT);
+    plan(dir, &ws, &["--mode", "feature", "a tag filter"], "/leave\n");
+    let first = std::fs::read_to_string(dir.join("t/argv.1")).unwrap();
+    assert!(first.contains("You import an existing project"), "{first}");
+    assert!(first.contains("(1 files listed)"), "{first}");
+    let second = std::fs::read_to_string(dir.join("t/argv.2")).unwrap();
+    assert!(
+        second.contains("plan a new feature for an existing project"),
+        "{second}"
+    );
+    let board = cmd(dir, &ws).arg("board").output().unwrap();
+    let said = String::from_utf8_lossy(&board.stdout).into_owned();
+    assert!(said.contains("1 done"), "{said}");
 }

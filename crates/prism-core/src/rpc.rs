@@ -60,6 +60,8 @@ pub const METHODS: &[&str] = &[
     "plan.start",
     "plan.send",
     "plan.answer",
+    "plan.accept",
+    "board.get",
     "cards.act",
     "cards.ask",
     "build.start",
@@ -67,6 +69,8 @@ pub const METHODS: &[&str] = &[
     "projects.add",
     "projects.remove",
     "fs.dirs",
+    "projects.likely",
+    "projects.clone",
 ];
 
 /// The typed reasons a request fails. The wire name is in `error.data.type`.

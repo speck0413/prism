@@ -1693,6 +1693,8 @@ impl App {
         match name {
             "interrupt" => self.stop_chat(),
             "ask" | "code" | "plan" => self.set_mode(&format!("{name} {arg}")),
+            "import" => self.set_mode("plan import"),
+            "board" => self.show_main(crate::app::Main::Board),
             "undo" => {
                 let a = arg.trim();
                 self.undo_turn((!a.is_empty()).then_some(a));

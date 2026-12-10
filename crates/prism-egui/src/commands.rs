@@ -19,6 +19,7 @@ pub(crate) enum Cmd {
     ShowChat,
     ShowRuns,
     ShowPlan,
+    ShowBoard,
     Panel(Drawer),
     SetTheme(egui::ThemePreference),
     Smaller,
@@ -106,6 +107,10 @@ impl App {
                     pages.push(
                         spec(Cmd::ShowPlan, "Plan it with me", Icon::List)
                             .pressed(self.main == Main::Plan),
+                    );
+                    pages.push(
+                        spec(Cmd::ShowBoard, "Board", Icon::Board)
+                            .pressed(self.main == Main::Board),
                     );
                     pages.push(
                         spec(Cmd::ShowRuns, "Runs", Icon::Runs)
@@ -201,6 +206,7 @@ impl App {
             Cmd::ShowChat => self.show_main(Main::Chat),
             Cmd::ShowRuns => self.show_main(Main::Runs),
             Cmd::ShowPlan => self.show_main(Main::Plan),
+            Cmd::ShowBoard => self.show_main(Main::Board),
             Cmd::Panel(d) => {
                 self.drawer = if self.drawer == Some(d) {
                     None

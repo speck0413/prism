@@ -349,7 +349,7 @@ impl App {
                 }
             }
             // The host's chat keeps the mode, the checkpoints and the plan: the line goes there.
-            "ask" | "code" | "plan" | "undo" => {
+            "ask" | "code" | "plan" | "import" | "board" | "undo" => {
                 let line = format!("/{name} {args}").trim().to_string();
                 let opts = self.send_opts(false, None);
                 match &self.chat.live {

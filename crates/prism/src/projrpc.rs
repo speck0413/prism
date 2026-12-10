@@ -182,7 +182,7 @@ pub fn add(path: &str, roots: &[PathBuf]) -> Res {
     Ok(json!({
         "path": shown,
         "name": Entry::local(shown.clone()).name(),
-        "initialised": p.join(".prism").is_dir(),
+        "initialised": p.join(".prism/prism.toml").is_file(),
     }))
 }
 
@@ -209,4 +209,165 @@ pub fn remove(path: &str) -> Res {
     l.save()
         .map_err(|e| err(ErrorKind::Internal, format!("{e:#}")))?;
     Ok(json!({ "removed": was }))
+}
+
+/// Where likely projects are looked for and a clone goes: the server's roots, else the usual
+/// project folders of the home folder (`~/projects`, `~/Documents/projects`, `~/src`, `~/code`)
+/// and the home folder itself.
+fn project_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let ok = allowed(roots);
+    let home = wire::home_dir().and_then(|h| h.canonicalize().ok());
+    let mut v: Vec<PathBuf> = ok
+        .iter()
+        .filter(|p| Some(*p) != home.as_ref())
+        .cloned()
+        .collect();
+    if v.is_empty() {
+        if let Some(h) = &home {
+            for sub in ["projects", "Documents/projects", "src", "code"] {
+                if let Ok(c) = h.join(sub).canonicalize() {
+                    if c.is_dir() && !v.contains(&c) {
+                        v.push(c);
+                    }
+                }
+            }
+            v.push(h.clone());
+        }
+    }
+    v
+}
+
+/// The most likely projects one listing returns.
+const MAX_LIKELY: usize = 300;
+
+/// Likely projects: the folders right under the project roots that hold `.git` or `.prism`.
+pub fn likely(roots: &[PathBuf]) -> Res {
+    let mut out: Vec<Value> = Vec::new();
+    for r in project_roots(roots) {
+        let Ok(rd) = std::fs::read_dir(&r) else {
+            continue;
+        };
+        let mut found: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(n, p)| {
+                !n.starts_with('.') && (p.join(".git").exists() || p.join(".prism").is_dir())
+            })
+            .collect();
+        found.sort_by_key(|(n, _)| n.to_lowercase());
+        for (n, p) in found {
+            if out.len() >= MAX_LIKELY {
+                break;
+            }
+            out.push(json!({
+                "name": n,
+                "path": p.display().to_string(),
+                "git": p.join(".git").exists(),
+                "prism": p.join(".prism").is_dir(),
+                "plan": p.join(".prism").join("plans").is_dir(),
+            }));
+        }
+    }
+    Ok(json!({
+        "projects": out,
+        "root": project_roots(roots).first().map(|p| p.display().to_string()),
+    }))
+}
+
+/// A git address this computer can clone: https, ssh or `git@host:path`; never an option.
+fn clone_url_ok(url: &str) -> bool {
+    let u = url.trim();
+    !u.starts_with('-')
+        && !u.chars().any(char::is_whitespace)
+        && (u.starts_with("https://")
+            || u.starts_with("ssh://")
+            || (u.starts_with("git@") && u.contains(':')))
+}
+
+/// The folder name a clone of `url` gets: its last part without `.git`.
+pub fn clone_name(url: &str) -> Option<String> {
+    let last = url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?
+        .trim_end_matches(".git")
+        .to_string();
+    let ok = !last.is_empty()
+        && !last.starts_with('.')
+        && last
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    ok.then_some(last)
+}
+
+/// Clone a git repository into the first project root and put it on the list.
+pub fn clone(url: &str, roots: &[PathBuf]) -> Res {
+    if !clone_url_ok(url) {
+        return Err(err(
+            ErrorKind::BadParams,
+            "that is not a git address (https://..., ssh://... or git@host:path)",
+        ));
+    }
+    let Some(name) = clone_name(url) else {
+        return Err(err(
+            ErrorKind::BadParams,
+            "a folder name could not be made from that address",
+        ));
+    };
+    let Some(root) = project_roots(roots).into_iter().next() else {
+        return Err(err(ErrorKind::BadPath, "no projects folder is known here"));
+    };
+    let to = root.join(&name);
+    if to.exists() {
+        return Err(err(
+            ErrorKind::BadPath,
+            format!("{} already exists", to.display()),
+        ));
+    }
+    let out = std::process::Command::new("git")
+        .args(["clone", "--", url.trim()])
+        .arg(&to)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| err(ErrorKind::Internal, format!("git could not start: {e}")))?;
+    if !out.status.success() {
+        let e = String::from_utf8_lossy(&out.stderr);
+        let line = e
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        return Err(err(
+            ErrorKind::BadParams,
+            format!("git could not clone it: {line}"),
+        ));
+    }
+    add(&to.display().to_string(), roots)
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    #[test]
+    fn clone_addresses_are_checked_and_named() {
+        assert!(clone_url_ok("https://github.com/a/b.git"));
+        assert!(clone_url_ok("git@github.com:a/b.git"));
+        assert!(!clone_url_ok("--upload-pack=x"));
+        assert!(!clone_url_ok("file:///etc"));
+        assert!(!clone_url_ok("https://x/a b"));
+        assert_eq!(
+            clone_name("https://github.com/a/shop.git").as_deref(),
+            Some("shop")
+        );
+        assert_eq!(
+            clone_name("git@github.com:a/my_app").as_deref(),
+            Some("my_app")
+        );
+        assert_eq!(clone_name("https://github.com/a/../").as_deref(), None);
+    }
 }

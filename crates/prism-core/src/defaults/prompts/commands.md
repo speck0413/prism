@@ -23,7 +23,9 @@ model:show | /model | | Say which model the chat uses
 web:ask | /web | question | Ask with a web search
 ask | | | Ask mode: answers only; it can read the project but never changes it
 code | | | Code mode: it edits files and runs commands; each turn can be undone
-plan | | [new, feature or bug] | Plan mode: plans it with you, then makes the spec and the cards
+plan | | [new, feature, bug or import] | Plan mode: plans it with you, then makes the spec and the cards
+import | | | Import this project: the agent reads it and drafts a plan with built and to-do cards for you to check
+board | | | Show the Board: every card by stage (To do, Planned, Building, Checking, Needs you, Done)
 undo | | [turn] | Undo the last Code turn (or that turn): its files are put back
 open | | address or file | Open a web page or a project's HTML file over the whole window (the desktop and terminal apps: your browser)
 run:start | | words | Start a run with these words (a /test:... in front says how it is checked)

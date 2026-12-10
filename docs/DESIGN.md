@@ -1076,10 +1076,10 @@ Planning is in core: see "Plan it with me and Build".
 ## Plan it with me and Build (core)
 Owner decision 2026-12-10: both stay in core. They are the way from an idea to checked code for
 work bigger than one run; a single change still goes through `prism run`.
-- **Plan it with me** (`prism plan "<one line>" [--mode new|feature|bug] [--quick|--thorough]`, `--resume`,
-  `--list`; the Plan tab of every front end; `plan.rs`): an interview that turns one line into a
+- **Plan it with me** (`prism plan "<one line>" [--mode new|import|feature|bug] [--app] [--quick|--thorough]`,
+  `--resume`, `--list`; the Plan tab of every front end; `plan.rs`): an interview that turns one line into a
   numbered spec and a ticket list. The words are templates (`plan-interviewer`, `plan-feature`,
-  `plan-bugfix`, `plan-format`, `plan-card-*`); the agent signals with a small format (`Stage:`,
+  `plan-bugfix`, `plan-import`, `plan-format`, `plan-card-*`); the agent signals with a small format (`Stage:`,
   `## Area n of m`, `[N] text` lines with `(assumed)`, then `DONE`, `Reason:` and a JSON ticket
   list) and nothing else is read from its prose. The interviewer runs in Ask mode (it may read the
   open project for `feature` and `bug`, never change it). The plan is saved after every message in
@@ -1093,11 +1093,64 @@ work bigger than one run; a single change still goes through `prism run`.
   build or a closed Prism carries on from the first card that is not green. Gate files are held to
   the build's snapshot across cards (see Trust boundary).
 
+### The choices follow the folder (`plan::folder`, `plan::choices`)
+Owner decision 2026-12-10. What the Plan screen offers depends on what the folder holds, the same
+in the web app, the window, the terminal's chat and `prism plan --mode` (a greyed-out choice is
+refused there with the same plain reason):
+- **Empty** (nothing but `.prism/` and `.git/`): New app; Add a feature and Fix a bug are greyed out
+  ("This folder is empty, so there is nothing to add to or fix yet").
+- **Files, no finished plan**: Import app first, then Add a feature and Fix a bug, which run a
+  quick import first (`plan::quick_import`: one import turn, its draft accepted as it is). New app
+  is not offered.
+- **A finished plan**: Add a feature and Fix a bug. A new app inside the project is an
+  **app-sized feature** (`--app`, the App-sized switch; `new` there becomes one): the feature
+  template's `{{#app}}` paragraph asks for the new app's own areas, the depth is thorough, and its
+  cards are their own group on the Board.
+`prism plan` with no `--mode` takes the folder's first choice; a chat's Plan mode does the same.
+
+### Import app (`prism import`, `--mode import`, `/import`; `import.rs`, template `plan-import`)
+Owner decision 2026-12-10. An existing project is read into a plan: its spec and its cards, each
+either **built** (done) or **to do**. Prism gathers only hard facts and reads none of them: it sets
+the folder up (`init`), lists the files with `git ls-files --cached --others --exclude-standard`
+(a walk without git), leaves out what `[plan] import_skip` names (a `folder/` anywhere, `*.ext`, a
+file name; counted per rule so the person sees what was skipped), copies the planning documents
+the person added (`--doc FILE`, e.g. a roadmap kept outside the repo), and asks `gh issue list`
+for the open issues when `gh` works (the reason when it does not; `--no-issues` skips it). All of
+it is under `.prism/plans/<id>/import/` and named in the template; the agent reads the list, the
+README, docs, TODO and handoff/roadmap notes and as much code as it needs, says what it skipped,
+and writes its draft in the interview's own format (`## Area`, `[N] Built: ...` / `[N] To do:
+...`, `DONE`, a ticket list whose tickets carry `"done": true|false`). The DONE is held as the
+plan's `draft`; nothing is written to `plan/` before the person **accepts** it (`plan.accept`,
+the Accept the draft button, `accept` typed in `prism plan`/`prism import` or a Plan-mode chat).
+Until then the person answers lines by number as in any interview and the agent sends the whole
+draft again. Accepting confirms the lines not answered, saves the spec and tickets, and starts the
+built cards as done ("Built before the import."). A change not sent yet must go to the agent
+first. The close-out checks of a new app (areas, the answer ledger) do not apply to an import.
+The web app's Add a project sheet also lists likely projects (folders right under the project
+roots with `.git` or `.prism`, `projects.likely`) and clones a git address into the first root
+(`projects.clone`; https, ssh or `git@host:path` only).
+
+### The Board (`board.rs`; `board.get`, `prism board`, `/board`)
+Owner decision 2026-12-10. Every card of the project's finished plans as a Kanban board, one
+group per plan (an import is "The app (imported)", an app-sized feature "App: ..."), with the
+main plan's summary on top (the import's opening paragraph and its areas). The columns are
+stages, read from the plan files and the run's own step file (`runs/run-step`: `build` while the
+agent works, `check` while the check runs; written by `run::run`), never from an agent's words:
+**To do** (not started, not in a running build), **Planned** (not started, queued in a running
+build of its plan, or picked to go next), **Building**, **Checking**, **Needs you** (red), **Done**.
+A build in another process is seen by its run lock. Dropped and archived cards are left out.
+Cards move as a build runs (the web app reads the board every 1.5 s then). A card opens its
+details with Build (`cards.act build_card`: this card next, then the plan's build), Move up and
+down, Edit (cards not started) and Open in the plan. Web: a phone held upright shows one column at
+a time (swipe, or the column tabs with their counts), a phone on its side several, a tablet or a
+computer all six. The window has the same board (Board in the ribbon); the terminal and
+`prism chat` print a compact column list (`board::text`) for `/board`.
+
 ## Chat modes and the activity view
 Owner principle (2026-12-10): **the chat can do everything; the other screens are tuned views** of
 the same work (Plan, Runs, Changes). Each chat has a mode, chosen beside the model picker (the
 web chip and sheet, the window's Ask/Code/Plan row, the terminal's status bar shows it) or with
-`/ask`, `/code`, `/plan [new|feature|bug]` in every front end, `prism chat` included. The mode is
+`/ask`, `/code`, `/plan [new|feature|bug|import]` (and `/import`, a Plan-mode chat whose next plan is an import) in every front end, `prism chat` included; `/board` shows the Board (the web app opens its screen; the others print the column list). The mode is
 kept per chat in `.prism/runs/chat-mode.json` (`modes::ChatMode`; the key is the chat's id, the
 holder's id for a chat without topics, `line` for `prism chat`, `tui` and `window` for the local
 terminal and window chats without topics).

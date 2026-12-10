@@ -52,6 +52,10 @@ pub struct PlanState {
     manual_for: Option<u32>,
     /// Put the caret at the end of the box next frame.
     caret_end: bool,
+    /// The choices of this folder (`plan::choices`), read when the page is shown.
+    pub(crate) choices: Vec<plan::Choice>,
+    /// An app-sized feature: a whole new app inside this project.
+    pub(crate) app: bool,
 }
 
 pub(crate) enum PlanMsg {
@@ -71,6 +75,18 @@ impl App {
     pub(crate) fn plan_shown(&mut self) {
         if let Some(ws) = self.ws().cloned() {
             self.plan.earlier = Plan::all(&ws);
+            self.plan.choices = plan::choices(&ws);
+            // The folder's first choice that can be made, unless the person's still can.
+            if !self
+                .plan
+                .choices
+                .iter()
+                .any(|c| c.mode == self.plan.mode && c.enabled)
+            {
+                if let Some(c) = self.plan.choices.iter().find(|c| c.enabled) {
+                    self.plan.mode = c.mode;
+                }
+            }
             self.plan.loaded = true;
         }
         self.plan.focus = true;
@@ -121,7 +137,13 @@ impl App {
     }
 
     /// Send `message` (the idea, for a new plan) on a thread; the answer comes back as a message.
-    fn plan_send(&mut self, mut p: Plan, message: String) {
+    fn plan_send(&mut self, p: Plan, message: String) {
+        self.plan_send_with(p, message, false);
+    }
+
+    /// Send a message of the plan; `quick`: a quick import of the project runs first (a feature
+    /// or a fix in a folder with no plan yet).
+    fn plan_send_with(&mut self, mut p: Plan, message: String, quick: bool) {
         let Some(ws) = self.ws().cloned() else { return };
         self.plan.gen += 1;
         let (gen, bus): (u64, Bus) = (self.plan.gen, self.bus.clone());
@@ -134,9 +156,14 @@ impl App {
         p.messages.pop();
         std::thread::spawn(move || {
             let bus2 = bus.clone();
-            let r = plan::turn(&ws, &mut p, &message, None, &mut |s| {
+            let mut on_text = |s: &str| {
                 bus2.send(Msg::Plan(gen, PlanMsg::Partial(s.to_string())));
-            });
+            };
+            let r = match quick {
+                true => plan::quick_import(&ws, None, &mut on_text).map(|_| ()),
+                false => Ok(()),
+            };
+            let r = r.and_then(|()| plan::turn(&ws, &mut p, &message, None, &mut on_text));
             let r = match r {
                 Ok(t) => {
                     if let Some(e) = t.error {
@@ -169,14 +196,44 @@ impl App {
 
     fn plan_start(&mut self) {
         let idea = self.plan.idea.trim().to_string();
-        if idea.is_empty() {
+        let mode = self.plan.mode;
+        if idea.is_empty() && mode != plan::Mode::Import {
             return;
         }
-        self.plan.idea.clear();
-        let depth = self.plan_depth();
-        self.plan.depth = None;
-        let p = Plan::with_depth(&idea, self.plan.mode, depth);
-        self.plan_send(p, idea);
+        let Some(ws) = self.ws().cloned() else { return };
+        let quick = matches!(mode, plan::Mode::Feature | plan::Mode::Bug)
+            && plan::folder(&ws) == plan::Folder::Unplanned;
+        let opts = prism_core::import::Options {
+            issues: true,
+            ..Default::default()
+        };
+        match plan::new_plan(&ws, &idea, mode, self.plan.depth, self.plan.app, &opts) {
+            Ok(p) => {
+                self.plan.idea.clear();
+                self.plan.depth = None;
+                self.plan.app = false;
+                let first = p.idea.clone();
+                self.plan_send_with(p, first, quick);
+            }
+            Err(e) => self.plan.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Accept an import's draft: its cards are saved, the built ones done.
+    pub(crate) fn plan_accept(&mut self) {
+        let Some(ws) = self.ws().cloned() else { return };
+        let Some(mut p) = self.plan.plan.clone() else {
+            return;
+        };
+        let _g = prism_core::build::lock();
+        match plan::accept_draft(&ws, &mut p) {
+            Ok(()) => {
+                self.plan.plan = Some(p);
+                self.plan.error = None;
+                self.plan.choices = plan::choices(&ws);
+            }
+            Err(e) => self.plan.error = Some(format!("{e:#}")),
+        }
     }
 
     /// Enter: the answer waits for its Undo time, then goes.
@@ -250,6 +307,22 @@ impl App {
                 return;
             }
         }
+        let draft = self.plan.plan.as_ref().and_then(|p| p.draft.clone());
+        if let (Some(d), false) = (draft, finished) {
+            let built = d.tickets.iter().filter(|t| t.done).count();
+            ui.horizontal(|ui| {
+                help(
+                    ui,
+                    &format!(
+                        "Draft: {built} cards built, {} to do. Check the numbered lines, then accept. Nothing is saved before that.",
+                        d.tickets.len() - built
+                    ),
+                );
+                if primary_button_enabled(ui, "Accept the draft", !self.plan.is_busy()).clicked() {
+                    self.plan_accept();
+                }
+            });
+        }
         if !finished {
             egui::Panel::right("plan_lines")
                 .resizable(false)
@@ -276,13 +349,14 @@ impl App {
             "Say what you want to build in one line. Prism asks about it area by area, shows a numbered draft of each, and ends with a spec and a list of tickets.",
         );
         ui.add_space(8.0);
-        let modes: Vec<(String, String)> = plan::Mode::ALL
+        let choices = self.plan.choices.clone();
+        let modes: Vec<(String, String)> = choices
             .iter()
-            .map(|m| (m.label().to_string(), format!("Plan mode: {}", m.label())))
+            .map(|c| (c.label.clone(), format!("Plan mode: {}", c.label)))
             .collect();
-        let sel = plan::Mode::ALL
+        let sel = choices
             .iter()
-            .position(|m| *m == self.plan.mode)
+            .position(|c| c.mode == self.plan.mode)
             .unwrap_or(0);
         let depths: Vec<(String, String)> = plan::Depth::ALL
             .iter()
@@ -295,7 +369,13 @@ impl App {
             .unwrap_or(0);
         ui.horizontal(|ui| {
             if let Some(i) = segmented(ui, &modes, sel) {
-                self.plan.mode = plan::Mode::ALL[i];
+                // A greyed-out choice says why instead.
+                if choices[i].enabled {
+                    self.plan.mode = choices[i].mode;
+                    self.plan.error = None;
+                } else {
+                    self.plan.error = Some(choices[i].why.clone());
+                }
                 // Each mode starts with its own default again.
                 self.plan.depth = None;
             }
@@ -305,12 +385,33 @@ impl App {
             }
         });
         ui.add_space(2.0);
-        help(ui, &self.plan_depth().note());
+        for c in choices.iter().filter(|c| !c.enabled) {
+            help(ui, &format!("{} is greyed out: {}", c.label, c.why));
+        }
+        if let Some(c) = choices.iter().find(|c| c.mode == self.plan.mode) {
+            if !c.note.is_empty() {
+                help(ui, &c.note);
+            }
+        }
+        if self.plan.mode == plan::Mode::Feature
+            && self
+                .ws()
+                .is_some_and(|ws| plan::folder(ws) == plan::Folder::Planned)
+        {
+            ui.checkbox(
+                &mut self.plan.app,
+                "App-sized: a whole new app in this project (more areas, its own group on the Board)",
+            );
+        }
+        if self.plan.mode != plan::Mode::Import {
+            help(ui, &self.plan_depth().note());
+        }
         ui.add_space(6.0);
         let hint = match self.plan.mode {
             plan::Mode::New => "What do you want to build?",
             plan::Mode::Feature => "Which feature should it get?",
             plan::Mode::Bug => "What goes wrong?",
+            plan::Mode::Import => "A note for the agent (optional)",
         };
         let id = ui.id().with("plan_idea");
         let r = text_field(ui, &mut self.plan.idea, hint);
@@ -323,7 +424,12 @@ impl App {
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(6.0);
-        let go = primary_button_enabled(ui, "Start planning", !self.plan.idea.trim().is_empty());
+        let import = self.plan.mode == plan::Mode::Import;
+        let go = primary_button_enabled(
+            ui,
+            if import { "Import" } else { "Start planning" },
+            import || !self.plan.idea.trim().is_empty(),
+        );
         if go.clicked() || enter {
             self.plan_start();
             return;

@@ -743,3 +743,63 @@ body.app-viewing .ui-app { visibility: hidden; }
 .app-handoff .app-notebox { width: 100%; min-height: 160px; resize: vertical; font: var(--ui-type-body); overscroll-behavior: none; }
 .app-handoff .app-model-tag { margin-left: var(--ui-space-2); }
 .app-handoff.done .app-notebox { color: var(--ui-text-secondary); }
+
+/* ---- Import app on the Plan screen */
+.app-appsized { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; font: var(--ui-type-dense); }
+.app-appsized input { width: 20px; height: 20px; flex: none; }
+.app-segbtn[aria-disabled='true'] { color: var(--ui-text-disabled); }
+.app-greyed { margin: 0; }
+.app-draftbar { flex-wrap: wrap; }
+.app-likely { border: 1px solid var(--ui-border-hairline); border-radius: var(--app-r-card, 8px); }
+.app-likelysum { display: flex; align-items: center; min-height: 44px; padding: 0 var(--ui-space-2); cursor: pointer; font: var(--ui-type-dense); font-weight: 600; }
+.app-likelybody { display: grid; gap: var(--ui-space-1); padding: 0 var(--ui-space-2) var(--ui-space-2); }
+.app-likelylist { max-height: 30vh; overflow-y: auto; }
+
+/* ---- the Board: columns by stage; one at a time on a phone held upright, all on a wide screen */
+#view-board:not([hidden]) { display: flex; flex-direction: column; margin: calc(-1 * var(--ui-space-4)); min-height: 0; }
+@media (max-width: 599px) { #view-board:not([hidden]) { margin: calc(-1 * var(--ui-space-3)); } }
+#view-board > .app-page, #view-board > .ui-state { padding: var(--ui-space-3); overflow-y: auto; }
+.app-board { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--ui-space-2); padding: var(--ui-space-2) var(--ui-space-3) 0; }
+.app-board-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--ui-space-1); }
+.app-board-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--ui-space-2); font: var(--ui-type-dense); }
+.app-board-spec { min-width: 0; border: 1px solid var(--ui-border-hairline); border-radius: var(--ui-radius-card); background: var(--ui-surface-paper); }
+.app-board-spec > summary { display: flex; gap: var(--ui-space-2); align-items: center; min-height: 32px; padding: 0 var(--ui-space-2); cursor: pointer; font: var(--ui-type-dense); }
+.app-board-spec > summary > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-board-spec .app-sec-body { padding: 0 var(--ui-space-2) var(--ui-space-2); display: grid; gap: var(--ui-space-1); }
+.app-board-spec .app-chips { flex-wrap: wrap; }
+.app-board-tabs { display: none; gap: 2px; overflow-x: auto; scrollbar-width: none; background: var(--ui-surface-sunken); border-radius: 8px; padding: 2px; }
+.app-board-tabs::-webkit-scrollbar { display: none; }
+.app-board-tab { flex: 1 0 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 44px; padding: 0 var(--ui-space-2); border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary); font: var(--ui-type-caption); font-weight: 600; }
+.app-board-tab[aria-selected='true'] { background: var(--ui-surface-paper); color: var(--ui-text-primary); box-shadow: var(--ui-shadow-card, none); }
+.app-board-tab[data-status] .app-board-count { background: var(--ui-cur-status-solid); color: #fff; }
+.app-board-count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--ui-surface-sunken); text-align: center; font: var(--ui-type-caption); }
+.app-board-cols { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--ui-space-2); overflow: auto; padding-bottom: var(--ui-space-2); }
+.app-board-col { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--ui-surface-sunken); border-radius: var(--ui-radius-card); }
+.app-board-colhead { display: flex; align-items: center; justify-content: space-between; gap: var(--ui-space-1); min-height: 32px; padding: 0 var(--ui-space-2); font: var(--ui-type-dense); font-weight: 600; border-top: 3px solid transparent; border-radius: var(--ui-radius-card) var(--ui-radius-card) 0 0; }
+.app-board-colhead[data-status] { border-top-color: var(--ui-cur-status-solid); }
+.app-board-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--ui-space-1); padding: 0 var(--ui-space-1) var(--ui-space-1); overscroll-behavior-y: contain; }
+.app-board-empty { margin: var(--ui-space-2); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-bcard { flex: none; display: grid; gap: 2px; width: 100%; min-height: 44px; padding: 6px var(--ui-space-2) 6px 10px; text-align: left; border: 1px solid var(--ui-border-hairline); border-left: 4px solid var(--ui-cur-status-solid, var(--ui-border-control)); border-radius: 8px; background: var(--ui-surface-paper); color: var(--ui-text-primary); font: var(--ui-type-dense); cursor: pointer; }
+.app-bcard[data-status='running'], .app-bcard[data-status='needsYou'] { background: var(--ui-cur-status-bg); }
+.app-bcard[data-status='waiting'] { border-left-color: var(--ui-border-control); }
+.app-bcard-top { display: flex; align-items: flex-start; gap: var(--ui-space-1); min-width: 0; }
+.app-bcard-top .app-cardicon { color: var(--ui-cur-status-fg); flex: none; }
+.app-bcard-title { min-width: 0; overflow-wrap: anywhere; }
+.app-bcard-cap { font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-bcard-why { font: var(--ui-type-caption); color: var(--ui-cur-status-fg); }
+.app-board-actions { flex-wrap: wrap; }
+/* Narrower than a desktop: the columns scroll sideways, several at a time (a phone on its side, a small tablet). */
+@media (max-width: 1023px) {
+  .app-board-cols { display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; }
+  .app-board-col { flex: 0 0 260px; scroll-snap-align: start; }
+}
+/* A phone held upright: one column at a time, swiped, with the column tabs and their counts. */
+@media (max-width: 599px) and (orientation: portrait) {
+  .app-board { padding-inline: 0; }
+  .app-board-head { padding-inline: var(--ui-space-3); }
+  .app-board-tabs { display: flex; margin-inline: var(--ui-space-2); }
+  .app-board-cols { gap: 0; }
+  .app-board-col { flex: 0 0 100%; border-radius: 0; background: transparent; }
+  .app-board-colhead { display: none; }
+  .app-board-list { padding-inline: var(--ui-space-3); }
+}

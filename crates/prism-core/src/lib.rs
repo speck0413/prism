@@ -9,6 +9,7 @@ pub mod agy;
 pub mod api;
 pub mod autoroute;
 pub mod backend;
+pub mod board;
 pub mod breakdown;
 pub mod build;
 pub mod canary;
@@ -41,6 +42,7 @@ pub mod cards;
 #[cfg(all(test, unix))]
 mod golden;
 pub mod guard;
+pub mod import;
 pub mod init;
 pub mod kit;
 pub mod lineedit;

@@ -10,6 +10,18 @@ use egui_kittest::kittest::Queryable;
 
 use prism_egui::theme;
 
+/// A finished plan with no cards, so the folder counts as planned: feature and bug can be
+/// chosen and start straight away.
+fn planned(env: &Env) {
+    let d = env.ws_root().join(".prism/plans/0-earlier");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("plan.json"),
+        r#"{"id":"0-earlier","idea":"earlier","created":1,"updated":1,"messages":[],"lines":{},"finished":{"reason":"r","tickets":0,"files":[],"note":""}}"#,
+    )
+    .unwrap();
+}
+
 fn open_main(env: &Env) -> egui_kittest::Harness<'static, prism_egui::App> {
     env.init_workspace();
     env.sign_in();
@@ -1640,6 +1652,7 @@ fn env_has(_h: &egui_kittest::Harness<'static, prism_egui::App>, env: &Env, f: &
 #[test]
 fn plan_it_with_me_picks_new_app_feature_or_bug() {
     let env = Env::new();
+    planned(&env);
     plan_reply(&env, 1, PLAN_Q);
     let mut h = open_main(&env);
     click(&mut h, "Plan it with me");
@@ -1657,16 +1670,29 @@ fn plan_it_with_me_picks_new_app_feature_or_bug() {
 
 #[test]
 fn the_start_screen_offers_thorough_or_quick_with_a_default_per_mode() {
+    {
+        let env = Env::new();
+        let mut h = open_main(&env);
+        click(&mut h, "Plan it with me");
+        wait_until(&mut h, "depth choice", |h| has(h, "Plan depth: Quick plan"));
+        // A new app starts thorough, and the line says what that costs in questions.
+        assert!(h
+            .query_by_label_contains("Thorough: up to 6 rounds of yes/no questions")
+            .is_some());
+        // The folder is empty, so a feature or a fix is greyed out with the plain reason.
+        assert!(h
+            .query_by_label_contains("Add a feature is greyed out: This folder is empty")
+            .is_some());
+        shot_both(&mut h, "plan-depth-new-app");
+    }
+    // Once the folder holds a plan, a feature can be chosen and is quick by default.
     let env = Env::new();
+    planned(&env);
     plan_reply(&env, 1, PLAN_Q);
     let mut h = open_main(&env);
     click(&mut h, "Plan it with me");
     wait_until(&mut h, "depth choice", |h| has(h, "Plan depth: Quick plan"));
-    // A new app starts thorough, and the line says what that costs in questions.
-    assert!(h
-        .query_by_label_contains("Thorough: up to 6 rounds of yes/no questions")
-        .is_some());
-    shot_both(&mut h, "plan-depth-new-app");
+    assert!(!has(&h, "Plan mode: New app"));
     click(&mut h, "Plan mode: Add a feature");
     h.run_ok();
     shot(&mut h, "plan-depth-feature");

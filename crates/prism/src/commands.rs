@@ -1108,6 +1108,11 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
             chat.undo(turn);
             continue;
         }
+        if line == "/board" {
+            let b = prism_core::board::board(&ws, &|_| false);
+            println!("{}", prism_core::board::text(&ws, &b));
+            continue;
+        }
         // Topics: an answer to the offer or the picker, then the topic commands.
         let mut handled = false;
         while let Some(t) = chat.topics.as_mut() {

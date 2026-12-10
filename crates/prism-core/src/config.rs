@@ -145,6 +145,9 @@ pub struct PlanConfig {
     pub depth_feature: String,
     /// The same for "Fix a bug" (built-in default: quick).
     pub depth_bugfix: String,
+    /// What an import leaves out of the file list it gives the agent: a word ending in `/` is a
+    /// folder anywhere in the path, `*.ext` a file ending, anything else a file name.
+    pub import_skip: Vec<String>,
 }
 
 impl Default for PlanConfig {
@@ -155,6 +158,44 @@ impl Default for PlanConfig {
             depth_new_app: "thorough".into(),
             depth_feature: "quick".into(),
             depth_bugfix: "quick".into(),
+            import_skip: [
+                "node_modules/",
+                "vendor/",
+                "target/",
+                "dist/",
+                "build/",
+                ".venv/",
+                "__pycache__/",
+                "*.lock",
+                "package-lock.json",
+                "*.min.js",
+                "*.map",
+                "*.png",
+                "*.jpg",
+                "*.jpeg",
+                "*.gif",
+                "*.webp",
+                "*.ico",
+                "*.pdf",
+                "*.zip",
+                "*.gz",
+                "*.tar",
+                "*.jar",
+                "*.woff",
+                "*.woff2",
+                "*.ttf",
+                "*.otf",
+                "*.mp4",
+                "*.mp3",
+                "*.wav",
+                "*.bin",
+                "*.exe",
+                "*.dll",
+                "*.so",
+                "*.dylib",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -167,6 +208,8 @@ impl PlanConfig {
             Mode::New => (&self.depth_new_app, Depth::Thorough),
             Mode::Feature => (&self.depth_feature, Depth::Quick),
             Mode::Bug => (&self.depth_bugfix, Depth::Quick),
+            // An import drafts once and the person checks it; it has no rounds of questions.
+            Mode::Import => return Depth::Quick,
         };
         Depth::parse(word).unwrap_or(builtin)
     }

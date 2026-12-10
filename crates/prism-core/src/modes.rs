@@ -103,6 +103,8 @@ pub fn mode_command(line: &str) -> Option<(Mode, &str)> {
         "ask" => Mode::Ask,
         "code" => Mode::Code,
         "plan" => Mode::Plan,
+        // `/import` is Plan mode with an import as the next plan.
+        "import" => return Some((Mode::Plan, "import")),
         _ => return None,
     };
     Some((mode, arg.trim()))
@@ -203,7 +205,7 @@ pub fn set_chat_mode(ws: &Workspace, chat: &str, mode: &ChatMode) {
 }
 
 /// Switch the chat `key` to the mode `word` (`ask`, `code`, `plan`; a word after `plan` says
-/// what kind of plan the next one is: `new`, `feature` or `bug`) and keep it. Returns the key
+/// what kind of plan the next one is: `new`, `feature`, `bug` or `import`) and keep it. Returns the key
 /// of the message that says so and whether the mode changed, or the key of the message that
 /// says the word was wrong.
 pub fn switch(
@@ -222,12 +224,7 @@ pub fn switch(
     let changed = mode.mode != next;
     mode.mode = next;
     if let Some(k) = kind {
-        mode.plan_kind = match k {
-            crate::plan::Mode::New => "new",
-            crate::plan::Mode::Feature => "feature",
-            crate::plan::Mode::Bug => "bug",
-        }
-        .to_string();
+        mode.plan_kind = k.word().to_string();
         // Asking for a kind of plan starts a new one with the next message.
         mode.plan = None;
     }
@@ -235,6 +232,7 @@ pub fn switch(
     let note = match next {
         Mode::Ask => "mode_now_ask",
         Mode::Code => "mode_now_code",
+        Mode::Plan if kind == Some(crate::plan::Mode::Import) => "mode_now_import",
         Mode::Plan => "mode_now_plan",
     };
     Ok((note, changed))

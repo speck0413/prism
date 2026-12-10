@@ -1177,6 +1177,10 @@ fn the_method_list_names_every_new_method() {
         "projects.remove",
         "fs.dirs",
         "chat.info",
+        "plan.accept",
+        "board.get",
+        "projects.likely",
+        "projects.clone",
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }
@@ -1739,7 +1743,7 @@ fn finished_plan(t: &T, r: &mut Rpc) -> String {
     next_reply(t, PLAN_DRAFT);
     let s = r.call(
         "plan.start",
-        json!({"path": p, "idea": "a notes app", "mode": "feature"}),
+        json!({"path": p, "idea": "a notes app", "mode": "new"}),
     );
     let id = s["plan"]["id"].as_str().unwrap().to_string();
     next_reply(t, PLAN_DONE);
@@ -1839,6 +1843,18 @@ fn a_build_needs_a_finished_plan() {
     let t = T::new();
     let mut r = Rpc::open(&t);
     let p = path(&t);
+    // An empty folder has nothing to fix yet: the bug choice is greyed out.
+    let (kind, msg) = r.fail("plan.start", json!({"path": p, "idea": "x", "mode": "bug"}));
+    assert_eq!(kind, "bad_params");
+    assert!(msg.contains("Start with New app"), "{msg}");
+    // Once the folder holds a finished plan, a bug plan starts straight away.
+    let d = std::path::Path::new(&p).join(".prism/plans/0-earlier");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("plan.json"),
+        r#"{"id":"0-earlier","idea":"earlier","created":1,"updated":1,"messages":[],"lines":{},"finished":{"reason":"r","tickets":0,"files":[],"note":""}}"#,
+    )
+    .unwrap();
     next_reply(&t, PLAN_Q);
     let s = r.call("plan.start", json!({"path": p, "idea": "x", "mode": "bug"}));
     let id = s["plan"]["id"].as_str().unwrap();

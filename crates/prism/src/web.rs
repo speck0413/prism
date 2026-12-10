@@ -62,6 +62,11 @@ const FILES: &[(&str, &str, &[u8])] = &[
         include_bytes!("web/viewer.js"),
     ),
     (
+        "/board.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/board.js"),
+    ),
+    (
         "/app.css",
         "text/css; charset=utf-8",
         include_bytes!("web/app.css"),

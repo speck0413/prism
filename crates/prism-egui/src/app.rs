@@ -143,6 +143,7 @@ pub(crate) enum Main {
     Chat,
     Runs,
     Plan,
+    Board,
     Settings,
 }
 
@@ -256,6 +257,7 @@ pub struct App {
     pub(crate) tree: crate::tree::TreeState,
     pub(crate) runs: RunsState,
     pub(crate) plan: PlanState,
+    pub(crate) board: crate::views::board::BoardState,
     pub(crate) context: ContextState,
     pub(crate) setup: SetupState,
     pub(crate) hints: Vec<prism_core::advisor::Hint>,
@@ -326,6 +328,7 @@ impl App {
             tree: Default::default(),
             runs: RunsState::default(),
             plan: PlanState::default(),
+            board: Default::default(),
             context: ContextState::default(),
             setup: SetupState::default(),
             hints: Vec::new(),
@@ -991,6 +994,7 @@ impl App {
             Main::Chat => self.ensure_chat(),
             Main::Runs => self.runs.dirty = true,
             Main::Plan => self.plan_shown(),
+            Main::Board => self.board_shown(),
             Main::Settings => self.setup.dirty = true,
         }
     }

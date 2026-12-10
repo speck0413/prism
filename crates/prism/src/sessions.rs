@@ -1060,6 +1060,11 @@ impl Worker {
             "/run:start" | "/run:answer" => {
                 return self.note("Runs start and wait for you on the Runs screen.");
             }
+            // The Board as a compact column list (the web app also opens its Board screen).
+            "/board" => {
+                let b = prism_core::board::board(&self.ws, &|_| false);
+                return self.note(prism_core::board::text(&self.ws, &b));
+            }
             "/open" => {
                 return self.note("Pages open in the app: the web app shows them over the window, the desktop and terminal apps in your browser.");
             }

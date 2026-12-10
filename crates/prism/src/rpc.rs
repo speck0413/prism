@@ -299,6 +299,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "plan.start" => plan_start(c),
         "plan.send" => plan_send(c),
         "plan.answer" => plan_answer(c),
+        "plan.accept" => plan_accept(c),
+        "board.get" => board_get(c),
         "cards.act" => cards_act(c),
         "cards.ask" => cards_ask(c),
         "build.start" => build_start(c),
@@ -306,6 +308,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "projects.add" => projects_add(c),
         "projects.remove" => projects_remove(c),
         "fs.dirs" => fs_dirs(c),
+        "projects.likely" => projects_likely(c),
+        "projects.clone" => projects_clone(c),
         "remote.get" => remote_get(c),
         "remote.set" => remote_set(c),
         "remote.start" => remote_act(c, "start"),
@@ -964,7 +968,10 @@ fn session_control(c: &Call) -> Res {
             }
             let kind = c.opt_str("kind")?.unwrap_or("");
             if !kind.is_empty() && prism_core::plan::Mode::parse(kind).is_none() {
-                return Err(err(ErrorKind::BadParams, "`kind` is new, feature or bug"));
+                return Err(err(
+                    ErrorKind::BadParams,
+                    "`kind` is new, feature, bug or import",
+                ));
             }
             live(&paths, c)?;
             paths
@@ -1555,9 +1562,31 @@ fn plan_text(c: &Call) -> impl FnMut(&str) + '_ {
 
 fn plan_start(c: &Call) -> Res {
     let ws = c.ws()?;
-    let (idea, mode, depth) = (c.str("idea")?, c.str("mode")?, c.opt_str("depth")?);
+    let (idea, mode, depth) = (
+        c.opt_str("idea")?.unwrap_or(""),
+        c.str("mode")?,
+        c.opt_str("depth")?,
+    );
     check_claude(c, &ws)?;
-    planrpc::start(&ws, idea, mode, depth, &mut plan_text(c))
+    planrpc::start(
+        &ws,
+        idea,
+        mode,
+        depth,
+        c.flag("app", false),
+        c.flag("issues", true),
+        &mut plan_text(c),
+    )
+}
+
+fn plan_accept(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let id = plan_param(c, &ws)?;
+    planrpc::accept(&ws, &id)
+}
+
+fn board_get(c: &Call) -> Res {
+    planrpc::board(&c.ws()?)
 }
 
 fn plan_send(c: &Call) -> Res {
@@ -1623,6 +1652,14 @@ fn projects_add(c: &Call) -> Res {
 
 fn projects_remove(c: &Call) -> Res {
     projrpc::remove(c.str("path")?)
+}
+
+fn projects_likely(c: &Call) -> Res {
+    projrpc::likely(&c.shared.roots)
+}
+
+fn projects_clone(c: &Call) -> Res {
+    projrpc::clone(c.str("url")?, &c.shared.roots)
 }
 
 fn fs_dirs(c: &Call) -> Res {

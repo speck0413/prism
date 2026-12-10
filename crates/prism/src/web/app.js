@@ -51,6 +51,7 @@ const ICONS = {
   think: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>',
   undo: '<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/>',
+  board: '<rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="7" rx="1"/>',
 };
 const icon = (name, cls = 'app-icon') =>
   h('span', { class: 'app-icon-wrap', 'aria-hidden': 'true', html: `<svg class="${cls}" viewBox="0 0 24 24">${ICONS[name]}</svg>` });
@@ -156,7 +157,7 @@ function setLink(text, st) {
 // ------------------------------------------------------------------ app state and shell
 // The tabs of the bottom bar; Home and Settings live in the menu panel.
 const TABS = [
-  ['chat', 'Chat'], ['runs', 'Runs'], ['files', 'Files'], ['plan', 'Plan'],
+  ['chat', 'Chat'], ['runs', 'Runs'], ['files', 'Files'], ['plan', 'Plan'], ['board', 'Board'],
 ];
 const saved = JSON.parse(localStorage.getItem('prism.view') || '{}');
 const app = {
@@ -195,6 +196,7 @@ function show(tab) {
   if (tab === 'files') openFiles();
   if (tab === 'settings') openSettings();
   if (tab === 'plan') openPlan();
+  if (tab === 'board' && typeof openBoard === 'function') openBoard();
 }
 function setProject(path) {
   app.project = path;
@@ -315,6 +317,7 @@ function crumbs() {
     if (app.tab === 'settings') title = 'Settings';
     else if (app.tab === 'runs') title = 'Runs';
     else if (app.tab === 'plan') title = 'Plan';
+    else if (app.tab === 'board') title = 'Board';
     else if (app.tab === 'files') title = 'Files';
     else {
       title = chatTitle();
@@ -1402,6 +1405,7 @@ function frontEnd(text) {
     return true;
   }
   if (name === '/run:answer') { show('runs'); return true; }
+  if (name === '/board') { show('board'); return true; }
   if (name === '/open') {
     const t = viewTarget(arg, chat.path || app.project);
     if (!t) { note(arg ? 'Only web pages (http or https) and files of this project can be opened.' : 'Type a web address or a file of this project after /open.'); return true; }
@@ -3711,16 +3715,23 @@ function planHome() {
   const l = plan.list;
   if (!plan.loaded) return h('div', { class: 'app-page' }, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   if (plan.loadError) return h('div', { class: 'app-page' }, errorBox(plan.loadError));
-  const mode = l.modes.find((x) => x.value === plan.mode) || l.modes[0];
+  // The folder's choices: a greyed-out one says why; the first one that can be made is the default.
+  const usable = l.modes.filter((x) => x.enabled !== false);
+  const mode = usable.find((x) => x.value === plan.mode) || usable[0] || l.modes[0];
+  plan.mode = mode.value;
   const depth = plan.depth || mode.depth;
   const d = l.depths.find((x) => x.value === depth);
   const seg = (label, items, cur, f) => h('div', { class: 'app-seg app-planseg', role: 'group', 'aria-label': label },
-    items.map((x) => h('button', { class: 'app-segbtn', type: 'button', 'aria-pressed': String(x.value === cur), 'aria-label': `${label}: ${x.label}`, onclick: () => f(x.value) }, x.label)));
-  const hint = { new: 'What do you want to build?', feature: 'Which feature should it get?', bug: 'What goes wrong?' }[mode.value];
-  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'plan-go', disabled: !plan.idea.trim(), onclick: startPlan }, 'Start planning');
+    items.map((x) => h('button', { class: 'app-segbtn', type: 'button', 'aria-pressed': String(x.value === cur), 'aria-label': `${label}: ${x.label}`, 'aria-disabled': x.enabled === false ? 'true' : null,
+      title: x.why || null, onclick: () => { if (x.enabled === false) { plan.error = { text: x.why }; renderPlan(); return; } plan.error = null; f(x.value); } }, x.label)));
+  const importing = mode.value === 'import';
+  const hint = { new: 'What do you want to build?', feature: 'Which feature should it get?', bug: 'What goes wrong?', import: 'A note for the agent (optional)' }[mode.value];
+  const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'plan-go', disabled: !importing && !plan.idea.trim(), onclick: startPlan }, importing ? 'Import' : 'Start planning');
+  const greyed = l.modes.filter((x) => x.enabled === false);
+  const appSized = mode.value === 'feature' && l.folder === 'planned';
   const idea = h('textarea', {
     class: 'ui-textarea', id: 'plan-idea', rows: '2', placeholder: hint, 'aria-label': hint.replace('?', ''), enterkeyhint: 'go',
-    oninput: (e) => { plan.idea = e.target.value; go.disabled = !plan.idea.trim(); },
+    oninput: (e) => { plan.idea = e.target.value; go.disabled = !importing && !plan.idea.trim(); },
     onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); startPlan(); } },
   });
   idea.value = plan.idea;
@@ -3730,9 +3741,13 @@ function planHome() {
     h('button', { class: 'ui-btn', type: 'button', 'aria-label': `Resume ${shortText(p.idea, 30)}`, onclick: () => resumePlan(p.id) }, 'Resume')));
   return h('div', { class: 'app-page app-planhome' },
     h('p', { class: 'ui-secondary' }, 'Say what you want to build in one line. Prism asks about it area by area, shows a numbered draft of each, and ends with a spec and a list of tickets.'),
-    seg('Plan mode', l.modes, mode.value, (v) => { plan.mode = v; plan.depth = null; renderPlan(); }),
-    seg('Plan depth', l.depths, depth, (v) => { plan.depth = v; renderPlan(); }),
-    d ? h('p', { class: 'ui-secondary app-plannote' }, d.note) : null,
+    seg('Plan mode', l.modes, mode.value, (v) => { plan.mode = v; plan.depth = null; plan.app = false; renderPlan(); }),
+    greyed.map((x) => h('p', { class: 'ui-secondary app-plannote app-greyed' }, `${x.label} is greyed out: ${x.why}`)),
+    mode.note ? h('p', { class: 'ui-secondary app-plannote' }, mode.note) : null,
+    appSized ? h('label', { class: 'app-appsized' }, h('input', { type: 'checkbox', id: 'plan-app', checked: !!plan.app, onchange: (e) => { plan.app = e.target.checked; } }),
+      h('span', {}, 'App-sized: a whole new app in this project (more areas, its own group on the Board)')) : null,
+    importing ? null : seg('Plan depth', l.depths, depth, (v) => { plan.depth = v; renderPlan(); }),
+    d && !importing ? h('p', { class: 'ui-secondary app-plannote' }, d.note) : null,
     h('div', { class: 'app-box app-ideabox' }, idea,
       h('div', { class: 'app-composer-row' }, interviewerChip(), h('span', { class: 'grow' }), go)),
     plan.error ? errorBox(plan.error.text, plan.error.details) : null,
@@ -3794,13 +3809,15 @@ function interviewerSheet() {
 
 async function startPlan() {
   const idea = plan.idea.trim();
-  if (!idea || !plan.list || plan.sending) return;
-  const mode = plan.mode; const depth = plan.depth || (plan.list.modes.find((x) => x.value === mode) || {}).depth;
-  plan.idea = ''; plan.error = null;
+  const mode = plan.mode;
+  if ((!idea && mode !== 'import') || !plan.list || plan.sending) return;
+  const depth = plan.depth || (plan.list.modes.find((x) => x.value === mode) || {}).depth;
+  const app = !!plan.app && mode === 'feature';
+  plan.idea = ''; plan.error = null; plan.app = false;
   // What the person said shows at once, with the interviewer at work.
   plan.cur = { id: '', idea, mode, busy: true, finished: null, messages: [{ agent: false, text: idea }], lines: [], items: [], last_lines: [], phase: 'questions',
     progress: { text: '0 lines confirmed', stage: '', unsettled_assumed: 0 }, cost: '', build: { running: false } };
-  await turn('plan.start', { path: plan.path, idea, mode, depth });
+  await turn('plan.start', { path: plan.path, idea, mode, depth, app });
 }
 async function resumePlan(id) {
   plan.error = null; plan.notice = '';
@@ -4106,6 +4123,17 @@ function planBar() {
     const left = Math.max(0, Math.ceil((UNDO_MS - (Date.now() - plan.pending.at)) / 1000));
     kids.push(h('div', { class: 'app-planrowbar' }, h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), `Sending in ${left} s`),
       h('button', { class: 'ui-btn', type: 'button', onclick: undoSend }, 'Undo'), h('span', { class: 'ui-secondary' }, 'Undo puts your text back in the box.')));
+  } else if (p.draft && !busy) {
+    // An import's draft: answer lines to change it, or accept it as it is.
+    const changes = p.lines.some((l) => l.unsent && l.state === 'changed');
+    const g = p.import;
+    kids.push(h('div', { class: 'app-planrowbar app-draftbar' },
+      h('span', { class: 'ui-status', 'data-status': 'needsYou' }, icon('person'), `Draft: ${p.draft.built} built, ${p.draft.todo} to do`),
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'plan-accept', disabled: changes, onclick: acceptDraft }, 'Accept the draft'),
+      changes ? h('span', { class: 'ui-secondary' }, 'Send your changes first; the agent puts them in the draft.')
+        : h('details', { class: 'app-raw app-draftabout' }, h('summary', {}, 'Nothing is saved before you accept'),
+          h('p', { class: 'ui-secondary' }, 'Answer lines by number to change the draft (7: change: To do: it only half works), then send; or accept it as it is.'),
+          g ? h('p', { class: 'ui-secondary' }, `Read from ${g.listed} files; left out: ${g.skipped}.${g.no_issues ? ` Issues not read: ${g.no_issues}.` : ''}`) : null)));
   } else {
     const open = (p.last_lines || []).some((n) => { const l = p.lines.find((x) => x.id === n); return l && l.state === 'open'; });
     const unsent = p.lines.filter((l) => l.unsent && l.state !== 'open').length;
@@ -4132,6 +4160,11 @@ function planBar() {
   $('#plan-send').disabled = !can;
   box.disabled = busy && !plan.pending;
   if (plan.pending) box.readOnly = true; else box.readOnly = false;
+}
+async function acceptDraft() {
+  try { setCur(await rpc.call('plan.accept', { path: plan.path, plan: plan.cur.id })); } catch (e) { planFailed(e, "The draft couldn't be accepted."); }
+  plan.built = null;
+  renderPlan();
 }
 function submitAnswer() {
   const box = $('#plan-answer');
@@ -4203,6 +4236,7 @@ function buildBar() {
     if (!c.can_build && c.total) kids.push(h('span', { class: 'ui-secondary' }, 'Every card is done.'));
     else kids.push(h('span', { class: 'ui-secondary ui-num' }, `${c.done} of ${c.total} cards done`));
   }
+  kids.push(h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => show('board') }, 'Open the Board'));
   if (c.has_archived || plan.archived) kids.push(h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { plan.archived = !plan.archived; planBody(); } }, plan.archived ? 'Hide archived' : 'Show archived'));
   return h('div', { class: 'app-buildbar' }, h('div', { class: 'app-buildrow' }, kids),
     plan.notice ? h('p', { class: 'app-plannotice', role: 'status' }, plan.notice) : null,
@@ -4453,20 +4487,60 @@ function proposeSheet(kind, k, a) {
 // ------------------------------------------------------------------ add a project
 // A folder on this computer, picked in a folder browser (folders only, inside the home folder
 // and the server's root) or typed; set up for Prism when it is not yet, then planned or chatted.
-const folders = { at: null, list: null, error: null };
+const folders = { at: null, list: null, error: null, likely: null, cloning: false };
+// Likely projects (folders with .git or .prism under the projects folders) and a git address to
+// clone, above the folder browser.
+function likelyBox(close) {
+  // Folded to one row when nothing new was found, so the folder browser keeps its room.
+  const box = h('details', { class: 'app-likely' });
+  const list = h('div', { class: 'app-likelybody' });
+  const url = h('input', { class: 'ui-input', type: 'text', id: 'clone-url', placeholder: 'Or clone: https://github.com/you/app.git', 'aria-label': 'Git address to clone', autocapitalize: 'off', autocomplete: 'off', enterkeyhint: 'go',
+    onkeydown: (e) => { if (e.key === 'Enter' && url.value.trim()) { e.preventDefault(); cloneIt(); } } });
+  const go = h('button', { class: 'ui-btn', type: 'button', id: 'clone-go', onclick: () => cloneIt() }, 'Clone');
+  const cloneIt = async () => {
+    const u = url.value.trim();
+    if (!u || folders.cloning) return;
+    folders.cloning = true; go.disabled = true; go.textContent = 'Cloning…';
+    let r;
+    try { r = await rpc.call('projects.clone', { url: u }); } catch (e) {
+      folders.cloning = false; go.disabled = false; go.textContent = 'Clone';
+      toast(e.link ? 'Reconnecting. Try again in a moment.' : e.message || "It couldn't be cloned.");
+      return;
+    }
+    folders.cloning = false;
+    close();
+    await loadProjects();
+    setUpSheet(r.path, r.name);
+  };
+  const draw = () => {
+    const l = folders.likely;
+    const rows = (l ? l.projects : []).filter((x) => !app.projects.some((p) => p.path === x.path)).map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Project ${x.name}`, onclick: () => addFolder(x.path) },
+      h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
+      x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : x.git ? h('span', { class: 'ui-chip' }, 'Git') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '+')));
+    if (l && !box.dataset.seen) { box.dataset.seen = '1'; box.open = rows.length > 0; }
+    list.replaceChildren(
+      !l ? h('div', { class: 'ui-skeleton' }) : rows.length ? h('div', { class: 'app-folderlist app-likelylist', role: 'list', 'aria-label': 'Likely projects' }, rows) : h('div', { class: 'app-fempty' }, 'No other projects found there.'),
+      h('div', { class: 'app-fixrow' }, url, go));
+    box.replaceChildren(h('summary', { class: 'app-likelysum' }, l ? `Projects found (${rows.length}), or clone one` : 'Projects found, or clone one'), list);
+  };
+  (async () => { try { folders.likely = await rpc.call('projects.likely', {}); } catch (e) { folders.likely = { projects: [] }; } draw(); })();
+  draw();
+  return box;
+}
 function addProjectSheet() {
   const body = h('div', { class: 'app-sheet-list app-folders' });
+  const likely = likelyBox(() => { const d = $('#add-project'); if (d) d.close(); });
   const typed = h('input', { class: 'ui-input', type: 'text', placeholder: 'Or type a path, like ~/projects/shop', 'aria-label': 'Folder path', autocapitalize: 'off', autocomplete: 'off', enterkeyhint: 'go',
     onkeydown: (e) => { if (e.key === 'Enter' && typed.value.trim()) { e.preventDefault(); addFolder(typed.value.trim()); } } });
   const open = h('button', { class: 'ui-btn', type: 'button', onclick: () => { if (typed.value.trim()) addFolder(typed.value.trim()); } }, 'Open');
   const draw = () => {
     const l = folders.list;
-    if (folders.error) { body.replaceChildren(errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
-    if (!l) { body.replaceChildren(h('div', { class: 'ui-skeleton' })); return; }
+    if (folders.error) { body.replaceChildren(likely, errorBox(folders.error), h('div', { class: 'app-fixrow' }, typed, open)); return; }
+    if (!l) { body.replaceChildren(likely, h('div', { class: 'ui-skeleton' })); return; }
     const rows = l.dirs.map((x) => h('button', { class: 'app-frow app-folder', type: 'button', 'aria-label': `Folder ${x.name}`, onclick: () => browse(x.path) },
       h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')), h('span', { class: 'app-fname' }, x.name),
       x.prism ? h('span', { class: 'ui-chip', 'data-status': 'ok' }, 'Prism') : null, h('span', { class: 'grow' }), h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, '›')));
-    body.replaceChildren(
+    body.replaceChildren(likely,
       h('div', { class: 'app-chips', role: 'group', 'aria-label': 'Places' }, l.roots.map((r) => h('button', { class: 'ui-btn app-chip', type: 'button', 'aria-pressed': String(l.path === r.path), onclick: () => browse(r.path) }, r.name))),
       h('div', { class: 'app-folderhead' },
         l.parent ? h('button', { class: 'ui-btn ui-btn-quiet app-vback', type: 'button', 'aria-label': 'Up one folder', onclick: () => browse(l.parent) }, icon('back')) : null,
@@ -4508,7 +4582,7 @@ function setUpSheet(path, name) {
     body.replaceChildren(h('p', {}, `"${name}" is ready.`), h('p', { class: 'ui-secondary' }, 'Plan what to change with Prism first, or talk to Claude about it.'));
     foot.replaceChildren(
       h('button', { class: 'ui-btn', type: 'button', onclick: () => { d.close(); setProject(path); show('chat'); } }, 'Open chat'),
-      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { d.close(); setProject(path); plan.wantMode = 'feature'; show('plan'); } }, 'Plan it with me for this project'));
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => { d.close(); setProject(path); plan.wantMode = 'import'; show('plan'); } }, 'Plan it with me for this project'));
   };
   body.append(h('p', {}, `Prism will keep its notes and settings in a hidden folder called .prism inside "${name}". Nothing else in the folder is changed.`));
   foot.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => d.close() }, 'Not now'),
@@ -4561,6 +4635,7 @@ rpc.onUp(async () => {
   if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); }
   if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
+  if (app.tab === 'board' && typeof loadBoard === 'function') loadBoard();
 });
 rpc.onDown(() => { status(); watched.clear(); });
 setInterval(() => { if (rpc.up && app.tab === 'home' && !document.hidden) loadProjects(); }, 10000);

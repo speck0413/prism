@@ -97,11 +97,7 @@ fn load(ws: &Workspace, id: &str) -> Result<Plan, RpcError> {
 }
 
 fn mode_word(m: Mode) -> &'static str {
-    match m {
-        Mode::New => "new",
-        Mode::Feature => "feature",
-        Mode::Bug => "bug",
-    }
+    m.word()
 }
 
 fn depth_word(d: Depth) -> &'static str {
@@ -145,10 +141,15 @@ pub fn list(ws: &Workspace) -> Res {
         .collect();
     Ok(json!({
         "plans": plans,
-        "modes": Mode::ALL.iter().map(|m| json!({
-            "value": mode_word(*m),
-            "label": m.label(),
-            "depth": depth_word(cfg.depth_for(*m)),
+        "folder": plan::folder(ws).word(),
+        // The choices of this folder, in the order shown; a greyed-out one says why.
+        "modes": plan::choices(ws).iter().map(|c| json!({
+            "value": mode_word(c.mode),
+            "label": c.label,
+            "enabled": c.enabled,
+            "why": c.why,
+            "note": c.note,
+            "depth": depth_word(cfg.depth_for(c.mode)),
         })).collect::<Vec<_>>(),
         "depths": Depth::ALL.iter().map(|d| json!({
             "value": depth_word(*d),
@@ -269,7 +270,11 @@ fn cards_view(p: &Plan) -> Value {
         "cards": cards,
         "total": order.len(),
         "done": done,
-        "started": done > 0 || red,
+        // A build has run (an import's built cards are done without one).
+        "started": red || order.iter().any(|t| {
+            let c = p.card(&t.id);
+            !c.commit.is_empty() || c.status == Status::InProgress
+        }),
         "can_build": order.iter().any(|t| p.card(&t.id).status != Status::Done),
         "has_archived": p.cards.values().any(|c| c.archived),
         "build_note": p.build_note,
@@ -304,7 +309,9 @@ fn view(ws: &Workspace, p: &Plan) -> Value {
         .into_iter()
         .map(|i| json!({ "n": i.n, "text": i.text, "line": i.line }))
         .collect();
-    let started = p.cards.values().any(|c| c.status != Status::NotStarted);
+    let started = p.cards.values().any(|c| {
+        !c.commit.is_empty() || matches!(c.status, Status::InProgress | Status::NeedsAttention)
+    });
     let (running, stopping, end) = with_builds(|b| match b.get(&key(ws, &p.id)) {
         Some(s) => (
             s.ctl.is_some(),
@@ -346,6 +353,19 @@ fn view(ws: &Workspace, p: &Plan) -> Value {
             "files": f.files,
             "note": plan::shown(&f.note),
         })),
+        "app": p.app,
+        "import": p.import.as_ref().map(|g| json!({
+            "listed": g.listed, "skipped": g.skipped, "docs": g.docs, "issues": !g.issues.is_empty(),
+            "no_issues": g.no_issues,
+        })),
+        "draft": p.draft.as_ref().map(|d| json!({
+            "reason": plan::shown(&d.reason),
+            "built": d.tickets.iter().filter(|t| t.done).count(),
+            "todo": d.tickets.iter().filter(|t| !t.done).count(),
+            "cards": d.tickets.iter().map(|t| json!({
+                "id": t.id, "title": t.title, "done": t.done, "lines": t.lines,
+            })).collect::<Vec<_>>(),
+        })),
         "cards_started": started,
         "cards": if p.finished.is_some() { cards_view(p) } else { Value::Null },
         "build": { "running": running, "stopping": stopping, "last": end },
@@ -386,33 +406,109 @@ fn run_turn(ws: &Workspace, mut p: Plan, message: &str, on_text: &mut dyn FnMut(
     Ok(json!({ "plan": view(ws, &p), "error": error }))
 }
 
-/// Start a plan from one line: the depth chosen, else this project's default for the mode.
+/// Start a plan from one line: the depth chosen, else this project's default for the mode. The
+/// folder's rules apply (a greyed-out choice is refused with its reason; a new app where there is
+/// a plan is an app-sized feature); a feature or a fix in a folder with no plan runs a quick
+/// import first. An import's line is an optional note for the agent.
 pub fn start(
     ws: &Workspace,
     idea: &str,
     mode: &str,
     depth: Option<&str>,
+    app: bool,
+    issues: bool,
     on_text: &mut dyn FnMut(&str),
 ) -> Res {
     let idea = idea.trim();
-    if idea.is_empty() {
+    let mode = Mode::parse(mode).ok_or_else(|| {
+        err(
+            ErrorKind::BadParams,
+            "`mode` is new, feature, bug or import",
+        )
+    })?;
+    if idea.is_empty() && mode != Mode::Import {
         return Err(err(
             ErrorKind::BadParams,
             "`idea` says what to build in a line",
         ));
     }
-    let mode = Mode::parse(mode)
-        .ok_or_else(|| err(ErrorKind::BadParams, "`mode` is new, feature or bug"))?;
+    if let Some(c) = plan::choices(ws)
+        .into_iter()
+        .find(|c| c.mode == mode && !c.enabled)
+    {
+        return Err(err(ErrorKind::BadParams, c.why));
+    }
     let depth = match depth {
-        Some(d) if !d.is_empty() => Depth::parse(d)
-            .ok_or_else(|| err(ErrorKind::BadParams, "`depth` is thorough or quick"))?,
-        _ => prism_core::config::Config::load(ws)
-            .map(|c| c.plan.depth_for(mode))
-            .unwrap_or_else(|_| prism_core::config::PlanConfig::default().depth_for(mode)),
+        Some(d) if !d.is_empty() => Some(
+            Depth::parse(d)
+                .ok_or_else(|| err(ErrorKind::BadParams, "`depth` is thorough or quick"))?,
+        ),
+        _ => None,
     };
-    let p = Plan::with_depth(idea, mode, depth);
-    p.save(ws).map_err(internal)?;
-    run_turn(ws, p, idea, on_text)
+    let (m, _) =
+        plan::start_mode(ws, mode, app).map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    if matches!(m, Mode::Feature | Mode::Bug) && plan::folder(ws) == plan::Folder::Unplanned {
+        plan::quick_import(ws, None, on_text).map_err(internal)?;
+    }
+    let opts = prism_core::import::Options {
+        issues,
+        ..Default::default()
+    };
+    let p = plan::new_plan(ws, idea, mode, depth, app, &opts).map_err(internal)?;
+    let first = p.idea.clone();
+    run_turn(ws, p, &first, on_text)
+}
+
+/// Accept an import's draft: its cards are saved, the built ones done.
+pub fn accept(ws: &Workspace, id: &str) -> Res {
+    if is_busy(ws, id) {
+        return Err(err(
+            ErrorKind::BadParams,
+            "the interviewer is still answering this plan; wait for it",
+        ));
+    }
+    let _g = build::lock();
+    let mut p = load(ws, id)?;
+    plan::accept_draft(ws, &mut p).map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))?;
+    Ok(view(ws, &p))
+}
+
+// ---- the board ------------------------------------------------------------------------------
+
+/// The Board: every card of the project's finished plans by stage, with the groups and the main
+/// plan's summary.
+pub fn board(ws: &Workspace) -> Res {
+    use prism_core::board::{self, Column};
+    let b = board::board(ws, &|id| building(ws, id).is_some());
+    let running: Vec<&str> = b
+        .groups
+        .iter()
+        .filter(|g| building(ws, &g.plan).is_some())
+        .map(|g| g.plan.as_str())
+        .collect();
+    Ok(json!({
+        "summary": b.summary.as_ref().map(|s| json!({
+            "plan": s.plan,
+            "title": plan::shown(&s.title),
+            "about": plan::shown(&s.about),
+            "lines": s.lines,
+            "areas": s.areas.iter().map(|(n, k)| json!({ "name": n, "lines": k })).collect::<Vec<_>>(),
+        })),
+        "groups": b.groups.iter().map(|g| json!({
+            "plan": g.plan, "label": g.label, "mode": mode_word(g.mode), "app": g.app,
+            "total": g.total, "done": g.done, "building": running.contains(&g.plan.as_str()),
+        })).collect::<Vec<_>>(),
+        "columns": Column::ALL.iter().map(|c| json!({
+            "key": c.key(),
+            "label": c.label(),
+            "cards": b.column(*c).iter().map(|k| json!({
+                "plan": k.plan, "id": k.id, "title": k.title, "area": k.area,
+                "held": k.held, "next": k.next, "reason": k.reason,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "building": !running.is_empty(),
+        "text": board::text(ws, &b),
+    }))
 }
 
 /// Send what was typed (with the answers clicked since the last turn).
@@ -502,6 +598,13 @@ pub fn act(ws: &Workspace, id: &str, a: &Value) -> Res {
                 need(&p)?;
                 p.do_next(&card);
                 format!("{card} will be done next.")
+            }
+            // The Board's Build: this card next, and the plan's build starts (or goes on).
+            "build_card" => {
+                need(&p)?;
+                p.do_next(&card);
+                start = true;
+                format!("{card} is built next.")
             }
             "move" => {
                 need(&p)?;

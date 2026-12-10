@@ -56,6 +56,9 @@ pub struct Ticket {
     /// Ids of the tickets that must be built (green) before this one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
+    /// An import's card for something already built: its card starts done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
 }
 
 /// Read the agent's message by the format. Lines in a ```json block after `DONE` are not read as
@@ -219,16 +222,19 @@ pub enum Mode {
     Feature,
     /// A bug fix in the project that is open.
     Bug,
+    /// An existing project read into a plan: its spec and its cards, done or to do.
+    Import,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::New, Mode::Feature, Mode::Bug];
+    pub const ALL: [Mode; 4] = [Mode::New, Mode::Import, Mode::Feature, Mode::Bug];
 
     pub fn label(self) -> &'static str {
         match self {
             Mode::New => "New app",
             Mode::Feature => "Add a feature",
             Mode::Bug => "Fix a bug",
+            Mode::Import => "Import app",
         }
     }
 
@@ -237,16 +243,28 @@ impl Mode {
             Mode::New => "plan-interviewer",
             Mode::Feature => "plan-feature",
             Mode::Bug => "plan-bugfix",
+            Mode::Import => "plan-import",
         }
     }
 
-    /// `new`, `feature` or `bug`.
+    /// `new`, `feature`, `bug` or `import`.
     pub fn parse(w: &str) -> Option<Mode> {
         match w.trim().to_ascii_lowercase().as_str() {
             "new" | "app" => Some(Mode::New),
             "feature" => Some(Mode::Feature),
             "bug" | "fix" | "bugfix" => Some(Mode::Bug),
+            "import" => Some(Mode::Import),
             _ => None,
+        }
+    }
+
+    /// The word `parse` reads.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::New => "new",
+            Mode::Feature => "feature",
+            Mode::Bug => "bug",
+            Mode::Import => "import",
         }
     }
 }
@@ -372,6 +390,22 @@ pub struct Plan {
     /// Not used any more; kept so older plan files still read.
     #[serde(default)]
     pub cost_seen: f64,
+    /// An app-sized feature: a new app inside this project, with its own group on the Board.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app: bool,
+    /// An import's latest draft (its DONE and cards), held until the person accepts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+    /// What Prism gathered for an import (the file list, the added documents, the issues).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<crate::import::Gathered>,
+}
+
+/// The cards an import drafted, kept until the person accepts them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Draft {
+    pub reason: String,
+    pub tickets: Vec<Ticket>,
 }
 
 /// What the header of the page says.
@@ -990,7 +1024,7 @@ pub enum Mark {
     Bad,
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= n {
         s
@@ -1174,6 +1208,9 @@ pub fn turn(
     // has a header, and every answer the person gave is accounted for. Prism reads the Stage
     // lines, the area headers and the `[ans A3] -> ...` marks the agent wrote, nothing else, and
     // sends it back for what is missing. Each check is asked for a bounded number of times.
+    if plan.mode == Mode::Import {
+        return import_turn(ws, plan, blocks, model, on_text);
+    }
     let mut asks = 0;
     while said_done(&blocks) && asks < 6 {
         let Some(note) = plan.close_ask(ws) else {
@@ -1224,6 +1261,257 @@ pub fn turn(
     Ok(Turn { blocks, error })
 }
 
+/// The end of an import's turn: a DONE with cards is held as the draft the person checks (a
+/// DONE without readable cards gets one repair turn); nothing is saved as the plan's output
+/// before the person accepts it.
+fn import_turn(
+    ws: &Workspace,
+    plan: &mut Plan,
+    mut blocks: Vec<Block>,
+    model: Option<&str>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Turn> {
+    let done = |b: &[Block]| {
+        b.iter().find_map(|x| match x {
+            Block::Done { reason, tickets } => Some((reason.clone(), tickets.clone())),
+            _ => None,
+        })
+    };
+    if let Some((_, None)) = done(&blocks) {
+        let repair = templates::text(Some(ws), "plan-repair", &[]);
+        plan.note_said(&repair);
+        let text = ask(ws, plan, &repair, model, on_text)?;
+        blocks = plan.agent_said(&text);
+    }
+    let mut error = None;
+    match done(&blocks) {
+        Some((reason, Some(tickets))) => plan.draft = Some(Draft { reason, tickets }),
+        Some((_, None)) => error = Some(templates::message(Some(ws), "plan_no_tickets", &[])),
+        None => {}
+    }
+    plan.save(ws)?;
+    Ok(Turn { blocks, error })
+}
+
+/// Accept an import's draft: every line not answered yet is confirmed, the cards are saved
+/// (built ones as done) and the plan is finished. An answer not sent yet must go to the agent
+/// first, so the draft holds it.
+pub fn accept_draft(ws: &Workspace, plan: &mut Plan) -> Result<()> {
+    let Some(d) = plan.draft.clone() else {
+        return Err(anyhow!(templates::message(
+            Some(ws),
+            "import_no_draft",
+            &[]
+        )));
+    };
+    if plan
+        .lines
+        .values()
+        .any(|l| l.unsent && l.state == State::Changed)
+    {
+        return Err(anyhow!(templates::message(
+            Some(ws),
+            "import_send_first",
+            &[]
+        )));
+    }
+    for l in plan.lines.values_mut() {
+        if l.state == State::Open {
+            l.state = State::Confirmed;
+        }
+        l.unsent = false;
+    }
+    plan.note_said(&templates::message(Some(ws), "import_accepted", &[]));
+    finish(ws, plan, &d.reason, d.tickets)?;
+    plan.draft = None;
+    plan.save(ws)
+}
+
+/// What the folder of a workspace holds, for the choices of the Plan screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// Nothing but Prism's and git's own folders.
+    Empty,
+    /// Files of its own, and no finished plan yet.
+    Unplanned,
+    /// A finished plan (an import or an interview).
+    Planned,
+}
+
+impl Folder {
+    pub fn word(self) -> &'static str {
+        match self {
+            Folder::Empty => "empty",
+            Folder::Unplanned => "unplanned",
+            Folder::Planned => "planned",
+        }
+    }
+}
+
+/// What the folder of `ws` holds.
+pub fn folder(ws: &Workspace) -> Folder {
+    if Plan::all(ws).iter().any(|p| p.finished.is_some()) {
+        return Folder::Planned;
+    }
+    let has_files = std::fs::read_dir(&ws.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| !matches!(e.file_name().to_str(), Some(".prism" | ".git")));
+    if has_files {
+        Folder::Unplanned
+    } else {
+        Folder::Empty
+    }
+}
+
+/// One choice of the Plan screen: a mode, whether it can be chosen here and why not, and a note
+/// on what it does in this folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub mode: Mode,
+    pub label: String,
+    pub enabled: bool,
+    /// Why it is greyed out, in plain words.
+    pub why: String,
+    pub note: String,
+}
+
+/// The choices of the Plan screen for this folder, in the order shown: a new app in an empty
+/// folder (feature and bug greyed out); Import app first in a folder with files and no plan
+/// (feature and bug run a quick import first); feature and bug, no new app, once there is a plan
+/// (a new app there is an app-sized feature).
+pub fn choices(ws: &Workspace) -> Vec<Choice> {
+    let m = |k: &str| templates::message(Some(ws), k, &[]);
+    let c = |mode: Mode, enabled: bool, why: &str, note: &str| Choice {
+        mode,
+        label: mode.label().to_string(),
+        enabled,
+        why: if why.is_empty() {
+            String::new()
+        } else {
+            m(why)
+        },
+        note: if note.is_empty() {
+            String::new()
+        } else {
+            m(note)
+        },
+    };
+    match folder(ws) {
+        Folder::Empty => vec![
+            c(Mode::New, true, "", ""),
+            c(Mode::Feature, false, "plan_greyed_empty", ""),
+            c(Mode::Bug, false, "plan_greyed_empty", ""),
+        ],
+        Folder::Unplanned => vec![
+            c(Mode::Import, true, "", "plan_note_import"),
+            c(Mode::Feature, true, "", "plan_note_quick_import"),
+            c(Mode::Bug, true, "", "plan_note_quick_import"),
+        ],
+        Folder::Planned => vec![
+            c(Mode::Feature, true, "", "plan_note_app_sized"),
+            c(Mode::Bug, true, "", ""),
+        ],
+    }
+}
+
+/// The mode a plan asked for as `mode` starts as here, and whether it is app-sized: a new app
+/// in a folder with a plan is an app-sized feature. A greyed-out choice is refused with its
+/// reason.
+pub fn start_mode(ws: &Workspace, mode: Mode, app: bool) -> Result<(Mode, bool)> {
+    let f = folder(ws);
+    if f == Folder::Empty && matches!(mode, Mode::Feature | Mode::Bug) {
+        return Err(anyhow!(templates::message(
+            Some(ws),
+            "plan_greyed_empty",
+            &[]
+        )));
+    }
+    if f == Folder::Planned && mode == Mode::New {
+        return Ok((Mode::Feature, true));
+    }
+    if f == Folder::Unplanned && mode == Mode::New {
+        return Err(anyhow!(templates::message(
+            Some(ws),
+            "plan_no_new_here",
+            &[]
+        )));
+    }
+    Ok((mode, app && mode == Mode::Feature))
+}
+
+/// A new plan of `mode` for `idea`, ready for its first turn: the project's depth for the mode
+/// (or `depth`), an app-sized feature thorough, an import with its facts gathered.
+pub fn new_plan(
+    ws: &Workspace,
+    idea: &str,
+    mode: Mode,
+    depth: Option<Depth>,
+    app: bool,
+    opts: &crate::import::Options,
+) -> Result<Plan> {
+    let (mode, app) = start_mode(ws, mode, app)?;
+    let depth = match depth {
+        Some(d) if mode != Mode::Import => d,
+        _ if app => Depth::Thorough,
+        _ => crate::config::Config::load(ws)
+            .map(|c| c.plan.depth_for(mode))
+            .unwrap_or_else(|_| crate::config::PlanConfig::default().depth_for(mode)),
+    };
+    let idea = if idea.trim().is_empty() && mode == Mode::Import {
+        templates::message(Some(ws), "import_idea", &[])
+    } else {
+        idea.trim().to_string()
+    };
+    let mut p = Plan::with_depth(&idea, mode, depth);
+    // Two plans made in the same second (a quick import, then the feature) keep their own files.
+    let base = p.id.clone();
+    let mut n = 1;
+    while Plan::path(ws, &p.id).exists() {
+        n += 1;
+        p.id = format!("{base}-{n}");
+    }
+    p.app = app;
+    if mode == Mode::Import {
+        p.import = Some(crate::import::gather(ws, &p.id, opts)?);
+    }
+    p.save(ws)?;
+    Ok(p)
+}
+
+/// Before a feature or a fix in a folder with files and no plan: a quick import, its draft
+/// accepted as it is, so the feature's interview and the Board start from the project. `None`
+/// when the folder needs none.
+pub fn quick_import(
+    ws: &Workspace,
+    model: Option<&str>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Option<Plan>> {
+    if folder(ws) != Folder::Unplanned {
+        return Ok(None);
+    }
+    let note = templates::message(Some(ws), "import_quick_idea", &[]);
+    let mut p = new_plan(
+        ws,
+        &note,
+        Mode::Import,
+        None,
+        false,
+        &crate::import::Options::default(),
+    )?;
+    let t = turn(ws, &mut p, &note, model, on_text)?;
+    if p.draft.is_none() {
+        return Err(anyhow!(t.error.unwrap_or_else(|| templates::message(
+            Some(ws),
+            "import_quick_failed",
+            &[]
+        ))));
+    }
+    accept_draft(ws, &mut p)?;
+    Ok(Some(p))
+}
+
 /// `[plan] model`: the interviewer's own model; `None` (empty) keeps the chat's.
 fn interviewer_model(setup: &crate::setup::Setup) -> Option<&str> {
     Some(setup.config.plan.model.as_str()).filter(|m| !m.trim().is_empty())
@@ -1234,6 +1522,31 @@ fn interviewer_effort(setup: &crate::setup::Setup, spec: &mut crate::backend::Ca
     if !setup.config.plan.effort.trim().is_empty() {
         spec.effort = setup.config.plan.effort.trim().to_string();
     }
+}
+
+/// The interviewer's system prompt: the mode's template with its variables.
+fn system_prompt(ws: &Workspace, plan: &Plan) -> String {
+    let format = templates::text(Some(ws), "plan-format", &[]);
+    let (batches, behaviours) = plan.depth.vars();
+    let g = plan.import.clone().unwrap_or_default();
+    let listed = g.listed.to_string();
+    templates::text(
+        Some(ws),
+        plan.mode.template(),
+        &[
+            ("format", &format),
+            ("batches", &batches),
+            ("behaviours", &behaviours),
+            ("app", if plan.app { "yes" } else { "" }),
+            ("files", &g.files),
+            ("listed", &listed),
+            ("skipped", &g.skipped),
+            ("docs", &g.docs),
+            ("issues", &g.issues),
+            ("no_issues", &g.no_issues),
+            ("note", &plan.idea),
+        ],
+    )
 }
 
 fn ask(
@@ -1254,17 +1567,7 @@ fn ask(
         &[],
     )?;
     interviewer_effort(&setup, &mut req.spec);
-    let format = templates::text(Some(ws), "plan-format", &[]);
-    let (batches, behaviours) = plan.depth.vars();
-    req.spec.system_prompt = templates::text(
-        Some(ws),
-        plan.mode.template(),
-        &[
-            ("format", &format),
-            ("batches", &batches),
-            ("behaviours", &behaviours),
-        ],
-    );
+    req.spec.system_prompt = system_prompt(ws, plan);
     // A new app has nothing to read; a plan for an existing project reads it (never edits).
     if plan.mode == Mode::New {
         req.spec.tools.clear();
@@ -1381,18 +1684,13 @@ pub fn text_of(p: &Plan, blocks: &[Block], markdown: bool) -> String {
     out.join("\n")
 }
 
-/// What the next plan of a chat is when the person did not say: a feature of the project when it
-/// has a plan or files of its own, else a new app.
+/// What the next plan of a chat is when the person did not say: a new app in an empty folder,
+/// an import in a folder with files and no plan, else a feature.
 pub fn chat_kind(ws: &Workspace) -> Mode {
-    let has_files = std::fs::read_dir(&ws.root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| !matches!(e.file_name().to_str(), Some(".prism" | ".git")));
-    if has_files || !Plan::all(ws).is_empty() {
-        Mode::Feature
-    } else {
-        Mode::New
+    match folder(ws) {
+        Folder::Empty => Mode::New,
+        Folder::Unplanned => Mode::Import,
+        Folder::Planned => Mode::Feature,
     }
 }
 
@@ -1425,6 +1723,33 @@ pub fn chat_message(
     let open = plan
         .and_then(|id| Plan::load(ws, id))
         .filter(|p| p.finished.is_none());
+    // An import's draft is accepted with `accept`: nothing goes to the agent.
+    if let Some(mut p) = open.clone().filter(|p| p.draft.is_some()) {
+        if typed.trim().eq_ignore_ascii_case("accept") {
+            if let Err(e) = accept_draft(ws, &mut p) {
+                return Ok(ChatReply {
+                    id: p.id.clone(),
+                    error: Some(format!("{e:#}")),
+                    ..ChatReply::default()
+                });
+            }
+            let f = p.finished.clone().unwrap_or_default();
+            return Ok(ChatReply {
+                id: p.id.clone(),
+                text: templates::message(
+                    Some(ws),
+                    "plan_chat_done",
+                    &[
+                        ("tickets", &f.tickets.to_string()),
+                        ("files", &f.files.join(", ")),
+                    ],
+                ),
+                done: true,
+                ..ChatReply::default()
+            });
+        }
+    }
+    let mut spent = 0.0;
     let (mut p, message) = match open {
         Some(mut p) => {
             let typed = if typed.trim().eq_ignore_ascii_case("all") {
@@ -1444,16 +1769,28 @@ pub fn chat_message(
             (p, m)
         }
         None => {
-            let depth = crate::config::Config::load(ws)
-                .map(|c| c.plan.depth_for(kind))
-                .unwrap_or_else(|_| crate::config::PlanConfig::default().depth_for(kind));
-            (
-                Plan::with_depth(typed.trim(), kind, depth),
-                typed.trim().to_string(),
-            )
+            // A feature or a fix in a folder with no plan yet: a quick import first.
+            if matches!(kind, Mode::Feature | Mode::Bug) {
+                if let Some(q) = quick_import(ws, model, on_text)? {
+                    spent -= q.cost;
+                }
+            }
+            let p = new_plan(
+                ws,
+                typed,
+                kind,
+                None,
+                false,
+                &crate::import::Options {
+                    issues: true,
+                    ..Default::default()
+                },
+            )?;
+            let m = p.idea.clone();
+            (p, m)
         }
     };
-    let spent = p.cost;
+    spent += p.cost;
     let t = turn(ws, &mut p, &message, model, on_text)?;
     let mut text = text_of(&p, &t.blocks, true);
     let done = p.finished.is_some();
@@ -1466,6 +1803,18 @@ pub fn chat_message(
                 ("files", &f.files.join(", ")),
             ],
         ),
+        None if p.draft.is_some() => {
+            let d = p.draft.as_ref().map(|d| &d.tickets[..]).unwrap_or(&[]);
+            let built = d.iter().filter(|t| t.done).count();
+            templates::message(
+                Some(ws),
+                "import_chat_help",
+                &[
+                    ("built", &built.to_string()),
+                    ("todo", &(d.len() - built).to_string()),
+                ],
+            )
+        }
         None => templates::message(Some(ws), "plan_chat_help", &[]),
     };
     text.push_str("\n\n");
@@ -1649,6 +1998,13 @@ fn finish(ws: &Workspace, plan: &mut Plan, reason: &str, tickets: Vec<Ticket>) -
         files: names,
         note,
     });
+    // An import's cards for what is already built start done.
+    let built = templates::message(Some(ws), "import_built_evidence", &[]);
+    for t in tickets.iter().filter(|t| t.done) {
+        let c = plan.cards.entry(t.id.clone()).or_default();
+        c.status = crate::cards::Status::Done;
+        c.evidence = built.clone();
+    }
     plan.tickets = tickets;
     Ok(())
 }
@@ -1826,11 +2182,136 @@ mod tests {
         assert_eq!(ticket_with_calls(&t, &p).spec, "tags");
     }
 
+    const DRAFT: &str = "Stage: drafts\nA notes app.\nSkipped: node_modules\n## Area 1 of 1: Notes\n[1] Notes are saved as files.\n[2] Built: saving a note\n[3] To do: search (TODO.md)\nDONE\nReason: drafted\n```json\n[{\"id\":\"T01\",\"title\":\"Save a note\",\"done\":true,\"lines\":[2,1]},{\"id\":\"T02\",\"title\":\"Search\",\"acceptance\":\"type a word, see the note\",\"lines\":[3]}]\n```";
+
+    fn import_ws() -> (tempfile::TempDir, Workspace) {
+        let t = tempfile::tempdir().unwrap();
+        crate::init::init(t.path()).unwrap();
+        let ws = Workspace::at(t.path());
+        (t, ws)
+    }
+
+    #[test]
+    fn an_import_holds_its_draft_until_the_person_accepts_it() {
+        let (_t, ws) = import_ws();
+        std::fs::write(ws.root.join("README.md"), "# notes\n").unwrap();
+        let mut p = new_plan(
+            &ws,
+            "",
+            Mode::Import,
+            None,
+            false,
+            &crate::import::Options::default(),
+        )
+        .unwrap();
+        assert_eq!(p.idea, "Import this project.");
+        assert_eq!(p.import.as_ref().unwrap().listed, 1);
+        let sys = system_prompt(&ws, &p);
+        assert!(
+            sys.contains(".prism/plans/") && sys.contains("files.txt"),
+            "{sys}"
+        );
+        p.user_said(&p.idea.clone());
+        let blocks = p.agent_said(DRAFT);
+        import_turn(&ws, &mut p, blocks, None, &mut |_| {}).unwrap();
+        assert!(
+            p.finished.is_none(),
+            "nothing is saved before the person accepts"
+        );
+        assert!(!ws.root.join("plan/spec.md").exists());
+        assert_eq!(p.draft.as_ref().unwrap().tickets.len(), 2);
+        // A change not sent yet goes to the agent first.
+        p.answer_line(3, State::Changed, "To do: search by tag");
+        assert!(accept_draft(&ws, &mut p).is_err());
+        p.compose("");
+        accept_draft(&ws, &mut p).unwrap();
+        assert_eq!(p.finished.as_ref().unwrap().tickets, 2);
+        assert!(p.draft.is_none());
+        assert_eq!(p.card("T01").status, crate::cards::Status::Done);
+        assert_eq!(p.card("T01").evidence, "Built before the import.");
+        assert_eq!(p.card("T02").status, crate::cards::Status::NotStarted);
+        assert!(
+            p.lines.values().all(|l| l.settled()),
+            "open lines are confirmed"
+        );
+        assert!(ws.root.join("plan/tickets.json").is_file());
+        assert_eq!(folder(&ws), Folder::Planned);
+    }
+
+    #[test]
+    fn the_plan_choices_follow_what_the_folder_holds() {
+        let (_t, ws) = import_ws();
+        let modes = |ws: &Workspace| {
+            choices(ws)
+                .into_iter()
+                .map(|c| (c.mode, c.enabled))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(folder(&ws), Folder::Empty);
+        assert_eq!(
+            modes(&ws),
+            vec![
+                (Mode::New, true),
+                (Mode::Feature, false),
+                (Mode::Bug, false)
+            ]
+        );
+        assert!(choices(&ws)[1].why.contains("empty"));
+        assert!(start_mode(&ws, Mode::Bug, false).is_err());
+        assert_eq!(chat_kind(&ws), Mode::New);
+        std::fs::write(ws.root.join("main.py"), "print(1)\n").unwrap();
+        assert_eq!(folder(&ws), Folder::Unplanned);
+        assert_eq!(
+            modes(&ws),
+            vec![
+                (Mode::Import, true),
+                (Mode::Feature, true),
+                (Mode::Bug, true)
+            ]
+        );
+        assert_eq!(chat_kind(&ws), Mode::Import);
+        assert!(
+            start_mode(&ws, Mode::New, false).is_err(),
+            "Import app instead"
+        );
+        let mut p = Plan::with_mode("x", Mode::Feature);
+        p.finished = Some(Finished::default());
+        p.save(&ws).unwrap();
+        assert_eq!(
+            modes(&ws),
+            vec![(Mode::Feature, true), (Mode::Bug, true)],
+            "no new app once there is a plan"
+        );
+        assert_eq!(
+            start_mode(&ws, Mode::New, false).unwrap(),
+            (Mode::Feature, true),
+            "a new app is an app-sized feature"
+        );
+        let q = new_plan(
+            &ws,
+            "Excel clone",
+            Mode::New,
+            None,
+            false,
+            &crate::import::Options::default(),
+        )
+        .unwrap();
+        assert!(q.app && q.mode == Mode::Feature && q.depth == Depth::Thorough);
+        assert!(system_prompt(&ws, &q).contains("app-sized"));
+        assert_eq!(chat_kind(&ws), Mode::Feature);
+    }
+
     #[test]
     fn modes_have_their_own_prompt_and_share_the_format() {
         for m in Mode::ALL {
             let t = templates::default_text(m.template()).unwrap();
-            assert!(t.contains("{{format}}"), "{}", m.template());
+            // The import writes its own short format: a draft, no rounds of questions.
+            let marker = if m == Mode::Import {
+                "[<N>] "
+            } else {
+                "{{format}}"
+            };
+            assert!(t.contains(marker), "{}", m.template());
         }
         assert!(templates::default_text("plan-format")
             .unwrap()

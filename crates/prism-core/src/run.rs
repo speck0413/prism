@@ -420,6 +420,7 @@ pub fn run(
 ) -> Result<Outcome> {
     let _lock = RunLock::take(ws)?;
     let mut gates = setup.gates.clone();
+    crate::runstate::set_step(ws, "build");
     let out = match run_locked(ws, setup, opts, &mut gates, log) {
         // However the run ended, an outcome reached after a gate file changed is not used.
         Ok(o) if !matches!(o, Outcome::GatesChanged { .. }) => {
@@ -427,6 +428,7 @@ pub fn run(
         }
         other => other,
     };
+    crate::runstate::clear_step(ws);
     // The person's phone hears how it ended (Settings > Notifications).
     #[cfg(feature = "web")]
     crate::push::run_ended(ws, &opts.request, &out);
@@ -790,7 +792,10 @@ fn run_locked(
             let timeout = Duration::from_secs(cfg.run.default_check_timeout_secs);
             let _ = std::fs::remove_file(report_path(ws));
             let env = [("PRISM_TESTS", report_path(ws).display().to_string())];
-            let result = flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env)?;
+            crate::runstate::set_step(ws, "check");
+            let result = flow::run_check_env(ws, &cfg.sandbox, cmd, &logp, timeout, &env);
+            crate::runstate::set_step(ws, "build");
+            let result = result?;
             if crate::stop::cancelled() {
                 return Ok(stopped_by_person(ws));
             }
