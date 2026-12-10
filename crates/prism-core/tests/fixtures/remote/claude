@@ -41,8 +41,10 @@ while IFS= read -r line; do
     inited=1
   fi
   if [ "$text" = slow ]; then
-    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep"}}],"usage":{}}}'
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 1 && seq 1 200"}}],"usage":{}}}'
     if IFS= read -r -t 10 more; then
+      out=$(seq 1 200 | sed 's/^/line /' | tr '\n' '|' | sed 's/|/\\n/g')
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"'"$out"'"}]}}'
       more=$(content "$more")
       reply="handled slow and $more"
     else

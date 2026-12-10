@@ -820,6 +820,7 @@ impl App {
             profile,
             web,
             mcp: Vec::new(),
+            refs: Vec::new(),
         }
     }
 

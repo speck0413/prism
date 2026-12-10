@@ -1502,10 +1502,12 @@ impl App {
                             }
                         }
                         if let Some(r) = result.as_ref().filter(|r| !r.preview.is_empty()) {
+                            // The terminal shows the start; the whole result is in the record.
+                            let start: String = r.preview.chars().take(400).collect();
                             let text = if self.details {
-                                format!("Result ({} characters): {}", r.chars, r.preview)
+                                format!("Result ({} characters): {start}", r.chars)
                             } else {
-                                format!("Result: {}", r.preview)
+                                format!("Result: {start}")
                             };
                             let style = if r.is_error {
                                 th.fg(Tok::Error)

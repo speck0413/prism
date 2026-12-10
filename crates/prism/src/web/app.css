@@ -6,7 +6,9 @@
   :root:not([data-theme='light']) { --ui-text-disabled: #8A93A1; --app-border-control: #6F7786; }
 }
 
-html, body { height: 100%; overflow: hidden; }
+/* Only the views scroll: nothing slides under the bars, and the area under the phone's status
+   bar is the bar's own solid colour (the app bar pads itself by the safe area). */
+html, body { height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--ui-surface-paper); }
 .ui-app { grid-template-rows: auto minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); }
 .ui-body { grid-row: 2; }
 .ui-bottombar { grid-row: 3; }
@@ -58,7 +60,7 @@ html, body { height: 100%; overflow: hidden; }
 .app-chathead { display: grid; gap: 2px; padding: 2px var(--ui-space-2) var(--ui-space-1); background: var(--ui-surface-paper); border-bottom: 1px solid var(--ui-border-hairline); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-chatrow { display: flex; align-items: center; gap: var(--ui-space-2); min-width: 0; min-height: 32px; }
 .app-chatrow .ui-btn { flex: none; min-height: 32px; padding: 0 var(--ui-space-2); gap: var(--ui-space-1); }
-.app-chattitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ui-type-title); color: var(--ui-text-primary); text-align: center; }
+.app-chattitle { flex: 1; min-width: 0; justify-content: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ui-type-title); color: var(--ui-text-primary); text-align: center; }
 .app-chatstat { flex-wrap: wrap; row-gap: 0; padding: 0 var(--ui-space-1); }
 .app-chathead .ui-status { font: var(--ui-type-label); }
 .app-chathead .grow, .app-composer-row .grow { flex: 1; }
@@ -71,7 +73,7 @@ html, body { height: 100%; overflow: hidden; }
 .app-divider::before, .app-divider::after { content: ''; flex: 1; border-top: 1px solid var(--ui-border-hairline); }
 .app-note.prism { white-space: pre-wrap; overflow-wrap: anywhere; }
 .app-msg.user.command { font: var(--ui-type-mono); }
-@media (max-width: 599px) { .app-chatrow .ui-btn:not(.app-topicchip) .lbl { display: none; } .app-chatrow .ui-btn:not(.app-topicchip) { min-width: var(--ui-touch); justify-content: center; } }
+@media (max-width: 599px) { .app-chatrow .ui-btn:not(.app-topicchip):not(.app-chattitle) .lbl { display: none; } .app-chatrow .ui-btn:not(.app-topicchip):not(.app-chattitle) { min-width: var(--ui-touch); justify-content: center; } }
 
 /* the answers' markdown */
 .app-msg.md { white-space: normal; display: grid; gap: var(--ui-space-2); width: 100%; }
@@ -107,7 +109,14 @@ html, body { height: 100%; overflow: hidden; }
 .app-tool > summary .name { font-weight: 600; flex: none; }
 .app-tool > summary .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-secondary); font: var(--ui-type-mono); }
 .app-tool > summary .app-icon { color: var(--ui-cur-status-fg); }
-.app-tool pre { margin: 0; padding: var(--ui-space-2); border-top: 1px solid var(--ui-border-hairline); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+.app-tool-body { display: grid; gap: var(--ui-space-1); padding: var(--ui-space-2); border-top: 1px solid var(--ui-border-hairline); }
+.app-tool-head { display: flex; align-items: center; gap: var(--ui-space-2); }
+.app-tool-label { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.app-tool pre { margin: 0; padding: var(--ui-space-2); border: 1px solid var(--ui-border-hairline); border-radius: 4px; font: var(--ui-type-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Long output scrolls inside the card, and a swipe there never scrolls the page. */
+.app-tool-out { max-height: 50vh; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.app-tool-out.all { max-height: none; }
+.app-tool[data-status=error] .app-tool-out { color: var(--ui-cur-status-fg); border-color: currentColor; }
 .app-note { align-self: stretch; max-width: var(--ui-reading-w); padding: var(--ui-space-2) var(--ui-space-3); border-radius: var(--ui-radius-card); font: var(--ui-type-dense); background: var(--ui-surface-sunken); color: var(--ui-text-secondary); }
 .app-note.error { background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); border: 1px solid var(--ui-status-error-border); }
 .app-note details { margin-top: var(--ui-space-1); color: var(--ui-text-primary); }
@@ -212,3 +221,14 @@ html, body { height: 100%; overflow: hidden; }
   .ui-toasts > .ui-toast { padding: var(--ui-space-1) var(--ui-space-3); font: var(--ui-type-caption); }
 }
 .app-size { display: grid; grid-template-columns: 5.5em 1fr 1fr; gap: var(--ui-space-2); align-items: center; margin-top: var(--ui-space-2); }
+.app-choice-cap .ui-status { margin-right: var(--ui-space-2); }
+.app-newchat { width: 100%; margin-bottom: var(--ui-space-2); }
+.app-refrow { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
+.app-refrow[hidden] { display: none; }
+.app-ref { display: inline-flex; align-items: center; gap: 2px; padding: 0 var(--ui-space-2); border: 1px solid var(--ui-border-hairline); border-radius: var(--ui-radius-pill); font: var(--ui-type-caption); background: var(--ui-surface-paper); }
+.app-refs { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); margin-bottom: var(--ui-space-1); }
+.app-ref-x { min-height: 28px !important; min-width: 28px; padding: 0 !important; }
+.app-chattitle .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Typing on a phone: the tab bar steps aside so only the message box sits above the keyboard. */
+@media (max-width: 599px) { body.app-typing .ui-bottombar { display: none; } }
+#message { overflow-y: auto; overscroll-behavior: contain; resize: none; }

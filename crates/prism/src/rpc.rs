@@ -513,10 +513,11 @@ fn chats_list(c: &Call) -> Res {
     let ws = c.ws()?;
     let records = prism_core::stats::load(&ws, None).unwrap_or_default();
     let cfg = detached::settings(&ws);
-    let live: HashMap<String, String> = detached::list(&ws)
+    // A chat runs in at most one holder; several chats of a folder may be live at once.
+    let live: HashMap<String, (String, &'static str)> = detached::list(&ws)
         .into_iter()
         .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
-        .map(|s| (s.chat, s.id))
+        .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name())))
         .collect();
     let chats: Vec<Value> = prism_core::topics::Index::all(&ws)
         .into_iter()
@@ -540,7 +541,17 @@ fn chats_list(c: &Call) -> Res {
                 "last_used": i.last_used(),
                 "cost_usd": cost,
                 "topics": topics,
-                "session": live.get(&i.chat),
+                // Its topics with something said, for `@` references (`<chat>/<id>`).
+                "threads": i.threads.iter().filter(|t| !t.messages.is_empty())
+                    .map(|t| json!({ "id": t.id, "label": t.label }))
+                    .collect::<Vec<_>>(),
+                "session": live.get(&i.chat).map(|l| &l.0),
+                // running: answering now; idle: open and waiting; none: not open anywhere.
+                "state": match live.get(&i.chat).map(|l| l.1) {
+                    Some("working") | Some("starting") => "running",
+                    Some(_) => "idle",
+                    None => "none",
+                },
             })
         })
         .collect();

@@ -295,6 +295,7 @@ impl App {
             profile,
             web,
             mcp: self.chat.enabled.clone(),
+            refs: Vec::new(),
         }
     }
 

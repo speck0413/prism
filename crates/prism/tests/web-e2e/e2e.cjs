@@ -68,6 +68,14 @@ let page;
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }
     await shot(page, 'dashboard');
+    // The bars are solid, and the scrolling area sits between them, never under them.
+    const bars = await page.evaluate(() => {
+      const r = (s) => document.querySelector(s).getBoundingClientRect();
+      const alpha = (s) => { const c = getComputedStyle(document.querySelector(s)).backgroundColor; const m = c.match(/rgba?\(([^)]+)\)/); const p = m ? m[1].split(',') : []; return p.length === 4 ? Number(p[3]) : 1; };
+      return { top: r('.ui-appbar').bottom, main: r('.ui-body').top, mainEnd: r('.ui-body').bottom, bottom: r('.ui-bottombar').top, a1: alpha('.ui-appbar'), a2: alpha('.ui-bottombar') };
+    });
+    check(bars.main >= bars.top - 1 && bars.mainEnd <= bars.bottom + 1 && bars.a1 === 1 && bars.a2 === 1, `solid bars, content between them (${JSON.stringify(bars)})`);
+    check(await page.locator('meta[name=apple-mobile-web-app-status-bar-style]').getAttribute('content') === 'black-translucent', 'the app bar colours the status bar area');
 
     // Open the project: the chat, empty, with the message box.
     await demo.click();
@@ -76,6 +84,29 @@ let page;
     await page.getByText('Ask Claude about demo').waitFor();
     check(await page.locator('#project').inputValue() !== '', 'the picker shows the open project');
     await shot(page, 'chat-empty');
+
+    // The box grows to four lines, then scrolls inside itself; typing hides the tab bar.
+    await box.focus();
+    check(!(await page.locator('.ui-bottombar').isVisible()), 'the tab bar steps aside while typing');
+    const hOf = () => box.evaluate((el) => el.getBoundingClientRect().height);
+    const one = await hOf();
+    await box.fill('a');
+    await box.press('Shift+Enter'); await box.type('b');
+    await box.press('Shift+Enter'); await box.type('c');
+    await box.press('Shift+Enter'); await box.type('d');
+    const four = await hOf();
+    check(four > one * 2, `four lines grow the box (${one} -> ${four})`);
+    await box.press('Shift+Enter'); await box.type('e');
+    await box.press('Shift+Enter'); await box.type('f');
+    const six = await hOf();
+    check(Math.abs(six - four) < 2 && await box.evaluate((el) => el.scrollHeight > el.clientHeight), `six lines scroll inside the box (${four} -> ${six})`);
+    await shot(page, 'composer-six-lines');
+    await box.fill('');
+    await box.press('Shift+Enter'); await box.press('Backspace');
+    check(await hOf() < four, 'the box shrinks back');
+    await box.blur();
+    await page.locator('.ui-bottombar').waitFor();
+    check(await page.locator('.ui-bottombar').isVisible(), 'the tab bar is back when typing stops');
 
     // Enter sends; the reply streams in.
     await box.fill('hello');
@@ -109,6 +140,21 @@ let page;
     await log.getByText('handled slow and more').waitFor({ timeout: 20000 });
     await page.getByText('Ready', { exact: true }).waitFor();
     await shot(page, 'chat-tool-done');
+    // Opened, the card shows the exact command and the whole output in a box that scrolls itself.
+    await tool.locator('summary').click();
+    check((await tool.locator('.app-tool-in').innerText()) === 'sleep 1 && seq 1 200', 'the exact command is shown');
+    check(await tool.getByRole('button', { name: 'Copy Bash input' }).isVisible(), 'the command can be copied');
+    const out = tool.locator('.app-tool-out');
+    check((await out.innerText()).includes('line 200'), 'the whole output is there');
+    const box2 = await out.evaluate((el) => ({ sh: el.scrollHeight, ch: el.clientHeight, vh: innerHeight }));
+    check(box2.sh > box2.ch && box2.ch <= box2.vh * 0.5 + 1, `long output scrolls inside the card (${JSON.stringify(box2)})`);
+    const scrolled = await out.evaluate((el) => { el.scrollTop = 400; return el.scrollTop; });
+    check(scrolled > 0, 'the output box scrolls');
+    await shot(page, 'chat-tool-open');
+    await tool.getByRole('button', { name: 'Show all' }).click();
+    check(await out.evaluate((el) => el.scrollHeight <= el.clientHeight + 1), 'Show all lifts the cap');
+    await tool.getByRole('button', { name: 'Show less' }).click();
+    await tool.locator('summary').click();
 
     // The server restarts on the same address: the page reconnects and goes on.
     await stop();
@@ -135,7 +181,7 @@ let page;
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'switching back shows the conversation once');
 
-    const tab = (t) => page.locator('.ui-bottombar').getByRole('button', { name: t }).click();
+    const tab = async (t) => { await page.evaluate(() => document.activeElement && document.activeElement.blur()); await page.locator('.ui-bottombar').getByRole('button', { name: t }).click(); };
     const D = process.env.PRISM_TEST_DIR;
 
     // Markdown: headings, lists, code with Copy, tables and links are drawn, never raw.
@@ -220,19 +266,48 @@ let page;
     // Chats: a new chat, the list, back to the first, and a delete that asks first.
     await page.getByRole('button', { name: 'New chat' }).first().click();
     await page.getByText('Ask Claude about demo').waitFor();
-    check((await page.locator('#chat-title').innerText()) === 'New chat', 'a new chat is empty');
+    check((await page.locator('#chat-title .lbl').innerText()) === 'New chat', 'a new chat is empty');
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
-    await page.getByRole('button', { name: 'Chats' }).click();
+    // The second chat goes on working while the person looks at the first one.
+    await box.fill('slow');
+    await box.press('Enter');
+    await log.locator('details.app-tool').waitFor({ timeout: 20000 });
+    check(await page.locator('#chat-title .lbl').isVisible() && (await page.locator('#chat-title .lbl').innerText()) === 'second', 'the chat selector names the chat on a phone');
+    await page.locator('#chat-title').click();
     const csheet = page.getByRole('dialog', { name: 'Chats' });
     await csheet.getByRole('button', { name: /^Open chat second/ }).waitFor();
+    check(await csheet.locator('.app-chatitem[data-state=running]', { hasText: 'second' }).count() === 1, 'a chat that is answering says Running');
     check(await csheet.getByRole('button', { name: /^Open chat hello/ }).count() === 1, 'the first chat is listed');
     await shot(page, 'chats-list');
     await csheet.getByRole('button', { name: /^Open chat hello/ }).click();
     await log.getByText('echo hello').waitFor({ timeout: 20000 });
     check(await log.getByText('echo second').count() === 0, 'switching shows the other chat');
     await shot(page, 'chat-switched-back');
+    // Back in the second chat, its answer finished while it was not on screen.
+    await page.locator('#chat-title').click();
+    await csheet.getByRole('button', { name: /^Open chat second/ }).click();
+    await log.getByText('handled slow', { exact: false }).waitFor({ timeout: 30000 });
+    await page.locator('#chat-title').click();
+    await csheet.getByRole('button', { name: /^Open chat hello/ }).click();
+    await log.getByText('echo hello').waitFor({ timeout: 20000 });
+    // @ points to a topic of another chat: a chip, and the message names where to read it.
+    await box.fill('@sec');
+    const tpop = page.getByRole('listbox', { name: 'Topics' });
+    await tpop.getByRole('option', { name: /@second/ }).waitFor();
+    await shot(page, 'at-popup');
+    await tpop.getByRole('option', { name: /@second/ }).click();
+    await page.locator('#refs .app-ref', { hasText: '@second' }).waitFor();
+    check((await box.inputValue()).trim() === '', 'the @ word becomes a chip');
+    await box.fill('look at it');
+    await shot(page, 'at-chip');
+    await box.press('Enter');
+    await log.locator('.app-msg.user .app-ref', { hasText: '@second' }).waitFor();
+    await log.getByText(/\.prism\/chats\/.+\/topics\/.+\.md/).first().waitFor({ timeout: 20000 });
+    check(await page.locator('#refs .app-ref').count() === 0, 'the chip goes with that message only');
+    const sent = await log.locator('.app-msg', { hasText: 'points you to the topic second' }).last().innerText();
+    check(sent.includes('look at it') && /topics\/t\d+\.md/.test(sent) && !sent.includes('echo second'), `a pointer, not the other chat's text (${sent})`);
     await page.getByRole('button', { name: 'Chats' }).click();
     await csheet.getByRole('button', { name: /^Delete chat second/ }).click();
     const conf = page.getByRole('dialog', { name: 'Delete this chat?' });

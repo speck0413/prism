@@ -1526,6 +1526,26 @@ impl Topics {
         out
     }
 
+    /// An `@` reference to the topic `<chat>/<thread>`: one line that names the topic and the file
+    /// it can be read from (never its text), and whether the session must restart because the
+    /// file of another chat was opened to the agent just now. `None` for an unknown topic.
+    pub fn reference(&mut self, r: &str) -> Option<(String, bool)> {
+        let (chat, thread) = r.split_once('/')?;
+        let idx = Index::load(&self.ws, chat)?;
+        let t = idx.threads.iter().find(|t| t.id == thread)?;
+        let other = chat != self.index.chat;
+        let opened = other && !self.index.imported.iter().any(|x| x == r);
+        if opened {
+            self.import_refs(vec![r.to_string()]);
+        }
+        let path = topic_file_rel(chat, thread);
+        let line = self.msg(
+            "topic_reference",
+            &[("label", t.label.as_str()), ("path", path.as_str())],
+        );
+        Some((line, opened && self.cfg.search != "all"))
+    }
+
     /// Make topics of other chats searchable in this one.
     fn import_refs(&mut self, picked: Vec<Ref>) {
         for p in picked {
@@ -2663,5 +2683,42 @@ mod tests {
         };
         let t = Topics::open(&ws, &all, "claude", None).unwrap();
         assert!(t.hide_paths().is_empty());
+    }
+
+    #[test]
+    fn an_at_reference_names_the_topic_file_and_opens_it_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let old = Index {
+            chat: "old".into(),
+            threads: vec![Thread {
+                id: "t2".into(),
+                label: "tax forms".into(),
+                messages: vec!["help with the forms".into()],
+                ..Thread::default()
+            }],
+            ..Index::default()
+        };
+        old.save(&ws).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        let (line, restart) = t.reference("old/t2").unwrap();
+        assert!(
+            line.contains("topic tax forms") && line.contains(".prism/chats/old/topics/t2.md"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("help with the forms"),
+            "a pointer, not the text: {line}"
+        );
+        assert!(
+            restart,
+            "the other chat's file was just opened to the agent"
+        );
+        assert!(t.index.imported.contains(&"old/t2".to_string()));
+        let (_, again) = t.reference("old/t2").unwrap();
+        assert!(!again, "already open");
+        assert!(t.reference("old/nope").is_none());
+        assert!(t.reference("nochat/t1").is_none());
     }
 }

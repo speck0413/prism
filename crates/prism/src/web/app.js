@@ -584,8 +584,8 @@ function chatView() {
     return;
   }
   const box = h('textarea', {
-    class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message', placeholder: 'Ask Claude, or type / for commands',
-    enterkeyhint: 'send', 'aria-controls': 'slash',
+    class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message',
+    placeholder: 'Ask Claude, / for commands, @ for a topic', enterkeyhint: 'send', 'aria-controls': 'slash',
     onkeydown: (e) => {
       if (e.isComposing) return;
       if (slashKey(e)) return;
@@ -595,17 +595,27 @@ function chatView() {
     oninput: () => { grow(); slashTyped(); },
     onblur: () => setTimeout(() => { if (document.activeElement !== box) slashClose(); }, 150),
   });
-  function grow() { box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight + 2, window.innerHeight * 0.4) + 'px'; }
+  // Up to four lines the box grows with its text; past that it scrolls inside itself.
+  function grow() {
+    const cs = getComputedStyle(box);
+    const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
+    const extra = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+    box.style.height = 'auto';
+    box.style.height = Math.min(box.scrollHeight + 2, line * 4 + extra) + 'px';
+  }
+  box.addEventListener('focus', () => keyboard(true));
+  box.addEventListener('blur', () => setTimeout(() => keyboard(document.activeElement === box), 0));
   view.replaceChildren(
     h('div', { class: 'app-chathead' },
       h('div', { class: 'app-chatrow' },
         h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chats-open', 'aria-label': 'Chats', onclick: chatsSheet }, icon('list'), h('span', { class: 'lbl' }, 'Chats')),
-        h('span', { class: 'app-chattitle', id: 'chat-title' }),
+        h('button', { class: 'ui-btn ui-btn-quiet app-chattitle', type: 'button', id: 'chat-title', 'aria-label': 'Switch chat', onclick: chatsSheet }),
         h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', id: 'chat-new', 'aria-label': 'New chat', onclick: newChat }, icon('plus'), h('span', { class: 'lbl' }, 'New chat'))),
       h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
     h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); submit(); } },
       h('div', { class: 'app-slash ui-menu', id: 'slash', role: 'listbox', 'aria-label': 'Commands', hidden: true }),
+      h('div', { class: 'app-refrow', id: 'refs', hidden: true }),
       box,
       h('div', { class: 'app-composer-row' },
         h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', hidden: true, onclick: modelSheet },
@@ -642,7 +652,8 @@ function note(text, error, details) {
 function status() {
   const el = $('#chat-status');
   if (!el) return;
-  $('#chat-title').textContent = chatTitle();
+  $('#chat-title').replaceChildren(h('span', { class: 'lbl' }, chatTitle()), ' ▾');
+  $('#chat-title').setAttribute('aria-label', `Chat: ${chatTitle()}. Switch chat`);
   const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
@@ -667,7 +678,7 @@ function resetChat(path, want) {
   chat.gen++;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
-    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, attached: false,
+    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attached: false,
     starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
     want: want || 'new', topics: null,
   });
@@ -755,6 +766,18 @@ function frontEnd(text) {
   return false;
 }
 
+// While the message box is being typed in on a phone, only it sits above the keyboard: the tab
+// bar steps aside, and the conversation keeps the rest of the height, scrolled to the latest.
+function keyboard(on) {
+  const phone = matchMedia('(max-width: 599px)').matches;
+  const vv = window.visualViewport;
+  const up = on && phone && (!vv || vv.height < innerHeight - 80 || document.activeElement === $('#message'));
+  document.body.classList.toggle('app-typing', !!up);
+  const t = $('#transcript');
+  if (t) t.scrollTop = t.scrollHeight;
+}
+if (window.visualViewport) visualViewport.addEventListener('resize', () => keyboard(document.activeElement === $('#message')));
+
 function submit() {
   const box = $('#message');
   const text = box.value.trim();
@@ -775,11 +798,16 @@ function send(text, quiet) {
   const cid = newCid();
   chat.own.add(cid);
   const command = text.startsWith('/');
+  // `@` references go with this message only: the topic's name and where to read it.
+  const refs = command || quiet ? [] : (chat.refs || []);
+  chat.refs = [];
+  refsDraw();
   if (!quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
-    add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid }, text, queued));
+    add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid },
+      refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null, text, queued));
   }
-  chat.outbox.push({ cid, text });
+  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref) });
   flush();
 }
 
@@ -812,7 +840,7 @@ async function flush(open) {
       if (!chat.id && !(await startSession(gen))) return;
       const m = chat.outbox[0];
       try {
-        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid });
+        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [] });
         chat.outbox.shift();
       } catch (e) {
         if (e.type === 'session_ended' || e.type === 'not_found') {
@@ -834,11 +862,9 @@ async function flush(open) {
   }
 }
 
-// Leave the chat on screen: its session stops when it is not answering (a running answer is
-// left to finish; it shows as running in the list of chats).
-function leaveChat() {
-  if (chat.id && !chat.busy && rpc.up) rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'stop' }).catch(() => {});
-}
+// Leave the chat on screen: its session keeps going (several chats of a folder can be live at
+// once, each on its own model); the list of chats says which are running.
+function leaveChat() {}
 function newChat() {
   if (!chat.path) return;
   const d = $('#chats-sheet');
@@ -863,7 +889,7 @@ function switchChat(c) {
 async function chatsSheet() {
   if (!chat.path) return;
   const body = h('div', { class: 'app-sheet-list' }, h('div', { class: 'ui-skeleton' }));
-  const d = sheet('chats-sheet', 'Chats', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: newChat }, icon('plus'), 'New chat')]);
+  const d = sheet('chats-sheet', 'Chats', body);
   let list;
   try { list = (await rpc.call('chats', { path: chat.path })).chats || []; } catch (e) {
     body.replaceChildren(errorBox("The list of chats couldn't be read.", e.link ? null : e.message));
@@ -872,16 +898,20 @@ async function chatsSheet() {
   if (!d.open) return;
   list.sort((a, b) => b.last_used - a.last_used);
   const here = chat.topics && chat.topics.chat;
-  const row = (c) => h('div', { class: 'app-chatitem' + (c.id === here ? ' here' : '') },
+  // Running yellow, open and waiting plain; the one on screen is marked.
+  const state = (c) => c.state === 'running' ? h('span', { class: 'ui-status', 'data-status': 'running' }, icon('running'), 'Running') : null;
+  const row = (c) => h('div', { class: 'app-chatitem' + (c.id === here ? ' here' : ''), 'data-state': c.state || 'none' },
     h('button', { class: 'ui-menu-item app-chatpick', type: 'button', 'aria-label': `Open chat ${c.title}`, onclick: () => switchChat(c) },
       h('span', { class: 'app-choice-main' },
         h('span', { class: 'app-chatname' }, c.title),
         h('span', { class: 'app-choice-cap ui-num' },
-          [c.id === here ? 'Open now' : c.session ? 'Running' : null, c.last_used ? ago(c.last_used * 1000) : null, usd(c.cost_usd),
+          state(c), [c.id === here ? 'Open now' : c.state === 'idle' ? 'Open' : null, c.last_used ? ago(c.last_used * 1000) : null, usd(c.cost_usd),
             c.topics > 1 ? `${c.topics} topics` : null].filter(Boolean).join(' · ')))),
     h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Delete chat ${c.title}`, onclick: () => deleteChat(c) }, 'Delete'));
-  body.replaceChildren(list.length ? h('div', { class: 'app-chatlist' }, list.map(row))
-    : h('p', { class: 'ui-secondary' }, 'No saved chats yet. A chat is saved once you send its first message.'));
+  // New chat on top, then the chats, newest first.
+  body.replaceChildren(h('button', { class: 'ui-btn ui-btn-primary app-newchat', type: 'button', onclick: newChat }, icon('plus'), 'New chat'),
+    list.length ? h('div', { class: 'app-chatlist' }, list.map(row))
+      : h('p', { class: 'ui-secondary' }, 'No saved chats yet. A chat is saved once you send its first message.'));
 }
 async function deleteChat(c) {
   const sh = $('#chats-sheet');
@@ -923,7 +953,35 @@ function topicSheet() {
 }
 
 // ---- the command popup: typing / lists the commands of the chat, filtered as you type
-const slash = { list: [], at: 0, ask: 0, open: false };
+const slash = { list: [], at: 0, ask: 0, open: false, mode: 'cmd' };
+const AT = /(^|\s)@([^\s@]*)$/;
+// The `@` chips under the message box; × takes one off.
+function refsDraw() {
+  const el = $('#refs');
+  if (!el) return;
+  const refs = chat.refs || [];
+  el.hidden = !refs.length;
+  el.replaceChildren(...refs.map((r, n) => h('span', { class: 'app-ref' }, `@${r.label}`,
+    h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove reference ${r.label}`,
+      onclick: () => { chat.refs.splice(n, 1); refsDraw(); } }, '×'))));
+}
+// Typing @ lists this project's topics, from every chat, filtered as you type.
+async function refsTyped(q) {
+  const ask = ++slash.ask;
+  let list;
+  try { list = (await rpc.call('chats', { path: chat.path })).chats || []; } catch (e) { return; }
+  const box = $('#message');
+  if (ask !== slash.ask || !box || !AT.test(box.value)) return;
+  const here = chat.topics && chat.topics.chat;
+  const all = [];
+  for (const c of list.sort((a, b) => b.last_used - a.last_used)) {
+    for (const t of c.threads || []) all.push({ ref: `${c.id}/${t.id}`, label: t.label || c.title, chat: c.id === here ? 'This chat' : c.title });
+  }
+  const ql = q.toLowerCase();
+  slash.list = all.filter((x) => !ql || x.label.toLowerCase().includes(ql) || x.chat.toLowerCase().includes(ql)).slice(0, 30);
+  slash.at = 0; slash.mode = 'ref';
+  slashDraw();
+}
 function slashClose() {
   slash.open = false;
   const el = $('#slash');
@@ -933,20 +991,29 @@ function slashClose() {
 }
 async function slashTyped() {
   const box = $('#message');
+  const at = box && box.value.match(AT);
+  if (at && chat.path && rpc.up) { refsTyped(at[2]); return; }
   const m = box && box.value.match(/^\/(\S*)$/);
   if (!m || !chat.path || !rpc.up) { slashClose(); return; }
   const ask = ++slash.ask;
   let list;
   try { list = (await rpc.call('slash.list', { path: chat.path, query: m[1] })).commands || []; } catch (e) { return; }
   if (ask !== slash.ask || !box.value.match(/^\/(\S*)$/)) return;
-  slash.list = list; slash.at = 0;
+  slash.list = list; slash.at = 0; slash.mode = 'cmd';
   slashDraw();
 }
 function slashDraw() {
   const el = $('#slash');
   const box = $('#message');
   if (!el) return;
-  if (!slash.list.length) {
+  el.setAttribute('aria-label', slash.mode === 'ref' ? 'Topics' : 'Commands');
+  if (slash.mode === 'ref') {
+    el.replaceChildren(h('div', { class: 'ui-menu-heading', role: 'presentation' }, slash.list.length ? 'Point to a topic' : 'No topic matches'),
+      ...slash.list.map((c, n) => h('div', {
+        class: 'ui-menu-item app-slashitem', role: 'option', id: `slash-${n}`, 'aria-selected': String(n === slash.at),
+        onmousedown: (e) => e.preventDefault(), onclick: () => { slash.at = n; slashPick(false); },
+      }, h('span', { class: 'app-slashname' }, `@${c.label}`), h('span', { class: 'app-slashabout' }, c.chat))));
+  } else if (!slash.list.length) {
     el.replaceChildren(h('div', { class: 'ui-menu-heading' }, 'No command matches'));
   } else {
     const kids = [];
@@ -976,6 +1043,14 @@ function slashPick(go) {
   const c = slash.list[slash.at];
   const box = $('#message');
   if (!c) return;
+  if (slash.mode === 'ref') {
+    box.value = box.value.replace(AT, '$1');
+    chat.refs = (chat.refs || []).filter((r) => r.ref !== c.ref).concat([{ ref: c.ref, label: c.label }]);
+    refsDraw();
+    slashClose();
+    box.focus();
+    return;
+  }
   box.value = c.completion;
   slashClose();
   box.focus();
@@ -1020,12 +1095,40 @@ function toolSummary(name, input) {
 function finishTools() {
   for (const [, t] of chat.tools) if (!t.done) setTool(t, false, '');
 }
-function setTool(t, isError, preview) {
+// What a tool was asked, in full: the command, the file and its change, or the input as data.
+function toolInput(name, input) {
+  const v = input && typeof input === 'object' ? input : {};
+  if (typeof v.command === 'string') return { label: 'Command', text: v.command };
+  if (name === 'Edit' && typeof v.file_path === 'string') {
+    const lines = (s, mark) => String(s || '').split('\n').map((l) => mark + l).join('\n');
+    return { label: v.file_path, text: `${lines(v.old_string, '- ')}\n${lines(v.new_string, '+ ')}` };
+  }
+  if (name === 'Write' && typeof v.file_path === 'string') return { label: v.file_path, text: String(v.content || '') };
+  return { label: 'Input', text: typeof input === 'string' ? input : JSON.stringify(input || {}, null, 2) };
+}
+// The open card: the exact input with Copy, then the output in a box that scrolls on its own.
+function toolBody(name, input) {
+  const inp = toolInput(name, input);
+  return h('div', { class: 'app-tool-body' },
+    h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, inp.label),
+      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy ${name} input`, onclick: () => copyText(inp.text) }, 'Copy')),
+    h('pre', { class: 'app-tool-in' }, inp.text));
+}
+function setTool(t, isError, preview, chars) {
   t.done = true;
   t.el.dataset.status = isError ? 'error' : 'ok';
   const i = $('.app-icon-wrap', t.el.firstChild);
   i.replaceWith(icon(isError ? 'error' : 'ok'));
-  if (preview) t.el.append(h('pre', {}, preview));
+  if (!preview) return;
+  const out = h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': isError ? 'Error' : 'Output' }, preview);
+  const all = h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => {
+    const on = out.classList.toggle('all');
+    all.textContent = on ? 'Show less' : 'Show all';
+  } }, 'Show all');
+  const cut = chars > preview.length ? h('span', { class: 'ui-secondary' }, `The first ${preview.length.toLocaleString()} of ${chars.toLocaleString()} characters.`) : null;
+  $('.app-tool-body', t.el).append(
+    h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, isError ? 'Error' : 'Output'), cut, all),
+    out);
 }
 // The answer while it is written: drawn again at most once a frame, so it never flickers.
 function drawPartial() {
@@ -1075,14 +1178,15 @@ function onEvent(e) {
     }
     case 'tool_use': {
       const el = h('details', { class: 'app-tool', 'data-status': 'running' },
-        h('summary', {}, icon('running'), h('span', { class: 'name' }, e.name), h('span', { class: 'what' }, toolSummary(e.name, e.input))));
+        h('summary', {}, icon('running'), h('span', { class: 'name' }, e.name), h('span', { class: 'what' }, toolSummary(e.name, e.input))),
+        toolBody(e.name, e.input));
       chat.tools.set(e.id, { el, done: false });
       add(el);
       break;
     }
     case 'tool_result': {
       const t = chat.tools.get(e.id);
-      if (t) setTool(t, e.is_error, e.preview);
+      if (t) setTool(t, e.is_error, e.preview, e.chars || 0);
       break;
     }
     case 'usage':
@@ -1503,6 +1607,10 @@ function themeSetting() {
   const pick = (t) => {
     if (t === 'system') { localStorage.removeItem('prism.theme'); delete document.documentElement.dataset.theme; }
     else { localStorage.setItem('prism.theme', t); document.documentElement.dataset.theme = t; }
+    const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+    for (const m of document.querySelectorAll('meta[name=theme-color]')) {
+      m.content = t === 'system' ? (m.media.includes('dark') ? '#1C1F25' : '#FFFFFF') : dark ? '#1C1F25' : '#FFFFFF';
+    }
     renderSettings();
   };
   return h('div', { class: 'app-setting' }, h('span', { class: 'ui-label', id: 'theme-label' }, 'Theme'),

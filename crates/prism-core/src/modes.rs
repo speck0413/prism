@@ -53,6 +53,10 @@ pub struct SendOpts {
     pub web: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// Topics (`<chat>/<thread>`) the person pointed to with `@`; a chat holder names each one
+    /// in a line before the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
 }
 
 impl SendOpts {

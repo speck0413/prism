@@ -4,7 +4,9 @@ use crate::stream::{Done, Event, ModelUsage, Usage};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const PREVIEW_CHARS: usize = 400;
+/// How much of a tool's result the event carries: enough for a person to read all of an ordinary
+/// result in the chat; `chars` says when it was cut.
+pub const PREVIEW_CHARS: usize = 64_000;
 
 /// Parse one line; unknown or malformed lines yield no events.
 pub fn parse_line(line: &str) -> Vec<Event> {
@@ -354,7 +356,7 @@ mod tests {
 
     #[test]
     fn preview_is_truncated_and_joins_text_blocks() {
-        let long = "x".repeat(1000);
+        let long = "x".repeat(PREVIEW_CHARS + 100);
         let line = serde_json::json!({"type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":"t","is_error":true,"content":[{"type":"text","text":long}]}]}});
         let events = parse_line(&line.to_string());

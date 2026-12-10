@@ -398,7 +398,10 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 vec![Event::ToolResult {
                     id: str_of(&v["toolCallId"]),
                     is_error: v["isError"].as_bool().unwrap_or(false),
-                    preview: text.chars().take(400).collect(),
+                    preview: text
+                        .chars()
+                        .take(crate::claude::parse::PREVIEW_CHARS)
+                        .collect(),
                     chars: text.chars().count(),
                 }]
             }

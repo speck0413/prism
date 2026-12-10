@@ -8,7 +8,7 @@
 <meta name="theme-color" content="#1C1F25" media="(prefers-color-scheme: dark)">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Prism">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -18,6 +18,10 @@
   (function () {
     var t = localStorage.getItem('prism.theme');
     if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    // A theme chosen in Settings colours the phone's status bar area too.
+    if (t === 'light' || t === 'dark') {
+      document.querySelectorAll('meta[name=theme-color]').forEach(function (m) { m.content = t === 'dark' ? '#1C1F25' : '#FFFFFF'; });
+    }
   })();
 </script>
 <link rel="stylesheet" href="/tokens.css">

@@ -739,7 +739,28 @@ impl Worker {
             };
             return self.turn(text, kind);
         }
-        self.chat_line(text);
+        // `@` references: a line each that says where the topic can be read, before the text.
+        let mut lines = Vec::new();
+        if let Some(c) = self
+            .chat
+            .as_mut()
+            .filter(|_| !text.trim_start().starts_with('/'))
+        {
+            for r in &opts.refs {
+                if let Some((line, restart)) = c.topics.as_mut().and_then(|t| t.reference(r)) {
+                    lines.push(line);
+                    if restart {
+                        self.live.lock().unwrap().stale = true;
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            self.chat_line(text);
+        } else {
+            lines.push(text.to_string());
+            self.chat_line(&lines.join("\n"));
+        }
         self.topics_event();
         self.idle_if_quiet();
     }
