@@ -866,7 +866,7 @@ function selectMode(el) {
 }
 // Long press: half a second without moving (10 px) opens the menu, once per touch; the phone's
 // own callout and selection stay out of it (app.css), except in a message put in Select text.
-const press = { timer: 0, x: 0, y: 0, fired: false, at: 0 };
+const press = { timer: 0, x: 0, y: 0, fired: false };
 function selectionIn(el) {
   const sel = window.getSelection && window.getSelection();
   return !!sel && !sel.isCollapsed && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer);
@@ -880,7 +880,7 @@ function pressStart(e) {
   press.timer = setTimeout(() => {
     press.timer = 0;
     if (selectionIn(el) || msgMenuOpen()) return;
-    press.fired = true; press.at = Date.now();
+    press.fired = true;
     const sel = window.getSelection && window.getSelection();
     if (sel) sel.removeAllRanges();
     msgMenu(el);
@@ -901,8 +901,9 @@ function rightClick(e) {
   // A right-click on selected text keeps the browser's own menu (Copy).
   if (el.classList.contains('selectable') || selectionIn(el) || e.target.closest('a, textarea, input')) return;
   e.preventDefault();
-  // A long press gives a contextmenu too (Android, some iPads): the touch already opened it, or will.
-  if (press.fired || press.timer || Date.now() - press.at < 1000 || msgMenuOpen()) return;
+  // A long press gives a contextmenu too while the finger is down (Android, some iPads): the touch
+  // already opened the menu, or will; a menu that is open is not opened again.
+  if (press.fired || press.timer || msgMenuOpen()) return;
   msgMenu(el);
 }
 // Edit: the message's words go in the box with a bar that says which one is edited.

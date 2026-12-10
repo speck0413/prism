@@ -90,9 +90,15 @@ function check(cond, what) {
     await shot(page, 'long-press-menu');
     await page.keyboard.press('Escape');
     await acts.waitFor({ state: 'hidden' });
+    // A right-click straight after works (a mouse is not a long press).
+    await log.locator('.app-msg.assistant').last().click({ button: 'right' });
+    await acts.waitFor({ timeout: 3000 });
+    check(true, 'a right-click right after a long press still opens the menu');
+    await page.keyboard.press('Escape');
+    await acts.waitFor({ state: 'hidden' });
     // A finger that moves (a scroll) opens nothing.
     await touch(mine.nth(0), 'touchstart'); await touch(mine.nth(0), 'touchmove', 30); await page.waitForTimeout(650); await touch(mine.nth(0), 'touchend');
-    check(await page.evaluate(() => window.menus) === 1, 'a finger that moves more than 10 px opens nothing');
+    check(await page.evaluate(() => window.menus) === 2, 'a finger that moves more than 10 px opens nothing');
 
     // Select text: that message takes the selection back until a tap lands outside it.
     await mine.nth(1).click({ button: 'right' });
