@@ -869,8 +869,18 @@ impl Recorder {
         let piece = line.contains("\"stream_event\"")
             && serde_json::from_str::<serde_json::Value>(line)
                 .is_ok_and(|v| v["type"] == "stream_event");
-        if !piece {
-            self.write_line(line)?;
+        // What the model thought is shown live, never kept: its pieces stay out, and thinking
+        // blocks are cut from any line that carries them (pi repeats them in its updates).
+        let thinking = line.contains("\"thinking\"");
+        let delta = events
+            .iter()
+            .any(|e| matches!(e, Event::ThinkingDelta { .. }));
+        if !piece && !delta {
+            if thinking {
+                self.write_line(&without_thinking(line))?;
+            } else {
+                self.write_line(line)?;
+            }
         }
         match done {
             Some(d) if self.one_shot => {
@@ -1109,6 +1119,29 @@ pub fn iso_from_unix(secs: u64) -> String {
     )
 }
 
+/// `line` without its thinking blocks (Claude's and pi's `{"type": "thinking", ...}` in any list).
+fn without_thinking(line: &str) -> String {
+    fn cut(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Array(items) => {
+                items.retain(|i| {
+                    !matches!(i["type"].as_str(), Some("thinking" | "redacted_thinking"))
+                });
+                items.iter_mut().for_each(cut);
+            }
+            serde_json::Value::Object(m) => m.values_mut().for_each(cut),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(mut v) => {
+            cut(&mut v);
+            v.to_string()
+        }
+        Err(_) => line.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1128,6 +1161,19 @@ mod tests {
         super::kill_group(1);
     }
     use super::*;
+
+    #[test]
+    fn thinking_is_cut_from_what_is_kept() {
+        let claude = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"secret plan","signature":"x"},{"type":"text","text":"hi"}]}}"#;
+        let kept = without_thinking(claude);
+        assert!(
+            !kept.contains("secret plan") && kept.contains("\"hi\""),
+            "{kept}"
+        );
+        let pi = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"ok"}]}}"#;
+        assert!(!without_thinking(pi).contains("hmm"));
+        assert_eq!(without_thinking("not json"), "not json");
+    }
     use std::path::Path;
 
     #[cfg(unix)]

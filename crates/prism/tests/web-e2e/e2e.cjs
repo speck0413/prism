@@ -55,6 +55,11 @@ let page;
   const url = `http://127.0.0.1:${port}/`;
   try {
     const ctx = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    // Copy is checked by what the page hands the clipboard (kept as the last copied text).
+    await ctx.addInitScript(() => {
+      if (navigator.clipboard) navigator.clipboard.writeText = (t) => { window.copiedText = String(t); return Promise.resolve(); };
+    });
+    const clipboard = () => page.evaluate(() => window.copiedText);
     page = await ctx.newPage();
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
     await page.goto(url);
@@ -162,11 +167,17 @@ let page;
     check((await box.inputValue()) === 'two\nlines', 'Shift+Enter adds a line');
     await box.fill('');
 
-    // A tool call shows as one collapsed line; a message typed meanwhile is queued.
+    // A tool call shows as one collapsed line inside the turn's activity group, which is open
+    // while the turn runs; a message typed meanwhile is queued.
     await box.fill('slow');
     await box.press('Enter');
     const tool = log.locator('details.app-tool');
     await tool.waitFor();
+    const group = log.locator('details.app-activity').last();
+    const liveGroup = await group.evaluate((d) => ({ open: d.open, status: d.dataset.status, h: d.querySelector('.app-actbody').getBoundingClientRect().height,
+      max: parseFloat(d.querySelector('.app-actbody').style.maxHeight), log: document.querySelector('#transcript').clientHeight }));
+    check(liveGroup.open && liveGroup.status === 'running', `the activity group is open and running while the turn runs (${JSON.stringify(liveGroup)})`);
+    check(Math.abs(liveGroup.max - Math.max(160, Math.round(liveGroup.log * 0.5))) <= 1, `the running group takes half the conversation's height (${JSON.stringify(liveGroup)})`);
     check(!(await tool.evaluate((d) => d.open)), 'the tool call starts collapsed');
     check((await tool.locator('summary').innerText()).includes('Bash'), 'the tool line names the tool');
     await page.getByRole('button', { name: 'Stop' }).waitFor();
@@ -176,11 +187,18 @@ let page;
     await shot(page, 'chat-working');
     await log.getByText('handled slow and more').waitFor({ timeout: 20000 });
     await page.getByText('Ready', { exact: true }).waitFor();
+    // Done: the group folds to one row that says what was done; the answer stays outside it.
+    const actRow = await group.evaluate((d) => ({ open: d.open, status: d.dataset.status, words: d.querySelector('.app-actwords').textContent,
+      h: d.querySelector('summary').getBoundingClientRect().height, answerInside: !!d.querySelector('.app-msg') }));
+    check(!actRow.open && actRow.status === 'ok' && actRow.words === 'Ran 1 command', `the finished turn is one row (${JSON.stringify(actRow)})`);
+    check(actRow.h >= 44 && actRow.h <= 56, `the row is one easy tap target (${actRow.h}px)`);
+    check(!actRow.answerInside && await log.locator('.app-msg.assistant', { hasText: 'handled slow and more' }).isVisible(), 'the answer stays outside the group');
     await shot(page, 'chat-tool-done');
     // Opened, the card shows the exact command and the whole output in a box that scrolls itself.
+    await group.locator('summary').first().click();
     await tool.locator('summary').click();
     check((await tool.locator('.app-tool-in').innerText()) === 'sleep 1 && seq 1 200', 'the exact command is shown');
-    check(await tool.getByRole('button', { name: 'Copy Bash input' }).isVisible(), 'the command can be copied');
+    check(await tool.getByRole('button', { name: 'Show all' }).count() === 0, 'no Show all: the output scrolls and Copy takes it all');
     const out = tool.locator('.app-tool-out');
     check((await out.innerText()).includes('line 200'), 'the whole output is there');
     const box2 = await out.evaluate((el) => ({ sh: el.scrollHeight, ch: el.clientHeight, vh: innerHeight }));
@@ -188,10 +206,17 @@ let page;
     const scrolled = await out.evaluate((el) => { el.scrollTop = 400; return el.scrollTop; });
     check(scrolled > 0, 'the output box scrolls');
     await shot(page, 'chat-tool-open');
-    await tool.getByRole('button', { name: 'Show all' }).click();
-    check(await out.evaluate((el) => el.scrollHeight <= el.clientHeight + 1), 'Show all lifts the cap');
-    await tool.getByRole('button', { name: 'Show less' }).click();
+    // Copy takes the full text, not the part the box shows: input, output, and both.
+    const full = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`).join('\n');
+    await tool.getByRole('button', { name: 'Copy the Bash input', exact: true }).click();
+    check(await clipboard() === 'sleep 1 && seq 1 200', 'Copy input copies the command');
+    await tool.getByRole('button', { name: 'Copy the Bash output', exact: true }).click();
+    const copied = await clipboard();
+    check(copied.trim() === full, `Copy output copies all 200 lines (${copied.split('\n').length} lines)`);
+    await tool.getByRole('button', { name: 'Copy the Bash input and output' }).click();
+    check((await clipboard()).startsWith('sleep 1 && seq 1 200\n\nline 1\n') && (await clipboard()).includes('line 200'), 'Copy both copies the command and all of the output');
     await tool.locator('summary').click();
+    await group.locator('summary').first().click();
 
     // The server restarts on the same address: the page reconnects and goes on.
     await stop();
@@ -592,6 +617,115 @@ let page;
     await page.getByRole('button', { name: 'Back' }).click();
     await tab('Chat');
     await log.getByText('done edit').waitFor({ timeout: 20000 });
+
+    // Thinking: shown live inside the turn's group, folded when the turn is done.
+    const lines = (l) => l.map((x) => JSON.stringify(x)).join('\n') + '\n';
+    fs.writeFileSync(`${D}/tools.think`, lines([
+      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Let me look ' } } },
+      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'at the readme.' } } },
+      { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Let me look at the readme.', signature: 's' }], usage: {} } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: readme } }], usage: {} } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'r1', is_error: false, content: '# Demo' }] } },
+    ]));
+    fs.writeFileSync(`${D}/pause.think`, '3');
+    const thinkingBefore = await log.locator('details.app-thinking').count();
+    await box.fill('think');
+    await box.press('Enter');
+    const tg = log.locator('details.app-activity').last();
+    await tg.locator('.app-thinktext', { hasText: 'Let me look at the readme.' }).waitFor({ timeout: 20000 });
+    const thinking = tg.locator('details.app-thinking');
+    check(await thinking.evaluate((d) => d.open) && await tg.evaluate((d) => d.open && d.dataset.status === 'running'), 'thinking shows live, open, in the running group');
+    await shot(page, 'chat-thinking-live');
+    await log.getByText('done think').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    check(!(await thinking.evaluate((d) => d.open)) && !(await tg.evaluate((d) => d.open)), 'thinking folds when the turn is done');
+    const tw = await tg.locator('.app-actwords').innerText();
+    check(tw === 'Thought, read 1 file', `the row says it thought and read (${tw})`);
+    await shot(page, 'chat-thinking-done');
+    check(await log.locator('details.app-thinking').count() === thinkingBefore + 1, 'a turn without thinking shows none');
+
+    // Modes: Ask by default, Code and Plan beside the model; /ask, /code and /plan do the same.
+    const modeChip = page.locator('#mode-chip');
+    check((await modeChip.innerText()).trim().startsWith('Ask'), 'a chat is in Ask mode');
+    await modeChip.click();
+    const modeSheet = page.getByRole('dialog', { name: 'Mode' });
+    await modeSheet.waitFor();
+    check(await modeSheet.getByRole('menuitemradio').count() === 3, 'the mode sheet offers Ask, Code and Plan');
+    await shot(page, 'mode-sheet');
+    await modeSheet.getByRole('menuitemradio', { name: /^Code/ }).click();
+    await modeSheet.getByRole('button', { name: 'Done' }).click();
+    await page.waitForFunction(() => document.querySelector('#mode-chip').dataset.mode === 'code');
+    check((await modeChip.innerText()).trim().startsWith('Code'), 'the chip says Code');
+    // A Code turn makes a file: its row offers Undo, Changes shows the file, Undo removes it.
+    const made = path.join(demoDir, 'code.txt');
+    fs.writeFileSync(`${D}/tools.codeedit`, lines([
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: made, content: 'made by code\n' } }], usage: {} } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w1', is_error: false, content: 'written' }] } },
+    ]));
+    fs.writeFileSync(`${D}/run.codeedit`, `printf 'made by code\\n' > '${made}'`);
+    const startCount = () => Number(fs.readFileSync(`${D}/starts`, "utf8"));
+    await box.fill('codeedit');
+    await box.press('Enter');
+    await log.getByText('done codeedit').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    const codeArgv = fs.readFileSync(`${D}/argv.${startCount()}`, 'utf8').split('\0');
+    const toolsArg = codeArgv[codeArgv.indexOf('--tools') + 1];
+    check(toolsArg === 'Read,Edit,Write,Bash' && codeArgv.includes('Bash(*)'), `a Code turn runs with the run role's tools and permissions (${toolsArg})`);
+    check(fs.existsSync(made), 'the Code turn made its file');
+    const cg = log.locator('details.app-activity').last();
+    const undo = cg.getByRole('button', { name: 'Undo this turn' });
+    await undo.waitFor({ timeout: 10000 });
+    check(!(await cg.evaluate((d) => d.open)), 'the Undo sits on the one-line row');
+    await shot(page, 'chat-code-turn');
+    await tab('Files');
+    await page.getByRole('button', { name: 'Changes', exact: true }).click();
+    await page.getByRole('button', { name: 'New: code.txt' }).waitFor({ timeout: 10000 });
+    await tab('Chat');
+    await page.locator('#side-open').click();
+    await sidePanel.waitFor();
+    check(await sidePanel.getByRole('button', { name: 'Changed: code.txt' }).count() === 1, 'the chat panel lists the file the Code turn made');
+    check(await sidePanel.getByRole('button', { name: 'Undo this turn' }).count() === 1, 'the chat panel offers Undo this turn');
+    await shot(page, 'side-undo');
+    await page.keyboard.press('Escape');
+    await sidePanel.waitFor({ state: 'hidden' });
+    await log.locator('details.app-activity').last().getByRole('button', { name: 'Undo this turn' }).click();
+    await page.getByRole('dialog', { name: 'Undo this turn?' }).getByRole('button', { name: 'Undo this turn' }).click();
+    await log.locator('.app-undone').last().waitFor({ timeout: 10000 });
+    check(!fs.existsSync(made), 'Undo removes the file the turn made');
+    await log.getByText(/back as they were before that turn/).waitFor();
+    await shot(page, 'chat-code-undone');
+    // Slash commands switch the mode too, and say so.
+    await box.fill('/plan');
+    await box.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#mode-chip').dataset.mode === 'plan');
+    await log.getByText(/^Plan mode:/).waitFor();
+    check(true, '/plan switches to Plan mode');
+    // In Plan mode a message is the idea: the interview of Plan it with me answers with a
+    // numbered draft and how to answer by line number.
+    const oneshots = () => Number(fs.existsSync(`${D}/oneshot`) ? fs.readFileSync(`${D}/oneshot`, 'utf8') : 0);
+    fs.writeFileSync(`${D}/reply.${oneshots() + 1}`, 'Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)');
+    await box.fill('tags for notes');
+    await box.press('Enter');
+    const draft = log.locator('.app-msg.assistant').last();
+    await draft.getByText('Area 1 of 1: Tags').waitFor({ timeout: 20000 });
+    const draftText = await draft.innerText();
+    check(/A tag is written #word\./.test(draftText) && /Tags list in the sidebar\. +\[assumed\]/.test(draftText), `the draft shows numbered lines (${draftText.slice(0, 160)})`);
+    check(await draft.locator('ol li').count() === 2 && await draft.locator('ol').getAttribute('start') === null, 'the lines are numbered 1 and 2');
+    check(/Answer lines by number/.test(draftText), 'the draft says how to answer by line number');
+    await page.getByText('Ready', { exact: true }).waitFor();
+    await shot(page, 'chat-plan-draft');
+    const plans = fs.readdirSync(path.join(demoDir, '.prism', 'plans')).filter((f) => fs.existsSync(path.join(demoDir, '.prism', 'plans', f, 'plan.json')));
+    check(plans.length >= 1, `the plan is saved where the Plan screen reads it (${plans})`);
+    await box.fill('/ask');
+    await box.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#mode-chip').dataset.mode === 'ask');
+    check(true, '/ask switches back to Ask mode');
+    await page.reload();
+    await log.getByText('done codeedit').waitFor({ timeout: 20000 });
+    check((await page.locator('#mode-chip').innerText()).trim().startsWith('Ask'), 'the mode is kept with the chat');
+    const past = log.locator('details.app-activity');
+    check(await past.count() >= 3 && !(await past.evaluateAll((g) => g.some((d) => d.open))), 'replayed turns show their one-line rows');
+    check(await log.locator('.app-undo').count() === 0, 'an undone turn offers no Undo after a reload');
 
     // Files: the tree, a file with line numbers and colours, an image, a binary, search, ignored.
     await tab('Files');

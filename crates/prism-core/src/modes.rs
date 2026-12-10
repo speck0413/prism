@@ -1,4 +1,9 @@
-//! Chat kinds: a message is an ask (a plain chat turn) or research (`/web`: it may search the web).
+//! Chat kinds: a message is an ask (a plain chat turn), research (`/web`: it may search the web)
+//! or code (a turn of a chat in Code mode: it may edit and run).
+//!
+//! A chat has a [`Mode`] the person picks: Ask (read-only), Code (edit and run, with the run
+//! role's permissions and a git checkpoint per turn) or Plan ("Plan it with me" in the chat). The
+//! mode is kept per chat (`runs/chat-mode.json`).
 //!
 //! An ask or research message runs on a [`Profile`]: the tools, MCP servers, subagents and system
 //! prompt sections of that call. A live session keeps its profile until a message needs another;
@@ -22,6 +27,8 @@ pub enum Kind {
     Ask,
     /// Needs current facts from the web.
     Research,
+    /// A turn of a chat in Code mode: edits and runs, as the run role does.
+    Code,
 }
 
 impl Kind {
@@ -30,6 +37,7 @@ impl Kind {
         match word.trim().to_ascii_lowercase().as_str() {
             "ask" => Some(Kind::Ask),
             "research" => Some(Kind::Research),
+            "code" => Some(Kind::Code),
             _ => None,
         }
     }
@@ -38,7 +46,213 @@ impl Kind {
         match self {
             Kind::Ask => "ask",
             Kind::Research => "research",
+            Kind::Code => "code",
         }
+    }
+}
+
+/// What a chat does with the messages typed into it, picked beside the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Answers; read-only tools (`[modes] ask_tools`).
+    #[default]
+    Ask,
+    /// Edits and runs with the run role's tools, permissions, sandbox and deny list.
+    Code,
+    /// "Plan it with me" in the chat: the interview, numbered drafts, then the spec and cards.
+    Plan,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Ask, Mode::Code, Mode::Plan];
+
+    /// `ask`, `code` or `plan` in any case.
+    pub fn parse(word: &str) -> Option<Mode> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "ask" => Some(Mode::Ask),
+            "code" => Some(Mode::Code),
+            "plan" => Some(Mode::Plan),
+            _ => None,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Ask => "ask",
+            Mode::Code => "code",
+            Mode::Plan => "plan",
+        }
+    }
+
+    /// The kind of a plain message in this mode (Plan never reaches a live session).
+    pub fn kind(self) -> Kind {
+        match self {
+            Mode::Code => Kind::Code,
+            _ => Kind::Ask,
+        }
+    }
+}
+
+/// `/ask`, `/code` or `/plan` typed alone (an argument after `/plan` says what kind of plan:
+/// `new`, `feature` or `bug`): the mode, and the argument.
+pub fn mode_command(line: &str) -> Option<(Mode, &str)> {
+    let rest = line.trim().strip_prefix('/')?;
+    let (word, arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let mode = match word {
+        "ask" => Mode::Ask,
+        "code" => Mode::Code,
+        "plan" => Mode::Plan,
+        _ => return None,
+    };
+    Some((mode, arg.trim()))
+}
+
+/// `/undo` typed alone, or `/undo N`: the turn to undo (`None`: the last one that can be).
+pub fn undo_command(line: &str) -> Option<Option<&str>> {
+    let rest = line.trim().strip_prefix("/undo")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let arg = rest.trim();
+    Some((!arg.is_empty()).then_some(arg))
+}
+
+/// Undo a Code turn of the chat `key`: `turn`, or the last one that can be undone. The text
+/// that says what happened, and the turn and its files when it was undone.
+pub fn undo_turn(
+    ws: &Workspace,
+    key: &str,
+    turn: Option<&str>,
+) -> (String, Option<(String, Vec<String>)>) {
+    let msg = |k: &str, vars: &[(&str, &str)]| crate::templates::message(Some(ws), k, vars);
+    let id = match turn {
+        Some(t) => Some(t.to_string()),
+        None => crate::checkpoint::last_undoable(&ws.root, key),
+    };
+    let Some(id) = id else {
+        return (msg("undo_none", &[]), None);
+    };
+    match crate::checkpoint::undo(&ws.root, key, &id) {
+        Ok(files) => {
+            let n = files.len().to_string();
+            (msg("undo_done", &[("n", &n)]), Some((id, files)))
+        }
+        Err(e) => (msg("undo_failed", &[("why", &format!("{e:#}"))]), None),
+    }
+}
+
+/// A chat's mode, kept between runs, and the plan its Plan mode is working on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMode {
+    #[serde(default)]
+    pub mode: Mode,
+    /// The plan (id) the chat's Plan mode is on; `None`: the next message starts one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The kind of plan the next one starts as (`new`, `feature`, `bug`); empty: Prism picks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_kind: String,
+    /// Checkpoints taken so far (the next Code turn's is one more).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn mode_path(ws: &Workspace) -> std::path::PathBuf {
+    ws.dir().join("runs").join("chat-mode.json")
+}
+
+fn read_modes(ws: &Workspace) -> BTreeMap<String, ChatMode> {
+    std::fs::read_to_string(mode_path(ws))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// The chat's mode (Ask when nothing was kept). `chat` is the chat's id.
+pub fn chat_mode(ws: &Workspace, chat: &str) -> ChatMode {
+    read_modes(ws).remove(chat).unwrap_or_default()
+}
+
+/// The chat's mode when one was kept (`None`: the chat never chose one).
+pub fn kept_mode(ws: &Workspace, chat: &str) -> Option<ChatMode> {
+    read_modes(ws).remove(chat)
+}
+
+/// Keep `mode` for the chat.
+pub fn set_chat_mode(ws: &Workspace, chat: &str, mode: &ChatMode) {
+    if chat.is_empty() {
+        return;
+    }
+    let mut all = read_modes(ws);
+    all.insert(chat.to_string(), mode.clone());
+    let path = mode_path(ws);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&all) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Switch the chat `key` to the mode `word` (`ask`, `code`, `plan`; a word after `plan` says
+/// what kind of plan the next one is: `new`, `feature` or `bug`) and keep it. Returns the key
+/// of the message that says so and whether the mode changed, or the key of the message that
+/// says the word was wrong.
+pub fn switch(
+    ws: &Workspace,
+    key: &str,
+    mode: &mut ChatMode,
+    word: &str,
+) -> std::result::Result<(&'static str, bool), &'static str> {
+    let word = word.trim();
+    let (w, arg) = word.split_once(char::is_whitespace).unwrap_or((word, ""));
+    let next = Mode::parse(w).ok_or("mode_unknown")?;
+    let kind = crate::plan::Mode::parse(arg.trim());
+    if next == Mode::Plan && !arg.trim().is_empty() && kind.is_none() {
+        return Err("mode_plan_kind");
+    }
+    let changed = mode.mode != next;
+    mode.mode = next;
+    if let Some(k) = kind {
+        mode.plan_kind = match k {
+            crate::plan::Mode::New => "new",
+            crate::plan::Mode::Feature => "feature",
+            crate::plan::Mode::Bug => "bug",
+        }
+        .to_string();
+        // Asking for a kind of plan starts a new one with the next message.
+        mode.plan = None;
+    }
+    set_chat_mode(ws, key, mode);
+    let note = match next {
+        Mode::Ask => "mode_now_ask",
+        Mode::Code => "mode_now_code",
+        Mode::Plan => "mode_now_plan",
+    };
+    Ok((note, changed))
+}
+
+impl ChatMode {
+    /// The kind of plan the chat's next Plan-mode message starts (or Prism's pick).
+    pub fn plan_kind(&self, ws: &Workspace) -> crate::plan::Mode {
+        crate::plan::Mode::parse(&self.plan_kind).unwrap_or_else(|| crate::plan::chat_kind(ws))
+    }
+
+    /// After a Plan-mode message: the chat stays on the plan until it is done. Kept for `key`.
+    pub fn planned(&mut self, ws: &Workspace, key: &str, reply: &crate::plan::ChatReply) {
+        self.plan = (!reply.done).then(|| reply.id.clone());
+        if reply.done {
+            self.plan_kind.clear();
+        }
+        set_chat_mode(ws, key, self);
     }
 }
 
@@ -155,10 +369,25 @@ impl Setup {
     ) -> Result<(Profile, SessionRequest)> {
         let m = &self.config.modes;
         let research = kind == Kind::Research;
-        let tools: Vec<String> = if research {
-            m.research_tools.clone()
+        // Code is the run role's: its tools, and its allow rules (the deny list, the sandbox and
+        // the permission mode are every call's, from `spec`).
+        let run_role = if kind == Kind::Code {
+            Some(
+                crate::agents::list(ws)?
+                    .into_iter()
+                    .find(|a| a.name == "run")
+                    .ok_or_else(|| anyhow::anyhow!("no run agent: run `prism init`"))?,
+            )
         } else {
-            m.ask_tools.clone()
+            None
+        };
+        let tools: Vec<String> = match (&run_role, research) {
+            (Some(a), _) if a.tools.as_ref().is_some_and(|t| !t.is_empty()) => {
+                a.tools.clone().unwrap_or_default()
+            }
+            (Some(_), _) => self.config.effective_tools(false),
+            (None, true) => m.research_tools.clone(),
+            (None, false) => m.ask_tools.clone(),
         };
         let mut mcp: Vec<String> = enabled.to_vec();
         if research {
@@ -183,6 +412,9 @@ impl Setup {
             },
         );
         req.spec.agents.clear();
+        if let Some(a) = &run_role {
+            req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
+        }
         req.spec.effort = self.config.chat.effort.clone();
         let mut prompt = crate::prompt::render_lean(ws, &tools)?;
         if research {

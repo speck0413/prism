@@ -62,8 +62,11 @@ while IFS= read -r line; do
       reply="handled slow"
     fi
   elif [ -f "$D/tools.$text" ]; then
-    # Stream lines of the test's own (tool calls and their results), then answer.
+    # Stream lines of the test's own (tool calls and their results), then answer; run.N changes
+    # the project as the tool calls would, pause.N waits that many seconds before the answer.
     cat "$D/tools.$text"
+    [ -f "$D/run.$text" ] && sh "$D/run.$text"
+    [ -f "$D/pause.$text" ] && sleep "$(cat "$D/pause.$text")"
     reply="done $text"
   elif [ -f "$D/say.$text" ]; then
     # A reply of the test's own (already escaped for JSON), e.g. markdown.

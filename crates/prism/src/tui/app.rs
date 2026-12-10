@@ -209,6 +209,8 @@ pub enum Msg {
     RunAnswered(Result<prism_core::run::Outcome, String>),
     /// Auto's router answered for the held message of this number.
     Routed(u64, Option<prism_core::autoroute::Decision>),
+    /// The planner answered a Plan-mode message.
+    Planned(Result<prism_core::plan::ChatReply, String>),
 }
 
 pub(super) struct Flash {
@@ -447,6 +449,7 @@ impl App {
             Msg::RunAnswered(r) => self.on_run_answered(r),
             Msg::RunLine(l) => self.on_run_line(l),
             Msg::Routed(gen, d) => self.chat_routed(gen, d),
+            Msg::Planned(r) => self.chat_planned(r),
         }
     }
 

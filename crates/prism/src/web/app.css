@@ -113,7 +113,6 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-tool pre { margin: 0; padding: var(--ui-space-2); border: 1px solid var(--ui-border-hairline); border-radius: 4px; font: var(--ui-type-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Long output scrolls inside the card, and a swipe there never scrolls the page. */
 .app-tool-out { max-height: 50vh; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-.app-tool-out.all { max-height: none; }
 .app-tool[data-status=error] .app-tool-out { color: var(--ui-cur-status-fg); border-color: currentColor; }
 .app-note { align-self: stretch; max-width: var(--ui-reading-w); padding: var(--ui-space-2) var(--ui-space-3); border-radius: var(--ui-radius-card); font: var(--ui-type-dense); background: var(--ui-surface-sunken); color: var(--ui-text-secondary); }
 .app-note.error { background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); border: 1px solid var(--ui-status-error-border); }
@@ -661,3 +660,42 @@ dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
 #add-project .app-folders { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 #add-project .app-folders > * { flex: none; }
 #add-project .app-folderlist { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+/* The activity of a turn: thinking and tool calls in one group. Running: open, half the
+   conversation high, scrolling as it fills. Done: one row that says what was done (a big tap
+   target), with Undo for a Code turn. */
+.app-activity { align-self: stretch; max-width: var(--ui-reading-w); border: 1px solid var(--ui-border-hairline); border-left: 3px solid var(--ui-cur-status-solid); border-radius: var(--app-r-card, var(--ui-radius-card)); background: var(--ui-surface-paper); }
+.app-actsum { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; padding: 0 var(--ui-space-2); list-style: none; cursor: pointer; color: var(--ui-text-secondary); font: var(--ui-type-dense); }
+.app-actsum::-webkit-details-marker { display: none; }
+.app-actsum::after { content: '›'; flex: none; font-size: 20px; line-height: 1; transition: transform 0.15s; }
+.app-activity[open] > .app-actsum::after { transform: rotate(90deg); }
+.app-actstate { flex: none; display: inline-grid; color: var(--ui-cur-status-fg); }
+.app-actwords { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-primary); }
+.app-activity[data-status='running'] .app-actwords { color: var(--ui-cur-status-fg); }
+.app-actundo { flex: none; display: inline-flex; }
+.app-actundo:empty { display: none; }
+.app-undo { min-height: 36px !important; gap: var(--ui-space-1); color: var(--ui-text-primary); }
+.app-undo svg, .app-copy svg { width: 16px; height: 16px; }
+.app-undone { font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-actbody { display: flex; flex-direction: column; gap: var(--ui-space-1); padding: var(--ui-space-1) var(--ui-space-2) var(--ui-space-2); border-top: 1px solid var(--ui-border-hairline); overflow-y: auto; overscroll-behavior: none; -webkit-overflow-scrolling: touch; }
+.app-actbody > .app-tool { max-width: none; }
+.app-actbody > .app-step { color: var(--ui-text-secondary); }
+.app-actbody > .app-step .app-foot { display: none; }
+.app-thinking { border-radius: var(--app-r-card, var(--ui-radius-card)); }
+.app-thinking > summary { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 36px; padding: 0 var(--ui-space-1); list-style: none; cursor: pointer; color: var(--ui-text-secondary); font: var(--ui-type-dense); }
+.app-thinking > summary::-webkit-details-marker { display: none; }
+.app-thinking > summary::after { content: '›'; font-size: 18px; line-height: 1; transition: transform 0.15s; }
+.app-thinking[open] > summary::after { transform: rotate(90deg); }
+.app-thinking .app-icon-wrap svg { width: 16px; height: 16px; }
+.app-thinktext { padding: 0 var(--ui-space-2) var(--ui-space-2) 28px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ui-text-secondary); font: var(--ui-type-dense); font-style: italic; }
+.app-toolrow { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 32px; padding: 0 var(--ui-space-1); color: var(--ui-text-secondary); }
+.app-toolrow .name { flex: none; font-weight: 500; }
+.app-toolrow .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ui-type-dense); }
+.app-toolrow .app-icon-wrap svg { width: 16px; height: 16px; color: var(--ui-cur-status-fg); }
+.app-copy { min-height: 32px !important; gap: 4px; padding: 0 var(--ui-space-1) !important; font: var(--ui-type-caption); }
+.app-tool-out { max-height: 40vh; }
+.app-tool-in { max-height: 30vh; overflow: auto; overscroll-behavior: none; }
+/* The mode chip beside the model chip; Code and Plan say so with an edge in the accent colour. */
+.app-composer .app-modechip[data-mode='code'], .app-composer .app-modechip[data-mode='plan'] { box-shadow: inset 0 0 0 1px var(--ui-accent-fg); color: var(--ui-accent-fg); }
+.app-sidesub { margin: var(--ui-space-2) 0 var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-undorow { display: flex; align-items: center; gap: var(--ui-space-2); min-height: 44px; }
+.app-undorow .app-sidename { flex: 1; min-width: 0; display: grid; }

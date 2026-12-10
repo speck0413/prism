@@ -77,6 +77,9 @@ pub struct TurnMeta {
     /// (tool name, one line about the call).
     #[serde(default)]
     pub tools: Vec<(String, String)>,
+    /// The checkpoint taken before a Code turn that changed files (see `checkpoint.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
 }
 
 impl TurnMeta {

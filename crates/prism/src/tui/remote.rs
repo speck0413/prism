@@ -354,6 +354,20 @@ impl App {
                     self.chat_error(format!("no MCP server {server} on the host"));
                 }
             }
+            // The host's chat keeps the mode, the checkpoints and the plan: the line goes there.
+            "ask" | "code" | "plan" | "undo" => {
+                let line = format!("/{name} {args}").trim().to_string();
+                let opts = self.send_opts(false, None);
+                match &self.chat.live {
+                    Some(c) => {
+                        let _ = c.send_routed(&line, opts);
+                    }
+                    None => {
+                        self.chat.held.push((line, opts));
+                        self.start_remote_chat();
+                    }
+                }
+            }
             "remember" => {
                 self.writing_memory();
                 match self.api.settings_add("memory", args) {

@@ -1,0 +1,516 @@
+//! Checkpoints of a chat's Code turns, so a turn can be undone.
+//!
+//! Before a Code turn, the project's working tree (tracked and untracked files, what `.gitignore`
+//! leaves out stays out) is written as a commit under `refs/prism/checkpoints/<chat>/<n>`; when
+//! the turn ends, again under `<n>-done`. The commits are made with a private index file: the
+//! person's branch, index and stash are never touched. Undo puts back the files that differ
+//! between the two (as they were before the turn) and removes the files the turn created; it
+//! deletes `<n>-done`, so a turn is undone once.
+//!
+//! The gate files under `.prism/` are not in git (Prism keeps that folder out of it): a Code turn
+//! keeps their bytes in memory instead ([`GateCopy`]), so a change to them can be put back.
+
+use crate::workspace::Workspace;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Where a chat's checkpoints live.
+pub const REF_ROOT: &str = "refs/prism/checkpoints";
+
+fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+    let mut c = Command::new("git");
+    c.current_dir(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .env("GIT_AUTHOR_NAME", "Prism")
+        .env("GIT_AUTHOR_EMAIL", "prism@localhost")
+        .env("GIT_COMMITTER_NAME", "Prism")
+        .env("GIT_COMMITTER_EMAIL", "prism@localhost");
+    if let Some(i) = index {
+        c.env("GIT_INDEX_FILE", i);
+    }
+    let out = c.output().context("cannot run git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether the project is a git work tree (checkpoints need one).
+pub fn available(root: &Path) -> bool {
+    git(root, &["rev-parse", "--is-inside-work-tree"], None).is_ok_and(|o| o.trim() == "true")
+}
+
+/// The chat's part of a ref name: letters, digits, `.`, `_` and `-` only.
+fn chat_part(chat: &str) -> String {
+    let s: String = chat
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "chat".into()
+    } else {
+        s
+    }
+}
+
+fn ref_name(chat: &str, id: &str, done: bool) -> String {
+    format!(
+        "{REF_ROOT}/{}/{id}{}",
+        chat_part(chat),
+        if done { "-done" } else { "" }
+    )
+}
+
+/// A checkpoint's id is its turn number.
+fn check_id(id: &str) -> Result<()> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        bail!("no such checkpoint");
+    }
+    Ok(())
+}
+
+/// The working tree as a commit (not on any branch), made with a private copy of the index.
+fn snapshot(root: &Path) -> Result<String> {
+    let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
+    let dir = PathBuf::from(dir.trim());
+    let index = dir.join(format!("prism-checkpoint-index-{}", std::process::id()));
+    let real = git(root, &["rev-parse", "--git-path", "index"], None)
+        .map(|p| {
+            let p = PathBuf::from(p.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        })
+        .unwrap_or_else(|_| dir.join("index"));
+    // A copy of the real index keeps the file stats, so only changed files are read again.
+    if real.is_file() {
+        std::fs::copy(&real, &index).context("cannot copy the git index")?;
+    } else {
+        let _ = std::fs::remove_file(&index);
+    }
+    let made = (|| {
+        // Prism's own folder is never part of a checkpoint (its runs and logs change all the
+        // time; the gate files have their own copy).
+        git(root, &["add", "-A", "--", "."], Some(&index))?;
+        let _ = git(
+            root,
+            &[
+                "rm",
+                "-r",
+                "-q",
+                "--cached",
+                "--ignore-unmatch",
+                "--",
+                ".prism",
+            ],
+            Some(&index),
+        );
+        let tree = git(root, &["write-tree"], Some(&index))?;
+        let tree = tree.trim().to_string();
+        let head = git(root, &["rev-parse", "-q", "--verify", "HEAD"], None)
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        let mut args = vec!["commit-tree", tree.as_str(), "-m", "Prism checkpoint"];
+        if let Some(h) = &head {
+            args.extend(["-p", h.as_str()]);
+        }
+        let commit = git(root, &args, None)?;
+        Ok::<String, anyhow::Error>(commit.trim().to_string())
+    })();
+    let _ = std::fs::remove_file(&index);
+    made
+}
+
+/// Take the checkpoint before turn `n` of `chat`; its id.
+pub fn begin(root: &Path, chat: &str, n: u64) -> Result<String> {
+    let id = n.to_string();
+    let commit = snapshot(root)?;
+    git(
+        root,
+        &["update-ref", &ref_name(chat, &id, false), &commit],
+        None,
+    )?;
+    // A checkpoint of the same number from before (a chat started again) is not this one's end.
+    let _ = git(
+        root,
+        &["update-ref", "-d", &ref_name(chat, &id, true)],
+        None,
+    );
+    Ok(id)
+}
+
+/// The files that differ between two commits (with `/` separators).
+fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<(char, String)>> {
+    let out = git(
+        root,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            a,
+            b,
+        ],
+        None,
+    )?;
+    let mut parts = out.split('\0').filter(|s| !s.is_empty());
+    let mut files = Vec::new();
+    while let (Some(st), Some(path)) = (parts.next(), parts.next()) {
+        files.push((st.chars().next().unwrap_or('M'), path.to_string()));
+    }
+    Ok(files)
+}
+
+fn resolve(root: &Path, r: &str) -> Option<String> {
+    git(root, &["rev-parse", "-q", "--verify", r], None)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// After turn `id`: record the tree it left, and the files it changed. No change: nothing to
+/// undo (no end is kept).
+pub fn finish(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+    check_id(id)?;
+    let before =
+        resolve(root, &ref_name(chat, id, false)).ok_or_else(|| anyhow!("no such checkpoint"))?;
+    let after = snapshot(root)?;
+    let files: Vec<String> = changed_between(root, &before, &after)?
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    if !files.is_empty() {
+        git(
+            root,
+            &["update-ref", &ref_name(chat, id, true), &after],
+            None,
+        )?;
+    }
+    Ok(files)
+}
+
+/// Whether turn `id` of the chat can still be undone.
+pub fn can_undo(root: &Path, chat: &str, id: &str) -> bool {
+    check_id(id).is_ok() && resolve(root, &ref_name(chat, id, true)).is_some()
+}
+
+/// The last turn of the chat that can still be undone.
+pub fn last_undoable(root: &Path, chat: &str) -> Option<String> {
+    let prefix = format!("{REF_ROOT}/{}/", chat_part(chat));
+    let refs = git(
+        root,
+        &["for-each-ref", "--format=%(refname)", &prefix],
+        None,
+    )
+    .ok()?;
+    refs.lines()
+        .filter_map(|r| r.strip_prefix(&prefix)?.strip_suffix("-done"))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .max()
+        .map(|n| n.to_string())
+}
+
+/// Undo turn `id`: the files it changed are put back as they were before it, the files it made
+/// are removed. Returns those files.
+pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+    check_id(id)?;
+    let before =
+        resolve(root, &ref_name(chat, id, false)).ok_or_else(|| anyhow!("no such checkpoint"))?;
+    let after = resolve(root, &ref_name(chat, id, true))
+        .ok_or_else(|| anyhow!("this turn was undone already, or changed nothing"))?;
+    let files = changed_between(root, &before, &after)?;
+    let mut restore: Vec<String> = Vec::new();
+    for (st, path) in &files {
+        if *st == 'A' {
+            // Made by the turn: removed (and the folders it left empty).
+            let full = root.join(path);
+            let _ = std::fs::remove_file(&full);
+            let mut dir = full.parent().map(Path::to_path_buf);
+            while let Some(d) = dir {
+                if d == root || std::fs::remove_dir(&d).is_err() {
+                    break;
+                }
+                dir = d.parent().map(Path::to_path_buf);
+            }
+        } else {
+            restore.push(format!(":(literal){path}"));
+        }
+    }
+    if !restore.is_empty() {
+        let mut args = vec!["restore", "--source", before.as_str(), "--worktree", "--"];
+        args.extend(restore.iter().map(String::as_str));
+        git(root, &args, None)?;
+    }
+    git(root, &["update-ref", "-d", &ref_name(chat, id, true)], None)?;
+    Ok(files.into_iter().map(|(_, p)| p).collect())
+}
+
+/// A Code turn while it runs: its checkpoint (none outside git) and the gate files before it.
+pub struct CodeTurn {
+    pub checkpoint: Option<String>,
+    pub gates: GateCopy,
+}
+
+/// What a Code turn did.
+pub struct TurnEnd {
+    /// The checkpoint and the files the turn changed.
+    pub checkpoint: Option<(String, Vec<String>)>,
+    /// The gate files the turn changed (`.prism/...`), and the copy that puts them back.
+    pub gates_changed: Vec<String>,
+    pub gates: GateCopy,
+}
+
+impl TurnEnd {
+    /// The checkpoint, when the turn changed files (so it can be undone).
+    pub fn undoable(&self) -> Option<String> {
+        self.checkpoint
+            .as_ref()
+            .filter(|(_, files)| !files.is_empty())
+            .map(|(id, _)| id.clone())
+    }
+}
+
+impl CodeTurn {
+    /// Before a Code turn of the chat `key`: a checkpoint (counted in `mode.turns`, which is
+    /// kept) and a copy of the gate files. The text, when there is one, says why there is no
+    /// checkpoint.
+    pub fn begin(
+        ws: &Workspace,
+        key: &str,
+        mode: &mut crate::modes::ChatMode,
+    ) -> (CodeTurn, Option<String>) {
+        let mut note = None;
+        let checkpoint = if available(&ws.root) {
+            let n = mode.turns + 1;
+            match begin(&ws.root, key, n) {
+                Ok(id) => {
+                    mode.turns = n;
+                    crate::modes::set_chat_mode(ws, key, mode);
+                    Some(id)
+                }
+                Err(e) => {
+                    note = Some(crate::templates::message(
+                        Some(ws),
+                        "checkpoint_failed",
+                        &[("why", &format!("{e:#}"))],
+                    ));
+                    None
+                }
+            }
+        } else {
+            note = Some(crate::templates::message(
+                Some(ws),
+                "checkpoint_no_git",
+                &[],
+            ));
+            None
+        };
+        let turn = CodeTurn {
+            checkpoint,
+            gates: GateCopy::take(ws),
+        };
+        (turn, note)
+    }
+
+    /// After the turn: the files it changed and the gate files it changed.
+    pub fn end(self, ws: &Workspace, key: &str) -> TurnEnd {
+        let checkpoint = self.checkpoint.map(|id| {
+            let files = finish(&ws.root, key, &id).unwrap_or_default();
+            (id, files)
+        });
+        TurnEnd {
+            checkpoint,
+            gates_changed: self.gates.changed(ws),
+            gates: self.gates,
+        }
+    }
+}
+
+/// The bytes of the gate files (`.prism/prism.toml`, `mcp.json`, agents, prompts, extensions)
+/// before a Code turn, so a change the turn made to them can be put back.
+#[derive(Debug, Clone, Default)]
+pub struct GateCopy {
+    files: BTreeMap<String, Vec<u8>>,
+    hashes: crate::trust::Gates,
+}
+
+impl GateCopy {
+    pub fn take(ws: &Workspace) -> Self {
+        Self {
+            files: crate::trust::gate_bytes(ws),
+            hashes: crate::trust::Gates::take(ws),
+        }
+    }
+
+    /// The gate files that changed since, as `.prism/<name>`.
+    pub fn changed(&self, ws: &Workspace) -> Vec<String> {
+        self.hashes
+            .changed(ws)
+            .into_iter()
+            .map(|f| format!(".prism/{f}"))
+            .collect()
+    }
+
+    /// Put every gate file back as it was: changed ones rewritten, new ones removed.
+    pub fn restore(&self, ws: &Workspace) -> Result<()> {
+        let now = crate::trust::gate_bytes(ws);
+        for name in now.keys().filter(|k| !self.files.contains_key(*k)) {
+            std::fs::remove_file(ws.dir().join(name))?;
+        }
+        for (name, bytes) in &self.files {
+            if now.get(name) != Some(bytes) {
+                let path = ws.dir().join(name);
+                if let Some(d) = path.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+                std::fs::write(path, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(root: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn a_turn_is_undone_and_the_persons_index_and_branch_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q", "."]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        // Prism keeps its folder out of git, as `prism init` does.
+        std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+        std::fs::create_dir_all(root.join(".prism/runs")).unwrap();
+        std::fs::write(root.join(".prism/runs/log"), "1").unwrap();
+        sh(root, &["add", "-A"]);
+        sh(root, &["commit", "-qm", "init"]);
+        // The person's own work before the turn: an unstaged edit and a staged new file.
+        std::fs::write(root.join("a.txt"), "one\nmine\n").unwrap();
+        std::fs::write(root.join("staged.txt"), "s\n").unwrap();
+        sh(root, &["add", "staged.txt"]);
+        let status = |r: &Path| {
+            String::from_utf8(
+                Command::new("git")
+                    .current_dir(r)
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+        };
+        let before_status = status(root);
+        let head = git(root, &["rev-parse", "HEAD"], None).unwrap();
+        assert!(available(root));
+        let id = begin(root, "chat 1", 1).unwrap();
+        assert_eq!(status(root), before_status, "the index is not touched");
+        // The turn: edits a file, makes one in a new folder, deletes one, writes an ignored one.
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        std::fs::create_dir_all(root.join("new/deep")).unwrap();
+        std::fs::write(root.join("new/deep/b.txt"), "b\n").unwrap();
+        std::fs::remove_file(root.join("staged.txt")).unwrap();
+        std::fs::create_dir_all(root.join("ignored")).unwrap();
+        std::fs::write(root.join("ignored/x"), "x").unwrap();
+        std::fs::write(root.join(".prism/runs/log"), "2").unwrap();
+        let mut files = finish(root, "chat 1", &id).unwrap();
+        files.sort();
+        assert_eq!(files, ["a.txt", "new/deep/b.txt", "staged.txt"]);
+        assert!(can_undo(root, "chat 1", &id));
+        assert_eq!(last_undoable(root, "chat 1").as_deref(), Some(id.as_str()));
+        let undone = undo(root, "chat 1", &id).unwrap();
+        assert_eq!(undone.len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\nmine\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("staged.txt")).unwrap(),
+            "s\n"
+        );
+        assert!(!root.join("new").exists(), "the folders it made are gone");
+        assert!(
+            root.join("ignored/x").exists(),
+            "ignored files are not Prism's"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".prism/runs/log")).unwrap(),
+            "2",
+            "Prism's own folder is never put back"
+        );
+        assert_eq!(status(root), before_status);
+        assert_eq!(git(root, &["rev-parse", "HEAD"], None).unwrap(), head);
+        assert!(!can_undo(root, "chat 1", &id), "a turn is undone once");
+        assert!(undo(root, "chat 1", &id).is_err());
+        assert_eq!(last_undoable(root, "chat 1"), None);
+        // A turn that changed nothing has nothing to undo.
+        let id = begin(root, "chat 1", 2).unwrap();
+        assert!(finish(root, "chat 1", &id).unwrap().is_empty());
+        assert!(!can_undo(root, "chat 1", &id));
+        assert!(undo(root, "chat 1", "../x").is_err());
+    }
+
+    #[test]
+    fn a_folder_without_git_has_no_checkpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!available(tmp.path()));
+        assert!(begin(tmp.path(), "c", 1).is_err());
+    }
+
+    #[test]
+    fn gate_files_are_put_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir().join("agents")).unwrap();
+        std::fs::write(ws.dir().join("prism.toml"), "a = 1\n").unwrap();
+        std::fs::write(ws.dir().join("agents/run.md"), "run\n").unwrap();
+        let copy = GateCopy::take(&ws);
+        assert!(copy.changed(&ws).is_empty());
+        std::fs::write(ws.dir().join("prism.toml"), "a = 2\n").unwrap();
+        std::fs::write(ws.dir().join("agents/new.md"), "new\n").unwrap();
+        assert_eq!(
+            copy.changed(&ws),
+            [".prism/agents/new.md", ".prism/prism.toml"]
+        );
+        copy.restore(&ws).unwrap();
+        assert!(copy.changed(&ws).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws.dir().join("prism.toml")).unwrap(),
+            "a = 1\n"
+        );
+    }
+}

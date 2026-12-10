@@ -13,6 +13,7 @@ pub mod build;
 pub mod canary;
 pub mod catalogue;
 pub mod check;
+pub mod checkpoint;
 pub mod checkup;
 pub mod claude;
 pub mod client;

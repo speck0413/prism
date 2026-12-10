@@ -48,6 +48,8 @@ const ICONS = {
   back: '<path d="M15 5l-7 7 7 7"/>',
   more: '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
   clip: '<path d="M8 12l6-6a3 3 0 014 4l-8 8a5 5 0 01-7-7l7-7"/>',
+  think: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
+  undo: '<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/>',
 };
 const icon = (name, cls = 'app-icon') =>
   h('span', { class: 'app-icon-wrap', 'aria-hidden': 'true', html: `<svg class="${cls}" viewBox="0 0 24 24">${ICONS[name]}</svg>` });
@@ -370,7 +372,7 @@ const EDGE = 24;
 // mirrors the menu panel on the right: the panel button in the top bar, or a swipe in from the
 // right edge; a tap outside, Escape or a swipe back closes it.
 const side = { open: new Set(JSON.parse(localStorage.getItem('prism.side') || '["context","changed","shared"]')), info: null, git: null, ask: 0, timer: 0 };
-const SIDE_EVENTS = new Set(['user', 'tool_use', 'done', 'topics', 'usage', 'init']);
+const SIDE_EVENTS = new Set(['user', 'tool_use', 'done', 'topics', 'usage', 'init', 'checkpoint', 'undone', 'mode']);
 const sideAvailable = () => app.tab === 'chat' && !!app.project;
 // A path as the project knows it (project-relative), or null for one outside the project.
 function relPath(p) {
@@ -434,6 +436,14 @@ function sideFileRow(rel, label, kind, extra) {
     extra && extra.counts ? h('span', { class: 'app-counts ui-num' }, h('span', { class: 'add' }, `+${extra.counts[0]}`), h('span', { class: 'del' }, `−${extra.counts[1]}`)) : null,
     extra && extra.note ? h('span', { class: 'app-sidenote' }, extra.note) : null);
 }
+// Code turns of this chat that can be undone, newest first.
+function undoRows() {
+  const live = [...chat.checkpoints.values()].filter((c) => !c.undone).reverse();
+  if (!live.length) return [];
+  return [h('div', { class: 'app-sidesub' }, 'Code turns'), ...live.map((c) => h('div', { class: 'app-undorow' },
+    h('span', { class: 'app-sidename' }, `Turn ${c.id}`, c.files.length ? h('span', { class: 'app-sidedir' }, c.files.join(', ')) : null),
+    undoBtn(c, 'Undo this turn')))];
+}
 function renderSide() {
   const el = $('#side');
   const group = (id, title, count, body) => {
@@ -480,7 +490,9 @@ function renderSide() {
       h('button', { class: 'ui-btn ui-btn-quiet app-round', type: 'button', 'aria-label': 'Close the chat panel', onclick: () => sideShow(false) }, '×')),
     h('div', { class: 'app-sidescroll' },
       group('context', 'Context', null, context),
-      group('changed', 'Files changed in this chat', changed.length, changedRows.length ? changedRows : empty("Claude hasn't changed any files in this chat yet.")),
+      group('changed', 'Files changed in this chat', changed.length, [
+        ...(changedRows.length ? changedRows : [empty("Claude hasn't changed any files in this chat yet.")]),
+        ...undoRows()]),
       group('shared', 'Files shared', shared.length, sharedRows.length ? sharedRows : empty('No files shared in this chat yet. Use + in the message box to attach one.'))));
 }
 
@@ -783,6 +795,12 @@ const chat = {
   want: 'new', topics: null,
   // Files this chat's tool calls changed and files sent with its messages, as they stream in.
   changed: new Set(), shared: new Set(),
+  // The chat's mode (ask, code, plan) as the session says it; a pick made before the session
+  // started waits in modeWant.
+  mode: 'ask', modeWant: null,
+  // The running turn's activity group, the answers it said so far, the last finished group, and
+  // the Code turns' checkpoints (id -> { files, undone, group }).
+  turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
 };
 const models = { path: null, choices: null, byPath: new Map() };
 // A model id of a record as people read it ("Haiku 5.5"), from the picker of that project.
@@ -858,7 +876,7 @@ function updateSend() {
     b.setAttribute('aria-label', stop ? 'Stop' : 'Send (Enter)');
   }
   b.disabled = !stop && !has;
-  box.placeholder = chat.busy ? 'Queue a message' : 'Message';
+  box.placeholder = chat.busy ? 'Queue a message' : modeNow() === 'plan' ? 'What do you want to plan?' : 'Message';
 }
 function chip() {
   const el = $('#model-chip');
@@ -1001,6 +1019,8 @@ function chatView() {
           h('button', { class: 'ui-btn ui-btn-quiet app-attach', type: 'button', id: 'attach-btn', 'aria-label': 'Attach photos or files', onclick: () => $('#file-input').click() }, icon('plus')),
           h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', onclick: modelSheet },
             h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
+          h('button', { class: 'ui-btn ui-btn-quiet app-modelchip app-modechip', type: 'button', id: 'mode-chip', onclick: modeSheet },
+            h('span', { class: 'lbl' }, 'Ask'), h('span', { 'aria-hidden': 'true' }, '▾')),
           h('span', { class: 'grow' }),
           h('button', { class: 'app-sendbtn', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send'))))),
     h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
@@ -1009,6 +1029,47 @@ function chatView() {
   hello();
   status();
   chip();
+  modeChip();
+}
+
+// ---- the chat's mode: Ask (answers, read-only), Code (edits and runs; each turn can be undone),
+// Plan (Plan it with me in the chat). Shown as a chip beside the model; /ask, /code and /plan too.
+const MODES = [
+  ['ask', 'Ask', 'Answers questions. It can read the project but never changes it.'],
+  ['code', 'Code', 'Edits files and runs commands in the sandbox. You can undo each turn.'],
+  ['plan', 'Plan', 'Plans a change with you, then makes the spec and the cards.'],
+];
+const modeNow = () => chat.modeWant || chat.mode || 'ask';
+function modeChip() {
+  const el = $('#mode-chip');
+  if (!el) return;
+  const m = MODES.find((x) => x[0] === modeNow()) || MODES[0];
+  $('.lbl', el).textContent = m[1];
+  el.dataset.mode = m[0];
+  el.setAttribute('aria-label', `Mode: ${m[1]}`);
+  updateSend();
+}
+async function setMode(mode) {
+  if (mode === modeNow()) return;
+  if (chat.id) {
+    try {
+      await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'mode', mode });
+      chat.mode = mode;
+    } catch (e) { if (e.type === 'session_ended' || e.type === 'not_found') chat.modeWant = mode; else return failed(e); }
+  } else chat.modeWant = mode;
+  modeChip();
+}
+function modeSheet() {
+  const draw = () => body.replaceChildren(h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Mode' },
+    MODES.map(([v, label, about]) => h('button', {
+      class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(modeNow() === v),
+      onclick: async () => { await setMode(v); draw(); },
+    }, h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, modeNow() === v ? '✓' : ''),
+    h('span', { class: 'app-choice-main' }, h('span', {}, label), h('span', { class: 'app-choice-cap' }, about))))),
+  h('p', { class: 'ui-secondary' }, 'Applies from your next message. You can also type /ask, /code or /plan.'));
+  const body = h('div', { class: 'app-sheet-list' });
+  draw();
+  sheet('mode-sheet', 'Mode', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => $('#mode-sheet').close() }, 'Done')]);
 }
 
 function hello() {
@@ -1059,7 +1120,8 @@ function resetChat(path, want) {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
     starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
     want: want || 'new', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
-    changed: new Set(), shared: new Set(),
+    changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
+    turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
   });
   side.info = null;
   side.ask++;
@@ -1202,13 +1264,12 @@ function attachDraw() {
 }
 async function attachFiles(list) {
   if (!chat.path) return;
-  const mine = chat.attach;
   for (const file of list) {
     const name = file.name || (file.type.startsWith('image/') ? `image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'file');
     if (file.size > MAX_UPLOAD) { toast(`${name} is over 20 MB.`); continue; }
     if (!file.size) { toast(`${name} is empty.`); continue; }
     const a = { name, file, state: 'uploading', path: null, error: '' };
-    mine.push(a);
+    chat.attach.push(a);
     attachDraw();
     try {
       const r = await fetch(`/api/upload?path=${encodeURIComponent(chat.path)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: file });
@@ -1219,7 +1280,8 @@ async function attachFiles(list) {
       a.state = 'error'; a.error = "Couldn't upload";
       toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${name} couldn't be uploaded.`);
     }
-    if (chat.attach === mine) attachDraw();
+    // Still in the box (a chip removed meanwhile makes a new list, so look for this one).
+    if (chat.attach.includes(a)) attachDraw();
   }
 }
 // Queue a line for the session; a `quiet` one (a choice made in a sheet) shows no bubble.
@@ -1274,6 +1336,11 @@ async function flush(open) {
       if (!chat.id && !(await startSession(gen))) return;
       const m = chat.outbox[0];
       if (chat.modelSet) { const w = chat.modelSet; chat.modelSet = null; await w; }
+      if (chat.modeWant) {
+        const mode = chat.modeWant;
+        await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'mode', mode });
+        chat.mode = mode; chat.modeWant = null;
+      }
       try {
         await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [] });
         chat.outbox.shift();
@@ -1526,8 +1593,14 @@ function toolBody(name, input) {
   }
   return h('div', { class: 'app-tool-body' },
     h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, inp.label),
-      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy ${name} input`, onclick: () => copyText(inp.text) }, 'Copy')),
-    html !== null ? h('pre', { class: 'app-tool-in', html }) : h('pre', { class: 'app-tool-in' }, inp.text));
+      copyBtn('Copy input', `Copy the ${name} input`, () => inp.text)),
+    html !== null ? h('pre', { class: 'app-tool-in', tabindex: '0', html }) : h('pre', { class: 'app-tool-in', tabindex: '0' }, inp.text));
+}
+// A small Copy button; `text` is read when it is pressed, so it always copies the whole text, never
+// only what the box shows.
+function copyBtn(words, label, text) {
+  return h('button', { class: 'ui-btn ui-btn-quiet app-copy', type: 'button', 'aria-label': label, onclick: (e) => { e.stopPropagation(); copyText(text()); } },
+    icon('copy'), h('span', {}, words));
 }
 function setTool(t, isError, preview, chars) {
   t.done = true;
@@ -1537,17 +1610,154 @@ function setTool(t, isError, preview, chars) {
   if (!preview) return;
   // What a Read returned is the file: coloured by its type.
   const lang = !isError && /^read$/i.test(t.name || '') ? langOf(toolFile(t.input)) : null;
+  // The output scrolls inside its box; Copy takes all of it.
   const out = lang
     ? h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': 'Output', html: colour(preview, lang) })
     : h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': isError ? 'Error' : 'Output' }, preview);
-  const all = h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => {
-    const on = out.classList.toggle('all');
-    all.textContent = on ? 'Show less' : 'Show all';
-  } }, 'Show all');
   const cut = chars > preview.length ? h('span', { class: 'ui-secondary' }, `The first ${preview.length.toLocaleString()} of ${chars.toLocaleString()} characters.`) : null;
+  const inp = toolInput(t.name, t.input).text;
   $('.app-tool-body', t.el).append(
-    h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, isError ? 'Error' : 'Output'), cut, all),
+    h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, isError ? 'Error' : 'Output'), cut,
+      copyBtn('Copy output', `Copy the ${t.name} output`, () => preview),
+      copyBtn('Copy both', `Copy the ${t.name} input and output`, () => `${inp}\n\n${preview}`)),
     out);
+}
+
+// ------------------------------------------------------------------ the activity of a turn
+// Thinking and tool calls of one turn go in one group; only the answer stays outside it. While
+// the turn runs the group is open (half the conversation's height, scrolled as it fills); when it
+// ends it folds to one row that says what was done.
+function actAdd(el) {
+  const t = turnGroup();
+  const b = t.body;
+  const stick = b.scrollHeight - b.scrollTop - b.clientHeight < 60;
+  b.append(el);
+  if (stick) b.scrollTop = b.scrollHeight;
+  const tr = chat.el;
+  if (tr && tr.scrollHeight - tr.scrollTop - tr.clientHeight < 200) tr.scrollTop = tr.scrollHeight;
+  return el;
+}
+function groupEl(open) {
+  const words = h('span', { class: 'app-actwords' }, open ? 'Working' : '');
+  const sum = h('summary', { class: 'app-actsum' }, h('span', { class: 'app-actstate' }, icon(open ? 'running' : 'ok')), words,
+    h('span', { class: 'app-actundo' }));
+  const body = h('div', { class: 'app-actbody' });
+  const el = h('details', { class: 'app-activity', 'data-status': open ? 'running' : 'ok', role: 'group', 'aria-label': 'What it did' }, sum, body);
+  if (open) el.open = true;
+  return { el, body, words, kinds: [], thought: false, live: null, liveText: '' };
+}
+function turnGroup() {
+  if (chat.turn && chat.turn.el.isConnected) return chat.turn;
+  const t = groupEl(true);
+  t.body.style.maxHeight = Math.max(160, Math.round((chat.el ? chat.el.clientHeight : innerHeight) * 0.5)) + 'px';
+  // The group goes before what the turn said so far; that text is a step of the turn now.
+  const first = chat.turnTexts.find((e) => e.isConnected);
+  if (first && first.parentNode === chat.el) chat.el.insertBefore(t.el, first); else add(t.el);
+  chat.turn = t;
+  takeTexts();
+  return t;
+}
+// Answers said between steps move into the group, in order; only the last one stays outside.
+function takeTexts() {
+  const t = chat.turn;
+  if (!t) return;
+  for (const e of chat.turnTexts) if (e.isConnected && e.parentNode !== t.body) { e.classList.add('app-step'); t.body.append(e); }
+  chat.turnTexts = [];
+}
+const ACT_KINDS = [
+  [/^read$/i, 'read', 'file', 'files'],
+  [/^(grep|glob|ls|find)$/i, 'searched', 'time', 'times'],
+  [/^(edit|multiedit|write|notebookedit)$/i, 'edited', 'file', 'files'],
+  [/^bash$/i, 'ran', 'command', 'commands'],
+  [/^(websearch|webfetch)$/i, 'looked up', 'page', 'pages'],
+];
+// One line for what a turn did: "Thought, read 2 files, ran 1 command".
+function actWords(names, thought) {
+  const counts = new Map();
+  for (const n of names) {
+    const k = ACT_KINDS.find(([re]) => re.test(n || '')) || [null, 'used', 'tool', 'tools'];
+    const key = k[1];
+    const c = counts.get(key) || { n: 0, k };
+    c.n++; counts.set(key, c);
+  }
+  const parts = [...counts.values()].map(({ n, k }) => `${k[1]} ${n} ${n === 1 ? k[2] : k[3]}`);
+  if (thought) parts.unshift('thought');
+  const line = parts.join(', ');
+  return line ? line[0].toUpperCase() + line.slice(1) : 'Done';
+}
+function thinkingEl() {
+  const text = h('div', { class: 'app-thinktext' });
+  const el = h('details', { class: 'app-thinking', open: true }, h('summary', {}, icon('think'), h('span', {}, 'Thinking')), text);
+  return { el, text };
+}
+function onThinking(piece, whole) {
+  const t = turnGroup();
+  t.thought = true;
+  if (!t.live) { t.live = thinkingEl(); t.liveText = ''; actAdd(t.live.el); }
+  t.liveText = whole !== null ? whole : t.liveText + piece;
+  const b = t.body;
+  const stick = b.scrollHeight - b.scrollTop - b.clientHeight < 60;
+  t.live.text.textContent = t.liveText;
+  if (stick) b.scrollTop = b.scrollHeight;
+  // A whole block ends this one; the next piece starts another.
+  if (whole !== null) t.live = null;
+}
+// The turn ended: the group folds to its one row; its thinking folds too.
+function finishTurn(failed) {
+  const t = chat.turn;
+  chat.turn = null;
+  chat.turnTexts = [];
+  if (!t || !t.el.isConnected) return;
+  t.el.open = false;
+  t.el.dataset.status = failed ? 'error' : 'ok';
+  $('.app-actstate', t.el).replaceChildren(icon(failed ? 'error' : 'ok'));
+  t.body.style.maxHeight = '';
+  for (const d of t.body.querySelectorAll('.app-thinking')) d.open = false;
+  t.words.textContent = actWords(t.kinds, t.thought);
+  t.el.setAttribute('aria-label', `What it did: ${t.words.textContent}`);
+  chat.lastGroup = t;
+}
+// A finished turn read back from the chat's file: its row with the tools it used.
+function replayActivity(e) {
+  const t = groupEl(false);
+  for (const [name, line] of e.tools || []) {
+    t.kinds.push(name);
+    t.body.append(h('div', { class: 'app-tool app-tool-past', 'data-status': 'ok' },
+      h('div', { class: 'app-toolrow' }, icon('ok'), h('span', { class: 'name' }, name), h('span', { class: 'what' }, line))));
+  }
+  t.words.textContent = actWords(t.kinds, false);
+  t.el.setAttribute('aria-label', `What it did: ${t.words.textContent}`);
+  add(t.el);
+  chat.lastGroup = t;
+  if (e.checkpoint) checkpointed({ id: e.checkpoint, files: ['?'] }, t, true);
+}
+// A Code turn's checkpoint: its row and the chat panel offer "Undo this turn".
+function checkpointed(e, group, replayed) {
+  const files = e.files || [];
+  if (!files.length) return;
+  if (!replayed) for (const f of files) { const r = relPath(f); if (r) chat.changed.add(r); }
+  let g = group || chat.lastGroup;
+  if (!g || !g.el.isConnected) { g = groupEl(false); g.words.textContent = 'Changed files'; add(g.el); chat.lastGroup = g; }
+  const cp = { id: e.id, files: replayed ? [] : files, undone: false, group: g };
+  chat.checkpoints.set(e.id, cp);
+  drawUndo(cp);
+}
+function undoBtn(cp, words) {
+  return h('button', { class: 'ui-btn ui-btn-quiet app-undo', type: 'button', 'aria-label': 'Undo this turn', 'data-checkpoint': cp.id,
+    onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); undoTurn(cp); } }, icon('undo'), h('span', {}, words));
+}
+function drawUndo(cp) {
+  const slot = $('.app-actundo', cp.group.el);
+  if (!slot) return;
+  slot.replaceChildren(cp.undone ? h('span', { class: 'app-undone' }, 'Undone') : undoBtn(cp, 'Undo'));
+}
+async function undoTurn(cp) {
+  if (cp.undone || !chat.id) return;
+  if (chat.busy) { toast('Wait until the answer is finished, then undo.'); return; }
+  const n = cp.files.length;
+  const ok = await confirmIt('Undo this turn?', n ? `The ${n === 1 ? 'file' : `${n} files`} this turn changed go back to how they were before it. Files it made are removed.` : 'The files this turn changed go back to how they were before it. Files it made are removed.', 'Undo this turn');
+  if (!ok) return;
+  try { await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'undo', checkpoint: cp.id }); } catch (e) { failed(e); }
 }
 // The answer while it is written: drawn again at most once a frame, so it never flickers.
 function drawPartial() {
@@ -1575,6 +1785,10 @@ function onEvent(e) {
           files.length ? h('span', { class: 'app-sentfiles' }, files.map(sentFile)) : null, e.text));
       }
       chat.lastAnswer = null;
+      // A new message: what was said before it is not this turn's (a message queued while a turn
+      // runs joins that turn's group).
+      chat.turnTexts = [];
+      if (!chat.busy && chat.turn) finishTurn(false);
       break;
     }
     case 'ask': {
@@ -1616,6 +1830,29 @@ function onEvent(e) {
     case 'text':
       dropPartial();
       chat.lastAnswer = add(answer(e.text));
+      chat.turnTexts.push(chat.lastAnswer);
+      break;
+    case 'thinking_delta':
+      onThinking(e.text, null);
+      break;
+    case 'thinking':
+      onThinking('', e.text);
+      break;
+    case 'mode':
+      chat.mode = e.mode || 'ask';
+      modeChip();
+      break;
+    case 'checkpoint':
+      checkpointed(e, null, false);
+      break;
+    case 'undone': {
+      const cp = chat.checkpoints.get(e.id);
+      if (cp) { cp.undone = true; drawUndo(cp); }
+      break;
+    }
+    case 'activity':
+      chat.turnTexts = [];
+      replayActivity(e);
       break;
     case 'note':
       add(h('div', { class: 'app-note prism' }, e.text));
@@ -1635,7 +1872,11 @@ function onEvent(e) {
       chat.tools.set(e.id, { el, done: false, name: e.name, input: e.input });
       const changed = changedPath(e.name, e.input);
       if (changed) chat.changed.add(changed);
-      add(el);
+      const g = turnGroup();
+      takeTexts();
+      if (g.live) g.live = null;
+      g.kinds.push(e.name);
+      actAdd(el);
       break;
     }
     case 'tool_result': {
@@ -1654,6 +1895,7 @@ function onEvent(e) {
       chat.status = null;
       dropPartial();
       finishTools();
+      finishTurn(!!e.is_error);
       chat.cost += e.cost_usd || 0;
       // Which model answered, and what it cost: on the answer's own row, beside Copy.
       if (chat.lastModel || e.cost_usd) {
@@ -1687,6 +1929,7 @@ function onEvent(e) {
     case 'error':
       chat.busy = false;
       dropPartial();
+      finishTurn(true);
       note('Something went wrong while talking to Claude. It may help to try again.', true, e.message);
       break;
     default:

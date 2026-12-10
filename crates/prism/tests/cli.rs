@@ -152,6 +152,8 @@ while IFS= read -r line; do
   else
     reply="echo $text"
   fi
+  # A Code turn's edits: `t/run.<text>` runs in the workspace.
+  [ -f "$D/run.$text" ] && bash "$D/run.$text"
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
   echo "result" >> "$D/order.log"
   turns=$((turns+1))
@@ -1175,6 +1177,53 @@ fn chat_delivers_mid_turn_input_to_the_running_process() {
     assert!(argv.contains("--input-format\0stream-json"), "{argv:?}");
     assert!(!argv.contains("bypass"));
     assert_eq!(env.read("t/automem.1").trim(), "1");
+}
+
+#[test]
+fn chat_code_mode_turns_edit_and_undo_puts_the_files_back() {
+    let env = Env::live();
+    let ws = env.workspace();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(&ws)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+        String::from_utf8_lossy(&ok.stdout).to_string()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(ws.join(".git/info/exclude"), ".prism/\n").unwrap();
+    std::fs::write(ws.join("a.txt"), "before\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    env.file("run.edit", "echo after > a.txt; echo new > made.txt");
+    let mut chat = env.chat(&[]);
+    chat.send("/code");
+    chat.wait_for("Code mode:");
+    chat.send("edit");
+    chat.wait_for("Changed 2 file(s): a.txt, made.txt. /undo puts them back.");
+    assert_eq!(env.ws_file("a.txt"), "after\n");
+    // The Code turn ran on the run role's tools.
+    let argv = env.read(&format!("t/argv.{}", env.read("t/starts").trim()));
+    assert!(argv.contains("Edit"), "{argv:?}");
+    chat.send("/undo");
+    chat.wait_for("Undone: 2 file(s)");
+    assert_eq!(env.ws_file("a.txt"), "before\n");
+    assert!(!ws.join("made.txt").exists());
+    chat.send("/undo");
+    chat.wait_for("Nothing to undo");
+    chat.send("/ask");
+    chat.wait_for("Ask mode:");
+    chat.finish();
+    // The person's branch and index are as they were; the mode is kept for next time.
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    let kept = std::fs::read_to_string(ws.join(".prism/runs/chat-mode.json")).unwrap();
+    assert!(kept.contains("\"line\""), "{kept}");
 }
 
 #[test]

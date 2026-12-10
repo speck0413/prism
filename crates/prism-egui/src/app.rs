@@ -98,6 +98,8 @@ pub(crate) enum Msg {
     Plan(u64, PlanMsg),
     /// Auto's router answered for the held message of this number.
     Routed(u64, Option<prism_core::autoroute::Decision>),
+    /// The planner answered a Plan-mode message.
+    Planned(Result<prism_core::plan::ChatReply, String>),
 }
 
 /// A problem in plain English, with what is underneath for the Details log.
@@ -839,6 +841,7 @@ impl App {
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
                 Msg::Routed(g, d) => self.on_routed(g, d),
+                Msg::Planned(r) => self.on_planned(r),
                 Msg::Breakdown(r) => self.on_breakdown(r),
                 Msg::Hints(h) => self.on_hints(h),
                 Msg::Reloaded(r) => self.on_reloaded(r),

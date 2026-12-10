@@ -397,6 +397,19 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                     mcp_servers: Vec::new(),
                 }]
             }
+            // The thinking while it is written (pi's own stream events); the text is not taken
+            // here: `message_end` carries the whole of it.
+            Some("message_update") => {
+                let e = &v["assistantMessageEvent"];
+                match (e["type"].as_str(), e["delta"].as_str()) {
+                    (Some("thinking_delta"), Some(d)) if !d.is_empty() => {
+                        vec![Event::ThinkingDelta {
+                            text: d.to_string(),
+                        }]
+                    }
+                    _ => Vec::new(),
+                }
+            }
             Some("message_end") if v["message"]["role"] == "assistant" => {
                 assistant(&v["message"], &mut acc)
             }
@@ -461,6 +474,13 @@ fn assistant(msg: &Value, acc: &mut Acc) -> Vec<Event> {
                 events.push(Event::Text {
                     text: str_of(&b["text"]),
                 });
+            }
+            Some("thinking") => {
+                if let Some(t) = b["thinking"].as_str().filter(|t| !t.trim().is_empty()) {
+                    events.push(Event::Thinking {
+                        text: t.to_string(),
+                    });
+                }
             }
             Some("toolCall") => events.push(Event::ToolUse {
                 id: str_of(&b["id"]),
@@ -601,6 +621,40 @@ mod tests {
         assert!(!d.is_error);
         assert_eq!(d.result, "SIGNAL: done");
         assert!((d.cost_usd - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pi_thinking_comes_live_and_whole() {
+        let events = run(&[
+            r#"{"type":"session","id":"s3"}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Let me"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":""}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"po"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Let me answer."},{"type":"text","text":"pong"}],"usage":{"input":1,"output":1},"stopReason":"stop"}}"#,
+        ]);
+        let kinds: Vec<&Event> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::ThinkingDelta { .. } | Event::Thinking { .. } | Event::Text { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                &Event::ThinkingDelta {
+                    text: "Let me".into()
+                },
+                &Event::Thinking {
+                    text: "Let me answer.".into()
+                },
+                &Event::Text {
+                    text: "pong".into()
+                }
+            ]
+        );
     }
 
     #[test]

@@ -81,6 +81,16 @@ pub enum Event {
     TextDelta {
         text: String,
     },
+    /// A piece of the model's thinking while it is written (only with `Meta::partial_text`); the
+    /// `Thinking` that follows carries the whole block. Shown to people, never kept in a topic.
+    ThinkingDelta {
+        text: String,
+    },
+    /// One whole block of the model's thinking, as the backend exposes it (Claude's summarized
+    /// thinking, pi's thinking content). Empty blocks are never sent.
+    Thinking {
+        text: String,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -169,6 +179,32 @@ pub enum Event {
     Answered {
         id: String,
         key: String,
+    },
+    /// The chat's mode now (`ask`, `code` or `plan`), after it opened or the person switched it.
+    Mode {
+        mode: String,
+    },
+    /// A Code turn ended: `id` names the checkpoint taken before it (undo restores it) and `files`
+    /// the project files the turn changed (empty: nothing to undo).
+    Checkpoint {
+        id: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// The turn of checkpoint `id` was undone: `files` were put back as they were before it.
+    Undone {
+        id: String,
+        #[serde(default)]
+        files: Vec<String>,
+    },
+    /// A finished turn's activity read back from the topic file when a chat opens: its tool calls
+    /// as (tool name, one line about the call), and its checkpoint when it was a Code turn that
+    /// can still be undone.
+    Activity {
+        #[serde(default)]
+        tools: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<String>,
     },
     /// The topics of the chat a holder runs, as its selector shows them, after every line it
     /// handled: the chat (id and name), the topic messages go to now, and the choices (Auto first).

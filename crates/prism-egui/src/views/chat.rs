@@ -44,6 +44,21 @@ pub(crate) enum Item {
     },
     /// A thin centred line where the topic changes (C-03: no "[topic: ...]" boxes).
     Divider(String),
+    /// What the model thought: open while it comes, folded when the turn is done.
+    Thinking {
+        id: String,
+        text: String,
+        done: bool,
+    },
+    /// A finished turn's thinking, tool calls and in-between text, as one row; only the last
+    /// answer stays open.
+    Activity {
+        id: String,
+        summary: String,
+        items: Vec<Item>,
+        /// The Code turn's checkpoint while it can be undone.
+        checkpoint: Option<String>,
+    },
 }
 
 pub(crate) struct Started {
@@ -144,6 +159,18 @@ pub struct ChatState {
     route_gen: u64,
     /// Auto wants another model for a message: the question, until Switch or Keep.
     switch_card: Option<(prism_core::autoroute::Offer, Held)>,
+    /// The chat's mode (Ask, Code, Plan), loaded with its first message.
+    pub(crate) mode: modes::ChatMode,
+    mode_loaded: bool,
+    /// The Code turn running now.
+    code_turn: Option<prism_core::checkpoint::CodeTurn>,
+    /// Gate files a Code turn changed: the files and the copy that puts them back, until the
+    /// person answers on the card.
+    gates: Option<(Vec<String>, prism_core::checkpoint::GateCopy)>,
+    /// A Plan-mode message is with the planner.
+    planning: bool,
+    /// Numbers for the rows this window makes (thinking, activity).
+    next_row: u64,
 }
 
 /// A message held back while Auto decides its model.
@@ -228,6 +255,104 @@ impl ChatState {
             text: text.into(),
             error,
         });
+    }
+
+    fn row_id(&mut self, what: &str) -> String {
+        self.next_row += 1;
+        format!("{what}-{}", self.next_row)
+    }
+
+    /// The live thinking gets `piece` (or is replaced by `whole`, which ends it).
+    fn thinking(&mut self, piece: &str, whole: Option<String>) {
+        if !matches!(self.items.last(), Some(Item::Thinking { done: false, .. })) {
+            let id = self.row_id("think");
+            self.items.push(Item::Thinking {
+                id,
+                text: String::new(),
+                done: false,
+            });
+        }
+        if let Some(Item::Thinking { text, done, .. }) = self.items.last_mut() {
+            match whole {
+                Some(w) => {
+                    *text = w;
+                    *done = true;
+                }
+                None => text.push_str(piece),
+            }
+        }
+    }
+
+    /// The turn is done: its thinking, tool calls and in-between text fold into one row.
+    fn fold_turn(&mut self, checkpoint: Option<String>) {
+        let start = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Item::User { .. }))
+            .map_or(0, |p| p + 1);
+        let tail = self.items.split_off(start);
+        if !tail
+            .iter()
+            .any(|i| matches!(i, Item::Tool { .. } | Item::Thinking { .. }))
+        {
+            self.items.extend(tail);
+            return;
+        }
+        let answer = tail
+            .iter()
+            .rposition(|i| matches!(i, Item::Assistant { .. }));
+        let (mut inner, mut rest) = (Vec::new(), Vec::new());
+        for (n, mut i) in tail.into_iter().enumerate() {
+            match &mut i {
+                Item::Thinking { done, .. } => {
+                    *done = true;
+                    inner.push(i);
+                }
+                Item::Tool { .. } => inner.push(i),
+                Item::Assistant { .. } if Some(n) != answer => inner.push(i),
+                _ => rest.push(i),
+            }
+        }
+        let thought = inner.iter().any(|i| matches!(i, Item::Thinking { .. }));
+        let names: Vec<&str> = inner
+            .iter()
+            .filter_map(|i| match i {
+                Item::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let summary = words::activity(names, thought);
+        let id = self.row_id("turn");
+        self.items.push(Item::Activity {
+            id,
+            summary,
+            items: inner,
+            checkpoint,
+        });
+        self.items.extend(rest);
+    }
+
+    /// The last turn's row gets its checkpoint (a host says it after the turn is done).
+    fn mark_checkpoint(&mut self, id: String) {
+        if let Some(Item::Activity { checkpoint, .. }) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|i| matches!(i, Item::Activity { .. }))
+        {
+            *checkpoint = Some(id);
+        }
+    }
+
+    /// The row of the turn with checkpoint `id` can't be undone any more.
+    fn undone(&mut self, id: &str) {
+        for i in &mut self.items {
+            if let Item::Activity { checkpoint, .. } = i {
+                if checkpoint.as_deref() == Some(id) {
+                    *checkpoint = None;
+                }
+            }
+        }
     }
 }
 
@@ -473,6 +598,8 @@ impl App {
                 c.busy = true;
             }
             Event::TextDelta { text } => c.partial.push_str(&text),
+            Event::ThinkingDelta { text } => c.thinking(&text, None),
+            Event::Thinking { text } => c.thinking("", Some(text)),
             Event::Text { text } => {
                 c.partial.clear();
                 c.turn_text.push_str(&text);
@@ -529,6 +656,23 @@ impl App {
                     Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
             }
             Event::Done(d) => {
+                // A Code turn's end: what it changed (Undo on its row) and a card when it changed
+                // gate files.
+                let checkpoint = match (
+                    c.code_turn.take(),
+                    self.ws.as_ref().and_then(|w| w.ws.as_ref()),
+                ) {
+                    (Some(turn), Some(ws)) => {
+                        let key = mode_key(c);
+                        let end = turn.end(ws, &key);
+                        let kept = end.undoable();
+                        if !end.gates_changed.is_empty() {
+                            c.gates = Some((end.gates_changed, end.gates));
+                        }
+                        kept
+                    }
+                    _ => None,
+                };
                 c.busy = false;
                 c.partial.clear();
                 // A tool call still open when the turn ends is finished.
@@ -577,10 +721,12 @@ impl App {
                         input_tokens: d.usage.input_tokens,
                         output_tokens: d.usage.output_tokens,
                         tools,
+                        checkpoint: checkpoint.clone(),
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
                     t.record_turn(&d.session_id, "", &std::mem::take(&mut c.turn_changed));
                 }
+                c.fold_turn(checkpoint);
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
                 } else if d.is_error {
@@ -628,6 +774,22 @@ impl App {
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => c.notice(text, false),
             Event::Topics { .. } | Event::Answered { .. } => {}
+            // A host's chat: its mode, its checkpoints, and its past turns as rows.
+            Event::Mode { mode } => {
+                if let Some(m) = modes::Mode::parse(&mode) {
+                    c.mode.mode = m;
+                }
+            }
+            Event::Checkpoint { id, files } => {
+                if !files.is_empty() {
+                    c.mark_checkpoint(id);
+                }
+            }
+            Event::Undone { id, .. } => c.undone(&id),
+            Event::Activity { tools, checkpoint } => {
+                let row = activity_row(c, &tools, checkpoint);
+                c.items.push(row);
+            }
             // A host's holder asks before Auto changes the model; the next message keeps it.
             Event::Ask { text, .. } => c.notice(text, false),
             Event::SandboxUnavailable { why } => {
@@ -818,6 +980,10 @@ impl App {
     /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
     /// turn runs joins it, on the profile it has).
     fn message(&mut self, text: String, web: bool) {
+        // Changed gate files not answered for: put back before anything else runs.
+        if self.chat.gates.is_some() {
+            self.answer_gates(false);
+        }
         let mut prompt = text.clone();
         if !self.chat.forced.is_empty() {
             let mut parts: Vec<String> = std::mem::take(&mut self.chat.forced)
@@ -835,15 +1001,19 @@ impl App {
         let mine = self.chat.shown.take();
         self.release_held();
         self.chat.shown = mine;
+        self.load_mode();
+        if !web && self.chat.mode.mode == modes::Mode::Plan {
+            return self.plan_message(&prompt);
+        }
         let kind = if web {
             Kind::Research
         } else if self.chat.busy {
             self.chat.kind()
         } else {
-            Kind::Ask
+            self.chat.mode.mode.kind()
         };
         self.chat.last_route = Some(kind);
-        if kind == Kind::Ask && !self.chat.busy && self.auto_route(&prompt) {
+        if kind != Kind::Research && !self.chat.busy && self.auto_route(&prompt, kind) {
             return;
         }
         self.send_as(kind, &prompt);
@@ -852,7 +1022,7 @@ impl App {
 
     /// On Auto, ask the router (off the drawing thread) which size fits the message; it is held
     /// until the answer. False: not on Auto, the message goes now.
-    fn auto_route(&mut self, prompt: &str) -> bool {
+    fn auto_route(&mut self, prompt: &str, kind: Kind) -> bool {
         let Some(ws) = self.ws().cloned() else {
             return false;
         };
@@ -883,7 +1053,7 @@ impl App {
             gen,
             Held {
                 prompt: prompt.to_string(),
-                kind: Kind::Ask,
+                kind,
                 shown: self.chat.shown.take(),
             },
         ));
@@ -1042,7 +1212,227 @@ impl App {
     /// Send `prompt` on the profile of `kind`, restarting the session first only when it differs.
     fn send_as(&mut self, kind: Kind, prompt: &str) {
         self.ensure_profile(kind);
+        if kind == Kind::Code && self.chat.code_turn.is_none() {
+            if let Some(ws) = self.ws().cloned() {
+                let key = mode_key(&self.chat);
+                let (turn, note) =
+                    prism_core::checkpoint::CodeTurn::begin(&ws, &key, &mut self.chat.mode);
+                if let Some(n) = note {
+                    self.chat.notice(n, false);
+                }
+                self.chat.code_turn = Some(turn);
+            }
+        }
         self.send_text(prompt);
+    }
+
+    /// The chat's kept mode, the first time it is needed.
+    fn load_mode(&mut self) {
+        if self.chat.mode_loaded || self.is_remote() {
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        self.chat.mode_loaded = true;
+        self.chat.mode = modes::chat_mode(&ws, &mode_key(&self.chat));
+    }
+
+    /// Switch the chat to the mode `word` (`ask`, `code`, `plan [kind]`). A chat on another
+    /// computer is switched there.
+    pub(crate) fn set_mode(&mut self, word: &str) {
+        if self.is_remote() {
+            // The host's chat reads `/code` and the like itself.
+            if let Conn::Ready(c) = &self.chat.conn {
+                let _ = c.send(&format!("/{}", word.trim()));
+            } else {
+                self.chat
+                    .notice("Send your first message, then switch the mode.", false);
+            }
+            return;
+        }
+        self.load_mode();
+        let Some(ws) = self.ws().cloned() else { return };
+        let key = mode_key(&self.chat);
+        let msg = match modes::switch(&ws, &key, &mut self.chat.mode, word) {
+            Ok((note, _)) => note,
+            Err(e) => e,
+        };
+        let text = prism_core::templates::message(Some(&ws), msg, &[]);
+        self.chat.notice(text, false);
+    }
+
+    /// Undo a Code turn (`None`: the last one that can be).
+    pub(crate) fn undo_turn(&mut self, turn: Option<&str>) {
+        if self.is_remote() {
+            if let Conn::Ready(c) = &self.chat.conn {
+                let line = format!("/undo {}", turn.unwrap_or("")).trim().to_string();
+                let _ = c.send(&line);
+            }
+            return;
+        }
+        let Some(ws) = self.ws().cloned() else { return };
+        if self.chat.busy || self.chat.code_turn.is_some() {
+            let text = prism_core::templates::message(Some(&ws), "undo_wait", &[]);
+            return self.chat.notice(text, false);
+        }
+        let key = mode_key(&self.chat);
+        let (text, undone) = modes::undo_turn(&ws, &key, turn);
+        if let Some((id, _)) = undone {
+            self.chat.undone(&id);
+            self.context.dirty = true;
+        }
+        self.chat.notice(text, false);
+    }
+
+    /// A Plan-mode message: the planner answers it off the drawing thread.
+    fn plan_message(&mut self, prompt: &str) {
+        let Some(ws) = self.ws().cloned() else { return };
+        if self.chat.planning {
+            let text = prism_core::templates::message(Some(&ws), "plan_wait", &[]);
+            return self.chat.notice(text, false);
+        }
+        let shown = self
+            .chat
+            .shown
+            .take()
+            .unwrap_or_else(|| text_for_router(prompt));
+        self.chat.items.push(Item::User {
+            text: shown,
+            queued: false,
+            when: clock(),
+        });
+        self.chat.planning = true;
+        self.chat.busy = true;
+        self.chat.busy_from = Some(std::time::Instant::now());
+        self.chat.last_route = None;
+        let (bus, typed) = (self.bus.clone(), prompt.to_string());
+        let (plan, kind, model) = (
+            self.chat.mode.plan.clone(),
+            self.chat.mode.plan_kind(&ws),
+            self.chat.session_model(),
+        );
+        std::thread::spawn(move || {
+            let r = prism_core::plan::chat_message(
+                &ws,
+                plan.as_deref(),
+                kind,
+                &typed,
+                model.as_deref(),
+                &mut |_| {},
+            )
+            .map_err(|e| format!("{e:#}"));
+            bus.send(Msg::Planned(r));
+        });
+    }
+
+    /// The planner's answer.
+    pub(crate) fn on_planned(&mut self, r: Result<prism_core::plan::ChatReply, String>) {
+        self.chat.planning = false;
+        self.chat.busy = false;
+        match r {
+            Ok(reply) => {
+                if let Some(ws) = self.ws().cloned() {
+                    let key = mode_key(&self.chat);
+                    self.chat.mode.planned(&ws, &key, &reply);
+                }
+                self.chat.cost += reply.cost;
+                self.chat.items.push(Item::Assistant {
+                    text: reply.text.clone(),
+                    when: clock(),
+                });
+                if let Some(e) = reply.error {
+                    self.chat.notice(e, true);
+                }
+            }
+            Err(e) => {
+                self.log(format!("the planner failed: {}", fmt::clip(&e, 300)));
+                self.chat.notice(e, true);
+            }
+        }
+    }
+
+    /// A Code turn changed Prism's own settings files: put them back (the default) or keep.
+    fn gates_card(&mut self, ui: &mut Ui) {
+        let Some((files, _)) = &self.chat.gates else {
+            return;
+        };
+        let text = prism_core::templates::message(
+            None,
+            "gates_changed_chat",
+            &[("files", &files.join(", "))],
+        );
+        let label = |k: &str| prism_core::templates::message(None, k, &[]);
+        let (restore, keep) = (label("gates_restore"), label("gates_keep"));
+        let t = *theme::current(ui.ctx());
+        let mut answer = None;
+        egui::Frame::new()
+            .fill(t.needs_you.bg)
+            .stroke(egui::Stroke::new(1.0, t.needs_you.border))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
+                    ui.add(egui::Label::new(RichText::new(&text).color(t.text_primary)).wrap());
+                });
+                ui.horizontal(|ui| {
+                    if primary_button(ui, &restore).clicked() {
+                        answer = Some(false);
+                    }
+                    if button(ui, &keep).clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+        if let Some(keep) = answer {
+            self.answer_gates(keep);
+        }
+    }
+
+    fn answer_gates(&mut self, keep: bool) {
+        let Some((_, copy)) = self.chat.gates.take() else {
+            return;
+        };
+        let Some(ws) = self.ws().cloned() else { return };
+        if !keep {
+            if let Err(e) = copy.restore(&ws) {
+                let text = prism_core::templates::message(
+                    Some(&ws),
+                    "undo_failed",
+                    &[("why", &format!("{e:#}"))],
+                );
+                self.chat.notice(text, true);
+            }
+        }
+        let key = if keep { "gates_kept" } else { "gates_put_back" };
+        let text = prism_core::templates::message(Some(&ws), key, &[]);
+        self.chat.notice(text, false);
+    }
+
+    /// The mode switch beside the model chip: Ask, Code, Plan.
+    fn mode_chip(&mut self, ui: &mut Ui) {
+        self.load_mode();
+        let now = self.chat.mode.mode;
+        let mut next = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Mode")
+                    .size(12.0)
+                    .color(theme::current(ui.ctx()).text_secondary),
+            );
+            for m in modes::Mode::ALL {
+                let r = ui
+                    .selectable_label(now == m, words::mode(m))
+                    .on_hover_text(words::mode_about(m));
+                if r.clicked() && now != m {
+                    next = Some(m);
+                }
+            }
+        });
+        if let Some(m) = next {
+            self.set_mode(m.word());
+        }
     }
 
     fn send_text(&mut self, prompt: &str) {
@@ -1161,6 +1551,11 @@ impl App {
         let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
         match name {
             "interrupt" => self.stop_chat(),
+            "ask" | "code" | "plan" => self.set_mode(&format!("{name} {arg}")),
+            "undo" => {
+                let a = arg.trim();
+                self.undo_turn((!a.is_empty()).then_some(a));
+            }
             "model" if arg.trim().is_empty() => {
                 let m = if self.show_models {
                     self.chat.model_label()
@@ -1283,7 +1678,10 @@ impl App {
             gen: self.chat.gen,
             ..ChatState::default()
         };
-        self.chat.items = items_from_blocks(topics.blocks());
+        let key = topics.index.chat.clone();
+        self.chat.items = items_from_blocks(topics.blocks(), |id| {
+            prism_core::checkpoint::can_undo(&ws.root, &key, id)
+        });
         self.chat.session_id = topics.index.current().session.clone();
         self.chat.shown_topic = Some(topics.index.current().label.clone());
         self.chat.topics = Some(topics);
@@ -1307,6 +1705,7 @@ impl App {
         }
         let now_on = (t.index.current.clone(), t.index.current().session.clone());
         let blocks = t.blocks();
+        let key = t.index.chat.clone();
         let label = t.index.current().label.clone();
         if before != now_on {
             if let Conn::Ready(c) = &self.chat.conn {
@@ -1316,7 +1715,11 @@ impl App {
             self.chat.busy = false;
             self.chat.session_id = now_on.1;
         }
-        self.chat.items = items_from_blocks(blocks);
+        let root = self.ws().map(|w| w.root.clone());
+        self.chat.items = items_from_blocks(blocks, |id| {
+            root.as_ref()
+                .is_some_and(|r| prism_core::checkpoint::can_undo(r, &key, id))
+        });
         self.chat.shown_topic = Some(label);
         self.chat.select = None;
     }
@@ -1448,7 +1851,10 @@ impl App {
                             (self.cfg.open_url)(&url);
                         }
                         if let Some(id) = toggle {
-                            if !self.chat.open_tools.remove(&id) {
+                            if let Some(cp) = id.strip_prefix("undo:") {
+                                let cp = cp.to_string();
+                                self.undo_turn(Some(&cp));
+                            } else if !self.chat.open_tools.remove(&id) {
                                 self.chat.open_tools.insert(id);
                             }
                         }
@@ -2188,6 +2594,7 @@ impl App {
         let who = self.answering();
         let t = *theme::current(ui.ctx());
         self.switch_card(ui);
+        self.gates_card(ui);
         self.sandbox_card(ui);
         self.topic_card(ui);
         if self.chat.select.is_some() {
@@ -2354,6 +2761,9 @@ impl App {
         } else {
             help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
+        ui.horizontal(|ui| {
+            self.mode_chip(ui);
+        });
         self.model_chip(ui);
     }
 
@@ -2390,7 +2800,11 @@ impl App {
         if focused {
             let exact = list
                 .iter()
-                .any(|c| typed == format!("/{}", c.name) && c.args.is_empty())
+                // A command whose arguments are all optional (`[turn]`) goes as it is too.
+                .any(|c| {
+                    typed == format!("/{}", c.name)
+                        && (c.args.is_empty() || c.args.starts_with('['))
+                })
             // An old name typed in full is sent as it is.
             || prism_core::slash::all(None)
                 .iter()
@@ -2683,7 +3097,44 @@ fn text_for_router(prompt: &str) -> String {
 /// One row of the transcript. Returns a tool id when its row was clicked (open/close).
 /// A topic file's blocks as the conversation shows them: messages, answers, and the one-line
 /// notes where messages moved or were deleted.
-fn items_from_blocks(blocks: Vec<prism_core::topic_edit::Block>) -> Vec<Item> {
+/// The key the chat's mode and checkpoints are kept under: its topics' chat, else the window's.
+fn mode_key(c: &ChatState) -> String {
+    c.topics
+        .as_ref()
+        .map(|t| t.index.chat.clone())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| "window".into())
+}
+
+/// A past turn's row, from its tool lines (name, what it did).
+fn saved_row(id: &str, tools: &[(String, String)], checkpoint: Option<String>) -> Item {
+    let items = tools
+        .iter()
+        .enumerate()
+        .map(|(i, (name, what))| Item::Tool {
+            id: format!("{id}-{i}"),
+            name: name.clone(),
+            input: what.clone(),
+            result: Some((false, String::new(), 0)),
+        })
+        .collect();
+    Item::Activity {
+        id: id.to_string(),
+        summary: words::activity(tools.iter().map(|(n, _)| n.as_str()), false),
+        items,
+        checkpoint,
+    }
+}
+
+fn activity_row(c: &mut ChatState, tools: &[(String, String)], checkpoint: Option<String>) -> Item {
+    let id = c.row_id("turn");
+    saved_row(&id, tools, checkpoint)
+}
+
+fn items_from_blocks(
+    blocks: Vec<prism_core::topic_edit::Block>,
+    can_undo: impl Fn(&str) -> bool,
+) -> Vec<Item> {
     use prism_core::topic_edit::Block;
     let mut out = Vec::new();
     for b in blocks {
@@ -2707,13 +3158,11 @@ fn items_from_blocks(blocks: Vec<prism_core::topic_edit::Block>) -> Vec<Item> {
                         when: asked,
                     });
                 }
-                for (i, (name, input)) in meta.iter().flat_map(|m| &m.tools).enumerate() {
-                    out.push(Item::Tool {
-                        id: format!("saved-{}-{i}", out.len()),
-                        name: name.clone(),
-                        input: input.clone(),
-                        result: Some((false, String::new(), 0)),
-                    });
+                // What the turn did, as its one row (Undo while it can be undone).
+                if let Some(m) = meta.as_ref().filter(|m| !m.tools.is_empty()) {
+                    let n = out.len();
+                    let checkpoint = m.checkpoint.clone().filter(|id| can_undo(id));
+                    out.push(saved_row(&format!("saved-{n}"), &m.tools, checkpoint));
                 }
                 if !answer.is_empty() {
                     out.push(Item::Assistant {
@@ -2973,6 +3422,74 @@ fn chat_item(
             }
             r.clicked().then(|| id.clone())
         }
+        Item::Thinking { id, text, done } => {
+            // Live: open with the newest lines; done: one row that opens.
+            let is_open = !*done || open.contains(id);
+            let title = if *done { "Thought" } else { "Thinking" };
+            let r = fold_row(ui, t, is_open, Icon::Lightbulb, title, !*done);
+            if is_open && !text.is_empty() {
+                egui::Frame::new()
+                    .fill(t.surface_sunken)
+                    .corner_radius(4)
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt(("think", id.as_str()))
+                            .max_height(200.0)
+                            .stick_to_bottom(!*done)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text.as_str())
+                                            .text_style(theme::dense())
+                                            .color(t.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+            }
+            (*done && r.clicked()).then(|| id.clone())
+        }
+        Item::Activity {
+            id,
+            summary,
+            items,
+            checkpoint,
+        } => {
+            let is_open = open.contains(id);
+            let mut out = None;
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - if checkpoint.is_some() { 130.0 } else { 0.0 };
+                let r = ui
+                    .allocate_ui(egui::vec2(w.max(120.0), 28.0), |ui| {
+                        fold_row(ui, t, is_open, Icon::CheckCircle, summary, false)
+                    })
+                    .inner;
+                if r.clicked() {
+                    out = Some(id.clone());
+                }
+                if let Some(cp) = checkpoint {
+                    if button_compact(ui, "Undo this turn", true).clicked() {
+                        out = Some(format!("undo:{cp}"));
+                    }
+                }
+            });
+            if is_open {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        for i in items {
+                            if let Some(t_id) = chat_item(ui, i, t, open, link, who) {
+                                out = Some(t_id);
+                            }
+                        }
+                    });
+                });
+            }
+            out
+        }
         Item::Divider(text) => {
             ui.add_space(6.0);
             ui.vertical_centered(|ui| {
@@ -3003,6 +3520,52 @@ fn chat_item(
             None
         }
     }
+}
+
+/// A row that opens and closes: chevron, icon, words; yellow while it runs.
+fn fold_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    open: bool,
+    icon: Icon,
+    text: &str,
+    running: bool,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 4, t.action_hover);
+    }
+    let x = rect.min.x + 4.0;
+    icons::paint(
+        ui,
+        if open {
+            Icon::ExpandMore
+        } else {
+            Icon::ChevronRight
+        },
+        Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)),
+        t.text_secondary,
+    );
+    let col = if running { t.running.fg } else { t.ok.fg };
+    icons::paint(
+        ui,
+        if running { Icon::Running } else { icon },
+        Rect::from_center_size(Pos2::new(x + 28.0, rect.center().y), Vec2::splat(16.0)),
+        col,
+    );
+    let g = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::FontId::new(12.0, crate::fonts::semibold()),
+        t.text_primary,
+    );
+    ui.painter().galley(
+        Pos2::new(x + 44.0, rect.center().y - g.size().y / 2.0),
+        g,
+        t.text_primary,
+    );
+    let label = text.to_string();
+    r.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone()));
+    r
 }
 
 /// What a tool call is called for people ("Bash" is a machine word).

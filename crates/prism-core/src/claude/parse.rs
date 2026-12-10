@@ -23,21 +23,34 @@ pub fn parse_line(line: &str) -> Vec<Event> {
         Some("user") => tool_results(&v),
         Some("rate_limit_event") => vec![rate_limit(&v)],
         Some("result") => result(&v),
-        Some("stream_event") => text_delta(&v).into_iter().collect(),
+        Some("stream_event") => delta(&v).into_iter().collect(),
         _ => Vec::new(),
     }
 }
 
-/// A piece of the answer's text (`--include-partial-messages`); other stream events are not used.
-fn text_delta(v: &Value) -> Option<Event> {
+/// A piece of the answer's text or of the thinking (`--include-partial-messages`); other stream
+/// events are not used.
+fn delta(v: &Value) -> Option<Event> {
     let e = &v["event"];
-    if e["type"] != "content_block_delta" || e["delta"]["type"] != "text_delta" {
+    if e["type"] != "content_block_delta" {
         return None;
     }
-    let text = e["delta"]["text"].as_str()?;
-    (!text.is_empty()).then(|| Event::TextDelta {
-        text: text.to_string(),
-    })
+    let d = &e["delta"];
+    match d["type"].as_str()? {
+        "text_delta" => {
+            let text = d["text"].as_str()?;
+            (!text.is_empty()).then(|| Event::TextDelta {
+                text: text.to_string(),
+            })
+        }
+        "thinking_delta" => {
+            let text = d["thinking"].as_str()?;
+            (!text.is_empty()).then(|| Event::ThinkingDelta {
+                text: text.to_string(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The result of a call: Claude's own spend or turn limit also raises a guard event first.
@@ -114,6 +127,13 @@ fn assistant(v: &Value) -> Vec<Event> {
             Some("text") => Some(Event::Text {
                 text: str_of(&b["text"]),
             }),
+            // Thinking the backend left empty (not shown, only signed) is not an event.
+            Some("thinking") => b["thinking"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| Event::Thinking {
+                    text: t.to_string(),
+                }),
             Some("tool_use") => Some(Event::ToolUse {
                 id: str_of(&b["id"]),
                 name: str_of(&b["name"]),
@@ -352,6 +372,36 @@ mod tests {
         let piece = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hal"}}}"#;
         assert_eq!(parse_line(piece), [Event::TextDelta { text: "Hal".into() }]);
         assert!(parse_line(r#"{"type":"system","subtype":"other"}"#).is_empty());
+    }
+
+    #[test]
+    fn thinking_comes_from_its_structured_fields_only() {
+        // Pieces while it is written (Claude Code's summarized thinking).
+        let piece = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Working out"}}}"#;
+        assert_eq!(
+            parse_line(piece),
+            [Event::ThinkingDelta {
+                text: "Working out".into()
+            }]
+        );
+        // An empty piece (thinking not shown, only counted) is nothing.
+        let empty = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}}}"#;
+        assert!(parse_line(empty).is_empty());
+        let sig = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}}"#;
+        assert!(parse_line(sig).is_empty());
+        // The whole block in the assistant message; a signed empty block is not an event.
+        let whole = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"17 times 23 is 391.","signature":"x"},{"type":"text","text":"391"}]}}"#;
+        assert_eq!(
+            parse_line(whole),
+            [
+                Event::Thinking {
+                    text: "17 times 23 is 391.".into()
+                },
+                Event::Text { text: "391".into() }
+            ]
+        );
+        let hidden = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"x"}]}}"#;
+        assert!(parse_line(hidden).is_empty());
     }
 
     #[test]

@@ -141,6 +141,25 @@ impl Gates {
     }
 }
 
+/// The gate files' bytes now, by name under `.prism/` (see [`crate::checkpoint::GateCopy`]).
+pub fn gate_bytes(ws: &Workspace) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, path: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        if path.is_dir() {
+            for e in std::fs::read_dir(path).into_iter().flatten().flatten() {
+                walk(base, &e.path(), out);
+            }
+        } else if let Ok(bytes) = std::fs::read(path) {
+            let name = path.strip_prefix(base).unwrap_or(path);
+            out.insert(name.to_string_lossy().replace('\\', "/"), bytes);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for p in GATE_PATHS {
+        walk(&ws.dir(), &ws.dir().join(p), &mut out);
+    }
+    out
+}
+
 fn collect(base: &Path, path: &Path, out: &mut BTreeMap<String, String>) {
     if path.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)

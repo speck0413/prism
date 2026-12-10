@@ -2,9 +2,11 @@
 
 use anyhow::{bail, Context, Result};
 use prism_core::backend::{self, TurnRequest};
+use prism_core::checkpoint::{CodeTurn, GateCopy};
 use prism_core::config::Config;
 use prism_core::dispatch;
 use prism_core::ext::{self, Extensions, Turn};
+use prism_core::modes::{self, ChatMode, Mode};
 use prism_core::reload::{Item, Reloadable};
 use prism_core::setup::{Overrides, Setup};
 use prism_core::stats::{self, GroupBy, Row};
@@ -529,6 +531,22 @@ struct Chat {
     topics: Option<Topics>,
     /// The backend the running session is on (empty before the first start).
     backend: String,
+    /// The mode the person chose (`/ask`, `/code`, `/plan`), kept under [`LINE_CHAT`]; `None`:
+    /// never chosen, the chat runs as it always did.
+    mode: Option<ChatMode>,
+    /// The Code turn running now; the printer ends it.
+    code: CodeSlot,
+    /// Gate files a Code turn changed, until the person answers.
+    gates: Arc<Mutex<Option<GateCopy>>>,
+}
+
+type CodeSlot = Arc<Mutex<Option<CodeTurn>>>;
+
+/// The line-mode chat's key for its mode and checkpoints.
+const LINE_CHAT: &str = "line";
+
+fn say(ws: &Workspace, key: &str, vars: &[(&str, &str)]) {
+    println!("{}", prism_core::templates::message(Some(ws), key, vars));
 }
 
 impl Chat {
@@ -541,15 +559,29 @@ impl Chat {
         } else {
             self.resume.clone()
         };
-        let mut req = setup.session(
-            &self.ws,
-            Overrides {
-                model: self.model_override.as_deref(),
-                resume: resume.as_deref(),
-                enabled_mcp: &self.enabled,
-                ..Overrides::default()
-            },
-        );
+        let mut req = match &self.mode {
+            // A chosen mode runs on its profile.
+            Some(m) => {
+                setup
+                    .chat_session(
+                        &self.ws,
+                        m.mode.kind(),
+                        self.model_override.as_deref(),
+                        resume.as_deref(),
+                        &self.enabled,
+                    )?
+                    .1
+            }
+            None => setup.session(
+                &self.ws,
+                Overrides {
+                    model: self.model_override.as_deref(),
+                    resume: resume.as_deref(),
+                    enabled_mcp: &self.enabled,
+                    ..Overrides::default()
+                },
+            ),
+        };
         // The wall between chats is the sandbox's: other chats' topic folders are hidden from the
         // agent (and from its Read tool) unless imported.
         if let Some(t) = &self.topics {
@@ -588,6 +620,8 @@ impl Chat {
             succeeded: self.succeeded.clone(),
             hints_seen: self.hints_seen.clone(),
             topics: self.topics.is_some(),
+            code: self.code.clone(),
+            gates: self.gates.clone(),
         };
         let printer = std::thread::spawn(move || printer.run(events));
         self.live = Some(Live { control, printer });
@@ -609,10 +643,85 @@ impl Chat {
         }
         self.retried = false;
         self.last_prompt = turn.prompt.clone();
+        match self.mode.as_ref().map(|m| m.mode) {
+            Some(Mode::Plan) => return self.plan_message(&turn.prompt),
+            Some(Mode::Code) => self.begin_code_turn(),
+            _ => {}
+        }
         if self.control()?.send(&turn.prompt)? == session::Delivery::Queued {
             println!("[queued]");
         }
         Ok(())
+    }
+
+    /// Before a Code turn (unless one is running): a checkpoint and a copy of the gate files.
+    fn begin_code_turn(&mut self) {
+        let mut slot = self.code.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let Some(mode) = self.mode.as_mut() else {
+            return;
+        };
+        let (turn, note) = CodeTurn::begin(&self.ws, LINE_CHAT, mode);
+        if let Some(n) = note {
+            println!("{n}");
+        }
+        *slot = Some(turn);
+    }
+
+    /// A message in Plan mode: the planner's interview, on the chat's plan.
+    fn plan_message(&mut self, text: &str) -> Result<()> {
+        let Some(mode) = self.mode.as_mut() else {
+            return Ok(());
+        };
+        let kind = mode.plan_kind(&self.ws);
+        let reply = prism_core::plan::chat_message(
+            &self.ws,
+            mode.plan.as_deref(),
+            kind,
+            text,
+            self.model_override.as_deref(),
+            &mut |_| {},
+        );
+        match reply {
+            Ok(r) => {
+                mode.planned(&self.ws, LINE_CHAT, &r);
+                println!("{}", r.text);
+                if let Some(e) = &r.error {
+                    println!("error: {e}");
+                }
+            }
+            Err(e) => println!("error: {e:#}"),
+        }
+        Ok(())
+    }
+
+    /// `/ask`, `/code`, `/plan`: switch, keep it, and restart the session on the new profile
+    /// when its tools change.
+    fn switch_mode(&mut self, word: &str) -> Result<()> {
+        let before = self.mode.as_ref().map(|m| m.mode.kind());
+        let mut mode = self.mode.clone().unwrap_or_default();
+        match modes::switch(&self.ws, LINE_CHAT, &mut mode, word) {
+            Ok((note, _)) => {
+                let after = Some(mode.mode.kind());
+                self.mode = Some(mode);
+                say(&self.ws, note, &[]);
+                if before != after {
+                    self.restart()?;
+                }
+            }
+            Err(key) => say(&self.ws, key, &[]),
+        }
+        Ok(())
+    }
+
+    /// `/undo [turn]`.
+    fn undo(&mut self, turn: Option<&str>) {
+        if self.code.lock().unwrap().is_some() {
+            return say(&self.ws, "undo_wait", &[]);
+        }
+        println!("{}", modes::undo_turn(&self.ws, LINE_CHAT, turn).0);
     }
 
     /// Do what topics asked: show its lines, change thread, keep text for the next message, send.
@@ -759,9 +868,33 @@ struct Printer {
     succeeded: Arc<AtomicBool>,
     hints_seen: Arc<Mutex<HashSet<String>>>,
     topics: bool,
+    code: CodeSlot,
+    gates: Arc<Mutex<Option<GateCopy>>>,
 }
 
 impl Printer {
+    /// After a Code turn: what it changed, and a question when it changed gate files.
+    fn end_code_turn(&self) {
+        let Some(turn) = self.code.lock().unwrap().take() else {
+            return;
+        };
+        let end = turn.end(&self.ws, LINE_CHAT);
+        if let Some((_, files)) = end.checkpoint.as_ref().filter(|(_, f)| !f.is_empty()) {
+            let n = files.len().to_string();
+            say(
+                &self.ws,
+                "code_turn_changed",
+                &[("n", &n), ("files", &files.join(", "))],
+            );
+        }
+        if !end.gates_changed.is_empty() {
+            let files = end.gates_changed.join(", ");
+            say(&self.ws, "gates_changed_chat", &[("files", &files)]);
+            say(&self.ws, "gates_line", &[]);
+            *self.gates.lock().unwrap() = Some(end.gates);
+        }
+    }
+
     fn run(self, events: std::sync::mpsc::Receiver<Event>) {
         let models = prism_core::models::Models::new(&self.config);
         let mut files: Vec<String> = Vec::new();
@@ -805,6 +938,7 @@ impl Printer {
                 Event::Done(d) => {
                     *self.sid.lock().unwrap() = d.session_id.clone();
                     self.succeeded.store(true, Ordering::SeqCst);
+                    self.end_code_turn();
                     if catalogue::availability(&self.model) != Some(true) {
                         catalogue::mark(&self.model, true);
                     }
@@ -871,6 +1005,9 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         hints_seen: Arc::new(Mutex::new(HashSet::new())),
         topics: None,
         backend: String::new(),
+        mode: modes::kept_mode(&ws, LINE_CHAT),
+        code: Arc::new(Mutex::new(None)),
+        gates: Arc::new(Mutex::new(None)),
     };
     if chat.rl.setup.config.topics.enabled {
         chat.topics = Some(Topics::open(
@@ -948,6 +1085,29 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
             Msg::Line(line) => line,
         };
         let mut line = line.trim().to_string();
+        // Gate files a Code turn changed: `keep` keeps them; anything else puts them back first.
+        let asked = chat.gates.lock().unwrap().take();
+        if let Some(copy) = asked {
+            if line == "keep" {
+                say(&ws, "gates_kept", &[]);
+                continue;
+            }
+            if let Err(e) = copy.restore(&ws) {
+                say(&ws, "undo_failed", &[("why", &format!("{e:#}"))]);
+            }
+            say(&ws, "gates_put_back", &[]);
+            if line == "restore" {
+                continue;
+            }
+        }
+        if let Some((mode, arg)) = modes::mode_command(&line) {
+            chat.switch_mode(&format!("{} {arg}", mode.word()))?;
+            continue;
+        }
+        if let Some(turn) = modes::undo_command(&line) {
+            chat.undo(turn);
+            continue;
+        }
         // Topics: an answer to the offer or the picker, then the topic commands.
         let mut handled = false;
         while let Some(t) = chat.topics.as_mut() {

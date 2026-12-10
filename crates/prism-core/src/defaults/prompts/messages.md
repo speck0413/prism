@@ -184,6 +184,28 @@ plan_ledger_open: The interview closed with some of your answers not accounted f
 plan_empty: The model sent back nothing. Send your message again.
 plan_no_task_list: Prism has no task list yet, so the tickets are saved as files in the plan folder.
 plan_cli_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call), or type text. `all` confirms the open lines. A blank line sends; /leave saves and quits.
+mode_unknown: The modes are Ask, Code and Plan.
+mode_plan_kind: After /plan you can say new, feature or bug, or nothing.
+mode_now_ask: Ask mode: answers only. It can read the project but never changes it.
+mode_now_code: Code mode: it can edit files and run commands in the sandbox. Each turn can be undone.
+mode_now_plan: Plan mode: say what you want to build, change or fix. Prism plans it with you, then makes the spec and the cards.
+undo_wait: Wait until the answer is finished, then undo.
+undo_done: Undone: {{n}} file(s) are back as they were before that turn.
+undo_failed: That couldn't be undone: {{why}}
+code_turn_changed: Changed {{n}} file(s): {{files}}. /undo puts them back.
+gates_line: Type keep to keep the change; anything else puts them back first.
+plan_wait: Wait until the planner has answered, then write again.
+undo_none: Nothing to undo: no Code turn of this chat that changed files is left.
+checkpoint_failed: Prism couldn't save a checkpoint, so this turn can't be undone: {{why}}
+checkpoint_no_git: This folder doesn't use git, so Code turns can't be undone here.
+gates_changed_chat: This turn changed Prism's own settings files: {{files}}. These files decide what an agent may do, so Prism doesn't keep such a change without you. Put them back, or keep the change if you asked for it.
+gates_restore: Put them back
+gates_keep: Keep the change
+gates_put_back: Prism's settings files are back as they were before that turn.
+gates_kept: The change to Prism's settings files is kept.
+plan_chat_help: Answer lines by number (4: ok, 7: your wording, 9: agent's call), or write anything else. `all` confirms the open lines.
+plan_chat_done: Plan done: {{tickets}} cards, saved in {{files}}. They are on the Plan screen; your next message here starts a new plan.
+plan_chat_nothing: Answer a line by its number, or write something, then send.
 plan_cli_saved: Saved. Resume with: prism plan --resume {{id}}
 build_waiting: Waiting on {{id}} {{title}}, which needs you.
 build_commit_failed: The work passed its check but could not be committed. Show evidence has the reason.

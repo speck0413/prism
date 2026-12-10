@@ -345,6 +345,10 @@ impl App {
         if let Some(v) = self.viewing() {
             right.push_str(&format!("● {v}  "));
         }
+        right.push_str(&format!(
+            "{} mode  ",
+            prism_core::words::mode(self.chat.mode.mode)
+        ));
         if let Some(r) = self.chat.last_route {
             right.push_str(&format!("{}  ", prism_core::words::kind(r)));
         }

@@ -543,6 +543,10 @@ enum Work {
     Seen(Event),
     /// The person answered the question `id` with `key`.
     Choose(String, String),
+    /// The person picked the chat's mode (`ask`, `code`, `plan`).
+    Mode(String),
+    /// "Undo this turn": the Code turn of checkpoint `id`.
+    Undo(String),
 }
 
 /// A holder that does what a chat on this machine does with each message: a question or a web
@@ -572,9 +576,18 @@ impl Routed {
             chat: None,
             pending: None,
             asked: 0,
+            mode: modes::ChatMode::default(),
+            mode_key: String::new(),
+            code_turn: None,
+            gates_asked: None,
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat);
+        } else {
+            // A holder without a chat keeps its mode under its own id.
+            worker.mode_key = cx.state.lock().map(|s| s.id.clone()).unwrap_or_default();
+            worker.mode = modes::chat_mode(&worker.ws, &worker.mode_key);
+            worker.mode_event();
         }
         std::thread::spawn(move || {
             let mut w = worker;
@@ -583,6 +596,8 @@ impl Routed {
                     Work::Line(text, cid, opts) => w.handle(&text, cid, opts),
                     Work::Seen(e) => w.seen(e),
                     Work::Choose(id, key) => w.choose(&id, &key),
+                    Work::Mode(word) => w.set_mode(&word, true),
+                    Work::Undo(id) => w.undo(Some(&id)),
                 }
             }
         });
@@ -617,6 +632,12 @@ impl Driver for Routed {
                 }
             }
             "reload" => l.stale = true,
+            c if c.starts_with("mode ") => {
+                let _ = self.work.send(Work::Mode(c[5..].trim().to_string()));
+            }
+            c if c.starts_with("undo ") => {
+                let _ = self.work.send(Work::Undo(c[5..].trim().to_string()));
+            }
             c if c.starts_with("choose ") => {
                 // `choose <id> <key>`: the answer to a question the holder asked (`Event::Ask`).
                 let mut w = c.split_whitespace().skip(1);
@@ -679,6 +700,14 @@ struct Worker {
     pending: Option<Pending>,
     /// Questions asked so far (their ids).
     asked: u64,
+    /// The chat's mode (Ask, Code or Plan) and the plan its Plan mode is on, kept per chat.
+    mode: modes::ChatMode,
+    /// What the mode is kept under: the chat's id (or the holder's when it has no chat).
+    mode_key: String,
+    /// The Code turn running now: its checkpoint (none outside git) and the gate files before it.
+    code_turn: Option<prism_core::checkpoint::CodeTurn>,
+    /// The question about changed gate files, while it waits: its id and the files as they were.
+    gates_asked: Option<(String, prism_core::checkpoint::GateCopy)>,
 }
 
 /// A message Auto wants another model for, waiting for the person's answer.
@@ -740,8 +769,58 @@ impl Worker {
             }
             self.replay(t);
         }
+        self.mode_key = c
+            .topics
+            .as_ref()
+            .map(|t| t.index.chat.clone())
+            .unwrap_or_else(|| {
+                self.cx
+                    .state
+                    .lock()
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default()
+            });
+        self.mode = modes::chat_mode(&self.ws, &self.mode_key);
         self.chat = Some(c);
         self.topics_event();
+        self.mode_event();
+    }
+
+    /// The chat's mode, for every viewer.
+    fn mode_event(&self) {
+        self.cx.emit(&Event::Mode {
+            mode: self.mode.mode.word().to_string(),
+        });
+    }
+
+    fn say(&self, key: &str, vars: &[(&str, &str)]) {
+        self.note(prism_core::templates::message(Some(&self.ws), key, vars));
+    }
+
+    /// Switch the chat to the mode `word` (an argument after `plan` says what kind of plan the
+    /// next one is); `quiet` when the picker did it (the chip shows it, no note).
+    fn set_mode(&mut self, word: &str, quiet: bool) {
+        match modes::switch(&self.ws, &self.mode_key, &mut self.mode, word) {
+            Ok((note, changed)) => {
+                self.mode_event();
+                if !quiet || changed {
+                    self.say(note, &[]);
+                }
+            }
+            Err(key) => self.say(key, &[]),
+        }
+    }
+
+    /// "Undo this turn" for the Code turn of checkpoint `id` (`None`: the last one).
+    fn undo(&mut self, id: Option<&str>) {
+        if self.busy() {
+            return self.say("undo_wait", &[]);
+        }
+        let (text, undone) = modes::undo_turn(&self.ws, &self.mode_key, id);
+        if let Some((id, files)) = undone {
+            self.cx.emit(&Event::Undone { id, files });
+        }
+        self.note(text);
     }
 
     /// The current topic's conversation so far, as the events a viewer shows.
@@ -749,7 +828,7 @@ impl Worker {
         use prism_core::topic_edit::Block;
         for b in t.blocks() {
             match b {
-                Block::Turn { user, answer, .. } => {
+                Block::Turn { user, answer, meta } => {
                     if !user.trim().is_empty() {
                         // The lines that named attached files show as the files again.
                         let (files, text) = modes::split_attachments(Some(&self.ws), &user);
@@ -758,6 +837,19 @@ impl Worker {
                             cid: None,
                             files,
                         });
+                    }
+                    // What the turn did, as its one-line row (with Undo while it can be undone).
+                    if let Some(m) = prism_core::topic_edit::TurnMeta::parse(&meta) {
+                        let chat = t.index.chat.clone();
+                        let checkpoint = m
+                            .checkpoint
+                            .filter(|c| prism_core::checkpoint::can_undo(&self.ws.root, &chat, c));
+                        if !m.tools.is_empty() || checkpoint.is_some() {
+                            self.cx.emit(&Event::Activity {
+                                tools: m.tools,
+                                checkpoint,
+                            });
+                        }
                     }
                     if !answer.trim().is_empty() {
                         self.cx.emit(&Event::Text { text: answer });
@@ -883,6 +975,13 @@ impl Worker {
                     .note("Put it in front of a run: /run:start /test:none tidy the readme");
             }
             _ => {}
+        }
+        if let Some((mode, arg)) = modes::mode_command(&line) {
+            let word = format!("{} {arg}", mode.word());
+            return self.set_mode(word.trim(), false);
+        }
+        if let Some(turn) = modes::undo_command(&line) {
+            return self.undo(turn);
         }
         if let Some(q) = modes::web_question(&line) {
             if q.is_empty() {
@@ -1100,6 +1199,18 @@ impl Worker {
     /// One message: `/web` is research, anything else a plain chat turn (a message sent while a
     /// turn runs joins it, on the profile it has). What waits to ride along goes in front.
     fn message(&mut self, text: &str, web: bool) {
+        // Changed gate files not answered for: put back before anything else runs.
+        if let Some((id, copy)) = self.gates_asked.take() {
+            let _ = copy.restore(&self.ws);
+            self.cx.emit(&Event::Answered {
+                id,
+                key: "restore".into(),
+            });
+            self.say("gates_put_back", &[]);
+        }
+        if self.mode.mode == modes::Mode::Plan && !web {
+            return self.plan_message(text);
+        }
         let mut prompt = text.to_string();
         let busy = self.busy();
         if let Some(c) = self.chat.as_mut() {
@@ -1122,7 +1233,7 @@ impl Worker {
                 .as_ref()
                 .map_or(Kind::Ask, |p| p.kind)
         } else {
-            Kind::Ask
+            self.mode.mode.kind()
         };
         if !busy && self.auto_route(text, &prompt, kind) {
             return;
@@ -1205,6 +1316,22 @@ impl Worker {
     /// The answer to the question `id`: `switch` moves the chat to the offered model, anything
     /// else keeps it; the held message goes on either way.
     fn choose(&mut self, id: &str, key: &str) {
+        if self.gates_asked.as_ref().is_some_and(|(g, _)| g == id) {
+            let Some((id, copy)) = self.gates_asked.take() else {
+                return;
+            };
+            let keep = key == "keep";
+            if !keep {
+                if let Err(e) = copy.restore(&self.ws) {
+                    self.say("undo_failed", &[("why", &format!("{e:#}"))]);
+                }
+            }
+            self.cx.emit(&Event::Answered {
+                id,
+                key: if keep { "keep" } else { "restore" }.into(),
+            });
+            return self.say(if keep { "gates_kept" } else { "gates_put_back" }, &[]);
+        }
         if self.pending.as_ref().is_none_or(|p| p.id != id) {
             return;
         }
@@ -1230,8 +1357,124 @@ impl Worker {
         self.cx.emit(&Event::Routed {
             route: kind.word().to_string(),
         });
+        if kind == Kind::Code && self.code_turn.is_none() {
+            self.begin_code_turn();
+        }
         self.deliver(&setup, text, kind);
         self.save_profile();
+    }
+
+    /// Before a Code turn: a checkpoint of the project (when it uses git) and a copy of the gate
+    /// files.
+    fn begin_code_turn(&mut self) {
+        let (turn, note) =
+            prism_core::checkpoint::CodeTurn::begin(&self.ws, &self.mode_key, &mut self.mode);
+        if let Some(n) = note {
+            self.note(n);
+        }
+        self.code_turn = Some(turn);
+    }
+
+    /// After a Code turn: the files it changed (with Undo), and a question when it changed a
+    /// gate file. Returns the checkpoint when the turn changed files.
+    fn end_code_turn(&mut self) -> Option<String> {
+        let end = self.code_turn.take()?.end(&self.ws, &self.mode_key);
+        let kept = end.undoable();
+        if let Some((id, files)) = &end.checkpoint {
+            self.cx.emit(&Event::Checkpoint {
+                id: id.clone(),
+                files: files.clone(),
+            });
+        }
+        if !end.gates_changed.is_empty() {
+            self.asked += 1;
+            let id = format!("gates-{}", self.asked);
+            let text = prism_core::templates::message(
+                None,
+                "gates_changed_chat",
+                &[("files", &end.gates_changed.join(", "))],
+            );
+            let label = |k: &str| prism_core::templates::message(None, k, &[]);
+            self.cx.emit(&Event::Ask {
+                id: id.clone(),
+                text,
+                choices: vec![
+                    prism_core::stream::TopicChoice {
+                        key: "restore".into(),
+                        label: label("gates_restore"),
+                        on: true,
+                    },
+                    prism_core::stream::TopicChoice {
+                        key: "keep".into(),
+                        label: label("gates_keep"),
+                        on: false,
+                    },
+                ],
+            });
+            self.gates_asked = Some((id, end.gates));
+        }
+        kept
+    }
+
+    /// A message of a chat in Plan mode: the interview of "Plan it with me", on the chat's plan.
+    fn plan_message(&mut self, text: &str) {
+        if let Some(c) = self.chat.as_mut() {
+            c.turn_asked = prism_core::topics::now();
+        }
+        self.cx.set_status(Status::Working);
+        self.cx.emit(&Event::Routed {
+            route: "plan".into(),
+        });
+        let kind = self.mode.plan_kind(&self.ws);
+        let model = {
+            let l = self.live.lock().unwrap();
+            l.model_override.clone()
+        };
+        let cx = self.cx.clone();
+        let reply = prism_core::plan::chat_message(
+            &self.ws,
+            self.mode.plan.as_deref(),
+            kind,
+            text,
+            model.as_deref(),
+            &mut |piece| {
+                cx.emit(&Event::TextDelta {
+                    text: piece.to_string(),
+                });
+            },
+        );
+        match reply {
+            Ok(r) => {
+                self.mode.planned(&self.ws, &self.mode_key, &r);
+                self.cx.emit(&Event::Text {
+                    text: r.text.clone(),
+                });
+                if let Some(e) = &r.error {
+                    self.note(e.clone());
+                }
+                if let Some(c) = self.chat.as_mut() {
+                    let asked = std::mem::take(&mut c.turn_asked);
+                    if let Some(t) = c.topics.as_mut() {
+                        let at = prism_core::topics::now();
+                        let meta = prism_core::topic_edit::TurnMeta {
+                            asked: if asked > 0 { asked } else { at },
+                            at,
+                            cost_usd: r.cost,
+                            ..Default::default()
+                        };
+                        let tokens = t.index.current().tokens;
+                        t.turn_done_with("", tokens, &[], &r.text, &meta);
+                    }
+                }
+                self.cx.emit(&Event::Done(prism_core::stream::Done {
+                    cost_usd: r.cost,
+                    ..Default::default()
+                }));
+            }
+            Err(e) => self.say_error(&format!("{e:#}")),
+        }
+        self.topics_event();
+        self.idle_if_quiet();
     }
 
     /// An event of the live session: what a chat's topics keep of the turn, recorded when it ends.
@@ -1257,6 +1500,8 @@ impl Worker {
                 c.turn_tokens = Some(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens)
             }
             Event::Done(d) => {
+                let checkpoint = self.end_code_turn();
+                let Some(c) = self.chat.as_mut() else { return };
                 let text = std::mem::take(&mut c.turn_text);
                 let files = std::mem::take(&mut c.turn_files);
                 let changed = std::mem::take(&mut c.turn_changed);
@@ -1275,6 +1520,7 @@ impl Worker {
                         input_tokens: d.usage.input_tokens,
                         output_tokens: d.usage.output_tokens,
                         tools,
+                        checkpoint,
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
                     let backend = self.live.lock().unwrap().backend.clone();

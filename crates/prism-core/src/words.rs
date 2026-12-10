@@ -8,6 +8,70 @@ pub fn kind(k: crate::modes::Kind) -> &'static str {
     match k {
         Kind::Ask => "Chat",
         Kind::Research => "Web search",
+        Kind::Code => "Code",
+    }
+}
+
+/// A chat's mode as its chip and picker say it.
+pub fn mode(m: crate::modes::Mode) -> &'static str {
+    use crate::modes::Mode;
+    match m {
+        Mode::Ask => "Ask",
+        Mode::Code => "Code",
+        Mode::Plan => "Plan",
+    }
+}
+
+/// One line under each mode in the picker: what the agent may do in it.
+pub fn mode_about(m: crate::modes::Mode) -> &'static str {
+    use crate::modes::Mode;
+    match m {
+        Mode::Ask => "Answers questions. It can read the project but never changes it.",
+        Mode::Code => "Edits files and runs commands in the sandbox. You can undo each turn.",
+        Mode::Plan => "Plans a change with you, then makes the spec and the cards.",
+    }
+}
+
+/// One line for what a turn did, from its tool names: "Thought, read 2 files, ran 1 command".
+pub fn activity<'a>(tools: impl IntoIterator<Item = &'a str>, thought: bool) -> String {
+    const KINDS: [(&[&str], &str, &str, &str); 5] = [
+        (&["read"], "read", "file", "files"),
+        (&["grep", "glob", "ls", "find"], "searched", "time", "times"),
+        (
+            &["edit", "multiedit", "write", "notebookedit"],
+            "edited",
+            "file",
+            "files",
+        ),
+        (&["bash"], "ran", "command", "commands"),
+        (&["websearch", "webfetch"], "looked up", "page", "pages"),
+    ];
+    let mut counts: Vec<((&str, &str, &str), usize)> = Vec::new();
+    for name in tools {
+        let lower = name.to_ascii_lowercase();
+        let k = KINDS
+            .iter()
+            .find(|(names, ..)| names.contains(&lower.as_str()))
+            .map_or(("used", "tool", "tools"), |(_, w, one, many)| {
+                (*w, *one, *many)
+            });
+        match counts.iter_mut().find(|(c, _)| c.0 == k.0) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((k, 1)),
+        }
+    }
+    let mut parts: Vec<String> = counts
+        .iter()
+        .map(|((w, one, many), n)| format!("{w} {n} {}", if *n == 1 { one } else { many }))
+        .collect();
+    if thought {
+        parts.insert(0, "thought".into());
+    }
+    let line = parts.join(", ");
+    let mut c = line.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => "Done".into(),
     }
 }
 
@@ -107,6 +171,16 @@ pub const QUEUED_NOTE: &str = "Queued – read at the next step";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_in_one_line() {
+        assert_eq!(
+            activity(["Read", "Read", "Bash", "Edit", "mcp__x"], true),
+            "Thought, read 2 files, ran 1 command, edited 1 file, used 1 tool"
+        );
+        assert_eq!(activity([], false), "Done");
+        assert_eq!(activity([], true), "Thought");
+    }
 
     #[test]
     fn kinds_and_models_read_plainly() {

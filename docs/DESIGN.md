@@ -902,10 +902,11 @@ the user refers to something not in this conversation. The line rides with a thr
 message, with a message that has an `@word` (such a message never triggers routing: it stays put
 and the agent searches), and with the next message after an import. The prism does not parse
 prose to decide; the agent greps. (A measured rule behind this: give a path, not the content;
-pasting a log cost 4-7 times its path.) Plain chat turns have the read-only tools by default (`[modes] ask_tools = ["Read", "Grep",
-"Glob"]`, owner's decision 2026-12-07): the agent can search the workspace and this chat's topic
-files, never edit or run anything; other chats stay hidden by the sandbox wall unless imported or
-`search = "all"`. The line gives full paths (Claude Code's Read takes absolute paths only; with
+pasting a log cost 4-7 times its path.) A chat in Ask mode (the default, see "Chat modes") has the
+read-only tools (`[modes] ask_tools = ["Read", "Grep", "Glob"]`): the agent can search the
+workspace and this chat's topic files, never edit or run anything; other chats stay hidden by the
+sandbox wall unless imported or `search = "all"`. (The 2026-12-07 rule "plain chat turns are
+read-only" is replaced by the modes: Code mode edits and runs.) The line gives full paths (Claude Code's Read takes absolute paths only; with
 relative ones Haiku failed to open the file) and rides again whenever the known topics changed since
 the thread's session was told, so "we talked about ..." works without an `@`. Live check (Haiku,
 2026-12-07): `@we discussed the mixer` and "we talked about a mixer earlier" both found the answer
@@ -1028,6 +1029,47 @@ work bigger than one run; a single change still goes through `prism run`.
   dependents red while the others go on. The state of every card is in the plan file, so a stopped
   build or a closed Prism carries on from the first card that is not green. Gate files are held to
   the build's snapshot across cards (see Trust boundary).
+
+## Chat modes and the activity view
+Owner principle (2026-12-10): **the chat can do everything; the other screens are tuned views** of
+the same work (Plan, Runs, Changes). Each chat has a mode, chosen beside the model picker (the
+web chip and sheet, the window's Ask/Code/Plan row, the terminal's status bar shows it) or with
+`/ask`, `/code`, `/plan [new|feature|bug]` in every front end, `prism chat` included. The mode is
+kept per chat in `.prism/runs/chat-mode.json` (`modes::ChatMode`; the key is the chat's id, the
+holder's id for a chat without topics, `line` for `prism chat`, `tui` and `window` for the local
+terminal and window chats without topics).
+- **Ask** (default): the read-only tools above.
+- **Code**: the `run` role's tools and allow rules (`modes::chat_session` with `Kind::Code`, through
+  `profile::effective_allow`), with the same deny list, sandbox and permission mode as every call
+  (they come from the session spec). Asks and risky actions raise cards as in a run.
+- **Plan**: each message goes to Plan it with me (`plan::chat_message`, the same interview,
+  templates and `.prism/plans/<id>/plan.json` as the Plan screen); the reply is the numbered draft
+  (`plan::text_of`) and how to answer (`3: ok`, `all`). The chat stays on that plan until it is done.
+
+**Checkpoints and Undo** (`checkpoint.rs`). Before each Code turn the working tree (tracked and
+untracked files; ignored files and `.prism/` stay out) is committed with a private index file under
+`refs/prism/checkpoints/<chat>/<n>`, and again under `<n>-done` when the turn ends if anything
+changed. The person's branch, index and stash are never touched. "Undo this turn" (the turn's row,
+the right panel's list of Code turns, `/undo [n]`) puts back the files that differ (as they were
+before the turn) and removes the files the turn created, then deletes `<n>-done`, so a turn is
+undone once. A folder without git has no checkpoints, and the chat says so. The changed files
+show in "Files changed in this chat" and the Changes tab like any other edit.
+
+**Gate files in a Code turn.** Claude's Edit and Write are denied on `.prism/**` for every call. A
+Code turn can still change a gate file another way (Bash), so the holder keeps the gate files'
+bytes before the turn (`GateCopy`, `.prism` is not in git) and compares after it. A change raises a
+Needs-you card: "Put them back" (the default) or "Keep the change"; a new message before an answer
+puts them back. This is the run's rule (a changed gate file is never kept silently), with the
+person able to keep a change they asked for.
+
+**Activity view.** A turn's thinking and tool calls are one group: open while the turn runs (the
+web caps it at half the chat's height and follows it), one row when it is done ("Thought, read 2
+files, ran 1 command", `words::activity`), with the tool cards inside; only the last answer stays
+open. Replayed turns show their row from the topic file (tools, checkpoint). Tool output scrolls
+inside its card and Copy (input, output, both) copies the full text. Thinking comes only from the
+structured fields (Claude's `thinking_delta` and `thinking` blocks, which the CLI fills only with
+`showThinkingSummaries`, set for live sessions that ask for partial messages; pi's `thinking_delta`
+and `thinking` blocks), shows live and folds when the turn is done; it never goes into topic files.
 
 ## Extensions (embedded JavaScript)
 Goal: like pi's TypeScript extensions, an agent can extend the prism by dropping a file in the

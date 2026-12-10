@@ -86,6 +86,18 @@ while IFS= read -r line; do
     else
       reply="handled slow"
     fi
+  elif [ "$text" = think ]; then
+    # Thinking in pieces, then the whole block.
+    echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Weighing the "}}}'
+    echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"two options."}}}'
+    echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Weighing the two options."}],"usage":{}}}'
+    reply="thought it over"
+  elif [ -f "$D/run.$text" ]; then
+    # A Code turn's edit: an Edit call, and the script makes the change.
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt"}}],"usage":{}}}'
+    bash "$D/run.$text"
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}'
+    reply="edited it"
   else
     reply="echo $text"
   fi

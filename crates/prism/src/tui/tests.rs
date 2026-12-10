@@ -68,6 +68,18 @@ case "$*" in
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"mixer","path":"'"$f"'"}}],"usage":{}}}'
       echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"g1","content":"'"$found"'"}]}}'
       reply="found: $found"
+    elif [ "$text" = think ]; then
+      # Thinking in pieces, then the whole block.
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Weighing the "}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"two options."}}}'
+      echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Weighing the two options."}],"usage":{}}}'
+      reply="thought it over"
+    elif [ -f "$D/run.$text" ]; then
+      # A Code turn's edit: an Edit call, and the script makes the change.
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt"}}],"usage":{}}}'
+      bash "$D/run.$text"
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}'
+      reply="edited it"
     else
       reply="echo $text"
     fi
@@ -393,6 +405,65 @@ fn slash_commands_remember_model_reload_and_unknown() {
 }
 
 // ---------------------------------------------------------------- modes
+
+#[test]
+fn code_mode_turns_fold_into_a_row_and_undo_puts_the_files_back() {
+    let mut t = T::new();
+    let root = t.ws.root.clone();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+    std::fs::write(root.join("a.txt"), "before\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(t.path("t/run.edit"), "echo after > a.txt\n").unwrap();
+    t.type_text("/code");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Code mode: it can edit files");
+    t.assert_frame("Code mode  ");
+    t.type_text("edit");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Changed 1 file(s): a.txt.");
+    let frame = t.wait_frame("Edited 1 file  · /undo 1 puts it back");
+    assert!(frame.contains("edited it"), "{frame}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "after\n"
+    );
+    // The Code turn ran on the run role's tools.
+    let argv = std::fs::read_to_string(t.path("t/argv.live.1")).unwrap();
+    assert!(argv.contains("Edit"), "{argv:?}");
+    t.shot("chat-code-turn-row");
+    t.type_text("/undo");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Undone: 1 file(s)");
+    t.assert_not_frame("/undo 1 puts it back");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "before\n"
+    );
+    // Thinking shows, and folds into the turn's row when it is done.
+    t.type_text("think");
+    t.key(KeyCode::Enter);
+    let frame = t.wait_frame("thought it over");
+    assert!(frame.contains("▸ ✓ Thought"), "{frame}");
+    assert!(!frame.contains("Weighing the two options."), "{frame}");
+    t.type_text("/ask");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Ask mode: answers only");
+    t.assert_frame("Ask mode  ");
+}
 
 // ---------------------------------------------------------------- tabs
 

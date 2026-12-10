@@ -1328,6 +1328,157 @@ fn ask(
     Ok(text)
 }
 
+// ---- "Plan it with me" in a chat --------------------------------------------------------------
+
+fn chip(l: &Line) -> &'static str {
+    match (l.state, l.assumed) {
+        (State::Open, true) => "  [assumed]",
+        (State::Open, false) => "",
+        (State::Confirmed, _) => "  [confirmed]",
+        (State::Changed, _) => "  [changed]",
+        (State::YourCall, _) => "  [agent's call]",
+    }
+}
+
+/// A turn's blocks as plain text with the lines' numbers and states: what `prism plan` prints
+/// and a chat in Plan mode shows (the area headers in bold for a chat's markdown).
+pub fn text_of(p: &Plan, blocks: &[Block], markdown: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for b in blocks {
+        match b {
+            Block::Stage(_) => {}
+            Block::Area { n, of, name } => {
+                out.push(String::new());
+                out.push(if markdown {
+                    format!("**Area {n} of {of}: {name}**")
+                } else {
+                    format!("Area {n} of {of}: {name}")
+                });
+            }
+            Block::Line { id, text, .. } => match p.lines.get(id) {
+                Some(l) => out.push(format!("  {}. {}{}", l.id, shown(&l.text), chip(l))),
+                None => out.push(format!("  {id}. {}", shown(text))),
+            },
+            Block::Prose(s) => out.push(s.clone()),
+            Block::Done { reason, tickets } => {
+                out.push(String::new());
+                out.push(format!("DONE: {}", shown(reason)));
+                if let Some(t) = tickets {
+                    out.push(format!("{} tickets", t.len()));
+                }
+            }
+        }
+    }
+    let pr = p.progress();
+    let stage = stage_label(&pr.stage);
+    out.push(String::new());
+    out.push(format!(
+        "[{}{}{}]",
+        stage,
+        if stage.is_empty() { "" } else { " · " },
+        pr.text()
+    ));
+    out.join("\n")
+}
+
+/// What the next plan of a chat is when the person did not say: a feature of the project when it
+/// has a plan or files of its own, else a new app.
+pub fn chat_kind(ws: &Workspace) -> Mode {
+    let has_files = std::fs::read_dir(&ws.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| !matches!(e.file_name().to_str(), Some(".prism" | ".git")));
+    if has_files || !Plan::all(ws).is_empty() {
+        Mode::Feature
+    } else {
+        Mode::New
+    }
+}
+
+/// One message of a chat in Plan mode, and what came of it.
+#[derive(Debug, Clone, Default)]
+pub struct ChatReply {
+    /// The plan the chat is on now.
+    pub id: String,
+    /// The interviewer's turn as the chat shows it, with how to answer (or that the plan is done).
+    pub text: String,
+    /// The plan is finished (spec and cards saved): the chat's next plan is a new one.
+    pub done: bool,
+    /// What this message cost.
+    pub cost: f64,
+    pub error: Option<String>,
+}
+
+/// A message typed in a chat in Plan mode: the idea of a new plan of `kind` when the chat is on
+/// none (or on a finished one), else the answers to the last draft (`4: ok`, `7: change: ...`,
+/// `all` confirms the open lines) and anything else typed. Runs the same interview as the Plan
+/// screen and `prism plan`; the agent's text streams to `on_text`.
+pub fn chat_message(
+    ws: &Workspace,
+    plan: Option<&str>,
+    kind: Mode,
+    typed: &str,
+    model: Option<&str>,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<ChatReply> {
+    let open = plan
+        .and_then(|id| Plan::load(ws, id))
+        .filter(|p| p.finished.is_none());
+    let (mut p, message) = match open {
+        Some(mut p) => {
+            let typed = if typed.trim().eq_ignore_ascii_case("all") {
+                p.confirm_open_in_last();
+                ""
+            } else {
+                typed
+            };
+            if typed.trim().is_empty() && !p.has_unsent() {
+                return Ok(ChatReply {
+                    id: p.id.clone(),
+                    error: Some(templates::message(Some(ws), "plan_chat_nothing", &[])),
+                    ..ChatReply::default()
+                });
+            }
+            let m = p.compose(typed);
+            (p, m)
+        }
+        None => {
+            let depth = crate::config::Config::load(ws)
+                .map(|c| c.plan.depth_for(kind))
+                .unwrap_or_else(|_| crate::config::PlanConfig::default().depth_for(kind));
+            (
+                Plan::with_depth(typed.trim(), kind, depth),
+                typed.trim().to_string(),
+            )
+        }
+    };
+    let spent = p.cost;
+    let t = turn(ws, &mut p, &message, model, on_text)?;
+    let mut text = text_of(&p, &t.blocks, true);
+    let done = p.finished.is_some();
+    let tail = match &p.finished {
+        Some(f) => templates::message(
+            Some(ws),
+            "plan_chat_done",
+            &[
+                ("tickets", &f.tickets.to_string()),
+                ("files", &f.files.join(", ")),
+            ],
+        ),
+        None => templates::message(Some(ws), "plan_chat_help", &[]),
+    };
+    text.push_str("\n\n");
+    text.push_str(&tail);
+    Ok(ChatReply {
+        id: p.id.clone(),
+        text,
+        done,
+        cost: (p.cost - spent).max(0.0),
+        error: t.error,
+    })
+}
+
 /// A one-off question to the interviewer's model about the finished plan: the system prompt is
 /// the template `template`, the plan's spec and tickets are in `prompt`. It never touches the
 /// interview's own session, only adds its cost.

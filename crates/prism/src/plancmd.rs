@@ -3,46 +3,11 @@
 //! and saved state as the window; the plan can be left and resumed.
 
 use anyhow::{bail, Result};
-use prism_core::plan::{self, Block, Plan, State};
+use prism_core::plan::{self, Plan};
 use std::io::{BufRead, Write};
 
-fn chip(l: &plan::Line) -> &'static str {
-    match (l.state, l.assumed) {
-        (State::Open, true) => "  [assumed]",
-        (State::Open, false) => "",
-        (State::Confirmed, _) => "  [confirmed]",
-        (State::Changed, _) => "  [changed]",
-        (State::YourCall, _) => "  [agent's call]",
-    }
-}
-
-fn show(p: &Plan, blocks: &[Block], out: &mut dyn Write) -> Result<()> {
-    for b in blocks {
-        match b {
-            Block::Stage(_) => {}
-            Block::Area { n, of, name } => writeln!(out, "\nArea {n} of {of}: {name}")?,
-            Block::Line { id, text, .. } => match p.lines.get(id) {
-                Some(l) => writeln!(out, "  {}. {}{}", l.id, l.text, chip(l))?,
-                None => writeln!(out, "  {id}. {text}")?,
-            },
-            Block::Prose(s) => writeln!(out, "{s}")?,
-            Block::Done { reason, tickets } => {
-                writeln!(out, "\nDONE: {reason}")?;
-                if let Some(t) = tickets {
-                    writeln!(out, "{} tickets", t.len())?;
-                }
-            }
-        }
-    }
-    let pr = p.progress();
-    let stage = plan::stage_label(&pr.stage);
-    writeln!(
-        out,
-        "\n[{}{}{}]",
-        if stage.is_empty() { "" } else { stage },
-        if stage.is_empty() { "" } else { " · " },
-        pr.text()
-    )?;
+fn show(p: &Plan, blocks: &[plan::Block], out: &mut dyn Write) -> Result<()> {
+    writeln!(out, "{}", plan::text_of(p, blocks, false))?;
     Ok(())
 }
 

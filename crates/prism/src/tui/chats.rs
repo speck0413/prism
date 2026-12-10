@@ -194,13 +194,23 @@ impl App {
         let mut items = Vec::new();
         for b in t.blocks() {
             match b {
-                Block::Turn { user, answer, .. } => {
+                Block::Turn { user, answer, meta } => {
                     if !user.is_empty() {
                         items.push(Entry::User {
                             text: user,
                             queued: false,
                             at: String::new(),
                         });
+                    }
+                    // What the turn did, as its one row (with /undo while it can be undone).
+                    if let Some(m) = prism_core::topic_edit::TurnMeta::parse(&meta) {
+                        if !m.tools.is_empty() {
+                            let chat = t.index.chat.clone();
+                            let checkpoint = m.checkpoint.filter(|id| {
+                                prism_core::checkpoint::can_undo(&self.ws.root, &chat, id)
+                            });
+                            items.push(Entry::activity_row(&m.tools, checkpoint));
+                        }
                     }
                     if !answer.is_empty() {
                         items.push(Entry::Assistant {
@@ -216,6 +226,7 @@ impl App {
         self.chat.items = items;
         self.chat.shown_topic = Some(t.index.current().label.clone());
         self.chat.topics = Some(t);
+        self.chat.mode_loaded = false;
         self.chat.resume_with(session);
     }
 }

@@ -558,7 +558,10 @@ fn argv_with(
     a.extend(deny_edit(&spec.ws));
     a.extend(spec.deny.iter().cloned());
     a.extend(deny.iter().cloned());
-    if spec.hook_exe.is_some() || spec.repin_exe.is_some() || spec.sandbox.is_some() {
+    // A chat that shows the answer while it is written shows the thinking too: Claude Code's
+    // summarized thinking (without it, thinking blocks reach the stream empty).
+    let thinking = live && spec.meta.partial_text;
+    if spec.hook_exe.is_some() || spec.repin_exe.is_some() || spec.sandbox.is_some() || thinking {
         a.extend([
             s("--settings"),
             settings_json(
@@ -566,6 +569,7 @@ fn argv_with(
                 spec.repin_exe.as_deref(),
                 spec.sandbox.as_ref(),
                 &spec.hide,
+                thinking,
             ),
         ]);
     }
@@ -604,8 +608,12 @@ fn settings_json(
     repin: Option<&std::path::Path>,
     sandbox: Option<&crate::sandbox::Plan>,
     hide: &[String],
+    thinking: bool,
 ) -> String {
     let mut v = serde_json::json!({"autoMemoryEnabled": false});
+    if thinking {
+        v["showThinkingSummaries"] = serde_json::json!(true);
+    }
     let quote =
         |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
     if let Some(exe) = exe {
@@ -1058,6 +1066,12 @@ mod tests {
         s.meta.partial_text = true;
         assert!(super::argv(&s, true).contains(&"--include-partial-messages".to_string()));
         assert!(!super::argv(&s, false).contains(&"--include-partial-messages".to_string()));
+        // ... and its thinking, as Claude Code's summaries.
+        let live = super::argv(&s, true);
+        let set: serde_json::Value =
+            serde_json::from_str(&live[pos(&live, "--settings") + 1]).unwrap();
+        assert_eq!(set["showThinkingSummaries"], true);
+        assert!(!super::argv(&spec(), true).contains(&"--settings".to_string()));
     }
 
     #[test]

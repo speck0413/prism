@@ -47,11 +47,51 @@ pub(super) enum Entry {
         result: Option<ToolResult>,
         expanded: bool,
     },
+    /// What the model thought: live while it comes, folded when the turn is done.
+    Thinking {
+        text: String,
+        done: bool,
+        expanded: bool,
+    },
+    /// A finished turn's thinking, tool calls and in-between text, as one row.
+    Activity {
+        summary: String,
+        items: Vec<Entry>,
+        expanded: bool,
+        /// The Code turn's checkpoint while it can be undone.
+        checkpoint: Option<String>,
+    },
     Note(String),
     /// Machinery for the Logs panel (router and reload notes, token counts); never in the chat.
     Log(String),
     Error(String),
     Summary(String),
+}
+
+impl Entry {
+    /// A past turn's row, from its tool lines (name, what it did).
+    pub(super) fn activity_row(tools: &[(String, String)], checkpoint: Option<String>) -> Entry {
+        let items = tools
+            .iter()
+            .map(|(name, what)| Entry::Tool {
+                id: String::new(),
+                name: name.clone(),
+                input: serde_json::json!({ "description": what }).to_string(),
+                result: Some(ToolResult {
+                    preview: String::new(),
+                    chars: 0,
+                    is_error: false,
+                }),
+                expanded: false,
+            })
+            .collect();
+        Entry::Activity {
+            summary: words::activity(tools.iter().map(|(n, _)| n.as_str()), false),
+            items,
+            expanded: false,
+            checkpoint,
+        }
+    }
 }
 
 pub(super) struct Chat {
@@ -117,6 +157,15 @@ pub(super) struct Chat {
     route_gen: u64,
     /// Auto wants another model for a message: the question, until S or K.
     pub(super) switch_card: Option<(prism_core::autoroute::Offer, Held)>,
+    /// The chat's mode (Ask, Code, Plan), loaded with its first message.
+    pub(super) mode: modes::ChatMode,
+    pub(super) mode_loaded: bool,
+    /// The Code turn running now.
+    code_turn: Option<prism_core::checkpoint::CodeTurn>,
+    /// Gate files a Code turn changed, until the person answers.
+    gates: Option<prism_core::checkpoint::GateCopy>,
+    /// A Plan-mode message is with the planner.
+    planning: bool,
 }
 
 /// A message held back while Auto decides its model.
@@ -176,6 +225,11 @@ impl Chat {
             routing: None,
             route_gen: 0,
             switch_card: None,
+            mode: modes::ChatMode::default(),
+            mode_loaded: false,
+            code_turn: None,
+            gates: None,
+            planning: false,
         }
     }
 
@@ -222,9 +276,95 @@ impl Chat {
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, i)| matches!(i, Entry::Tool { .. }))
+            .filter(|(_, i)| {
+                matches!(
+                    i,
+                    Entry::Tool { .. } | Entry::Thinking { .. } | Entry::Activity { .. }
+                )
+            })
             .map(|(n, _)| n)
             .collect()
+    }
+
+    /// The live thinking gets `piece` (or is replaced by `whole`, which ends it).
+    fn thinking(&mut self, piece: &str, whole: Option<String>) {
+        let live = matches!(self.items.last(), Some(Entry::Thinking { done: false, .. }));
+        if !live {
+            self.items.push(Entry::Thinking {
+                text: String::new(),
+                done: false,
+                expanded: false,
+            });
+        }
+        if let Some(Entry::Thinking { text, done, .. }) = self.items.last_mut() {
+            match whole {
+                Some(w) => {
+                    *text = w;
+                    *done = true;
+                }
+                None => text.push_str(piece),
+            }
+        }
+    }
+
+    /// The turn is done: its thinking, tool calls and in-between text fold into one row; only
+    /// the last answer stays open. A turn with neither thinking nor tools keeps its answer only.
+    fn fold_turn(&mut self, checkpoint: Option<String>) {
+        let start = self
+            .items
+            .iter()
+            .rposition(|i| matches!(i, Entry::User { .. }))
+            .map_or(0, |p| p + 1);
+        let tail = self.items.split_off(start);
+        let busy = |i: &Entry| matches!(i, Entry::Tool { .. } | Entry::Thinking { .. });
+        if !tail.iter().any(busy) {
+            self.items.extend(tail);
+            return;
+        }
+        let answer = tail
+            .iter()
+            .rposition(|i| matches!(i, Entry::Assistant { .. }));
+        let (mut inner, mut rest) = (Vec::new(), Vec::new());
+        for (n, mut i) in tail.into_iter().enumerate() {
+            match &mut i {
+                Entry::Thinking { done, expanded, .. } => {
+                    *done = true;
+                    *expanded = false;
+                    inner.push(i);
+                }
+                Entry::Tool { .. } => inner.push(i),
+                Entry::Assistant { .. } if Some(n) != answer => inner.push(i),
+                _ => rest.push(i),
+            }
+        }
+        let thought = inner.iter().any(|i| matches!(i, Entry::Thinking { .. }));
+        let names: Vec<&str> = inner
+            .iter()
+            .filter_map(|i| match i {
+                Entry::Tool { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let summary = words::activity(names, thought);
+        self.items.push(Entry::Activity {
+            summary,
+            items: inner,
+            expanded: false,
+            checkpoint,
+        });
+        self.items.extend(rest);
+        self.selected_tool = None;
+    }
+
+    /// The row of the turn with checkpoint `id` can't be undone any more.
+    fn undone(&mut self, id: &str) {
+        for i in &mut self.items {
+            if let Entry::Activity { checkpoint, .. } = i {
+                if checkpoint.as_deref() == Some(id) {
+                    *checkpoint = None;
+                }
+            }
+        }
     }
 
     fn clear_queued(&mut self) {
@@ -331,6 +471,8 @@ impl App {
             resume.as_deref(),
             &self.chat.enabled,
         )?;
+        // The thinking comes in pieces; the answer's pieces are dropped (the whole one follows).
+        req.spec.meta.partial_text = true;
         if let Some(t) = &self.chat.topics {
             // The wall between chats: other chats' topic folders are hidden from the agent.
             for p in t.hide_paths() {
@@ -553,8 +695,10 @@ impl App {
         }
         self.chat.last_event = Some(std::time::Instant::now());
         match event {
-            // The TUI does not ask for the pieces of an answer; the whole answer follows.
+            // The TUI shows whole answers; the pieces are only asked for the thinking.
             Event::TextDelta { .. } => {}
+            Event::ThinkingDelta { text } => self.chat.thinking(&text, None),
+            Event::Thinking { text } => self.chat.thinking("", Some(text)),
             Event::Init { session_id, .. } => {
                 self.chat.sid = session_id;
                 if !self.api.is_remote() {
@@ -638,6 +782,43 @@ impl App {
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => self.chat_note(text),
             Event::Topics { .. } | Event::Answered { .. } => {}
+            // A host's chat: its mode, its checkpoints, and its past turns as rows.
+            Event::Mode { mode } => {
+                if let Some(m) = modes::Mode::parse(&mode) {
+                    self.chat.mode.mode = m;
+                }
+            }
+            Event::Checkpoint { id, files } => {
+                if !files.is_empty() {
+                    let undo = format!("/undo {id}");
+                    self.chat_note(
+                        prism_core::templates::message(
+                            None,
+                            "code_turn_changed",
+                            &[
+                                ("n", &files.len().to_string()),
+                                ("files", &files.join(", ")),
+                            ],
+                        )
+                        .replace("/undo", &undo),
+                    );
+                    if let Some(Entry::Activity { checkpoint, .. }) = self
+                        .chat
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, Entry::Activity { .. }))
+                    {
+                        *checkpoint = Some(id);
+                    }
+                }
+            }
+            Event::Undone { id, .. } => self.chat.undone(&id),
+            Event::Activity { tools, checkpoint } => {
+                self.chat
+                    .items
+                    .push(Entry::activity_row(&tools, checkpoint));
+            }
             // A host's holder asks before Auto changes the model; the next message keeps it.
             Event::Ask { text, .. } => self.chat_note(text),
         }
@@ -649,6 +830,7 @@ impl App {
             self.chat.cost += d.cost_usd;
             self.chat.clear_queued();
             self.chat_close_tools(d.is_error);
+            self.chat.fold_turn(None);
             self.chat.items.push(Entry::Summary(format!(
                 "Cost {}",
                 super::words::money(d.cost_usd)
@@ -666,6 +848,8 @@ impl App {
             return;
         }
         self.chat.succeeded = true;
+        let checkpoint = self.chat_end_code_turn();
+        self.chat.fold_turn(checkpoint);
         if let Some(t) = self.chat.topics.as_mut() {
             let u = &d.usage;
             let ctx = self
@@ -841,7 +1025,11 @@ impl App {
     }
 
     fn chat_toggle_tool(&mut self) {
-        if let Some(Entry::Tool { expanded, .. }) = self
+        if let Some(
+            Entry::Tool { expanded, .. }
+            | Entry::Thinking { expanded, .. }
+            | Entry::Activity { expanded, .. },
+        ) = self
             .chat
             .selected_tool
             .and_then(|i| self.chat.items.get_mut(i))
@@ -880,7 +1068,7 @@ impl App {
     }
 
     /// Keys of the command popup: Up and Down choose, Tab completes, Enter completes (or sends
-    /// a complete command that takes nothing). False: not a key of the popup.
+    /// a complete command that needs nothing more). False: not a key of the popup.
     fn slash_key(&mut self, k: KeyEvent) -> bool {
         let list = self.slash_list();
         if list.is_empty() {
@@ -891,7 +1079,8 @@ impl App {
         let typed = self.chat.input.text();
         let exact = list
             .iter()
-            .any(|c| typed == format!("/{}", c.name) && c.args.is_empty())
+            // A command whose arguments are all optional (`[turn]`) goes as it is too.
+            .any(|c| typed == format!("/{}", c.name) && (c.args.is_empty() || c.args.starts_with('[')))
             // An old name typed in full is sent as it is.
             || prism_core::slash::all(None)
                 .iter()
@@ -1311,6 +1500,10 @@ impl App {
             _ => {}
         }
         self.chat_open_topics();
+        self.chat_load_mode();
+        if self.chat_answer_gates(line.trim()) {
+            return;
+        }
         if line.is_empty() && !self.chat.topics.as_ref().is_some_and(|t| t.waiting()) {
             return;
         }
@@ -1349,15 +1542,18 @@ impl App {
         let mine = self.chat.shown.take();
         self.chat_release_held();
         self.chat.shown = mine;
+        if !web && self.chat.mode.mode == modes::Mode::Plan {
+            return self.chat_plan(text);
+        }
         let kind = if web {
             Kind::Research
         } else if self.chat.busy() {
             self.chat_kind()
         } else {
-            Kind::Ask
+            self.chat.mode.mode.kind()
         };
         self.chat.last_route = Some(kind);
-        if kind == Kind::Ask && !self.chat.busy() && self.chat_auto_route(text) {
+        if kind != Kind::Research && !self.chat.busy() && self.chat_auto_route(text, kind) {
             return;
         }
         self.chat_deliver(text, kind);
@@ -1365,7 +1561,7 @@ impl App {
 
     /// On Auto, ask the router (off this thread) which size fits the message; it is held until
     /// the answer. False: not on Auto, the message goes now.
-    fn chat_auto_route(&mut self, text: &str) -> bool {
+    fn chat_auto_route(&mut self, text: &str, kind: Kind) -> bool {
         let cfg = self.rl.setup.config.clone();
         if !prism_core::autoroute::is_auto(&cfg, self.chat.model_override.as_deref())
             || cfg.chat.router.trim() == "off"
@@ -1390,7 +1586,7 @@ impl App {
             gen,
             Held {
                 text: text.to_string(),
-                kind: Kind::Ask,
+                kind,
                 shown: self.chat.shown.take(),
             },
         ));
@@ -1483,6 +1679,15 @@ impl App {
             self.chat_error(format!("{e:#}"));
             return;
         }
+        if kind == Kind::Code && self.chat.code_turn.is_none() {
+            let key = self.chat_mode_key();
+            let (turn, note) =
+                prism_core::checkpoint::CodeTurn::begin(&self.ws, &key, &mut self.chat.mode);
+            if let Some(n) = note {
+                self.chat_note(n);
+            }
+            self.chat.code_turn = Some(turn);
+        }
         self.chat.retried = false;
         self.chat.last_prompt = turn.prompt.clone();
         let sent = self.chat.live.as_ref().map(|c| c.send(&turn.prompt));
@@ -1503,6 +1708,164 @@ impl App {
         self.chat_save_profile();
     }
 
+    /// The key the chat's mode and checkpoints are kept under: its topics' chat, else the
+    /// terminal's own.
+    fn chat_mode_key(&self) -> String {
+        self.chat
+            .topics
+            .as_ref()
+            .map(|t| t.index.chat.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "tui".into())
+    }
+
+    /// The chat's kept mode, the first time it is needed.
+    fn chat_load_mode(&mut self) {
+        if self.chat.mode_loaded || self.api.is_remote() {
+            return;
+        }
+        self.chat.mode_loaded = true;
+        self.chat.mode = modes::chat_mode(&self.ws, &self.chat_mode_key());
+    }
+
+    /// `/ask`, `/code`, `/plan`: the next message runs in that mode (the session restarts on
+    /// its profile when the tools change).
+    fn chat_set_mode(&mut self, word: &str) {
+        self.chat_load_mode();
+        let key = self.chat_mode_key();
+        let msg = match modes::switch(&self.ws, &key, &mut self.chat.mode, word) {
+            Ok((note, _)) => note,
+            Err(e) => e,
+        };
+        self.chat_note(prism_core::templates::message(Some(&self.ws), msg, &[]));
+    }
+
+    /// `/undo [turn]`: put back what a Code turn changed.
+    fn chat_undo(&mut self, turn: Option<&str>) {
+        if self.chat.busy() || self.chat.code_turn.is_some() {
+            return self.chat_note(prism_core::templates::message(
+                Some(&self.ws),
+                "undo_wait",
+                &[],
+            ));
+        }
+        let key = self.chat_mode_key();
+        let (text, undone) = modes::undo_turn(&self.ws, &key, turn);
+        if let Some((id, _)) = undone {
+            self.chat.undone(&id);
+        }
+        self.chat_note(text);
+    }
+
+    /// After a Code turn: what it changed, and the question when it changed gate files. The
+    /// checkpoint when the turn can be undone.
+    fn chat_end_code_turn(&mut self) -> Option<String> {
+        let turn = self.chat.code_turn.take()?;
+        let key = self.chat_mode_key();
+        let end = turn.end(&self.ws, &key);
+        let msg = |k: &str, vars: &[(&str, &str)]| {
+            prism_core::templates::message(Some(&self.ws), k, vars)
+        };
+        let mut notes = Vec::new();
+        let kept = end.undoable();
+        if let Some((_, files)) = end.checkpoint.as_ref().filter(|(_, f)| !f.is_empty()) {
+            let n = files.len().to_string();
+            notes.push(msg(
+                "code_turn_changed",
+                &[("n", &n), ("files", &files.join(", "))],
+            ));
+        }
+        if !end.gates_changed.is_empty() {
+            let files = end.gates_changed.join(", ");
+            notes.push(msg("gates_changed_chat", &[("files", &files)]));
+            notes.push(msg("gates_line", &[]));
+            self.chat.gates = Some(end.gates);
+        }
+        for n in notes {
+            self.chat_note(n);
+        }
+        kept
+    }
+
+    /// The answer to changed gate files: `keep` keeps them, anything else puts them back.
+    /// True: the line was the answer.
+    fn chat_answer_gates(&mut self, line: &str) -> bool {
+        let Some(copy) = self.chat.gates.take() else {
+            return false;
+        };
+        let ws = self.ws.clone();
+        let msg =
+            |k: &str, vars: &[(&str, &str)]| prism_core::templates::message(Some(&ws), k, vars);
+        if line == "keep" {
+            let m = msg("gates_kept", &[]);
+            self.chat_note(m);
+            return true;
+        }
+        if let Err(e) = copy.restore(&self.ws) {
+            let m = msg("undo_failed", &[("why", &format!("{e:#}"))]);
+            self.chat_error(m);
+        }
+        let m = msg("gates_put_back", &[]);
+        self.chat_note(m);
+        line == "restore"
+    }
+
+    /// A Plan-mode message: the planner answers it off this thread.
+    fn chat_plan(&mut self, text: &str) {
+        if self.chat.planning {
+            return self.chat_note(prism_core::templates::message(
+                Some(&self.ws),
+                "plan_wait",
+                &[],
+            ));
+        }
+        self.chat.planning = true;
+        self.chat.last_route = None;
+        self.chat.items.push(Entry::User {
+            text: self.chat.shown.take().unwrap_or_else(|| text.to_string()),
+            queued: false,
+            at: super::words::clock_now(),
+        });
+        let (tx, ws, typed) = (self.tx.clone(), self.ws.clone(), text.to_string());
+        let (plan, kind, model) = (
+            self.chat.mode.plan.clone(),
+            self.chat.mode.plan_kind(&self.ws),
+            self.chat_model(),
+        );
+        std::thread::spawn(move || {
+            let r = prism_core::plan::chat_message(
+                &ws,
+                plan.as_deref(),
+                kind,
+                &typed,
+                model.as_deref(),
+                &mut |_| {},
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Planned(r));
+        });
+    }
+
+    /// The planner's answer.
+    pub(super) fn chat_planned(&mut self, r: Result<prism_core::plan::ChatReply, String>) {
+        self.chat.planning = false;
+        match r {
+            Ok(reply) => {
+                let key = self.chat_mode_key();
+                self.chat.mode.planned(&self.ws, &key, &reply);
+                self.chat.cost += reply.cost;
+                self.chat.items.push(Entry::Assistant {
+                    text: reply.text.clone(),
+                    at: super::words::clock_now(),
+                });
+                if let Some(e) = reply.error {
+                    self.chat_error(e);
+                }
+            }
+            Err(e) => self.chat_error(e),
+        }
+    }
+
     fn chat_command(&mut self, line: &str) {
         let rest = &line[1..];
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -1513,6 +1876,8 @@ impl App {
         match name {
             "quit" => self.quit = true,
             "interrupt" => self.chat_interrupt(),
+            "ask" | "code" | "plan" => self.chat_set_mode(&format!("{name} {args}")),
+            "undo" => self.chat_undo((!args.is_empty()).then_some(args)),
             "remember" => {
                 self.writing_memory();
                 match memory::add(&self.ws, args) {
@@ -1701,6 +2066,81 @@ impl App {
                         if self.details {
                             for l in wrap(&format!("Raw input: {input}"), width.saturating_sub(6)) {
                                 out.push(Line::styled(format!("      {l}"), dim));
+                            }
+                        }
+                    }
+                }
+                Entry::Thinking {
+                    text,
+                    done,
+                    expanded,
+                } => {
+                    let selected = self.chat.selected_tool == Some(n);
+                    let (glyph, tok, word) = if *done {
+                        (if *expanded { "▾" } else { "▸" }, Tok::Ok, "Thought")
+                    } else {
+                        ("◐", Tok::Running, "Thinking")
+                    };
+                    out.push(Line::from(vec![
+                        Span::styled(if selected { "› " } else { "  " }, th.fg(Tok::Accent)),
+                        Span::styled(format!("{glyph} "), th.fg(tok)),
+                        Span::styled(word, dim),
+                    ]));
+                    // Live: the last lines as they come; done: all of it when opened.
+                    let lines = wrap(text, width.saturating_sub(6));
+                    let show = if !*done {
+                        &lines[lines.len().saturating_sub(3)..]
+                    } else if *expanded {
+                        &lines[..]
+                    } else {
+                        &[][..]
+                    };
+                    for l in show {
+                        out.push(Line::styled(format!("      {l}"), dim));
+                    }
+                }
+                Entry::Activity {
+                    summary,
+                    items,
+                    expanded,
+                    checkpoint,
+                } => {
+                    let selected = self.chat.selected_tool == Some(n);
+                    let mut spans = vec![
+                        Span::styled(if selected { "› " } else { "  " }, th.fg(Tok::Accent)),
+                        Span::styled(if *expanded { "▾ " } else { "▸ " }, dim),
+                        Span::styled("✓ ", th.fg(Tok::Ok)),
+                        Span::styled(summary.clone(), th.fg(Tok::Text)),
+                    ];
+                    if let Some(id) = checkpoint {
+                        spans.push(Span::styled(format!("  · /undo {id} puts it back"), dim));
+                    }
+                    out.push(Line::from(spans));
+                    if *expanded {
+                        for i in items {
+                            match i {
+                                Entry::Tool { name, input, .. } => {
+                                    // A past turn's tools carry only their one-line "what".
+                                    let what = tool_what(name, input)
+                                        .map(|(_, w)| w)
+                                        .or_else(|| {
+                                            let v: serde_json::Value =
+                                                serde_json::from_str(input).ok()?;
+                                            Some(v.get("description")?.as_str()?.to_string())
+                                        })
+                                        .map(|w| format!(": {w}"))
+                                        .unwrap_or_default();
+                                    let line = format!("{}{what}", tool_title(name));
+                                    for l in wrap(&line, width.saturating_sub(6)) {
+                                        out.push(Line::styled(format!("      {l}"), dim));
+                                    }
+                                }
+                                Entry::Thinking { text, .. } | Entry::Assistant { text, .. } => {
+                                    for l in wrap(text, width.saturating_sub(6)) {
+                                        out.push(Line::styled(format!("      {l}"), dim));
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }

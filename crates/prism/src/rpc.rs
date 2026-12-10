@@ -880,6 +880,17 @@ fn session_send(c: &Call) -> Res {
     Ok(json!({ "ok": true }))
 }
 
+/// A session that has ended takes no more commands.
+fn live(paths: &detached::Paths, c: &Call) -> Result<(), RpcError> {
+    if paths.read_state().is_some_and(|s| s.status.is_over()) {
+        return Err(err(
+            ErrorKind::SessionEnded,
+            format!("session {} has ended", c.session_id()?),
+        ));
+    }
+    Ok(())
+}
+
 fn session_control(c: &Call) -> Res {
     let (ws, paths) = c.session()?;
     match c.str("cmd")? {
@@ -899,10 +910,10 @@ fn session_control(c: &Call) -> Res {
             let word = |w: &str| {
                 !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
             };
-            if !word(ask) || !matches!(key, "switch" | "keep") {
+            if !word(ask) || !matches!(key, "switch" | "keep" | "restore") {
                 return Err(err(
                     ErrorKind::BadParams,
-                    "`ask` is the question's id and `key` is switch or keep",
+                    "`ask` is the question's id and `key` is switch, keep or restore",
                 ));
             }
             if paths.read_state().is_some_and(|s| s.status.is_over()) {
@@ -916,9 +927,36 @@ fn session_control(c: &Call) -> Res {
                 .map_err(internal)?;
             Ok(json!({ "ok": true }))
         }
+        // The chat's mode (`mode`: ask, code or plan, and for plan maybe `kind`: new, feature or
+        // bug), from the next message on; every viewer gets a `mode` event.
+        "mode" => {
+            let mode = c.str("mode")?;
+            if prism_core::modes::Mode::parse(mode).is_none() {
+                return Err(err(ErrorKind::BadParams, "`mode` is ask, code or plan"));
+            }
+            let kind = c.opt_str("kind")?.unwrap_or("");
+            if !kind.is_empty() && prism_core::plan::Mode::parse(kind).is_none() {
+                return Err(err(ErrorKind::BadParams, "`kind` is new, feature or bug"));
+            }
+            live(&paths, c)?;
+            paths
+                .command(format!("mode {mode} {kind}").trim_end())
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        // "Undo this turn": `checkpoint` is the id of a Code turn's checkpoint.
+        "undo" => {
+            let id = c.str("checkpoint")?;
+            if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+                return Err(err(ErrorKind::BadParams, "`checkpoint` is a turn's number"));
+            }
+            live(&paths, c)?;
+            paths.command(&format!("undo {id}")).map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
         other => Err(err(
             ErrorKind::BadParams,
-            format!("`cmd` must be interrupt, stop or choose, not {other:?}"),
+            format!("`cmd` must be interrupt, stop, choose, mode or undo, not {other:?}"),
         )),
     }
 }

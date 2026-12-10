@@ -514,6 +514,125 @@ fn the_dashboard_filter_row_never_runs_under_the_connect_button() {
     }
 }
 
+// ---------------------------------------------------------------- chat modes
+
+#[test]
+fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
+    let env = Env::new();
+    let root = env.ws_root();
+    let mut h = open_main(&env);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+    std::fs::write(root.join("a.txt"), "before\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(env.path("t/run.edit"), "echo after > a.txt\n").unwrap();
+    click(&mut h, "Code");
+    wait_until(&mut h, "Code mode", |h| {
+        h.query_by_label_contains("Code mode: it can edit files")
+            .is_some()
+    });
+    send_msg(&mut h, "edit");
+    wait_until(&mut h, "the turn's row", |h| {
+        has(h, "Edited 1 file") && has(h, "Undo this turn") && !h.state().chat_busy()
+    });
+    assert!(h.query_by_label_contains("edited it").is_some());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "after\n"
+    );
+    // The Code turn ran on the run role's tools.
+    assert!(
+        env.t("argv.live.1").contains("Edit"),
+        "{}",
+        env.t("argv.live.1")
+    );
+    shot(&mut h, "60-chat-code-turn-row");
+    click(&mut h, "Undo this turn");
+    wait_until(&mut h, "undone", |h| {
+        h.query_by_label_contains("Undone: 1 file(s)").is_some()
+    });
+    assert!(!has(&h, "Undo this turn"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "before\n"
+    );
+    // Thinking shows, and folds into the turn's row when it is done.
+    send_msg(&mut h, "think");
+    wait_until(&mut h, "thought", |h| {
+        has(h, "Thought") && h.query_by_label_contains("thought it over").is_some()
+    });
+    assert!(h
+        .query_by_label_contains("Weighing the two options.")
+        .is_none());
+    // The turn's row opens, then the thinking inside it.
+    click(&mut h, "Thought");
+    wait_until(&mut h, "row opened", |h| {
+        h.query_all_by_label("Thought").count() == 2
+    });
+    h.query_all_by_label("Thought").last().unwrap().click();
+    h.run_ok();
+    wait_until(&mut h, "opened", |h| {
+        h.query_by_label_contains("Weighing the two options.")
+            .is_some()
+    });
+    // /ask goes back; the mode is kept for the chat.
+    send_msg(&mut h, "/ask");
+    wait_until(&mut h, "Ask mode", |h| {
+        h.query_by_label_contains("Ask mode: answers only")
+            .is_some()
+    });
+    assert!(
+        std::fs::read_to_string(root.join(".prism/runs/chat-mode.json"))
+            .unwrap()
+            .contains("\"mode\": \"ask\"")
+    );
+}
+
+#[test]
+fn plan_mode_starts_the_interview_and_shows_the_numbered_draft() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "/plan");
+    wait_until(&mut h, "Plan mode", |h| {
+        h.query_by_label_contains("Plan mode: say what you want")
+            .is_some()
+    });
+    let next = env.t("n").trim().parse::<u32>().unwrap_or(0) + 1;
+    std::fs::write(
+        env.path(&format!("t/reply.{next}")),
+        "Stage: drafts\\n## Area 1 of 1: Tags\\n[1] A tag is written #word.\\n[2] Tags list in the sidebar. (assumed)",
+    )
+    .unwrap();
+    send_msg(&mut h, "tags for notes");
+    wait_until(&mut h, "the draft", |h| {
+        h.query_by_label_contains("A tag is written #word.")
+            .is_some()
+            && !h.state().chat_busy()
+    });
+    assert!(h
+        .query_by_label_contains("Answer lines by number")
+        .is_some());
+    let plans = env.ws_root().join(".prism/plans");
+    assert!(std::fs::read_dir(&plans)
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("plan.json").exists()));
+    shot(&mut h, "61-chat-plan-draft");
+}
+
 // ---------------------------------------------------------------- the workflow setting
 
 fn send_msg(h: &mut egui_kittest::Harness<'static, prism_egui::App>, text: &str) {
@@ -986,8 +1105,11 @@ fn a_reopened_chat_shows_its_tool_rows_and_costs() {
     wait_until(&mut h, "its conversation", |h| {
         h.query_by_label_contains("handled slow and more").is_some()
     });
-    assert!(has(&h, "Ran a command: ls"), "the tool row");
+    // The turn is one row; its tool rows are inside it.
+    assert!(has(&h, "Ran 1 command"), "the turn's row");
     assert!(has(&h, "$0.01"), "the cost");
+    click(&mut h, "Ran 1 command");
+    wait_until(&mut h, "the tool row", |h| has(h, "Ran a command: ls"));
     shot(&mut h, "07b-chat-reopened-with-tools");
 }
 
