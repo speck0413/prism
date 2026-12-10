@@ -260,7 +260,7 @@ impl Backend for PiCli {
         } else if !self.entry.profile.is_empty() {
             env.push(("PI_CODING_AGENT_DIR".into(), self.entry.profile.clone()));
         }
-        engine::spawn_turn(ProcessSpec {
+        let process = ProcessSpec {
             stdin: Some(req.prompt.clone()),
             ws: spec.ws.clone(),
             backend: self.name.clone(),
@@ -279,7 +279,11 @@ impl Backend for PiCli {
                 input: self.entry.price_in,
                 output: self.entry.price_out,
             }),
-        })
+        };
+        match crate::reach::slot_key(&self.entry) {
+            Some(key) => in_turn(&key, &self.name, process),
+            None => engine::spawn_turn(process),
+        }
     }
 
     fn runtime(&self) -> Option<Runtime> {
@@ -312,6 +316,54 @@ impl Backend for PiCli {
             "pi runs inside the gate sandbox; the files the prism keeps in .prism/ are read-only to it".into(),
         ]
     }
+}
+
+/// Run a turn on a server with one slot: take the slot (every chat, front end and process on this
+/// computer takes turns), saying `busy:<model>` while another call holds it, and keep it until
+/// the turn's events end. A caller that stops listening while it waits gives up its place.
+fn in_turn(key: &str, name: &str, process: ProcessSpec) -> Result<TurnHandle> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (key, holder) = (key.to_string(), format!("{name} via prism"));
+    let busy = format!("busy:{name}");
+    std::thread::spawn(move || {
+        let mut said = false;
+        let slot = loop {
+            match crate::reach::try_take(&key, &holder) {
+                Ok(Some(s)) => break Some(s),
+                // No state folder to lock in: run without the lock rather than not at all.
+                Err(_) => break None,
+                Ok(None) => {
+                    let status = Event::Status {
+                        status: Some(busy.clone()),
+                    };
+                    if !said && tx.send(status).is_err() {
+                        return;
+                    }
+                    said = true;
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+        };
+        if said && tx.send(Event::Status { status: None }).is_err() {
+            return;
+        }
+        match engine::spawn_turn(process) {
+            Ok(h) => {
+                for e in h.events {
+                    if tx.send(e).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Event::Error {
+                    message: format!("{e:#}"),
+                });
+            }
+        }
+        drop(slot);
+    });
+    Ok(TurnHandle { events: rx })
 }
 
 /// The program and the arguments before an agent's own: `binary`, except that on Windows an npm
@@ -361,6 +413,7 @@ struct Acc {
     cost: f64,
     last_text: String,
     error: Option<String>,
+    stop_reason: String,
 }
 
 thread_local! {
@@ -473,6 +526,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                     } else {
                         acc.last_text.clone()
                     },
+                    stop_reason: acc.stop_reason.clone(),
                     ..Done::default()
                 }));
                 out
@@ -532,6 +586,7 @@ fn assistant(msg: &Value, acc: &mut Acc) -> Vec<Event> {
             _ => {}
         }
     }
+    acc.stop_reason = str_of(&msg["stopReason"]);
     acc.error = (msg["stopReason"] == "error").then(|| {
         msg["errorMessage"]
             .as_str()
@@ -547,6 +602,7 @@ fn assistant(msg: &Value, acc: &mut Acc) -> Vec<Event> {
             output_tokens: n("output"),
             cache_read_tokens: n("cacheRead"),
             cache_creation_tokens: n("cacheWrite"),
+            ..Usage::default()
         };
         acc.turns += 1;
         acc.usage.input_tokens += usage.input_tokens;

@@ -79,10 +79,19 @@ large = ""                       # where a failed check on medium sends it; empt
 effort_small = "low"             # Claude Code's effort for each
 effort_medium = "medium"
 effort_large = "high"
+auto = []                        # the models Auto may route a chat to, cheapest first (e.g. ["haiku", "sonnet", "opus", "fable"]); empty = small, medium, large above. User settings only
+pick = []                        # the models the chat's picker offers by hand; empty = every model your harnesses reach (newest of each family). User settings only
+hidden = []                      # models switched off in the picker (Settings > Models). User settings only
+above_pick_usd_per_day = 2.0     # what Auto may spend a day on models the picker does not offer, always after a cost card (0 = never). User settings only
+handoff_tokens = 45000           # a bigger model reloads a conversation below this size; at or above it a handoff note starts it fresh
+jump = 2                         # mid-conversation, Auto offers a switch only for a model this many steps up `auto`; smaller changes wait for a free point (first message, new topic, after compaction, cache expired)
+traits = { cross_file = "medium", multi_defect = "large", concurrency = "large", design = "medium", repeated_failure = "next" }   # the model each trait the router rates calls for (a size word, a model, or next = one step up auto); no trait = the first of auto
 
 [chat]                           # how hard the chat thinks (its model is `model` at the top)
 effort = ""                      # low | medium | high | xhigh | max (Claude Code); empty = Claude Code's own default
-router = "auto"                  # on Auto, what picks the smallest [route] size for each message: auto = one minimal Haiku call (skipped offline); off = always small; or a shell command (prompt on stdin, answers SMALL, MEDIUM or LARGE)
+router = "auto"                  # on Auto, what rates each message's traits (the [route] traits table picks the model): auto = one minimal Haiku call (skipped offline); off = always the first of [route] auto; or a shell command (prompt on stdin, answers a TRAITS: line)
+idle_compact_minutes = 45        # a Claude chat idle this long is compacted in the background while its cache is warm (0 = off)
+idle_compact_tokens = 20000      # ... only when it carries at least this many tokens
 
 [plan]                           # the interviewer of Plan it with me
 model = ""                       # a family word, an id or one of your [models.*]; empty = the chat's model
@@ -94,11 +103,12 @@ depth_bugfix = "quick"           # the same for Fix a bug
 [escalate]                       # what a failed check does
 auto = true                      # true: step up a size on the first failed check without asking; false: a check that fails twice on one size stops the run and asks you
 default = "add-fact"             # with auto = false: what Enter takes: add-fact | size-up | stop
+chat_after = 2                   # a chat on Auto is offered the next model up [route] auto after this many troubled turns in a row (failed, tool errors, or sent again); 0 = never
 
 [topics]                         # long-running chats: topics inside a chat (see docs/DESIGN.md)
 enabled = true                   # false: no topics at all (/topics, /topic, /new-topic, /import-topic, /back and the offers when a message starts a different topic)
 offer_tokens = 40000             # the offer appears only when a changed topic would carry at least this much context
-warm_secs = 300                  # the prompt cache counts as warm this long after the last turn
+warm_secs = 3600                 # the prompt cache counts as warm this long after the last turn (Claude Code writes the one-hour cache)
 judge = "auto"                   # asked only when the rules are unsure and the thread is big: one minimal Haiku call (about $0.0002, skipped offline); off = rules only; or a shell command (prompt on stdin, answers SAME or CHANGED)
 search = "chat"                  # chat: the agent searches this chat's topics (plus topics you import); all: every chat of the workspace
 # brief_every = 5               # a topic's brief is written again after this many new messages
@@ -150,6 +160,7 @@ catalogue_ttl_hours = 24         # a cached catalogue is used this long before i
 # max_tokens = 32768                       # thinking counts toward this; raise it for long work
 # context_window = 131072
 # sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0 }
+# slots = 0                                # calls its server takes at once; 0 = one for a server on this computer (chats take turns and say "qwen4 busy")
 #
 # The same Claude Code CLI on a server that speaks Anthropic's /v1/messages (cost counts as 0 unless priced):
 # [models.local]

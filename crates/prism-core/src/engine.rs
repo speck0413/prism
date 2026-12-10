@@ -755,6 +755,7 @@ fn diff_totals(previous: &BTreeMap<String, ModelUsage>, done: &Done) -> Done {
                         m.usage.cache_creation_tokens,
                         p.usage.cache_creation_tokens,
                     ),
+                    ..Usage::default()
                 },
                 cost_usd: (m.cost_usd - p.cost_usd).max(0.0),
             };

@@ -1112,7 +1112,9 @@ async function modelSheet() {
         setPick({ model: x.value, effort: fit }); draw();
       });
     const auto = c.models.filter((x) => x.value === 'auto').map(one);
-    const list = c.models.filter((x) => x.value !== 'auto').map(one);
+    // The picker offers what Settings > Models shows; a model above it is reached only through
+    // Auto's cost card (the one the chat is on stays listed).
+    const list = c.models.filter((x) => x.value !== 'auto' && (x.pick !== false || x.value === p.model)).map(one);
     const efforts = m ? m.efforts : [];
     const effort = p.effort;
     body.replaceChildren(
@@ -1295,6 +1297,8 @@ function status() {
   else if (chat.starting) { word = 'Starting'; st = 'running'; }
   else if (chat.status === 'compacting') { word = 'Shortening the conversation'; st = 'running'; }
   else if (chat.status === 'writing') { word = 'Writing the handoff note'; st = 'running'; }
+  // A local server with one slot is serving another chat: this one waits its turn.
+  else if (chat.status && chat.status.startsWith('busy:')) { word = `${chat.status.slice(5)} busy, waiting for its turn`; st = 'running'; }
   else if (chat.busy) { word = 'Working'; st = 'running'; }
   else if (chat.id) { word = 'Ready'; st = 'waiting'; }
   else { word = 'Not started'; st = 'waiting'; }
@@ -2705,6 +2709,80 @@ function sizesSection() {
       row('small', 'Small'), row('medium', 'Medium'), row('large', 'Large', true)]);
 }
 
+// Settings > Models: which models the picker shows (one switch each), what Auto may route to and
+// what it may spend a day on models the picker leaves out. Your own settings, for every project.
+function modelsSection() {
+  const c = settings.choices || {};
+  const models = (c.models || []).filter((m) => m.value !== 'auto');
+  const hidden = c.hidden || [];
+  const set = (key, value, ok) => change(() => rpc.call('settings.set', { path: settings.path, key, value }), ok, "That setting couldn't be saved.", 'models');
+  const named = (v) => { const m = models.find((x) => x.value === v); return m ? pickWords(m) : v; };
+  const rows = models.map((m) => {
+    const on = m.pick !== false;
+    const where = m.auto != null ? `Auto step ${m.auto + 1}` : 'Auto does not use it';
+    return h('div', { class: 'app-item', 'data-model-row': m.value },
+      h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, pickWords(m)), h('span', { class: 'app-item-detail' }, on ? where : `${where} · only through Auto's cost card`)),
+      h('button', {
+        class: 'ui-btn', type: 'button', 'aria-pressed': String(on), 'data-model-visible': m.value, 'aria-label': `Show ${pickWords(m)} in the picker`,
+        onclick: () => {
+          const next = on ? [...hidden, m.value] : hidden.filter((x) => x !== m.value);
+          set('route.hidden', next, on ? `${pickWords(m)} is hidden from the picker.` : `${pickWords(m)} is shown in the picker.`);
+        },
+      }, on ? 'Shown' : 'Hidden'));
+  });
+  const listField = (id, label, now, help) => h('div', { class: 'ui-field' },
+    h('label', { for: `f-route-${id}` }, label),
+    h('input', { class: 'ui-input', id: `f-route-${id}`, type: 'text', value: now.join(', '), placeholder: help, 'data-route': id,
+      onchange: (e) => set(`route.${id}`, e.target.value.split(/[ ,]+/).filter(Boolean), 'Saved in your own settings.') }));
+  const cap = h('div', { class: 'ui-field' },
+    h('label', { for: 'f-route-cap' }, 'Daily spend above the picker (US dollars)'),
+    h('input', { class: 'ui-input', id: 'f-route-cap', type: 'number', min: '0', step: '0.5', value: String(c.above_pick_usd_per_day ?? 2), 'data-route': 'cap',
+      onchange: (e) => set('route.above_pick_usd_per_day', Number(e.target.value), 'Saved in your own settings.') }),
+    h('span', { class: 'ui-secondary' }, `Spent today: ${usd(c.spent_above_pick_today || 0)}`));
+  return section('models', 'Models', `Auto: ${(c.auto || []).map(named).join(' → ')}`, settings.open.models ?? false, [
+    h('p', { class: 'ui-secondary' }, 'Shown: the models the picker offers. Auto may still propose a hidden model, always with a card that says what it costs, up to the daily amount below. Your own settings, for every project.'),
+    settings.errors.models ? errorBox(settings.errors.models.text, settings.errors.models.details) : null,
+    h('div', { class: 'app-items', 'data-models': 'visibility' }, rows),
+    listField('auto', 'Auto may use, cheapest first', c.auto || [], 'empty: the sizes above'),
+    listField('pick', 'The picker offers only', c.pick || [], 'empty: every model shown above'),
+    cap]);
+}
+
+// Settings > Harness updates: whether Claude Code, pi or Antigravity is out of date, from their
+// own version signals, and a button that runs their own update command (never on its own).
+const updates = { data: null, checking: false, running: null, error: null };
+async function checkUpdates() {
+  updates.checking = true; renderSettings();
+  try { updates.data = (await rpc.call('updates.check', {})).harnesses; updates.error = null; } catch (e) { if (!e.link) updates.error = "The versions couldn't be checked."; }
+  updates.checking = false;
+  if (app.tab === 'settings') renderSettings();
+}
+async function runUpdate(x) {
+  if (!(await confirmIt(`Update ${x.name}?`, `Prism runs ${x.command.join(' ')} on the computer that holds the project. If it needs more rights than you have, it stops and says so.`, 'Update'))) return;
+  updates.running = x.key; renderSettings();
+  try {
+    const r = await rpc.call('updates.run', { key: x.key });
+    toast(r.ok ? `${x.name} is updated.` : `${x.name} couldn't be updated.`);
+    if (!r.ok) updates.error = `${x.name} couldn't be updated: ${r.output}`;
+  } catch (e) { if (!e.link) updates.error = `${x.name} couldn't be updated.`; }
+  updates.running = null;
+  await checkUpdates();
+}
+function updatesSection() {
+  const d = updates.data;
+  const outdated = (d || []).filter((x) => x.outdated);
+  const body = [h('p', { class: 'ui-secondary' }, 'Claude Code and pi say which version is newest; Antigravity only checks while it updates, so its button always runs its own update.')];
+  if (updates.error) body.push(errorBox(updates.error));
+  if (d) {
+    body.push(h('div', { class: 'app-items', 'data-updates': 'list' }, d.map((x) => h('div', { class: 'app-item', 'data-update-key': x.key },
+      h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, x.name),
+        h('span', { class: 'app-item-detail' }, !x.installed ? 'Not installed' : x.latest ? (x.outdated ? `${x.installed} → ${x.latest} available` : `${x.installed}, up to date`) : `${x.installed} (no version signal)`)),
+      x.installed && (x.outdated || !x.latest) ? h('button', { class: 'ui-btn', type: 'button', disabled: !!updates.running, onclick: () => runUpdate(x) }, updates.running === x.key ? 'Updating…' : 'Update') : null))));
+  }
+  body.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', disabled: updates.checking, 'data-updates': 'check', onclick: checkUpdates }, updates.checking ? 'Checking…' : 'Check for updates')));
+  return section('updates', 'Harness updates', d ? (outdated.length ? `${outdated.length} out of date` : 'Checked') : '', settings.open.updates ?? false, body);
+}
+
 function listSection(key) {
   const L = LISTS[key];
   const d = settings.data;
@@ -3212,16 +3290,16 @@ function renderSettings() {
   const view = $('#view-settings');
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), harnessSection(),
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-  const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection()];
+  const kids = [themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
-  else kids.push(checkupSection(), sizesSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
+  else kids.push(checkupSection(), sizesSection(), modelsSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
   view.replaceChildren(h('div', { class: 'app-page' }, kids));
 }
 

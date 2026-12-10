@@ -54,6 +54,7 @@ pub mod profile;
 pub mod prompt;
 #[cfg(feature = "web")]
 pub mod push;
+pub mod reach;
 pub mod registry;
 pub mod reload;
 pub mod remote;
@@ -80,6 +81,7 @@ pub mod topic_edit;
 pub mod topics;
 pub mod trust;
 pub mod uicheck;
+pub mod updates;
 pub mod userprefs;
 pub mod viewer;
 pub mod watch;

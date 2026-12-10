@@ -93,13 +93,14 @@ case "$*" in
 esac
 prompt=$(cat)
 case "$prompt" in
-  *"Reply with one word: SMALL"*)
-    # Auto's router: answers the size in "$D/size" (SMALL without one), logged as route.N.
+  *"TRAITS: cross_file="*)
+    # Auto's router: answers the traits of the size in "$D/size" (SMALL without one), logged as route.N.
     r=$(( $(cat "$D/routes" 2>/dev/null || echo 0) + 1 )); echo $r > "$D/routes"
     printf '%s' "$prompt" > "$D/route.$r"
     size=$(cat "$D/size" 2>/dev/null || echo SMALL)
     # A one-shot answers in plain text (`--output-format text`).
-    echo "$size"
+    # A size word in the file stands for traits the table maps to that size.
+    case "$size" in SMALL) echo "TRAITS: ";; MEDIUM) echo "TRAITS: design=yes";; LARGE) echo "TRAITS: multi_defect=yes";; *) echo "$size";; esac
     exit 0 ;;
 esac
 sys=""; prev=""; model=""
@@ -1065,7 +1066,12 @@ fn auto_asks_before_it_switches_the_model_s_switches_and_k_keeps() {
     let mut t = T::new();
     let cfg = t.ws.root.join(".prism/prism.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
-    std::fs::write(&cfg, text.replace("router = \"off\"", "router = \"auto\"")).unwrap();
+    // One step up is enough for a card mid-chat (the default waits for two).
+    let text = text
+        .replace("router = \"off\"", "router = \"auto\"")
+        .replacen("\njump = 2", "\njump = 1", 1);
+    assert!(text.contains("jump = 1"));
+    std::fs::write(&cfg, text).unwrap();
     t.app.reload(&prism_core::reload::Item::ALL);
     send(&mut t, "hi");
     t.wait_frame("echo hi");
@@ -1073,7 +1079,7 @@ fn auto_asks_before_it_switches_the_model_s_switches_and_k_keeps() {
     // Medium with a conversation carried: the card asks, nothing is sent yet.
     std::fs::write(t.path("t/size"), "MEDIUM").unwrap();
     send(&mut t, "design the schema");
-    let frame = t.wait_frame("Switch to S1 for this? The conversation reloads");
+    let frame = t.wait_frame("S1 is the ideal model");
     assert!(frame.contains("S = switch | K = keep H1"), "{frame}");
     assert!(frame.contains("Your message: design the schema"), "{frame}");
     assert_eq!(
@@ -1091,13 +1097,11 @@ fn auto_asks_before_it_switches_the_model_s_switches_and_k_keeps() {
     assert!(argv.contains("--resume"), "{argv:?}");
     t.assert_frame("Now on S1.");
     t.wait("turn end", |a| !a.chat_busy());
-    // Small: asked again; K keeps Sonnet.
+    // Small mid-chat: a step down waits for a free point, no card.
     std::fs::write(t.path("t/size"), "SMALL").unwrap();
     send(&mut t, "thanks");
-    t.wait_frame("Switch to H1 for this?");
-    t.key(KeyCode::Char('k'));
     t.wait_frame("echo thanks");
-    t.assert_frame("Staying on S1.");
+    t.assert_not_frame("H1 is the ideal model");
     assert_eq!(
         std::fs::read_to_string(t.path("t/starts")).unwrap().trim(),
         "2"

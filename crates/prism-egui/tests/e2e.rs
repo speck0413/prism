@@ -665,6 +665,10 @@ fn auto_asks_before_it_switches_the_model_and_keep_stays() {
     let env = Env::new();
     env.init_workspace();
     env.router_on();
+    // One step up is enough for a card mid-chat (the default waits for two).
+    let cfg = env.ws_root().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text.replacen("\njump = 2", "\njump = 1", 1)).unwrap();
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
@@ -679,7 +683,7 @@ fn auto_asks_before_it_switches_the_model_and_keep_stays() {
     std::fs::write(env.path("t/size"), "MEDIUM").unwrap();
     send_msg(&mut h, "design the schema");
     wait_until(&mut h, "switch card", |h| {
-        h.query_by_label_contains("Switch to Sonnet 9.1 for this? The conversation reloads")
+        h.query_by_label_contains("Sonnet 9.1 is the ideal model")
             .is_some()
     });
     assert_eq!(env.t("starts").trim(), "1");
@@ -698,18 +702,16 @@ fn auto_asks_before_it_switches_the_model_and_keep_stays() {
     assert!(argv.contains("--resume"), "{argv:?}");
     assert!(h.query_by_label_contains("Now on Sonnet 9.1").is_some());
     wait_until(&mut h, "turn end", |h| !h.state().chat_busy());
-    // Small again: asked again; Keep stays on Sonnet.
+    // Small mid-chat: a step down waits for a free point; no card, no restart.
     std::fs::write(env.path("t/size"), "SMALL").unwrap();
     send_msg(&mut h, "thanks");
-    wait_until(&mut h, "switch card", |h| {
-        h.query_by_label_contains("Switch to Haiku 9.1").is_some()
-    });
-    click(&mut h, "Keep Sonnet 9.1");
-    wait_until(&mut h, "kept", |h| {
+    wait_until(&mut h, "stayed", |h| {
         h.query_by_label_contains("echo thanks").is_some()
     });
     assert_eq!(env.t("starts").trim(), "2", "no restart");
-    assert!(h.query_by_label_contains("Staying on Sonnet 9.1").is_some());
+    assert!(h
+        .query_by_label_contains("Haiku 9.1 is the ideal model")
+        .is_none());
 }
 
 #[test]

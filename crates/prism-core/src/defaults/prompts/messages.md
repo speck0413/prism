@@ -138,7 +138,11 @@ topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
 attached_file: The user attached the file {{path}}. Read it with your Read tool if it matters.
 attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
-auto_switch: Switch to {{to}} for this? The conversation reloads: about ${{cost}}.
+auto_switch: It appears needs have changed and {{to}} is the ideal model. Loading this conversation costs about ${{extra}} extra now (the cache is warm on {{from}}); later turns about {{ratio}}x.
+auto_switch_cold: It appears needs have changed and {{to}} is the ideal model. The cache has expired, so the conversation is re-read either way: {{to}} ${{switch}} vs {{from}} ${{stay}}; later turns about {{ratio}}x.
+auto_switch_handoff: It appears needs have changed and {{to}} is the ideal model. {{tokens}} is too much to reload, so {{to}} starts fresh from a handoff note {{from}} writes: about ${{switch}} to load (staying: ${{stay}}); later turns about {{ratio}}x.
+auto_switch_per_turn: Each later turn reads it for about ${{per_turn}} (now ${{per_turn_now}}).
+auto_switch_above_pick: {{to}} is not in your picker; Auto may spend ${{left}} more on such models today.
 auto_switch_free: Switch to {{to}} for this? The conversation reloads.
 auto_switch_yes: Switch
 auto_switch_keep: Keep {{from}}
@@ -285,6 +289,12 @@ push_chat_answered: {{chat}} has an answer.
 push_chat_failed: {{chat}} stopped: {{error}}
 push_test_title: Prism
 push_test_body: Notifications work on this browser.
+probe_unreachable: {{model}} can't be reached ({{why}}). Nothing was sent.
+probe_retry: Try again
+probe_stop: Stop here
+probe_stopped: Not sent. Send the message again when {{model}} is back.
+room_retry: {{model}} used all its room thinking and gave no answer. Trying once more with thinking off.
+idle_compacted: This conversation was idle, so it was shortened while its cache was still warm: the next message reads less.
 ---
 One short line per message the prism puts in front of a model or into a task's thread. The
 words are yours to change; `{{name}}` marks what the prism fills in. A key you delete or leave

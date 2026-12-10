@@ -12,6 +12,14 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// Of `cache_creation_tokens`, those written to the one-hour cache (Claude's
+    /// `cache_creation.ephemeral_1h_input_tokens`); the rest went to the five-minute one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Usage and cost of one model within a call.
@@ -40,6 +48,10 @@ pub struct Done {
     pub result: String,
     /// The backend refused the model for free (unknown or not available to this account).
     pub model_rejected: bool,
+    /// Why the model's last message stopped, as the harness reports it (pi: `stop`, `length`,
+    /// `toolUse`, `error`); empty when it does not say.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stop_reason: String,
 }
 
 impl Default for Done {
@@ -55,6 +67,7 @@ impl Default for Done {
             permission_denials: Vec::new(),
             result: String::new(),
             model_rejected: false,
+            stop_reason: String::new(),
         }
     }
 }
@@ -140,6 +153,12 @@ pub enum Event {
         asked: bool,
         #[serde(default)]
         n: u64,
+    },
+    /// Auto's routing decision for a message (`autoroute::Record`), or the person's answer to
+    /// its card (`autoroute::Answer`): the D05 record, kept in the chat's events.
+    Routing {
+        #[serde(default)]
+        record: Value,
     },
     Done(Done),
     /// The backend's state changed, e.g. `compacting`; `None` when the state was cleared.

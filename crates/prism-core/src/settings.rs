@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::reload::{Item, Report};
 use crate::workspace::Workspace;
 use crate::{agents, backend, catalogue, edit, mcp, memory, models, skills, trust};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -274,6 +274,9 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
             edit::set_model(ws, &m)?;
             Ok(format!("The model is now {m}."))
         }
+        "route.auto" | "route.pick" | "route.hidden" | "route.above_pick_usd_per_day" => {
+            set_route(&k_of(key), value)
+        }
         "escalate.auto" => {
             let on = value
                 .as_bool()
@@ -300,6 +303,56 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
             Ok("Saved.".to_string())
         }
     }
+}
+
+fn k_of(key: &str) -> String {
+    key.trim_start_matches("route.").to_string()
+}
+
+/// What Auto may route to and spend, and which models the picker shows: `[route] auto`, `pick`,
+/// `hidden` (lists of model names) and `above_pick_usd_per_day` (dollars), saved in the user's
+/// settings file only (a project may not set them).
+pub fn set_route(key: &str, value: &Value) -> Result<String> {
+    let name_ok = |n: &str| {
+        !n.is_empty()
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let toml_value = match key {
+        "above_pick_usd_per_day" => {
+            let v = value
+                .as_f64()
+                .filter(|v| *v >= 0.0)
+                .ok_or_else(|| anyhow!("the daily amount is a number of dollars, 0 or more"))?;
+            toml::Value::Float(v)
+        }
+        "auto" | "pick" | "hidden" => {
+            let list = value
+                .as_array()
+                .ok_or_else(|| anyhow!("route.{key} takes a list of model names"))?;
+            let mut names: Vec<toml::Value> = Vec::new();
+            for n in list {
+                let n = n.as_str().unwrap_or("").trim();
+                if !name_ok(n) {
+                    bail!("{n:?} is not a model name");
+                }
+                if !names.iter().any(|x| x.as_str() == Some(n)) {
+                    names.push(toml::Value::String(n.to_string()));
+                }
+            }
+            toml::Value::Array(names)
+        }
+        k => bail!("route.{k} is not a setting that can be changed here"),
+    };
+    let path = crate::userprefs::user_file();
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let after = edit::with_value(&before, "route", key, &toml_value.to_string());
+    Config::parse(&after).context("the setting could not be saved")?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    std::fs::write(&path, after).with_context(|| format!("writing {}", path.display()))?;
+    Ok("Saved in your own settings.".to_string())
 }
 
 /// The effort levels Claude Code takes (`claude --effort`).
@@ -395,6 +448,17 @@ pub struct ModelChoice {
     /// the handoff suggestion measure against.
     #[serde(default)]
     pub window: u64,
+    /// The picker offers it (not switched off, and on `[route] pick` when that names models).
+    /// A model above the picker is reached only through Auto's cost card.
+    #[serde(default = "yes")]
+    pub pick: bool,
+    /// Its place on `[route] auto` (0 = the first Auto uses); `None` when Auto never routes to it.
+    #[serde(default)]
+    pub auto: Option<usize>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The whole context window of a model setting (`auto` is the small size, a family, an id or a
@@ -438,6 +502,19 @@ pub struct ChatChoices {
     pub effort: String,
     /// Auto first, then the families, then the models of your own.
     pub models: Vec<ModelChoice>,
+    /// `[route] auto`, as Auto uses it (cheapest first).
+    #[serde(default)]
+    pub auto: Vec<String>,
+    /// `[route] pick` and `hidden` as written (empty pick: every model).
+    #[serde(default)]
+    pub pick: Vec<String>,
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// The daily cap on Auto's spend above the picker, and what was spent today.
+    #[serde(default)]
+    pub above_pick_usd_per_day: f64,
+    #[serde(default)]
+    pub spent_above_pick_today: f64,
 }
 
 /// The picker of a chat: Auto (named by its router model, the first size of `[route]`), the families of the catalogue, and the models
@@ -502,6 +579,8 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
         efforts: efforts("auto"),
         on_off: thinking_on_off(&structured["models"][&small]),
         window: model_window(&config, "auto"),
+        pick: true,
+        auto: None,
     }];
     for r in &rows {
         models.push(ModelChoice {
@@ -513,6 +592,8 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             efforts: efforts(&r.family),
             on_off: false,
             window: model_window(&config, &r.family),
+            pick: true,
+            auto: None,
         });
     }
     if let Some(own) = structured["models"].as_object() {
@@ -528,15 +609,43 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
                     efforts: efforts(name),
                     on_off: thinking_on_off(e),
                     window: model_window(&config, name),
+                    pick: true,
+                    auto: None,
                 });
             }
         }
+    }
+    // The harnesses this computer reaches: Antigravity's own model when agy is installed and
+    // no entry names it.
+    if !models.iter().any(|m| m.value == crate::agy::NAME) && crate::agy::installed() {
+        models.push(ModelChoice {
+            value: crate::agy::NAME.into(),
+            label: crate::agy::NAME.into(),
+            id: crate::agy::DEFAULT_MODEL.into(),
+            name: crate::agy::DEFAULT_MODEL.into(),
+            own: true,
+            efforts: Vec::new(),
+            on_off: false,
+            window: model_window(&config, crate::agy::NAME),
+            pick: true,
+            auto: None,
+        });
+    }
+    let auto = crate::autoroute::auto_list(&config);
+    for m in models.iter_mut().filter(|m| m.value != "auto") {
+        m.pick = !crate::autoroute::above_pick(&config, &m.value);
+        m.auto = auto.iter().position(|a| a == &m.value);
     }
     Ok(ChatChoices {
         show: config.show_models(),
         model: config.model.clone(),
         effort: config.chat.effort.clone(),
         models,
+        auto,
+        pick: config.route.pick.clone(),
+        hidden: config.route.hidden.clone(),
+        above_pick_usd_per_day: config.route.above_pick_usd_per_day,
+        spent_above_pick_today: crate::autoroute::spent_above_pick_today(),
     })
 }
 

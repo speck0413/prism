@@ -27,6 +27,30 @@ pub struct Model {
     pub output: Option<f64>,
     pub cache_read: Option<f64>,
     pub cache_write: Option<f64>,
+    /// Prices that apply once a request's prompt passes a size (the catalogue's `cost.tiers`
+    /// of type `context`), smallest size first.
+    pub tiers: Vec<Tier>,
+}
+
+/// A price tier: from `above` prompt tokens on, these prices (USD per million tokens).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier {
+    pub above: u64,
+    pub input: Option<f64>,
+    pub cache_read: Option<f64>,
+}
+
+impl Model {
+    /// The input and cache-read prices of a request whose prompt holds `tokens`: the highest
+    /// tier it passes, else the base prices.
+    pub fn prices_at(&self, tokens: u64) -> (Option<f64>, Option<f64>) {
+        self.tiers
+            .iter()
+            .rev()
+            .find(|t| tokens > t.above)
+            .map(|t| (t.input.or(self.input), t.cache_read.or(self.cache_read)))
+            .unwrap_or((self.input, self.cache_read))
+    }
 }
 
 /// All providers' models.
@@ -59,6 +83,7 @@ impl Catalogue {
                     output: m["cost"]["output"].as_f64(),
                     cache_read: m["cost"]["cache_read"].as_f64(),
                     cache_write: m["cost"]["cache_write"].as_f64(),
+                    tiers: tiers(&m["cost"]["tiers"]),
                 })
                 .collect();
             list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -80,6 +105,25 @@ impl Catalogue {
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
+}
+
+/// The context-size tiers of a model's `cost.tiers`, smallest first.
+fn tiers(v: &Value) -> Vec<Tier> {
+    let mut out: Vec<Tier> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["tier"]["type"].as_str() == Some("context"))
+        .filter_map(|t| {
+            Some(Tier {
+                above: t["tier"]["size"].as_u64()?,
+                input: t["input"].as_f64(),
+                cache_read: t["cache_read"].as_f64(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|t| t.above);
+    out
 }
 
 /// The family word of a model id: the first purely alphabetic segment after the vendor segment
@@ -279,6 +323,18 @@ mod tests {
       "x-small-2":{"name":"S2","release_date":"2026-02-01","limit":{"context":100,"output":10},"cost":{"input":1.0,"output":5.0}},
       "x-small-1":{"name":"S1","release_date":"2025-01-01","limit":{"context":100,"output":10},"cost":{"input":0.5,"output":2.0}},
       "x-nocost":{"name":"N"}}},"q":{"name":"no models"}}"#;
+
+    #[test]
+    fn a_long_prompt_takes_the_price_of_its_tier() {
+        let c = Catalogue::parse(
+            r#"{"a":{"models":{"a-haiku-5":{"cost":{"input":0.1,"cache_read":0.01,
+            "tiers":[{"input":0.5,"cache_read":0.05,"tier":{"type":"context","size":100000}}]}}}}}"#,
+        )
+        .unwrap();
+        let m = c.find("a", "a-haiku-5").unwrap();
+        assert_eq!(m.prices_at(100_000), (Some(0.1), Some(0.01)));
+        assert_eq!(m.prices_at(100_001), (Some(0.5), Some(0.05)));
+    }
 
     #[test]
     fn parses_models_and_skips_providers_without_them() {

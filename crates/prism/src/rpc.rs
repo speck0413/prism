@@ -320,6 +320,8 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "push.forget" => push_forget(c),
         "fallback.get" => fallback_get(c),
         "fallback.set" => fallback_set(c),
+        "updates.check" => updates_check(c),
+        "updates.run" => updates_run(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -1369,6 +1371,20 @@ fn fallback_setup(c: &Call) -> Result<(Option<Workspace>, prism_core::setup::Set
 
 /// Settings > Harnesses > Fallback order: the user's list, the harnesses this computer can run,
 /// and how many fallbacks the project had.
+/// The harnesses on this computer and whether each is out of date (asks the network).
+fn updates_check(_c: &Call) -> Res {
+    Ok(json!({ "harnesses": prism_core::updates::check() }))
+}
+
+/// Run a harness's own update command: the person pressed Update. Never on its own.
+fn updates_run(c: &Call) -> Res {
+    let key = c.str("key")?;
+    match prism_core::updates::run(key) {
+        Ok(out) => Ok(json!({"ok": true, "output": out})),
+        Err(out) => Ok(json!({"ok": false, "output": out})),
+    }
+}
+
 fn fallback_get(c: &Call) -> Res {
     use prism_core::fallback;
     let (ws, setup) = fallback_setup(c)?;

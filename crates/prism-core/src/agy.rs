@@ -283,6 +283,7 @@ fn usage_of(u: &Value) -> Usage {
         output_tokens: n("output_tokens"),
         cache_read_tokens: n("cache_read_tokens"),
         cache_creation_tokens: 0,
+        ..Usage::default()
     }
 }
 

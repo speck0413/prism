@@ -298,6 +298,15 @@ window = 90000          # <tokens> | "off"
   `prism doctor` prints it for the configured model, followed by one `compaction override: agent
   <name> = <value>` line per agent file that sets one. The source says `config [compaction.haiku]`,
   `agent run frontmatter`, or `config [compaction] default`.
+- **Idle compaction.** A chat holder on Claude that has been idle `[chat] idle_compact_minutes`
+  (45) and carries at least `idle_compact_tokens` (20000) compacts in the background while its
+  cache is still warm (before `warm_secs`, or 5 minutes on the 5-minute tier), through Prism's own
+  `/compact` path, once per idle spell, with a plain note. Claude Code has its own `idleCompaction`
+  setting (default on: "Compacted while idle, before the prompt cache expired"), but it only acts in
+  a long-lived interactive session or on resuming an expired one; a one-shot `claude -p` exits and
+  never idles, so Prism does it. `/compact` on stream-json input works (status `compacting`,
+  `compact_boundary` with `trigger: "manual"`, a `result` with `num_turns: 0`; about $0.003 on a
+  27k Haiku chat). pi is stateless (each turn resends the conversation), so it is skipped.
 
 ## Context panel
 `prism context [--session <id>] [--json]` and the core API `context::breakdown(ws, setup, backend,
@@ -741,19 +750,67 @@ cost), **Runs** (live dispatch table, totals by model),
   first, then real model names only (families by their newest model, "Sonnet 5.5", and your own
   models, "qwen4"); the chip says "Auto" while Auto is on, and each answer is tagged with the model
   that gave it. Run sizes name their model ("Try Sonnet 5.5 (the medium size)").
-  Auto routing (`autoroute.rs`): on Auto, each message (not one that joins a running turn) first
-  goes to `[chat] router` (`auto`: one minimal Haiku call with the `chat-route` prompt; `off`; or a
-  shell command), which answers SMALL, MEDIUM or LARGE; Prism maps the word to that `[route]`
-  size's model (an empty medium/large falls down the ladder; no call when every size is one model).
-  The same model goes on; another one is taken at once while the chat carries nothing yet, else the
-  person is asked first, since the new model reads the conversation again: a Needs-you card "Switch
-  to Sonnet 5.5 for this? The conversation reloads: about $0.11." [Switch] [Keep Haiku 5.5] (cost =
-  tokens carried x the new model's catalogue input price x 1.25, a cold cache write, as the topic
-  carry cost; no amount for a model without a price). The message waits for the answer; a new
-  message keeps the model and sends the waiting one. The holder emits `ask`/`answered` events and
-  takes `choose <id> switch|keep` on its control (`session.control` cmd `choose`); the TUI (S/K)
-  and the desktop GUI run the router off their drawing thread and show their own card. Picking a
-  model ends Auto for the chat; wording in `messages.md` (`auto_*`).
+  Auto routing (`autoroute.rs`, D05/D09): on Auto, each message (not one that joins a running
+  turn) goes to `[chat] router` (`auto`: one minimal Haiku call with the `chat-route` prompt; `off`;
+  or a shell command). The router only rates traits of the new message, given the previous 2-3
+  messages and Prism's facts (model, tokens carried, cache age): `TRAITS: cross_file=.. multi_defect=..
+  concurrency=.. design=.. repeated_failure=.. changed=..`. It never names a model. `changed` also
+  answers the topic detector for that message, so one call does both. The `[route] traits` table
+  maps each trait to a size word, a model or `next` (one step up); the highest answer wins, no trait
+  means the first model of `[route] auto` (the ordered list Auto may use; empty = small, medium,
+  large). Answers not on `auto` are skipped.
+  - **When it acts.** Free points are the first message, a new topic, the first message after a
+    compaction, and a cold cache (older than `warm_secs`, or 300 s when Claude wrote the 5-minute
+    tier). Mid-chat a switch is offered only for a jump of at least `[route] jump` steps up `auto`
+    (default 2), and always through a card. A step down waits for a free point. Behaviour counters
+    (failed checks, tool errors, edits/resends of a message; never prose) escalate one step up
+    after `[escalate] chat_after` (2).
+  - **Two lists.** `[route] auto` (ordered) and `[route] pick` (what the picker offers by hand;
+    empty = every model the harnesses reach, newest of each family, Claude as family aliases), plus
+    `hidden` (per-model visibility toggles in Settings > Models). A model above pick (hidden or not
+    on a non-empty pick) may be proposed from the router's rating alone, always through a cost card,
+    under `above_pick_usd_per_day` (ledger `<state>/above-pick.jsonl`, UTC day). These four keys are
+    user settings only: a project file cannot set them.
+  - **The card is two-sided.** H = tokens carried; prices from the catalogue (Haiku's above-100k
+    tier included, `cost.tiers`) or a model entry's `price_in`. Claude Code writes the 1-hour
+    cache tier on a subscription (verified with claude 2.1.341: `cache_creation.ephemeral_1h_input_tokens`;
+    the 5-minute tier on API keys and cloud providers), so a write costs 2x input (1.25x on 5m), a
+    read 0.1x. Warm: staying costs H x read(old), switching H x input(new) x write; the card says
+    the extra load cost now and the later per-turn read ("Loading this conversation costs about
+    $0.24 extra now (the cache is warm on Sonnet 5.5); later turns about 2x. Each later turn reads
+    it for about $0.0060 (now $0.0030)."). Cold: both re-read, so the card names both prices.
+    Going up with H at or above `handoff_tokens` (45000) the bigger model starts from the existing
+    handoff note (load cost = `[topics] base_tokens`) instead of reloading.
+  - **Record.** Every decision appends one line to `.prism/runs/routing.jsonl` (trigger, router
+    answer, traits, router $ and ms, from, wanted, stay/switch/ask and why, tokens, cache age, warm,
+    1h/5m, both prices, handoff, above pick, troubled count, and the fallback counter
+    `fallbacks` from `fallback.rs`, D22); the answer to a card appends `{id, answer, answer_secs}`.
+    The holder also emits each as an `Event::Routing { record }` into the chat's event log.
+  The holder emits `ask`/`answered` events and takes `choose <id> switch|keep` on its control
+  (`session.control` cmd `choose`); a new message keeps the model and sends the waiting one. The
+  TUI (S/K) and the desktop GUI run the router off their drawing thread and show their own card
+  (without counters, idle compaction or the pre-turn probe: the holder only). Picking a model ends
+  Auto for the chat; wording in `messages.md` (`auto_*`).
+  **Pre-turn probe (D21, `reach.rs`).** Before each turn the holder checks the model can be
+  reached: a TCP connect to a model entry's `base_url`, whether agy/pi/Claude Code is installed. It
+  never sends a prompt. On failure: the fallback list's question when `[fallback] order` is set,
+  else a card "qwen4 can't be reached (nothing answers at 127.0.0.1:18766). Nothing was sent."
+  [Try again] [Stop here]. Never a silent switch.
+  **Single-slot lock (D29).** A model entry whose server takes one call at a time (`slots = 1`, or
+  `0` with a `base_url` on this computer) takes a file lock `<state>/slots/<host>_<port>.lock`
+  (`File::try_lock`, held for the turn, released on exit) before each pi turn, so every chat,
+  front end and process takes turns. A waiting chat emits `Status { "busy:<model>" }`; the web
+  status line says "qwen4 busy, waiting for its turn" in the running colour.
+  **Out of room (pi).** When pi's structured `stopReason` is `length` and the answer has no text,
+  the holder says so in plain words and tries the turn once more with thinking off, then puts the
+  chat's effort back.
+  **Harness updates (`updates.rs`).** Settings > Updates compares each harness's own `--version`
+  with its publisher's latest: Claude Code's release channel
+  (`downloads.claude.ai/claude-code-releases/latest`, plain text; npm `dist-tags` is the JSON
+  alternative), pi's JSON API (`pi.dev/api/latest-version`). agy exposes no machine-readable
+  "update available" and has its own background updater, so it shows its version only. The update
+  button asks first, then runs the harness's own `update` command (`claude update`, `pi update`,
+  `agy update`) with the normal OS rights; nothing runs silently. RPC `updates.check`, `updates.run`.
   Web (phone first): a menu panel slides in from the left (the menu button, or a swipe from the
   left edge) with Home, a folding tree Project > Chat > Topic (state colours: running yellow, needs
   you red, idle grey; New chat under a project, New topic under a chat; each layer remembers if it
@@ -1000,8 +1057,9 @@ an existing one, or a new one.
 - *Current:* send. *New* below `offer_tokens` of carried context: send, and widen the label with the
   new subject words (continuing is cheap, even for an unrelated topic).
 - *New* at or above it, once per session, one line with dollars (token counts, `warm_secs` for the
-  cache, `input_usd_per_mtok` for price; a warm cache reads at a tenth of the input price, a cold one
-  writes at a quarter more):
+  cache, default 3600 s since Claude Code writes the 1-hour tier on a subscription;
+  `input_usd_per_mtok` for price; a warm cache reads at a tenth of the input price, a cold one
+  writes the 1-hour tier at twice it):
   `72k carried, cache cold: about $0.27 to carry on, $0.02 for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats`.
   Enter carries on and widens the label; `n` starts a new thread, linked to this one (parent and
   related links in the index); `p` offers topics of other chats to make searchable (access only),

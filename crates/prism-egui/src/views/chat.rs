@@ -823,7 +823,8 @@ impl App {
             Event::RateLimit { .. }
             | Event::Status { .. }
             | Event::Unavailable { .. }
-            | Event::Fallback { .. } => {}
+            | Event::Fallback { .. }
+            | Event::Routing { .. } => {}
             Event::Compacted {
                 pre_tokens,
                 post_tokens,
@@ -1175,6 +1176,16 @@ impl App {
             .or_else(|| topic.as_ref().map(|t| t.tokens))
             .unwrap_or(0);
         let current = prism_core::autoroute::current(&cfg, self.chat.auto_model.as_deref());
+        // What this window knows: the model, the tokens and when the topic was last used.
+        let facts = prism_core::autoroute::Facts {
+            model: current,
+            tokens,
+            cache_age_secs: topic
+                .as_ref()
+                .filter(|t| t.last_used > 0)
+                .map(|t| prism_core::topics::now().saturating_sub(t.last_used)),
+            ..Default::default()
+        };
         self.chat.route_gen += 1;
         let gen = self.chat.route_gen;
         self.chat.routing = Some((
@@ -1188,7 +1199,7 @@ impl App {
         ));
         let bus = self.bus.clone();
         std::thread::spawn(move || {
-            let d = prism_core::autoroute::route(&ws, &cfg, &text, &recent, &current, tokens);
+            let d = prism_core::autoroute::route(&ws, &cfg, &text, &recent, &facts);
             bus.send(Msg::Routed(gen, d));
         });
         true
