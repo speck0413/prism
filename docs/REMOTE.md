@@ -98,7 +98,7 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `slash.list` | `path`, `filter`? | `{commands:[{name,category,args,about,completion}]}` from commands.md, best match first |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
-| `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`? | `{ok}`; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
+| `session.send` | `path`, `id`, `text`, `cid`?, `profile`? (`ask`, `research`), `web`?, `mcp`?, `refs`?, `files`? | `{ok}`; `files` are project-relative paths of attached files (`bad_path` when one is not a file of the project), each named to the agent in one line before the message; a `cid` (the sender's id for the message) already in the inbox is not added again, so a client may resend after a dropped connection |
 | `session.control` | `path`, `id`, `cmd`: `interrupt` or `stop` | `{ok}`; `stop` waits for the session and adds `message` |
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached prism command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
@@ -106,6 +106,13 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
 | `run.state` | `path` | `{running, request, needs_you, check}`: whether a run holds the folder, the words of a run that stopped, its choices (`why`, `tried`, `tail`, `options`, `default`; null when none waits) and the check command that judges runs |
 | `run.record` | `path`, `ts`, `session_id` (as in `runs`) | `{text, cut}`: the start of that call's record (up to 2 MB, whole lines) |
+| `files.list` | `path`, `dir`? (project-relative, default the top), `ignored`? | `{dir, entries:[{name,kind: dir/file/link,size,ignored}]}`, folders first; `.git` is never listed and git-ignored entries only with `ignored`. Read-only; a path that is absolute, climbs out with `..` or leads through a link out is `bad_path` |
+| `files.read` | `path`, `file` | `{kind: text/image/binary/large, size, text?, mime?, data?}`: text up to 512 KB, an image up to 6 MB as base64 |
+| `files.search` | `path`, `query`, `ignored`? | `{hits:[path], cut}`: files whose name or path holds the query (up to 200), ignored files left out |
+| `git.status` | `path` | `{branch, changed, new, deleted}`: the working tree's files by group; `not_found` when the folder is not a git repository |
+| `git.diff` | `path`, `file`? | `{diff, cut}`: unified diff against the last commit of one file or of everything (a new file reads as added lines) |
+| `git.log` | `path` | `{commits:[{hash,short,author,time,subject}]}`: the last 30 |
+| `git.show` | `path`, `commit` | `{hash,author,time,subject,body,diff,cut}` |
 | `checkup` | `path` | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |
 | `checkup.selftest` | `path` | the same lines for the sandbox self test (the first time takes up to a minute) |
 | `settings.get` | `path` | prism.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |

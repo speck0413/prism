@@ -1157,6 +1157,13 @@ fn the_method_list_names_every_new_method() {
         "run.record",
         "checkup",
         "checkup.selftest",
+        "files.list",
+        "files.read",
+        "files.search",
+        "git.status",
+        "git.diff",
+        "git.log",
+        "git.show",
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }

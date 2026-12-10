@@ -57,6 +57,10 @@ pub struct SendOpts {
     /// in a line before the message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
+    /// Files the person attached, as paths relative to the project; a chat holder names each one
+    /// in a line before the message (never the file's bytes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl SendOpts {

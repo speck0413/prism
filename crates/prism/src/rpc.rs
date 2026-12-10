@@ -4,6 +4,7 @@
 //! hold up the next request. Nothing here runs a shell; everything arrives as JSON. Nothing but
 //! protocol messages may be printed to stdout.
 
+use crate::filesrpc;
 use crate::sessions;
 use anyhow::Context as _;
 use prism_core::claude::cli;
@@ -272,6 +273,13 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "reload" => reload(c),
         "context.items" => context_items(c),
         "context.item" => context_item(c),
+        "files.list" => files_list(c),
+        "files.read" => files_read(c),
+        "files.search" => files_search(c),
+        "git.status" => git_status(c),
+        "git.diff" => git_diff(c),
+        "git.log" => git_log(c),
+        "git.show" => git_show(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -555,6 +563,57 @@ fn chats_list(c: &Call) -> Res {
             })
         })
         .collect();
+    let mut chats = chats;
+    // A live session started without a saved chat still is a conversation: listed as a chat
+    // of its own (`live:<session>`), titled by its first message, and opened by attaching.
+    for s in detached::list(&ws)
+        .into_iter()
+        .filter(|s| s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
+    {
+        let first = Paths::new(&ws, &s.id)
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p.events()).ok())
+            .and_then(|t| {
+                t.lines().take(400).find_map(|l| {
+                    let v: Value = serde_json::from_str(l).ok()?;
+                    let e = v.get("event")?;
+                    (e.get("type")? == "user")
+                        .then(|| e.get("text")?.as_str().map(str::to_string))
+                        .flatten()
+                })
+            })
+            .filter(|t| !t.trim().is_empty() && !t.starts_with('/'));
+        let title = match first {
+            Some(t) => {
+                let line = t.lines().next().unwrap_or("").trim();
+                if line.chars().count() > 40 {
+                    format!("{}…", line.chars().take(40).collect::<String>())
+                } else {
+                    line.to_string()
+                }
+            }
+            None => format!(
+                "Chat started {}",
+                prism_core::text::local_iso(s.started)
+                    .get(11..16)
+                    .unwrap_or("")
+            ),
+        };
+        chats.push(json!({
+            "id": format!("live:{}", s.id),
+            "title": title,
+            "last_used": s.updated,
+            "cost_usd": 0.0,
+            "topics": 1,
+            "threads": [],
+            "session": s.id,
+            "unsaved": true,
+            "state": match s.status.name() {
+                "working" | "starting" => "running",
+                _ => "idle",
+            },
+        }));
+    }
     Ok(json!({ "chats": chats }))
 }
 
@@ -687,6 +746,23 @@ fn session_detach(c: &Call) -> Res {
 }
 
 fn session_send(c: &Call) -> Res {
+    let opts: prism_core::modes::SendOpts =
+        serde_json::from_value(c.params.clone()).map_err(|e| {
+            err(
+                ErrorKind::BadParams,
+                format!("profile, web, mcp, refs or files: {e}"),
+            )
+        })?;
+    // Attached files must be files of this project.
+    let root = c.ws()?.root;
+    for f in &opts.files {
+        if !filesrpc::confine(&root, f)?.is_file() {
+            return Err(err(
+                ErrorKind::BadPath,
+                format!("{f:?} is not a file in the project"),
+            ));
+        }
+    }
     let (_, paths) = c.session()?;
     let text = c.str("text")?;
     if text.trim().is_empty() {
@@ -698,8 +774,6 @@ fn session_send(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
-    let opts: prism_core::modes::SendOpts = serde_json::from_value(c.params.clone())
-        .map_err(|e| err(ErrorKind::BadParams, format!("profile, web or mcp: {e}")))?;
     paths
         .send_routed(text, c.opt_str("cid")?, &opts)
         .map_err(internal)?;
@@ -1069,4 +1143,39 @@ fn context_item(c: &Call) -> Res {
     let ws = c.ws()?;
     let text = prism_core::settings::context_item(&ws, c.str("name")?).map_err(internal)?;
     Ok(json!({ "text": text }))
+}
+
+// ---- files and git: read-only, confined to the workspace ----
+
+fn files_list(c: &Call) -> Res {
+    let ws = c.ws()?;
+    filesrpc::list(
+        &ws.root,
+        c.opt_str("dir")?.unwrap_or(""),
+        c.flag("ignored", false),
+    )
+}
+
+fn files_read(c: &Call) -> Res {
+    filesrpc::read(&c.ws()?.root, c.str("file")?)
+}
+
+fn files_search(c: &Call) -> Res {
+    filesrpc::search(&c.ws()?.root, c.str("query")?, c.flag("ignored", false))
+}
+
+fn git_status(c: &Call) -> Res {
+    filesrpc::git_status(&c.ws()?.root)
+}
+
+fn git_diff(c: &Call) -> Res {
+    filesrpc::git_diff(&c.ws()?.root, c.opt_str("file")?)
+}
+
+fn git_log(c: &Call) -> Res {
+    filesrpc::git_log(&c.ws()?.root)
+}
+
+fn git_show(c: &Call) -> Res {
+    filesrpc::git_show(&c.ws()?.root, c.str("commit")?)
 }

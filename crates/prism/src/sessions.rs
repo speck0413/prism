@@ -731,16 +731,30 @@ impl Worker {
                 }
             }
         }
+        // Attached files: a line each that names the file's path, before the text.
+        let mut lines: Vec<String> = Vec::new();
+        if !text.trim_start().starts_with('/') {
+            for f in &opts.files {
+                lines.push(prism_core::templates::message(
+                    Some(&self.ws),
+                    "attached_file",
+                    &[("path", f.as_str())],
+                ));
+            }
+        }
         if self.chat.is_none() || opts.routed() {
             let kind = if opts.web {
                 Kind::Research
             } else {
                 opts.profile.unwrap_or(Kind::Ask)
             };
-            return self.turn(text, kind);
+            if lines.is_empty() {
+                return self.turn(text, kind);
+            }
+            lines.push(text.to_string());
+            return self.turn(&lines.join("\n"), kind);
         }
         // `@` references: a line each that says where the topic can be read, before the text.
-        let mut lines = Vec::new();
         if let Some(c) = self
             .chat
             .as_mut()

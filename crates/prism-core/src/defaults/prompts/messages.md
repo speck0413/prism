@@ -135,6 +135,7 @@ topic_pick: Pick the topics to make searchable: numbers (1,3), all or none. Ente
 topic_searchable: {{topics}} from other chats can now be searched here.
 topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
+attached_file: The user attached the file {{path}}. Read it with your Read tool if it matters.
 topic_reference: The user points you to the topic {{label}}. Its messages are in {{path}}; read it only if you need it.
 topic_import_empty: No other topics to bring from.
 topic_import_chat_none: No chat here is called {{chat}}.

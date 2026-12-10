@@ -64,10 +64,10 @@ let page;
     await demo.waitFor();
     await page.getByRole('button', { name: /^Open project other/ }).waitFor();
     check(await page.getByRole('button', { name: 'Idle 4' }).isVisible(), 'filter chips count the projects');
-    for (const t of ['Chat', 'Runs', 'Plan']) {
+    for (const t of ['Chat', 'Runs', 'Files', 'Plan']) {
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }
-    check(await page.locator('.ui-bottombar button').count() === 3, 'three tabs: Home and Settings are in the menu');
+    check(await page.locator('.ui-bottombar button').count() === 4, 'four tabs: Home and Settings are in the menu');
     check(await page.locator('#project').count() === 0, 'no project picker in the top bar');
     const tb = await page.locator('.ui-bottombar').boundingBox();
     check(tb.height <= 50 && Math.abs(tb.y + tb.height - page.viewportSize().height) < 1, `a tight tab bar on the bottom edge (${JSON.stringify(tb)})`);
@@ -110,7 +110,7 @@ let page;
     const box = page.getByRole('textbox', { name: 'Message' });
     await box.waitFor();
     await page.getByText('Ask Claude about demo').waitFor();
-    check((await crumbs.innerText()).startsWith('demo'), 'the top bar says where you are');
+    check((await crumbs.innerText()).includes('demo'), 'the top bar says where you are');
     await shot(page, 'chat-empty');
 
     // The box grows to four lines, then scrolls inside itself; typing hides the tab bar.
@@ -236,7 +236,7 @@ let page;
     const chip = page.locator('#model-chip');
     await chip.waitFor();
     const chipText = await chip.innerText();
-    check(/^Auto · Default/.test(chipText.trim()), `the chip says Auto (${chipText.trim()})`);
+    check(/^Auto\s+Default/.test(chipText.trim()), `the chip says Auto (${chipText.trim()})`);
     check(await log.locator('.app-model-tag', { hasText: 'Haiku 5.5' }).count() > 0, 'a reply says which model answered');
     await chip.click();
     const msheet = page.getByRole('dialog', { name: 'Model and effort' });
@@ -248,7 +248,7 @@ let page;
     await sonnet.click();
     await msheet.getByRole('menuitemradio', { name: 'High', exact: true }).click();
     await msheet.getByRole('button', { name: 'Done' }).click();
-    check(/^Sonnet 5\.5 · High/.test((await chip.innerText()).trim()), 'the chip shows the new choice by its real name');
+    check(/^Sonnet 5\.5\s+High/.test((await chip.innerText()).trim()), 'the chip shows the new choice by its real name');
     await shot(page, 'model-chip-changed');
     await box.fill('after');
     await box.press('Enter');
@@ -275,19 +275,19 @@ let page;
     await shot(page, 'slash-help');
 
     // Topics: a new topic from the menu, then back to the first one.
-    await openMenu();
-    await menu.getByRole('button', { name: 'Unfold hello' }).click();
-    await menu.getByRole('button', { name: 'New topic in hello' }).click();
+    await page.getByRole('button', { name: 'Chat actions' }).click();
+    await page.locator('#chat-actions').getByRole('button', { name: 'Topics' }).click();
     const tsheet = page.getByRole('dialog', { name: 'Topics' });
     await tsheet.waitFor();
     await tsheet.getByLabel('Name of the new topic').fill('gear');
     await shot(page, 'topic-sheet');
     await tsheet.getByRole('button', { name: 'Start new topic' }).click();
-    await crumbs.getByText('Topic: gear').waitFor({ timeout: 20000 });
+    await crumbs.getByText(/· gear/).waitFor({ timeout: 20000 });
     await shot(page, 'topic-new');
     await openMenu();
+    await menu.getByRole('button', { name: 'Unfold hello' }).click();
     await menu.locator('.app-navtopic', { hasText: /^hello$/ }).click();
-    await crumbs.getByText('Topic: hello').waitFor({ timeout: 20000 });
+    await crumbs.getByText(/· hello/).waitFor({ timeout: 20000 });
 
     // Chats: a new chat, the list, back to the first, and a delete that asks first.
     await openMenu();
@@ -335,8 +335,9 @@ let page;
     const sent = await log.locator('.app-msg', { hasText: 'points you to the topic second' }).last().innerText();
     check(sent.includes('look at it') && /topics\/t\d+\.md/.test(sent) && !sent.includes('echo second'), `a pointer, not the other chat's text (${sent})`);
     await openMenu();
-    await menu.getByRole('button', { name: 'Unfold second' }).click();
-    await menu.getByRole('button', { name: 'Delete chat second' }).click();
+    await navChat('second').click();
+    await page.getByRole('button', { name: 'Chat actions' }).click();
+    await page.locator('#chat-actions').getByRole('button', { name: 'Delete this chat' }).click();
     const conf = page.getByRole('dialog', { name: 'Delete this chat?' });
     await conf.waitFor();
     await shot(page, 'chat-delete-confirm');
@@ -397,6 +398,169 @@ let page;
     await page.getByText('Left as it is. Nothing more runs.', { exact: false }).waitFor({ timeout: 30000 });
     check(await page.getByRole('group', { name: 'A run needs you' }).count() === 0, 'the card is gone once answered');
     await shot(page, 'runs-stopped');
+
+    // ---- Phase 2c: attachments, Files, Changes, notices, and the composer shape.
+    const { execFileSync } = require('child_process');
+    const demoDir = path.join(ROOT, 'demo');
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+    const git = (...a) => execFileSync('git', a, { cwd: demoDir, env: gitEnv, stdio: 'pipe' }).toString();
+    fs.mkdirSync(path.join(demoDir, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(demoDir, 'skip'), { recursive: true });
+    fs.writeFileSync(path.join(demoDir, '.gitignore'), 'skip/\n');
+    fs.writeFileSync(path.join(demoDir, 'skip/hidden.txt'), 'x\n');
+    fs.writeFileSync(path.join(demoDir, 'README.md'), '# Demo\n');
+    fs.writeFileSync(path.join(demoDir, 'old.txt'), 'old\n');
+    fs.writeFileSync(path.join(demoDir, 'data.bin'), Buffer.from([0, 1, 2, 3]));
+    fs.writeFileSync(path.join(demoDir, 'src/app.js'), 'const greeting = "hi"; // say hi\nfunction go() { return 42; }\n');
+    const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    fs.writeFileSync(path.join(demoDir, 'pic.png'), PNG);
+    git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'add readme and app');
+    fs.writeFileSync(path.join(demoDir, 'src/app.js'), 'const greeting = "hello"; // say hello\nfunction go() { return 42; }\n');
+    git('add', '-A'); git('commit', '-q', '-m', 'change greeting');
+    fs.writeFileSync(path.join(demoDir, 'README.md'), '# Demo\nmore words\n');
+    fs.writeFileSync(path.join(demoDir, 'notes.txt'), 'a\nb\n');
+    fs.unlinkSync(path.join(demoDir, 'old.txt'));
+    await openProject('demo');
+    await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
+    await box.waitFor();
+
+    // The composer is one rounded box: the + , the model pill and the round send are inside it.
+    const inBox = await page.evaluate(() => {
+      const b = document.querySelector('.app-box').getBoundingClientRect();
+      const inside = (s) => { const r = document.querySelector(s).getBoundingClientRect(); return r.width > 0 && r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; };
+      const sb = document.querySelector('#send').getBoundingClientRect();
+      return { send: inside('#send'), plus: inside('#attach-btn'), chip: inside('#model-chip'), size: sb.width, radius: getComputedStyle(document.querySelector('.app-box')).borderRadius };
+    });
+    check(inBox.send && inBox.plus && inBox.chip, `send, + and the model pill are inside the box (${JSON.stringify(inBox)})`);
+    check(inBox.size >= 32 && inBox.size <= 40, `the send button is small and round (${inBox.size})`);
+    check(await page.locator('#model-chip').isVisible(), 'the model pill always shows');
+    check(await page.locator('#send').isDisabled(), 'send looks disabled when the box is empty');
+    await shot(page, 'composer-empty');
+
+    // A notice sits just above the message box, small, and never over the top bar.
+    await page.evaluate(() => toast('Copied'));
+    const tpos = await page.evaluate(() => {
+      const t = document.querySelector('.ui-toast').getBoundingClientRect();
+      return { top: t.top, bottom: t.bottom, comp: document.querySelector('.app-composer').getBoundingClientRect().top, bar: document.querySelector('.ui-appbar').getBoundingClientRect().bottom };
+    });
+    check(tpos.bottom <= tpos.comp && tpos.top > tpos.bar + 100, `a notice sits above the message box (${JSON.stringify(tpos)})`);
+    await shot(page, 'notice');
+    await page.locator('.ui-toast').waitFor({ state: 'detached', timeout: 4000 });
+    check(true, 'the notice goes by itself');
+
+    // Attach a photo with the file input and one by paste; a third is removed again.
+    await page.locator('#file-input').setInputFiles({ name: 'shot.png', mimeType: 'image/png', buffer: PNG });
+    await page.locator('#attached .app-chip[title="shot.png"]').waitFor();
+    await page.locator('#file-input').setInputFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('some words') });
+    await page.locator('#attached .app-chip[title="note.txt"]').waitFor();
+    await page.getByRole('button', { name: 'Remove note.txt' }).click();
+    check(await page.locator('#attached .app-chip').count() === 1, 'a chip can be removed before sending');
+    await page.evaluate((b64) => {
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([bytes], 'image.png', { type: 'image/png' }));
+      document.querySelector('#message').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, PNG.toString('base64'));
+    await page.locator('#attached .app-chip[title="image.png"]').waitFor();
+    await page.waitForFunction(() => !document.querySelector('#attached .up'));
+    check(await page.locator('#attached .app-chip').count() === 2, 'the pasted image shows as a chip too');
+    await shot(page, 'attach-chips');
+    await box.fill('look at these');
+    check(await page.locator('#send').isEnabled(), 'send is enabled with a message');
+    await shot(page, 'attach-ready');
+    await box.press('Enter');
+    await log.getByText(/The user attached the file \.prism\/uploads\/.*shot\.png/).first().waitFor({ timeout: 20000 });
+    const echoed = await log.locator('.app-msg.assistant').last().innerText();
+    check(/uploads\/\d{4}-\d\d-\d\d\/shot\.png/.test(echoed) && /uploads\/\d{4}-\d\d-\d\d\/image\.png/.test(echoed), `the message names both files by path (${echoed.slice(0, 160)})`);
+    check(await page.locator('#attached .app-chip').count() === 0, 'the chips go with that message');
+    check(await log.locator('.app-msg.user .app-chip').count() === 2, 'the transcript shows the attachments');
+    await shot(page, 'attach-sent');
+    const up = fs.readdirSync(path.join(demoDir, '.prism/uploads'))[0];
+    check(fs.existsSync(path.join(demoDir, '.prism/uploads', up, 'shot.png')) && fs.existsSync(path.join(demoDir, '.prism/uploads', up, 'image.png')), 'both files are saved under .prism/uploads');
+    git('check-ignore', '-q', `.prism/uploads/${up}/shot.png`);
+    check(true, 'the uploads are ignored by git');
+
+    // The agent works: the send button becomes Stop, and the box says it queues.
+    await box.fill('slow');
+    await box.press('Enter');
+    await page.getByRole('button', { name: 'Stop' }).waitFor();
+    check(await box.getAttribute('placeholder') === 'Queue a message', 'the box queues while the agent works');
+    await shot(page, 'composer-working');
+    await box.fill('more');
+    await box.press('Enter');
+    await log.getByText('handled slow and more').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+
+    // Files: the tree, a file with line numbers and colours, an image, a binary, search, ignored.
+    await tab('Files');
+    check((await crumbs.innerText()).includes('Files'), 'the top bar says Files');
+    await page.getByRole('button', { name: 'Folder src' }).waitFor();
+    check(await page.getByRole('button', { name: 'Folder .git' }).count() === 0 && await page.getByRole('button', { name: 'Folder skip' }).count() === 0, '.git and ignored folders are hidden');
+    await shot(page, 'files-tree');
+    await page.getByRole('button', { name: 'Folder src' }).click();
+    await page.getByRole('button', { name: 'File app.js' }).click();
+    await page.locator('.app-code').waitFor();
+    check((await page.locator('.app-gutter').innerText()).trim() === '1\n2', 'a file shows line numbers');
+    check(await page.locator('.app-src .tok-k').count() > 0 && await page.locator('.app-src .tok-s').count() > 0 && await page.locator('.app-src .tok-c').count() > 0, 'keywords, strings and comments are coloured');
+    await shot(page, 'files-code');
+    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'File pic.png' }).click();
+    await page.locator('.app-vimg img').waitFor();
+    check(await page.locator('.app-vimg img').evaluate((i) => i.complete), 'an image is shown as an image');
+    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'File data.bin' }).click();
+    await page.getByText(/not a text file/).waitFor();
+    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByLabel('Search files by name').fill('app');
+    await page.getByRole('button', { name: 'File src/app.js' }).waitFor();
+    await shot(page, 'files-search');
+    await page.getByLabel('Search files by name').fill('hidden');
+    await page.getByText('No file has that in its name.').waitFor();
+    await page.getByLabel('Show ignored').check();
+    await page.getByRole('button', { name: 'File skip/hidden.txt' }).waitFor();
+    await page.getByLabel('Show ignored').uncheck();
+    await page.getByLabel('Search files by name').fill('');
+    // Changes: grouped, a file's diff, a commit's diff.
+    await page.getByRole('button', { name: 'Changes', exact: true }).click();
+    await page.getByRole('button', { name: 'Changed: README.md' }).waitFor();
+    await page.getByRole('button', { name: 'New: notes.txt' }).waitFor();
+    await page.getByRole('button', { name: 'Deleted: old.txt' }).waitFor();
+    await shot(page, 'changes');
+    await page.getByRole('button', { name: 'Changed: README.md' }).click();
+    await page.locator('.app-dl.add', { hasText: 'more words' }).waitFor();
+    check(await page.locator('.app-dl.hunk').count() > 0, 'a diff is coloured by line');
+    await shot(page, 'changes-diff');
+    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Commit: change greeting' }).click();
+    await page.locator('.app-dl.add', { hasText: 'say hello' }).waitFor();
+    check(await page.locator('.app-dl.del', { hasText: 'say hi' }).count() === 1, "a commit's diff shows what it removed and added");
+    await shot(page, 'commit-diff');
+    await page.getByRole('button', { name: 'Back' }).click();
+    // A path that climbs out is refused.
+    const esc = await page.evaluate(async (p) => {
+      const out = [];
+      for (const [m, params] of [['files.read', { file: '../outside' }], ['files.read', { file: '/etc/passwd' }], ['files.list', { dir: '..' }], ['git.diff', { file: '../x' }]]) {
+        try { await rpc.call(m, { path: p, ...params }); out.push('allowed'); } catch (e) { out.push(e.type); }
+      }
+      return out;
+    }, path.resolve(demoDir));
+    check(esc.every((t) => t === 'bad_path'), `paths that escape the project are refused (${esc})`);
+
+    // A live session started without a saved chat shows in the tree and opens.
+    const otherPath = await page.evaluate(() => app.projects.find((x) => x.name === 'other').path);
+    const live = await page.evaluate(async (p) => {
+      const r = await rpc.call('session.start', { path: p, routed: true });
+      await rpc.call('session.send', { path: p, id: r.id, text: 'an older conversation' });
+      return r.id;
+    }, otherPath);
+    await openMenu();
+    await menu.locator('.app-navchat', { hasText: /older conversation|Chat started/ }).waitFor({ timeout: 20000 });
+    await shot(page, 'menu-unsaved-chat');
+    await menu.locator('.app-navchat', { hasText: /older conversation|Chat started/ }).click();
+    await log.getByText('echo an older conversation').waitFor({ timeout: 20000 });
+    check((await crumbs.innerText()).includes('older conversation') || (await crumbs.innerText()).includes('Chat started'), 'the top bar shows the chat name');
+    await shot(page, 'unsaved-chat-open');
+    await openProject('demo');
 
     // Settings: a memory is listed, added and removed; Check setup; theme.
     await openProject('demo');

@@ -20,6 +20,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// Headers must arrive within this.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER: usize = 16 * 1024;
+/// The biggest file one upload takes.
+const MAX_UPLOAD: usize = 20 * 1024 * 1024;
+/// How long an upload may take to arrive in full.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The page, embedded: plain HTML, CSS and JavaScript, no build step. The tokens and base styles
 /// are the house-style kit's own files, so the colours match the desktop app.
@@ -111,7 +115,9 @@ pub fn serve(opts: &Options) -> Result<()> {
 }
 
 struct Request {
+    method: String,
     path: String,
+    query: String,
     headers: Vec<(String, String)>,
 }
 
@@ -133,9 +139,15 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         bail!("bad request line");
     };
-    if method != "GET" && method != "HEAD" {
+    if method != "GET" && method != "HEAD" && method != "POST" {
         bail!("method {method} not allowed");
     }
+    let method = method.to_string();
+    let query = target
+        .split('#')
+        .next()
+        .and_then(|t| t.split_once('?'))
+        .map_or(String::new(), |(_, q)| q.to_string());
     let path = target.split(['?', '#']).next().unwrap_or("/").to_string();
     let mut headers = Vec::new();
     let mut size = first.len();
@@ -156,7 +168,12 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    Ok(Some(Request { path, headers }))
+    Ok(Some(Request {
+        method,
+        path,
+        query,
+        headers,
+    }))
 }
 
 fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
@@ -178,6 +195,17 @@ fn handle(mut sock: TcpStream, root: &Path) -> Result<()> {
     };
     if req.path == "/ws" {
         return websocket(sock, reader, &req);
+    }
+    if req.path == "/api/upload" {
+        return upload(&mut sock, &mut reader, &req, root);
+    }
+    if req.method == "POST" {
+        return respond(
+            &mut sock,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"not allowed",
+        );
     }
     if req.path == "/api/projects" {
         let body = projects(root).to_string();
@@ -208,6 +236,147 @@ fn same_origin(req: &Request) -> bool {
     let name = name.trim_start_matches('[').trim_end_matches(']');
     let literal = name.parse::<IpAddr>().is_ok() || name.eq_ignore_ascii_case("localhost");
     literal && origin.eq_ignore_ascii_case(&format!("http://{host}"))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+/// A file name that is safe to create: no folders, no odd characters, never hidden, never empty.
+fn safe_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.');
+    let cleaned: String = cleaned.chars().take(100).collect();
+    if cleaned.trim().is_empty() {
+        "file".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Save an upload under the project's `.prism/uploads/<date>/` (git-ignored) and answer with its
+/// project-relative path. Same origin check as the WebSocket; one file per request.
+fn upload(
+    sock: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &Request,
+    root: &Path,
+) -> Result<()> {
+    let say = |sock: &mut TcpStream, status: &str, text: &str| {
+        respond(
+            sock,
+            status,
+            "application/json",
+            json!({ "error": text }).to_string().as_bytes(),
+        )
+    };
+    if req.method != "POST" {
+        return say(sock, "405 Method Not Allowed", "Upload with POST.");
+    }
+    if !same_origin(req) {
+        return say(sock, "403 Forbidden", "wrong origin");
+    }
+    let len = req
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok());
+    let Some(len) = len else {
+        return say(sock, "411 Length Required", "The file's size is missing.");
+    };
+    if len > MAX_UPLOAD {
+        return say(
+            sock,
+            "413 Payload Too Large",
+            "That file is over 20 MB, which is the most one upload takes.",
+        );
+    }
+    if len == 0 {
+        return say(sock, "400 Bad Request", "That file is empty.");
+    }
+    let project = query_value(&req.query, "path").unwrap_or_default();
+    let ws = Path::new(&project)
+        .canonicalize()
+        .ok()
+        .filter(|p| p.starts_with(root))
+        .and_then(|p| prism_core::workspace::Workspace::find(&p).ok())
+        .filter(|ws| ws.root.canonicalize().is_ok_and(|r| r.starts_with(root)));
+    let Some(ws) = ws else {
+        return say(sock, "404 Not Found", "That project is not here.");
+    };
+    sock.set_read_timeout(Some(UPLOAD_TIMEOUT))?;
+    let mut body = vec![0u8; len];
+    reader
+        .read_exact(&mut body)
+        .context("the upload broke off")?;
+    let name = safe_name(&query_value(&req.query, "name").unwrap_or_default());
+    let date = prism_core::text::local_iso(prism_core::detached::now());
+    let date = date.get(..10).unwrap_or("today").to_string();
+    prism_core::init::ensure_ignored(&ws, "uploads/")?;
+    let dir = ws.dir().join("uploads").join(&date);
+    std::fs::create_dir_all(&dir)?;
+    // The first free name: `a.png`, then `a-2.png`, `a-3.png`.
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    let mut n = 1;
+    let (file, saved) = loop {
+        let leaf = if n == 1 {
+            name.clone()
+        } else {
+            format!("{stem}-{n}{ext}")
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&leaf))
+        {
+            Ok(f) => break (f, leaf),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return say(sock, "500 Internal Server Error", &e.to_string()),
+        }
+    };
+    let mut file = file;
+    file.write_all(&body)?;
+    let rel = format!(".prism/uploads/{date}/{saved}");
+    respond(
+        sock,
+        "200 OK",
+        "application/json",
+        json!({ "path": rel, "name": saved, "size": len })
+            .to_string()
+            .as_bytes(),
+    )
 }
 
 fn websocket(mut sock: TcpStream, reader: BufReader<TcpStream>, req: &Request) -> Result<()> {
@@ -402,7 +571,9 @@ mod tests {
             headers.push(("Origin".to_string(), o.to_string()));
         }
         Request {
+            method: "GET".into(),
             path: "/ws".into(),
+            query: String::new(),
             headers,
         }
     }

@@ -47,3 +47,4 @@ crates/prism/src/sessions.rs :: That couldn't be saved as a memory.
 crates/prism/src/sessions.rs :: I don't know /{name}.
 crates/prism/src/sessions.rs :: Use /reload alone, or name what to read again.
 crates/prism/src/sessions.rs :: Some settings couldn't be reloaded.
+crates/prism/src/web.rs :: That file is over 20 MB, which is the most one upload takes.

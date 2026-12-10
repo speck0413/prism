@@ -30,7 +30,7 @@ pub(crate) const AGENTS: [(&str, &str); 6] = [
     ("explorer", include_str!("defaults/agents/explorer.md")),
 ];
 const MCP: &str = "{\"mcpServers\":{}}\n";
-const GITIGNORE: &str = "runs/\nchats/\n";
+const GITIGNORE: &str = "runs/\nchats/\nuploads/\n";
 const EMPTY_DIRS: [&str; 3] = ["skills", "agents", "retros"];
 
 /// Create the `.prism/` tree under `root`; returns the paths that were newly created.
@@ -62,6 +62,24 @@ pub fn init(root: &Path) -> Result<Vec<PathBuf>> {
         )?;
     }
     Ok(created)
+}
+
+/// Make sure `.prism/.gitignore` of an existing workspace ignores `entry` (a line such as
+/// `uploads/`); an older workspace gets it the first time it is needed.
+pub fn ensure_ignored(ws: &Workspace, entry: &str) -> Result<()> {
+    let file = ws.dir().join(".gitignore");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    if text.lines().any(|l| l.trim() == entry) {
+        return Ok(());
+    }
+    let mut text = text;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(entry);
+    text.push('\n');
+    std::fs::write(&file, text)?;
+    Ok(())
 }
 
 /// The default config with `[checks]` that fit the project in `root`. A folder with no sign of a
@@ -273,7 +291,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(h.join(".gitignore")).unwrap(),
-            "runs/\nchats/\n"
+            "runs/\nchats/\nuploads/\n"
         );
         assert_eq!(
             std::fs::read_to_string(h.join("mcp.json")).unwrap().trim(),

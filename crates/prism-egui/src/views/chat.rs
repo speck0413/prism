@@ -821,6 +821,7 @@ impl App {
             web,
             mcp: Vec::new(),
             refs: Vec::new(),
+            files: Vec::new(),
         }
     }
 

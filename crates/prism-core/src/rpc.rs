@@ -47,6 +47,13 @@ pub const METHODS: &[&str] = &[
     "reload",
     "context.items",
     "context.item",
+    "files.list",
+    "files.read",
+    "files.search",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "git.show",
 ];
 
 /// The typed reasons a request fails. The wire name is in `error.data.type`.

@@ -3,6 +3,7 @@
 mod buildcmd;
 mod chatinput;
 mod commands;
+mod filesrpc;
 mod flowcmds;
 mod plancmd;
 mod remote;

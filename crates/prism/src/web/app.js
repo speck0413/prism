@@ -35,6 +35,11 @@ const ICONS = {
   stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  files: '<path d="M4 6h6l2 2h8v11H4z"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7a2 2 0 002 2h3"/>',
+  back: '<path d="M15 5l-7 7 7 7"/>',
+  more: '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
+  clip: '<path d="M8 12l6-6a3 3 0 014 4l-8 8a5 5 0 01-7-7l7-7"/>',
 };
 const icon = (name, cls = 'app-icon') =>
   h('span', { class: 'app-icon-wrap', 'aria-hidden': 'true', html: `<svg class="${cls}" viewBox="0 0 24 24">${ICONS[name]}</svg>` });
@@ -48,10 +53,16 @@ function ago(ms) {
   return `${d} day${d === 1 ? '' : 's'} ago`;
 }
 const newCid = () => 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+// A short notice sits just above the message box (or the tab bar), never over the top bar or
+// the panel; only the newest shows, and it goes after about 2 s.
 function toast(text) {
+  const box = $('#toasts');
+  const anchors = ['.app-composer', '.ui-bottombar'].map((q) => $(q)).filter((el) => el && el.offsetParent !== null);
+  const top = anchors.length ? Math.min(...anchors.map((el) => el.getBoundingClientRect().top)) : innerHeight;
+  box.style.bottom = `${Math.max(8, innerHeight - top + 8)}px`;
   const t = h('div', { class: 'ui-toast' }, text);
-  $('#toasts').append(t);
-  setTimeout(() => t.remove(), 3000);
+  box.replaceChildren(t);
+  setTimeout(() => t.remove(), 2000);
 }
 
 // ------------------------------------------------------------------ the connection
@@ -123,7 +134,7 @@ function setLink(text, st) {
 // ------------------------------------------------------------------ app state and shell
 // The tabs of the bottom bar; Home and Settings live in the menu panel.
 const TABS = [
-  ['chat', 'Chat'], ['runs', 'Runs'], ['plan', 'Plan'],
+  ['chat', 'Chat'], ['runs', 'Runs'], ['files', 'Files'], ['plan', 'Plan'],
 ];
 const saved = JSON.parse(localStorage.getItem('prism.view') || '{}');
 const app = {
@@ -159,6 +170,7 @@ function show(tab) {
   if (tab === 'home') renderHome();
   if (tab === 'chat') openChat();
   if (tab === 'runs') openRuns();
+  if (tab === 'files') openFiles();
   if (tab === 'settings') openSettings();
 }
 function setProject(path) {
@@ -182,7 +194,7 @@ function navShow(on) {
     renderNav();
     navLoad();
     const f = $('#nav .app-navitem.here') || $('#nav button');
-    if (f) f.focus();
+    if (f) f.focus({ preventScroll: true });
   }
 }
 async function navLoad() {
@@ -203,29 +215,30 @@ function renderNav() {
       onclick: () => { if (on) nav.open.delete(key); else nav.open.add(key); navSave(); renderNav(); if (!on) navLoad(); },
     }, on ? '▾' : '▸');
   };
-  const item = (label, cls, current, status, onclick, name) => h('button', {
+  const item = (label, cls, current, status, onclick, name, ico) => h('button', {
     class: `ui-btn ui-btn-quiet app-navitem ${cls}` + (current ? ' here' : ''), type: 'button', 'aria-current': current ? 'page' : null, 'aria-label': name || null,
     'data-status': status || null, onclick,
-  }, status ? h('span', { class: 'app-dot', 'aria-hidden': 'true' }) : null, h('span', { class: 'lbl' }, label));
+  }, ico ? icon(ico) : null, status ? h('span', { class: 'app-dot', 'aria-hidden': 'true' }) : null, h('span', { class: 'lbl' }, label));
   const projects = app.projects.map((p) => {
     const s = app.summaries.get(p.path) || {};
     const pst = NAV_STATE[s.state] || 'waiting';
     const open = nav.open.has(p.path);
     const chats = (nav.chats.get(p.path) || []).slice().sort((a, b) => b.last_used - a.last_used);
     const rows = open ? [
-      item('New chat', 'app-navnew', false, null, () => { navShow(false); setProject(p.path); show('chat'); newChat(); }),
+      item('New chat', 'app-navnew', false, null, () => { navShow(false); setProject(p.path); show('chat'); newChat(); }, null, 'plus'),
       ...chats.map((c) => {
         const key = `${p.path}\n${c.id}`;
-        const copen = nav.open.has(key);
-        const cur = p.path === chat.path && c.id === here;
+        const cur0 = p.path === chat.path && c.id === here;
+        const many = (c.threads || []).length > 1 || (cur0 && topicCount() > 1);
+        const copen = many && nav.open.has(key);
+        const cur = p.path === chat.path && (c.id === here || (c.session && c.session === chat.id));
         const st = c.state === 'running' ? 'running' : 'waiting';
         return h('div', { class: 'app-navgroup' },
-          h('div', { class: 'app-navrow' }, fold(key, c.title),
+          h('div', { class: 'app-navrow' }, many ? fold(key, c.title) : h('span', { class: 'app-fold-gap' }),
             item(c.title, 'app-navchat', cur && app.tab === 'chat', st, () => navChat(p.path, c))),
           copen ? h('div', { class: 'app-navkids' },
-            (c.threads || []).map((t) => item(t.label, 'app-navtopic', cur && chat.topics.current === t.label, null, () => navChat(p.path, c, t.label))),
-            item('New topic', 'app-navnew', false, null, async () => { await navChat(p.path, c); topicSheet(); }, `New topic in ${c.title}`),
-            item('Delete chat', 'app-navnew', false, null, () => { navShow(false); deleteChat(p.path, c); }, `Delete chat ${c.title}`)) : null);
+            (cur && topicCount() > (c.threads || []).length ? chat.topics.choices.filter((x) => x.key !== 'auto').map((x) => ({ label: x.label })) : (c.threads || [])).map((t) => item(t.label, 'app-navtopic', cur && chat.topics.current === t.label, null, () => navChat(p.path, c, t.label))),
+            item('New topic', 'app-navnew', false, null, async () => { await navChat(p.path, c); topicSheet(); }, `New topic in ${c.title}`, 'plus')) : null);
       })] : [];
     return h('div', { class: 'app-navgroup' },
       h('div', { class: 'app-navrow' }, fold(p.path, p.name),
@@ -234,16 +247,16 @@ function renderNav() {
       open ? h('div', { class: 'app-navkids' }, rows) : null);
   });
   el.replaceChildren(
-    item('Home', 'app-navtop', app.tab === 'home', null, () => { navShow(false); show('home'); }),
+    item('Home', 'app-navtop', app.tab === 'home', null, () => { navShow(false); show('home'); }, null, 'home'),
     h('div', { class: 'app-navtree' }, projects),
-    item('Settings', 'app-navtop app-navsettings', app.tab === 'settings', null, () => { navShow(false); show('settings'); }));
+    item('Settings', 'app-navtop app-navsettings', app.tab === 'settings', null, () => { navShow(false); show('settings'); }, null, 'settings'));
 }
 // Open a chat of a project, and a topic of it when one is named.
 async function navChat(path, c, topic) {
   navShow(false);
   if (app.project !== path) setProject(path);
   if (app.tab !== 'chat') show('chat'); else await openChat();
-  if (!(chat.topics && chat.topics.chat === c.id)) switchChat(c);
+  if (!(chat.topics && chat.topics.chat === c.id) && !(c.session && c.session === chat.id)) switchChat(c);
   chat.wantTopic = topic || null;
   pickWanted();
 }
@@ -255,26 +268,44 @@ function pickWanted() {
   chat.wantTopic = null;
   if (t.current === want) return;
   const c = t.choices.find((x) => x.label === want && x.key !== 'auto');
+  chat.pickedTopic = true;
   if (c) send(`/topic:pick ${c.key}`, true);
 }
-// Where you are, as plain words: project › chat › topic. A tap opens the menu.
+// Where you are, as plain words: a title (the chat's name, or the screen) over a small subtitle
+// (the project, and the topic only when the chat has several or one was picked). A tap opens the menu.
+function topicCount() {
+  const t = chat.topics;
+  return t && t.choices ? t.choices.filter((c) => c.key !== 'auto').length : 0;
+}
 function crumbs() {
   const el = $('#crumbs');
   if (!el) return;
-  const parts = [];
-  if (app.tab === 'home' || !app.project) parts.push('Home');
-  else {
-    parts.push(projectName(app.project));
-    if (app.tab === 'settings') parts.push('Settings');
-    else if (app.tab === 'runs') parts.push('Runs');
-    else if (app.tab === 'plan') parts.push('Plan');
+  let title = 'Home'; let sub = '';
+  if (app.tab !== 'home' && app.project) {
+    sub = projectName(app.project);
+    if (app.tab === 'settings') title = 'Settings';
+    else if (app.tab === 'runs') title = 'Runs';
+    else if (app.tab === 'plan') title = 'Plan';
+    else if (app.tab === 'files') title = 'Files';
     else {
-      parts.push(chatTitle());
-      if (chat.topics && chat.topics.current) parts.push(`Topic: ${chat.topics.current}`);
+      title = chatTitle();
+      if (chat.topics && chat.topics.current && (topicCount() > 1 || chat.pickedTopic)) sub += ` · ${chat.topics.current}`;
     }
   }
-  el.replaceChildren(...parts.flatMap((p, n) => [n ? h('span', { class: 'app-sep', 'aria-hidden': 'true' }, '›') : null, h('span', { class: 'app-crumb' }, p)]).filter(Boolean));
-  el.setAttribute('aria-label', `${parts.join(', ')}. Open the menu`);
+  el.replaceChildren(h('span', { class: 'app-crumb' }, title), sub ? h('span', { class: 'app-crumb-sub' }, sub) : null);
+  el.setAttribute('aria-label', `${title}${sub ? `, ${sub}` : ''}. Open the menu`);
+  const more = $('#chat-more');
+  if (more) more.hidden = !(app.tab === 'chat' && app.project);
+}
+// What can be done with this chat: new chat, topics, delete.
+function chatActions() {
+  const t = chat.topics;
+  const row = (label, f) => h('button', { class: 'ui-menu-item app-choice', type: 'button', onclick: () => { $('#chat-actions').close(); f(); } }, h('span', {}, label));
+  const here = (nav.chats.get(chat.path) || []).find((c) => t && c.id === t.chat);
+  sheet('chat-actions', chatTitle(), h('div', { class: 'ui-menu', role: 'menu' },
+    row('New chat', newChat),
+    row('Topics', topicSheet),
+    here && !here.unsaved ? row('Delete this chat', () => deleteChat(chat.path, here)) : null));
 }
 // A swipe in from the left edge opens the menu; a swipe back to the left closes it.
 (function swipe() {
@@ -545,7 +576,12 @@ function markdown(text) {
   return mdBlocks(String(text || '').replace(/\r\n?/g, '\n').split('\n'));
 }
 function answer(text, partial) {
-  return h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
+  const el = h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
+  if (!partial) {
+    el.append(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn ui-btn-quiet app-act', type: 'button', 'aria-label': 'Copy answer',
+      onclick: () => { copyText(text); toast('Copied'); } }, icon('copy'))));
+  }
+  return el;
 }
 
 // ------------------------------------------------------------------ chat
@@ -554,7 +590,7 @@ function answer(text, partial) {
 // whole conversation shows; a new one starts with the first message.
 const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
-  outbox: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
+  outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
   tools: new Map(), partial: null, partialText: '', frame: 0, el: null,
   // The saved chat to open with the next session (`new` or its id), and what the session says.
   want: 'new', topics: null,
@@ -609,12 +645,31 @@ function chipText() {
   const words = modelWords(m || { value: p.model, label: p.model });
   return m && !m.efforts.length ? words : `${words} · ${EFFORT[effort] || effort}`;
 }
+// One round button in the box: Send (an arrow) when there is something to send, Stop (a square)
+// while the agent works and the box is empty, and dimmed when there is nothing to do.
+function updateSend() {
+  const b = $('#send');
+  const box = $('#message');
+  if (!b || !box) return;
+  const has = box.value.trim() !== '';
+  const stop = chat.busy && !has;
+  const mode = stop ? 'stop' : 'send';
+  if (b.dataset.mode !== mode) {
+    b.dataset.mode = mode;
+    b.replaceChildren(icon(stop ? 'stop' : 'send'));
+    b.setAttribute('aria-label', stop ? 'Stop' : 'Send (Enter)');
+  }
+  b.disabled = !stop && !has;
+  box.placeholder = chat.busy ? 'Queue a message' : 'Message';
+}
 function chip() {
   const el = $('#model-chip');
   if (!el) return;
   const c = models.choices;
-  el.hidden = !c || c.show === false;
-  $('.lbl', el).textContent = chipText();
+  el.hidden = false;
+  const lbl = $('.lbl', el);
+  const [model, ...rest] = chipText().split(' · ');
+  lbl.replaceChildren(model, rest.length ? h('span', { class: 'app-effort' }, ` ${rest.join(' · ')}`) : null);
   el.setAttribute('aria-label', `Model and effort: ${chipText()}`);
 }
 
@@ -686,7 +741,10 @@ function modelSheet() {
 
 function chatTitle() {
   const t = chat.topics;
-  return (t && t.name) || (chat.id || chat.want !== 'new' ? 'Chat' : 'New chat');
+  if (t && t.name) return t.name;
+  const live = (nav.chats.get(chat.path) || []).find((c) => c.session && c.session === chat.id);
+  if (live) return live.title;
+  return chat.id || chat.want !== 'new' ? 'Chat' : 'New chat';
 }
 
 function chatView() {
@@ -702,14 +760,18 @@ function chatView() {
   }
   const box = h('textarea', {
     class: 'ui-textarea', id: 'message', rows: '1', 'aria-label': 'Message',
-    placeholder: 'Ask Claude, / for commands, @ for a topic', enterkeyhint: 'send', 'aria-controls': 'slash',
+    placeholder: 'Message', enterkeyhint: 'send', 'aria-controls': 'slash',
     onkeydown: (e) => {
       if (e.isComposing) return;
       if (slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); submit(); }
       if (e.key === 'j' && e.ctrlKey) { e.preventDefault(); box.setRangeText('\n', box.selectionStart, box.selectionEnd, 'end'); grow(); }
     },
-    oninput: () => { grow(); slashTyped(); },
+    oninput: () => { grow(); slashTyped(); updateSend(); },
+    onpaste: (e) => {
+      const got = [...((e.clipboardData && e.clipboardData.files) || [])];
+      if (got.length) { e.preventDefault(); attachFiles(got); }
+    },
     onblur: () => setTimeout(() => { if (document.activeElement !== box) slashClose(); }, 150),
   });
   // Up to four lines the box grows with its text; past that it scrolls inside itself.
@@ -726,18 +788,23 @@ function chatView() {
     h('div', { class: 'app-chathead' },
       h('div', { class: 'app-chatrow app-chatstat', id: 'chat-status' })),
     h('div', { class: 'app-transcript', id: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Conversation' }),
-    h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); submit(); } },
+    h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); if ($('#send').dataset.mode === 'stop') askStop(); else submit(); } },
       h('div', { class: 'app-slash ui-menu', id: 'slash', role: 'listbox', 'aria-label': 'Commands', hidden: true }),
-      h('div', { class: 'app-refrow', id: 'refs', hidden: true }),
-      box,
-      h('div', { class: 'app-composer-row' },
-        h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', hidden: true, onclick: modelSheet },
-          h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
-        h('span', { class: 'grow' }),
-        h('button', { class: 'ui-btn ui-btn-danger', type: 'button', id: 'stop', hidden: true, onclick: askStop }, icon('stop'), 'Stop'),
-        h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)' }, icon('send'), h('span', { class: 'lbl' }, 'Send')))),
+      h('div', { class: 'app-box' },
+        h('div', { class: 'app-refrow', id: 'refs', hidden: true }),
+        h('div', { class: 'app-attrow', id: 'attached', hidden: true }),
+        box,
+        h('div', { class: 'app-composer-row' },
+          h('input', { type: 'file', id: 'file-input', multiple: true, accept: 'image/*,*/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1',
+            onchange: (e) => { attachFiles([...e.target.files]); e.target.value = ''; } }),
+          h('button', { class: 'ui-btn ui-btn-quiet app-attach', type: 'button', id: 'attach-btn', 'aria-label': 'Attach photos or files', onclick: () => $('#file-input').click() }, icon('plus')),
+          h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', onclick: modelSheet },
+            h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
+          h('span', { class: 'grow' }),
+          h('button', { class: 'app-sendbtn', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send'))))),
     h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
   chat.el = $('#transcript');
+  attachDraw();
   hello();
   status();
   chip();
@@ -779,8 +846,7 @@ function status() {
     h('span', { class: 'grow' }),
     pct !== null ? h('span', { class: 'ui-num' }, `Context ${pct}%`) : null,
     h('span', { class: 'ui-num' }, `${usd(chat.cost)} this session`)].filter(Boolean));
-  const stop = $('#stop');
-  if (stop) stop.hidden = !chat.busy;
+  updateSend();
 }
 
 function resetChat(path, want) {
@@ -789,9 +855,9 @@ function resetChat(path, want) {
   chat.gen++;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
-    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attached: false,
+    path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
     starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
-    want: want || 'new', topics: null,
+    want: want || 'new', topics: null, pickedTopic: false,
   });
   $('#view-chat').dataset.built = '-';
 }
@@ -892,9 +958,14 @@ if (window.visualViewport) visualViewport.addEventListener('resize', () => keybo
 function submit() {
   const box = $('#message');
   const text = box.value.trim();
-  if (!text || !chat.path) return;
+  if (!text || !chat.path) {
+    if (!text && chat.attach.length) toast('Add a message to go with the file.');
+    return;
+  }
+  if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
   box.value = '';
   box.style.height = 'auto';
+  updateSend();
   slashClose();
   if (frontEnd(text)) return;
   if (/^\/model(:auto|\s+auto)\s*$/.test(text)) {
@@ -903,6 +974,50 @@ function submit() {
     chip();
   }
   send(text, false);
+}
+
+// ---- attachments: photos and files picked or pasted are uploaded to the project at once, shown
+// as chips under the message box, and named by their project path in the message.
+const MAX_UPLOAD = 20 * 1024 * 1024;
+function attachChip(a, remove) {
+  const image = a.file && a.file.type.startsWith('image/');
+  if (image && !a.url) a.url = URL.createObjectURL(a.file);
+  return h('span', { class: 'app-chip' + (image ? ' pic' : '') + (a.state === 'error' ? ' failed' : '') + (a.state === 'uploading' ? ' up' : ''), title: a.name },
+    image ? h('img', { class: 'app-thumb', src: a.url, alt: '' }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+    h('span', { class: 'app-chipname' }, a.name),
+    a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
+    a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
+    remove ? h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove ${a.name}`, onclick: remove }, '×') : null);
+}
+function attachDraw() {
+  const el = $('#attached');
+  if (!el) return;
+  el.hidden = !chat.attach.length;
+  el.replaceChildren(...chat.attach.map((a) => attachChip(a, () => { chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
+  const box = $('#message');
+  updateSend();
+}
+async function attachFiles(list) {
+  if (!chat.path) return;
+  const mine = chat.attach;
+  for (const file of list) {
+    const name = file.name || (file.type.startsWith('image/') ? `image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'file');
+    if (file.size > MAX_UPLOAD) { toast(`${name} is over 20 MB.`); continue; }
+    if (!file.size) { toast(`${name} is empty.`); continue; }
+    const a = { name, file, state: 'uploading', path: null, error: '' };
+    mine.push(a);
+    attachDraw();
+    try {
+      const r = await fetch(`/api/upload?path=${encodeURIComponent(chat.path)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: file });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "It couldn't be uploaded.");
+      a.path = j.path; a.state = 'done';
+    } catch (e) {
+      a.state = 'error'; a.error = "Couldn't upload";
+      toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${name} couldn't be uploaded.`);
+    }
+    if (chat.attach === mine) attachDraw();
+  }
 }
 // Queue a line for the session; a `quiet` one (a choice made in a sheet) shows no bubble.
 function send(text, quiet) {
@@ -913,12 +1028,16 @@ function send(text, quiet) {
   const refs = command || quiet ? [] : (chat.refs || []);
   chat.refs = [];
   refsDraw();
+  // Attached files go with this message only: their project paths, never their bytes.
+  const sent = command || quiet ? [] : chat.attach.filter((a) => a.state === 'done');
+  if (!command && !quiet) { chat.attach = []; attachDraw(); }
   if (!quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid },
-      refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null, text, queued));
+      refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
+      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text, queued));
   }
-  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref) });
+  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path) });
   flush();
 }
 
@@ -951,7 +1070,7 @@ async function flush(open) {
       if (!chat.id && !(await startSession(gen))) return;
       const m = chat.outbox[0];
       try {
-        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [] });
+        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [] });
         chat.outbox.shift();
       } catch (e) {
         if (e.type === 'session_ended' || e.type === 'not_found') {
@@ -986,7 +1105,7 @@ function newChat() {
   if (box) box.focus();
 }
 function switchChat(c) {
-  if (chat.topics && chat.topics.chat === c.id) return;
+  if ((chat.topics && chat.topics.chat === c.id) || (c.session && c.session === chat.id)) return;
   leaveChat();
   resetChat(chat.path, c.id);
   chatView();
@@ -1909,10 +2028,324 @@ function renderSettings() {
   view.replaceChildren(h('div', { class: 'app-page' }, kids));
 }
 
+// ------------------------------------------------------------------ files and changes
+// A read-only look at the project: the folder tree, a file with line numbers and light colours,
+// and what changed in git. Paths are project-relative; the host confines every request.
+const files = {
+  path: null, seg: 'files', open: new Set(), dirs: new Map(), ignored: false, query: '', hits: null,
+  view: null, error: null, git: null, log: null, gitError: null, timer: 0, ask: 0,
+};
+function resetFiles(path) {
+  Object.assign(files, {
+    path, seg: files.seg, open: new Set(), dirs: new Map(), hits: null, query: '', view: null, error: null,
+    git: null, log: null, gitError: null,
+  });
+}
+const sizeWords = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+async function openFiles() {
+  if (!app.project) { resetFiles(null); noProject('files', 'its files'); return; }
+  if (files.path !== app.project) resetFiles(app.project);
+  renderFiles();
+  if (!rpc.up) return;
+  if (files.seg === 'changes') loadChanges(); else if (!files.dirs.has('')) loadDir('');
+}
+async function loadDir(dir) {
+  const path = files.path;
+  try {
+    const r = await rpc.call('files.list', { path, dir, ignored: files.ignored });
+    if (path !== files.path) return;
+    files.dirs.set(dir, r.entries);
+    files.error = null;
+  } catch (e) {
+    if (e.link || path !== files.path) return;
+    files.error = "The files couldn't be listed.";
+  }
+  if (app.tab === 'files') renderFiles();
+}
+async function toggleDir(dir) {
+  if (files.open.has(dir)) files.open.delete(dir); else {
+    files.open.add(dir);
+    if (!files.dirs.has(dir)) await loadDir(dir);
+  }
+  renderFiles();
+}
+async function showIgnored(on) {
+  files.ignored = on;
+  files.dirs = new Map();
+  files.hits = null;
+  await Promise.all(['', ...files.open].map(loadDir));
+  if (files.query) searchFiles(files.query);
+}
+function searchFiles(q) {
+  files.query = q;
+  clearTimeout(files.timer);
+  if (!q.trim()) { files.hits = null; renderFiles(); return; }
+  files.timer = setTimeout(async () => {
+    const ask = ++files.ask;
+    try {
+      const r = await rpc.call('files.search', { path: files.path, query: q, ignored: files.ignored });
+      if (ask !== files.ask) return;
+      files.hits = r;
+    } catch (e) { if (e.link) return; files.hits = { hits: [], cut: false, failed: true }; }
+    renderFiles();
+  }, 200);
+}
+const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// ---- a small syntax colourer: comments, strings, numbers and keywords for common languages
+const words = (s) => new Set(s.split(' '));
+const KW_C = words('if else for while do switch case break continue return goto sizeof struct union enum typedef static const extern volatile void int char short long unsigned signed float double bool true false NULL nullptr class public private protected new delete this namespace using template typename virtual override try catch throw auto inline');
+const KW_JS = words('const let var function return if else for while do switch case break continue new delete typeof instanceof in of class extends super this import export from default async await yield try catch finally throw null undefined true false static get set interface type enum implements public private readonly as');
+const KW_PY = words('def class return if elif else for while in not and or is import from as with try except finally raise pass break continue lambda yield None True False global nonlocal async await self');
+const KW_RS = words('fn let mut const static struct enum impl trait pub use mod crate self super match if else for while loop break continue return as in where type unsafe move ref dyn async await true false Self Some None Ok Err');
+const KW_GO = words('func var const type struct interface map chan package import return if else for range switch case default break continue go defer select nil true false fallthrough');
+const KW_SH = words('if then else elif fi for while do done case esac in function return exit export local echo cd set unset source true false');
+const KW_JAVA = words('class interface enum extends implements public private protected static final abstract void int long double float boolean char byte short new return if else for while do switch case break continue try catch finally throw throws import package this super null true false instanceof var');
+const STR2 = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/;
+const LANGS = {
+  c: { kw: KW_C, line: '//', block: true, str: STR2 },
+  js: { kw: KW_JS, line: '//', block: true, str: /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`/ },
+  py: { kw: KW_PY, line: '#', str: /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
+  rs: { kw: KW_RS, line: '//', block: true, str: /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'/ },
+  go: { kw: KW_GO, line: '//', block: true, str: /"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])*'/ },
+  sh: { kw: KW_SH, line: '#', str: STR2 },
+  java: { kw: KW_JAVA, line: '//', block: true, str: STR2 },
+  json: { kw: words('true false null'), str: /"(?:\\.|[^"\\\n])*"/ },
+  toml: { kw: words('true false'), line: '#', str: STR2 },
+  css: { kw: new Set(), block: true, str: STR2 },
+  html: { kw: new Set(), htmlc: true, str: STR2 },
+};
+const EXT = {
+  c: 'c', h: 'c', cc: 'c', cpp: 'c', hpp: 'c', cs: 'c', ino: 'c', js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js',
+  py: 'py', rs: 'rs', go: 'go', sh: 'sh', bash: 'sh', yml: 'toml', yaml: 'toml', java: 'java', kt: 'java', json: 'json', toml: 'toml',
+  css: 'css', html: 'html', htm: 'html', svg: 'html', xml: 'html', ini: 'toml', cfg: 'toml',
+};
+function highlight(text, name) {
+  const lang = LANGS[EXT[(name.split('.').pop() || '').toLowerCase()]];
+  if (!lang) return esc(text);
+  const parts = [];
+  if (lang.block) parts.push('(?<c>/\\*[\\s\\S]*?(?:\\*/|$))');
+  if (lang.htmlc) parts.push('(?<c><!--[\\s\\S]*?(?:-->|$))');
+  if (lang.line) parts.push(`(?<l>${lang.line.replace(/[#/]/g, '\\$&')}[^\\n]*)`);
+  parts.push(`(?<s>${lang.str.source})`, '(?<n>\\b(?:0x[0-9a-fA-F_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)', '(?<w>[A-Za-z_][A-Za-z0-9_]*)');
+  const re = new RegExp(parts.join('|'), 'g');
+  let out = ''; let at = 0; let m;
+  while ((m = re.exec(text))) {
+    out += esc(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    const g = m.groups;
+    const cls = g.c !== undefined || g.l !== undefined ? 'c' : g.s !== undefined ? 's' : g.n !== undefined ? 'n' : lang.kw.has(m[0]) ? 'k' : '';
+    out += cls ? `<span class="tok-${cls}">${esc(m[0])}</span>` : esc(m[0]);
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return out + esc(text.slice(at));
+}
+// Text with a line-number gutter, scrolling inside its own box.
+function codeView(text, name) {
+  const lines = text.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const body = h('code', { html: highlight(lines.join('\n'), name) });
+  return h('div', { class: 'app-code', tabindex: '0', role: 'region', 'aria-label': `Contents of ${name}` },
+    h('pre', { class: 'app-gutter', 'aria-hidden': 'true' }, lines.map((_, i) => i + 1).join('\n')),
+    h('pre', { class: 'app-src' }, body));
+}
+// A unified diff, coloured by line.
+function diffView(text, label) {
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  const rows = lines.map((l) => {
+    let cls = '';
+    if (l.startsWith('@@')) cls = 'hunk';
+    else if (/^(diff |index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(l)) cls = 'meta';
+    else if (l.startsWith('+')) cls = 'add';
+    else if (l.startsWith('-')) cls = 'del';
+    return h('div', { class: 'app-dl ' + cls }, l || ' ');
+  });
+  return h('div', { class: 'app-diff', tabindex: '0', role: 'region', 'aria-label': label }, rows);
+}
+
+function fileRow(name, rel, kind, depth, extra) {
+  const dir = kind === 'dir';
+  const open = files.open.has(rel);
+  const row = h('button', {
+    class: 'app-frow' + (extra && extra.ignored ? ' ignored' : ''), type: 'button', style: `padding-left:${8 + depth * 16}px`,
+    'aria-expanded': dir ? String(open) : null, 'aria-label': dir ? `Folder ${name}` : `File ${name}`,
+    onclick: () => (dir ? toggleDir(rel) : openFile(rel)),
+  }, h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, dir ? (open ? '▾' : '▸') : ''),
+  h('span', { class: 'app-fname' }, name + (dir ? '/' : '')),
+  extra && extra.size !== undefined && !dir ? h('span', { class: 'app-fsize' }, sizeWords(extra.size)) : null);
+  return row;
+}
+function treeRows(dir, depth, out) {
+  const list = files.dirs.get(dir);
+  if (!list) { out.push(h('div', { class: 'app-fempty', style: `padding-left:${24 + depth * 16}px` }, 'Loading…')); return; }
+  for (const e of list) {
+    const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (e.kind === 'link') continue;
+    out.push(fileRow(e.name, rel, e.kind, depth, e));
+    if (e.kind === 'dir' && files.open.has(rel)) treeRows(rel, depth + 1, out);
+  }
+  if (!list.length && depth > 0) out.push(h('div', { class: 'app-fempty', style: `padding-left:${24 + depth * 16}px` }, 'Empty folder'));
+}
+function segBar() {
+  const seg = (id, label) => h('button', {
+    class: 'app-segbtn', type: 'button', 'aria-pressed': String(files.seg === id),
+    onclick: () => { files.seg = id; files.view = null; renderFiles(); openFiles(); },
+  }, label);
+  return h('div', { class: 'app-seg', role: 'group', 'aria-label': 'Files or changes' }, seg('files', 'Files'), seg('changes', 'Changes'));
+}
+function renderFiles() {
+  const view = $('#view-files');
+  if (!files.path) return;
+  if (files.view) { view.replaceChildren(viewerBox()); return; }
+  const kids = [segBar()];
+  if (files.seg === 'files') kids.push(...filesPane()); else kids.push(...changesPane());
+  const keep = document.activeElement && document.activeElement.id === 'file-search';
+  const pos = $('#files-scroll') ? $('#files-scroll').scrollTop : 0;
+  view.replaceChildren(h('div', { class: 'app-fpane' }, kids[0], h('div', { class: 'app-fscroll', id: 'files-scroll' }, kids.slice(1))));
+  $('#files-scroll').scrollTop = pos;
+  if (keep) { const s = $('#file-search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+}
+function filesPane() {
+  const kids = [h('div', { class: 'app-fbar' },
+    h('input', {
+      class: 'ui-input', id: 'file-search', type: 'search', placeholder: 'Search files by name', 'aria-label': 'Search files by name',
+      value: files.query, oninput: (e) => searchFiles(e.target.value), enterkeyhint: 'search', autocapitalize: 'off', autocomplete: 'off',
+    }),
+    h('label', { class: 'app-ftoggle' }, h('input', { type: 'checkbox', checked: files.ignored, onchange: (e) => showIgnored(e.target.checked) }), 'Show ignored'))];
+  if (files.error) { kids.push(errorBox(files.error)); return kids; }
+  if (files.hits) {
+    if (!files.hits.hits.length) kids.push(h('div', { class: 'app-fempty' }, files.hits.failed ? "The search didn't work." : 'No file has that in its name.'));
+    for (const rel of files.hits.hits) {
+      const cut = rel.lastIndexOf('/');
+      kids.push(h('button', { class: 'app-frow hit', type: 'button', onclick: () => openFile(rel), 'aria-label': `File ${rel}` },
+        h('span', { class: 'app-fname' }, rel.slice(cut + 1)), h('span', { class: 'app-fsize' }, cut > 0 ? rel.slice(0, cut) : '')));
+    }
+    if (files.hits.cut) kids.push(h('div', { class: 'app-fempty' }, 'Only the first 200 are shown. Type more to narrow it.'));
+    return kids;
+  }
+  if (!files.dirs.has('')) { kids.push(h('div', { class: 'ui-skeleton' })); return kids; }
+  const rows = [];
+  treeRows('', 0, rows);
+  if (!rows.length) rows.push(h('div', { class: 'app-fempty' }, 'This project has no files yet.'));
+  kids.push(h('div', { class: 'app-ftree', role: 'tree', 'aria-label': 'Project files' }, rows));
+  return kids;
+}
+
+// ---- opening a file, a diff or a commit: one viewer with a back button
+async function openFile(rel) {
+  files.view = { title: rel.split('/').pop(), sub: rel, loading: true, kind: 'file' };
+  renderFiles();
+  const path = files.path;
+  try {
+    const r = await rpc.call('files.read', { path, file: rel });
+    if (path !== files.path || !files.view || files.view.sub !== rel) return;
+    files.view = { title: rel.split('/').pop(), sub: `${rel} · ${sizeWords(r.size)}`, file: rel, kind: 'file', r };
+  } catch (e) {
+    if (e.link || !files.view) return;
+    files.view = { title: rel.split('/').pop(), sub: rel, kind: 'file', failed: "This file couldn't be opened." };
+  }
+  renderFiles();
+}
+async function openDiff(rel, label) {
+  files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : '', loading: true, kind: 'diff' };
+  renderFiles();
+  const path = files.path;
+  try {
+    const r = await rpc.call('git.diff', rel ? { path, file: rel } : { path });
+    if (path !== files.path || !files.view) return;
+    files.view = { title: label || rel, sub: 'Changes since the last commit', kind: 'diff', diff: r.diff, cut: r.cut };
+  } catch (e) {
+    if (e.link || !files.view) return;
+    files.view = { title: label || rel, sub: '', kind: 'diff', failed: "The changes couldn't be read." };
+  }
+  renderFiles();
+}
+async function openCommit(c) {
+  files.view = { title: c.subject || c.short, sub: `${c.short} · ${c.author} · ${ago(c.time * 1000)}`, loading: true, kind: 'diff', commit: true };
+  renderFiles();
+  const path = files.path;
+  try {
+    const r = await rpc.call('git.show', { path, commit: c.hash });
+    if (path !== files.path || !files.view) return;
+    files.view = { title: r.subject || c.short, sub: `${c.short} · ${r.author} · ${ago(r.time * 1000)}`, kind: 'diff', diff: r.diff, cut: r.cut, body: r.body, commit: true };
+  } catch (e) {
+    if (e.link || !files.view) return;
+    files.view = { title: c.subject || c.short, sub: '', kind: 'diff', failed: "That commit couldn't be read." };
+  }
+  renderFiles();
+}
+function viewerBox() {
+  const v = files.view;
+  const back = h('button', { class: 'ui-btn ui-btn-quiet app-vback', type: 'button', 'aria-label': 'Back', onclick: () => { files.view = null; renderFiles(); } }, '‹ Back');
+  let body;
+  if (v.loading) body = h('div', { class: 'ui-skeleton' });
+  else if (v.failed) body = errorBox(v.failed);
+  else if (v.kind === 'diff') {
+    body = v.diff.trim()
+      ? h('div', { class: 'app-vbody' }, v.body ? h('p', { class: 'app-vnote' }, v.body) : null, diffView(v.diff, `Changes in ${v.title}`),
+        v.cut ? h('div', { class: 'app-fempty' }, 'This is long, so only the start is shown.') : null)
+      : h('div', { class: 'app-fempty' }, 'There is nothing to show for this file (it may be empty or not text).');
+  } else if (v.r.kind === 'text') body = codeView(v.r.text, v.file);
+  else if (v.r.kind === 'image') body = h('div', { class: 'app-vimg' }, h('img', { src: `data:${v.r.mime};base64,${v.r.data}`, alt: v.title }));
+  else if (v.r.kind === 'large') body = h('div', { class: 'app-fempty' }, `This file is large (${sizeWords(v.r.size)}), so it is not shown here.`);
+  else body = h('div', { class: 'app-fempty' }, `This is not a text file (${sizeWords(v.r.size)}), so it is not shown here.`);
+  return h('div', { class: 'app-viewer' },
+    h('div', { class: 'app-vhead' }, back, h('div', { class: 'app-vtitle' }, h('strong', {}, v.title), h('span', { class: 'app-vsub' }, v.sub))),
+    h('div', { class: 'app-vscroll' }, body));
+}
+
+// ---- Changes: the working tree and the recent commits
+async function loadChanges() {
+  const path = files.path;
+  try {
+    const [st, lg] = await Promise.all([rpc.call('git.status', { path }), rpc.call('git.log', { path }).catch(() => ({ commits: [] }))]);
+    if (path !== files.path) return;
+    files.git = st; files.log = lg.commits || []; files.gitError = null;
+  } catch (e) {
+    if (e.link || path !== files.path) return;
+    files.gitError = e.type === 'not_found' ? 'This project is not tracked by git, so there are no changes to show.' : "The changes couldn't be read.";
+  }
+  if (app.tab === 'files') renderFiles();
+}
+function changesPane() {
+  if (files.gitError) return [h('div', { class: 'app-fempty' }, files.gitError)];
+  if (!files.git) return [h('div', { class: 'ui-skeleton' })];
+  const g = files.git;
+  const total = g.changed.length + g.new.length + g.deleted.length;
+  const kids = [h('div', { class: 'app-fbar' },
+    h('span', { class: 'app-fnote' }, total ? `${total} ${total === 1 ? 'file' : 'files'} changed${g.branch ? ` on ${g.branch}` : ''}` : `Nothing changed${g.branch ? ` on ${g.branch}` : ''}`),
+    h('span', { class: 'grow' }),
+    total ? h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => openDiff(null, 'All changes') }, 'See all') : null,
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: loadChanges }, 'Refresh'))];
+  const group = (id, title, list, mark) => {
+    if (!list.length) return;
+    kids.push(h('div', { class: 'app-fgroup' }, `${title} (${list.length})`));
+    for (const f of list) {
+      const cut = f.lastIndexOf('/');
+      kids.push(h('button', { class: 'app-frow change', type: 'button', onclick: () => (id === 'deleted' ? openDiff(f, f.slice(cut + 1)) : openDiff(f, f.slice(cut + 1))), 'aria-label': `${title}: ${f}` },
+        h('span', { class: 'app-fmark ' + id, 'aria-hidden': 'true' }, mark),
+        h('span', { class: 'app-fname' }, f.slice(cut + 1)), h('span', { class: 'app-fsize' }, cut > 0 ? f.slice(0, cut) : '')));
+    }
+  };
+  group('changed', 'Changed', g.changed, 'M');
+  group('new', 'New', g.new, '+');
+  group('deleted', 'Deleted', g.deleted, '−');
+  kids.push(h('div', { class: 'app-fgroup' }, `Recent commits (${files.log.length})`));
+  if (!files.log.length) kids.push(h('div', { class: 'app-fempty' }, 'No commits yet.'));
+  for (const c of files.log) {
+    kids.push(h('button', { class: 'app-frow commit', type: 'button', onclick: () => openCommit(c), 'aria-label': `Commit: ${c.subject}` },
+      h('span', { class: 'app-fname' }, c.subject || '(no message)'),
+      h('span', { class: 'app-fsize' }, `${c.author} · ${ago(c.time * 1000)}`)));
+  }
+  return kids;
+}
+
 // ------------------------------------------------------------------ start
 buildTabs();
 soon('plan', 'Plan it with me');
 $('#nav-open').addEventListener('click', () => navShow($('#nav').hidden));
+$('#chat-more').addEventListener('click', chatActions);
 $('#crumbs').addEventListener('click', () => navShow(true));
 $('#nav-scrim').addEventListener('click', () => navShow(false));
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#nav').hidden) navShow(false); });
@@ -1922,6 +2355,7 @@ rpc.onUp(async () => {
   await loadProjects();
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
+  if (app.tab === 'files' && files.path) openFiles();
   if (app.tab === 'settings') loadSettings();
 });
 rpc.onDown(() => { status(); watched.clear(); });

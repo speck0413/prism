@@ -62,6 +62,31 @@ impl Web {
         (head.to_string(), body.to_string())
     }
 
+    /// A POST to `/api/upload` for the project `app`; the status line and the JSON body.
+    fn upload(&self, t: &T, name: &str, origin: Option<&str>, body: &[u8]) -> (String, Value) {
+        let app = t.p("root/app").canonicalize().unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+        write!(
+            s,
+            "POST /api/upload?path={}&name={name} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin}Content-Length: {}\r\n\r\n",
+            app.display(),
+            self.port,
+            body.len()
+        )
+        .unwrap();
+        s.write_all(body).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let out = String::from_utf8_lossy(&out);
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str(body).unwrap_or(Value::Null),
+        )
+    }
+
     fn ws(&self, origin: &str) -> tungstenite::Result<tungstenite::WebSocket<TcpStream>> {
         let mut req = format!("ws://127.0.0.1:{}/ws", self.port)
             .into_client_request()
@@ -176,4 +201,160 @@ fn every_interface_is_refused_without_any() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn an_upload_is_saved_ignored_by_git_and_named_by_a_safe_project_path() {
+    let t = T::new();
+    let w = Web::start(&t);
+    let origin = format!("http://127.0.0.1:{}", w.port);
+    let (status, v) = w.upload(&t, "..%2F..%2Fev%20il%00.png", Some(&origin), b"\x89PNG1");
+    assert!(status.contains("200"), "{status} {v}");
+    let rel = v["path"].as_str().unwrap();
+    assert!(rel.starts_with(".prism/uploads/"), "{rel}");
+    assert!(!rel[".prism/uploads/".len()..].contains(".."), "{rel}");
+    let app = t.p("root/app");
+    assert_eq!(std::fs::read(app.join(rel)).unwrap(), b"\x89PNG1");
+    let ignore = std::fs::read_to_string(app.join(".prism/.gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l == "uploads/"), "{ignore}");
+    // The same name again does not overwrite.
+    let (_, v2) = w.upload(&t, "a.png", Some(&origin), b"one");
+    let (_, v3) = w.upload(&t, "a.png", Some(&origin), b"two");
+    assert_ne!(v2["path"], v3["path"]);
+    assert_eq!(
+        std::fs::read(app.join(v2["path"].as_str().unwrap())).unwrap(),
+        b"one"
+    );
+}
+
+#[test]
+fn an_upload_needs_this_page_a_known_project_and_a_size_within_the_cap() {
+    let t = T::new();
+    let w = Web::start(&t);
+    let origin = format!("http://127.0.0.1:{}", w.port);
+    let (status, _) = w.upload(&t, "a.png", Some("http://evil.example"), b"x");
+    assert!(status.contains("403"), "{status}");
+    let (status, _) = w.upload(&t, "a.png", None, b"x");
+    assert!(status.contains("403"), "{status}");
+    let (status, _) = w.upload(&t, "a.png", Some(&origin), b"");
+    assert!(status.contains("400"), "{status}");
+    // A project outside the root is not here.
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    write!(
+        s,
+        "POST /api/upload?path=/etc&name=a HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nContent-Length: 1\r\n\r\nx",
+        w.port
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 404"), "{out}");
+    // Over the cap is refused before the bytes are read.
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    write!(
+        s,
+        "POST /api/upload?path=/x&name=a HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nContent-Length: {}\r\n\r\n",
+        w.port,
+        21 * 1024 * 1024
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 413"), "{out}");
+    // Other POSTs are not allowed.
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    write!(
+        s,
+        "POST /app.js HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 405"), "{out}");
+}
+
+#[test]
+fn the_file_and_git_methods_stay_inside_the_project() {
+    let t = T::new();
+    let w = Web::start(&t);
+    let app = t.p("root/app").canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&app)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(app.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "add a"]);
+    std::fs::write(app.join("a.txt"), "one\ntwo\n").unwrap();
+    let mut ws = w.ws(&format!("http://127.0.0.1:{}", w.port)).unwrap();
+    let ok = |ws: &mut tungstenite::WebSocket<TcpStream>, id, m: &str, p: Value| {
+        let r = call(ws, id, m, p);
+        assert!(r["error"].is_null(), "{m}: {r}");
+        r["result"].clone()
+    };
+    let p = app.display().to_string();
+    let list = ok(&mut ws, 1, "files.list", json!({"path": p, "dir": ""}));
+    let names: Vec<&str> = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"a.txt") && !names.contains(&".git"),
+        "{list}"
+    );
+    let read = ok(
+        &mut ws,
+        2,
+        "files.read",
+        json!({"path": p, "file": "a.txt"}),
+    );
+    assert_eq!(read["text"], "one\ntwo\n");
+    let hit = ok(
+        &mut ws,
+        3,
+        "files.search",
+        json!({"path": p, "query": "a.t"}),
+    );
+    assert_eq!(hit["hits"], json!(["a.txt"]));
+    let st = ok(&mut ws, 4, "git.status", json!({"path": p}));
+    assert_eq!(st["changed"], json!(["a.txt"]));
+    let diff = ok(&mut ws, 5, "git.diff", json!({"path": p, "file": "a.txt"}));
+    assert!(diff["diff"].as_str().unwrap().contains("+two"));
+    let log = ok(&mut ws, 6, "git.log", json!({"path": p}));
+    let hash = log["commits"][0]["hash"].as_str().unwrap().to_string();
+    let show = ok(&mut ws, 7, "git.show", json!({"path": p, "commit": hash}));
+    assert_eq!(show["subject"], "add a");
+    // Paths that climb out, or are absolute, are refused with a typed error.
+    for (id, m, params) in [
+        (10, "files.read", json!({"path": p, "file": "../outside"})),
+        (11, "files.read", json!({"path": p, "file": "/etc/passwd"})),
+        (12, "files.list", json!({"path": p, "dir": ".."})),
+        (13, "git.diff", json!({"path": p, "file": "../outside"})),
+        (14, "git.show", json!({"path": p, "commit": "--output=x"})),
+    ] {
+        let r = call(&mut ws, id, m, params);
+        let kind = r["error"]["data"]["type"].as_str().unwrap_or("");
+        assert!(kind == "bad_path" || kind == "bad_params", "{m}: {r}");
+    }
+    // An attached file must be a file of the project.
+    let r = call(
+        &mut ws,
+        20,
+        "session.send",
+        json!({"path": p, "id": "s1", "text": "hi", "files": ["../outside"]}),
+    );
+    assert_eq!(r["error"]["data"]["type"], "bad_path", "{r}");
+    ws.close(None).unwrap();
 }
