@@ -179,8 +179,6 @@ build_final_acceptance: Every acceptance line of the plan holds in the finished 
 build_tests_acceptance: A check that runs the plan's acceptance tests exists, and at least one test runs.
 build_no_tests: No tests ran, so Prism can't tell if this works.
 build_skipped_tests: Some acceptance tests are still skipped, so Prism can't tell if the whole app works.
-build_added_dependency: This card added a dependency its ticket did not ask for: {{files}}. Keep it or undo it?
-build_undo_dependency: Add no dependency; use what the project already has.
 build_red_check: The check still fails. Show evidence has what it printed.
 build_ask_test_command: Prism could not get this project's tests to run. How do you run the tests here? Write the command, and anything to set up first, in a comment on this card, then press Retry.
 build_red_stopped: The agent stopped before this card was done. Show evidence has what it said.

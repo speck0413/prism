@@ -1,7 +1,3 @@
-{{#mission}}
-{{mission}}
-
-{{/mission}}
 Build this card of the plan: {{title}}
 {{#spec}}
 

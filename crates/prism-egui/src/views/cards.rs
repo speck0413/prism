@@ -112,10 +112,6 @@ enum Act {
     Retry(String),
     /// A red card put back to waiting.
     StopCard(String),
-    /// A card's unasked dependency stays.
-    KeepDep(String),
-    /// A card's unasked dependency is taken out again.
-    UndoDep(String),
     /// Stop the run that is going now.
     StopNow,
 }
@@ -872,22 +868,6 @@ impl App {
                     p.stop_card(&id);
                     say = Some(format!("{id} is back to waiting."));
                 }
-                Act::KeepDep(id) => {
-                    p.keep_dependency(&id);
-                    say = Some(format!("{id} keeps its dependency and is done."));
-                }
-                Act::UndoDep(id) => {
-                    let pid = p.id.clone();
-                    match prism_core::build::undo_dependency(&ws, &pid, &id) {
-                        Ok(()) => {
-                            if let Some(n) = prism_core::plan::Plan::load(&ws, &pid) {
-                                *p = n;
-                            }
-                            say = Some(format!("{id} is undone and waits to be built again."));
-                        }
-                        Err(e) => say = Some(format!("{e:#}")),
-                    }
-                }
                 Act::StopNow => {
                     changed = false;
                     if let Some(c) = &self.plan.cards.build {
@@ -1605,16 +1585,6 @@ fn card_menu(
     if s == Status::InProgress && item(ui, Icon::Stop, "Stop", building, NO_STOP) {
         acts.push(Act::StopNow);
         ui.close();
-    }
-    if s == Status::NeedsAttention && !c.dep_files.is_empty() {
-        if item(ui, Icon::Check, "Keep it", true, "") {
-            acts.push(Act::KeepDep(id.to_string()));
-            ui.close();
-        }
-        if item(ui, Icon::Retry, "Undo it", true, "") {
-            acts.push(Act::UndoDep(id.to_string()));
-            ui.close();
-        }
     }
     if s == Status::NeedsAttention {
         if item(ui, Icon::Retry, "Retry", true, "") {
