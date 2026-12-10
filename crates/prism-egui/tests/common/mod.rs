@@ -211,6 +211,7 @@ impl Env {
     pub fn config(&self, open_workspace: bool) -> AppConfig {
         let mut c = AppConfig::production();
         c.registry = prism_core::registry::Registry::at(&self.path("state"));
+        c.host_remote = false;
         c.config_dir = self.path("config");
         c.workspace = open_workspace.then(|| self.ws_root());
         let pick = self.pick.clone();

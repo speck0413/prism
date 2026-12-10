@@ -156,6 +156,8 @@ impl T {
                 format!("file://{}", self.p("catalogue.json").display()),
             )
             .env("XDG_CACHE_HOME", self.p("cache"))
+            // Never the real tailscale: a test that wants one sets its own fake.
+            .env("PRISM_TAILSCALE", self.p("no-tailscale"))
             .env("PRISM_CLAUDE_VERSIONS", self.p("versions"));
         // Never let a real `claude` on the developer's PATH leak into a test.
         let path = std::env::var_os("PATH").unwrap_or_default();

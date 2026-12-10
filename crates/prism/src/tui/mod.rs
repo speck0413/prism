@@ -14,6 +14,7 @@ mod context_view;
 mod dashboard;
 mod frame;
 mod remote;
+mod remote_view;
 mod runs;
 mod setup_view;
 mod theme;
@@ -195,6 +196,9 @@ pub fn run_or_help(help: impl FnOnce() -> Result<()>) -> Result<()> {
     }
     let ws = crate::commands::workspace()?;
     let mut app = App::new(ws)?;
+    // Any running Prism may host the web app and remote control (Settings > Remote access).
+    crate::hosting::quiet();
+    crate::hosting::spawn_ticker(None);
     enter()?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -234,6 +238,11 @@ fn event_loop(app: &mut App, term: &mut Terminal<CrosstermBackend<Stdout>>) -> R
             }
             Some(Effect::OpenRemoteAnyway { host, path }) => {
                 reopen_remote(app, &host, &path, true);
+                term.clear()?;
+                continue;
+            }
+            Some(Effect::RunCommand(id)) => {
+                remote_view::run_command(app, &id, &Tty);
                 term.clear()?;
                 continue;
             }

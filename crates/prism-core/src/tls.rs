@@ -70,7 +70,7 @@ const EXPORTER_LABEL: &[u8] = b"EXPORTER-prism-pair-v1";
 
 // ---- small helpers ----
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -88,7 +88,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, data).as_ref())
 }
 
@@ -99,12 +99,12 @@ fn fingerprint(der: &[u8]) -> String {
 
 /// Constant-time equality of two strings: both are MACed under a fixed key and the tags compared
 /// by ring's constant-time `hmac::verify`.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     let key = b"prism compare";
     tag_ok(key, a.as_bytes(), &tag(key, b.as_bytes()))
 }
 
-fn random(n: usize) -> Result<Vec<u8>> {
+pub(crate) fn random(n: usize) -> Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     SystemRandom::new()
         .fill(&mut v)
@@ -178,7 +178,7 @@ fn dir() -> PathBuf {
 
 /// Write a file only the owner can read, atomically: a private temp file with a name no other
 /// writer uses (created with `create_new`), then a rename.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
@@ -209,7 +209,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Run `f` holding an exclusive lock (`<file>.lock`, an OS file lock: released when the process
 /// dies), so that read-modify-write cycles of one state file never interleave, in this process or
 /// across processes.
-fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
@@ -231,7 +231,7 @@ fn locked<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// A JSON state file: absent is empty; present but unreadable or unparseable is an error, never
 /// silently replaced.
-fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+pub(crate) fn read_state<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
     match std::fs::read_to_string(path) {
         Ok(t) => serde_json::from_str(&t).map_err(|e| {
             anyhow!(
@@ -1088,6 +1088,8 @@ struct Server {
     active: AtomicUsize,
     ttl: Duration,
     serve_rpc: RpcServer,
+    /// Hosted by a Prism window: the live code is mirrored to the state folder for Settings.
+    mirror: bool,
 }
 
 impl Server {
@@ -1098,6 +1100,9 @@ impl Server {
             expires: Instant::now() + self.ttl,
             attempts_left: CODE_ATTEMPTS,
         });
+        if self.mirror {
+            crate::access::host::set_control_code(Some((&show_code(&code), self.ttl)));
+        }
         Ok(code)
     }
 
@@ -1115,6 +1120,7 @@ impl Server {
         let p = g.as_mut()?;
         if Instant::now() > p.expires || p.attempts_left == 0 {
             *g = None;
+            self.unmirror();
             return None;
         }
         p.attempts_left -= 1;
@@ -1122,12 +1128,19 @@ impl Server {
         if p.attempts_left == 0 {
             // Spent: nothing more can be tried against it, whatever the outcome of this attempt.
             *g = None;
+            self.unmirror();
         }
         Some(code)
     }
 
     fn fail(&self, ip: IpAddr) {
         self.limiter.lock().unwrap().fail(ip);
+    }
+
+    fn unmirror(&self) {
+        if self.mirror {
+            crate::access::host::set_control_code(None);
+        }
     }
 }
 
@@ -1204,6 +1217,23 @@ pub fn revoke(name: &str) -> Result<()> {
 /// `prism serve`: listen, print the certificate fingerprint and a pairing code, answer clients.
 pub fn serve(opts: &ServeOptions) -> Result<()> {
     let addr = check_listen(&opts.listen, opts.allow_public)?;
+    let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
+    serve_on(listener, opts, None)
+}
+
+/// A server hosted by a running Prism (Settings > Remote access): it ends when `stop` is set,
+/// always shows a code at start, and mirrors its live code to the state folder.
+pub struct Hosted {
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Check the address `prism serve` would listen on (private only unless `allow_public`).
+pub fn listen_addr(listen: &str, allow_public: bool) -> Result<SocketAddr> {
+    check_listen(listen, allow_public)
+}
+
+/// Serve on a bound listener; `hosted` when a Prism window hosts it.
+pub fn serve_on(listener: TcpListener, opts: &ServeOptions, hosted: Option<&Hosted>) -> Result<()> {
     // A damaged client list stops the server: it would otherwise look empty and be overwritten.
     let paired = clients::try_list()?;
     let id = load_identity()?;
@@ -1220,15 +1250,21 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
         active: AtomicUsize::new(0),
         ttl,
         serve_rpc: opts.serve_rpc,
+        mirror: hosted.is_some(),
     });
-    let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
-    println!(
-        "prism serve: listening on {} (TLS 1.3 only)",
-        listener.local_addr()?
-    );
-    println!("certificate sha256 {}", server.fingerprint);
+    // Hosted inside a window (the terminal app draws on stdout), it prints nothing.
+    if hosted.is_none() {
+        println!(
+            "prism serve: listening on {} (TLS 1.3 only)",
+            listener.local_addr()?
+        );
+        println!("certificate sha256 {}", server.fingerprint);
+    }
     fn announce(s: &Server) -> Result<()> {
         let code = s.issue_code()?;
+        if s.mirror {
+            return Ok(());
+        }
         println!(
             "pairing code: {} (valid {} minutes, {CODE_ATTEMPTS} attempts)",
             show_code(&code),
@@ -1236,10 +1272,32 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
         );
         Ok(())
     }
-    if opts.pair || paired.is_empty() {
+    if opts.pair || paired.is_empty() || hosted.is_some() {
         announce(&server)?;
     } else {
         println!("no pairing code is active; press Enter here, or restart with --pair, to get one");
+    }
+    if let Some(h) = hosted {
+        listener.set_nonblocking(true)?;
+        loop {
+            if h.stop.load(Ordering::SeqCst) {
+                server.unmirror();
+                return Ok(());
+            }
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    sock.set_nonblocking(false)?;
+                    admit(&server, sock);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if crate::access::host::take_control_code_request() {
+                        let _ = announce(&server);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
     }
     if std::io::stdin().is_terminal() {
         let server = server.clone();
@@ -1251,22 +1309,29 @@ pub fn serve(opts: &ServeOptions) -> Result<()> {
     }
     for sock in listener.incoming() {
         let Ok(sock) = sock else { continue };
-        let Ok(peer) = sock.peer_addr() else { continue };
-        let ip = peer.ip();
-        if server.limiter.lock().unwrap().blocked(ip) {
-            continue;
-        }
-        let Some(slot) = PreSlot::enter(&server, ip) else {
-            continue;
-        };
-        let server = server.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle(&server, sock, ip, slot) {
-                eprintln!("connection from {ip}: {e:#}");
-            }
-        });
+        admit(&server, sock);
     }
     Ok(())
+}
+
+/// Take one connection: refuse an address shut out or over its share, else answer it on a thread.
+fn admit(server: &Arc<Server>, sock: TcpStream) {
+    let Ok(peer) = sock.peer_addr() else { return };
+    let ip = peer.ip();
+    if server.limiter.lock().unwrap().blocked(ip) {
+        return;
+    }
+    let Some(slot) = PreSlot::enter(server, ip) else {
+        return;
+    };
+    let server = server.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = handle(&server, sock, ip, slot) {
+            if !server.mirror {
+                eprintln!("connection from {ip}: {e:#}");
+            }
+        }
+    });
 }
 
 fn handle(server: &Arc<Server>, sock: TcpStream, ip: IpAddr, mut slot: PreSlot) -> Result<()> {
@@ -1443,8 +1508,11 @@ fn pair_server<S: Read + Write>(
     clients::add(name, &token_from_key(&key)).map_err(|e| Refused::new(PAIR_FAILED, e))?;
     // The code is spent once it has paired a client.
     *server.pairing.lock().unwrap() = None;
+    server.unmirror();
     send_json(writer, &json!({ "ok": true })).map_err(|e| Refused::new(PAIR_FAILED, e))?;
-    println!("paired client {name}");
+    if !server.mirror {
+        println!("paired client {name}");
+    }
     Ok(())
 }
 
@@ -1667,6 +1735,7 @@ mod tests {
         };
         let s = Server {
             serve_rpc: |_, _| Ok(()),
+            mirror: false,
             config: server_config(&id).unwrap(),
             fingerprint: String::new(),
             pairing: Mutex::new(None),

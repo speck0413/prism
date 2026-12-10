@@ -415,3 +415,62 @@ pairing, the pinning verifier and `TlsTransport`, so the egui app can dial `tls:
 on the `prism` crate and with one copy of the security-reviewed code. The rpc loop is the only
 thing it does not own: `prism serve` hands it in (`ServeOptions::serve_rpc`). Build `prism-core`
 without the feature and `tls://` addresses fail with a message; no crypto crates are compiled.
+
+## Remote access (web app and remote control, hosted by any Prism)
+
+Settings > Remote access (web app, desktop app and terminal app alike) turns on this computer's
+web app (your phone's Prism) and remote control (`prism serve`, for Prism on another computer).
+They are settings of this computer, kept in your user file only:
+
+    [remote]
+    web = true
+    web_recipe = "tailscale"   # or "ip" or "hostname"
+    web_port = 6080
+    # web_address = "192.168.1.20"   # By IP: which address (default: the first IPv4 one that is not loopback)
+    # web_hostname = "devai.local"   # By hostname: which name
+    control = false
+    control_port = 7443
+
+A project's `.prism/prism.toml` cannot set them.
+
+**Who hosts.** Whichever Prism is open hosts what is on: the terminal app, the desktop app (through
+a helper that ends with the window), or `prism web start` / `prism serve start` in a terminal or a
+service. Only one can hold the port; the others show "Running in another Prism (pid N)". Every
+Prism checks once an hour and starts what is on but not running (after a crash, say). Stop pauses
+it until you press Start again, wherever you press it.
+
+    prism web start            # hosts it here, in the foreground; prints the address and a code
+    prism web status           # who hosts it, the address, the pairing code, paired browsers
+    prism web restart          # picks up changed settings
+    prism web stop             # stops it, wherever it runs, and pauses it
+    prism serve start|stop|restart|status     # the same for remote control
+
+`prism web --listen ADDRESS:PORT` still works as before (no pairing) and also takes the host lock,
+so `prism web stop` stops it too.
+
+**How the phone reaches it (recipes).**
+- **Over Tailscale** (default): Prism listens on `127.0.0.1:PORT` only and runs
+  `tailscale serve --bg --https=PORT http://127.0.0.1:PORT`; open
+  `https://NAME.TAILNET.ts.net:PORT/` on a device in your tailnet. No code: your tailnet is the
+  login. Stopping runs `tailscale serve --https=PORT off`. If Tailscale says serve needs root,
+  Settings offers the one-time `sudo tailscale set --operator=$USER` (Run asks for your password
+  in the system prompt).
+- **By IP**: listens on one address of this computer (Settings lists them: Wi-Fi, wired,
+  Tailscale, ...). Each browser pairs once with a code.
+- **By hostname**: the same, opened by this computer's name (`http://NAME:PORT/`).
+
+**Pairing (By IP and By hostname).** The first visit shows a pair page. Type the 6-digit code that
+Settings shows (`123-456`; a new one with New code or `prism web status`). A code lasts 10 minutes,
+works once and ends after 5 wrong tries. The browser keeps a cookie (HttpOnly, SameSite=Strict);
+Settings lists paired browsers with Remove. Every request without it is refused.
+
+**Commands you may need.** Settings lists the ones that apply to this computer, each with Copy and
+Run: opening the port in the firewall (`ufw` or `firewalld` on Linux, the application firewall on
+macOS, `netsh advfirewall` on Windows) and the Tailscale operator. Run shows the command first and
+then asks for your password in the system's own prompt (pkexec, the macOS administrator dialog, or
+Windows' User Account Control); Prism never runs `sudo` itself. Without a graphical prompt it says
+to run the command in a terminal.
+
+**Remote control hosted.** With `control` on, the hosting Prism serves remote control on
+`control_port` (on the Tailscale address with the Tailscale recipe, else the chosen address) and
+Settings shows its pairing code for `prism remote pair HOST:PORT`.

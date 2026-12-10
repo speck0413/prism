@@ -186,7 +186,9 @@ fn has_value(text: &str, table: &str, key: &str) -> bool {
     false
 }
 
-fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
+/// `text` with `[table] key = value` set: the line rewritten in place (its comment kept), else
+/// added to the table, else the table added at the end.
+pub fn with_value(text: &str, table: &str, key: &str, value: &str) -> String {
     let header = format!("[{table}]");
     let mut out: Vec<String> = Vec::new();
     let (mut inside, mut done, mut seen) = (table.is_empty(), false, table.is_empty());

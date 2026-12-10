@@ -160,6 +160,8 @@ impl T {
         std::env::set_var("PRISM_LINK_DIR", p("links"));
         std::env::set_var("PRISM_CLAUDE_VERSIONS", p("versions"));
         std::env::set_var("PRISM_TRUST_DIR", p("trust"));
+        // Never the real tailscale.
+        std::env::set_var("PRISM_TAILSCALE", p("no-tailscale"));
         if logged_in {
             std::fs::write(p("t/loggedin"), "yes").unwrap();
         }
@@ -1259,4 +1261,64 @@ fn a_sandbox_that_cannot_start_shows_a_red_card_and_r_runs_it_without_once() {
     t.assert_not_frame("R Run without it this once");
     t.wait_frame("echo second try");
     std::env::remove_var(prism_core::sandbox::FORCE_UNAVAILABLE_ENV);
+}
+
+// ---------------------------------------------------------------- remote access
+
+#[test]
+fn remote_access_starts_stops_and_changes_the_recipe_here() {
+    let mut t = T::new();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    std::fs::create_dir_all(t.path("state/prefs")).unwrap();
+    std::fs::write(
+        t.path("state/prefs/prism.toml"),
+        format!("[remote]\nweb = true\nweb_recipe = \"ip\"\nweb_address = \"127.0.0.1\"\nweb_port = {port}\n"),
+    )
+    .unwrap();
+    t.key(KeyCode::F(4));
+    t.app.select_section(Section::Remote);
+    t.assert_frame("Web app: On");
+    t.assert_frame("Reached: By IP");
+    t.assert_frame("Status: Stopped");
+    t.assert_frame(&format!("Open: http://127.0.0.1:{port}/"));
+    t.assert_frame("s start  x stop  r restart");
+    // Start hosts it in this window, with a pairing code to type on the phone.
+    t.key(KeyCode::Char('s'));
+    t.assert_frame("Status: Running in this window");
+    let frame = t.assert_frame("Pairing code: ");
+    assert!(
+        frame
+            .lines()
+            .any(|l| l.contains("Pairing code: ") && l.contains('-')),
+        "{frame}"
+    );
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    t.shot("remote-access");
+    // A new code; then the recipe: Enter on "Reached" moves to By hostname.
+    t.key(KeyCode::Char('n'));
+    t.assert_frame("New pairing code");
+    t.app.setup.focus("recipe");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Reached: By hostname");
+    t.assert_frame("Name: ");
+    t.assert_frame("The settings changed since it started");
+    // Stop: paused, and the port is free again.
+    t.key(KeyCode::Char('x'));
+    t.assert_frame("Status: Paused");
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    // A port is typed at the prompt.
+    t.app.setup.focus("web_port");
+    t.key(KeyCode::Enter);
+    t.type_text("7123");
+    t.key(KeyCode::Enter);
+    t.assert_frame("Port: 7123");
+    t.shot("remote-access-stopped");
+    let text = std::fs::read_to_string(t.path("state/prefs/prism.toml")).unwrap();
+    assert!(
+        text.contains("web_recipe = \"hostname\"") && text.contains("web_port = 7123"),
+        "{text}"
+    );
 }

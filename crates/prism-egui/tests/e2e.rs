@@ -2629,3 +2629,80 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
         ("sonnet", "high")
     );
 }
+
+#[test]
+fn settings_remote_access_shows_the_web_app_its_address_status_and_pairing() {
+    // Remote access step: this computer's web app, set to be reached by IP. Nothing is really
+    // hosted here (the test window starts no helpers); a held lock stands in for a running one.
+    use prism_core::access::host::{LockInfo, Place, Service};
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    assert_ne!(port, 6080);
+    let prefs = prism_core::userprefs::user_file();
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs,
+        format!(
+            "[remote]\nweb = true\nweb_recipe = \"ip\"\nweb_address = \"127.0.0.1\"\nweb_port = {port}\n"
+        ),
+    )
+    .unwrap();
+    std::env::set_var("PRISM_TAILSCALE", env.path("no-tailscale"));
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            std::env::remove_var("PRISM_TAILSCALE");
+        }
+    }
+    let _unset = Unset;
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::K);
+    h.run_ok();
+    h.event(egui::Event::Text("Settings: Remote access".into()));
+    h.run_ok();
+    click(&mut h, "Run command Settings: Remote access");
+    let address = format!("http://127.0.0.1:{port}/");
+    wait_until(&mut h, "remote access", |h| has(h, &address));
+    use egui::accesskit::Toggled;
+    use egui_kittest::kittest::NodeT;
+    let switch = h.get_by_label("Serve the web app");
+    assert_eq!(switch.accesskit_node().toggled(), Some(Toggled::True));
+    let ip = h.get_by_label("Reached By IP");
+    assert_eq!(ip.accesskit_node().toggled(), Some(Toggled::True), "{ip:?}");
+    assert!(has(&h, "Stopped"), "status");
+    shot(&mut h, "settings-remote-access");
+    click(&mut h, "Show a code");
+    wait_until(&mut h, "a code", |h| {
+        prism_core::access::pairing::current()
+            .is_some_and(|c| has(h, &prism_core::access::pairing::show(&c.code)))
+    });
+    shot(&mut h, "settings-remote-access-code");
+
+    // Hosted by this window (its own process holds the lock).
+    let place = Place::state();
+    let mut mine = LockInfo::new(
+        port,
+        format!("127.0.0.1:{port}"),
+        prism_core::access::web_listen_word(&prism_core::access::load()),
+    );
+    mine.pid = std::process::id();
+    let held = place.acquire(Service::Web, &mine).unwrap().expect("lock");
+    wait_until(&mut h, "here", |h| has(h, "Running in this window"));
+    shot(&mut h, "settings-remote-access-running");
+    drop(held);
+    // Hosted by another Prism.
+    let mut other = mine.clone();
+    other.pid = 4242;
+    other.owner = None;
+    let held = place.acquire(Service::Web, &other).unwrap().expect("lock");
+    wait_until(&mut h, "elsewhere", |h| {
+        has(h, "Running in another Prism (pid 4242)")
+    });
+    drop(held);
+}

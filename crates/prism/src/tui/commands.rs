@@ -95,6 +95,13 @@ pub const CMDS: &[CmdDef] = &[
         "",
     ),
     d(
+        Cmd::Section(Section::Remote),
+        Ribbon::Settings,
+        0,
+        "Remote access",
+        "",
+    ),
+    d(
         Cmd::Section(Section::Options),
         Ribbon::Settings,
         0,

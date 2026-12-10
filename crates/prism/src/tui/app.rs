@@ -159,6 +159,8 @@ pub enum Section {
     Memory,
     /// Display options: the "show model choices" toggle.
     Options,
+    /// This computer's web app and remote control.
+    Remote,
 }
 
 /// Something the terminal loop must do for the app because it needs the whole terminal.
@@ -181,6 +183,8 @@ pub enum Effect {
     InstallRemote {
         host: String,
     },
+    /// Run a Remote access recipe's command (by id) with the terminal handed over.
+    RunCommand(String),
 }
 
 /// What background threads tell the app.

@@ -196,6 +196,26 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-fixrow { display: flex; gap: var(--ui-space-2); }
 .app-fixrow .ui-input { flex: 1; min-width: 0; }
 .app-selftest { display: grid; gap: var(--ui-space-1); }
+/* Settings > Remote access */
+.app-switch { display: flex; align-items: center; gap: var(--ui-space-3); min-height: var(--ui-target); padding: var(--ui-space-2) 0; border-top: 1px solid var(--ui-border-hairline); cursor: pointer; }
+.app-switch input { appearance: none; flex: none; width: 40px; height: 24px; border-radius: 12px; background: var(--ui-border-strong, var(--ui-text-disabled)); position: relative; margin: 0; cursor: pointer; }
+.app-switch input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--ui-surface-paper); transition: left .15s; }
+.app-switch input:checked { background: var(--ui-primary); }
+.app-switch input:checked::after { left: 19px; }
+.app-switch input:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.app-switch-main { display: grid; min-width: 0; }
+.app-fields { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); }
+.app-field { display: grid; gap: var(--ui-space-1); flex: 1 1 160px; min-width: 0; }
+.app-field .ui-select { width: 100%; min-width: 0; }
+.app-port { width: 7em; }
+.app-addr { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); }
+.app-addr .ui-label { flex-basis: 100%; }
+.app-addr-text, .app-cmd-text { font: var(--ui-type-mono, 12px ui-monospace, monospace); overflow-wrap: anywhere; background: var(--ui-surface-sunken); padding: var(--ui-space-1) var(--ui-space-2); border-radius: var(--ui-radius-control); }
+.app-addr-text { flex: 1; min-width: 0; }
+.app-cmd { display: grid; gap: var(--ui-space-1); padding: var(--ui-space-2) 0; border-bottom: 1px solid var(--ui-border-hairline); }
+.app-cmd-out { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--ui-type-caption); }
+.app-paircode { font: 600 24px/1.2 ui-monospace, monospace; letter-spacing: 3px; font-variant-numeric: tabular-nums; }
+.app-sec-body .app-actions { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); }
 
 /* ---------------------------------------------------------------- sheets of the chat */
 .app-sheet-list { display: grid; gap: var(--ui-space-1); }

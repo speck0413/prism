@@ -121,6 +121,8 @@ const rpc = {
       this.pending.clear();
       this.streams.clear();
       setLink('Reconnecting…', 'needsYou');
+      // Removed from the paired browsers (or a new recipe asks for pairing): the pair page.
+      fetch('/api/projects').then((r) => { if (r.status === 401) location.reload(); }, () => {});
       for (const f of this.downListeners) f();
       setTimeout(() => this.connect(), this.wait);
       this.wait = Math.min(this.wait * 2, 8000);
@@ -298,6 +300,8 @@ function crumbs() {
   const el = $('#crumbs');
   if (!el) return;
   let title = 'Home'; let sub = '';
+  // Settings without a project: this computer's own (theme, Remote access).
+  if (app.tab === 'settings' && !app.project) title = 'Settings';
   if (app.tab !== 'home' && app.project) {
     sub = projectName(app.project);
     if (app.tab === 'settings') title = 'Settings';
@@ -1848,7 +1852,7 @@ const CHECK_LEVEL = {
 
 async function openSettings() {
   renderSettings();
-  if (rpc.up) await loadSettings();
+  if (rpc.up) await Promise.all([loadSettings(), loadRemote()]);
 }
 async function loadSettings() {
   if (!app.project) return;
@@ -2090,16 +2094,193 @@ function userLevelNote() {
     names.length ? h('details', { class: 'app-raw' }, h('summary', {}, 'Details'), h('pre', {}, names.join('\n'))) : null);
 }
 
+// ------------------------------------------------------------------ remote access
+// This computer's own settings (never a project's): whether it serves this web app and remote
+// control, how the web app is reached, Start / Stop / Restart, the commands a recipe needs, the
+// pairing code and the paired browsers.
+const remote = { data: null, failed: false, ran: {}, running: '', error: null };
+const RECIPES = [['ip', 'By IP'], ['hostname', 'By hostname'], ['tailscale', 'Over Tailscale']];
+const RECIPE_ABOUT = {
+  ip: "Open it at this computer's address on your network. Each browser pairs once with a code.",
+  hostname: "Open it at this computer's name on your network. Each browser pairs once with a code.",
+  tailscale: 'Open it over HTTPS on your tailnet; only your own devices can reach it. No code needed.',
+};
+const KIND_WORD = { tailscale: 'Tailscale', private: 'home or office network', public: 'public', loopback: 'this computer only' };
+async function loadRemote() {
+  try {
+    remote.data = await rpc.call('remote.get', {});
+    remote.failed = false;
+  } catch (e) {
+    if (e.link) return;
+    remote.failed = true;
+  }
+  if (app.tab === 'settings') renderSettings();
+}
+async function remoteDo(method, params, failText) {
+  try {
+    const r = await rpc.call(method, params);
+    toast((r && (r.message || (r.code && `New code ${r.code}`))) || 'Saved');
+    remote.error = null;
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return; }
+    remote.error = { text: failText, details: e.message };
+  }
+  await loadRemote();
+}
+function remoteStatus(svc, v) {
+  const st = v.status.state;
+  const here = svc === 'web' ? 'Running, serving this page' : 'Running in the Prism that serves this page';
+  const word = st === 'running_here' ? here : v.words;
+  const status = st.startsWith('running') ? 'running' : st === 'port_busy' ? 'error' : 'waiting';
+  return h('div', { class: 'app-check', 'data-status': status, 'data-remote-status': svc },
+    h('span', { class: 'ui-status' }, icon(status === 'running' ? 'running' : status === 'error' ? 'error' : 'idle'), word),
+    v.needs_restart ? h('span', { class: 'app-check-text' }, 'The settings changed since it started. Restart to use them.') : null,
+    v.problem ? h('span', { class: 'app-check-text' }, v.problem) : null);
+}
+function remoteControls(svc, v) {
+  const title = svc === 'web' ? 'the web app' : 'remote control';
+  const running = v.status.state.startsWith('running');
+  const act = async (what) => {
+    if (svc === 'web' && what !== 'start' && v.status.state === 'running_here') {
+      const ok = await confirmIt(what === 'stop' ? 'Stop the web app?' : 'Restart the web app?',
+        what === 'stop' ? 'This page stops working until the web app is started again on the computer.' : 'This page reconnects in a moment.',
+        what === 'stop' ? 'Stop' : 'Restart');
+      if (!ok) return;
+    }
+    remoteDo(`remote.${what}`, { service: svc }, `Couldn't ${what} ${title}.`);
+  };
+  return h('div', { class: 'app-actions' },
+    h('button', { class: 'ui-btn', type: 'button', disabled: running, onclick: () => act('start') }, 'Start'),
+    h('button', { class: 'ui-btn', type: 'button', disabled: !running, onclick: () => act('stop') }, 'Stop'),
+    h('button', { class: 'ui-btn', type: 'button', onclick: () => act('restart') }, 'Restart'));
+}
+function remoteAddress(label, text) {
+  if (!text) return null;
+  return h('div', { class: 'app-addr' }, h('span', { class: 'ui-label' }, label),
+    h('code', { class: 'app-addr-text' }, text),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy ${label.toLowerCase()}`, onclick: () => copyText(text) }, icon('copy'), 'Copy'));
+}
+function remoteSwitch(key, label, about, on) {
+  const input = h('input', {
+    type: 'checkbox', role: 'switch', checked: on, 'aria-label': label,
+    onchange: async (e) => {
+      const want = e.target.checked;
+      if (!want && key === 'web' && remote.data && remote.data.web.status.state === 'running_here') {
+        if (!await confirmIt('Turn off the web app?', 'This page stops working until the web app is turned on again on the computer.', 'Turn off')) { e.target.checked = true; return; }
+      }
+      remoteDo('remote.set', { key, value: want }, "That switch couldn't be changed.");
+    },
+  });
+  return h('label', { class: 'app-switch' }, input, h('span', { class: 'app-switch-main' },
+    h('span', { class: 'app-item-name' }, label), h('span', { class: 'app-item-detail' }, about)));
+}
+function remotePort(key, value) {
+  const input = h('input', { class: 'ui-input app-port', type: 'number', inputmode: 'numeric', min: 1024, max: 65535, value: String(value), 'aria-label': key === 'web_port' ? 'Web app port' : 'Remote control port' });
+  const save = () => { if (input.value && Number(input.value) !== value) remoteDo('remote.set', { key, value: Number(input.value) }, "That port couldn't be saved."); };
+  input.addEventListener('change', save);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+  return h('label', { class: 'app-field' }, h('span', { class: 'ui-label' }, 'Port'), input);
+}
+function remotePick(key, label, value, options) {
+  const sel = h('select', { class: 'ui-select', 'aria-label': label, onchange: (e) => remoteDo('remote.set', { key, value: e.target.value }, "That choice couldn't be saved.") },
+    options.map(([v, text]) => h('option', { value: v, selected: v === value }, text)));
+  return h('label', { class: 'app-field' }, h('span', { class: 'ui-label' }, label), sel);
+}
+function remotePairing(d) {
+  const kids = [h('div', { class: 'app-sub' }, 'Pairing')];
+  if (d.code) {
+    kids.push(h('div', { class: 'app-paircode', 'aria-label': `Pairing code ${d.code}` }, d.code),
+      h('span', { class: 'ui-secondary' }, `Type it on the phone's "Pair this browser" page. Good for ${Math.max(1, Math.ceil(d.code_left / 60))} more min, one browser, 5 tries.`));
+  } else {
+    kids.push(h('span', { class: 'ui-secondary' }, 'No code is showing. A browser that is not paired yet needs one.'));
+  }
+  kids.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', onclick: () => remoteDo('remote.code', { service: 'web' }, "A code couldn't be made.") }, d.code ? 'New code' : 'Show a code')));
+  kids.push(h('div', { class: 'app-sub' }, `Paired browsers (${d.browsers.length})`));
+  if (!d.browsers.length) kids.push(h('span', { class: 'ui-secondary' }, 'None yet.'));
+  kids.push(h('div', { class: 'app-items' }, d.browsers.map((b) => h('div', { class: 'app-item', 'data-browser': b.name },
+    h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, b.name),
+      h('span', { class: 'app-item-detail' }, `First seen ${whenText(b.first_seen * 1000)} · last seen ${ago(b.last_seen * 1000)}`)),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Remove ${b.name}`, onclick: async () => {
+      if (await confirmIt(`Remove ${b.name}?`, 'That browser has to pair again with a new code.', 'Remove')) remoteDo('remote.forget', { id: b.id }, "That browser couldn't be removed.");
+    } }, 'Remove')))));
+  return kids;
+}
+function remoteCommands(d) {
+  if (!d.commands.length) return [];
+  const kids = [h('div', { class: 'app-sub' }, 'What this computer needs')];
+  for (const c of d.commands) {
+    const ran = remote.ran[c.id];
+    kids.push(h('div', { class: 'app-cmd', 'data-cmd': c.id },
+      h('span', { class: 'app-item-name' }, c.title),
+      c.note ? h('span', { class: 'app-item-detail' }, c.note) : null,
+      c.command ? h('code', { class: 'app-cmd-text' }, c.command) : null,
+      c.command ? h('div', { class: 'app-actions' },
+        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy: ${c.command}`, onclick: () => copyText(c.command) }, icon('copy'), 'Copy'),
+        h('button', { class: 'ui-btn', type: 'button', disabled: remote.running === c.id, 'aria-label': `Run: ${c.command}`, onclick: async () => {
+          if (!await confirmIt('Run this command?', `${c.command}${c.admin ? '\n\nThe computer asks for its password in its own window, on its own screen. Prism never sees it.' : ''}`, 'Run')) return;
+          remote.running = c.id; renderSettings();
+          try { remote.ran[c.id] = await rpc.call('remote.run', { id: c.id }); }
+          catch (e) { remote.ran[c.id] = { ok: false, command: c.command, output: e.message }; }
+          remote.running = ''; await loadRemote();
+        } }, remote.running === c.id ? 'Running…' : 'Run')) : null,
+      ran ? h('div', { class: 'app-check', 'data-status': ran.ok ? 'ok' : 'error' },
+        h('span', { class: 'ui-status' }, icon(ran.ok ? 'ok' : 'error'), ran.ok ? 'Done' : 'Did not work'),
+        h('pre', { class: 'app-cmd-out' }, ran.output)) : null));
+  }
+  return kids;
+}
+function remoteSection() {
+  const d = remote.data;
+  if (remote.failed) return section('remote', 'Remote access', '', true, [errorBox("Remote access couldn't be read.")]);
+  if (!d) return section('remote', 'Remote access', '', settings.open.remote ?? !app.project, [h('div', { class: 'ui-skeleton' })]);
+  const s = d.settings;
+  const sum = s.web ? d.web.status.state === 'running_here' ? 'Running' : d.web.words : 'Off';
+  const body = [h('p', { class: 'ui-secondary' }, "This computer's own settings: whether it serves this app and remote control, and how they are reached.")];
+  if (remote.error) body.push(errorBox(remote.error.text, remote.error.details));
+  body.push(remoteSwitch('web', 'Web app', 'This app, for your phone and other browsers.', s.web));
+  if (s.web || d.web.status.state.startsWith('running')) {
+    body.push(h('div', { class: 'app-segment', role: 'group', 'aria-label': 'How it is reached' },
+      RECIPES.map(([r, label]) => h('button', { class: 'ui-btn', type: 'button', 'aria-pressed': String(s.web_recipe === r),
+        onclick: () => { if (s.web_recipe !== r) remoteDo('remote.set', { key: 'web_recipe', value: r }, "That recipe couldn't be saved."); } }, label))),
+      h('span', { class: 'ui-secondary' }, RECIPE_ABOUT[s.web_recipe]));
+    const fields = [];
+    if (s.web_recipe !== 'tailscale') {
+      const ifs = d.interfaces.filter((i) => i.kind !== 'loopback' || i.ip === s.web_address);
+      const cur = s.web_address || (ifs.find((i) => !i.ip.includes(':')) || {}).ip || '';
+      fields.push(remotePick('web_address', 'Address', cur, ifs.map((i) => [i.ip, `${i.ip} · ${i.name} (${KIND_WORD[i.kind] || i.kind})`])));
+    }
+    if (s.web_recipe === 'hostname') {
+      const names = d.hostnames.slice();
+      if (s.web_hostname && !names.includes(s.web_hostname)) names.push(s.web_hostname);
+      fields.push(remotePick('web_hostname', 'Name', s.web_hostname || names[0] || '', names.map((n) => [n, n])));
+    }
+    if (s.web_recipe === 'tailscale' && d.tailscale_problem) fields.push(errorBox(d.tailscale_problem));
+    fields.push(remotePort('web_port', s.web_port));
+    body.push(h('div', { class: 'app-fields' }, fields));
+    body.push(remoteAddress('Address to open', d.web.address), remoteStatus('web', d.web), remoteControls('web', d.web));
+    if (d.pairing) body.push(...remotePairing(d));
+  }
+  body.push(remoteSwitch('control', 'Remote control', "Lets Prism on another computer drive this one's projects (prism serve, with its own pairing).", s.control));
+  if (s.control || d.control.status.state.startsWith('running')) {
+    body.push(h('div', { class: 'app-fields' }, remotePort('control_port', s.control_port)),
+      remoteAddress('Address to pair with', d.control.address), remoteStatus('control', d.control), remoteControls('control', d.control));
+    if (d.control_code) body.push(h('div', { class: 'app-sub' }, 'Pairing code for remote control'), h('div', { class: 'app-paircode' }, d.control_code));
+  }
+  body.push(...remoteCommands(d));
+  return section('remote', 'Remote access', sum, settings.open.remote ?? !app.project, body);
+}
+
 function renderSettings() {
   const view = $('#view-settings');
   if (!app.project) {
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(),
+    for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
   }
   for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-  const kids = [themeSetting()];
+  const kids = [themeSetting(), remoteSection()];
   if (settings.failed) kids.push(errorBox(settings.failed));
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
@@ -3379,7 +3560,7 @@ rpc.onUp(async () => {
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
-  if (app.tab === 'settings') loadSettings();
+  if (app.tab === 'settings') { loadSettings(); loadRemote(); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
 });
 rpc.onDown(() => { status(); watched.clear(); });

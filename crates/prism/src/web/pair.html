@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pair this browser · Prism</title>
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1F25" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Prism">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<script>
+  (function () {
+    var t = localStorage.getItem('prism.theme');
+    if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  })();
+</script>
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/base.css">
+<style>
+  body { margin: 0; }
+  .pair { box-sizing: border-box; min-height: 100dvh; padding: calc(env(safe-area-inset-top) + 24px) 16px 24px; display: flex; flex-direction: column; gap: 12px; max-width: 420px; margin: 0 auto; }
+  .pair-mark { width: 40px; height: 40px; border-radius: 10px; background: url(/icon.svg) center / contain no-repeat; }
+  .pair h1 { font-size: 17px; margin: 4px 0 0; }
+  .pair p { margin: 0; }
+  .pair form { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+  .pair .ui-input { font-size: 24px; letter-spacing: 4px; text-align: center; min-height: 48px; font-variant-numeric: tabular-nums; }
+  .pair .ui-btn { min-height: 44px; }
+  .pair-note { border-left: 4px solid var(--ui-status-error-solid); background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); padding: 8px 12px; border-radius: 6px; }
+  .pair-note.ok { border-left-color: var(--ui-status-ok-solid); background: var(--ui-status-ok-bg); color: var(--ui-status-ok-fg); }
+</style>
+</head>
+<body>
+<main class="pair">
+  <div class="pair-mark" aria-hidden="true"></div>
+  <h1>Pair this browser</h1>
+  <p class="ui-secondary">Type the code shown on the computer that runs Prism, in Settings › Remote access. You do this once per browser.</p>
+  <form id="f" autocomplete="off">
+    <label class="ui-label" for="code">Pairing code</label>
+    <input class="ui-input" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123-456" maxlength="7" required aria-describedby="said">
+    <button class="ui-btn ui-btn-primary" id="go" type="submit">Pair this browser</button>
+  </form>
+  <div id="said" class="pair-note" role="alert" hidden></div>
+</main>
+<script>
+  'use strict';
+  const code = document.getElementById('code');
+  const said = document.getElementById('said');
+  const go = document.getElementById('go');
+  // Shown as 123-456 while typing; digits only.
+  code.addEventListener('input', () => {
+    const d = code.value.replace(/\D/g, '').slice(0, 6);
+    code.value = d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d;
+  });
+  function say(text, ok) {
+    said.textContent = text;
+    said.hidden = !text;
+    said.classList.toggle('ok', !!ok);
+  }
+  document.getElementById('f').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const d = code.value.replace(/\D/g, '');
+    if (d.length !== 6) { say('The code has 6 digits.'); return; }
+    go.disabled = true;
+    try {
+      const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: d }) });
+      const body = await r.json().catch(() => ({}));
+      if (r.ok) {
+        say('Paired. Opening Prism…', true);
+        setTimeout(() => location.reload(), 400);
+        return;
+      }
+      say(body.error || 'That did not work. Try again.');
+      code.select();
+    } catch (err) {
+      say('The computer did not answer. Check that it is on and try again.');
+    }
+    go.disabled = false;
+  });
+  code.focus();
+</script>
+</body>
+</html>

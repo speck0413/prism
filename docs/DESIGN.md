@@ -737,14 +737,47 @@ cost), **Runs** (live dispatch table, totals by model),
   registered projects inside `--root`, the root and its set-up subfolders); `/ws` is a WebSocket
   (`tungstenite`) whose text frames are `prism rpc` lines, one `rpc::serve_io` per connection, so it
   needs no API of its own. One thread per connection owns the socket (20 ms read timeout) and moves
-  lines between it and two channels. No login: it listens on the one address given (a tailnet
-  address), refuses every interface unless `--any`, and accepts a WebSocket only from its own page
-  (`Origin` equals `Host`, and the host is an address or `localhost`). Phone first (bottom tab bar
+  lines between it and two channels. The old form `prism web --listen` has no login: it listens on
+  the one address given (a tailnet address), refuses every interface unless `--any`, and accepts a
+  WebSocket only from its own page (`Origin` equals `Host`, and the host is an address or
+  `localhost`). The usual way to run it is `prism web start` (see Remote access below). Phone first (bottom tab bar
   below 600 px, top tabs wider), web manifest and Apple meta tags for Add to Home Screen. Home is
   the dashboard (`status` per project); Chat attaches to the project's running session from the
   start or starts one with the first message (`session.start` with `routed`), sends with a `cid`,
   and reconnects by itself (0.5 s doubling to 8 s), attaching again from the last `seq`.
   End-to-end: `crates/prism/tests/web-e2e/run.sh` (Playwright at iPhone size, fake claude).
+- Remote access (`prism-core/src/access/`, feature `tls`; hosting threads in
+  `crates/prism/src/hosting.rs`): the web app and remote control (`prism serve`) are this
+  computer's own, so their settings are only in the user file, `[remote]`: `web` (on/off),
+  `web_recipe` (`ip`, `hostname` or `tailscale`, default `tailscale`), `web_address`,
+  `web_hostname`, `web_port` (6080), `control`, `control_port` (7443). A project file cannot set
+  them (`userprefs` drops the whole table with a warning). Any Prism hosts them: the terminal app
+  and `prism web start` in-process, the desktop app through a child `prism web start --owner`
+  (ends when the window does). Who hosts is an OS file lock in the state folder
+  (`web-host.lock`, `serve-host.lock`) with a JSON record beside it (pid, port, recipe, started);
+  a second Prism sees "Running in another Prism (pid N)". Stop asks the holder through a request
+  file it polls every half second, and leaves a paused mark so the hourly tick (every Prism that
+  can host runs one) does not start it again until Start; a port taken by another program is
+  named ("Port 6080 is used by another program"). CLI: `prism web start|stop|restart|status`,
+  `prism serve start|stop|restart|status`; rpc `remote.get|set|start|stop|restart|run|code|forget`.
+  Recipes (`access/recipe.rs`): **By IP** listens on one of this computer's addresses;
+  **By hostname** does too and its Origin check also accepts the computer's names; **Over
+  Tailscale** listens on `127.0.0.1:PORT` and publishes it with `tailscale serve --bg
+  --https=PORT http://127.0.0.1:PORT` (off: `tailscale serve --https=PORT off`), shown as
+  `https://NAME.TAILNET.ts.net:PORT/`; when Tailscale needs root for that, the operator command
+  (`tailscale set --operator=USER`) is offered. Commands the person may need (firewall: `ufw` or
+  `firewalld`, macOS `socketfilterfw`, Windows `netsh`; the Tailscale operator) are listed with
+  Copy and Run; Run goes through the OS password prompt (`pkexec`, else `gksudo`/`kdesudo`, else
+  "run it in a terminal"; macOS `osascript ... with administrator privileges`; Windows
+  `Start-Process -Verb RunAs`), never `sudo` in Prism itself. Pairing (`access/pairing.rs`, By IP
+  and By hostname only): a 6-digit code (`123-456`) shown in Settings, good for 10 minutes, one use,
+  5 wrong tries; the pair page posts it to `/api/pair` and gets an `HttpOnly; SameSite=Strict`
+  cookie (`prism_pair_PORT`); only the token's SHA-256 is kept (`web-browsers.json`), and every
+  `/ws` and `/api/*` request without a paired cookie gets 401. Paired browsers are listed with
+  Remove. Over Tailscale there is no code: the tailnet is the login. Settings > Remote access is the
+  same in the web app, the desktop app and the terminal app; a setting changed while running says
+  "restart to use it". Tests inject `PRISM_TAILSCALE` (a fake `tailscale`) and
+  `PRISM_ELEVATE_WITH` (a fake password prompt). User guide: `docs/REMOTE.md`, "Remote access".
 
 - Both: **Runs** starts a run (the window's "Start a run" box; `n` in the terminal app) and answers
   a stopped one (the needs-you card); **Settings > Check setup** is `prism doctor` in plain words

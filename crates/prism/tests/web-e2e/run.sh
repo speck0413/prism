@@ -6,6 +6,8 @@
 #   WEB_SHOTS=DIR      where screenshots go (default: target/web-shots)
 #   WEB_E2E_TMP=DIR    parent of the work folder (default: $TMPDIR or /tmp)
 #   WEB_BROWSER=chromium|webkit (default chromium; webkit needs its system libraries)
+#   REMOTE_SHOTS=DIR   screenshots of Settings > Remote access (default: $WEB_SHOTS/remote)
+#   WEB_E2E_ONLY=main|remote  run one of the two scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -32,6 +34,21 @@ export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_TEST_DIR="$work/t" PRISM_NO_TMU
   PRISM_STATE_DIR="$work/state" PRISM_LINK_DIR="$work/links" PRISM_TRUST_DIR="$work/trust" \
   PRISM_CATALOGUE_URL="file://$work/catalogue.json" XDG_CACHE_HOME="$work/cache" \
   PRISM_CLAUDE_VERSIONS="$work/versions"
+# Never a real tailscale or a real password prompt: fakes that say who this computer is, log
+# what they were asked, and run nothing.
+cat > "$work/bin/tailscale" <<SH
+#!/bin/sh
+if [ "\$1" = status ]; then echo '{"BackendState":"Running","Self":{"DNSName":"devai.tail1.ts.net.","TailscaleIPs":["127.0.0.1"]}}'; exit 0; fi
+echo "\$*" >> "$work/tailscale.log"
+SH
+cat > "$work/bin/fake-prompt" <<SH
+#!/bin/sh
+echo "\$*" >> "$work/prompt.log"
+echo "fake prompt ran: \$3"
+SH
+chmod +x "$work/bin/tailscale" "$work/bin/fake-prompt"
+export PRISM_TAILSCALE="$work/bin/tailscale" PRISM_ELEVATE_WITH="$work/bin/fake-prompt" \
+  FAKE_TS_LOG="$work/tailscale.log" FAKE_PROMPT_LOG="$work/prompt.log"
 # Never let a real claude on PATH take part.
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -e "$d/claude" ] || printf '%s:' "$d"; done)
 export PATH="${PATH%:}"
@@ -54,6 +71,8 @@ edit("stuck", "false", True)
 PY
 # The server's home folder, which the folder browser shows (never the real one).
 export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
-mkdir -p "$WEB_SHOTS"
-node "$here/e2e.cjs"
-echo "screenshots: $WEB_SHOTS"
+export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}"
+mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS"
+if [ "${WEB_E2E_ONLY:-}" != remote ]; then node "$here/e2e.cjs"; fi
+if [ "${WEB_E2E_ONLY:-}" != main ]; then HOME="$work/home" node "$here/remote.cjs"; fi
+echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS"

@@ -6,6 +6,7 @@ pub mod dashboard;
 pub mod first_run;
 pub mod models;
 pub mod plan;
+pub mod remote;
 pub mod runs;
 pub mod setup;
 pub mod typeahead;

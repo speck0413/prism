@@ -2,7 +2,7 @@
 //! user file `<prefs>/prism.toml`, and how it layers under a project's `.prism/prism.toml`.
 //!
 //! Order: built-in defaults, then the user file, then the project file, key by key. A few keys
-//! (where a local server is, which program runs a backend) may only come from the user file,
+//! (where a local server is, which program runs a backend, `[remote]`) may only come from the user file,
 //! because a project is shared and a user's hosts must not travel with it.
 
 use crate::templates;
@@ -20,6 +20,9 @@ pub const PROTECTED: [(&str, &str); 4] = [
     ("backends", "command"),
     ("backends", "cli"),
 ];
+
+/// Tables only the user file may hold at all: `[remote]` (what this computer listens on).
+pub const PROTECTED_TABLES: [&str; 1] = ["remote"];
 
 fn env(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)
@@ -115,6 +118,13 @@ fn merge(base: &mut toml::Value, top: toml::Value) {
 /// Remove the protected keys from a project's settings; the dotted names of those removed.
 fn strip_protected(project: &mut toml::Value) -> Vec<String> {
     let mut out = Vec::new();
+    if let toml::Value::Table(top) = project {
+        for table in PROTECTED_TABLES {
+            if let Some(toml::Value::Table(keys)) = top.remove(table) {
+                out.extend(keys.keys().map(|k| format!("{table}.{k}")));
+            }
+        }
+    }
     for (table, key) in PROTECTED {
         let Some(toml::Value::Table(entries)) = project.get_mut(table) else {
             continue;

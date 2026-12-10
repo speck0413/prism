@@ -27,6 +27,8 @@ pub enum Section {
     Models,
     /// Folders outside the project the agent may change (the sandbox's grants).
     Folders,
+    /// This computer's web app and remote control (needs no project).
+    Remote,
     Options,
 }
 
@@ -45,6 +47,7 @@ impl Section {
             v.push(Section::Models);
         }
         v.push(Section::Folders);
+        v.push(Section::Remote);
         v.push(Section::Options);
         v
     }
@@ -59,6 +62,7 @@ impl Section {
             Section::ModelsEffort => "Models & effort",
             Section::Models => "Model versions",
             Section::Folders => "Folders",
+            Section::Remote => "Remote access",
             Section::Options => "Options",
         }
     }
@@ -73,10 +77,11 @@ impl Section {
             Section::ModelsEffort => Icon::Speed,
             Section::Models => Icon::Memory,
             Section::Folders => Icon::FolderOpen,
+            Section::Remote => Icon::Cloud,
             Section::Options => Icon::Settings,
         }
     }
-    fn about(self) -> &'static str {
+    pub(crate) fn about(self) -> &'static str {
         match self {
             Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
             Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
@@ -87,6 +92,7 @@ impl Section {
             Section::ModelsEffort => "Which model answers the chat, does runs and builds, and asks the questions in Plan it with me, and how hard each thinks.",
             Section::Models => "A family name such as \"haiku\" always follows the newest model of that family. Pinning fixes it to one exact model.",
             Section::Folders => "The sandbox lets the agent change files only in this project. Here you can let it change another folder too, for one turn, this session, or always for this project.",
+            Section::Remote => "This computer's own settings: whether it serves the web app for your phone and remote control, and how they are reached.",
             Section::Options => "How Prism looks and what it shows.",
         }
     }
@@ -461,6 +467,9 @@ impl App {
             self.setup.section = Section::Options;
         }
         let Some(d) = self.setup.data.as_ref() else {
+            if self.setup.section == Section::Remote {
+                self.remote_page(ui);
+            }
             return;
         };
         // Copy what the forms need so the forms can borrow `self` mutably.
@@ -532,6 +541,19 @@ impl App {
                             has("model") || has("haiku") || has("sonnet") || has("opus")
                         }
                         Section::Folders => has("folder") || has("sandbox") || has("grant"),
+                        Section::Remote => [
+                            "remote",
+                            "web",
+                            "tailscale",
+                            "pairing",
+                            "phone",
+                            "browser",
+                            "code",
+                            "port",
+                            "address",
+                        ]
+                        .iter()
+                        .any(|k| k.contains(q.as_str())),
                         Section::Options => [
                             "theme",
                             "dark",
@@ -582,6 +604,7 @@ impl App {
                             Section::ModelsEffort => self.models_effort_section(ui),
                             Section::Models => self.models_section(ui, &default_model),
                             Section::Folders => self.folders_section(ui),
+                            Section::Remote => self.remote_section(ui),
                             Section::Options => self.appearance_section(ui),
                         }
                     });

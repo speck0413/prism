@@ -3,14 +3,23 @@
 //! `rpc::serve_io`, one protocol line per text frame both ways (see docs/REMOTE.md). No async
 //! runtime: one thread per connection owns its socket and moves lines between the socket and two
 //! channels. `/api/projects` lists the projects under `--root` for the dashboard.
+//!
+//! Hosted from Settings > Remote access (`prism web start`, or a window), the server follows a
+//! recipe (`prism_core::access::recipe`): which page origins it accepts, and, By IP and By
+//! hostname, pairing: a browser without its token cookie gets the "Pair this browser" page and
+//! every `/ws` and `/api/*` request is refused until it types the code shown on this computer.
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use prism_core::access::pairing::{self, Tried};
+use prism_core::access::recipe::Origins;
 use prism_core::registry::Registry;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::Duration;
 use tungstenite::protocol::{Role, WebSocket};
 use tungstenite::Message;
@@ -24,6 +33,13 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_UPLOAD: usize = 20 * 1024 * 1024;
 /// How long an upload may take to arrive in full.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// The biggest pairing request.
+const MAX_PAIR_BODY: usize = 1024;
+/// A paired browser's cookie lasts about 400 days (browsers cap it there) and is renewed on use.
+const COOKIE_AGE: u64 = 400 * 86400;
+
+/// The page a browser that has not paired gets instead of the app.
+const PAIR_PAGE: &[u8] = include_bytes!("web/pair.html");
 
 /// The page, embedded: plain HTML, CSS and JavaScript, no build step. The tokens and base styles
 /// are the house-style kit's own files, so the colours match the desktop app.
@@ -89,29 +105,89 @@ pub fn check_listen(listen: &str, any: bool) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-pub fn serve(opts: &Options) -> Result<()> {
-    let addr = check_listen(&opts.listen, opts.any)?;
-    let root = match &opts.root {
+/// What a running server checks every request against.
+pub struct Ctx {
+    /// The folder whose projects the dashboard lists.
+    pub root: PathBuf,
+    /// The page origins it accepts.
+    pub origins: Origins,
+    /// Browsers must pair first (By IP, By hostname): the cookie's name.
+    pub pairing: Option<String>,
+    /// Errors go to stderr (not when a terminal app hosts it: it draws there).
+    pub log: bool,
+}
+
+/// The folder `--root` names, or the current one.
+pub fn root_dir(root: Option<&str>) -> Result<PathBuf> {
+    let root = match root {
         Some(r) => PathBuf::from(r),
         None => std::env::current_dir()?,
     };
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("--root {} is not a folder", root.display()))?;
+    root.canonicalize()
+        .with_context(|| format!("--root {} is not a folder", root.display()))
+}
+
+/// The cookie a paired browser keeps, per port (a cookie is shared by every port of a host).
+pub fn cookie_name(port: u16) -> String {
+    format!("prism_pair_{port}")
+}
+
+/// `prism web --listen ADDR:PORT`: serve as before (no pairing, address origins only). It takes
+/// the host lock when it is free, so Settings shows it as running in another Prism and Stop
+/// there ends it.
+pub fn serve(opts: &Options) -> Result<()> {
+    use prism_core::access::host::{LockInfo, Place};
+    use prism_core::access::Service;
+    let addr = check_listen(&opts.listen, opts.any)?;
+    let root = root_dir(opts.root.as_deref())?;
     let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {addr}"))?;
-    println!("prism web: open http://{}/", listener.local_addr()?);
+    let local = listener.local_addr()?;
+    let place = Place::state();
+    let info = LockInfo::new(local.port(), local.to_string(), "listen".into());
+    let held = place.acquire(Service::Web, &info).ok().flatten();
+    println!("prism web: open http://{local}/");
     let _ = std::io::stdout().flush();
-    let root = std::sync::Arc::new(root);
-    for sock in listener.incoming() {
-        let Ok(sock) = sock else { continue };
-        let root = root.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle(sock, &root) {
-                eprintln!("prism web: {e:#}");
-            }
-        });
+    let stop = Arc::new(AtomicBool::new(false));
+    if held.is_some() {
+        crate::hosting::watch_stop(place, Service::Web, stop.clone());
     }
+    let ctx = Arc::new(Ctx {
+        root,
+        origins: Origins::default(),
+        pairing: None,
+        log: true,
+    });
+    run(listener, ctx, &stop);
+    drop(held);
     Ok(())
+}
+
+/// Answer connections on `listener` until `stop` is set.
+pub fn run(listener: TcpListener, ctx: Arc<Ctx>, stop: &AtomicBool) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((sock, _)) => {
+                if sock.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle(sock, &ctx) {
+                        if ctx.log {
+                            eprintln!("prism web: {e:#}");
+                        }
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
 }
 
 struct Request {
@@ -177,9 +253,20 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
 }
 
 fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
+    respond_with(sock, status, ctype, "", body)
+}
+
+/// `extra` is more header lines, each ending in CRLF.
+fn respond_with(
+    sock: &mut TcpStream,
+    status: &str,
+    ctype: &str,
+    extra: &str,
+    body: &[u8],
+) -> Result<()> {
     write!(
         sock,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     )?;
     sock.write_all(body)?;
@@ -187,17 +274,49 @@ fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Resu
     Ok(())
 }
 
-fn handle(mut sock: TcpStream, root: &Path) -> Result<()> {
+/// The value of cookie `name` in a request.
+fn cookie<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == name).then_some(v)
+        })
+}
+
+fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     sock.set_read_timeout(Some(HEADER_TIMEOUT))?;
     let mut reader = BufReader::new(sock.try_clone()?);
     let Some(req) = read_request(&mut reader)? else {
         return Ok(());
     };
+    let root = ctx.root.as_path();
+    if let Some(name) = &ctx.pairing {
+        if req.path == "/api/pair" {
+            return pair(&mut sock, &mut reader, &req, ctx, name);
+        }
+        let paired = cookie(&req, name).is_some_and(|t| pairing::Store::state().check(t).is_some());
+        if !paired {
+            if req.path == "/ws" || req.path.starts_with("/api/") {
+                return respond(
+                    &mut sock,
+                    "401 Unauthorized",
+                    "application/json",
+                    br#"{"error":"pair","message":"This browser is not paired yet."}"#,
+                );
+            }
+            if req.path == "/" {
+                return respond(&mut sock, "200 OK", "text/html; charset=utf-8", PAIR_PAGE);
+            }
+        }
+    }
     if req.path == "/ws" {
-        return websocket(sock, reader, &req, root);
+        return websocket(sock, reader, &req, ctx);
     }
     if req.path == "/api/upload" {
-        return upload(&mut sock, &mut reader, &req, root);
+        return upload(&mut sock, &mut reader, &req, ctx);
     }
     if req.path == "/api/file" {
         return uploaded(&mut sock, &req, root);
@@ -225,20 +344,71 @@ fn handle(mut sock: TcpStream, root: &Path) -> Result<()> {
     }
 }
 
-/// Whether a WebSocket request comes from this page: its `Origin` is the `Host` it asked, and the
-/// host is an address or `localhost` (a page on another site, or a name rebound to this address,
-/// must not drive sessions here).
-fn same_origin(req: &Request) -> bool {
-    let (Some(origin), Some(host)) = (req.header("Origin"), req.header("Host")) else {
-        return false;
+/// Whether a WebSocket or upload request comes from this page (see `Origins::allows`).
+fn same_origin(req: &Request, ctx: &Ctx) -> bool {
+    ctx.origins.allows(req.header("Origin"), req.header("Host"))
+}
+
+/// `POST /api/pair` with `{"code": "123-456"}`: a right code gives the browser its token cookie.
+fn pair(
+    sock: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    req: &Request,
+    ctx: &Ctx,
+    cookie_name: &str,
+) -> Result<()> {
+    let say = |sock: &mut TcpStream, status: &str, text: &str| {
+        respond(
+            sock,
+            status,
+            "application/json",
+            json!({ "error": text }).to_string().as_bytes(),
+        )
     };
-    let name = match host.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => h,
-        _ => host,
-    };
-    let name = name.trim_start_matches('[').trim_end_matches(']');
-    let literal = name.parse::<IpAddr>().is_ok() || name.eq_ignore_ascii_case("localhost");
-    literal && origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    if req.method != "POST" {
+        return say(sock, "405 Method Not Allowed", "Pair with POST.");
+    }
+    if !same_origin(req, ctx) {
+        return say(sock, "403 Forbidden", "wrong origin");
+    }
+    let len = req
+        .header("Content-Length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if len == 0 || len > MAX_PAIR_BODY {
+        return say(sock, "400 Bad Request", "Type the code.");
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let typed = v["code"].as_str().unwrap_or("");
+    let agent = req.header("User-Agent").unwrap_or("");
+    match pairing::Store::state().try_code(typed, agent)? {
+        Tried::Paired { token, .. } => {
+            let extra = format!(
+                "Set-Cookie: {cookie_name}={token}; Path=/; Max-Age={COOKIE_AGE}; HttpOnly; SameSite=Strict\r\n"
+            );
+            respond_with(sock, "200 OK", "application/json", &extra, br#"{"ok":true}"#)
+        }
+        Tried::Wrong { tries_left: 0 } => say(
+            sock,
+            "403 Forbidden",
+            "That code is used up after 5 wrong tries. Show a new code on the computer (Settings > Remote access) and type that one.",
+        ),
+        Tried::Wrong { tries_left } => say(
+            sock,
+            "403 Forbidden",
+            &format!(
+                "That code is not right. {tries_left} {} left.",
+                if tries_left == 1 { "try" } else { "tries" }
+            ),
+        ),
+        Tried::NoCode => say(
+            sock,
+            "403 Forbidden",
+            "No code is showing on the computer. Open Settings > Remote access there (or run prism web status) to get one.",
+        ),
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -346,8 +516,9 @@ fn upload(
     sock: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
     req: &Request,
-    root: &Path,
+    ctx: &Ctx,
 ) -> Result<()> {
+    let root = ctx.root.as_path();
     let say = |sock: &mut TcpStream, status: &str, text: &str| {
         respond(
             sock,
@@ -359,7 +530,7 @@ fn upload(
     if req.method != "POST" {
         return say(sock, "405 Method Not Allowed", "Upload with POST.");
     }
-    if !same_origin(req) {
+    if !same_origin(req, ctx) {
         return say(sock, "403 Forbidden", "wrong origin");
     }
     let len = req
@@ -431,8 +602,9 @@ fn websocket(
     mut sock: TcpStream,
     reader: BufReader<TcpStream>,
     req: &Request,
-    root: &Path,
+    ctx: &Ctx,
 ) -> Result<()> {
+    let root = ctx.root.as_path();
     let upgrade = req
         .header("Upgrade")
         .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
@@ -444,7 +616,7 @@ fn websocket(
             b"websocket only",
         );
     };
-    if !same_origin(req) {
+    if !same_origin(req, ctx) {
         return respond(
             &mut sock,
             "403 Forbidden",
@@ -644,25 +816,42 @@ mod tests {
         }
     }
 
+    fn open() -> Ctx {
+        Ctx {
+            root: PathBuf::from("/"),
+            origins: Origins::default(),
+            pairing: None,
+            log: false,
+        }
+    }
+
+    fn same(r: &Request) -> bool {
+        same_origin(r, &open())
+    }
+
+    #[test]
+    fn cookies_are_read_by_name() {
+        let mut r = req(None, "h");
+        r.headers
+            .push(("Cookie".into(), "a=1; prism_pair_6080=tok; b=2".into()));
+        assert_eq!(cookie(&r, "prism_pair_6080"), Some("tok"));
+        assert_eq!(cookie(&r, "prism_pair_6081"), None);
+        assert_eq!(cookie_name(6080), "prism_pair_6080");
+    }
+
     #[test]
     fn only_this_page_may_open_the_websocket() {
-        assert!(same_origin(&req(
+        assert!(same(&req(
             Some("http://100.88.1.2:6080"),
             "100.88.1.2:6080"
         )));
-        assert!(same_origin(&req(
-            Some("http://localhost:6080"),
-            "localhost:6080"
-        )));
-        assert!(same_origin(&req(Some("http://[::1]:6080"), "[::1]:6080")));
-        assert!(!same_origin(&req(
-            Some("http://evil.example"),
-            "100.88.1.2:6080"
-        )));
-        assert!(!same_origin(&req(
+        assert!(same(&req(Some("http://localhost:6080"), "localhost:6080")));
+        assert!(same(&req(Some("http://[::1]:6080"), "[::1]:6080")));
+        assert!(!same(&req(Some("http://evil.example"), "100.88.1.2:6080")));
+        assert!(!same(&req(
             Some("http://evil.example:6080"),
             "evil.example:6080"
         )));
-        assert!(!same_origin(&req(None, "100.88.1.2:6080")));
+        assert!(!same(&req(None, "100.88.1.2:6080")));
     }
 }

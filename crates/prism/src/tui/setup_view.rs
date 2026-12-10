@@ -16,7 +16,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 /// The order of the ribbon and of the desktop app: Memory first.
-const SECTIONS: [(Section, &str); 8] = [
+const SECTIONS: [(Section, &str); 9] = [
     (Section::Checkup, "Check setup"),
     (Section::Memory, "Memory"),
     (Section::Mcp, "MCP servers"),
@@ -24,6 +24,7 @@ const SECTIONS: [(Section, &str); 8] = [
     (Section::Skills, "Skills"),
     (Section::Extensions, "Extensions"),
     (Section::Models, "Models"),
+    (Section::Remote, "Remote access"),
     (Section::Options, "Options"),
 ];
 
@@ -41,6 +42,7 @@ fn about(s: Section) -> &'static str {
         Section::Models => {
             "A family name such as \"haiku\" follows the newest model; pinning fixes one."
         }
+        Section::Remote => "This computer's own: the phone web app and remote control.",
         Section::Options => "How Prism looks and what it shows.",
     }
 }
@@ -71,6 +73,10 @@ pub struct SetupState {
     pub settings: Option<Settings>,
     /// The lines of Check setup (a folder here only).
     pub checkup: Vec<prism_core::checkup::Line>,
+    /// Settings > Remote access, as last read.
+    pub remote: Option<prism_core::access::Overview>,
+    /// The prompt is for this Remote access setting (a port), not an add.
+    prompt_key: Option<String>,
 }
 
 impl Default for SetupState {
@@ -84,6 +90,8 @@ impl Default for SetupState {
             confirm: None,
             settings: None,
             checkup: Vec::new(),
+            remote: None,
+            prompt_key: None,
         }
     }
 }
@@ -107,8 +115,34 @@ impl SetupState {
         self.rebuild();
     }
 
+    pub(super) fn rebuild_rows(&mut self) {
+        self.rebuild();
+    }
+
+    pub(super) fn selected_key(&self) -> Option<String> {
+        self.selected().map(|r| r.key.clone())
+    }
+
+    pub(super) fn ask_confirm(&mut self, key: &str) {
+        self.confirm = Some(key.to_string());
+    }
+
+    pub(super) fn ask_port(&mut self, key: &str) {
+        self.prompt_key = Some(key.to_string());
+        self.prompt = Some(Input::default());
+    }
+
     /// The rows of the selected list from the last settings.
     fn rebuild(&mut self) {
+        if self.section == Section::Remote {
+            self.rows = self
+                .remote
+                .as_ref()
+                .map(super::remote_view::rows)
+                .unwrap_or_default();
+            self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+            return;
+        }
         self.rows = match &self.settings {
             _ if self.section == Section::Checkup => self
                 .checkup
@@ -142,7 +176,7 @@ impl SetupState {
         self.settings.as_ref().is_some_and(|s| s.show_models)
     }
 
-    fn focus(&mut self, key: &str) {
+    pub(super) fn focus(&mut self, key: &str) {
         if let Some(i) = self.rows.iter().position(|r| r.key == key) {
             self.sel = i;
         }
@@ -167,8 +201,9 @@ fn rows(st: &Settings, section: Section) -> Vec<Row> {
         key: key.to_string(),
     };
     match section {
-        // Built from prism_core::checkup by the app (it needs the folder).
-        Section::Checkup => Vec::new(),
+        // Built from prism_core::checkup by the app (it needs the folder); Remote access from
+        // the overview.
+        Section::Checkup | Section::Remote => Vec::new(),
         Section::Mcp => st
             .mcp
             .iter()
@@ -310,6 +345,7 @@ fn section_name(s: Section) -> &'static str {
         Section::Memory => "memory",
         Section::Models => "models",
         Section::Options => "options",
+        Section::Remote => "remote",
     }
 }
 
@@ -322,6 +358,7 @@ fn add_hint(s: Section) -> Option<&'static str> {
         Section::Extensions => "Add extension: NAME (it stays untrusted until you press t)",
         Section::Memory => "Remember: a one-line fact",
         Section::Checkup => "Check command (for example: npm test)",
+        Section::Remote => "Port (a number from 1024 to 65535), Enter saves, Esc cancels",
         Section::Models | Section::Options => return None,
     })
 }
@@ -330,11 +367,17 @@ impl App {
     pub(super) fn setup_key(&mut self, k: KeyEvent) {
         if let Some(input) = &mut self.setup.prompt {
             match k.code {
-                KeyCode::Esc => self.setup.prompt = None,
+                KeyCode::Esc => {
+                    self.setup.prompt = None;
+                    self.setup.prompt_key = None;
+                }
                 KeyCode::Enter => {
                     let text = input.take();
                     self.setup.prompt = None;
-                    self.setup_add(text.trim());
+                    match self.setup.prompt_key.take() {
+                        Some(key) => self.remote_port(&key, &text),
+                        None => self.setup_add(text.trim()),
+                    }
                 }
                 _ => {
                     input.edit(k);
@@ -345,8 +388,15 @@ impl App {
         if self.setup.confirm.is_some() {
             let key = self.setup.confirm.take().unwrap_or_default();
             if matches!(k.code, KeyCode::Char('y' | 'Y')) {
-                self.setup_remove(&key);
+                if self.setup.section == Section::Remote {
+                    self.remote_remove(&key);
+                } else {
+                    self.setup_remove(&key);
+                }
             }
+            return;
+        }
+        if self.setup.section == Section::Remote && self.remote_key(k.code) {
             return;
         }
         let s = &mut self.setup;
@@ -631,6 +681,14 @@ impl App {
             lines.push(Line::styled(" Nothing here yet.", th.dim()));
         }
         let w = list.width as usize;
+        let remote_w = s
+            .rows
+            .iter()
+            .filter(|r| !r.detail.is_empty())
+            .map(|r| r.label.chars().count())
+            .max()
+            .unwrap_or(18)
+            .clamp(18, 30.min((w / 2).max(18)));
         for (i, r) in s.rows.iter().enumerate().skip(skip).take(h) {
             let style = if i == s.sel { th.selected() } else { th.text() };
             let text = if r.key == "theme" {
@@ -648,6 +706,9 @@ impl App {
                 // The options are sentences ("Workflow: Full review"), not names: they keep it all.
                 let lw = if s.section == Section::Options {
                     r.label.chars().count().max(18)
+                } else if s.section == Section::Remote {
+                    // Addresses and codes are values to read in full; the help column lines up after them.
+                    remote_w
                 } else {
                     18
                 };
@@ -667,13 +728,19 @@ impl App {
             Section::Extensions => "↑↓ item  a add  d remove  t trust  R reload all",
             Section::Models => "↑↓ item  p pin  u unpin  R reload all",
             Section::Options => "↑↓ item  Enter or Space toggle  R reload all",
+            Section::Remote => super::remote_view::KEYS,
             _ => "↑↓ item  a add  d remove  R reload all",
         };
         let foot = rows[1];
         let one = Rect::new(foot.x, foot.y + foot.height - 1, foot.width, 1);
         if let Some(key) = &s.confirm {
+            let what = if key.starts_with("browser:") {
+                "this browser (it has to pair again)"
+            } else {
+                key.as_str()
+            };
             f.render_widget(
-                Paragraph::new(format!(" Remove {key}? (y/n)")).style(th.bold(Tok::Error)),
+                Paragraph::new(format!(" Remove {what}? (y/n)")).style(th.bold(Tok::Error)),
                 one,
             );
         } else if s.prompt.is_none() {
@@ -704,6 +771,10 @@ impl App {
         self.setup.section = s;
         self.setup.sel = 0;
         self.checkup_refresh();
+        if s == Section::Remote {
+            self.remote_refresh();
+            return;
+        }
         self.setup.refresh(&*self.api);
     }
 

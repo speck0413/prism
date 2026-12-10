@@ -306,6 +306,14 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "projects.add" => projects_add(c),
         "projects.remove" => projects_remove(c),
         "fs.dirs" => fs_dirs(c),
+        "remote.get" => remote_get(c),
+        "remote.set" => remote_set(c),
+        "remote.start" => remote_act(c, "start"),
+        "remote.stop" => remote_act(c, "stop"),
+        "remote.restart" => remote_act(c, "restart"),
+        "remote.run" => remote_run(c),
+        "remote.code" => remote_code(c),
+        "remote.forget" => remote_forget(c),
         other => Err(err(
             ErrorKind::UnknownMethod,
             format!("this prism has no method {other:?}"),
@@ -1109,6 +1117,71 @@ fn settings_set(c: &Call) -> Res {
     let value = c.params.get("value").cloned().unwrap_or(Value::Null);
     let message = prism_core::settings::set(&ws, c.str("key")?, &value).map_err(internal)?;
     Ok(json!({ "message": message }))
+}
+
+// ---- remote access (this computer's own: the user settings, never a project's) ----
+
+fn service(c: &Call) -> Result<prism_core::access::Service, RpcError> {
+    prism_core::access::Service::parse(c.opt_str("service")?.unwrap_or("web"))
+        .map_err(|e| err(ErrorKind::BadParams, format!("{e:#}")))
+}
+
+/// What a failed remote-access action says: one plain sentence.
+fn plain(e: anyhow::Error) -> RpcError {
+    err(ErrorKind::Internal, format!("{e}"))
+}
+
+fn remote_get(_c: &Call) -> Res {
+    let o = prism_core::access::overview(&[std::process::id()]);
+    serde_json::to_value(o).map_err(internal)
+}
+
+fn remote_set(c: &Call) -> Res {
+    let key = c.str("key")?;
+    let value = c.params.get("value").cloned().unwrap_or(Value::Null);
+    let message = match key {
+        "web" | "control" => {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| err(ErrorKind::BadParams, format!("{key} is true or false")))?;
+            let svc = prism_core::access::Service::parse(key).map_err(plain)?;
+            crate::hosting::switch(svc, on).map_err(plain)?
+        }
+        _ => prism_core::access::set(key, &value).map_err(plain)?,
+    };
+    Ok(json!({ "message": message }))
+}
+
+fn remote_act(c: &Call, what: &str) -> Res {
+    let message = crate::hosting::act(service(c)?, what).map_err(plain)?;
+    Ok(json!({ "message": message }))
+}
+
+fn remote_run(c: &Call) -> Res {
+    let ran = prism_core::access::recipe::run_command(
+        c.str("id")?,
+        &prism_core::access::recipe::OsRunner,
+    )
+    .map_err(plain)?;
+    serde_json::to_value(ran).map_err(internal)
+}
+
+fn remote_code(c: &Call) -> Res {
+    match service(c)? {
+        prism_core::access::Service::Web => {
+            let code = prism_core::access::pairing::issue().map_err(plain)?;
+            Ok(json!({ "code": prism_core::access::pairing::show(&code) }))
+        }
+        prism_core::access::Service::Control => {
+            prism_core::access::host::request_control_code().map_err(plain)?;
+            Ok(json!({ "message": "A new code is on its way." }))
+        }
+    }
+}
+
+fn remote_forget(c: &Call) -> Res {
+    let gone = prism_core::access::pairing::forget(c.str("id")?).map_err(plain)?;
+    Ok(json!({ "removed": gone }))
 }
 
 fn settings_add(c: &Call) -> Res {

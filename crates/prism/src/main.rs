@@ -5,6 +5,7 @@ mod chatinput;
 mod commands;
 mod filesrpc;
 mod flowcmds;
+mod hosting;
 mod plancmd;
 mod planrpc;
 mod projrpc;
@@ -28,6 +29,45 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// Hosting the web app or remote control as Settings > Remote access says (`[remote]` in the
+/// user settings file).
+#[derive(Subcommand)]
+enum HostAction {
+    /// Host it here in the foreground (another Prism already hosting it: say so and exit)
+    Start {
+        /// The folder whose projects the web app lists (default: your home folder)
+        #[arg(long)]
+        root: Option<String>,
+        /// Started by a window: end when standard input closes
+        #[arg(long, hide = true)]
+        owner: bool,
+    },
+    /// Stop it wherever it runs, and keep it stopped until Start (the hourly check leaves it)
+    Stop,
+    /// Stop it wherever it runs, then host it here in the foreground (picks up a new Prism)
+    Restart {
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, hide = true)]
+        owner: bool,
+    },
+    /// Say whether it runs, where, its address and the pairing code
+    Status,
+}
+
+fn host(svc: prism_core::access::Service, action: HostAction) -> Result<()> {
+    let root = |r: Option<String>| r.map(std::path::PathBuf::from);
+    match action {
+        HostAction::Start { root: r, owner } => hosting::start_foreground(svc, root(r), owner),
+        HostAction::Stop => hosting::stop_cli(svc),
+        HostAction::Restart { root: r, owner } => hosting::restart_cli(svc, root(r), owner),
+        HostAction::Status => {
+            hosting::print_status(svc);
+            Ok(())
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -164,7 +204,11 @@ enum Command {
     /// Speak JSON-RPC on stdin and stdout: the one entry point `remote` uses over ssh
     Rpc,
     /// Serve `prism rpc` over TLS 1.3 for clients that cannot use ssh (private networks only; see docs/REMOTE.md)
+    #[command(args_conflicts_with_subcommands = true)]
     Serve {
+        /// Host it as Settings > Remote access says (`start`, `stop`, `restart`, `status`)
+        #[command(subcommand)]
+        action: Option<HostAction>,
         /// ADDRESS:PORT to listen on (a tailnet address such as 100.x.y.z:7443)
         #[arg(long, default_value = prism_core::tls::DEFAULT_LISTEN)]
         listen: String,
@@ -181,12 +225,15 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         revoke: Option<String>,
     },
-    /// Serve the phone and browser app on ADDRESS:PORT (no login: listen on a private address only)
+    /// Serve the phone and browser app: `start|stop|restart|status` as Settings > Remote access says, or --listen ADDRESS:PORT
     #[cfg(feature = "web")]
+    #[command(args_conflicts_with_subcommands = true)]
     Web {
-        /// ADDRESS:PORT to listen on, such as your tailnet address 100.x.y.z:6080
+        #[command(subcommand)]
+        action: Option<HostAction>,
+        /// ADDRESS:PORT to listen on, such as your tailnet address 100.x.y.z:6080 (no pairing: a private address only)
         #[arg(long)]
-        listen: String,
+        listen: Option<String>,
         /// The folder whose projects are listed (default: the current folder)
         #[arg(long)]
         root: Option<String>,
@@ -637,6 +684,10 @@ fn main() -> Result<()> {
         Some(Command::Detach { args }) => sessions::detach_run(&args),
         Some(Command::Rpc) => rpc::serve(),
         Some(Command::Serve {
+            action: Some(a), ..
+        }) => host(prism_core::access::Service::Control, a),
+        Some(Command::Serve {
+            action: None,
             listen,
             allow_public,
             pair,
@@ -653,7 +704,21 @@ fn main() -> Result<()> {
             }),
         },
         #[cfg(feature = "web")]
-        Some(Command::Web { listen, root, any }) => web::serve(&web::Options { listen, root, any }),
+        Some(Command::Web {
+            action: Some(a), ..
+        }) => host(prism_core::access::Service::Web, a),
+        #[cfg(feature = "web")]
+        Some(Command::Web {
+            action: None,
+            listen,
+            root,
+            any,
+        }) => match listen {
+            Some(listen) => web::serve(&web::Options { listen, root, any }),
+            None => anyhow::bail!(
+                "give --listen ADDRESS:PORT, or start, stop, restart or status (see prism web --help)"
+            ),
+        },
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
             RemoteCommand::Install { host, yes } => remote::install(&host, yes),

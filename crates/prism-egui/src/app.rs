@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub registry: prism_core::registry::Registry,
     /// How other computers are reached and how a lost connection is retried.
     pub remote: prism_core::remote::Remote,
+    /// Host the web app and remote control when they are switched on (tests leave it off).
+    pub host_remote: bool,
 }
 
 impl AppConfig {
@@ -62,6 +64,7 @@ impl AppConfig {
             toast_time: Duration::from_secs(3),
             registry: prism_core::registry::Registry::user(),
             remote: prism_core::remote::Remote::default(),
+            host_remote: true,
         }
     }
 }
@@ -257,6 +260,8 @@ pub struct App {
     pub(crate) link_down: bool,
     /// The keyboard is moving the focus (Tab), so the focused control shows a ring.
     pub(crate) keyboard_nav: bool,
+    /// Settings > Remote access: the helpers this window hosts with and what the page shows.
+    pub(crate) hosting: crate::views::remote::RemoteState,
 }
 
 impl App {
@@ -321,10 +326,14 @@ impl App {
             connect: None,
             link_down: false,
             keyboard_nav: false,
+            hosting: Default::default(),
             settings,
             cfg,
         };
         app.check_auth();
+        if app.cfg.host_remote {
+            app.start_remote_ticker();
+        }
         if let Some(root) = app.cfg.workspace.clone() {
             app.open_workspace(&root);
         }
