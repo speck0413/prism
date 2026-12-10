@@ -120,6 +120,17 @@ function outside() {
     await view.waitFor({ state: 'detached' });
     check(await page.getByRole('button', { name: 'File report.html' }).isVisible(), 'X closes it, back where it was');
     await shot(page, 'viewer-closed');
+    // The tree is read again: a file made after it was shown appears with Refresh, and when the tab is opened again.
+    fs.writeFileSync(path.join(demo, 'docs', 'later.html'), '<h1>later</h1>');
+    await page.locator('.app-fbar').getByRole('button', { name: 'Refresh' }).click();
+    await page.getByRole('button', { name: 'File later.html' }).waitFor({ timeout: 5000 });
+    check(true, 'Refresh shows a file made after the tree was read');
+    fs.writeFileSync(path.join(demo, 'docs', 'later2.html'), '<h1>later</h1>');
+    await tab('Chat'); await tab('Files');
+    await page.getByRole('button', { name: 'File later2.html' }).waitFor({ timeout: 5000 });
+    check(true, 'opening Files again reads it afresh, the docs folder still open');
+    const fbar = await page.locator('.app-fbar').boundingBox();
+    check(fbar.height <= 64 && fbar.width <= page.viewportSize().width, `the search, Show ignored and Refresh fit one row (${Math.round(fbar.height)}px)`);
     // Source shows the text, as before.
     await page.getByRole('button', { name: 'File report.html' }).click();
     await view.waitFor();

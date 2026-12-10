@@ -145,6 +145,9 @@ fn assistant(v: &Value) -> Vec<Event> {
     if msg["usage"].is_object() {
         events.push(Event::Usage(usage(&msg["usage"])));
     }
+    if let Some(id) = v["uuid"].as_str().filter(|u| !u.is_empty()) {
+        events.push(Event::MessageId { id: id.to_string() });
+    }
     events
 }
 

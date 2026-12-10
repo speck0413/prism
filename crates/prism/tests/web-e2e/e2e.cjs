@@ -77,6 +77,29 @@ let page;
     const tb = await page.locator('.ui-bottombar').boundingBox();
     check(tb.height <= 50 && Math.abs(tb.y + tb.height - page.viewportSize().height) < 1, `a tight tab bar on the bottom edge (${JSON.stringify(tb)})`);
     await shot(page, 'dashboard');
+    // At 390x844 (an iPhone's Home Screen app size): the tab bar sits on the bottom edge (no band
+    // under it), the shell is pinned to the window rather than sized by 100dvh, and the header is tight.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    const edge = await page.evaluate(() => {
+      const probe = document.createElement('div'); probe.style.cssText = 'position:fixed;bottom:0;height:env(safe-area-inset-bottom,0px);top:env(safe-area-inset-top,0px)';
+      document.body.append(probe); const st = getComputedStyle(probe); const safe = { bottom: parseFloat(st.height) || 0, top: parseFloat(st.top) || 0 }; probe.remove();
+      const app = getComputedStyle(document.querySelector('.ui-app'));
+      return { bar: document.querySelector('.ui-bottombar').getBoundingClientRect().bottom, head: document.querySelector('.ui-appbar').getBoundingClientRect().height, vh: innerHeight, safe, pos: app.position, inset: [app.top, app.bottom] };
+    });
+    check(edge.vh - edge.bar <= edge.safe.bottom + 4, `the tab bar's bottom edge is on the window's bottom (${JSON.stringify(edge)})`);
+    check(edge.pos === 'fixed' && edge.inset.join() === '0px,0px', 'the shell is pinned to the window, not sized by 100dvh');
+    check(edge.head <= 56 + edge.safe.top, `the header is at most 56 px plus the safe area (${edge.head})`);
+    const stripe = await page.locator('.app-card[data-state=idle]').first().evaluate((el) => getComputedStyle(el, '::before').display);
+    check(stripe === 'none', 'an idle card has no status stripe to clip against its corner');
+    const pill = await page.locator('.app-card-activity').first().evaluate((el) => getComputedStyle(el).borderLeftWidth);
+    check(pill === '0px', `"Nothing running" is plain text, no clipped border at its left (${pill})`);
+    await shot(page, 'home-390-light');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.waitForTimeout(200);
+    await shot(page, 'home-390-dark');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.setViewportSize(devices['iPhone 13'].viewport);
     // The menu: by a swipe in from the left edge, and by the button; Home, projects, Settings.
     const menu = page.locator('#nav');
     await page.evaluate(() => {
@@ -108,7 +131,7 @@ let page;
       return { top: r('.ui-appbar').bottom, main: r('.ui-body').top, mainEnd: r('.ui-body').bottom, bottom: r('.ui-bottombar').top, a1: alpha('.ui-appbar'), a2: alpha('.ui-bottombar') };
     });
     check(bars.main >= bars.top - 1 && bars.mainEnd <= bars.bottom + 1 && bars.a1 === 1 && bars.a2 === 1, `solid bars, content between them (${JSON.stringify(bars)})`);
-    check(await page.locator('meta[name=apple-mobile-web-app-status-bar-style]').getAttribute('content') === 'black-translucent', 'the app bar colours the status bar area');
+    check(await page.locator('meta[name=apple-mobile-web-app-status-bar-style]').getAttribute('content') === 'default', 'the status bar style is default: iOS gives it its own area, no scroll-edge blur');
     // The status bar tint is the page's own background (iOS 26 takes it from there; older ones from theme-color).
     const themeMatches = () => page.evaluate(() => {
       const hex = (c) => '#' + c.match(/\d+/g).slice(0, 3).map((x) => Number(x).toString(16).padStart(2, '0')).join('').toUpperCase();
@@ -355,6 +378,30 @@ let page;
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
+    // The actions of a message: a right-click opens one menu; Edit an earlier message and
+    // delete the later ones, so only the edited path stays.
+    for (const w of ['alpha', 'beta']) {
+      await box.fill(w); await box.press('Enter');
+      await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
+      await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    }
+    const mine = log.locator('.app-msg.user:not(.command)');
+    await mine.nth(1).click({ button: 'right' });
+    const acts = page.getByRole('menu', { name: 'Message actions' });
+    await acts.waitFor();
+    const items = await acts.getByRole('menuitem').evaluateAll((els) => els.map((e) => e.querySelector('.app-choice-main > span').textContent));
+    check(items.join('|') === 'Copy|Select text|Edit|Resend|Branch from here|Summarize and fork|Summarize and clear|Hand off', 'your message offers its actions: ' + items.join(', '));
+    await shot(page, 'message-actions');
+    await acts.getByRole('menuitem', { name: /^Edit/ }).click();
+    check((await box.inputValue()) === 'alpha', 'Edit puts the words in the box');
+    await box.fill('gamma'); await box.press('Enter');
+    const later = log.locator('.app-ask').last();
+    await later.getByRole('button', { name: 'Delete the later ones' }).click();
+    // The fake has no message ids, so the session starts fresh, told where the earlier messages are.
+    await log.locator('.app-msg.assistant', { hasText: /read it if you need it\.\s*gamma/ }).waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    const left = await mine.evaluateAll((els) => els.map((e) => e.dataset.text));
+    check(left.join('|') === 'second|gamma' && await log.getByText('echo beta').count() === 0, 'only the edited path stays: ' + left.join(', '));
     // The second chat goes on working while the person looks at the first one.
     await box.fill('slow');
     await box.press('Enter');

@@ -39,7 +39,11 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
   width: 100%; text-align: left; cursor: pointer; color: inherit; font: inherit; overflow: hidden;
   border-left-width: 1px;
 }
-.app-card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--ui-cur-status-solid); }
+.app-card::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ui-cur-status-solid); }
+/* The stripe is for a state that wants a look (running, needs you); an idle card has none, and
+   the stripe never follows the card's rounded corner (it read as a dark "(" sliver). */
+.app-card[data-state='idle']::before { display: none; }
+.app-card[data-state='idle'] { border-left-color: var(--ui-border-hairline); }
 .app-card[data-state='needs_you'] { background: var(--ui-status-needs-you-bg); border-color: var(--ui-status-needs-you-border); }
 .app-card-top { display: flex; align-items: center; gap: var(--ui-space-2); min-width: 0; }
 .app-card-name { flex: 1; min-width: 0; font: var(--ui-type-title); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -48,7 +52,7 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-where { font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-state { display: flex; align-items: center; gap: var(--ui-space-1); margin-top: var(--ui-space-1); color: var(--ui-cur-status-fg); font: var(--ui-type-label); }
 .app-state svg, .app-icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
-.app-activity { font: var(--ui-type-dense); overflow-wrap: anywhere; }
+.app-card-activity { font: var(--ui-type-dense); overflow-wrap: anywhere; }
 .app-context { display: grid; gap: 2px; margin-top: var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-context .ui-progress { height: 4px; }
 .app-foot { margin-top: var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
@@ -358,13 +362,14 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
     --app-bubble: #1E2733; --app-circle: #2C2C2C;
   }
 }
-/* Header: a round menu button, the title over a small subtitle, a round "..." button. */
-.ui-appbar { border-bottom: 0; gap: var(--ui-space-2); }
-.app-menu, .app-round { width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0 !important; border-radius: 50%; background: var(--app-circle); justify-content: center; }
+/* Header: a round menu button, the title over a small subtitle, a round "..." button. Tight on a
+   phone: 44 px tall, the round buttons 44 px targets drawn as 36 px circles. */
+.ui-appbar { border-bottom: 0; gap: var(--ui-space-2); min-height: calc(44px + var(--ui-safe-top)); padding-left: var(--ui-space-2); padding-right: var(--ui-space-2); }
+.app-menu, .app-round { width: 44px; min-width: 44px; height: 44px; min-height: 44px; padding: 0 !important; border-radius: 50%; background: var(--app-circle); border: 0; box-shadow: inset 0 0 0 4px var(--ui-surface-paper); justify-content: center; }
 .app-round svg { width: 22px; height: 22px; }
-.app-crumbs { display: grid !important; align-content: center; gap: 0; justify-items: start; min-height: 40px; }
-.app-crumb { font: var(--ui-type-title); font-weight: 600; max-width: 100%; }
-.app-crumb-sub { font: var(--ui-type-caption); color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.app-crumbs { display: grid !important; align-content: center; gap: 0; justify-items: start; min-height: 44px; padding-top: 0 !important; padding-bottom: 0 !important; }
+.app-crumb { font: var(--ui-type-title); font-weight: 600; line-height: 20px; max-width: 100%; }
+.app-crumb-sub { font: var(--ui-type-caption); line-height: 16px; color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .app-round[hidden] { display: none; }
 /* Bottom tabs: icons only, the current one in a rounded pill. */
 .ui-bottombar { border-top: 0; justify-content: center; gap: var(--ui-space-2); }
@@ -568,15 +573,14 @@ dialog.ui-sheet { border-radius: 24px; }
 .app-folder .grow { flex: 1; }
 .app-push-error { color: var(--ui-status-error-fg); }
 
-/* ---------------------------------------------------------------- the top band of a Home Screen app
-   iOS 26 and later draw a system blur a little below the status bar of a Home Screen web app,
-   above the page, where no CSS reaches (WebKit bug 301994); it softens whatever sits in that band.
-   In the standalone app the bar's own content starts below the band; the bar stays one solid
-   surface (no translucency, no filter) and only the views below it scroll. */
-@media (display-mode: standalone) {
-  .ui-appbar { padding-top: calc(var(--ui-safe-top) + 12px); min-height: calc(var(--ui-appbar-h) + var(--ui-safe-top) + 12px); }
-  .app-nav { padding-top: calc(var(--ui-safe-top) + 12px + var(--ui-space-2)); }
-}
+/* The shell is pinned to the window's four edges, not sized by 100dvh: in a Home Screen app on
+   iOS 26, 100vh/100dvh can come out short of the screen and left a blank band under the tab bar.
+   The tab bar's own padding is the bottom safe area, once (base.css). */
+.ui-app { position: fixed; inset: 0; height: auto; }
+/* The top of a Home Screen app: the status bar style is "default" (index.html), so iOS gives the
+   status bar its own opaque area and draws no scroll-edge blur over the page (iOS 26); the safe
+   area inset is then 0 there and the bar needs no extra room. */
+
 
 /* ---------------------------------------------------------------- the chat panel (right) */
 .app-side { left: auto; right: 0; border-right: 0; border-left: 1px solid var(--ui-border-hairline); border-radius: 24px 0 0 24px; overflow: hidden; }
@@ -716,3 +720,26 @@ dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
 body.app-viewing .ui-app { visibility: hidden; }
 @media (max-width: 599px) { .app-web-out { padding: 0 var(--ui-space-2); } }
 .app-chip-open { cursor: pointer; color: inherit; font: var(--ui-type-caption); text-align: left; }
+/* ---- message actions: on a touch screen a long press on a message opens the actions menu only,
+   never the phone's own callout or selection (as the Claude app does); "Select text" in the menu
+   gives one message the phone's selection back until a tap lands outside it. With a mouse,
+   words are picked by dragging as ever. The sheets' own words are never selectable. */
+.app-msg { -webkit-user-select: text; user-select: text; }
+.app-msg.user { touch-action: manipulation; }
+@media (hover: none) and (pointer: coarse) {
+  .app-msg { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+}
+.app-msg.selectable { -webkit-touch-callout: default; -webkit-user-select: text; user-select: text; outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+.app-sheet .ui-dialog-head, .app-sheet .ui-menu, .ui-btn, .ui-menu-item { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+/* The box that ticks with a choice of a question ("Also undo their file changes"). */
+.app-ask-option { display: flex; align-items: center; gap: var(--ui-space-2); font: var(--ui-type-dense); min-height: 28px; }
+.app-ask-option input { width: 18px; height: 18px; margin: 0; accent-color: var(--ui-accent); }
+@media (pointer: coarse) { .app-ask-option { min-height: 44px; } }
+/* Editing one of your messages: a bar above the box says which, with Cancel. */
+.app-editbar { display: flex; align-items: center; gap: var(--ui-space-2); padding: 0 var(--ui-space-1) var(--ui-space-1); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-editbar[hidden] { display: none; }
+.app-editbar .app-icon-wrap svg { width: 14px; height: 14px; }
+/* The handoff note: a box to change it before it is used. */
+.app-handoff .app-notebox { width: 100%; min-height: 160px; resize: vertical; font: var(--ui-type-body); overscroll-behavior: none; }
+.app-handoff .app-model-tag { margin-left: var(--ui-space-2); }
+.app-handoff.done .app-notebox { color: var(--ui-text-secondary); }

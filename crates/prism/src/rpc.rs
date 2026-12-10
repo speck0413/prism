@@ -909,10 +909,20 @@ fn session_control(c: &Call) -> Res {
             let word = |w: &str| {
                 !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
             };
-            if !word(ask) || !matches!(key, "switch" | "keep" | "restore") {
+            // The keys of the holder's cards: Auto's switch, gate files, an Edit's later
+            // messages (with `-undo` when the box was ticked), the replay and the handoff.
+            const KEYS: [&str; 13] = [
+                "switch", "keep", "restore", "delete", "replay", "cancel", "go", "stop", "compact",
+                "here", "new", "later", "use",
+            ];
+            let base = key.strip_suffix("-undo").unwrap_or(key);
+            if !word(ask) || !KEYS.contains(&base) {
                 return Err(err(
                     ErrorKind::BadParams,
-                    "`ask` is the question's id and `key` is switch, keep or restore",
+                    format!(
+                        "`ask` is the question's id and `key` one of {}",
+                        KEYS.join(", ")
+                    ),
                 ));
             }
             if paths.read_state().is_some_and(|s| s.status.is_over()) {
@@ -923,6 +933,22 @@ fn session_control(c: &Call) -> Res {
             }
             paths
                 .command(&format!("choose {ask} {key}"))
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        // The person's answer to a handoff note: `key` use (with `note` as they left it) or
+        // cancel, for the note `ask`.
+        "handoff" => {
+            let ask = c.str("ask")?;
+            let key = c.str("key")?;
+            if !matches!(key, "use" | "cancel") {
+                return Err(err(ErrorKind::BadParams, "`key` is use or cancel"));
+            }
+            live(&paths, c)?;
+            let note = c.opt_str("note")?.unwrap_or("");
+            let line = json!({ "id": ask, "key": key, "note": note });
+            paths
+                .command(&format!("handoff {line}"))
                 .map_err(internal)?;
             Ok(json!({ "ok": true }))
         }

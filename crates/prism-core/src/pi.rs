@@ -154,6 +154,15 @@ impl PiCli {
         let path = dir.join("models.json");
         std::fs::write(&path, serde_json::to_string_pretty(&file)?)
             .with_context(|| format!("writing {}", path.display()))?;
+        // pi compacts when the context passes its window less `reserveTokens`: a reserve of 30%
+        // makes that the 70% point a chat on Claude has too.
+        if e.context_window > 0 {
+            let reserve = e.context_window * (100 - crate::compaction::CHAT_COMPACT_PERCENT) / 100;
+            let settings = json!({"compaction": {"enabled": true, "reserveTokens": reserve}});
+            let path = dir.join("settings.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&settings)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
         Ok(dir)
     }
 
@@ -554,6 +563,8 @@ mod tests {
             enabled_mcp: vec![],
             agents: vec![],
             resume: None,
+            resume_at: None,
+            fork_session: false,
             session_id: None,
             meta: Default::default(),
             ext: crate::ext::Extensions::none(),

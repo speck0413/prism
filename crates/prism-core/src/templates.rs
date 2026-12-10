@@ -87,6 +87,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "topic-bring",
         include_str!("defaults/prompts/topic-bring.md"),
     ),
+    (
+        "handoff-note",
+        include_str!("defaults/prompts/handoff-note.md"),
+    ),
+    (
+        "handoff-start",
+        include_str!("defaults/prompts/handoff-start.md"),
+    ),
     ("commands", include_str!("defaults/prompts/commands.md")),
     (
         "plan-card-why",

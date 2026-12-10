@@ -84,7 +84,8 @@ case "$*" in
       reply="echo $text"
     fi
     cr=$(cat "$D/tokens" 2>/dev/null || echo 1000)
-    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":'$cr',"cache_creation_input_tokens":0,"output_tokens":5}}}'
+    k=$(( $(cat "$D/msgs" 2>/dev/null || echo 0) + 1 )); echo $k > "$D/msgs"
+    echo '{"type":"assistant","uuid":"m-'$k'","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{"input_tokens":1000,"cache_read_input_tokens":'$cr',"cache_creation_input_tokens":0,"output_tokens":5}}}'
     echo "result" >> "$D/order.log"
     echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
   done
@@ -404,6 +405,101 @@ fn slash_commands_remember_model_reload_and_unknown() {
     t.wait_frame("✗ ");
 }
 
+// ---------------------------------------------------------------- message actions
+
+/// The user messages of the chat's newest topic file.
+fn topic_users(t: &T) -> Vec<String> {
+    let chats = t.ws.root.join(".prism/chats");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&chats)
+        .unwrap()
+        .flatten()
+        .flat_map(|c| {
+            std::fs::read_dir(c.path().join("topics"))
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .map(|f| f.path())
+        .collect();
+    files.sort_by_key(|f| std::fs::metadata(f).unwrap().modified().unwrap());
+    let text = std::fs::read_to_string(files.last().unwrap()).unwrap();
+    text.split("## user\n")
+        .skip(1)
+        .map(|b| b.split("\n## ").next().unwrap_or("").trim().to_string())
+        .collect()
+}
+
+#[test]
+fn a_message_menu_edits_with_delete_or_replay_and_branches() {
+    let mut t = T::new();
+    for w in ["one", "two", "three"] {
+        t.type_text(w);
+        t.key(KeyCode::Enter);
+        t.wait(w, |a| !a.chat.busy());
+    }
+    // Alt+Up walks the messages back to the first; Enter opens its actions.
+    for _ in 0..6 {
+        t.key_mod(KeyCode::Up, KeyModifiers::ALT);
+    }
+    t.assert_frame("› You");
+    t.key(KeyCode::Enter);
+    t.wait_frame("c Copy · e Edit · r Resend · b Branch from here");
+    t.type_text("e");
+    t.wait_frame("Editing message 1.");
+    for _ in 0..3 {
+        t.key(KeyCode::Backspace);
+    }
+    t.type_text("uno");
+    t.key(KeyCode::Enter);
+    t.wait_frame("You sent 2 more messages after this one.");
+    t.shot("chat-rewind-card");
+    t.type_text("d");
+    t.wait("the edited message", |a| !a.chat.busy());
+    t.wait_frame("echo");
+    let users = topic_users(&t);
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert!(users[0].ends_with("uno"), "{users:?}");
+    t.assert_not_frame("three");
+    // Two more, then Resend the first with Replay: they come back in order.
+    for w in ["dos", "tres"] {
+        t.type_text(w);
+        t.key(KeyCode::Enter);
+        t.wait(w, |a| !a.chat.busy());
+    }
+    t.type_text("/msg:resend 1");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Replay them");
+    t.type_text("r");
+    t.wait("the replay", |a| {
+        !a.chat.busy() && a.chat.acts.replay.is_empty()
+    });
+    t.wait("the replay", |a| !a.chat.busy());
+    let users = topic_users(&t);
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(
+        users[1].ends_with("dos") && users[2].ends_with("tres"),
+        "{users:?}"
+    );
+    // The resent message forks nothing (it was the first); a Branch from message 2 makes a chat.
+    t.type_text("/msg:branch 2");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Branched into a new chat");
+    let chats = std::fs::read_dir(t.ws.root.join(".prism/chats"))
+        .unwrap()
+        .count();
+    assert_eq!(chats, 2);
+    let users = topic_users(&t);
+    assert_eq!(users.len(), 2, "the branch: {users:?}");
+    // The handoff note is written, shown in the composer, and used with Enter.
+    t.type_text("/chat:summarize-clear");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Handoff note for a fresh start in this chat");
+    t.shot("chat-handoff-note");
+    t.type_text(" plus mango");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Handed off: a fresh conversation starts here from this note.");
+}
+
 // ---------------------------------------------------------------- modes
 
 #[test]
@@ -456,8 +552,9 @@ fn code_mode_turns_fold_into_a_row_and_undo_puts_the_files_back() {
     // Thinking shows, and folds into the turn's row when it is done.
     t.type_text("think");
     t.key(KeyCode::Enter);
-    let frame = t.wait_frame("thought it over");
-    assert!(frame.contains("▸ ✓ Thought"), "{frame}");
+    // The row gets its tick when the turn is done, which can be a frame after the answer.
+    let frame = t.wait_frame("▸ ✓ Thought");
+    assert!(frame.contains("thought it over"), "{frame}");
     assert!(!frame.contains("Weighing the two options."), "{frame}");
     t.type_text("/ask");
     t.key(KeyCode::Enter);
@@ -1250,7 +1347,7 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     send(&mut t, "/back");
     t.wait_frame("/back is now called /topic:back.");
     send(&mut t, "/help");
-    t.wait_frame("/msg:list  Number this topic's messages");
+    t.wait_frame("/chat:summarize-clear  Start fresh in this chat");
 }
 
 #[test]

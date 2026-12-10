@@ -75,6 +75,15 @@ impl Session {
         let process = self.cli.process(&spec, self.cli.argv(&spec, true))?;
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
         self.proc = Some((proc, killed));
+        // A fork (or a resume at an earlier message) happens once: a restart after it resumes
+        // the new session as it is.
+        if self.req.spec.fork_session || self.req.spec.resume_at.is_some() {
+            self.req.spec.fork_session = false;
+            self.req.spec.resume_at = None;
+            if let (Some(new), Ok(mut id)) = (spec.session_id.clone(), self.session_id.lock()) {
+                *id = Some(new);
+            }
+        }
         Ok(())
     }
 

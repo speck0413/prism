@@ -192,14 +192,18 @@ impl App {
             c.close();
         }
         let mut items = Vec::new();
+        let mut n = 0;
         for b in t.blocks() {
             match b {
                 Block::Turn { user, answer, meta } => {
+                    let turn = Some(n);
+                    n += 1;
                     if !user.is_empty() {
                         items.push(Entry::User {
                             text: user,
                             queued: false,
                             at: String::new(),
+                            turn,
                         });
                     }
                     // What the turn did, as its one row (with /undo while it can be undone).
@@ -216,6 +220,7 @@ impl App {
                         items.push(Entry::Assistant {
                             text: answer,
                             at: String::new(),
+                            turn,
                         });
                     }
                 }

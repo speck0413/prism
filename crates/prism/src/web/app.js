@@ -49,6 +49,7 @@ const ICONS = {
   more: '<path d="M6 12h.01M12 12h.01M18 12h.01"/>',
   clip: '<path d="M8 12l6-6a3 3 0 014 4l-8 8a5 5 0 01-7-7l7-7"/>',
   think: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>',
   undo: '<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/>',
 };
 const icon = (name, cls = 'app-icon') =>
@@ -336,6 +337,7 @@ function chatActions() {
   sheet('chat-actions', chatTitle(), h('div', { class: 'ui-menu', role: 'menu' },
     row('New chat', newChat),
     row('Topics', topicSheet),
+    t ? row('Hand off', () => send('/chat:handoff', true)) : null,
     here && !here.unsaved ? row('Delete this chat', () => deleteChat(chat.path, here)) : null));
 }
 // Edge swipes: in from the left edge opens the menu, in from the right edge opens this chat's
@@ -459,7 +461,7 @@ function renderSide() {
   const empty = (text) => h('p', { class: 'app-sideempty' }, text);
   const kv = (k, v, extra) => h('div', { class: 'app-kv' }, h('span', { class: 'k' }, k), h('span', { class: 'v' }, v), extra || null);
   // Context: model and effort, what the window holds, the cost, the topic and its @ references.
-  const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
+  const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / windowNow())) : null;
   const t = chat.topics;
   const n = topicCount();
   const refs = [...((side.info && side.info.refs) || []).map((r) => ({ label: r.label, chat: r.chat })),
@@ -467,7 +469,7 @@ function renderSide() {
   const context = [
     kv('Model', models.choices ? chipText() : 'Loading…'),
     chat.lastModel ? kv('Last answer', modelName(chat.path, chat.lastModel)) : null,
-    kv('Context', pct !== null ? `${thousands(chat.tokens)} of ${thousands(app.window)} (${pct}%)` : 'Nothing used yet',
+    kv('Context', pct !== null ? `${thousands(chat.tokens)} of ${thousands(windowNow())} (${pct}%)` : 'Nothing used yet',
       pct !== null ? h('div', { class: 'app-meter', role: 'meter', 'aria-label': 'Context used', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }, h('span', { style: `width:${pct}%` })) : null),
     kv('Cost', `${usd(chat.cost)} this session`),
     kv('Topic', t && t.current ? (n > 1 ? `${t.current} (one of ${n})` : t.current) : 'Not named yet'),
@@ -565,7 +567,7 @@ function card(s) {
     reason ? h('span', { class: 'app-badge' }, icon(reason[1]), reason[0]) : null),
   h('div', { class: 'app-where' }, 'On this computer'),
   h('div', { class: 'app-state' }, icon(st.icon), word),
-  text ? h('div', { class: 'app-activity' }, text) : null,
+  text ? h('div', { class: 'app-card-activity' }, text) : null,
   s.context_pct !== null && s.context_pct !== undefined
     ? h('div', { class: 'app-context' }, `Context ${s.context_pct}%`,
       h('div', { class: 'ui-progress' }, h('span', { style: `width:${s.context_pct}%` })))
@@ -759,8 +761,10 @@ function markdown(text) {
 function answer(text, partial) {
   const el = h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
   if (!partial) {
+    el.dataset.text = text;
     el.append(h('div', { class: 'app-actions app-foot' }, h('button', { class: 'ui-btn ui-btn-quiet app-act', type: 'button', 'aria-label': 'Copy answer',
-      onclick: () => { copyText(text); toast('Copied'); } }, icon('copy'))));
+      onclick: () => { copyText(text); toast('Copied'); } }, icon('copy')),
+    h('button', { class: 'ui-btn ui-btn-quiet app-act', type: 'button', 'aria-label': 'More actions', onclick: () => msgMenu(el) }, icon('more'))));
   }
   return el;
 }
@@ -793,6 +797,161 @@ async function choose(ask, key) {
   }
 }
 
+// ---- the actions of a message: a long press (touch) or a right-click (mouse) on any message,
+// or its "…" button, opens one menu. Your messages: Copy, Edit, Resend, Branch from here and the
+// chat's Summarize and fork, Summarize and clear, Hand off; answers: Copy, Branch from here and
+// those three. Each is also a slash command (/msg:edit, /msg:resend, /msg:branch, /chat:...).
+function msgOf(el) {
+  const m = el && el.closest && el.closest('#transcript .app-msg');
+  return m && !m.classList.contains('partial') && !m.classList.contains('command') ? m : null;
+}
+// Where a message sits in its topic when no Turn event said so (a record from before they were
+// sent): counted from the nearest placed message before it, or from the start. Only with one topic.
+function placeOf(el) {
+  if (el.dataset.turn !== undefined) return { n: Number(el.dataset.turn), topic: el.dataset.topic };
+  if (topicCount() > 1) return null;
+  const mineList = [...document.querySelectorAll('#transcript .app-msg.user:not(.command)')];
+  const user = el.classList.contains('user') ? el : [...mineList].reverse().find((x) => x.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  if (!user) return null;
+  const at = mineList.indexOf(user);
+  if (at < 0) return null;
+  let base = -1, from = -1, topic = null;
+  for (let i = at; i >= 0; i--) if (mineList[i].dataset.turn !== undefined) { base = Number(mineList[i].dataset.turn); from = i; topic = mineList[i].dataset.topic || null; break; }
+  return { n: base + (at - from), topic };
+}
+function msgMenu(el) {
+  if (msgMenuOpen()) return;
+  const mine = el.classList.contains('user');
+  const text = el.dataset.text || el.innerText;
+  const place = placeOf(el);
+  const known = !!place;
+  if (place && el.dataset.turn === undefined) { el.dataset.turn = place.n; if (place.topic) el.dataset.topic = place.topic; }
+  const here = known && chat.topics && chat.topics.choices
+    && ((chat.topics.choices.find((c) => c.label === chat.topics.current && c.key !== 'auto') || {}).key !== undefined || topicCount() <= 1);
+  const n = known ? place.n + 1 : 0;
+  const busy = () => { if (chat.busy) { toast('Wait until the answer is finished.'); return true; } return false; };
+  const run = (cmd, follow) => () => { if (busy()) return; if (follow) chat.follow = true; send(cmd, true); };
+  const row = (label, about, f, off) => h('button', {
+    class: 'ui-menu-item app-choice', type: 'button', role: 'menuitem', disabled: off ? true : null,
+    onclick: () => { $('#msg-actions').close(); f(); },
+  }, h('span', { class: 'app-choice-main' }, h('span', {}, label), about ? h('span', { class: 'app-choice-cap' }, about) : null));
+  const turnOff = !known || !here;
+  const why = !known ? 'Open this chat again to use this: its topics make the place of this message unclear' : null;
+  const rows = [
+    row('Copy', null, () => copyText(text)),
+    row('Select text', 'Pick words of it to copy', () => selectMode(el)),
+    mine ? row('Edit', why || 'Change it and run it again from there', () => { if (!busy()) startEdit(el); }, turnOff) : null,
+    mine ? row('Resend', why || 'Run it again as it is', run(`/msg:resend ${n}`), turnOff) : null,
+    row('Branch from here', why || 'A new chat with the conversation up to here; this one stays', run(`/msg:branch ${n}`, true), turnOff),
+    row('Summarize and fork', 'A new chat that starts from a note of this one', run('/chat:summarize-fork', true), !chat.topics),
+    row('Summarize and clear', 'Start fresh here from a note of this chat', run('/chat:summarize-clear'), !chat.topics),
+    row('Hand off', 'Compact, or hand off to a fresh start', run('/chat:handoff'), !chat.topics),
+  ];
+  sheet('msg-actions', mine ? 'Your message' : 'Answer', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Message actions' }, rows));
+}
+const msgMenuOpen = () => { const d = $('#msg-actions'); return !!(d && d.open); };
+// Select text: this one message takes the phone's own selection (and its Copy menu) until a tap
+// lands outside it; its words start selected.
+function selectMode(el) {
+  for (const x of document.querySelectorAll('.app-msg.selectable')) x.classList.remove('selectable');
+  el.classList.add('selectable');
+  const sel = window.getSelection && window.getSelection();
+  if (sel) { const r = document.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }
+  const out = (e) => {
+    if (el.contains(e.target)) return;
+    el.classList.remove('selectable');
+    removeEventListener('pointerdown', out, true);
+  };
+  setTimeout(() => addEventListener('pointerdown', out, true), 0);
+}
+// Long press: half a second without moving (10 px) opens the menu, once per touch; the phone's
+// own callout and selection stay out of it (app.css), except in a message put in Select text.
+const press = { timer: 0, x: 0, y: 0, fired: false, at: 0 };
+function selectionIn(el) {
+  const sel = window.getSelection && window.getSelection();
+  return !!sel && !sel.isCollapsed && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer);
+}
+function pressStart(e) {
+  const el = msgOf(e.target);
+  clearTimeout(press.timer); press.timer = 0;
+  if (!el || e.touches.length !== 1 || e.target.closest('button, a, summary, textarea, input')) return;
+  if (el.classList.contains('selectable') || selectionIn(el) || msgMenuOpen()) return;
+  press.x = e.touches[0].clientX; press.y = e.touches[0].clientY; press.fired = false;
+  press.timer = setTimeout(() => {
+    press.timer = 0;
+    if (selectionIn(el) || msgMenuOpen()) return;
+    press.fired = true; press.at = Date.now();
+    const sel = window.getSelection && window.getSelection();
+    if (sel) sel.removeAllRanges();
+    msgMenu(el);
+  }, 500);
+}
+function pressMove(e) {
+  const t = e.touches[0];
+  if (e.touches.length !== 1 || (t && Math.hypot(t.clientX - press.x, t.clientY - press.y) > 10)) { clearTimeout(press.timer); press.timer = 0; }
+  else if (press.fired && e.cancelable) e.preventDefault();
+}
+function pressEnd(e) {
+  clearTimeout(press.timer); press.timer = 0;
+  if (press.fired) { press.fired = false; if (e.cancelable) e.preventDefault(); }
+}
+function rightClick(e) {
+  const el = msgOf(e.target);
+  if (!el) return;
+  // A right-click on selected text keeps the browser's own menu (Copy).
+  if (el.classList.contains('selectable') || selectionIn(el) || e.target.closest('a, textarea, input')) return;
+  e.preventDefault();
+  // A long press gives a contextmenu too (Android, some iPads): the touch already opened it, or will.
+  if (press.fired || press.timer || Date.now() - press.at < 1000 || msgMenuOpen()) return;
+  msgMenu(el);
+}
+// Edit: the message's words go in the box with a bar that says which one is edited.
+function startEdit(el) {
+  const box = $('#message');
+  if (!box) return;
+  chat.editing = { n: Number(el.dataset.turn), topic: el.dataset.topic };
+  box.value = el.dataset.text || el.innerText;
+  editBar();
+  box.focus();
+  box.dispatchEvent(new Event('input'));
+}
+function stopEdit() {
+  chat.editing = null;
+  editBar();
+}
+function editBar() {
+  const bar = $('#editbar');
+  if (!bar) return;
+  bar.hidden = !chat.editing;
+  if (chat.editing) {
+    bar.replaceChildren(icon('edit'), h('span', { class: 'grow' }, `Editing message ${chat.editing.n + 1}. Enter runs it again from there.`),
+      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { stopEdit(); const b = $('#message'); b.value = ''; b.dispatchEvent(new Event('input')); } }, 'Cancel'));
+  }
+}
+// A handoff note the chat's model wrote: change it if you like, then Use this or Cancel.
+function handoffCard(e) {
+  const where = e.action === 'new' ? 'a new chat' : 'a fresh start in this chat';
+  const ta = h('textarea', { class: 'ui-textarea app-notebox', 'aria-label': 'Handoff note', rows: '8' });
+  ta.value = e.note;
+  const answer = async (key) => {
+    for (const x of card.querySelectorAll('button, textarea')) x.disabled = true;
+    try {
+      if (key === 'use' && e.action === 'new') chat.follow = true;
+      await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'handoff', ask: e.id, key, note: ta.value });
+    } catch (err) {
+      for (const x of card.querySelectorAll('button, textarea')) x.disabled = false;
+      failed(err);
+    }
+  };
+  const card = h('div', { class: 'ui-card app-need app-ask app-handoff', 'data-status': 'needsYou', role: 'group', 'aria-label': 'Handoff note', 'data-note': e.id },
+    h('p', { class: 'app-ask-text' }, `Handoff note for ${where}`, e.model ? h('span', { class: 'app-model-tag' }, `by ${e.model}`) : null),
+    ta,
+    h('div', { class: 'app-actions' },
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', 'data-key': 'use', onclick: () => answer('use') }, 'Use this'),
+      h('button', { class: 'ui-btn', type: 'button', 'data-key': 'cancel', onclick: () => answer('cancel') }, 'Cancel')));
+  return card;
+}
+
 // ------------------------------------------------------------------ chat
 // The chat of the chosen project: a session on the computer that runs Prism, which keeps the
 // chat's topics and runs its slash commands. The running one is attached from the start, so the
@@ -811,6 +970,11 @@ const chat = {
   // The running turn's activity group, the answers it said so far, the last finished group, and
   // the Code turns' checkpoints (id -> { files, undone, group }).
   turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
+  // The message the answers that come now belong to ({ topic, n }), the message being edited,
+  // and whether this screen asked for the new chat that comes next (Branch, a handoff).
+  curTurn: null, editing: null, follow: false, quietDone: false,
+  // The whole context window of the chat's model, as the session says it after each answer.
+  window: null,
 };
 const models = { path: null, choices: null, byPath: new Map() };
 // A model id of a record as people read it ("Haiku 5.5"), from the picker of that project.
@@ -995,6 +1159,7 @@ function chatView() {
       if (slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); submit(); }
       if (e.key === 'j' && e.ctrlKey) { e.preventDefault(); box.setRangeText('\n', box.selectionStart, box.selectionEnd, 'end'); grow(); }
+      if (e.key === 'Escape' && chat.editing) { e.preventDefault(); stopEdit(); box.value = ''; grow(); updateSend(); }
     },
     oninput: () => { grow(); slashTyped(); updateSend(); },
     onpaste: (e) => {
@@ -1020,6 +1185,7 @@ function chatView() {
     h('form', { class: 'app-composer', onsubmit: (e) => { e.preventDefault(); if ($('#send').dataset.mode === 'stop') askStop(); else submit(); } },
       h('div', { class: 'app-slash ui-menu', id: 'slash', role: 'listbox', 'aria-label': 'Commands', hidden: true }),
       h('div', { class: 'app-box' },
+        h('div', { class: 'app-editbar', id: 'editbar', hidden: true }),
         h('div', { class: 'app-refrow', id: 'refs', hidden: true }),
         h('div', { class: 'app-attrow', id: 'attached', hidden: true }),
         box,
@@ -1035,7 +1201,13 @@ function chatView() {
           h('button', { class: 'app-sendbtn', type: 'submit', id: 'send', 'aria-label': 'Send (Enter)', disabled: true }, icon('send'))))),
     h('div', { class: 'app-hint' }, 'Enter sends. Shift+Enter or Ctrl+J adds a line. / lists the commands.'));
   chat.el = $('#transcript');
+  chat.el.addEventListener('touchstart', pressStart, { passive: true });
+  chat.el.addEventListener('touchmove', pressMove, { passive: false });
+  chat.el.addEventListener('touchend', pressEnd);
+  chat.el.addEventListener('touchcancel', pressEnd);
+  chat.el.addEventListener('contextmenu', rightClick);
   attachDraw();
+  editBar();
   hello();
   status();
   chip();
@@ -1101,22 +1273,34 @@ function note(text, error, details) {
   add(h('div', { class: 'app-note' + (error ? ' error' : ''), role: error ? 'alert' : null }, text,
     details ? h('details', {}, h('summary', {}, 'Details'), h('pre', {}, details)) : null));
 }
+// The whole context window of the model the chat runs on now (the one that answered last, else
+// the one picked): what the context bar measures against.
+function windowNow() {
+  if (chat.window) return chat.window;
+  const c = models.choices;
+  if (!c) return app.window;
+  const m = (chat.lastModel && c.models.find((x) => x.value !== 'auto' && (x.id === chat.lastModel || x.value === chat.lastModel)))
+    || choiceOf(pick().model) || choiceOf('auto');
+  return (m && m.window) || app.window;
+}
 function status() {
   const el = $('#chat-status');
   if (!el) return;
   crumbs();
-  const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
+  const win = windowNow();
+  const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / win)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
   else if (chat.starting) { word = 'Starting'; st = 'running'; }
   else if (chat.status === 'compacting') { word = 'Shortening the conversation'; st = 'running'; }
+  else if (chat.status === 'writing') { word = 'Writing the handoff note'; st = 'running'; }
   else if (chat.busy) { word = 'Working'; st = 'running'; }
   else if (chat.id) { word = 'Ready'; st = 'waiting'; }
   else { word = 'Not started'; st = 'waiting'; }
   el.replaceChildren(...[
     h('span', { class: 'ui-status', 'data-status': st }, st === 'running' ? h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }) : null, word),
     h('span', { class: 'grow' }),
-    pct !== null ? h('span', { class: 'ui-num' }, `Context ${pct}%`) : null,
+    pct !== null ? h('span', { class: 'ui-num app-ctx', 'data-window': String(win), title: `${thousands(chat.tokens)} of ${thousands(win)}` }, `Context ${pct}%`) : null,
     h('span', { class: 'ui-num' }, `${usd(chat.cost)} this session`)].filter(Boolean));
   updateSend();
 }
@@ -1132,6 +1316,7 @@ function resetChat(path, want) {
     want: want || 'new', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
+    curTurn: null, editing: null, follow: false, quietDone: false, window: null,
   });
   side.info = null;
   side.ask++;
@@ -1248,6 +1433,13 @@ function submit() {
   box.style.height = 'auto';
   updateSend();
   slashClose();
+  if (chat.editing && !text.startsWith('/')) {
+    const ed = chat.editing;
+    stopEdit();
+    if (chat.busy) { toast('Wait until the answer is finished.'); box.value = text; return; }
+    send(`/msg:edit ${ed.n + 1} ${text}`, true);
+    return;
+  }
   if (frontEnd(text)) return;
   if (/^\/model(:auto|\s+auto)\s*$/.test(text)) {
     const p = pick();
@@ -1314,7 +1506,7 @@ function send(text, quiet) {
   if (!command && !quiet) { chat.attach = []; attachDraw(); }
   if (!quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
-    add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid },
+    add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid, 'data-text': text },
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
       sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => (/\.html?$/i.test(a.path) ? sentFile(a.path) : attachChip(a, null)))) : null, text || null, queued));
   }
@@ -1797,7 +1989,7 @@ function onEvent(e) {
       const files = e.files || [];
       for (const f of files) { const r = relPath(f); if (r) chat.shared.add(r); }
       if (!mine) {
-        add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only') },
+        add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only'), 'data-text': e.text, 'data-cid': e.cid || null },
           files.length ? h('span', { class: 'app-sentfiles' }, files.map(sentFile)) : null, e.text));
       }
       chat.lastAnswer = null;
@@ -1809,10 +2001,14 @@ function onEvent(e) {
     }
     case 'ask': {
       // Needs you: the question with its choices as buttons, until it is answered.
+      // A box to tick goes with whichever choice is made (`-undo` on the key), not with Cancel.
+      const tick = e.option ? h('input', { type: 'checkbox', class: 'app-ask-tick', checked: e.option.on ? true : null }) : null;
       const card = h('div', { class: 'ui-card app-need app-ask', 'data-status': 'needsYou', role: 'group', 'aria-label': 'Needs you', 'data-ask': e.id },
         h('p', { class: 'app-ask-text' }, e.text),
+        tick ? h('label', { class: 'app-ask-option' }, tick, h('span', {}, e.option.label)) : null,
         h('div', { class: 'app-actions' }, (e.choices || []).map((c, i) => h('button', {
-          class: 'ui-btn' + (i === 0 ? ' ui-btn-primary' : ''), type: 'button', 'data-key': c.key, onclick: () => choose(e.id, c.key),
+          class: 'ui-btn' + (i === 0 ? ' ui-btn-primary' : ''), type: 'button', 'data-key': c.key,
+          onclick: () => choose(e.id, tick && tick.checked && c.key !== 'cancel' ? `${c.key}-${e.option.key}` : c.key),
         }, c.label))));
       chat.asks.set(e.id, { el: card });
       chat.busy = false;
@@ -1826,14 +2022,18 @@ function onEvent(e) {
         a.el.dataset.status = 'done';
         for (const b of a.el.querySelectorAll('button')) {
           b.disabled = true;
-          if (b.dataset.key === e.key) { b.setAttribute('aria-pressed', 'true'); b.prepend('✓ '); } else b.remove();
+          if (b.dataset.key === e.key || e.key.startsWith(`${b.dataset.key}-`)) { b.setAttribute('aria-pressed', 'true'); b.prepend('✓ '); } else b.remove();
         }
+        const t = $('.app-ask-tick', a.el);
+        if (t) t.disabled = true;
       }
-      chat.busy = true;
+      // A question about the model goes on to the answer; the others leave the chat as it is.
+      if (/^switch-/.test(e.id) || ['replay', 'delete'].includes(e.key.replace(/-undo$/, '')) || e.key === 'go') chat.busy = true;
       break;
     }
     case 'routed':
       chat.busy = true;
+      chat.quietDone = e.route === 'compact';
       break;
     case 'init':
       if (e.model) chat.lastModel = e.model;
@@ -1846,7 +2046,53 @@ function onEvent(e) {
     case 'text':
       dropPartial();
       chat.lastAnswer = add(answer(e.text));
+      if (chat.curTurn) { chat.lastAnswer.dataset.turn = chat.curTurn.n; chat.lastAnswer.dataset.topic = chat.curTurn.topic; }
       chat.turnTexts.push(chat.lastAnswer);
+      break;
+    case 'turn': {
+      // Which message of the topic this is: what the actions menu acts on.
+      const all = [...document.querySelectorAll('#transcript .app-msg.user')];
+      // By its id; a message shown again without one (an older record) is the last one not placed yet.
+      const el = (e.cid && all.find((x) => x.dataset.cid === e.cid)) || all.reverse().find((x) => x.dataset.turn === undefined && !x.classList.contains('command'));
+      if (el) { el.dataset.turn = e.n; el.dataset.topic = e.topic; }
+      chat.curTurn = { topic: e.topic, n: e.n };
+      break;
+    }
+    case 'rewound': {
+      // An Edit or a Resend runs again from message n: it and what came after it go.
+      const kids = [...chat.el.children];
+      const at = kids.findIndex((x) => x.dataset.turn !== undefined && (x.dataset.topic === undefined || x.dataset.topic === e.topic) && Number(x.dataset.turn) >= e.n);
+      if (at >= 0) for (const x of kids.slice(at)) x.remove();
+      chat.turn = null; chat.turnTexts = []; chat.lastGroup = null; chat.lastAnswer = null; chat.curTurn = null;
+      break;
+    }
+    case 'handoff':
+      add(handoffCard(e));
+      chat.busy = false;
+      break;
+    case 'handoff_done': {
+      const card = chat.el && chat.el.querySelector(`[data-note="${CSS.escape(e.id)}"]`);
+      if (card) {
+        card.dataset.status = 'done'; card.classList.add('done');
+        for (const x of card.querySelectorAll('button, textarea')) x.disabled = true;
+        const b = card.querySelector(`button[data-key="${e.key}"]`);
+        if (b) { b.setAttribute('aria-pressed', 'true'); b.prepend('✓ '); }
+      }
+      break;
+    }
+    case 'window':
+      chat.window = e.tokens || null;
+      status();
+      break;
+    case 'branched':
+      // A new chat came from this one: it shows in the menu, and opens here when asked for here.
+      navLoad();
+      if (chat.follow) {
+        chat.follow = false;
+        const c = { id: e.chat, title: e.name };
+        nav.chats.set(chat.path, [c, ...(nav.chats.get(chat.path) || []).filter((x) => x.id !== c.id)]);
+        setTimeout(() => switchChat(c), 0);
+      }
       break;
     case 'thinking_delta':
       onThinking(e.text, null);
@@ -1864,6 +2110,7 @@ function onEvent(e) {
     case 'undone': {
       const cp = chat.checkpoints.get(e.id);
       if (cp) { cp.undone = true; drawUndo(cp); }
+      filesChanged();
       break;
     }
     case 'activity':
@@ -1912,9 +2159,11 @@ function onEvent(e) {
       dropPartial();
       finishTools();
       finishTurn(!!e.is_error);
+      filesChanged();
       chat.cost += e.cost_usd || 0;
       // Which model answered, and what it cost: on the answer's own row, beside Copy.
-      if (chat.lastModel || e.cost_usd) {
+      if (chat.quietDone) chat.quietDone = false;
+      else if (chat.lastModel || e.cost_usd) {
         const tags = [
           chat.lastModel ? h('span', { class: 'app-model-tag' }, modelName(chat.path, chat.lastModel)) : null,
           e.cost_usd ? h('span', { class: 'app-cost ui-num' }, usd(e.cost_usd)) : null,
@@ -2941,7 +3190,23 @@ async function openFiles() {
   if (files.path !== app.project) resetFiles(app.project);
   renderFiles();
   if (!rpc.up) return;
-  if (files.seg === 'changes') loadChanges(); else if (!files.dirs.has('')) loadDir('');
+  if (files.seg === 'changes') loadChanges(); else refreshFiles();
+}
+// Read the tree again, with its open folders, keeping what is shown until the answer comes.
+// Folders that are shut are forgotten, so they are read afresh when opened.
+async function refreshFiles() {
+  if (!files.path || !rpc.up) return;
+  for (const d of [...files.dirs.keys()]) if (d && !files.open.has(d)) files.dirs.delete(d);
+  await Promise.all(['', ...files.open].map(loadDir));
+  if (files.query) searchFiles(files.query);
+}
+// After a turn (it may have changed files): the Files tab, when it is the one shown, is read again.
+function filesChanged() {
+  clearTimeout(files.again);
+  files.again = setTimeout(() => {
+    if (app.tab !== 'files' || files.path !== chat.path || files.view) return;
+    if (files.seg === 'changes') loadChanges(); else refreshFiles();
+  }, 300);
 }
 async function loadDir(dir) {
   const path = files.path;
@@ -3136,7 +3401,8 @@ function filesPane() {
       class: 'ui-input', id: 'file-search', type: 'search', placeholder: 'Search files by name', 'aria-label': 'Search files by name',
       value: files.query, oninput: (e) => searchFiles(e.target.value), enterkeyhint: 'search', autocapitalize: 'off', autocomplete: 'off',
     }),
-    h('label', { class: 'app-ftoggle' }, h('input', { type: 'checkbox', checked: files.ignored, onchange: (e) => showIgnored(e.target.checked) }), 'Show ignored'))];
+    h('label', { class: 'app-ftoggle' }, h('input', { type: 'checkbox', checked: files.ignored, onchange: (e) => showIgnored(e.target.checked) }), 'Show ignored'),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: refreshFiles }, 'Refresh'))];
   if (files.error) { kids.push(errorBox(files.error)); return kids; }
   if (files.hits) {
     if (!files.hits.hits.length) kids.push(h('div', { class: 'app-fempty' }, files.hits.failed ? "The search didn't work." : 'No file has that in its name.'));

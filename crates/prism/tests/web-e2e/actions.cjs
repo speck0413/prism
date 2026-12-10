@@ -1,0 +1,150 @@
+// The message actions at phone size (see run.sh): a long press opens the menu exactly once and
+// never the phone's own selection; Select text gives one message its selection back; messages of
+// an older record (no place sent, a topic file without session or message ids) still offer Edit,
+// Resend and Branch from here, and they work.
+const { chromium, devices } = require('playwright');
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+
+const BIN = process.env.PRISM_BIN;
+const ROOT = process.env.ACTS_ROOT;
+const SHOTS = process.env.ACTS_SHOTS;
+let server = null;
+
+function start() {
+  return new Promise((resolve, reject) => {
+    const p = spawn(BIN, ['web', '--listen', '127.0.0.1:0', '--root', ROOT], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, HOME: process.env.WEB_HOME } });
+    let out = '';
+    const timer = setTimeout(() => reject(new Error('prism web did not start: ' + out)), 15000);
+    p.stdout.on('data', (d) => {
+      out += d;
+      const m = out.match(/open http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (m) { clearTimeout(timer); server = p; resolve(Number(m[1])); }
+    });
+    p.on('exit', (c) => { clearTimeout(timer); if (!server) reject(new Error('prism web exited ' + c + ': ' + out)); });
+  });
+}
+let n = 0;
+async function shot(page, name) {
+  n += 1;
+  const file = path.join(SHOTS, `${String(n).padStart(2, '0')}-${name}.png`);
+  await page.screenshot({ path: file });
+  console.log('shot', file);
+}
+function check(cond, what) {
+  if (!cond) throw new Error('failed: ' + what);
+  console.log('ok', what);
+}
+
+(async () => {
+  const browser = await chromium.launch();
+  const port = await start();
+  try {
+    const ctx = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    const page = await ctx.newPage();
+    page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
+    await page.addInitScript(() => { window.copiedText = ''; });
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await page.getByRole('button', { name: /^Open project acts/ }).click();
+    const box = page.getByRole('textbox', { name: 'Message' });
+    const log = page.getByRole('log', { name: 'Conversation' });
+    const mine = log.locator('.app-msg.user:not(.command)');
+    const ready = () => page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    for (const w of ['one', 'two', 'three']) {
+      await box.fill(w); await box.press('Enter');
+      await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
+      await ready();
+    }
+    await box.blur();
+
+    // No selection and no callout on a message at a touch: the long press is ours.
+    const styles = await mine.first().evaluate((el) => ({ sel: getComputedStyle(el).userSelect || getComputedStyle(el).webkitUserSelect, callout: getComputedStyle(el).webkitTouchCallout }));
+    check(styles.sel === 'none', `a message is not selectable at a touch (${JSON.stringify(styles)})`);
+
+    // One long press opens exactly one menu, even with the contextmenu a long press also fires.
+    await page.evaluate(() => { window.menus = 0; const f = window.msgMenu; window.msgMenu = (el) => { window.menus += 1; return f(el); }; });
+    const touch = (loc, type, dx = 0) => loc.evaluate((el, [type, dx]) => {
+      const r = el.getBoundingClientRect();
+      const t = new Touch({ identifier: 3, target: el, clientX: r.x + 20 + dx, clientY: r.y + r.height / 2 });
+      const ev = new TouchEvent(type, { touches: type === 'touchend' ? [] : [t], changedTouches: [t], bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    }, [type, dx]);
+    const ctxmenu = (loc) => loc.evaluate((el) => { const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }); el.dispatchEvent(ev); return ev.defaultPrevented; });
+    await touch(mine.nth(0), 'touchstart');
+    await touch(mine.nth(0), 'touchmove', 4);
+    await page.waitForTimeout(650);
+    const held = await touch(mine.nth(0), 'touchmove', 5);
+    await ctxmenu(mine.nth(0));
+    const ended = await touch(mine.nth(0), 'touchend');
+    await page.waitForTimeout(300);
+    // A second press while the menu is open does nothing.
+    await touch(mine.nth(1), 'touchstart'); await page.waitForTimeout(650); await touch(mine.nth(1), 'touchend');
+    const counts = await page.evaluate(() => ({ menus: window.menus, open: document.querySelectorAll('dialog#msg-actions[open]').length }));
+    check(counts.menus === 1 && counts.open === 1, `a single long press opens exactly one menu (${JSON.stringify(counts)})`);
+    check(held && ended, 'after it opened, the touch is kept from the phone (move and end are prevented)');
+    const acts = page.getByRole('menu', { name: 'Message actions' });
+    const sheetSel = await page.locator('dialog#msg-actions').evaluate((d) => [d.querySelector('.ui-dialog-head'), d.querySelector('.ui-menu-item')].map((x) => getComputedStyle(x).userSelect));
+    check(sheetSel.every((v) => v === 'none'), `the sheet's own words are never selectable (${sheetSel})`);
+    await shot(page, 'long-press-menu');
+    await page.keyboard.press('Escape');
+    await acts.waitFor({ state: 'hidden' });
+    // A finger that moves (a scroll) opens nothing.
+    await touch(mine.nth(0), 'touchstart'); await touch(mine.nth(0), 'touchmove', 30); await page.waitForTimeout(650); await touch(mine.nth(0), 'touchend');
+    check(await page.evaluate(() => window.menus) === 1, 'a finger that moves more than 10 px opens nothing');
+
+    // Select text: that message takes the selection back until a tap lands outside it.
+    await mine.nth(1).click({ button: 'right' });
+    await acts.getByRole('menuitem', { name: /^Select text/ }).click();
+    const st = await mine.nth(1).evaluate((el) => ({ cls: el.classList.contains('selectable'), sel: getComputedStyle(el).userSelect, text: String(getSelection()).trim() }));
+    check(st.cls && st.sel === 'text' && st.text === 'two', `Select text makes that message selectable, its words selected (${JSON.stringify(st)})`);
+    await shot(page, 'select-text');
+    const prevented = await ctxmenu(mine.nth(1));
+    check(!prevented && !(await acts.isVisible()), 'while it is selectable the phone keeps its own menu');
+    await page.locator('#crumbs').click();
+    check(!(await mine.nth(1).evaluate((el) => el.classList.contains('selectable'))), 'a tap outside ends Select text');
+
+    // An older record: the topic file has no session or message ids, and the screen got no place
+    // for the messages (as a session log from before the actions were sent).
+    const topics = [];
+    const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else if (/\/topics\/[^/]+\.md$/.test(p)) topics.push(p); } };
+    walk(path.join(ROOT, 'acts', '.prism', 'chats'));
+    for (const f of topics) fs.writeFileSync(f, fs.readFileSync(f, 'utf8').split('\n').filter((l) => !l.startsWith('<!-- prism-turn ')).join('\n'));
+    check(topics.length >= 1 && topics.every((f) => !fs.readFileSync(f, 'utf8').includes('prism-turn')), `the topic file has no turn meta (${topics.length} file)`);
+    await page.reload();
+    await mine.nth(2).waitFor({ timeout: 20000 });
+    await ready();
+    const placed = await mine.evaluateAll((els) => els.map((e) => e.dataset.turn));
+    check(placed.join(',') === '0,1,2', `after a reload the messages know their place again (${placed})`);
+    await mine.evaluateAll((els) => els.forEach((e) => { delete e.dataset.turn; delete e.dataset.topic; delete e.dataset.cid; }));
+    await mine.nth(0).click({ button: 'right' });
+    const items = await acts.getByRole('menuitem').evaluateAll((els) => els.map((e) => (e.disabled ? '-' : '') + e.querySelector('.app-choice-main > span').textContent.trim() + ' / ' + (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent));
+    check(!items.some((t) => t.startsWith('-Edit') || t.startsWith('-Resend') || t.startsWith('-Branch')) && !items.join('|').includes('Not saved'), `an older message still offers Edit, Resend and Branch from here (${items.join(' | ')})`);
+    await shot(page, 'older-message-menu');
+    // Resend it: the later ones go; the session starts fresh, told where the earlier messages are.
+    await acts.getByRole('menuitem', { name: /^Resend/ }).click();
+    await log.locator('.app-ask').last().getByRole('button', { name: 'Delete the later ones' }).click();
+    await ready();
+    let left = [];
+    for (let i = 0; i < 40; i++) { left = await mine.evaluateAll((els) => els.map((e) => e.dataset.text)); if (left.join('|') === 'one') break; await page.waitForTimeout(250); }
+    check(left.join('|') === 'one' && await log.getByText('echo three').count() === 0, `Resend of an older message runs it again, the later ones gone (${left})`);
+    await box.fill('four'); await box.press('Enter');
+    await log.getByText('echo four').waitFor({ timeout: 20000 });
+    await ready();
+    // Branch from an older message: a new chat with the conversation up to it.
+    await mine.evaluateAll((els) => els.forEach((e) => { delete e.dataset.turn; delete e.dataset.cid; }));
+    const last = log.locator('.app-msg.assistant').last();
+    await last.click({ button: 'right' });
+    await acts.getByRole('menuitem', { name: /^Branch from here/ }).click();
+    await page.locator('.app-note', { hasText: /branch|Branch/ }).first().waitFor({ timeout: 20000 });
+    const branchFile = () => { topics.length = 0; walk(path.join(ROOT, 'acts', '.prism', 'chats')); return topics.map((f) => fs.readFileSync(f, 'utf8')); };
+    let found = false;
+    for (let i = 0; i < 40 && !found; i++) { found = branchFile().filter((t) => t.includes('four')).length >= 2; if (!found) await page.waitForTimeout(250); }
+    check(found, 'Branch from here on an older message makes a new chat with the conversation up to it');
+    await shot(page, 'older-message-branched');
+  } finally {
+    await browser.close();
+    if (server) server.kill();
+  }
+})().catch((e) => { console.error(e); process.exitCode = 1; if (server) server.kill(); });
