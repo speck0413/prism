@@ -15,7 +15,7 @@ if [ -z "${PRISM_BIN:-}" ]; then
 fi
 work=$(mktemp -d "${WEB_E2E_TMP:-${TMPDIR:-/tmp}}/prism-web-e2e.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other}
+mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
 echo '{}' > "$work/catalogue.json"
@@ -29,7 +29,23 @@ export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_TEST_DIR="$work/t" PRISM_NO_TMU
 # Never let a real claude on PATH take part.
 PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do [ -e "$d/claude" ] || printf '%s:' "$d"; done)
 export PATH="${PATH%:}"
-for p in demo other; do (cd "$work/root/$p" && "$PRISM_BIN" init >/dev/null); done
+for p in demo other build stuck; do (cd "$work/root/$p" && "$PRISM_BIN" init >/dev/null); done
+# `build` passes its check once the agent made the file; `stuck` never does and asks the person.
+python3 - "$work/root" <<'PY'
+import sys, re
+root = sys.argv[1]
+rules = "# Rules\nThe parser rejects ids over 255. Keep the public API stable.\n"
+def edit(name, check, ask):
+    cfg = f"{root}/{name}/.prism/prism.toml"
+    t = open(cfg).read().replace("fail_if_unavailable = true ", "fail_if_unavailable = false")
+    t = re.sub(r'(?m)^test = "cargo test"', f'test = "{check}"', t)
+    if ask:
+        t = t.replace("auto = true", "auto = false")
+    open(cfg, "w").write(t)
+    open(f"{root}/{name}/CLAUDE.md", "w").write(rules)
+edit("build", "test -f built", False)
+edit("stuck", "false", True)
+PY
 export PRISM_BIN WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
 mkdir -p "$WEB_SHOTS"
 node "$here/e2e.cjs"

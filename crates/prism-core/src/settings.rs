@@ -29,6 +29,9 @@ pub struct AgentRow {
     pub model: Option<String>,
     #[serde(default)]
     pub subagent: bool,
+    /// One Prism itself needs: it has no Remove.
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 /// How an extension stands: `trusted`, `untrusted` (new or changed; review, then trust) or
@@ -145,6 +148,7 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
     s.agents = agents::list(ws)?
         .into_iter()
         .map(|a| AgentRow {
+            builtin: crate::init::is_builtin_agent(&a.name),
             name: a.name,
             description: a.description,
             model: a.model,

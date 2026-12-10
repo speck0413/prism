@@ -72,6 +72,9 @@ enum Command {
         /// `up`: try one size up (the same as --option size-up; with --continue)
         #[arg(long)]
         size: Option<String>,
+        /// A check command for this run only (the project's check otherwise)
+        #[arg(long)]
+        check: Option<String>,
     },
     /// Show the workspace, the Claude call and what it would load
     Doctor,
@@ -539,6 +542,7 @@ fn main() -> Result<()> {
             option,
             text,
             size,
+            check,
         }) => runcmd::run(runcmd::Args {
             request,
             model,
@@ -548,6 +552,7 @@ fn main() -> Result<()> {
             headless,
             option: option.or(size.filter(|s| s == "up").map(|_| "size-up".into())),
             text,
+            check,
         }),
         Some(Command::Doctor) => commands::doctor(),
         Some(Command::Sandbox { undo }) => commands::sandbox(undo),

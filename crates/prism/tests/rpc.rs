@@ -1060,6 +1060,88 @@ fn a_reload_tells_the_hosts_session_to_restart_at_its_next_message() {
 }
 
 #[test]
+fn run_state_says_whether_a_run_waits_and_what_its_choices_are() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let idle = r.call("run.state", json!({"path": p}));
+    assert_eq!(idle["running"], false, "{idle}");
+    assert!(idle["needs_you"].is_null(), "{idle}");
+    // A run that stopped for the person keeps its question in the run-state file.
+    let rec = json!({"task": 0, "state": "run", "attempts": 2, "request": "make it work",
+        "needs_you": {"why": "The check failed twice.", "cmd": "t", "tail": "STILL-RED", "tried": "x",
+        "size": "small", "default": "add-fact",
+        "options": [{"id": "add-fact", "title": "Add the missing fact", "reason": "r", "cost": "c", "needs_text": true}]}});
+    std::fs::create_dir_all(t.proj().join(".prism/runs")).unwrap();
+    std::fs::write(t.proj().join(".prism/runs/run-state.json"), rec.to_string()).unwrap();
+    let st = r.call("run.state", json!({"path": p}));
+    assert_eq!(st["request"], "make it work");
+    assert_eq!(st["needs_you"]["options"][0]["id"], "add-fact", "{st}");
+    assert_eq!(st["needs_you"]["tail"], "STILL-RED");
+    r.close();
+}
+
+#[test]
+fn run_record_reads_a_call_by_its_time_and_session_never_by_a_path() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let file = t.p("record.jsonl");
+    std::fs::write(&file, "line one\nline two\n").unwrap();
+    let rec = json!({"ts": "2026-01-01T00:00:00Z", "session_id": "s1", "model": "m", "duration_ms": 1,
+        "num_turns": 1, "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
+        "cache_creation_tokens": 0, "cost_usd": 0.5, "tool_counts": {}, "is_error": false,
+        "permission_denials": [], "transcript": file.display().to_string()});
+    std::fs::create_dir_all(t.proj().join(".prism/runs")).unwrap();
+    std::fs::write(
+        t.proj().join(".prism/runs/dispatches.jsonl"),
+        format!("{rec}\n"),
+    )
+    .unwrap();
+    let got = r.call(
+        "run.record",
+        json!({"path": p, "ts": "2026-01-01T00:00:00Z", "session_id": "s1"}),
+    );
+    assert_eq!(got["text"], "line one\nline two\n");
+    assert_eq!(got["cut"], false);
+    let (kind, _) = r.fail(
+        "run.record",
+        json!({"path": p, "ts": "2026-01-01T00:00:00Z", "session_id": "other"}),
+    );
+    assert_eq!(kind, "not_found");
+    let (kind, _) = r.fail("run.record", json!({"path": p, "ts": "x"}));
+    assert_eq!(kind, "bad_params");
+    r.close();
+}
+
+#[test]
+fn checkup_lists_plain_lines_and_a_problem_names_its_one_action() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let c = r.call("checkup", json!({"path": p}));
+    let lines = c["lines"].as_array().unwrap();
+    assert!(lines.len() >= 3, "{c}");
+    for l in lines {
+        assert!(
+            ["ok", "warn", "problem"].contains(&l["level"].as_str().unwrap()),
+            "{l}"
+        );
+        assert!(!l["text"].as_str().unwrap().is_empty());
+    }
+    // No check command is set in a fresh folder: a note with the action that sets one.
+    let set = lines
+        .iter()
+        .find(|l| l["fix"]["id"] == "set_check")
+        .unwrap_or_else(|| panic!("{c}"));
+    assert_eq!(set["level"], "warn");
+    assert!(set["fix"]["label"].as_str().is_some_and(|s| !s.is_empty()));
+    let (kind, _) = r.fail("checkup", json!({"path": "/no/such"}));
+    assert_eq!(kind, "bad_path");
+    r.close();
+}
+
+#[test]
 fn the_method_list_names_every_new_method() {
     for m in [
         "settings.get",
@@ -1071,6 +1153,10 @@ fn the_method_list_names_every_new_method() {
         "reload",
         "context.items",
         "context.item",
+        "run.state",
+        "run.record",
+        "checkup",
+        "checkup.selftest",
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }

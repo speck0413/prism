@@ -99,6 +99,10 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
 | `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |
 | `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
+| `run.state` | `path` | `{running, request, needs_you, check}`: whether a run holds the folder, the words of a run that stopped, its choices (`why`, `tried`, `tail`, `options`, `default`; null when none waits) and the check command that judges runs |
+| `run.record` | `path`, `ts`, `session_id` (as in `runs`) | `{text, cut}`: the start of that call's record (up to 2 MB, whole lines) |
+| `checkup` | `path` | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |
+| `checkup.selftest` | `path` | the same lines for the sandbox self test (the first time takes up to a minute) |
 | `settings.get` | `path` | prism.toml as data (`config`), `show_models`, `model`, and the lists `mcp`, `agents`, `skills`, `extensions` (with each code's sha-256 and `trusted`/`untrusted`/`failed`), `workflows`, `memory`, `models`; `host_signed_in` is the host's claude sign-in |
 | `settings.set` | `path`, `key` (`show_models`, `model`), `value` | `{message}` |
 | `settings.add`, `settings.remove` | `path`, `section` (`mcp`, `agents`, `skills`, `extensions`, `memory`), `text` / `key` | `{message}` |

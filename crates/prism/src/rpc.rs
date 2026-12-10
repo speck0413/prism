@@ -253,6 +253,10 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "logs" => logs(c),
         "context" => context_breakdown(c),
         "runs" => run_records(c),
+        "run.state" => run_state(c),
+        "run.record" => run_record(c),
+        "checkup" => checkup(c),
+        "checkup.selftest" => checkup_selftest(c),
         "ws.watch" => ws_watch(c),
         "settings.get" => settings_get(c),
         "settings.set" => settings_set(c),
@@ -678,6 +682,100 @@ fn run_records(c: &Call) -> Res {
     let ws = c.ws()?;
     let records = prism_core::stats::load(&ws, c.opt_str("since")?).map_err(internal)?;
     Ok(json!({ "records": records }))
+}
+
+/// Whether a run is going, what it was asked, and the choices of a run that stopped for the person.
+fn run_state(c: &Call) -> Res {
+    use prism_core::runstate::{RunLock, RunState};
+    let ws = c.ws()?;
+    let running = RunLock::held(&ws);
+    let state = RunState::load(&ws, 0, "run");
+    let check = Config::load(&ws)
+        .ok()
+        .and_then(|cfg| prism_core::run::gate_command(&ws.root, &cfg));
+    Ok(json!({
+        "running": running,
+        "request": state.as_ref().map_or("", |s| s.request.as_str()),
+        // A run that goes on has taken its question back.
+        "needs_you": if running { None } else { state.and_then(|s| s.needs_you) },
+        "check": check,
+    }))
+}
+
+/// How much of a call's record `run.record` returns (bytes).
+const RECORD_MAX: u64 = 2_000_000;
+
+/// The text of one call's record: the call is named by its time and session, never by a path.
+fn run_record(c: &Call) -> Res {
+    use std::io::Read;
+    let ws = c.ws()?;
+    let (ts, session) = (c.str("ts")?, c.str("session_id")?);
+    let records = prism_core::stats::load(&ws, None).map_err(internal)?;
+    let rec = records
+        .iter()
+        .find(|r| r.ts == ts && r.session_id == session && !r.transcript.is_empty())
+        .ok_or_else(|| err(ErrorKind::NotFound, "no record of that call"))?;
+    let file = std::fs::File::open(&rec.transcript)
+        .map_err(|_| err(ErrorKind::NotFound, "the record of that call is gone"))?;
+    let mut buf = Vec::new();
+    file.take(RECORD_MAX + 1)
+        .read_to_end(&mut buf)
+        .map_err(internal)?;
+    let cut = buf.len() as u64 > RECORD_MAX;
+    buf.truncate(RECORD_MAX as usize);
+    if cut {
+        // Whole lines only.
+        if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+            buf.truncate(i);
+        }
+    }
+    Ok(json!({ "text": String::from_utf8_lossy(&buf), "cut": cut }))
+}
+
+/// "Check setup": the lines in plain words, each problem with the one action that fixes it.
+fn checkup_lines(lines: Vec<prism_core::checkup::Line>) -> Value {
+    use prism_core::checkup::{Fix, Level};
+    let lines: Vec<Value> = lines
+        .into_iter()
+        .map(|l| {
+            json!({
+                "level": match l.level { Level::Ok => "ok", Level::Warn => "warn", Level::Problem => "problem" },
+                "text": l.text,
+                "fix": l.fix.map(|(f, label)| json!({
+                    "id": match f {
+                        Fix::InstallClaude => "install_claude",
+                        Fix::SignIn => "sign_in",
+                        Fix::SetUpFolder => "set_up_folder",
+                        Fix::TurnSandboxOn => "sandbox_on",
+                        Fix::SetCheck => "set_check",
+                        Fix::SandboxSelfTest => "sandbox_test",
+                    },
+                    "label": label,
+                })),
+            })
+        })
+        .collect();
+    json!({ "lines": lines })
+}
+
+fn checkup(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let claude = needs_claude(&ws).then(|| claude_info(Some(&ws)));
+    let installed = claude.as_ref().is_none_or(|i| i.version.is_some());
+    let signed_in = claude
+        .as_ref()
+        .filter(|i| i.version.is_some())
+        .and_then(|i| c.shared.signed_in(i));
+    Ok(checkup_lines(prism_core::checkup::run(
+        &ws, installed, signed_in,
+    )))
+}
+
+/// Try the sandbox (a write and a read outside the folder must be blocked); the first time takes
+/// up to a minute.
+fn checkup_selftest(c: &Call) -> Res {
+    let ws = c.ws()?;
+    Ok(checkup_lines(prism_core::checkup::self_test_lines(&ws)))
 }
 
 /// Stream the workspace's live events (`ws.event`) until the client goes away.

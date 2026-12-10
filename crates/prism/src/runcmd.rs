@@ -17,6 +17,7 @@ pub struct Args {
     pub headless: bool,
     pub option: Option<String>,
     pub text: Option<String>,
+    pub check: Option<String>,
 }
 
 /// Red on a terminal: this needs you.
@@ -88,7 +89,7 @@ pub fn run(a: Args) -> Result<()> {
         unfrozen: a.unfrozen,
         own: String::new(),
         choice,
-        check: None,
+        check: a.check.clone().filter(|c| !c.trim().is_empty()),
         tests: Default::default(),
     };
     if pending {

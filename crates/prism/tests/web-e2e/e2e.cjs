@@ -4,6 +4,7 @@
 const { webkit, chromium, devices } = require('playwright');
 const { spawn } = require('child_process');
 const path = require('path');
+const fs = require('fs');
 
 const BIN = process.env.PRISM_BIN;
 const ROOT = process.env.WEB_ROOT;
@@ -46,6 +47,7 @@ function check(cond, what) {
   console.log('ok', what);
 }
 
+let page;
 (async () => {
   const kind = process.env.WEB_BROWSER === 'webkit' ? webkit : chromium;
   const browser = await kind.launch();
@@ -53,7 +55,7 @@ function check(cond, what) {
   const url = `http://127.0.0.1:${port}/`;
   try {
     const ctx = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
-    const page = await ctx.newPage();
+    page = await ctx.newPage();
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });
     await page.goto(url);
 
@@ -61,7 +63,7 @@ function check(cond, what) {
     const demo = page.getByRole('button', { name: /^Open project demo/ });
     await demo.waitFor();
     await page.getByRole('button', { name: /^Open project other/ }).waitFor();
-    check(await page.getByRole('button', { name: 'Idle 2' }).isVisible(), 'filter chips count the projects');
+    check(await page.getByRole('button', { name: 'Idle 4' }).isVisible(), 'filter chips count the projects');
     for (const t of ['Home', 'Chat', 'Runs', 'Settings', 'Plan']) {
       check(await page.locator('.ui-bottombar').getByRole('button', { name: t }).isVisible(), `bottom tab ${t}`);
     }
@@ -133,11 +135,75 @@ function check(cond, what) {
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'switching back shows the conversation once');
 
-    // Placeholders, then the theme setting.
-    await page.locator('.ui-bottombar').getByRole('button', { name: 'Runs' }).click();
-    await page.getByText('Coming soon', { exact: false }).first().waitFor();
-    await shot(page, 'runs-soon');
-    await page.locator('.ui-bottombar').getByRole('button', { name: 'Settings' }).click();
+    const tab = (t) => page.locator('.ui-bottombar').getByRole('button', { name: t }).click();
+
+    // Runs: a run in `build` goes through (the fake agent makes the file the check looks for).
+    const D = process.env.PRISM_TEST_DIR;
+    const nextShot = () => Number(fs.existsSync(`${D}/oneshot`) ? fs.readFileSync(`${D}/oneshot`, 'utf8') : 0) + 1;
+    await pick.selectOption({ label: 'build' });
+    await tab('Runs');
+    await page.getByText('Nothing has run yet').waitFor();
+    check(await page.getByText('Check: test -f built').count() === 0, 'the check is not shown until asked for');
+    await shot(page, 'runs-empty');
+    let k = nextShot();
+    fs.writeFileSync(`${D}/hook.${k}`, 'touch built');
+    fs.writeFileSync(`${D}/reply.${k}`, 'SIGNAL: done made it');
+    const ask = page.getByRole('textbox', { name: 'What the run should do' });
+    await ask.fill('make the file');
+    await page.getByRole('button', { name: 'Start' }).click();
+    await page.getByText('Done: the check passed.', { exact: false }).waitFor({ timeout: 30000 });
+    await page.getByText(/Total \$/).waitFor();
+    await shot(page, 'runs-done');
+    const row = page.locator('details.app-run').first();
+    check(!(await row.evaluate((d) => d.open)), 'a finished call starts closed');
+    await row.locator(':scope > summary').click();
+    await page.getByText('It answered without using a tool.').waitFor();
+    check(!(await row.locator('details.app-raw').evaluate((d) => d.open)), 'the raw record is behind a closed Details');
+    await row.locator('details.app-raw summary').click();
+    await row.locator('pre').waitFor();
+    await shot(page, 'runs-details');
+
+    // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
+    await pick.selectOption({ label: 'stuck' });
+    await tab('Runs');
+    await page.getByText('Nothing has run yet').waitFor();
+    k = nextShot();
+    for (const n of [k, k + 1]) fs.writeFileSync(`${D}/reply.${n}`, 'SIGNAL: changes_needed tried the obvious fix');
+    await ask.fill('make it work');
+    await ask.press('Enter');
+    const need = page.getByRole('group', { name: 'A run needs you' });
+    await need.waitFor({ timeout: 40000 });
+    check(await need.getByText('Choose next step').isVisible(), 'the needs-you card names the next step');
+    check(await need.getByText('Task: make it work').isVisible(), 'the card says which task');
+    for (const w of ['Add the missing fact', 'Split it', 'Stop here']) check(await need.getByRole('button', { name: w }).isVisible(), `option ${w}`);
+    await shot(page, 'runs-needs-you');
+    await need.getByRole('button', { name: 'Split it' }).click();
+    check(await need.getByRole('button', { name: 'Go on' }).isDisabled(), 'Go on waits for the line');
+    await shot(page, 'runs-needs-text');
+    await need.getByRole('button', { name: 'Cancel' }).click();
+    await need.getByRole('button', { name: /Stop here/ }).click();
+    await page.getByText('Left as it is. Nothing more runs.', { exact: false }).waitFor({ timeout: 30000 });
+    check(await page.getByRole('group', { name: 'A run needs you' }).count() === 0, 'the card is gone once answered');
+    await shot(page, 'runs-stopped');
+
+    // Settings: a memory is listed, added and removed; Check setup; theme.
+    await pick.selectOption({ label: 'demo' });
+    await tab('Settings');
+    await page.getByText('Check setup').first().waitFor();
+    await shot(page, 'settings');
+    await page.locator('details[data-sec=memory] summary').click();
+    await page.getByText('Nothing is remembered yet.').waitFor();
+    await page.getByLabel('New memory').fill('we use tabs');
+    await page.getByRole('button', { name: 'Remember this' }).click();
+    const mem = page.locator('details[data-sec=memory]');
+    await mem.getByText('we use tabs').waitFor();
+    check(await mem.evaluate((d) => d.open), 'the memory section stays open after a change');
+    await shot(page, 'settings-memory');
+    await mem.getByRole('button', { name: 'Forget memory 1' }).click();
+    await page.getByText('Nothing is remembered yet.').waitFor();
+    check(await page.getByText('Show advanced choices').count() === 0, 'no advanced-choices switch');
+    await page.locator('details[data-sec=checkup] summary').click();
+    await shot(page, 'settings-checkup');
     await page.getByRole('button', { name: 'Dark' }).click();
     await shot(page, 'settings-dark');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Home' }).click();
@@ -160,6 +226,7 @@ function check(cond, what) {
     console.log('web e2e passed');
   } catch (e) {
     console.error(e);
+    try { console.error('PAGE:', await page.locator('#main').innerText(), await page.evaluate(() => JSON.stringify(runs.result))); } catch (x) { /* no page */ }
     process.exitCode = 1;
   } finally {
     await browser.close();

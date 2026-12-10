@@ -154,6 +154,8 @@ function show(tab) {
   for (const s of document.querySelectorAll('#main > section')) s.hidden = s.dataset.view !== tab;
   if (tab === 'home') renderHome();
   if (tab === 'chat') openChat();
+  if (tab === 'runs') openRuns();
+  if (tab === 'settings') openSettings();
 }
 function setProject(path) {
   app.project = path;
@@ -589,31 +591,550 @@ function onEvent(e) {
   status();
 }
 
-// ------------------------------------------------------------------ placeholders and settings
+// ------------------------------------------------------------------ shared pieces of Runs and Settings
 function soon(id, title) {
   $(`#view-${id}`).replaceChildren(h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
     h('h3', {}, title), h('p', {}, 'Coming soon. For now, use the desktop app for this.')));
 }
-function renderSettings() {
+function noProject(id, what) {
+  $(`#view-${id}`).replaceChildren(h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon(id)),
+    h('h3', {}, 'Choose a project'),
+    h('p', {}, `Pick a project on Home to see ${what}.`),
+    h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
+}
+// One plain sentence and, closed, the technical text.
+function errorBox(text, details) {
+  return h('div', { class: 'app-note error', role: 'alert' }, text,
+    details ? h('details', {}, h('summary', {}, 'Details'), h('pre', {}, details)) : null);
+}
+function took(ms) {
+  const s = Math.round((ms || 0) / 1000);
+  if (s < 1) return 'under a second';
+  if (s < 60) return `${s} s`;
+  return `${Math.floor(s / 60)} min ${s % 60} s`;
+}
+function whenText(ts) {
+  const d = new Date(ts);
+  if (isNaN(d)) return '';
+  const t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === new Date().toDateString()) return `Today ${t}`;
+  return `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })} ${t}`;
+}
+function section(id, title, summary, open, body) {
+  const d = h('details', { class: 'app-sec', 'data-sec': id },
+    h('summary', {}, h('span', { class: 'app-sec-title' }, title), summary ? h('span', { class: 'app-sec-sum' }, summary) : null),
+    h('div', { class: 'app-sec-body' }, body));
+  d.open = open;
+  return d;
+}
+
+// ------------------------------------------------------------------ runs
+// The calls Prism made for the project (failed ones first, then newest first), the run box, the
+// run going now and the card of a run that stopped and waits for a choice.
+const RUN_STATE = {
+  failed: { word: 'Failed', icon: 'error', status: 'error' },
+  done: { word: 'Done', icon: 'ok', status: 'ok' },
+};
+const DID = {
+  Bash: 'Ran a command', Read: 'Read a file', Edit: 'Changed a file', Write: 'Changed a file', MultiEdit: 'Changed a file',
+  NotebookEdit: 'Changed a file', Grep: 'Searched the project', Glob: 'Searched the project',
+  WebSearch: 'Looked something up', WebFetch: 'Looked something up', Task: 'Asked a helper', Agent: 'Asked a helper',
+};
+const runs = {
+  path: null, records: [], state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
+  result: null, spentBefore: 0, request: '', check: '', picked: null, text: '', error: null, timer: null, reload: null,
+};
+const watched = new Set();
+
+function runsKind(r) { return r.is_error || r.guard_tripped ? 'failed' : 'done'; }
+function spentSoFar() { return runs.records.reduce((a, r) => a + (r.cost_usd || 0), 0); }
+function resetRuns(path) {
+  clearTimeout(runs.timer); clearTimeout(runs.reload);
+  Object.assign(runs, {
+    path, records: [], state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
+    result: null, request: '', check: '', picked: null, text: '', error: null,
+  });
+}
+async function openRuns() {
+  if (!app.project) { resetRuns(null); noProject('runs', 'its runs'); return; }
+  if (runs.path !== app.project) resetRuns(app.project);
+  renderRuns();
+  if (rpc.up) await loadRuns();
+}
+function runsReconnected() {
+  if (!app.project) return;
+  if (runs.path !== app.project) resetRuns(app.project);
+  loadRuns();
+  if (runs.busy && runs.logId) followLog(runs.logId);
+}
+async function loadRuns() {
+  const path = runs.path;
+  if (!path || !rpc.up) return;
+  try {
+    const [r, st] = await Promise.all([rpc.call('runs', { path }), rpc.call('run.state', { path })]);
+    if (path !== runs.path) return;
+    runs.records = r.records || [];
+    runs.state = st;
+    runs.loaded = true;
+    runs.error = null;
+  } catch (e) {
+    if (e.link || path !== runs.path) return;
+    runs.error = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The list of runs couldn't be read.";
+    runs.loaded = true;
+  }
+  watchRuns(path);
+  // A run started somewhere else has no log to follow: look again until it is over.
+  clearTimeout(runs.timer);
+  if (runs.state && runs.state.running && !runs.busy) runs.timer = setTimeout(loadRuns, 3000);
+  if (app.tab === 'runs') renderRuns();
+}
+// A live stream of what the project records; each new call refreshes the list.
+function watchRuns(path) {
+  if (watched.has(path)) return;
+  watched.add(path);
+  rpc.call('ws.watch', { path }, (method, p) => {
+    if (method !== 'ws.event' || !p.event || p.event.type !== 'dispatch_recorded' || path !== runs.path) return;
+    clearTimeout(runs.reload);
+    runs.reload = setTimeout(loadRuns, 250);
+  }).catch(() => watched.delete(path));
+}
+
+async function beginRun(args) {
+  runs.busy = true; runs.result = null; runs.progress = 'Starting'; runs.logText = ''; runs.error = null;
+  runs.spentBefore = spentSoFar();
+  renderRuns();
+  try {
+    const r = await rpc.call('run', { path: runs.path, args });
+    runs.logId = r.log_id;
+    await followLog(r.log_id);
+  } catch (e) {
+    if (e.link) return;
+    runs.busy = false;
+    runs.result = { ok: false, text: 'The run could not start or go on.', details: e.message };
+    renderRuns();
+  }
+}
+function lastLine(text) { return text.split('\n').map((l) => l.trim()).filter(Boolean).pop() || ''; }
+async function followLog(id) {
+  const path = runs.path;
+  runs.logText = '';
+  let res;
+  try {
+    res = await rpc.call('logs', { path, log_id: id, follow: true }, (m, p) => {
+      if (m !== 'log' || path !== runs.path) return;
+      runs.logText += p.text;
+      runs.progress = lastLine(runs.logText) || runs.progress;
+      if (app.tab === 'runs') renderRunning();
+    });
+  } catch (e) { return; }
+  if (path !== runs.path) return;
+  runs.busy = false; runs.logId = null;
+  await loadRuns();
+  const cost = ` Cost ${usd(Math.max(0, spentSoFar() - runs.spentBefore))}.`;
+  const last = lastLine(runs.logText);
+  const code = res.exit_code;
+  if (code === 0) runs.result = { ok: true, text: (last === 'done' || !last ? 'Done: the check passed.' : last) + cost };
+  else if (code === 3) runs.result = { ok: false, text: `Needs you: pick the next step above.${cost}` };
+  else if (code === 2) runs.result = { ok: false, text: last.replace(/^needs you:\s*/i, 'Needs you: ') + cost };
+  else runs.result = { ok: false, text: 'The run could not start or go on.', details: runs.logText };
+  if (app.tab === 'runs') renderRuns();
+}
+
+function startNow() {
+  const request = runs.request.trim();
+  if (!request || runs.busy || (runs.state && runs.state.running)) return;
+  const args = ['run', '--headless'];
+  if (runs.check.trim()) args.push('--check', runs.check.trim());
+  args.push(request);
+  runs.request = '';
+  beginRun(args);
+}
+function answerNow(id, text) {
+  const args = ['run', '--headless', '--continue', '--option', id];
+  if (text) args.push('--text', text);
+  runs.picked = null; runs.text = '';
+  beginRun(args);
+}
+
+function renderRunning() {
+  const box = $('#run-live');
+  if (!box) return;
+  const going = runs.busy || (runs.state && runs.state.running);
+  if (!going) { box.replaceChildren(); box.hidden = true; return; }
+  box.hidden = false;
+  box.replaceChildren(h('span', { class: 'ui-status', 'data-status': 'running' }, h('span', { class: 'ui-spinner', 'aria-hidden': 'true' }), 'Running'),
+    h('span', { class: 'app-live-text' }, runs.busy ? runs.progress : 'A run is going on this computer.'));
+}
+
+function needsYouCard() {
+  const rec = runs.state && runs.state.needs_you;
+  if (!rec || runs.busy) return null;
+  const body = [
+    h('div', { class: 'app-card-top' },
+      h('span', { class: 'app-badge' }, icon('person'), 'Choose next step'),
+      h('span', { class: 'app-need-task' }, runs.state.request ? `Task: ${runs.state.request}` : 'A run stopped and waits for your choice')),
+    h('p', { class: 'app-need-why' }, rec.why),
+    rec.tried ? h('p', { class: 'ui-secondary' }, `The agent said: ${rec.tried}`) : null,
+    rec.tail && rec.tail.trim() ? h('details', { class: 'app-raw' }, h('summary', {}, 'Details'), h('pre', {}, rec.tail)) : null,
+  ];
+  if (runs.picked) {
+    const opt = rec.options.find((o) => o.id === runs.picked);
+    const hint = runs.picked === 'split' ? 'The smaller first step, in your words' : 'The fact the agent was missing';
+    const go = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', disabled: !runs.text.trim(), onclick: () => answerNow(runs.picked, runs.text.trim()) }, 'Go on');
+    const input = h('input', {
+      class: 'ui-input', type: 'text', 'aria-label': hint, placeholder: hint, value: runs.text, enterkeyhint: 'go',
+      oninput: (e) => { runs.text = e.target.value; go.disabled = !runs.text.trim(); },
+      onkeydown: (e) => { if (e.key === 'Enter' && runs.text.trim()) { e.preventDefault(); answerNow(runs.picked, runs.text.trim()); } },
+    });
+    body.push(h('p', { class: 'app-need-pick' }, opt ? opt.title : ''), input,
+      h('div', { class: 'app-actions' }, go, h('button', { class: 'ui-btn', type: 'button', onclick: () => { runs.picked = null; renderRuns(); } }, 'Cancel')));
+  } else {
+    body.push(h('div', { class: 'app-options' }, rec.options.map((o) => h('div', { class: 'app-option' },
+      h('button', {
+        class: 'ui-btn' + (o.id === rec.default ? ' ui-btn-primary' : ''), type: 'button',
+        onclick: () => { if (o.needs_text) { runs.picked = o.id; runs.text = ''; renderRuns(); } else answerNow(o.id); },
+      }, o.id === rec.default ? `${o.title} (suggested)` : o.title),
+      h('span', { class: 'app-option-why' }, `${o.reason} Cost: ${o.cost}.`)))));
+  }
+  return h('div', { class: 'ui-card app-need', 'data-status': 'needsYou', role: 'group', 'aria-label': 'A run needs you' }, body);
+}
+
+function runBox() {
+  const going = runs.busy || (runs.state && runs.state.running);
+  const check = runs.state && runs.state.check;
+  const start = h('button', { class: 'ui-btn ui-btn-primary', type: 'button', id: 'run-start', disabled: going || !runs.request.trim(), onclick: startNow }, 'Start');
+  const input = h('textarea', {
+    class: 'ui-textarea', id: 'run-request', rows: '1', placeholder: 'What should it do?',
+    'aria-label': 'What the run should do', enterkeyhint: 'go', disabled: going,
+    oninput: (e) => {
+      runs.request = e.target.value; start.disabled = !runs.request.trim();
+      e.target.style.height = 'auto'; e.target.style.height = Math.min(e.target.scrollHeight + 2, 160) + 'px';
+    },
+    onkeydown: (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); startNow(); }
+    },
+  });
+  input.value = runs.request;
+  const checkIn = h('input', {
+    class: 'ui-input', type: 'text', 'aria-label': 'Check command for this run', disabled: going,
+    placeholder: check ? `Check: ${check}` : 'Check command (none found)', value: runs.check,
+    oninput: (e) => { runs.check = e.target.value; },
+  });
+  const result = !going && runs.result
+    ? h('div', { class: 'app-result', 'data-status': runs.result.ok ? 'ok' : 'error' },
+      h('span', { class: 'ui-status' }, icon(runs.result.ok ? 'ok' : 'person'), runs.result.ok ? 'Done' : 'Needs you'),
+      h('span', {}, runs.result.text),
+      runs.result.details ? h('details', { class: 'app-raw' }, h('summary', {}, 'Details'), h('pre', {}, runs.result.details)) : null)
+    : null;
+  return h('div', { class: 'ui-card app-runbox' },
+    h('label', { class: 'ui-label', for: 'run-request' }, 'Start a run'),
+    h('div', { class: 'app-runrow' }, input, start),
+    h('details', { class: 'app-more' }, h('summary', {}, 'Choose the check'), checkIn),
+    h('div', { id: 'run-live', class: 'app-live', hidden: true }),
+    result);
+}
+
+function callRow(r) {
+  const kind = runsKind(r);
+  const st = RUN_STATE[kind];
+  const task = r.label || (r.agent === 'run' ? 'Run' : r.agent ? r.agent : 'Chat answer');
+  const did = Object.entries(r.tool_counts || {}).map(([n, c]) => `${DID[n] || n} (${c})`);
+  const denied = (r.permission_denials || []).length;
+  const lines = [
+    r.label ? h('p', {}, `Task: ${r.label}`) : null,
+    r.guard_tripped ? h('p', {}, `A guard stopped it: ${r.guard_tripped}`) : r.is_error ? h('p', {}, 'It ended with an error.') : null,
+    h('p', {}, did.length ? `What it did: ${did.join(', ')}` : 'It answered without using a tool.'),
+    r.num_turns > 1 ? h('p', {}, `${r.num_turns} steps`) : null,
+    denied ? h('p', {}, denied === 1 ? '1 thing it was not allowed to do' : `${denied} things it was not allowed to do`) : null,
+    h('p', { class: 'ui-secondary' }, `${r.model} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
+  ];
+  const raw = h('details', { class: 'app-raw' }, h('summary', {}, 'Details'));
+  let loaded = false;
+  raw.addEventListener('toggle', async () => {
+    if (!raw.open || loaded || !r.transcript) return;
+    loaded = true;
+    const pre = h('pre', {}, 'Loading…');
+    raw.append(pre);
+    try {
+      const rec = await rpc.call('run.record', { path: runs.path, ts: r.ts, session_id: r.session_id });
+      pre.textContent = rec.text + (rec.cut ? '\n… the rest is too long to show here.' : '');
+    } catch (e) {
+      loaded = false;
+      pre.textContent = e.type === 'not_found' ? 'The record of this call is gone.' : "The record couldn't be read.";
+    }
+  });
+  const d = h('details', { class: 'app-run', 'data-status': st.status },
+    h('summary', {},
+      h('span', { class: 'ui-status' }, icon(st.icon), st.word),
+      h('span', { class: 'app-run-main' }, h('span', { class: 'app-run-task' }, task),
+        h('span', { class: 'app-run-when ui-num' }, `${whenText(r.ts)} · ${took(r.duration_ms)}`)),
+      h('span', { class: 'app-run-cost ui-num' }, usd(r.cost_usd))),
+    h('div', { class: 'app-run-body' }, lines, r.transcript ? raw : null));
+  d.open = kind === 'failed';
+  return d;
+}
+
+function renderRuns() {
+  const view = $('#view-runs');
+  if (!app.project) return noProject('runs', 'its runs');
+  const hadFocus = $('#run-request') === document.activeElement;
+  const rows = runs.records.slice().sort((a, b) => (runsKind(a) === 'failed' ? 0 : 1) - (runsKind(b) === 'failed' ? 0 : 1) || b.ts.localeCompare(a.ts));
+  const failed = rows.filter((r) => runsKind(r) === 'failed').length;
+  let list;
+  if (!runs.loaded) list = h('div', {}, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
+  else if (runs.error) list = errorBox(runs.error);
+  else if (!rows.length) {
+    list = (runs.state && runs.state.needs_you) ? null : h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon('runs')),
+      h('h3', {}, 'Nothing has run yet'), h('p', {}, 'Every call to the assistant shows up here with what it cost.'));
+  } else {
+    const more = rows.length - runs.shown;
+    list = h('div', { class: 'app-runs' },
+      h('div', { class: 'app-total ui-num' }, `Total ${usd(spentSoFar())} · ${rows.length} call${rows.length === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''}`),
+      rows.slice(0, runs.shown).map(callRow),
+      more > 0 ? h('button', { class: 'ui-btn', type: 'button', onclick: () => { runs.shown += 25; renderRuns(); } }, `Show older (${more} more)`) : null);
+  }
+  view.replaceChildren(h('div', { class: 'app-page' }, needsYouCard(), runBox(), list));
+  renderRunning();
+  const ta = $('#run-request');
+  if (ta && ta.value) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight + 2, 160) + 'px'; }
+  if (hadFocus && ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+}
+
+// ------------------------------------------------------------------ settings
+const settings = { path: null, data: null, checkup: null, selftest: null, open: {}, draft: {}, errors: {}, failed: false };
+const LISTS = {
+  memory: { title: 'What Claude remembers', short: 'Memory', none: 'Nothing is remembered yet.', add: 'Add a memory' },
+  mcp: { title: 'Connected tools', short: 'Extra tools', none: 'No extra tools yet.', add: 'Add a tool' },
+  agents: { title: 'Your helpers', short: 'Helpers', none: 'No helpers yet.', add: 'Add a helper' },
+  skills: { title: 'Your skills', short: 'Skills', none: 'No skills yet.', add: 'Add a skill' },
+  extensions: { title: 'Your add-ons', short: 'Add-ons', none: 'No add-ons yet.', add: 'Add an add-on' },
+};
+const SETTING_HELP = {
+  memory: 'Facts Claude should always know about this project. Nothing is remembered unless you add it here.',
+  mcp: 'Extra tools Claude can use, such as files or databases. Each one is a program or a web address.',
+  agents: 'Helpers with their own instructions, for jobs like reviewing or exploring.',
+  skills: 'Written know-how Claude loads only when a task needs it.',
+  extensions: 'Small programs that add commands to Prism.',
+};
+const CHECK_LEVEL = {
+  problem: { word: 'Needs you', icon: 'error', status: 'error' },
+  warn: { word: 'Note', icon: 'info', status: 'waiting' },
+  ok: { word: 'OK', icon: 'ok', status: 'ok' },
+};
+
+async function openSettings() {
+  renderSettings();
+  if (rpc.up) await loadSettings();
+}
+async function loadSettings() {
+  if (!app.project) return;
+  const path = app.project;
+  if (settings.path !== path) Object.assign(settings, { path, data: null, checkup: null, selftest: null, draft: {}, errors: {}, failed: false });
+  try {
+    const [d, c] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path })]);
+    if (path !== app.project) return;
+    settings.data = d; settings.checkup = c.lines; settings.failed = false;
+    } catch (e) {
+    if (e.link) return;
+    settings.failed = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The settings couldn't be read.";
+  }
+  if (app.tab === 'settings') renderSettings();
+}
+// Make a change on the computer that holds the project, then read everything again.
+async function change(call, okText, failText, key) {
+  try {
+    const r = await call();
+    toast(okText || (r && r.message) || 'Saved');
+    settings.errors[key] = null;
+    await loadSettings();
+    return true;
+  } catch (e) {
+    if (e.link) { toast('Reconnecting. Try again in a moment.'); return false; }
+    settings.errors[key] = { text: failText, details: e.message };
+    renderSettings();
+    return false;
+  }
+}
+
+function themeSetting() {
   const cur = localStorage.getItem('prism.theme') || 'system';
   const pick = (t) => {
     if (t === 'system') { localStorage.removeItem('prism.theme'); delete document.documentElement.dataset.theme; }
     else { localStorage.setItem('prism.theme', t); document.documentElement.dataset.theme = t; }
     renderSettings();
   };
-  $('#view-settings').replaceChildren(
-    h('div', { class: 'app-setting' }, h('span', { class: 'ui-label', id: 'theme-label' }, 'Theme'),
-      h('div', { class: 'app-segment', role: 'group', 'aria-labelledby': 'theme-label' },
-        [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([t, label]) =>
-          h('button', { class: 'ui-btn', type: 'button', 'aria-pressed': String(cur === t), onclick: () => pick(t) }, label)))),
-    h('p', { class: 'ui-secondary', style: 'padding-top:12px' }, 'More settings are coming soon.'));
+  return h('div', { class: 'app-setting' }, h('span', { class: 'ui-label', id: 'theme-label' }, 'Theme'),
+    h('div', { class: 'app-segment', role: 'group', 'aria-labelledby': 'theme-label' },
+      [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([t, label]) =>
+        h('button', { class: 'ui-btn', type: 'button', 'aria-pressed': String(cur === t), onclick: () => pick(t) }, label))));
+}
+
+function checkupSection() {
+  const order = ['problem', 'warn', 'ok'];
+  const lines = (settings.checkup || []).slice().sort((a, b) => order.indexOf(a.level) - order.indexOf(b.level));
+  const bad = lines.filter((l) => l.level !== 'ok').length;
+  const draft = settings.draft;
+  const run = (call, okText, failText) => change(call, okText, failText, 'checkup');
+  const fix = (l) => {
+    if (!l.fix) return null;
+    switch (l.fix.id) {
+      case 'set_up_folder':
+        return h('button', { class: 'ui-btn', type: 'button', onclick: () => run(() => rpc.call('init', { path: settings.path }), 'Folder set up', "The folder couldn't be set up.") }, l.fix.label);
+      case 'sandbox_on':
+        return h('button', { class: 'ui-btn', type: 'button', onclick: () => run(() => rpc.call('settings.set', { path: settings.path, key: 'sandbox', value: true }), 'Commands now run in a sandbox', "The sandbox setting couldn't be saved.") }, l.fix.label);
+      case 'set_check': {
+        const save = () => {
+          const cmd = (draft.check || '').trim();
+          if (!cmd) { toast('Type the command that checks your project, then Set a check.'); return; }
+          draft.check = '';
+          run(() => rpc.call('settings.set', { path: settings.path, key: 'check', value: cmd }), 'Check saved', "That check couldn't be saved.");
+        };
+        const input = h('input', {
+          class: 'ui-input', type: 'text', 'aria-label': 'Check command', placeholder: 'For example: npm test', value: draft.check || '',
+          oninput: (e) => { draft.check = e.target.value; },
+          onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } },
+        });
+        return h('div', { class: 'app-fixrow' }, input, h('button', { class: 'ui-btn', type: 'button', onclick: save }, l.fix.label));
+      }
+      case 'sandbox_test':
+        return h('button', {
+          class: 'ui-btn', type: 'button', disabled: settings.selftest === 'running',
+          onclick: async () => {
+            settings.selftest = 'running'; renderSettings();
+            try { settings.selftest = (await rpc.call('checkup.selftest', { path: settings.path })).lines; }
+            catch (e) { settings.selftest = e.link ? null : [{ level: 'problem', text: "The sandbox couldn't be tried." }]; }
+            renderSettings();
+          },
+        }, l.fix.label);
+      case 'install_claude':
+        return h('span', { class: 'ui-secondary' }, 'Install it on the computer that runs Prism, then check again.');
+      case 'sign_in':
+        return h('span', { class: 'ui-secondary' }, 'Sign in on the computer that runs Prism, then check again.');
+      default:
+        return null;
+    }
+  };
+  const test = (l) => {
+    if (!l.fix || l.fix.id !== 'sandbox_test' || !settings.selftest) return null;
+    if (settings.selftest === 'running') return h('span', { class: 'ui-secondary' }, 'Trying the sandbox (the first time takes up to a minute)');
+    return h('div', { class: 'app-selftest' }, settings.selftest.map((s) => h('div', { class: 'app-check', 'data-status': s.level === 'ok' ? 'ok' : 'error' },
+      h('span', { class: 'ui-status' }, icon(s.level === 'ok' ? 'ok' : 'error'), s.level === 'ok' ? 'OK' : 'Failed'),
+      h('span', { class: 'app-check-text' }, s.text))));
+  };
+  const row = (l) => {
+    const st = CHECK_LEVEL[l.level] || CHECK_LEVEL.warn;
+    return h('div', { class: 'app-check', 'data-status': st.status },
+      h('span', { class: 'ui-status' }, icon(st.icon), st.word),
+      h('span', { class: 'app-check-text' }, l.text), fix(l), test(l));
+  };
+  return section('checkup', 'Check setup', bad ? `${bad} to look at` : 'All good', settings.open.checkup ?? bad > 0,
+    [h('p', { class: 'ui-secondary' }, 'What works on this computer and in this folder, and the one thing to do about each problem.'),
+      settings.errors.checkup ? errorBox(settings.errors.checkup.text, settings.errors.checkup.details) : null,
+      ...lines.map(row)]);
+}
+
+function listSection(key) {
+  const L = LISTS[key];
+  const d = settings.data;
+  const draft = settings.draft;
+  const rm = (label, rmKey, okText, failText, word) => h('button', {
+    class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `${word || 'Remove'} ${label}`,
+    onclick: () => change(() => rpc.call('settings.remove', { path: settings.path, section: key, key: rmKey }), okText, failText, key),
+  }, word || 'Remove');
+  const row = (name, detail, action) => h('div', { class: 'app-item' },
+    h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, name), detail ? h('span', { class: 'app-item-detail' }, detail) : null), action);
+  const field = (id, label, placeholder) => h('div', { class: 'ui-field' },
+    h('label', { for: `f-${key}-${id}` }, label),
+    h('input', { class: 'ui-input', id: `f-${key}-${id}`, type: 'text', placeholder, value: draft[`${key}.${id}`] || '', oninput: (e) => { draft[`${key}.${id}`] = e.target.value; } }));
+  const dv = (id) => (draft[`${key}.${id}`] || '').trim();
+  const add = (label, textOf, okText, failText, clear) => h('button', {
+    class: 'ui-btn ui-btn-primary', type: 'button',
+    onclick: async () => {
+      const text = textOf();
+      if (!text.replace(/[|\s]/g, '')) return;
+      if (await change(() => rpc.call('settings.add', { path: settings.path, section: key, text: text.replace(/\s*\|\s*$/, '') }), okText, failText, key)) {
+        for (const c of clear) delete draft[`${key}.${c}`];
+        renderSettings();
+      }
+    },
+  }, label);
+  const nameFail = "couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.";
+  let items; let form;
+  if (key === 'memory') {
+    items = d.memory.map((line, i) => row(line.replace(/^- /, ''), '', rm(`memory ${i + 1}`, String(i + 1), 'Forgotten', "That memory couldn't be removed.", 'Forget')));
+    form = [field('text', 'New memory', 'For example: we use tabs, not spaces'),
+      add('Remember this', () => dv('text'), 'Remembered', "That couldn't be saved as a memory. A memory is one line of text.", ['text'])];
+  } else if (key === 'mcp') {
+    items = d.mcp.map((m) => row(m.name, m.detail, rm(`tool ${m.name}`, m.name, `Tool ${m.name} removed`, "That tool couldn't be removed.")));
+    form = [field('name', 'Name', 'files'), field('cmd', 'Command or web address', 'npx my-server, or https://example.com/mcp'),
+      add('Add tool', () => `${dv('name')} ${dv('cmd')}`, 'Tool added', "That tool couldn't be added. Give a name, then a command or a web address.", ['name', 'cmd'])];
+  } else if (key === 'agents') {
+    items = d.agents.map((a) => row(a.name, (a.builtin ? 'Built in · ' : '') + a.description + (a.model ? ` · ${a.model}` : ''),
+      a.builtin ? null : rm(`helper ${a.name}`, a.name, `Helper ${a.name} removed`, "That helper couldn't be removed.")));
+    form = [field('name', 'Name', 'reviewer'), field('desc', 'What it is for', 'Reviews changes for mistakes'),
+      add('Add helper', () => `${dv('name')} | ${dv('desc')}`, 'Helper added',
+        `That helper ${nameFail}`, ['name', 'desc'])];
+  } else if (key === 'skills') {
+    items = d.skills.map((s) => row(s.name, s.detail, rm(`skill ${s.name}`, s.name, `Skill ${s.name} removed`, "That skill couldn't be removed.")));
+    form = [field('name', 'Name', 'release-checklist'), field('desc', 'When to use it', 'Use when preparing a release'),
+      add('Add skill', () => `${dv('name')} | ${dv('desc')}`, 'Skill added', `That skill ${nameFail}`, ['name', 'desc'])];
+  } else {
+    const word = { trusted: ['Trusted', 'ok', 'ok'], failed: ['Failed to load', 'error', 'error'], untrusted: ['Not trusted yet', 'lock', 'waiting'] };
+    items = d.extensions.map((e) => {
+      const w = word[e.state] || word.untrusted;
+      const name = e.file.replace(/\.js$/, '');
+      const el = row(name, null, rm(`add-on ${name}`, name, `Add-on ${name} removed`, "That add-on couldn't be removed."));
+      $('.app-item-main', el).append(h('span', { class: 'ui-status', 'data-status': w[2] }, icon(w[1]), w[0]));
+      return el;
+    });
+    form = [field('name', 'Name', 'my-add-on'),
+      add('Add add-on', () => dv('name'), 'Add-on added. It is not trusted yet.', `That add-on ${nameFail}`, ['name'])];
+    if (d.extensions.some((e) => e.state !== 'trusted')) {
+      form.push(h('p', { class: 'ui-secondary' }, 'Add-ons are code that runs with your rights on the computer that runs Prism. Read and trust them in the desktop app.'));
+    }
+  }
+  const err = settings.errors[key];
+  return section(key, L.short, String(items.length), settings.open[key] ?? false,
+    [h('p', { class: 'ui-secondary' }, SETTING_HELP[key]),
+      h('h3', { class: 'app-sub' }, L.title),
+      items.length ? h('div', { class: 'app-items' }, items) : h('p', { class: 'ui-secondary' }, L.none),
+      h('h3', { class: 'app-sub' }, L.add),
+      err ? errorBox(err.text, err.details) : null,
+      h('div', { class: 'ui-form' }, form)]);
+}
+
+// The keys only the user's own settings file may set (the core's protected keys).
+function userLevelNote() {
+  const cfg = (settings.data && settings.data.config) || {};
+  const names = [];
+  for (const [table, key] of [['models', 'base_url'], ['models', 'profile'], ['backends', 'command'], ['backends', 'cli']]) {
+    for (const [name, entry] of Object.entries(cfg[table] || {})) if (entry && entry[key]) names.push(`${table}.${name}.${key}`);
+  }
+  return h('div', { class: 'app-setting' },
+    h('span', { class: 'ui-secondary' }, 'Where a local model runs and which program runs a backend live in the user settings file on the computer that runs Prism. They can be read there, not changed here.'),
+    names.length ? h('details', { class: 'app-raw' }, h('summary', {}, 'Details'), h('pre', {}, names.join('\n'))) : null);
+}
+
+function renderSettings() {
+  const view = $('#view-settings');
+  if (!app.project) {
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(),
+      h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
+    return;
+  }
+  for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
+  const kids = [themeSetting()];
+  if (settings.failed) kids.push(errorBox(settings.failed));
+  else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
+  else kids.push(checkupSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
+  view.replaceChildren(h('div', { class: 'app-page' }, kids));
 }
 
 // ------------------------------------------------------------------ start
 buildTabs();
-soon('runs', 'Runs');
 soon('plan', 'Plan it with me');
-renderSettings();
 $('#project').addEventListener('change', (e) => {
   setProject(e.target.value);
   show(e.target.value ? 'chat' : 'home');
@@ -623,8 +1144,10 @@ $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {
   await loadProjects();
   if (chat.path) { await join(); status(); }
+  if (app.tab === 'runs') runsReconnected();
+  if (app.tab === 'settings') loadSettings();
 });
-rpc.onDown(() => status());
+rpc.onDown(() => { status(); watched.clear(); });
 setInterval(() => { if (rpc.up && app.tab === 'home' && !document.hidden) loadProjects(); }, 10000);
 show(app.tab);
 setLink('Connecting…');
