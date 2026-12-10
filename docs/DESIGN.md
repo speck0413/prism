@@ -747,15 +747,33 @@ cost), **Runs** (live dispatch table, totals by model),
   start or starts one with the first message (`session.start` with `routed`), sends with a `cid`,
   and reconnects by itself (0.5 s doubling to 8 s), attaching again from the last `seq`.
   End-to-end: `crates/prism/tests/web-e2e/run.sh` (Playwright at iPhone size, fake claude).
-- Remote access (`prism-core/src/access/`, feature `tls`; hosting threads in
+- In-app viewer (`prism-core/src/viewer.rs`, `crates/prism/src/web/viewer.js`): web pages and
+  the project's HTML files (a link in an answer, an `.html` file in Files, an HTML attachment,
+  `/open PATH-OR-ADDRESS`). The web app shows them over the whole window with the title or
+  address, Open in browser and an X at the top right (44 px, safe-area aware; Escape too). A
+  project file comes from `/api/view?path=&file=` (same-origin only), which redirects to
+  `/view/TOKEN/REL`: a random token, good for an hour, that opens that project's files read-only
+  (inside the project, no hidden folder but `.prism/uploads/`), served with `Content-Security-
+  Policy: sandbox allow-scripts` into an `<iframe sandbox="allow-scripts">`, so the page has an
+  origin of its own and cannot read the app's cookies or call `/api` or `/ws`. An outside page
+  shows in an iframe; one that refuses framing is noticed by a hidden `<object>` probe's load
+  failure (or a 12 s timeout), never by reading it, and gets "Open in browser". The desktop and
+  terminal apps open the same targets in the system browser: an embedded web view (wry) builds
+  but does not attach to eframe's winit window (no child web view on Wayland, and on X11 the
+  child view never came up beside winit's loop in a spike) and would make WebKitGTK a run-time
+  requirement on Linux.
+- Remote access (`prism-core/src/access/`, feature `web`; hosting threads in
   `crates/prism/src/hosting.rs`). Owner decision 2026-12-10: Prism has no transport of its own.
   Remote control is `prism remote` over the system `ssh` (see "Remote development"; over a tailnet,
   plain ssh or Tailscale SSH to the machine's tailnet name), and the web app is reached over
   Tailscale (`tailscale serve` gives it HTTPS) or by IP/hostname on a trusted network. Prism's own
-  TLS transport (`prism serve`, `tls://` addresses, `prism remote pair`, the `control` and
-  `control_port` settings, `serve-host.lock`) is **dropped** from the spec; its code is still in the
-  tree until it is removed (listed in `docs/REMOTE.md`, "Dropped: Prism's own TLS transport"), and
-  nothing below describes it. The web app is this computer's own, so its settings are only in the
+  TLS transport (`prism serve`, `tls://`, `prism remote pair`, `[remote] control`) is removed.
+  Settings > Remote access shows **Control this computer from another one**
+  (`access/control.rs`): Over ssh and Over Tailscale SSH, each with the commands this computer
+  needs once for its OS (ssh server on, firewall; `tailscale set --ssh`), run like the recipe
+  commands below, and the commands for the other computer (`ssh-copy-id`, `prism remote check`,
+  `prism remote add HOST:PATH`) with this computer's address and the open project filled in, Copy
+  only. The web app is this computer's own, so its settings are only in the
   user file, `[remote]`: `web` (on/off), `web_recipe` (`ip`, `hostname` or `tailscale`, default
   `tailscale`), `web_address`, `web_hostname`, `web_port` (6080). A project file cannot set
   them (`userprefs` drops the whole table with a warning). Any Prism hosts them: the terminal app
@@ -787,7 +805,7 @@ cost), **Runs** (live dispatch table, totals by model),
   `PRISM_ELEVATE_WITH` (a fake password prompt). User guide: `docs/REMOTE.md`, "Remote access".
   `prism web status` (and Settings) reports what a running `prism web --listen` serves (its
   address, plain HTTP, recipe "none"), not the recipe in the settings.
-- Notifications (`prism-core/src/push.rs`, feature `tls`): standard Web Push, no async runtime and
+- Notifications (`prism-core/src/push.rs`, feature `web`): standard Web Push, no async runtime and
   no new crypto crate (ring). The VAPID key pair (RFC 8292, P-256) is made on first use and kept in
   the user settings folder, `<prefs>/push/vapid.json` (0600), never in a project; subscriptions
   are `<prefs>/push/subscriptions.json` (0600), one per browser, tied to its paired-browser id when

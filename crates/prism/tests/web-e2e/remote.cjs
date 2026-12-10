@@ -1,7 +1,9 @@
 // Settings > Remote access and the pairing page, at phone size (see run.sh: a fake `tailscale`
 // and a fake password prompt; nothing real is escalated or published). Starts `prism web start`
 // By IP on loopback, pairs the phone with the code it prints, then drives the section: a new code,
-// remote control on, the Tailscale recipe with its command Run, a restart, and Remove.
+// controlling this computer from another one (ssh and Tailscale SSH recipes, Run through the
+// prompt, Copy only for the other computer), the Tailscale recipe with its command Run, a restart,
+// and Remove.
 const { webkit, chromium, devices } = require('playwright');
 const { spawn } = require('child_process');
 const path = require('path');
@@ -54,9 +56,9 @@ function check(cond, what) {
 (async () => {
   fs.mkdirSync(PREFS, { recursive: true });
   const port = await freePort();
-  const control = await freePort();
+  // A file from before remote control went to ssh: its old keys are left alone.
   fs.writeFileSync(path.join(PREFS, 'prism.toml'),
-    `[remote]\nweb = true\nweb_recipe = "ip"\nweb_address = "127.0.0.1"\nweb_port = ${port}\ncontrol_port = ${control}\n`);
+    `[remote]\nweb = true\nweb_recipe = "ip"\nweb_address = "127.0.0.1"\nweb_port = ${port}\ncontrol = true\ncontrol_port = 7443\n`);
   const kind = process.env.WEB_BROWSER === 'webkit' ? webkit : chromium;
   const browser = await kind.launch();
   let code = await start();
@@ -115,16 +117,49 @@ function check(cond, what) {
     check(/^\d{3}-\d{3}$/.test(shown), `a new code shows as XXX-XXX (${shown})`);
     await shot(page, 'remote-new-code', sec.locator('[data-remote-status=web]'));
 
-    // Remote control on: it starts here with its own pairing code.
-    await page.getByRole('switch', { name: 'Remote control' }).click();
-    await sec.locator('[data-remote-status=control]', { hasText: 'Running' }).waitFor({ timeout: 15000 });
-    await sec.locator('.app-addr-text', { hasText: `tls://127.0.0.1:${control}` }).waitFor();
-    await shot(page, 'remote-control-on', sec.locator('.app-switch').nth(1));
-    await page.getByRole('switch', { name: 'Remote control' }).click();
-    await sec.locator('[data-remote-status=control]').waitFor({ state: 'detached' });
+    // Control this computer from another one: no switch and no server, ssh recipes instead.
+    check(await page.getByRole('switch', { name: 'Remote control' }).count() === 0, 'there is no Remote control switch');
+    check(await sec.locator('[data-remote-status=control]').count() === 0, 'and no remote control server');
+    const head = sec.locator('#control-head');
+    await head.waitFor();
+    check((await head.innerText()) === 'Control this computer from another one', 'the section says Control this computer from another one');
+    const ways = sec.getByRole('group', { name: 'How the other computer reaches this one' });
+    check(await ways.getByRole('button', { name: 'Over Tailscale SSH' }).getAttribute('aria-pressed') === 'true', 'Over Tailscale SSH is shown first when Tailscale runs');
+    const ctl = sec.locator('.app-control[data-way=tailscale]');
+    await sec.locator('.app-addr-text', { hasText: /@devai\.tail1\.ts\.net$/ }).waitFor();
+    const tsCmd = ctl.locator('[data-cmd=tailscale-ssh]');
+    check((await tsCmd.locator('.app-cmd-text').innerText()) === 'tailscale set --ssh', 'this computer: tailscale set --ssh');
+    const addCmd = ctl.locator('[data-cmd=there-add]');
+    const addText = await addCmd.locator('.app-cmd-text').innerText();
+    check(/^prism remote add \S+@devai\.tail1\.ts\.net:~\/your-project$/.test(addText), `the other computer: ${addText}`);
+    check(await addCmd.getByRole('button', { name: /^Run:/ }).count() === 0 && await addCmd.getByRole('button', { name: /^Copy:/ }).count() === 1, "the other computer's commands are Copy only");
+    check((await ctl.locator('.app-cmd-text').allInnerTexts()).every((t) => !t.includes('sudo')), 'no command says sudo');
+    await shot(page, 'control-tailscale', head);
+    await tsCmd.getByRole('button', { name: /^Run:/ }).click();
+    const sheet0 = page.locator('dialog#confirm');
+    await sheet0.waitFor();
+    check((await sheet0.innerText()).includes('tailscale set --ssh'), 'tailscale set --ssh is shown before it runs');
+    await sheet0.getByRole('button', { name: 'Run' }).click();
+    await tsCmd.locator('.app-check', { hasText: 'Done' }).waitFor({ timeout: 15000 });
+    check(fs.readFileSync(PROMPT_LOG, 'utf8').includes('sh -c tailscale set --ssh'), 'it went through the (fake) password prompt, never sudo');
+    await shot(page, 'control-tailscale-ran', tsCmd);
+    await ways.getByRole('button', { name: 'Over ssh' }).click();
+    const ssh = sec.locator('.app-control[data-way=ssh]');
+    await ssh.waitFor();
+    const sshTarget = await sec.locator('.app-addr-text', { hasText: /^\S+@/ }).innerText();
+    check(/^\S+@(\d+\.\d+\.\d+\.\d+|\S+)$/.test(sshTarget), `ssh: the other computer logs in as ${sshTarget}`);
+    const sshCmds = await ssh.locator('.app-cmd-text').allInnerTexts();
+    check(sshCmds.some((t) => t.startsWith('systemctl enable --now ssh')), `this computer: turn on the ssh server (${sshCmds.join(' | ')})`);
+    check(sshCmds.includes(`prism remote check ${sshTarget}`) && sshCmds.includes(`ssh-copy-id ${sshTarget}`), 'the other computer: ssh-copy-id and prism remote check with the address filled in');
+    check(sshCmds.every((t) => !t.includes('sudo')), 'no ssh command says sudo');
+    const sizes2 = await sec.locator('.app-control button.ui-btn').evaluateAll((bs) => bs.filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().height));
+    check(sizes2.every((s) => s >= 43), `44 px touch targets in the control recipes (${sizes2.join(',')})`);
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'the recipes fit the phone');
+    await shot(page, 'control-ssh', head);
+    await ways.getByRole('button', { name: 'Over Tailscale SSH' }).click();
 
     // The Tailscale recipe: a restart is asked for, and its one command runs through the prompt.
-    await page.getByRole('button', { name: 'Over Tailscale' }).click();
+    await page.getByRole('button', { name: 'Over Tailscale', exact: true }).click();
     await sec.getByText('Restart to use them').waitFor();
     await sec.locator('.app-addr-text', { hasText: `https://devai.tail1.ts.net:${port}/` }).waitFor();
     const cmd = sec.locator('[data-cmd=tailscale-operator]');
@@ -155,7 +190,7 @@ function check(cond, what) {
     check(!(await sec.getByText('Restart to use them').count()), 'no restart asked for any more');
     check(fs.readFileSync(TS_LOG, 'utf8').includes(`serve --bg --https=${port} http://127.0.0.1:${port}`), 'tailscale serve publishes it');
     check(await sec.locator('.app-paircode').count() === 0, 'no pairing over Tailscale');
-    await shot(page, 'remote-over-tailscale', sec.locator('.app-segment'));
+    await shot(page, 'remote-over-tailscale', sec.locator('.app-segment').first());
 
     // Back to By IP, then Remove this phone: the next visit gets the pair page again.
     await page.getByRole('button', { name: 'By IP' }).click();

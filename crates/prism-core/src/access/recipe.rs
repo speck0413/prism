@@ -410,26 +410,6 @@ fn https_origin(name: &str, port: u16) -> String {
     }
 }
 
-/// The address remote control listens on: the Tailscale address when the web app goes over
-/// Tailscale, else the chosen one.
-pub fn control_listen(
-    s: &RemoteSettings,
-    ts: Option<&Tailnet>,
-    ifaces: &[Iface],
-) -> Result<String> {
-    if s.web_recipe == Recipe::Tailscale {
-        let ts = ts.ok_or_else(|| anyhow!("Tailscale is not running on this computer."))?;
-        return ts
-            .ips
-            .iter()
-            .find(|i| !i.contains(':'))
-            .or(ts.ips.first())
-            .cloned()
-            .ok_or_else(|| anyhow!("Tailscale has no address for this computer."));
-    }
-    Ok(chosen_ip(s, ifaces)?.to_string())
-}
-
 // ------------------------------------------------------------------ origins
 
 /// Which pages may open the WebSocket and post: `http://HOST` when HOST is an address,
@@ -551,9 +531,6 @@ pub fn commands(
     let mut ports = Vec::new();
     if s.web_recipe != Recipe::Tailscale {
         ports.push(("web", "the web app", s.web_port));
-        if s.control {
-            ports.push(("control", "remote control", s.control_port));
-        }
     }
     for (id, what, port) in ports {
         match os {
@@ -716,15 +693,30 @@ pub fn elevated(
     })
 }
 
-/// Run one of the recipe's commands by its id, through the OS's prompt when it needs the
-/// administrator.
+/// Run one of this computer's commands by its id (the web app's recipe, or a step that lets
+/// another computer control this one), through the OS's prompt when it needs the administrator.
+/// Steps meant for the other computer are never run here.
 pub fn run_command(id: &str, runner: &dyn Runner) -> Result<Ran> {
     let s = super::load();
     let os = Os::this();
-    let cmd = commands(&s, os, &present, &user_name())
+    let user = user_name();
+    let mut all = commands(&s, os, &present, &user);
+    if all.iter().all(|c| c.id != id) {
+        let ways = super::control::ways(
+            os,
+            &present,
+            &user,
+            tailnet().ok().as_ref(),
+            &interfaces(),
+            &hostnames(),
+            "",
+        );
+        all.extend(ways.into_iter().flat_map(|w| w.here));
+    }
+    let cmd = all
         .into_iter()
         .find(|c| c.id == id && !c.command.is_empty())
-        .ok_or_else(|| anyhow!("There is no command {id:?} for this recipe."))?;
+        .ok_or_else(|| anyhow!("There is no command {id:?} for this computer."))?;
     run(&cmd, os, &present, runner)
 }
 
@@ -861,14 +853,6 @@ mod tests {
             "https://devai.tail1.ts.net:6090/"
         );
         assert!(web_url(&tsr, None, &names, &ifaces()).is_err());
-        assert_eq!(
-            control_listen(&tsr, Some(&t), &ifaces()).unwrap(),
-            "100.88.1.2"
-        );
-        assert_eq!(
-            control_listen(&ip, None, &ifaces()).unwrap(),
-            "192.168.1.20"
-        );
         // No address chosen: the first one that is not loopback.
         let mut first = s(Recipe::Ip);
         first.web_address.clear();
@@ -950,7 +934,7 @@ mod tests {
 
     #[test]
     fn commands_per_recipe_and_os() {
-        let mut ip = s(Recipe::Ip);
+        let ip = s(Recipe::Ip);
         let linux = commands(&ip, Os::Linux, &all, "speck");
         assert_eq!(
             linux.iter().map(|c| c.command.as_str()).collect::<Vec<_>>(),
@@ -963,14 +947,12 @@ mod tests {
         let bare = commands(&ip, Os::Linux, &none, "speck");
         assert_eq!(bare.len(), 1);
         assert!(bare[0].command.is_empty() && bare[0].note.is_some());
-        ip.control = true;
-        ip.control_port = 7444;
-        let both = commands(&ip, Os::Windows, &all, "speck");
-        assert_eq!(both.len(), 2);
-        assert!(both[0]
+        let win = commands(&ip, Os::Windows, &all, "speck");
+        assert_eq!(win.len(), 1);
+        assert!(win[0]
             .command
             .starts_with("netsh advfirewall firewall add rule"));
-        assert!(both[1].command.ends_with("localport=7444"));
+        assert!(win[0].command.ends_with("localport=6090"));
         let mac = commands(&s(Recipe::Hostname), Os::Macos, &all, "speck");
         assert!(mac[0].command.contains("socketfilterfw --add"));
         let ts = s(Recipe::Tailscale);

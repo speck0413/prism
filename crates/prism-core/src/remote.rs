@@ -9,7 +9,7 @@
 use crate::api::{self, bad_reply, Attached, LinkDown, LinkState, SessionRow};
 use crate::breakdown::Breakdown;
 use crate::client::{
-    self, AutoTransport, CallError, Client, HelloOptions, Msg, OpenError, Transport,
+    self, CallError, Client, HelloOptions, Msg, OpenError, SshTransport, Transport,
 };
 use crate::dashboard::Summary;
 use crate::engine::DispatchRecord;
@@ -64,10 +64,10 @@ pub struct Remote {
 }
 
 impl Default for Remote {
-    /// ssh for ssh hosts, the direct TLS transport for `tls://` addresses.
+    /// The system ssh client.
     fn default() -> Self {
         Self {
-            transport: Arc::new(AutoTransport),
+            transport: Arc::new(SshTransport),
             retry: Retry::default(),
         }
     }
@@ -104,9 +104,6 @@ pub enum Fix {
     /// prism is missing or too old on the host: this command, run on this machine, puts the
     /// right one there.
     Install { command: String },
-    /// A `tls://` address that was never paired: this command, run once in a terminal on this
-    /// machine (it asks for the code the server shows), pairs. Pairing is not done in the app.
-    Pair { command: String },
 }
 
 /// A problem opening `host`, in plain words, with what can be done about it.
@@ -132,14 +129,6 @@ pub fn diagnose(host: &str, r: &Result<Hello, OpenError>) -> Option<Diagnosis> {
         })
     };
     match r {
-        Err(OpenError::Unreachable(e)) if e.downcast_ref::<client::NotPaired>().is_some() => {
-            let command = e.downcast_ref::<client::NotPaired>().expect("checked").command();
-            d(
-                format!("This computer has not been paired with {host} yet. Pair once in a terminal (it asks for the code the server shows), then try again."),
-                Fix::Pair { command },
-                false,
-            )
-        }
         Err(OpenError::Unreachable(e)) => d(
             format!("I can't reach {host}."),
             Fix::Retry,

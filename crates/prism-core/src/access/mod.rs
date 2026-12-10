@@ -1,7 +1,8 @@
-//! Remote access: whether this computer serves the phone web app and `prism serve` (remote
-//! control), how the web app is reached (a recipe), who hosts each, and the one-time pairing of
-//! browsers. Settings > Remote access in the web app, the desktop window and the terminal app all
-//! read and change it through this module; `prism web` and `prism serve` host what it says.
+//! Remote access: whether this computer serves the phone web app, how it is reached (a recipe),
+//! who hosts it, the one-time pairing of browsers, and how another computer controls this one
+//! (ssh or Tailscale SSH; Prism listens on nothing for that). Settings > Remote access in the web
+//! app, the desktop window and the terminal app all read and change it through this module;
+//! `prism web` hosts what it says.
 //!
 //! The settings are the user's own (`[remote]` in the user settings file, never a project's):
 //! a project is shared, and what this computer listens on must not travel with it.
@@ -12,7 +13,9 @@
 //!   accepts, the commands a recipe needs on this OS and running them through the OS's own
 //!   password prompt.
 //! * [`pairing`]: the six-digit code and the paired browsers.
+//! * [`control`]: the ssh and Tailscale SSH recipes for controlling this computer from another.
 
+pub mod control;
 pub mod host;
 pub mod pairing;
 pub mod recipe;
@@ -26,8 +29,6 @@ pub use recipe::Recipe;
 
 /// The port the web app listens on unless the settings say another.
 pub const DEFAULT_WEB_PORT: u16 = 6080;
-/// The port `prism serve` listens on unless the settings say another.
-pub const DEFAULT_CONTROL_PORT: u16 = 7443;
 
 /// `[remote]` in the user settings file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,9 +42,6 @@ pub struct RemoteSettings {
     /// By hostname: the name shown and accepted. Empty: this computer's name.
     pub web_hostname: String,
     pub web_port: u16,
-    /// Host `prism serve` (remote control) on the Tailscale address (or the chosen address).
-    pub control: bool,
-    pub control_port: u16,
 }
 
 impl Default for RemoteSettings {
@@ -54,8 +52,6 @@ impl Default for RemoteSettings {
             web_address: String::new(),
             web_hostname: String::new(),
             web_port: DEFAULT_WEB_PORT,
-            control: false,
-            control_port: DEFAULT_CONTROL_PORT,
         }
     }
 }
@@ -65,14 +61,12 @@ impl RemoteSettings {
     pub fn enabled(&self, svc: Service) -> bool {
         match svc {
             Service::Web => self.web,
-            Service::Control => self.control,
         }
     }
 
     pub fn port(&self, svc: Service) -> u16 {
         match svc {
             Service::Web => self.web_port,
-            Service::Control => self.control_port,
         }
     }
 
@@ -112,14 +106,12 @@ pub fn try_load() -> Result<RemoteSettings> {
 }
 
 /// The keys `set` takes.
-pub const KEYS: [&str; 7] = [
+pub const KEYS: [&str; 5] = [
     "web",
     "web_recipe",
     "web_address",
     "web_hostname",
     "web_port",
-    "control",
-    "control_port",
 ];
 
 /// Change one `[remote]` key in the user settings file; a short sentence for the person.
@@ -149,16 +141,11 @@ pub fn set(key: &str, value: &Value) -> Result<String> {
         Ok(s)
     };
     let (text, said) = match key {
-        "web" | "control" => {
+        "web" => {
             let on = flag(value)?;
-            let what = if key == "web" {
-                "The web app"
-            } else {
-                "Remote control"
-            };
             (
                 on.to_string(),
-                format!("{what} is {}.", if on { "on" } else { "off" }),
+                format!("The web app is {}.", if on { "on" } else { "off" }),
             )
         }
         "web_recipe" => {
@@ -185,7 +172,7 @@ pub fn set(key: &str, value: &Value) -> Result<String> {
             (format!("\"{s}\""), "Address saved.".to_string())
         }
         "web_hostname" => (format!("\"{}\"", word(value)?), "Name saved.".to_string()),
-        "web_port" | "control_port" => {
+        "web_port" => {
             let p = port(value)?;
             (p.to_string(), format!("Port {p} saved."))
         }
@@ -208,7 +195,7 @@ pub struct ServiceView {
     pub status: Status,
     /// The status line in plain words.
     pub words: String,
-    /// The address to open (the web app) or to pair with (remote control); empty when unknown.
+    /// The address to open; empty when unknown.
     pub address: String,
     /// The running server was started with other settings: Restart uses the new ones.
     #[serde(default)]
@@ -227,7 +214,8 @@ pub struct ServiceView {
 pub struct Overview {
     pub settings: RemoteSettings,
     pub web: ServiceView,
-    pub control: ServiceView,
+    /// How another computer controls this one (ssh, Tailscale SSH).
+    pub control: Vec<control::Way>,
     /// This computer's addresses, to pick from.
     pub interfaces: Vec<recipe::Iface>,
     /// This computer's name and its `.local` name.
@@ -245,16 +233,14 @@ pub struct Overview {
     #[serde(default)]
     pub code_left: u64,
     pub browsers: Vec<pairing::Browser>,
-    /// Remote control's pairing code while it is hosted and one is shown.
-    #[serde(default)]
-    pub control_code: Option<String>,
     /// `linux`, `macos` or `windows`.
     pub os: String,
 }
 
 /// Work out the overview. `here` says which processes count as "this window" (this process, and
-/// the helper processes a desktop window started).
-pub fn overview(here: &[u32]) -> Overview {
+/// the helper processes a desktop window started); `project` is the folder the control recipes
+/// fill in (the open project, if any).
+pub fn overview(here: &[u32], project: Option<&str>) -> Overview {
     let settings = load();
     let ts = recipe::tailnet();
     let (tailscale, tailscale_problem) = match ts {
@@ -264,15 +250,8 @@ pub fn overview(here: &[u32]) -> Overview {
     let hostnames = recipe::hostnames();
     let interfaces = recipe::interfaces();
     let web_addr = recipe::web_url(&settings, tailscale.as_ref(), &hostnames, &interfaces);
-    let control_addr = recipe::control_listen(&settings, tailscale.as_ref(), &interfaces);
     let view = |svc: Service, addr: Result<String>| {
-        let address = match svc {
-            Service::Web => addr.as_ref().ok().cloned(),
-            Service::Control => addr
-                .as_ref()
-                .ok()
-                .map(|a| format!("tls://{a}:{}", settings.control_port)),
-        };
+        let address = addr.as_ref().ok().cloned();
         let status = host::status(svc, &settings, here);
         let holder = match &status {
             Status::RunningHere | Status::RunningElsewhere { .. } => host::holder(svc),
@@ -307,7 +286,18 @@ pub fn overview(here: &[u32]) -> Overview {
     let code = pairing::current().filter(|_| pairing);
     Overview {
         web: view(Service::Web, web_addr),
-        control: view(Service::Control, control_addr),
+        control: control::ways(
+            recipe::Os::this(),
+            &recipe::present,
+            &recipe::user_name(),
+            tailscale.as_ref(),
+            &interfaces,
+            &hostnames,
+            &control::project_spec(
+                project,
+                crate::rpc::home_dir().as_deref().and_then(|h| h.to_str()),
+            ),
+        ),
         commands: recipe::commands(
             &settings,
             recipe::Os::this(),
@@ -318,7 +308,6 @@ pub fn overview(here: &[u32]) -> Overview {
         code_left: code.as_ref().map_or(0, |c| c.left),
         code: code.map(|c| pairing::show(&c.code)),
         browsers: pairing::browsers(),
-        control_code: host::control_code(),
         os: recipe::Os::this().word().to_string(),
         settings,
         interfaces,
@@ -347,7 +336,11 @@ mod tests {
     fn remote_settings_default_and_parse() {
         let d = RemoteSettings::from_toml("").unwrap();
         assert_eq!(d, RemoteSettings::default());
-        assert!(!d.web && d.web_port == 6080 && d.control_port == 7443);
+        assert!(!d.web && d.web_port == 6080);
+        // A file from before remote control went to ssh still reads.
+        assert!(
+            RemoteSettings::from_toml("[remote]\ncontrol = true\ncontrol_port = 7443\n").is_ok()
+        );
         let s = RemoteSettings::from_toml(
             "[remote]\nweb = true\nweb_recipe = \"ip\"\nweb_address = \"192.168.1.5\"\nweb_port = 7000\n",
         )

@@ -22,6 +22,7 @@ ask | | | Ask mode: answers only; it can read the project but never changes it
 code | | | Code mode: it edits files and runs commands; each turn can be undone
 plan | | [new, feature or bug] | Plan mode: plans it with you, then makes the spec and the cards
 undo | | [turn] | Undo the last Code turn (or that turn): its files are put back
+open | | address or file | Open a web page or a project's HTML file over the whole window (the desktop and terminal apps: your browser)
 run:start | | words | Start a run with these words (a /test:... in front says how it is checked)
 run:answer | | | Show the run that waits for your choice
 test:run | | "command" | In front of a run: check it with this command

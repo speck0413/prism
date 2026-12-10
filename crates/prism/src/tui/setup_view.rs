@@ -42,7 +42,7 @@ fn about(s: Section) -> &'static str {
         Section::Models => {
             "A family name such as \"haiku\" follows the newest model; pinning fixes one."
         }
-        Section::Remote => "This computer's own: the phone web app and remote control.",
+        Section::Remote => "This computer's own: the phone web app, and controlling this computer from another one.",
         Section::Options => "How Prism looks and what it shows.",
     }
 }

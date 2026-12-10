@@ -234,7 +234,7 @@ pub fn build(
 ) -> Result<End> {
     let end = build_cards(ws, plan_id, r, ctl, split_over);
     // The person's phone hears how it ended (Settings > Notifications).
-    #[cfg(feature = "tls")]
+    #[cfg(feature = "web")]
     crate::push::build_ended(ws, plan_id, &end);
     end
 }

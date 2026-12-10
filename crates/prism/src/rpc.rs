@@ -183,16 +183,15 @@ impl Call {
 
 /// Run the server on the process's stdin and stdout until the client closes stdin.
 pub fn serve() -> anyhow::Result<()> {
-    serve_io(std::io::stdin().lock(), Box::new(std::io::stdout()))
+    serve_io_in(
+        std::io::stdin().lock(),
+        Box::new(std::io::stdout()),
+        Vec::new(),
+    )
 }
 
-/// Run the server on any line-oriented byte pipe (the TLS transport uses this) until the reader
-/// ends. The wire protocol is identical whatever carries it.
-pub fn serve_io(input: impl BufRead, out: Box<dyn Write + Send>) -> anyhow::Result<()> {
-    serve_io_in(input, out, Vec::new())
-}
-
-/// `serve_io` with folders besides the home folder that `fs.dirs` and `projects.add` may reach.
+/// Run the server on any line-oriented byte pipe (stdio, a WebSocket) until the reader ends, with
+/// folders besides the home folder that `fs.dirs` and `projects.add` may reach.
 pub fn serve_io_in(
     input: impl BufRead,
     out: Box<dyn Write + Send>,
@@ -1234,8 +1233,8 @@ fn plain(e: anyhow::Error) -> RpcError {
     err(ErrorKind::Internal, format!("{e}"))
 }
 
-fn remote_get(_c: &Call) -> Res {
-    let o = prism_core::access::overview(&[std::process::id()]);
+fn remote_get(c: &Call) -> Res {
+    let o = prism_core::access::overview(&[std::process::id()], c.opt_str("path")?);
     serde_json::to_value(o).map_err(internal)
 }
 
@@ -1243,7 +1242,7 @@ fn remote_set(c: &Call) -> Res {
     let key = c.str("key")?;
     let value = c.params.get("value").cloned().unwrap_or(Value::Null);
     let message = match key {
-        "web" | "control" => {
+        "web" => {
             let on = value
                 .as_bool()
                 .ok_or_else(|| err(ErrorKind::BadParams, format!("{key} is true or false")))?;
@@ -1274,10 +1273,6 @@ fn remote_code(c: &Call) -> Res {
         prism_core::access::Service::Web => {
             let code = prism_core::access::pairing::issue().map_err(plain)?;
             Ok(json!({ "code": prism_core::access::pairing::show(&code) }))
-        }
-        prism_core::access::Service::Control => {
-            prism_core::access::host::request_control_code().map_err(plain)?;
-            Ok(json!({ "message": "A new code is on its way." }))
         }
     }
 }

@@ -31,8 +31,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-/// Hosting the web app or remote control as Settings > Remote access says (`[remote]` in the
-/// user settings file).
+/// Hosting the web app as Settings > Remote access says (`[remote]` in the user settings file).
 #[derive(Subcommand)]
 enum HostAction {
     /// Host it here in the foreground (another Prism already hosting it: say so and exit)
@@ -198,33 +197,11 @@ enum Command {
     /// Detached sessions: a live backend session that keeps running without a terminal
     #[command(subcommand)]
     Session(SessionCommand),
-    /// Develop on another machine over SSH (system `ssh`, your ~/.ssh/config, no passwords) or tls://HOST:PORT/PATH
+    /// Develop on another machine over SSH or Tailscale SSH (system `ssh`, your ~/.ssh/config, no passwords)
     #[command(subcommand)]
     Remote(RemoteCommand),
     /// Speak JSON-RPC on stdin and stdout: the one entry point `remote` uses over ssh
     Rpc,
-    /// Serve `prism rpc` over TLS 1.3 for clients that cannot use ssh (private networks only; see docs/REMOTE.md)
-    #[command(args_conflicts_with_subcommands = true)]
-    Serve {
-        /// Host it as Settings > Remote access says (`start`, `stop`, `restart`, `status`)
-        #[command(subcommand)]
-        action: Option<HostAction>,
-        /// ADDRESS:PORT to listen on (a tailnet address such as 100.x.y.z:7443)
-        #[arg(long, default_value = prism_core::tls::DEFAULT_LISTEN)]
-        listen: String,
-        /// Allow listening on every interface (0.0.0.0 or ::)
-        #[arg(long)]
-        allow_public: bool,
-        /// Show a pairing code even when clients are already paired
-        #[arg(long)]
-        pair: bool,
-        /// List the paired clients and exit
-        #[arg(long, conflicts_with = "revoke")]
-        list_clients: bool,
-        /// Revoke a paired client by name and exit
-        #[arg(long, value_name = "NAME")]
-        revoke: Option<String>,
-    },
     /// Serve the phone and browser app: `start|stop|restart|status` as Settings > Remote access says, or --listen ADDRESS:PORT
     #[cfg(feature = "web")]
     #[command(args_conflicts_with_subcommands = true)]
@@ -441,6 +418,8 @@ enum RemoteCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Check HOST:PATH and add it to this computer's project list (the apps list it)
+    Add { target: String },
     /// Run `prism init` in HOST:PATH
     Init { target: String },
     /// Start or reuse a detached session on HOST:PATH and attach to it
@@ -467,13 +446,6 @@ enum RemoteCommand {
     Stop { target: String, id: Option<String> },
     /// List the sessions on HOST:PATH
     Sessions { target: String },
-    /// Pair with a `prism serve` at HOST:PORT: type the code it shows; pins its certificate
-    Pair {
-        addr: String,
-        /// Name this client goes by on the server (default: this machine's name)
-        #[arg(long)]
-        name: Option<String>,
-    },
 }
 
 #[derive(Subcommand)]
@@ -683,26 +655,6 @@ fn main() -> Result<()> {
         Some(Command::DetachExec { exit_file, args }) => sessions::detach_exec(&exit_file, &args),
         Some(Command::Detach { args }) => sessions::detach_run(&args),
         Some(Command::Rpc) => rpc::serve(),
-        Some(Command::Serve {
-            action: Some(a), ..
-        }) => host(prism_core::access::Service::Control, a),
-        Some(Command::Serve {
-            action: None,
-            listen,
-            allow_public,
-            pair,
-            list_clients,
-            revoke,
-        }) => match (list_clients, revoke) {
-            (true, _) => prism_core::tls::list_clients(),
-            (_, Some(name)) => prism_core::tls::revoke(&name),
-            _ => prism_core::tls::serve(&prism_core::tls::ServeOptions {
-                listen,
-                allow_public,
-                pair,
-                serve_rpc: |input, out| rpc::serve_io(input, out),
-            }),
-        },
         #[cfg(feature = "web")]
         Some(Command::Web {
             action: Some(a), ..
@@ -722,6 +674,7 @@ fn main() -> Result<()> {
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
             RemoteCommand::Install { host, yes } => remote::install(&host, yes),
+            RemoteCommand::Add { target } => remote::add(&target),
             RemoteCommand::Init { target } => remote::init(&target),
             RemoteCommand::Chat { target, model } => remote::chat(&target, model.as_deref()),
             RemoteCommand::Attach { target, id } => remote::attach(&target, id.as_deref()),
@@ -729,7 +682,6 @@ fn main() -> Result<()> {
             RemoteCommand::Logs { target, follow } => remote::logs(&target, follow),
             RemoteCommand::Stop { target, id } => remote::stop(&target, id.as_deref()),
             RemoteCommand::Sessions { target } => remote::sessions(&target),
-            RemoteCommand::Pair { addr, name } => prism_core::tls::pair(&addr, name.as_deref()),
         },
         Some(Command::Models { command }) => match command {
             None => commands::models_list(),

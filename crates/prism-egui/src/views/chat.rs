@@ -1519,10 +1519,28 @@ impl App {
         }
     }
 
+    /// Open a web page or a file of the project (`/open`, a link in an answer) in the system
+    /// browser: this window has no web view (winit and a GTK web view do not share a window on
+    /// Linux). `say`: tell what went wrong in the chat; a link that is neither is left alone.
+    fn open_target(&mut self, text: &str, say: bool) {
+        if text.starts_with("mailto:") {
+            (self.cfg.open_url)(text);
+            return;
+        }
+        let root = self.ws().map(|w| w.root.clone()).unwrap_or_default();
+        match prism_core::viewer::resolve(&root, text) {
+            Ok(prism_core::viewer::Target::Url(u)) => (self.cfg.open_url)(&u),
+            Ok(prism_core::viewer::Target::File { abs, .. }) => (self.cfg.open_path)(&abs),
+            Err(e) if say => self.chat.notice(e.to_string(), true),
+            Err(_) => {}
+        }
+    }
+
     /// The commands the window runs itself: runs, help, test prefixes alone. False: not one.
     fn front_end_command(&mut self, text: &str) -> bool {
         let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         match name {
+            "/open" => self.open_target(arg.trim(), true),
             "/run:start" => {
                 if arg.trim().is_empty() {
                     self.chat
@@ -1848,7 +1866,7 @@ impl App {
                             self.select_from(mine, &text);
                         }
                         if let Some(url) = link {
-                            (self.cfg.open_url)(&url);
+                            self.open_target(&url, false);
                         }
                         if let Some(id) = toggle {
                             if let Some(cp) = id.strip_prefix("undo:") {
@@ -1963,7 +1981,7 @@ impl App {
             }
         }
         if let Some(url) = link {
-            (self.cfg.open_url)(&url);
+            self.open_target(&url, false);
         }
         if let (Some(c), Some(sel)) = (clicked, self.chat.select.as_mut()) {
             sel.confirm_delete = false;

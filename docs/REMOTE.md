@@ -6,8 +6,8 @@ on the remote, so closing the laptop, losing Wi-Fi or quitting the terminal does
 Prism has no transport of its own (owner decision 2026-12-10). Remote control is ssh: every
 `remote` command takes `HOST:PATH`. Over a tailnet, use the machine's tailnet name with plain ssh or
 Tailscale SSH. The web app (your phone's Prism) is reached over Tailscale, where `tailscale serve`
-gives it HTTPS (see "Remote access" below). The direct TLS transport Prism once had is dropped (see
-"Dropped: Prism's own TLS transport").
+gives it HTTPS (see "Remote access" below). The direct TLS transport Prism once had is removed (see
+"Control this computer from another one").
 
 Any OS can be the host (Linux, macOS or Windows) and any OS can be the client. The transport is the
 system OpenSSH client, and the client runs exactly one thing on the host: `prism rpc`. Everything
@@ -25,6 +25,7 @@ is sh, zsh, cmd or PowerShell.
 ## Commands
     prism remote check HOST[:PATH]             prism path and version, OS and architecture, claude (path and version), signed in
     prism remote install HOST [--yes]          scp this binary to the host's per-OS install path (asks y/N)
+    prism remote add HOST:PATH                 check the host, then add the project to this computer's project list
     prism remote init HOST:PATH                prism init in PATH (the directory must exist)
     prism remote chat HOST:PATH [--model M]    start or reuse a detached session there, attach
     prism remote attach HOST:PATH [ID]         reattach; default: the newest session still running
@@ -294,28 +295,35 @@ Passwords, keys, tokens, `~/.claude` or any Claude credentials, and environment 
 file `prism` sends to a host is its own binary, only after you confirm (or pass `--yes`). The
 tmux launch forwards no `ANTHROPIC_*` or other credential variables.
 
-## Dropped: Prism's own TLS transport
-Owner decision 2026-12-10: Prism does not carry a transport of its own. Remote control is ssh (above);
-the web app goes over Tailscale (`tailscale serve` for HTTPS) or a trusted network (below). The
-`tls://` transport with SPAKE2 pairing and a pinned self-signed certificate is no longer part of the
-spec, and it should not be offered to people. Its code is still in the tree until it is removed:
+## Control this computer from another one
+Settings > Remote access (web app, desktop app and terminal app alike) has a section **Control
+this computer from another one**. Prism listens on nothing for this: the other computer's Prism
+logs in over ssh and runs `prism rpc` here (see "Commands" above). The section offers two ways,
+each with what this computer needs once (Copy, and Run through the system's own password prompt;
+Prism never runs `sudo`) and what to type on the other computer, with this computer's address and
+the open project filled in (Copy only: those run there):
 
-- `crates/prism-core/src/tls.rs` (the server, pairing, pinning verifier, `TlsTransport`; about 1,800
-  lines) and the `rustls`, `rcgen`, `spake2` dependencies of feature `tls`;
-- `crates/prism-core/src/client.rs` (`AutoTransport` sends `tls://` addresses to it) and the
-  `TLS_SCHEME` in `registry.rs`;
-- `prism serve` and `prism remote pair` (`crates/prism/src/main.rs`), and remote control hosting in
-  `crates/prism/src/hosting.rs` (`serve-host.lock`);
-- the `[remote] control` and `control_port` settings (`access/`), shown as "Remote control" in
-  Settings > Remote access of the web app (`src/web/app.js`), the desktop app
-  (`prism-egui/src/views/remote.rs`, and the pair hint in `connect.rs`) and the terminal app
-  (`tui/remote.rs`, `tui/remote_view.rs`);
-- tests: `crates/prism/tests/tls.rs`, `remote_tls_ws.rs` and the remote control part of
-  `tests/web-e2e/remote.cjs`.
+- **Over Tailscale SSH**: `tailscale set --ssh` here (Linux, and macOS with the open-source
+  tailscaled; Tailscale SSH cannot serve a Windows computer). Your tailnet's access rules decide
+  who may log in; no keys to copy. On the other computer:
 
-Feature `tls` also builds things that stay: the web app's pairing (`access/pairing.rs` uses the
-random and file helpers in `tls.rs`) and Web Push (`push.rs` posts over HTTPS with `rustls`). Those
-helpers move out of `tls.rs` when it is removed.
+      prism remote check you@this-computer.your-tailnet.ts.net
+      prism remote add you@this-computer.your-tailnet.ts.net:~/project
+
+- **Over ssh**: turn on the ssh server here (Linux: install `openssh-server` if missing, then
+  `systemctl enable --now ssh` (or `sshd`), and open port 22 in `ufw`/`firewalld` if one is on;
+  macOS: `systemsetup -setremotelogin on`, or System Settings > General > Sharing > Remote Login;
+  Windows: add the OpenSSH Server capability and start `sshd`). On the other computer, once:
+  `ssh-copy-id you@ADDRESS` (Prism never uses passwords), then the same `prism remote check` and
+  `prism remote add` with this computer's address.
+
+`prism remote add HOST:PATH` checks the host like `remote check` and then puts the project in that
+computer's project list, where the desktop, terminal and web apps show it.
+
+Prism's own TLS transport (`prism serve`, `tls://` addresses, `prism remote pair`, and the
+`[remote] control` / `control_port` settings) was removed (owner decision 2026-12-10). Old
+settings files that still have `control` or `control_port` are read without complaint; the keys do
+nothing.
 
 ## Remote access (the web app, hosted by any Prism)
 

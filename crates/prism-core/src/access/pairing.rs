@@ -8,7 +8,7 @@
 //! Every process reads them fresh, so a code shown by the desktop window works on the server a
 //! terminal app hosts, and Remove takes effect on the next request.
 
-use crate::tls::{locked, random, read_state, same, sha256_hex, write_private};
+use crate::secure::{hex, locked, random, read_state, same, sha256_hex, write_private};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -230,8 +230,8 @@ impl Store {
         match right {
             None => Ok(Tried::NoCode),
             Some(true) => {
-                let token = crate::tls::hex(&random(32)?);
-                let id = crate::tls::hex(&random(6)?);
+                let token = hex(&random(32)?);
+                let id = hex(&random(6)?);
                 let rec = Record {
                     id: id.clone(),
                     token_sha256: sha256_hex(token.as_bytes()),

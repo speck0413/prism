@@ -196,7 +196,7 @@ pub fn run_or_help(help: impl FnOnce() -> Result<()>) -> Result<()> {
     }
     let ws = crate::commands::workspace()?;
     let mut app = App::new(ws)?;
-    // Any running Prism may host the web app and remote control (Settings > Remote access).
+    // Any running Prism may host the web app (Settings > Remote access).
     crate::hosting::quiet();
     crate::hosting::spawn_ticker(None);
     enter()?;

@@ -970,6 +970,9 @@ impl Worker {
             "/run:start" | "/run:answer" => {
                 return self.note("Runs start and wait for you on the Runs screen.");
             }
+            "/open" => {
+                return self.note("Pages open in the app: the web app shows them over the window, the desktop and terminal apps in your browser.");
+            }
             n if n.starts_with("/test:") => {
                 return self
                     .note("Put it in front of a run: /run:start /test:none tidy the readme");

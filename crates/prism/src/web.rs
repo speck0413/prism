@@ -1,6 +1,6 @@
 //! `prism web`: the phone and browser front end. A small synchronous HTTP server (std only) serves
 //! the embedded page and upgrades `/ws` to a WebSocket; every WebSocket connection runs its own
-//! `rpc::serve_io`, one protocol line per text frame both ways (see docs/REMOTE.md). No async
+//! `rpc::serve_io_in`, one protocol line per text frame both ways (see docs/REMOTE.md). No async
 //! runtime: one thread per connection owns its socket and moves lines between the socket and two
 //! channels. `/api/projects` lists the projects under `--root` for the dashboard.
 //!
@@ -55,6 +55,11 @@ const FILES: &[(&str, &str, &[u8])] = &[
         "/app.js",
         "text/javascript; charset=utf-8",
         include_bytes!("web/app.js"),
+    ),
+    (
+        "/viewer.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/viewer.js"),
     ),
     (
         "/app.css",
@@ -311,6 +316,9 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
         return Ok(());
     };
     let root = ctx.root.as_path();
+    if let Some(rest) = req.path.strip_prefix("/view/") {
+        return view_file(&mut sock, &req, rest);
+    }
     if let Some(name) = &ctx.pairing {
         if req.path == "/api/pair" {
             return pair(&mut sock, &mut reader, &req, ctx, name);
@@ -341,6 +349,9 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     }
     if req.path == "/api/file" {
         return uploaded(&mut sock, &req, root);
+    }
+    if req.path == "/api/view" {
+        return view_start(&mut sock, &req, root);
     }
     if req.method == "POST" {
         return respond(
@@ -506,8 +517,9 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -598,6 +610,126 @@ fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
         Some(body) if body.len() <= MAX_UPLOAD => respond(sock, "200 OK", ctype, &body),
         _ => no(sock),
     }
+}
+
+// ---- the viewer: a project's HTML (and what it links to) in a sandbox ----
+
+/// How long a viewer link works.
+const VIEW_TTL: Duration = Duration::from_secs(3600);
+/// The most viewer links kept at once (the oldest go first).
+const VIEW_MAX: usize = 256;
+
+/// The viewer links handed out: a random token, the project folder it opens, when.
+fn views() -> &'static std::sync::Mutex<Vec<(String, PathBuf, std::time::Instant)>> {
+    static V: std::sync::OnceLock<std::sync::Mutex<Vec<(String, PathBuf, std::time::Instant)>>> =
+        std::sync::OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// Each path segment percent-encoded (`/` kept).
+fn encode_path(rel: &str) -> String {
+    rel.split('/')
+        .map(|seg| {
+            seg.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `GET /api/view?path=PROJECT&file=REL`, from this app's own page (an iframe or "Open in
+/// browser"): a redirect to `/view/TOKEN/REL`. The token opens that project's files read-only for
+/// an hour, so the page's own links (styles, pictures, other pages) work in the sandbox, which
+/// carries no cookie. Another site's request (`Sec-Fetch-Site`) gets nothing.
+fn view_start(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
+    let no = |sock: &mut TcpStream| {
+        respond(
+            sock,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found",
+        )
+    };
+    let cross = req
+        .header("Sec-Fetch-Site")
+        .is_some_and(|v| !matches!(v, "same-origin" | "none"));
+    if req.method != "GET" || cross {
+        return no(sock);
+    }
+    let (Some(ws), Some(file)) = (project(req, root), query_value(&req.query, "file")) else {
+        return no(sock);
+    };
+    let file = file.trim_start_matches('/').to_string();
+    if prism_core::viewer::confined(&ws.root, &file).is_none() {
+        return no(sock);
+    }
+    let token = prism_core::secure::hex(&prism_core::secure::random(16)?);
+    {
+        let mut v = views().lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|(_, _, at)| at.elapsed() < VIEW_TTL);
+        if v.len() >= VIEW_MAX {
+            v.remove(0);
+        }
+        v.push((token.clone(), ws.root.clone(), std::time::Instant::now()));
+    }
+    let location = format!("/view/{token}/{}", encode_path(&file));
+    respond_with(
+        sock,
+        "302 Found",
+        "text/plain; charset=utf-8",
+        &format!("Location: {location}\r\nReferrer-Policy: no-referrer\r\n"),
+        b"",
+    )
+}
+
+/// `GET /view/TOKEN/REL`: a file of the project the token opens. Served with a sandbox policy,
+/// so even opened on its own the page runs in an origin of its own: it cannot read this app's
+/// cookies or call its API.
+fn view_file(sock: &mut TcpStream, req: &Request, rest: &str) -> Result<()> {
+    let no = |sock: &mut TcpStream| {
+        respond(
+            sock,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found",
+        )
+    };
+    if req.method != "GET" && req.method != "HEAD" {
+        return no(sock);
+    }
+    let Some((token, rel)) = rest.split_once('/') else {
+        return no(sock);
+    };
+    let root = {
+        let v = views().lock().unwrap_or_else(|e| e.into_inner());
+        v.iter()
+            .find(|(t, _, at)| t == token && at.elapsed() < VIEW_TTL)
+            .map(|(_, r, _)| r.clone())
+    };
+    let Some(root) = root else { return no(sock) };
+    let rel = percent_decode(&rel.replace('+', "%2B"));
+    let Some(abs) = prism_core::viewer::confined(&root, &rel) else {
+        return no(sock);
+    };
+    let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(u64::MAX);
+    if size > prism_core::viewer::MAX_FILE {
+        return no(sock);
+    }
+    let body = std::fs::read(&abs)?;
+    respond_with(
+        sock,
+        "200 OK",
+        prism_core::viewer::content_type(&rel),
+        "Content-Security-Policy: sandbox allow-scripts\r\nReferrer-Policy: no-referrer\r\n",
+        if req.method == "HEAD" { b"" } else { &body },
+    )
 }
 
 /// Save an upload under the project's `.prism/uploads/<date>/` (git-ignored) and answer with its

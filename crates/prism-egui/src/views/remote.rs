@@ -1,10 +1,10 @@
 //! Settings > Remote access: this computer's own settings (never a project's). Whether it serves
-//! the phone web app and remote control, how the web app is reached, Start / Stop / Restart, the
-//! commands a recipe needs (Copy, Run through the OS's own password prompt), the pairing code and
-//! the paired browsers.
+//! the phone web app, how it is reached, Start / Stop / Restart, the commands a recipe needs (Copy,
+//! Run through the OS's own password prompt), the pairing code and the paired browsers; and how to
+//! control this computer from another one (ssh or Tailscale SSH, with the commands for both).
 //!
-//! The window hosts what is switched on through helper processes (`prism web start --owner`,
-//! `prism serve start --owner`) it starts and owns: the server code lives in the command line,
+//! The window hosts the web app through a helper process (`prism web start --owner`) it starts
+//! and owns: the server code lives in the command line,
 //! and a helper ends when the window does (its standard input closes). The decisions are the
 //! shared ones in `prism_core::access::host`.
 
@@ -48,7 +48,6 @@ impl Starter for Helpers {
             .ok_or_else(|| anyhow!("Prism's command line is not next to this window."))?;
         let sub = match svc {
             Service::Web => "web",
-            Service::Control => "serve",
         };
         let mut child = Command::new(exe)
             .args([sub, "start", "--owner"])
@@ -151,7 +150,8 @@ pub struct RemoteState {
     said: Arc<Mutex<Vec<String>>>,
     busy: Arc<Mutex<Option<String>>>,
     web_port: String,
-    control_port: String,
+    /// The open project's folder, filled into the commands for the other computer.
+    project: Option<String>,
     confirm_run: Option<Cmd>,
     confirm_remove: Option<(String, String)>,
     ran: Arc<Mutex<HashMap<String, Ran>>>,
@@ -169,7 +169,7 @@ impl Default for RemoteState {
             said: Default::default(),
             busy: Default::default(),
             web_port: String::new(),
-            control_port: String::new(),
+            project: None,
             confirm_run: None,
             confirm_remove: None,
             ran: Default::default(),
@@ -196,8 +196,9 @@ impl RemoteState {
             .pids();
         let (out, loading, ctx) = (self.overview.clone(), self.loading.clone(), ctx.clone());
         let pushed = self.push.clone();
+        let project = self.project.clone();
         std::thread::spawn(move || {
-            let o = access::overview(&pids);
+            let o = access::overview(&pids, project.as_deref());
             *pushed.lock().unwrap_or_else(|e| e.into_inner()) = Some(push::view());
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(o);
             *loading.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -307,6 +308,7 @@ impl App {
             self.toast(s);
         }
         if self.hosting.last.is_none_or(|l| l.elapsed() > REFRESH) {
+            self.hosting.project = self.ws().map(|w| w.root.to_string_lossy().into_owned());
             self.hosting.refresh(&ctx);
         }
         ctx.request_repaint_after(REFRESH);
@@ -318,9 +320,6 @@ impl App {
         let s = o.settings.clone();
         if self.hosting.web_port.is_empty() {
             self.hosting.web_port = s.web_port.to_string();
-        }
-        if self.hosting.control_port.is_empty() {
-            self.hosting.control_port = s.control_port.to_string();
         }
         let busy = self.hosting.busy();
         let t = *theme::current(ui.ctx());
@@ -510,33 +509,30 @@ impl App {
             }
         });
 
-        section(ui, "Remote control", |ui| {
-            let mut on = s.control;
-            if ui.checkbox(&mut on, "Serve remote control").changed() {
-                self.writing("config");
-                self.hosting
-                    .act(&ctx, "control", move |h| h.switch(Service::Control, on));
-            }
+        section(ui, "Control this computer from another one", |ui| {
             help(
                 ui,
-                "Lets Prism on another computer drive this one's projects (prism serve, with its own pairing).",
+                "Prism on your other computer reaches this one over ssh and runs its projects here. Prism listens on nothing for this: turn on ssh or Tailscale SSH once, then type the commands below on the other computer.",
             );
-            if !(s.control || o.control.status.running()) {
-                return;
-            }
-            label_text(ui, "Port");
-            self.port_field(ui, "control_port", s.control_port);
-            address_row(ui, "Address to pair with", &o.control.address);
-            self.remote_status(ui, &t, Service::Control, &o.control);
-            self.remote_buttons(ui, &ctx, Service::Control, &o.control, busy.as_deref());
-            if let Some(code) = &o.control_code {
-                label_text(ui, "Pairing code for remote control");
-                ui.label(
-                    RichText::new(code)
-                        .size(24.0)
-                        .family(egui::FontFamily::Monospace)
-                        .strong(),
-                );
+            for w in &o.control {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&w.title).text_style(theme::label()).strong());
+                help(ui, &w.about);
+                if !w.target.is_empty() {
+                    address_row(ui, "The other computer logs in as", &w.target);
+                }
+                if let Some(p) = &w.problem {
+                    self.remote_note(ui, p, true);
+                }
+                if !w.here.is_empty() {
+                    label_text(ui, "On this computer, once");
+                    self.command_rows(ui, &w.here, true, busy.as_deref());
+                }
+                if !w.there.is_empty() {
+                    label_text(ui, "On the other computer");
+                    self.command_rows(ui, &w.there, false, busy.as_deref());
+                }
+                hairline(ui);
             }
         });
 
@@ -544,70 +540,78 @@ impl App {
 
         if !o.commands.is_empty() {
             section(ui, "What this computer needs", |ui| {
-                let ran = self
-                    .hosting
-                    .ran
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                for c in &o.commands {
-                    ui.label(RichText::new(&c.title).text_style(theme::label()));
-                    if let Some(n) = &c.note {
-                        help(ui, n);
-                    }
-                    if !c.command.is_empty() {
-                        ui.label(
-                            RichText::new(&c.command)
-                                .family(egui::FontFamily::Monospace)
-                                .size(12.0),
-                        );
-                        ui.horizontal(|ui| {
-                            if named(quiet_button(ui, "Copy"), &format!("Copy: {}", c.command))
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(c.command.clone());
-                                self.toast("Copied");
-                            }
-                            let running = busy.as_deref() == Some(c.id.as_str());
-                            let word = if running { "Running…" } else { "Run" };
-                            if named(
-                                button_enabled(ui, word, busy.is_none()),
-                                &format!("Run: {}", c.command),
-                            )
-                            .clicked()
-                            {
-                                self.hosting.confirm_run = Some(c.clone());
-                            }
-                        });
-                    }
-                    if let Some(r) = ran.get(&c.id) {
-                        let (word, col) = if r.ok {
-                            ("Done", t.ok)
-                        } else {
-                            ("Did not work", t.error)
-                        };
-                        let icon = if r.ok {
-                            crate::icons::Icon::CheckCircle
-                        } else {
-                            crate::icons::Icon::Error
-                        };
-                        chip_icon(ui, Some(icon), word, &col);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&r.output)
-                                    .family(egui::FontFamily::Monospace)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    hairline(ui);
-                }
+                self.command_rows(ui, &o.commands, true, busy.as_deref());
                 help(
                     ui,
                     "Run asks for this computer's password in the system's own window. Prism never sees it.",
                 );
             });
+        }
+    }
+
+    /// Commands with Copy, and Run (through the OS's own password prompt) when `run`: steps for
+    /// this computer; the other computer's are Copy only.
+    fn command_rows(&mut self, ui: &mut Ui, cmds: &[Cmd], run: bool, busy: Option<&str>) {
+        let t = *theme::current(ui.ctx());
+        let ran = self
+            .hosting
+            .ran
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for c in cmds {
+            ui.label(RichText::new(&c.title).text_style(theme::label()));
+            if let Some(n) = &c.note {
+                help(ui, n);
+            }
+            if !c.command.is_empty() {
+                ui.label(
+                    RichText::new(&c.command)
+                        .family(egui::FontFamily::Monospace)
+                        .size(12.0),
+                );
+                ui.horizontal(|ui| {
+                    if named(quiet_button(ui, "Copy"), &format!("Copy: {}", c.command)).clicked() {
+                        ui.ctx().copy_text(c.command.clone());
+                        self.toast("Copied");
+                    }
+                    if !run {
+                        return;
+                    }
+                    let running = busy == Some(c.id.as_str());
+                    let word = if running { "Running…" } else { "Run" };
+                    if named(
+                        button_enabled(ui, word, busy.is_none()),
+                        &format!("Run: {}", c.command),
+                    )
+                    .clicked()
+                    {
+                        self.hosting.confirm_run = Some(c.clone());
+                    }
+                });
+            }
+            if let Some(r) = ran.get(&c.id) {
+                let (word, col) = if r.ok {
+                    ("Done", t.ok)
+                } else {
+                    ("Did not work", t.error)
+                };
+                let icon = if r.ok {
+                    crate::icons::Icon::CheckCircle
+                } else {
+                    crate::icons::Icon::Error
+                };
+                chip_icon(ui, Some(icon), word, &col);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&r.output)
+                            .family(egui::FontFamily::Monospace)
+                            .size(12.0),
+                    )
+                    .wrap(),
+                );
+            }
+            hairline(ui);
         }
     }
 
@@ -697,33 +701,20 @@ impl App {
     }
 
     fn port_field(&mut self, ui: &mut Ui, key: &'static str, now: u16) {
-        let draft = if key == "web_port" {
-            &mut self.hosting.web_port
-        } else {
-            &mut self.hosting.control_port
-        };
+        let draft = &mut self.hosting.web_port;
         let r = ui.add(
             egui::TextEdit::singleline(draft)
                 .desired_width(90.0)
                 .font(theme::input())
                 .margin(egui::Margin::symmetric(8, 6)),
         );
-        let name = if key == "web_port" {
-            "Web app port"
-        } else {
-            "Remote control port"
-        };
-        accessible_name(ui.ctx(), &r, name);
+        accessible_name(ui.ctx(), &r, "Web app port");
         let done =
             r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         let typed = draft.trim().to_string();
         if done && typed != now.to_string() && !typed.is_empty() {
             self.set_remote(key, typed.into());
-            if key == "web_port" {
-                self.hosting.web_port.clear();
-            } else {
-                self.hosting.control_port.clear();
-            }
+            self.hosting.web_port.clear();
         }
     }
 
@@ -800,7 +791,7 @@ impl App {
                 });
             }
             if let Some(b) = busy {
-                if matches!(b, "start" | "stop" | "restart" | "web" | "control") {
+                if matches!(b, "start" | "stop" | "restart" | "web") {
                     ui.add(egui::Spinner::new());
                 }
             }

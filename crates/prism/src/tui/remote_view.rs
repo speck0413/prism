@@ -1,11 +1,13 @@
-//! Settings > Remote access in the terminal app: the web app and remote control switches, how the
-//! web app is reached, Start / Stop / Restart, the status lines, the pairing code and paired
-//! browsers, and the commands a recipe needs (run with the terminal handed over, so the OS's own
-//! password prompt can ask). This computer's own settings, never a project's.
+//! Settings > Remote access in the terminal app: the web app switch, how the web app is reached,
+//! Start / Stop / Restart, the status lines, the pairing code and paired browsers, the commands a
+//! recipe needs (run with the terminal handed over, so the OS's own password prompt can ask), and
+//! how to control this computer from another one (ssh or Tailscale SSH). This computer's own
+//! settings, never a project's.
 
 use super::app::{App, Effect};
 use super::setup_view::Row;
 use prism_core::access::host::Host;
+use prism_core::access::recipe::Cmd;
 use prism_core::access::{self, recipe, Overview, Recipe, Service};
 use prism_core::push;
 use serde_json::Value;
@@ -109,35 +111,6 @@ pub fn rows(o: &Overview) -> Vec<Row> {
             }
         }
     }
-    v.push(row(
-        format!("Remote control: {}", on(s.control)),
-        "Enter switches. Lets Prism on another computer drive this one's projects.".into(),
-        "control",
-    ));
-    if s.control || o.control.status.running() {
-        v.push(row(
-            format!("Port: {}", s.control_port),
-            "Enter: type another".into(),
-            "control_port",
-        ));
-        v.push(row(
-            format!("Pair with: {}", o.control.address),
-            "c copies".into(),
-            "control_url",
-        ));
-        v.push(row(
-            format!("Status: {}", o.control.words),
-            status_note(&o.control),
-            "control_status",
-        ));
-        if let Some(c) = &o.control_code {
-            v.push(row(
-                format!("Pairing code: {c}"),
-                "for prism remote pair".into(),
-                "control_code",
-            ));
-        }
-    }
     for c in &o.commands {
         let what = if c.command.is_empty() {
             c.note.clone().unwrap_or_default()
@@ -150,7 +123,67 @@ pub fn rows(o: &Overview) -> Vec<Row> {
             &format!("cmd:{}", c.id),
         ));
     }
+    v.push(row(
+        "Control this computer from another one".into(),
+        "Prism on the other computer reaches this one over ssh; nothing to switch on in Prism."
+            .into(),
+        "control",
+    ));
+    for w in &o.control {
+        v.push(row(
+            format!(
+                "{}: {}",
+                w.title,
+                if w.target.is_empty() { "-" } else { &w.target }
+            ),
+            w.problem.clone().unwrap_or_else(|| w.about.clone()),
+            &format!("way:{}", w.key),
+        ));
+        for c in &w.here {
+            let what = if c.command.is_empty() {
+                c.note.clone().unwrap_or_default()
+            } else {
+                format!("{}  (Enter runs, c copies)", c.command)
+            };
+            v.push(row(
+                format!("  This computer: {}", c.title),
+                what,
+                &format!("cmd:{}", c.id),
+            ));
+        }
+        for c in &w.there {
+            let what = if c.command.is_empty() {
+                c.note.clone().unwrap_or_default()
+            } else {
+                format!("{}  (c copies)", c.command)
+            };
+            v.push(row(
+                format!("  {}", c.title),
+                what,
+                &format!("there:{}:{}", w.key, c.id),
+            ));
+        }
+    }
     v
+}
+
+/// A command shown in this section: the web app's recipe, a step for this computer, or (with
+/// `there`) one to type on the other computer.
+fn find_cmd<'a>(o: &'a Overview, key: &str) -> Option<&'a Cmd> {
+    if let Some(id) = key.strip_prefix("cmd:") {
+        return o
+            .commands
+            .iter()
+            .chain(o.control.iter().flat_map(|w| &w.here))
+            .find(|c| c.id == id);
+    }
+    let (way, id) = key.strip_prefix("there:")?.split_once(':')?;
+    o.control
+        .iter()
+        .find(|w| w.key == way)?
+        .there
+        .iter()
+        .find(|c| c.id == id)
 }
 
 /// The Notifications rows: a switch per kind, Send test, and the browsers that turned them on (a
@@ -229,19 +262,11 @@ fn copy(text: &str) {
     let _ = so.flush();
 }
 
-/// Which service a row is about.
-fn svc_of(key: &str) -> Service {
-    if key.starts_with("control") {
-        Service::Control
-    } else {
-        Service::Web
-    }
-}
-
 impl App {
     /// Read the overview again and rebuild the rows.
     pub(super) fn remote_refresh(&mut self) {
-        self.setup.remote = Some(access::overview(&[std::process::id()]));
+        let root = self.ws.root.to_string_lossy().into_owned();
+        self.setup.remote = Some(access::overview(&[std::process::id()], Some(&root)));
         self.setup.push = Some(push::view());
         self.setup.rebuild_rows();
     }
@@ -272,9 +297,9 @@ impl App {
         };
         let key = self.setup.selected_key().unwrap_or_default();
         match code {
-            K::Char('s') => self.remote_act(svc_of(&key), "start"),
-            K::Char('x') => self.remote_act(svc_of(&key), "stop"),
-            K::Char('r') => self.remote_act(svc_of(&key), "restart"),
+            K::Char('s') => self.remote_act(Service::Web, "start"),
+            K::Char('x') => self.remote_act(Service::Web, "stop"),
+            K::Char('r') => self.remote_act(Service::Web, "restart"),
             K::Char('n') => {
                 let r = access::pairing::issue()
                     .map(|c| format!("New pairing code {}.", access::pairing::show(&c)));
@@ -283,15 +308,8 @@ impl App {
             K::Char('c') => {
                 let text = match key.as_str() {
                     "url" => Some(o.web.address.clone()),
-                    "control_url" => Some(o.control.address.clone()),
                     "code" => o.code.clone(),
-                    "control_code" => o.control_code.clone(),
-                    k => k.strip_prefix("cmd:").and_then(|id| {
-                        o.commands
-                            .iter()
-                            .find(|c| c.id == id)
-                            .map(|c| c.command.clone())
-                    }),
+                    k => find_cmd(&o, k).map(|c| c.command.clone()),
                 };
                 match text.filter(|t| !t.is_empty()) {
                     Some(t) => {
@@ -317,8 +335,8 @@ impl App {
     fn remote_enter(&mut self, o: &Overview, key: &str) {
         let s = &o.settings;
         match key {
-            "web" | "control" => {
-                let svc = svc_of(key);
+            "web" => {
+                let svc = Service::Web;
                 let mut t = crate::hosting::Threads::default();
                 let r = Host::new(&mut t).switch(svc, !s.enabled(svc));
                 self.remote_said(r);
@@ -352,7 +370,7 @@ impl App {
                     self.remote_set("web_hostname", Value::from(next));
                 }
             }
-            "web_port" | "control_port" => self.setup.ask_port(key),
+            "web_port" => self.setup.ask_port(key),
             "code" => {
                 let r = access::pairing::issue()
                     .map(|c| format!("New pairing code {}.", access::pairing::show(&c)));
@@ -372,15 +390,14 @@ impl App {
                 self.remote_said(Ok(said));
             }
             k if k.starts_with("cmd:") => {
-                let id = &k[4..];
-                if o.commands
-                    .iter()
-                    .any(|c| c.id == id && !c.command.is_empty())
-                {
-                    self.effect = Some(Effect::RunCommand(id.to_string()));
+                if find_cmd(o, k).is_some_and(|c| !c.command.is_empty()) {
+                    self.effect = Some(Effect::RunCommand(k[4..].to_string()));
                 } else {
                     self.set_flash("Nothing to run here.", false);
                 }
+            }
+            k if k.starts_with("there:") => {
+                self.set_flash("Type this on the other computer: c copies it.", false);
             }
             _ => {}
         }
@@ -434,7 +451,7 @@ pub fn run_command(app: &mut App, id: &str, screen: &dyn super::Screen) {
         .setup
         .remote
         .as_ref()
-        .and_then(|o| o.commands.iter().find(|c| c.id == id).cloned())
+        .and_then(|o| find_cmd(o, &format!("cmd:{id}")).cloned())
     else {
         return;
     };

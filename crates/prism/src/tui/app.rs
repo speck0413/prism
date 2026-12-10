@@ -159,7 +159,7 @@ pub enum Section {
     Memory,
     /// Display options: the "show model choices" toggle.
     Options,
-    /// This computer's web app and remote control.
+    /// This computer's web app, and how another computer controls this one.
     Remote,
 }
 

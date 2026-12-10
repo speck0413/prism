@@ -32,11 +32,8 @@ pub(super) struct LinkWatch {
     pub was_down: bool,
 }
 
-/// `host:path` or `tls://host:port/path` as typed.
+/// `host:path` as typed.
 pub(super) fn split(text: &str) -> Option<(String, String)> {
-    if text.trim().starts_with(prism_core::registry::TLS_SCHEME) {
-        return prism_core::registry::parse_tls_url(text.trim());
-    }
     let (host, path) = text.trim().split_once(':')?;
     (!host.is_empty() && !path.is_empty()).then(|| (host.to_string(), path.to_string()))
 }
@@ -168,7 +165,7 @@ impl App {
         ]));
         if c.input.is_empty() {
             body[0].spans.push(Span::styled(
-                "host:folder, e.g. devai:~/app, or tls://host:port/folder",
+                "host:folder, e.g. devai:~/app or me@devai.tailnet.ts.net:~/app",
                 th.dim(),
             ));
         }
@@ -193,10 +190,6 @@ impl App {
                 keys.push(Span::styled("install it", th.dim()));
                 body.push(Line::from(keys));
                 body.push(Line::styled(format!(" or run: {command}"), th.dim()));
-            } else if let Fix::Pair { command } = &p.fix {
-                body.push(Line::from(keys));
-                body.push(Line::styled(" Pair once, in a terminal:", th.dim()));
-                body.push(Line::styled(format!("   {command}"), th.text()));
             } else {
                 body.push(Line::from(keys));
             }

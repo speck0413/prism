@@ -43,7 +43,7 @@ pub struct AppConfig {
     pub registry: prism_core::registry::Registry,
     /// How other computers are reached and how a lost connection is retried.
     pub remote: prism_core::remote::Remote,
-    /// Host the web app and remote control when they are switched on (tests leave it off).
+    /// Host the web app when it is switched on (tests leave it off).
     pub host_remote: bool,
 }
 

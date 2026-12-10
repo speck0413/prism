@@ -428,7 +428,7 @@ pub fn run(
         other => other,
     };
     // The person's phone hears how it ended (Settings > Notifications).
-    #[cfg(feature = "tls")]
+    #[cfg(feature = "web")]
     crate::push::run_ended(ws, &opts.request, &out);
     out
 }

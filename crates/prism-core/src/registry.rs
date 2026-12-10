@@ -43,9 +43,6 @@ impl Entry {
     /// `host:path` for a remote workspace, else a path. A string that starts with `/`, `.`, `~`
     /// or a drive letter (`C:\`, `C:/`) or has no colon is a local path.
     pub fn parse(spec: &str) -> Self {
-        if let Some((host, path)) = parse_tls_url(spec) {
-            return Self::remote(host, path);
-        }
         let drive = spec.len() >= 3
             && spec.as_bytes()[0].is_ascii_alphabetic()
             && &spec[1..2] == ":"
@@ -90,39 +87,9 @@ pub fn plain_path(path: &str) -> String {
     }
 }
 
-/// The scheme of a workspace reached over the direct TLS transport: `tls://host:port/path`.
-pub const TLS_SCHEME: &str = "tls://";
-
-/// Split `tls://host:port/path` into the host (`tls://host:port`, which is what a remote entry
-/// keeps as its host) and the path on that host (`/srv/app`, or `~/app` written as `/~/app`).
-/// `None` when it is not a TLS address with a port and a path.
-pub fn parse_tls_url(s: &str) -> Option<(String, String)> {
-    let rest = s.strip_prefix(TLS_SCHEME)?;
-    let (authority, path) = rest.split_once('/')?;
-    let (host, port) = authority.rsplit_once(':')?;
-    if host.is_empty()
-        || host.chars().any(char::is_whitespace)
-        || host.starts_with('-')
-        || port.parse::<u16>().is_err()
-    {
-        return None;
-    }
-    let path = if path.starts_with('~') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    (path != "/").then(|| (format!("{TLS_SCHEME}{authority}"), path))
-}
-
-/// How a remote workspace is written: `host:path` for ssh, `tls://host:port/path` for TLS.
+/// How a remote workspace is written: `host:path`.
 pub fn spec(host: &str, path: &str) -> String {
-    if host.starts_with(TLS_SCHEME) {
-        let sep = if path.starts_with('~') { "/" } else { "" };
-        format!("{host}{sep}{path}")
-    } else {
-        format!("{host}:{path}")
-    }
+    format!("{host}:{path}")
 }
 
 /// The state folder under a preferences folder that a pointer (or `$PRISM_PREFS_DIR`) names.
@@ -322,21 +289,6 @@ mod tests {
         assert_eq!(plain_path(r"\\?\UNC\host\share"), r"\\?\UNC\host\share");
         assert_eq!(plain_path("/home/a/app"), "/home/a/app");
         assert_eq!(Entry::local(r"\\?\D:\x").path, r"D:\x");
-    }
-
-    #[test]
-    fn tls_addresses_are_remote_entries_and_round_trip() {
-        let e = Entry::parse("tls://100.64.0.1:7443/srv/app");
-        assert_eq!(e, Entry::remote("tls://100.64.0.1:7443", "/srv/app"));
-        assert_eq!(e.key(), "tls://100.64.0.1:7443/srv/app");
-        let h = Entry::parse("tls://box:7443/~/app");
-        assert_eq!(h.path, "~/app");
-        assert_eq!(h.key(), "tls://box:7443/~/app");
-        assert_eq!(Entry::parse(&h.key()), h);
-        // No port or no path: not a TLS address.
-        assert_eq!(parse_tls_url("tls://box:7443"), None);
-        assert_eq!(parse_tls_url("tls://box:x/srv"), None);
-        assert_eq!(Entry::parse("box:/srv").key(), "box:/srv");
     }
 
     #[test]

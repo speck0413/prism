@@ -17,7 +17,7 @@
 //! only to the known push services: a page cannot make this computer post anywhere else. A test
 //! (`PRISM_PUSH_LOOPBACK=1`) may also post plain HTTP to this computer.
 
-use crate::tls::{locked, random, read_state, write_private};
+use crate::secure::{hex, locked, random, read_state, write_private};
 use crate::workspace::Workspace;
 use anyhow::{anyhow, bail, Context as _, Result};
 use ring::rand::SystemRandom;
@@ -299,7 +299,7 @@ impl Store {
         if secret.len() != 16 {
             bail!("the browser's secret is not 16 bytes");
         }
-        let id = crate::tls::hex(&random(8)?);
+        let id = hex(&random(8)?);
         let sub = Subscription {
             id: id.clone(),
             endpoint: endpoint.to_string(),
@@ -880,7 +880,7 @@ fn post(ep: &Endpoint, headers: &[(&str, String)], body: &[u8]) -> Result<u16> {
     }
 }
 
-/// TLS 1.3 only, as in `tls.rs` (Apple, Google and Mozilla's push services all speak it). ring has
+/// TLS 1.3 only (Apple, Google and Mozilla's push services all speak it). ring has
 /// no post-quantum key exchange, which is why rustls marks its provider deprecated.
 #[allow(deprecated)]
 fn client_config() -> Result<Arc<rustls::ClientConfig>> {

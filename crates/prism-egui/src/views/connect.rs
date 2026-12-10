@@ -123,7 +123,7 @@ impl App {
                         ui,
                         "Computer",
                         &mut c.host,
-                        "devai, me@devai, or tls://host:port",
+                        "devai, me@devai, or me@devai.tailnet.ts.net",
                     );
                     if r.changed() {
                         c.problem = None;
@@ -165,7 +165,7 @@ impl App {
                                     ui.label(RichText::new(&p.details).monospace().size(12.0));
                                 });
                         }
-                        if let Fix::Install { command } | Fix::Pair { command } = &p.fix {
+                        if let Fix::Install { command } = &p.fix {
                             ui.add_space(4.0);
                             help(ui, "Run this in a terminal on this computer:");
                             ui.label(RichText::new(command).monospace().size(12.0));
@@ -189,7 +189,7 @@ impl App {
                         if p.can_open && button(ui, "Open anyway").clicked() {
                             act = Some(Do::Anyway);
                         }
-                        if let Fix::Install { command } | Fix::Pair { command } = &p.fix {
+                        if let Fix::Install { command } = &p.fix {
                             if button(ui, "Copy the command").clicked() {
                                 act = Some(Do::Copy(command.clone()));
                             }
@@ -235,12 +235,8 @@ fn link_row(ui: &mut Ui, text: &str) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The host and folder the dialog holds. A whole `tls://host:port/folder` pasted into the computer
-/// box is split; otherwise both boxes must be filled.
+/// The host and folder the dialog holds: both boxes must be filled.
 fn address(host: &str, path: &str) -> Option<(String, String)> {
     let (host, path) = (host.trim(), path.trim());
-    if path.is_empty() && host.starts_with(prism_core::registry::TLS_SCHEME) {
-        return prism_core::registry::parse_tls_url(host);
-    }
     (!host.is_empty() && !path.is_empty()).then(|| (host.to_string(), path.to_string()))
 }

@@ -8,7 +8,8 @@
 #   WEB_BROWSER=chromium|webkit (default chromium; webkit needs its system libraries)
 #   REMOTE_SHOTS=DIR   screenshots of Settings > Remote access (default: $WEB_SHOTS/remote)
 #   PUSH_SHOTS=DIR     screenshots of Settings > Notifications (default: $WEB_SHOTS/push)
-#   WEB_E2E_ONLY=main|remote|push  run one of the three scripts
+#   VIEWER_SHOTS=DIR   screenshots of the in-app viewer (default: $WEB_SHOTS/viewer)
+#   WEB_E2E_ONLY=main|remote|push|viewer  run one of the scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -106,9 +107,11 @@ PY
 # The server's home folder, which the folder browser shows (never the real one).
 export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
 export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}" PUSH_SHOTS="${PUSH_SHOTS:-$WEB_SHOTS/push}" PUSH_ROOT="$work/proot"
-mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS"
+export VIEWER_SHOTS="${VIEWER_SHOTS:-$WEB_SHOTS/viewer}"
+mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS"
 only="${WEB_E2E_ONLY:-}"
 if [ -z "$only" ] || [ "$only" = main ]; then node "$here/e2e.cjs"; fi
 if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/remote.cjs"; fi
 if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
-echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS"
+if [ -z "$only" ] || [ "$only" = viewer ]; then node "$here/viewer.cjs"; fi
+echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS $VIEWER_SHOTS"

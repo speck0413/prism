@@ -17,7 +17,6 @@ crates/prism-core/src/canary.rs :: Every reply starts with
 crates/prism-core/src/remote.rs :: Prism on
 crates/prism-core/src/remote.rs :: Claude isn't installed on
 crates/prism-core/src/remote.rs :: Claude isn't signed in on
-crates/prism-core/src/remote.rs :: This computer has not been paired
 # Settings > Notifications and its errors, read by a person; the notification texts themselves are
 # `push_*` in prompts/messages.md. Also the HTTP request line of a push (no model reads it).
 crates/prism-core/src/push.rs :: *
@@ -54,11 +53,11 @@ crates/prism/src/sessions.rs :: Use /reload alone, or name what to read again.
 crates/prism/src/sessions.rs :: Some settings couldn't be reloaded.
 crates/prism/src/web.rs :: That file is over 20 MB, which is the most one upload takes.
 
-# Settings > Remote access and `prism web|serve start|stop|status`: what a person reads about
-# hosting the web app and remote control (status, recipes, commands to run, errors). No model.
+# Settings > Remote access and `prism web start|stop|status`: what a person reads about hosting
+# the web app and controlling this computer from another one (status, recipes, commands to run,
+# errors). No model.
 crates/prism-core/src/access/ :: *
 crates/prism/src/hosting.rs :: Port {} is used by another program
-crates/prism/src/rpc.rs :: A new code is on its way
 # The web app's pair page answers (a person typing a pairing code).
 crates/prism/src/web.rs :: That code is used up after 5 wrong tries
 crates/prism/src/web.rs :: That code is not right
@@ -67,3 +66,7 @@ crates/prism/src/web.rs :: No code is showing on the computer
 crates/prism-core/src/words.rs :: Answers questions. It can read the project but never changes it.
 crates/prism-core/src/words.rs :: Edits files and runs commands in the sandbox. You can undo each turn.
 crates/prism-core/src/words.rs :: Plans a change with you, then makes the spec and the cards.
+
+# The in-app viewer (`/open`, links, HTML files): why something cannot be opened, read by a person.
+crates/prism-core/src/viewer.rs :: *
+crates/prism/src/sessions.rs :: Pages open in the app

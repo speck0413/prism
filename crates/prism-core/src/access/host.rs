@@ -1,7 +1,7 @@
-//! Who hosts the web app and remote control. Any running Prism may (the desktop window, the
+//! Who hosts the web app. Any running Prism may (the desktop window, the
 //! terminal app, `prism web start`): the first to get the port hosts, the others stand by.
 //!
-//! In the state folder, per service (`web`, `control`):
+//! In the state folder, per service (`web`):
 //! * `<svc>-host.lock`: an OS file lock the hosting process holds while it serves (the OS lets
 //!   it go when the process ends, however it ends), and `<svc>-host.json` beside it: pid, port,
 //!   address, recipe, when it started. A lock nobody holds means nobody hosts.
@@ -29,31 +29,27 @@ pub const STOP_WAIT: Duration = Duration::from_secs(8);
 #[serde(rename_all = "lowercase")]
 pub enum Service {
     Web,
-    Control,
 }
 
 impl Service {
-    pub const ALL: [Service; 2] = [Service::Web, Service::Control];
+    pub const ALL: [Service; 1] = [Service::Web];
 
     pub fn word(self) -> &'static str {
         match self {
             Service::Web => "web",
-            Service::Control => "control",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Service::Web => "Web app",
-            Service::Control => "Remote control",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
         match s {
             "web" => Ok(Service::Web),
-            "control" => Ok(Service::Control),
-            _ => bail!("the service is web or control, not {s:?}"),
+            _ => bail!("the service is web, not {s:?}"),
         }
     }
 }
@@ -94,7 +90,7 @@ impl LockInfo {
 
     /// Whether it runs with what the settings say now (else Restart picks the new ones up).
     pub fn matches(&self, svc: Svc, s: &RemoteSettings, word: &str) -> bool {
-        self.port == s.port(svc) && (svc == Svc::Control || self.recipe == word)
+        self.port == s.port(svc) && self.recipe == word
     }
 }
 
@@ -204,7 +200,7 @@ impl Place {
             }
         }
         let info_path = self.file(svc, "host.json");
-        crate::tls::write_private(&info_path, serde_json::to_string(info)?.as_bytes())?;
+        crate::secure::write_private(&info_path, serde_json::to_string(info)?.as_bytes())?;
         Ok(Some(Held {
             file: Some(f),
             info_path,
@@ -307,10 +303,6 @@ impl Place {
             _ => Status::Stopped,
         }
     }
-
-    fn control_code_file(&self) -> PathBuf {
-        self.dir.join("control-code.json")
-    }
 }
 
 /// Whether nothing listens on `addr` (binding it works).
@@ -325,14 +317,6 @@ pub fn probe(svc: Svc, s: &RemoteSettings) -> Option<SocketAddr> {
         (Svc::Web, _) => super::recipe::web_listen(s, &super::recipe::interfaces())
             .ok()?
             .ip(),
-        (Svc::Control, _) => super::recipe::control_listen(
-            s,
-            super::recipe::tailnet().ok().as_ref(),
-            &super::recipe::interfaces(),
-        )
-        .ok()?
-        .parse()
-        .ok()?,
     };
     Some(SocketAddr::new(ip, s.port(svc)))
 }
@@ -352,50 +336,6 @@ pub fn status(svc: Svc, s: &RemoteSettings, here: &[u32]) -> Status {
         None
     };
     place.status(svc, s.enabled(svc), here, probe)
-}
-
-/// Remote control's pairing code while it is hosted and one is live, as `ABCD-EFGH`.
-pub fn control_code() -> Option<String> {
-    let place = Place::state();
-    place.holder(Svc::Control)?;
-    #[derive(Deserialize)]
-    struct C {
-        code: String,
-        expires: u64,
-    }
-    let c: C =
-        serde_json::from_str(&std::fs::read_to_string(place.control_code_file()).ok()?).ok()?;
-    (c.expires > now()).then_some(c.code)
-}
-
-/// Record (or, with `None`, clear) remote control's live pairing code for Settings.
-pub fn set_control_code(code: Option<(&str, Duration)>) {
-    let place = Place::state();
-    let f = place.control_code_file();
-    match code {
-        Some((code, ttl)) => {
-            let body = serde_json::json!({ "code": code, "expires": now() + ttl.as_secs() });
-            let _ = crate::tls::write_private(&f, body.to_string().as_bytes());
-        }
-        None => {
-            let _ = std::fs::remove_file(f);
-        }
-    }
-}
-
-/// Ask the hosting process for a new remote-control pairing code.
-pub fn request_control_code() -> Result<()> {
-    let place = Place::state();
-    if place.holder(Svc::Control).is_none() {
-        bail!("Remote control is not running.");
-    }
-    std::fs::write(place.dir.join("control-code-request"), now().to_string())
-        .context("asking for a new code")
-}
-
-/// Whether a new remote-control code was asked for (the request is taken).
-pub fn take_control_code_request() -> bool {
-    std::fs::remove_file(Place::state().dir.join("control-code-request")).is_ok()
 }
 
 /// What starts and stops a service in one running Prism: threads in the terminal app and the
@@ -540,7 +480,6 @@ impl<'a> Host<'a> {
 fn svc_key(svc: Svc) -> &'static str {
     match svc {
         Svc::Web => "web",
-        Svc::Control => "control",
     }
 }
 
@@ -623,7 +562,6 @@ mod tests {
         // A second taker (another process, or another handle here) is refused.
         assert!(p.acquire(Svc::Web, &info).unwrap().is_none());
         assert_eq!(p.holder(Svc::Web).unwrap().port, 6081);
-        assert_eq!(p.holder(Svc::Control), None);
         let me = std::process::id();
         assert_eq!(p.status(Svc::Web, true, &[me], None), Status::RunningHere);
         assert_eq!(
@@ -751,9 +689,9 @@ mod tests {
         // One that never answers: an error after the wait.
         let mut info = LockInfo::new(1, String::new(), String::new());
         info.pid = 4343;
-        let _stuck = place.acquire(Svc::Control, &info).unwrap().unwrap();
+        let _stuck = place.acquire(Svc::Web, &info).unwrap().unwrap();
         h.wait = Duration::from_millis(300);
-        let e = h.stop(Svc::Control, true).unwrap_err().to_string();
+        let e = h.stop(Svc::Web, true).unwrap_err().to_string();
         assert!(e.contains("4343"), "{e}");
     }
 

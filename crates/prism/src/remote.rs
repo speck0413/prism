@@ -9,8 +9,8 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use prism_core::client::{
-    clean, explain, first_line, hosts, parse_host, spawn_error, ssh_command, AutoTransport,
-    CallError, Client, HelloOptions, Msg, OpenError, QUICK,
+    clean, explain, first_line, hosts, parse_host, spawn_error, ssh_command, CallError, Client,
+    HelloOptions, Msg, OpenError, SshTransport, QUICK,
 };
 use prism_core::rpc::{self, ErrorKind, Hello, HostOs, RpcError};
 use prism_core::stream::Event;
@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use prism_core::registry::{parse_tls_url, spec, TLS_SCHEME};
+use prism_core::registry::spec;
 
 const LOST: &str = "connection lost; the remote session keeps running.";
 
@@ -31,12 +31,6 @@ struct Target {
 }
 
 fn parse_target(s: &str) -> Result<Target> {
-    if s.starts_with(TLS_SCHEME) {
-        let Some((host, path)) = parse_tls_url(s) else {
-            bail!("expected tls://HOST:PORT/PATH, got {s:?}");
-        };
-        return Ok(Target { host, path });
-    }
     let Some((host, path)) = s.split_once(':') else {
         bail!("expected HOST:PATH, got {s:?}");
     };
@@ -77,7 +71,7 @@ type Conn = Client;
 
 /// A connection to a host over ssh, with the typed errors turned into what to do next.
 fn connect(host: &str, opts: &HelloOptions) -> Result<Conn> {
-    Client::open(&AutoTransport, host, opts).map_err(OpenError::into_anyhow)
+    Client::open(&SshTransport, host, opts).map_err(OpenError::into_anyhow)
 }
 
 fn rpc_message(t: &Target, e: &RpcError) -> anyhow::Error {
@@ -115,7 +109,7 @@ impl prism_core::dashboard::RemoteProbe for SshProbe {
     ) -> Result<prism_core::dashboard::RemoteStatus, prism_core::dashboard::RemoteError> {
         use prism_core::dashboard::{RemoteError, RemoteStatus, Summary};
         let host = parse_host(host).map_err(|e| RemoteError::Unsupported(first_line(&e)))?;
-        let conn = match Client::open(&AutoTransport, &host, &QUICK) {
+        let conn = match Client::open(&SshTransport, &host, &QUICK) {
             Ok(c) => c,
             Err(OpenError::Unreachable(e)) => {
                 return Err(RemoteError::ConnectionLost(first_line(&e)))
@@ -165,12 +159,7 @@ fn print_hello(host: &str, h: &Hello) {
 }
 
 pub fn check(target: &str) -> Result<()> {
-    let has_path = if target.starts_with(TLS_SCHEME) {
-        parse_tls_url(target).is_some()
-    } else {
-        target.contains(':')
-    };
-    let (host, path) = match has_path {
+    let (host, path) = match target.contains(':') {
         true => {
             let t = open_target(target)?;
             (t.host, Some(t.path))
@@ -181,7 +170,7 @@ pub fn check(target: &str) -> Result<()> {
         path: path.as_deref(),
         signin: true,
     };
-    match Client::open(&AutoTransport, &host, &opts) {
+    match Client::open(&SshTransport, &host, &opts) {
         Ok(conn) => {
             print_hello(&host, &conn.hello);
             conn.close();
@@ -197,6 +186,31 @@ pub fn check(target: &str) -> Result<()> {
             println!("prism: too old for remote use ({m})");
             Ok(())
         }
+        Err(e) => Err(e.into_anyhow()),
+    }
+}
+
+/// `prism remote add HOST:PATH`: reach the host (ssh or Tailscale SSH), then add the project to
+/// this computer's project list, where the desktop, terminal and web apps show it.
+pub fn add(target: &str) -> Result<()> {
+    let t = parse_target(target)?;
+    let opts = HelloOptions {
+        path: Some(&t.path),
+        signin: true,
+    };
+    match Client::open(&SshTransport, &t.host, &opts) {
+        Ok(conn) => {
+            print_hello(&t.host, &conn.hello);
+            conn.close();
+            prism_core::registry::record_remote(&t.host, &t.path);
+            println!("added: {} (it is in Prism's project list now)", t.show());
+            Ok(())
+        }
+        Err(OpenError::NotInstalled(_)) => bail!(
+            "{} has no prism yet; install it with: prism remote install {}",
+            t.host,
+            t.host
+        ),
         Err(e) => Err(e.into_anyhow()),
     }
 }
@@ -249,9 +263,6 @@ fn install_display(os: HostOs) -> &'static str {
 }
 
 pub fn install(host: &str, yes: bool) -> Result<()> {
-    if host.starts_with(TLS_SCHEME) {
-        bail!("`remote install` copies the binary over ssh; a tls:// host has no ssh here. Copy prism to it yourself, then run `prism serve` there");
-    }
     let host = parse_host(host)?;
     let (os, arch) = match probe_platform(&host)? {
         Platform::Known(os, arch) if rpc::matches_this_build(os, &arch) => (os, arch),

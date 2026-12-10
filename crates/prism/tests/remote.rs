@@ -294,6 +294,44 @@ fn remote_install_yes_skips_the_question_and_a_platform_mismatch_is_refused() {
 }
 
 #[test]
+fn remote_add_checks_the_host_then_lists_the_project() {
+    let t = T::new();
+    let target = t.target();
+    let out = t.ok(&["remote", "add", &target]);
+    assert!(out.contains("signed in: yes"), "{out}");
+    assert!(out.contains(&format!("added: {target}")), "{out}");
+    let list = walk_text(&t.p("state"));
+    assert!(
+        list.contains("fakehost"),
+        "the project list names the host: {list}"
+    );
+    // A host without prism is not added: it says how to install it.
+    std::fs::remove_file(t.p("rbin/prism")).unwrap();
+    let other = format!("otherhost:{}", t.proj().display());
+    let out = t.run(&t.ws(), &["remote", "add", &other]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("prism remote install otherhost"), "{err}");
+    assert!(!walk_text(&t.p("state")).contains("otherhost"));
+}
+
+/// Every file's text under `dir`, joined.
+fn walk_text(dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out += &walk_text(&p);
+            } else if let Ok(t) = std::fs::read_to_string(&p) {
+                out += &t;
+            }
+        }
+    }
+    out
+}
+
+#[test]
 fn remote_init_runs_init_in_the_remote_directory() {
     let t = T::new();
     let fresh = t.p("rhome/fresh");

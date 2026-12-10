@@ -1,7 +1,7 @@
 //! Core of prism: workspace files, prompt rendering, the backend seam (Claude is the one
 //! implemented backend), live sessions, the engine threads and run statistics. Front ends only render.
 
-#[cfg(feature = "tls")]
+#[cfg(feature = "web")]
 pub mod access;
 pub mod advisor;
 pub mod agents;
@@ -49,7 +49,7 @@ pub mod pi;
 pub mod plan;
 pub mod profile;
 pub mod prompt;
-#[cfg(feature = "tls")]
+#[cfg(feature = "web")]
 pub mod push;
 pub mod registry;
 pub mod reload;
@@ -58,6 +58,8 @@ pub mod rpc;
 pub mod run;
 pub mod runstate;
 pub mod sandbox;
+#[cfg(feature = "web")]
+pub mod secure;
 pub mod session;
 pub mod settings;
 pub mod setup;
@@ -70,14 +72,13 @@ pub mod stop;
 pub mod stream;
 pub mod templates;
 pub mod text;
-#[cfg(feature = "tls")]
-pub mod tls;
 pub mod tmp;
 pub mod topic_edit;
 pub mod topics;
 pub mod trust;
 pub mod uicheck;
 pub mod userprefs;
+pub mod viewer;
 pub mod watch;
 pub mod words;
 pub mod workspace;

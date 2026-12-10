@@ -1492,6 +1492,17 @@ impl App {
                 return self.start_run(arg.trim().to_string(), String::new());
             }
             "/run:answer" => return self.switch(super::app::View::Runs),
+            "/open" => {
+                // A terminal shows no web page: the system browser does.
+                let said = match prism_core::viewer::resolve(&self.ws.root, arg) {
+                    Ok(prism_core::viewer::Target::Url(u)) => open_outside(&u, &u),
+                    Ok(prism_core::viewer::Target::File { rel, abs }) => {
+                        open_outside(&abs.to_string_lossy(), &rel)
+                    }
+                    Err(e) => e.to_string(),
+                };
+                return self.chat_note(said);
+            }
             n if n.starts_with("/test:") => {
                 return self.chat_note(
                     "Put it in front of a run: /run:start /test:none tidy the readme".into(),
@@ -2361,4 +2372,36 @@ fn tool_what(name: &str, input: &str) -> Option<(&'static str, String)> {
         _ => return None,
     };
     found.map(|f| (label, f))
+}
+
+/// Open `target` (an address or a file) in the system's browser; what to tell the person. Tests
+/// (`PRISM_TEST_DIR`) never start one.
+fn open_outside(target: &str, shown: &str) -> String {
+    if cfg!(test) || std::env::var_os("PRISM_TEST_DIR").is_some() {
+        return format!("Opening {shown} in your browser.");
+    }
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let started = cmd
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match started {
+        Ok(mut c) => {
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            format!("Opening {shown} in your browser.")
+        }
+        Err(_) => format!("No browser could be started here. Open it yourself: {target}"),
+    }
 }

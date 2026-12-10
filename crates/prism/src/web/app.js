@@ -655,7 +655,12 @@ function inline(text) {
     else if (kind === 'link' || kind === 'auto') {
       const href = kind === 'link' ? m[2] : m[0];
       const label = kind === 'link' ? inline(m[1]) : [m[0]];
-      out.push(SAFE_URL.test(href) ? h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, label) : h('span', {}, label));
+      // Web pages and the project's HTML files open in the viewer (viewer.js); mail links as is.
+      const web = /^https?:/i.test(href);
+      const page = !SAFE_URL.test(href) && /^[^:?#]+\.html?(#.*)?$/i.test(href);
+      if (SAFE_URL.test(href) || page) {
+        out.push(h('a', { href: page ? '#' : href, target: page ? null : '_blank', rel: 'noopener noreferrer', 'data-view': web || page ? href.replace(/#.*$/, '') : null }, label));
+      } else out.push(h('span', {}, label));
     } else {
       const inner = m[1] !== undefined ? m[1] : m[2];
       out.push(h(kind === 'strong' ? 'strong' : kind === 'strike' ? 's' : 'em', {}, inline(inner)));
@@ -766,6 +771,11 @@ const fileIcon = (name) => (PICTURE.test(name) || /\.(svg|bmp|avif|heic)$/i.test
 function sentFile(path) {
   const name = path.split('/').pop();
   const pic = PICTURE.test(path);
+  if (/\.html?$/i.test(name)) {
+    const project = chat.path;
+    return h('button', { class: 'app-chip app-chip-open', type: 'button', title: name, 'aria-label': `Open ${name}`, onclick: () => openViewer({ path: project, file: path }) },
+      h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')), h('span', { class: 'app-chipname' }, name));
+  }
   return h('span', { class: 'app-chip' + (pic ? ' pic' : ''), title: name },
     pic ? h('img', { class: 'app-thumb', alt: name, src: `/api/file?path=${encodeURIComponent(chat.path)}&file=${encodeURIComponent(path)}` })
       : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(name))),
@@ -1206,6 +1216,12 @@ function frontEnd(text) {
     return true;
   }
   if (name === '/run:answer') { show('runs'); return true; }
+  if (name === '/open') {
+    const t = viewTarget(arg, chat.path || app.project);
+    if (!t) { note(arg ? 'Only web pages (http or https) and files of this project can be opened.' : 'Type a web address or a file of this project after /open.'); return true; }
+    openViewer(t);
+    return true;
+  }
   return false;
 }
 
@@ -1300,7 +1316,7 @@ function send(text, quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid },
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
-      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text || null, queued));
+      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => (/\.html?$/i.test(a.path) ? sentFile(a.path) : attachChip(a, null)))) : null, text || null, queued));
   }
   for (const a of sent) { const r = relPath(a.path); if (r) chat.shared.add(r); }
   chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path) });
@@ -2522,10 +2538,10 @@ function userLevelNote() {
 }
 
 // ------------------------------------------------------------------ remote access
-// This computer's own settings (never a project's): whether it serves this web app and remote
-// control, how the web app is reached, Start / Stop / Restart, the commands a recipe needs, the
-// pairing code and the paired browsers.
-const remote = { data: null, failed: false, ran: {}, running: '', error: null };
+// This computer's own settings (never a project's): whether it serves this web app, how it is
+// reached, Start / Stop / Restart, the commands a recipe needs, the pairing code and the paired
+// browsers; and how another computer controls this one (ssh or Tailscale SSH, nothing hosted).
+const remote = { data: null, failed: false, ran: {}, running: '', error: null, way: '' };
 const RECIPES = [['ip', 'By IP'], ['hostname', 'By hostname'], ['tailscale', 'Over Tailscale']];
 const RECIPE_ABOUT = {
   ip: "Open it at this computer's address on your network. Each browser pairs once with a code.",
@@ -2535,7 +2551,7 @@ const RECIPE_ABOUT = {
 const KIND_WORD = { tailscale: 'Tailscale', private: 'home or office network', public: 'public', loopback: 'this computer only' };
 async function loadRemote() {
   try {
-    remote.data = await rpc.call('remote.get', {});
+    remote.data = await rpc.call('remote.get', app.project ? { path: app.project } : {});
     remote.failed = false;
   } catch (e) {
     if (e.link) return;
@@ -2556,8 +2572,7 @@ async function remoteDo(method, params, failText) {
 }
 function remoteStatus(svc, v) {
   const st = v.status.state;
-  const here = svc === 'web' ? 'Running, serving this page' : 'Running in the Prism that serves this page';
-  const word = st === 'running_here' ? here : v.words;
+  const word = st === 'running_here' ? 'Running, serving this page' : v.words;
   const status = st.startsWith('running') ? 'running' : st === 'port_busy' ? 'error' : 'waiting';
   return h('div', { class: 'app-check', 'data-status': status, 'data-remote-status': svc },
     h('span', { class: 'ui-status' }, icon(status === 'running' ? 'running' : status === 'error' ? 'error' : 'idle'), word),
@@ -2566,7 +2581,7 @@ function remoteStatus(svc, v) {
     v.listen ? h('span', { class: 'app-check-text' }, `Started with --listen ${v.listen}: it serves that address only, whatever is chosen here.`) : null);
 }
 function remoteControls(svc, v) {
-  const title = svc === 'web' ? 'the web app' : 'remote control';
+  const title = 'the web app';
   const running = v.status.state.startsWith('running');
   const act = async (what) => {
     if (svc === 'web' && what !== 'start' && v.status.state === 'running_here') {
@@ -2603,7 +2618,7 @@ function remoteSwitch(key, label, about, on) {
     h('span', { class: 'app-item-name' }, label), h('span', { class: 'app-item-detail' }, about)));
 }
 function remotePort(key, value) {
-  const input = h('input', { class: 'ui-input app-port', type: 'number', inputmode: 'numeric', min: 1024, max: 65535, value: String(value), 'aria-label': key === 'web_port' ? 'Web app port' : 'Remote control port' });
+  const input = h('input', { class: 'ui-input app-port', type: 'number', inputmode: 'numeric', min: 1024, max: 65535, value: String(value), 'aria-label': 'Web app port' });
   const save = () => { if (input.value && Number(input.value) !== value) remoteDo('remote.set', { key, value: Number(input.value) }, "That port couldn't be saved."); };
   input.addEventListener('change', save);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
@@ -2635,8 +2650,13 @@ function remotePairing(d) {
 }
 function remoteCommands(d) {
   if (!d.commands.length) return [];
-  const kids = [h('div', { class: 'app-sub' }, 'What this computer needs')];
-  for (const c of d.commands) {
+  return [h('div', { class: 'app-sub' }, 'What this computer needs'), ...cmdRows(d.commands, true)];
+}
+// Commands with Copy, and Run (through the OS's own password prompt) when `run`; the other
+// computer's commands are Copy only.
+function cmdRows(list, run) {
+  const kids = [];
+  for (const c of list) {
     const ran = remote.ran[c.id];
     kids.push(h('div', { class: 'app-cmd', 'data-cmd': c.id },
       h('span', { class: 'app-item-name' }, c.title),
@@ -2644,7 +2664,7 @@ function remoteCommands(d) {
       c.command ? h('code', { class: 'app-cmd-text' }, c.command) : null,
       c.command ? h('div', { class: 'app-actions' },
         h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy: ${c.command}`, onclick: () => copyText(c.command) }, icon('copy'), 'Copy'),
-        h('button', { class: 'ui-btn', type: 'button', disabled: remote.running === c.id, 'aria-label': `Run: ${c.command}`, onclick: async () => {
+        !run ? null : h('button', { class: 'ui-btn', type: 'button', disabled: remote.running === c.id, 'aria-label': `Run: ${c.command}`, onclick: async () => {
           if (!await confirmIt('Run this command?', `${c.command}${c.admin ? '\n\nThe computer asks for its password in its own window, on its own screen. Prism never sees it.' : ''}`, 'Run')) return;
           remote.running = c.id; renderSettings();
           try { remote.ran[c.id] = await rpc.call('remote.run', { id: c.id }); }
@@ -2663,7 +2683,7 @@ function remoteSection() {
   if (!d) return section('remote', 'Remote access', '', settings.open.remote ?? !app.project, [h('div', { class: 'ui-skeleton' })]);
   const s = d.settings;
   const sum = s.web ? d.web.status.state === 'running_here' ? 'Running' : d.web.words : 'Off';
-  const body = [h('p', { class: 'ui-secondary' }, "This computer's own settings: whether it serves this app and remote control, and how they are reached.")];
+  const body = [h('p', { class: 'ui-secondary' }, "This computer's own settings: whether it serves this app, how it is reached, and how another computer controls this one.")];
   if (remote.error) body.push(errorBox(remote.error.text, remote.error.details));
   body.push(remoteSwitch('web', 'Web app', 'This app, for your phone and other browsers.', s.web));
   if (s.web || d.web.status.state.startsWith('running')) {
@@ -2688,14 +2708,28 @@ function remoteSection() {
     body.push(remoteAddress('Address to open', d.web.address), remoteStatus('web', d.web), remoteControls('web', d.web));
     if (d.pairing) body.push(...remotePairing(d));
   }
-  body.push(remoteSwitch('control', 'Remote control', "Lets Prism on another computer drive this one's projects (prism serve, with its own pairing).", s.control));
-  if (s.control || d.control.status.state.startsWith('running')) {
-    body.push(h('div', { class: 'app-fields' }, remotePort('control_port', s.control_port)),
-      remoteAddress('Address to pair with', d.control.address), remoteStatus('control', d.control), remoteControls('control', d.control));
-    if (d.control_code) body.push(h('div', { class: 'app-sub' }, 'Pairing code for remote control'), h('div', { class: 'app-paircode' }, d.control_code));
-  }
-  body.push(...remoteCommands(d));
+  body.push(...remoteCommands(d), ...controlWays(d));
   return section('remote', 'Remote access', sum, settings.open.remote ?? !app.project, body);
+}
+// Control this computer from another one: Prism there reaches this one over ssh or Tailscale SSH
+// (prism remote). The steps for this computer (Copy, Run) and the ones to type on the other one.
+function controlWays(d) {
+  const ways = d.control || [];
+  if (!ways.length) return [];
+  const key = ways.some((w) => w.key === remote.way) ? remote.way : (ways.find((w) => w.key === 'tailscale' && !w.problem) || ways[0]).key;
+  const w = ways.find((x) => x.key === key);
+  const kids = [h('div', { class: 'app-sub', id: 'control-head' }, 'Control this computer from another one'),
+    h('span', { class: 'ui-secondary' }, 'Prism on your other computer reaches this one over ssh and runs its projects here. Prism listens on nothing for this.'),
+    h('div', { class: 'app-segment', role: 'group', 'aria-label': 'How the other computer reaches this one' },
+      ways.map((x) => h('button', { class: 'ui-btn', type: 'button', 'aria-pressed': String(x.key === key), onclick: () => { remote.way = x.key; renderSettings(); } }, x.title))),
+    h('span', { class: 'ui-secondary' }, w.about)];
+  if (w.problem) kids.push(errorBox(w.problem));
+  kids.push(remoteAddress('The other computer logs in as', w.target));
+  const box = [];
+  if (w.here.length) box.push(h('div', { class: 'app-sub' }, 'On this computer, once'), ...cmdRows(w.here, true));
+  if (w.there.length) box.push(h('div', { class: 'app-sub' }, 'On the other computer'), ...cmdRows(w.there, false));
+  kids.push(h('div', { class: 'app-control', 'data-way': w.key }, box));
+  return kids;
 }
 
 // ------------------------------------------------------------------ notifications
@@ -3122,8 +3156,13 @@ function filesPane() {
   return kids;
 }
 
-// ---- opening a file, a diff or a commit: one viewer with a back button
-async function openFile(rel) {
+// ---- opening a file, a diff or a commit: one viewer with a back button. An HTML file opens as
+// the page it is, over the whole window (viewer.js); Source there shows its text here.
+function openFile(rel) {
+  if (/\.html?$/i.test(rel)) { openViewer({ path: files.path, file: rel }, () => openFileText(rel)); return; }
+  return openFileText(rel);
+}
+async function openFileText(rel) {
   files.view = { title: rel.split('/').pop(), sub: rel, loading: true, kind: 'file' };
   renderFiles();
   const path = files.path;

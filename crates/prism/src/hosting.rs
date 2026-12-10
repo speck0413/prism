@@ -1,5 +1,5 @@
-//! Hosting the web app and remote control in this process, on threads: the terminal app, `prism
-//! web start`, `prism serve start` and a web page's own Settings use this. The decisions (whether
+//! Hosting the web app in this process, on a thread: the terminal app, `prism web start` and a
+//! web page's own Settings use this. The decisions (whether
 //! to start, the lock, the paused mark, stopping one hosted elsewhere) are the shared ones in
 //! `prism_core::access::host`; only the starting and stopping are here.
 
@@ -84,7 +84,6 @@ impl Starter for Threads {
             Service::Web => start_web(s, self.root()?, &place, stop.clone())?,
             #[cfg(not(feature = "web"))]
             Service::Web => bail!("this prism was built without the web app"),
-            Service::Control => start_control(s, &place, stop.clone())?,
         };
         watch_stop(place, svc, stop.clone());
         map.insert(svc, Running { stop, thread });
@@ -180,36 +179,7 @@ fn start_web(
     }))
 }
 
-fn start_control(
-    s: &RemoteSettings,
-    place: &Place,
-    stop: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>> {
-    let ip = recipe::control_listen(s, recipe::tailnet().ok().as_ref(), &recipe::interfaces())?;
-    let ip: std::net::IpAddr = ip.parse().context("the address")?;
-    let addr =
-        prism_core::tls::listen_addr(&SocketAddr::new(ip, s.control_port).to_string(), false)?;
-    let listener = bind(addr)?;
-    let info = LockInfo::new(s.control_port, addr.to_string(), "control".into());
-    let held = take(place, Service::Control, &info)?;
-    let opts = prism_core::tls::ServeOptions {
-        listen: addr.to_string(),
-        allow_public: false,
-        pair: true,
-        serve_rpc: |input, out| crate::rpc::serve_io(input, out),
-    };
-    Ok(std::thread::spawn(move || {
-        let hosted = prism_core::tls::Hosted { stop };
-        if let Err(e) = prism_core::tls::serve_on(listener, &opts, Some(&hosted)) {
-            if !QUIET.load(Ordering::SeqCst) {
-                eprintln!("prism serve: {e:#}");
-            }
-        }
-        drop(held);
-    }))
-}
-
-/// Check at once and then hourly whether to bring the web app or remote control up here.
+/// Check at once and then hourly whether to bring the web app up here.
 pub fn spawn_ticker(root: Option<PathBuf>) {
     let starter: prism_core::access::host::Shared =
         Arc::new(Mutex::new(Box::new(Threads { root })));
@@ -218,7 +188,7 @@ pub fn spawn_ticker(root: Option<PathBuf>) {
 
 // ------------------------------------------------------------------ the command line
 
-/// `prism web start` / `prism serve start`: host it here in the foreground until it is stopped
+/// `prism web start`: host it here in the foreground until it is stopped
 /// (Stop in Settings, `prism web stop`, or the window that started this helper closing).
 pub fn start_foreground(svc: Service, root: Option<PathBuf>, owner: bool) -> Result<()> {
     let s = access::load();
@@ -237,7 +207,6 @@ pub fn start_foreground(svc: Service, root: Option<PathBuf>, owner: bool) -> Res
             let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
             let mut t = Threads::default();
             t.stop(Service::Web);
-            t.stop(Service::Control);
             std::process::exit(0);
         });
     }
@@ -249,14 +218,10 @@ pub fn start_foreground(svc: Service, root: Option<PathBuf>, owner: bool) -> Res
 
 fn say_started(svc: Service) {
     use std::io::Write as _;
-    let o = access::overview(&[std::process::id()]);
-    let view = match svc {
-        Service::Web => &o.web,
-        Service::Control => &o.control,
-    };
+    let o = access::overview(&[std::process::id()], None);
     match svc {
         Service::Web => {
-            println!("prism web: open {}", view.address);
+            println!("prism web: open {}", o.web.address);
             if let Some(code) = &o.code {
                 println!(
                     "pairing code: {code} (valid {} minutes; Settings > Remote access shows a new one)",
@@ -264,17 +229,11 @@ fn say_started(svc: Service) {
                 );
             }
         }
-        Service::Control => {
-            println!("prism serve: listening on {}", view.address);
-            if let Some(code) = &o.control_code {
-                println!("pairing code: {code}");
-            }
-        }
     }
     let _ = std::io::stdout().flush();
 }
 
-/// `prism web stop` / `prism serve stop`.
+/// `prism web stop`.
 pub fn stop_cli(svc: Service) -> Result<()> {
     let mut t = Threads::default();
     let o = Host::new(&mut t).stop(svc, true)?;
@@ -289,12 +248,11 @@ pub fn restart_cli(svc: Service, root: Option<PathBuf>, owner: bool) -> Result<(
     start_foreground(svc, root, owner)
 }
 
-/// `prism web status` / `prism serve status`.
+/// `prism web status`.
 pub fn print_status(svc: Service) {
-    let o = access::overview(&[std::process::id()]);
+    let o = access::overview(&[std::process::id()], None);
     let view = match svc {
         Service::Web => &o.web,
-        Service::Control => &o.control,
     };
     println!("{}: {}", svc.title(), view.words);
     if !view.address.is_empty() {
@@ -306,9 +264,9 @@ pub fn print_status(svc: Service) {
     if view.needs_restart {
         println!("note: the settings changed since it started; restart to use them");
     }
-    if let Some(addr) = view.listen.as_ref().filter(|_| svc == Service::Web) {
+    if let Some(addr) = view.listen.as_ref() {
         println!("recipe: none (started with --listen {addr}; it serves only that address)");
-    } else if svc == Service::Web {
+    } else {
         println!("recipe: {}", o.settings.web_recipe.title());
         if o.pairing {
             match &o.code {
@@ -320,8 +278,6 @@ pub fn print_status(svc: Service) {
             }
             println!("paired browsers: {}", o.browsers.len());
         }
-    } else if let Some(c) = &o.control_code {
-        println!("pairing code: {c}");
     }
 }
 

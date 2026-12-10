@@ -1,7 +1,7 @@
 //! The rpc client: one connection to a `prism rpc` server, shared by any number of callers.
 //!
 //! How the bytes travel is the [`Transport`] seam. [`SshTransport`] runs the system `ssh` client
-//! (no shell, `BatchMode=yes`); another transport (TLS, a pipe in a test) only has to give back a
+//! (no shell, `BatchMode=yes`); another transport (a pipe in a test) only has to give back a
 //! [`Link`]: a writer, a reader and a handle on the other end. Everything above the seam is the
 //! same for every transport: the `hello` handshake, request ids, streams, typed errors.
 //!
@@ -9,7 +9,6 @@
 //! one reader thread routes each response to the request that is waiting for it and each
 //! notification (which carries `stream`, the request id) to that request's stream.
 
-use crate::registry::TLS_SCHEME;
 use crate::rpc::{self, Hello, HostOs, Launch, RpcError};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -48,7 +47,7 @@ pub struct Link {
 
 /// Opens connections to hosts. `command` is the launch command a host runs for `prism rpc`
 /// (`prism rpc`, `~/.local/bin/prism rpc`, ...); a transport whose server is already
-/// listening (TLS) may ignore it.
+/// listening may ignore it.
 pub trait Transport: Send + Sync {
     fn launch(&self, host: &str, command: &str) -> Result<Link>;
 }
@@ -116,42 +115,8 @@ impl Transport for SshTransport {
     }
 }
 
-/// ssh for ssh hosts, the direct TLS transport for `tls://host:port` addresses: what the front ends
-/// use, so an address works the same whichever way it reaches the host.
-pub struct AutoTransport;
-
-impl Transport for AutoTransport {
-    fn launch(&self, host: &str, command: &str) -> Result<Link> {
-        if host.starts_with(TLS_SCHEME) {
-            #[cfg(feature = "tls")]
-            return crate::tls::TlsTransport.launch(host, command);
-            #[cfg(not(feature = "tls"))]
-            bail!("this build has no TLS transport; use an ssh host");
-        }
-        SshTransport.launch(host, command)
-    }
-}
-
-/// `host:port` of a `tls://` address (a bracketed IPv6 address keeps its brackets).
-fn parse_tls_host(addr: &str) -> Result<String> {
-    let ok = addr.rsplit_once(':').is_some_and(|(h, p)| {
-        !h.is_empty()
-            && !h.starts_with('-')
-            && !h.chars().any(char::is_whitespace)
-            && p.parse::<u16>().is_ok()
-    });
-    if !ok {
-        bail!("invalid TLS address {addr:?}; use tls://host:port/path");
-    }
-    Ok(addr.to_string())
-}
-
-/// A host as accepted by ssh, but never something that could be read as an option. A
-/// `tls://host:port` address is a host too.
+/// A host as accepted by ssh, but never something that could be read as an option.
 pub fn parse_host(host: &str) -> Result<String> {
-    if let Some(addr) = host.strip_prefix(TLS_SCHEME) {
-        return parse_tls_host(addr).map(|a| format!("{TLS_SCHEME}{a}"));
-    }
     if host.is_empty()
         || host.starts_with('-')
         || host.chars().any(|c| c.is_whitespace() || c == ':')
@@ -275,28 +240,6 @@ impl std::fmt::Display for OpenError {
     }
 }
 
-/// A `tls://` address this machine has not paired with: nothing is sent to a server whose
-/// certificate was never pinned. The fix is `prism remote pair ADDR`, done once by a person.
-#[derive(Debug)]
-pub struct NotPaired {
-    /// `host:port`.
-    pub addr: String,
-}
-
-impl NotPaired {
-    pub fn command(&self) -> String {
-        format!("prism remote pair {}", self.addr)
-    }
-}
-
-impl std::fmt::Display for NotPaired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "this machine has not paired with {}; run `{}` first (nothing is sent to a server that has not been paired and pinned)", self.addr, self.command())
-    }
-}
-
-impl std::error::Error for NotPaired {}
-
 pub fn not_installed(host: &str) -> String {
     format!(
         "prism is not installed on {host}. Install this build with: prism remote install {host}"
@@ -402,17 +345,6 @@ impl Client {
         host: &str,
         opts: &HelloOptions,
     ) -> Result<Client, OpenError> {
-        if host.starts_with(TLS_SCHEME) {
-            // The server is already listening: there is no program to launch, find or install.
-            return match Self::try_open(transport, host, "", opts) {
-                Ok(c) => Ok(c),
-                Err(Fail::Ssh(e)) => Err(OpenError::Unreachable(e)),
-                Err(Fail::Version(m)) => Err(OpenError::TooOld(m)),
-                Err(Fail::Absent { .. }) => Err(OpenError::Unreachable(anyhow!(
-                    "{host} closed the connection before answering"
-                ))),
-            };
-        }
         let recorded = hosts::load(host);
         let mut commands: Vec<(String, Option<Launch>)> = Vec::new();
         if let Some(bin) = std::env::var_os("PRISM_REMOTE_BIN").filter(|v| !v.is_empty()) {
@@ -729,34 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unpaired_tls_address_is_explained_with_the_pair_command() {
-        let e = OpenError::Unreachable(
-            NotPaired {
-                addr: "box:7443".into(),
-            }
-            .into(),
-        );
-        let d = crate::remote::diagnose("tls://box:7443", &Err(e)).unwrap();
-        assert_eq!(
-            d.fix,
-            crate::remote::Fix::Pair {
-                command: "prism remote pair box:7443".into()
-            }
-        );
-        assert!(d.text.contains("paired"), "{}", d.text);
-        assert!(!d.can_open);
-    }
-
-    #[test]
     fn hosts_that_look_like_options_are_refused() {
         assert!(parse_host("me@box").is_ok());
-        assert_eq!(
-            parse_host("tls://100.64.0.1:7443").unwrap(),
-            "tls://100.64.0.1:7443"
-        );
-        assert!(parse_host("tls://box").is_err());
-        assert!(parse_host("tls://-x:1").is_err());
-        assert!(parse_host("tls://a b:1").is_err());
         assert!(parse_host("-oProxyCommand=x").is_err());
         assert!(parse_host("a b").is_err());
         assert!(parse_host("").is_err());
