@@ -15,6 +15,12 @@ prism-core = { path = "../prism-core", features = ["tls"] }
 crossterm = "0.28"
 ratatui = "0.29"
 serde_json = "1"
+# `prism web` (feature `web`): WebSocket framing only; the HTTP part is a few lines of std.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+
+[features]
+default = ["web"]
+web = ["dep:tungstenite"]
 
 [dev-dependencies]
 # The TLS tests speak raw TLS to the server (a hostile client).
@@ -22,6 +28,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 spake2 = "0.4"
 tempfile = "3"
 toml = "0.8"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

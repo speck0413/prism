@@ -10,6 +10,8 @@ mod rpc;
 mod runcmd;
 mod sessions;
 mod tui;
+#[cfg(feature = "web")]
+mod web;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -172,6 +174,19 @@ enum Command {
         /// Revoke a paired client by name and exit
         #[arg(long, value_name = "NAME")]
         revoke: Option<String>,
+    },
+    /// Serve the phone and browser app on ADDRESS:PORT (no login: listen on a private address only)
+    #[cfg(feature = "web")]
+    Web {
+        /// ADDRESS:PORT to listen on, such as your tailnet address 100.x.y.z:6080
+        #[arg(long)]
+        listen: String,
+        /// The folder whose projects are listed (default: the current folder)
+        #[arg(long)]
+        root: Option<String>,
+        /// Allow listening on every interface (0.0.0.0 or ::)
+        #[arg(long)]
+        any: bool,
     },
     /// Print the claude executable the backend would use and its version
     #[command(hide = true)]
@@ -609,6 +624,8 @@ fn main() -> Result<()> {
                 serve_rpc: |input, out| rpc::serve_io(input, out),
             }),
         },
+        #[cfg(feature = "web")]
+        Some(Command::Web { listen, root, any }) => web::serve(&web::Options { listen, root, any }),
         Some(Command::Remote(c)) => match c {
             RemoteCommand::Check { host } => remote::check(&host),
             RemoteCommand::Install { host, yes } => remote::install(&host, yes),

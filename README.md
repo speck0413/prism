@@ -115,6 +115,15 @@ underneath.
 Tests (`cargo test -p prism-egui`) drive the real app with `egui_kittest` against a fake `claude`
 and write one PNG per step to `target/egui-shots/` (software Vulkan, lavapipe, is enough).
 
+## Web app (phone)
+
+`prism web --listen 100.x.y.z:6080 --root ~/projects` serves Prism to a phone or browser: open
+`http://100.x.y.z:6080/` and use "Add to Home Screen" for a full-screen app. Home lists the projects
+(Needs you first, filter chips); tapping one opens its Chat, which joins the running session or
+starts one with your first message, streams the answer and reconnects by itself when the server
+restarts. Runs, Settings and Plan are still to come. There is no login: listen on a private address
+you trust (a Tailscale address); `0.0.0.0` is refused unless you add `--any`.
+
 ## Install
 
 Download from the GitHub Releases page; every release lists `SHA256SUMS`.
@@ -164,6 +173,9 @@ A portable copy can choose the folder with a `prism-settings.toml` beside the pr
     cargo clippy --all-targets -- -D warnings
     cargo fmt --check
 
+The web app's browser run (phone size, fake `claude`, screenshots in `target/web-shots/`) needs node
+with `playwright` on `NODE_PATH`: `crates/prism/tests/web-e2e/run.sh`. `cargo test` does not run it.
+
 Tests use a fake `claude` script; set `PRISM_CLAUDE_BIN` to run a different binary. Other
 environment: `PRISM_CATALOGUE_URL` (catalogue URL or `file://` path), `PRISM_CLAUDE_VERSIONS`
 (Claude versions directory), `PRISM_WATCH_MS` (watch interval), `XDG_CACHE_HOME`, `PRISM_SSH_BIN`, `PRISM_SCP_BIN`, `PRISM_REMOTE_BIN` (prism path on the host),
@@ -181,6 +193,7 @@ environment: `PRISM_CATALOGUE_URL` (catalogue URL or `file://` path), `PRISM_CLA
     prism session start [--model M] | list | attach ID [--from SEQ] | stop ID    detached sessions; chat --detached = start + attach
     prism remote check|install|init|chat|attach|run|logs|stop|sessions HOST[:PATH]      see docs/REMOTE.md
     prism rpc                                                    JSON-RPC on stdin/stdout (what `remote` runs on the host)
+    prism web --listen ADDR:PORT [--root DIR] [--any]              the phone and browser app (see "Web app")
     prism remember FACT                         append "- FACT" to .prism/memory.md (never automatic)
     prism memory [--numbered]                   print memory.md      prism forget N   remove line N
     prism ctx list                              print the manifest (one "- name: description" line per item)

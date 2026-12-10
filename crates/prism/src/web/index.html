@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Prism</title>
+<meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1F25" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Prism">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<script>
+  // The chosen theme before the first paint, so a dark phone never flashes white.
+  (function () {
+    var t = localStorage.getItem('prism.theme');
+    if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  })();
+</script>
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/base.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="ui-app">
+  <header class="ui-appbar">
+    <span class="app-mark" aria-hidden="true"></span>
+    <label class="ui-sr-only" for="project">Project</label>
+    <select id="project" class="ui-select app-picker" aria-label="Project">
+      <option value="">All projects</option>
+    </select>
+    <nav class="ui-tabs" aria-label="Sections" id="toptabs"></nav>
+    <span id="link" class="app-link" role="status" aria-live="polite"></span>
+  </header>
+  <main class="ui-body">
+    <div class="ui-main" id="main">
+      <section id="view-home" data-view="home" aria-label="Home"></section>
+      <section id="view-chat" data-view="chat" aria-label="Chat" hidden></section>
+      <section id="view-runs" data-view="runs" aria-label="Runs" hidden></section>
+      <section id="view-settings" data-view="settings" aria-label="Settings" hidden></section>
+      <section id="view-plan" data-view="plan" aria-label="Plan" hidden></section>
+    </div>
+  </main>
+  <nav class="ui-bottombar" aria-label="Sections" id="bottomtabs"></nav>
+</div>
+<dialog class="ui-sheet" id="confirm-stop" aria-labelledby="stop-title">
+  <div class="ui-dialog-head"><h2 id="stop-title">Stop Claude?</h2></div>
+  <div class="ui-dialog-body"><p>Claude stops what it is doing now. You can send a new message after.</p></div>
+  <div class="ui-dialog-foot">
+    <button class="ui-btn" id="stop-keep" type="button">Keep going</button>
+    <button class="ui-btn ui-btn-danger" id="stop-yes" type="button">Stop</button>
+  </div>
+</dialog>
+<div class="ui-toasts" id="toasts" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

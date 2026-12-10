@@ -25,7 +25,7 @@ import, packs, scaffolds and Tauri app are **not** carried over.
 5. **Measure.** Every dispatch is recorded (tokens, cache, cost, turns, tools, duration). Prompt text
    must earn its tokens.
 6. **Light dependencies.** Plain threads + `std::sync::mpsc`, no async runtime. `clap`, `serde`,
-   `serde_json`, `toml`, `anyhow`, `rquickjs` (embedded JavaScript for extensions), `ratatui`/`crossterm` (TUI crate only), `eframe` (egui crate only).
+   `serde_json`, `toml`, `anyhow`, `rquickjs` (embedded JavaScript for extensions), `ratatui`/`crossterm` (TUI crate only), `eframe` (egui crate only), `tungstenite` (WebSocket framing for `prism web`, feature `web`).
 
 ## Layout
 ```
@@ -707,6 +707,21 @@ cost), **Runs** (live dispatch table, totals by model),
   continuously. Sign-in uses `claude auth status --json` (only `loggedIn`) and `claude auth login`
   (the URL and any pasted code stay in memory and are never logged). Tokens, type and status colours
   follow `design/egui.md` in `theme.rs`; tests find widgets by accessible name.
+- Web: `prism web --listen ADDR:PORT [--root DIR] [--any]` (feature `web`, on by default;
+  `crates/prism/src/web.rs`) is the phone and browser front end. A few lines of std HTTP serve the
+  page embedded with `include_bytes!` (plain HTML, CSS and JavaScript in `src/web/`, no build step;
+  the kit's `tokens.css` and `base.css`, so colours match the desktop app) and `/api/projects` (the
+  registered projects inside `--root`, the root and its set-up subfolders); `/ws` is a WebSocket
+  (`tungstenite`) whose text frames are `prism rpc` lines, one `rpc::serve_io` per connection, so it
+  needs no API of its own. One thread per connection owns the socket (20 ms read timeout) and moves
+  lines between it and two channels. No login: it listens on the one address given (a tailnet
+  address), refuses every interface unless `--any`, and accepts a WebSocket only from its own page
+  (`Origin` equals `Host`, and the host is an address or `localhost`). Phone first (bottom tab bar
+  below 600 px, top tabs wider), web manifest and Apple meta tags for Add to Home Screen. Home is
+  the dashboard (`status` per project); Chat attaches to the project's running session from the
+  start or starts one with the first message (`session.start` with `routed`), sends with a `cid`,
+  and reconnects by itself (0.5 s doubling to 8 s), attaching again from the last `seq`.
+  End-to-end: `crates/prism/tests/web-e2e/run.sh` (Playwright at iPhone size, fake claude).
 
 - Both: **Runs** starts a run (the window's "Start a run" box; `n` in the terminal app) and answers
   a stopped one (the needs-you card); **Settings > Check setup** is `prism doctor` in plain words

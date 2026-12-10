@@ -32,3 +32,6 @@ crates/prism/src/commands.rs :: Nothing to clean: the prism has no leftover
 # What `prism projects remove` tells a person.
 crates/prism/src/commands.rs :: No project has a missing folder
 crates/prism/src/commands.rs :: Removed {} from the list
+
+# HTTP response headers of `prism web` (protocol text for the browser, not words for a model).
+crates/prism/src/web.rs :: HTTP/1.1
