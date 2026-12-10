@@ -115,6 +115,8 @@ pub struct ChatState {
     /// the whole answer when it comes.
     partial: String,
     turn_files: Vec<String>,
+    /// The files the turn's edit and write tool calls changed.
+    turn_changed: Vec<String>,
     /// When this turn's message was sent (unix seconds) and its tool calls, for the topic file.
     turn_asked: u64,
     turn_tools: Vec<(String, String)>,
@@ -486,6 +488,9 @@ impl App {
                         c.turn_files.push(p.to_string());
                     }
                 }
+                if let Some(p) = prism_core::topics::changed_path(&name, &input) {
+                    c.turn_changed.push(p);
+                }
                 let input = match &input {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
@@ -574,6 +579,7 @@ impl App {
                         tools,
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+                    t.record_turn(&d.session_id, "", &std::mem::take(&mut c.turn_changed));
                 }
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);

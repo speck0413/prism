@@ -56,6 +56,10 @@ pub struct Thread {
     /// Messages the user has sent in this topic, ever.
     pub turns: usize,
     pub files: Vec<String>,
+    /// Files the agent changed in this topic (its edit and write tool calls), as the calls named
+    /// them, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<String>,
     /// The user's messages in this thread, as written (the most recent ones).
     pub messages: Vec<String>,
     /// Unix seconds of the last finished turn.
@@ -81,6 +85,20 @@ pub struct Index {
     /// Topics of other chats the user imported (`<chat>/<thread>`): searchable, like this chat's
     /// own. Nothing of another chat is known without it.
     pub imported: Vec<String>,
+}
+
+/// The file a tool call changes: Claude Code's Edit, MultiEdit, Write and NotebookEdit, and pi's
+/// edit and write (as the call names it). `None` for a call that changes no file.
+pub fn changed_path(tool: &str, input: &serde_json::Value) -> Option<String> {
+    let t = tool.to_ascii_lowercase();
+    if !matches!(t.as_str(), "edit" | "multiedit" | "write" | "notebookedit") {
+        return None;
+    }
+    ["file_path", "notebook_path", "path"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
 }
 
 pub(crate) fn chats_dir(ws: &Workspace) -> PathBuf {
@@ -1059,16 +1077,7 @@ impl Topics {
         reply: &str,
         at: u64,
     ) {
-        let at_session = (!session.is_empty())
-            .then(|| self.index.threads.iter().position(|t| t.session == session))
-            .flatten();
-        let pos = at_session.unwrap_or_else(|| {
-            self.index
-                .threads
-                .iter()
-                .position(|t| t.id == self.index.current)
-                .unwrap_or(0)
-        });
+        let pos = self.thread_at(session);
         let warm_secs = self.cfg.warm_secs;
         let t = &mut self.index.threads[pos];
         if !session.is_empty() {
@@ -1087,6 +1096,41 @@ impl Topics {
         self.refresh_brief(pos);
         let t = self.index.threads[pos].clone();
         write_turn(&self.ws, &self.index.chat, &t, "assistant", reply);
+        self.save();
+    }
+
+    /// The thread of `session`, else the current one.
+    fn thread_at(&self, session: &str) -> usize {
+        let at_session = (!session.is_empty())
+            .then(|| self.index.threads.iter().position(|t| t.session == session))
+            .flatten();
+        at_session.unwrap_or_else(|| {
+            self.index
+                .threads
+                .iter()
+                .position(|t| t.id == self.index.current)
+                .unwrap_or(0)
+        })
+    }
+
+    /// What a finished turn of `session` leaves with its topic besides the text: the backend
+    /// that ran it (its session can only be resumed there) and the files its edit and write tool
+    /// calls changed (so the chat lists them when it is opened again).
+    pub fn record_turn(&mut self, session: &str, backend: &str, files: &[String]) {
+        let pos = self.thread_at(session);
+        let t = &mut self.index.threads[pos];
+        if (backend.is_empty() || t.backend == backend) && files.is_empty() {
+            return;
+        }
+        if !backend.is_empty() {
+            t.backend = backend.to_string();
+        }
+        for f in files {
+            t.changed.retain(|x| x != f);
+            t.changed.push(f.clone());
+        }
+        let extra = t.changed.len().saturating_sub(MAX_FILES);
+        t.changed.drain(..extra);
         self.save();
     }
 
@@ -2505,6 +2549,32 @@ mod tests {
             "Which TV size suits"
         );
         assert_eq!(label_from("Say hello. Then more."), "Say hello");
+    }
+
+    #[test]
+    fn a_turn_keeps_its_backend_and_the_files_its_edits_changed() {
+        use serde_json::json;
+        assert_eq!(
+            changed_path("Edit", &json!({"file_path": "/w/a.rs"})).as_deref(),
+            Some("/w/a.rs")
+        );
+        assert_eq!(
+            changed_path("write", &json!({"path": "b.md"})).as_deref(),
+            Some("b.md")
+        );
+        assert_eq!(changed_path("Read", &json!({"file_path": "a.rs"})), None);
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", None).unwrap();
+        t.message("first question here", 10);
+        t.turn_done("s1", 500, &[], "ok", 11);
+        t.record_turn("s1", "pi", &["a.rs".into(), "b.rs".into()]);
+        t.record_turn("s1", "", &["a.rs".into()]);
+        let again = Index::load(&ws, &t.index.chat).unwrap();
+        let th = again.threads.iter().find(|x| x.session == "s1").unwrap();
+        assert_eq!(th.backend, "pi");
+        assert_eq!(th.changed, ["b.rs", "a.rs"], "deduped, latest last");
     }
 
     #[test]

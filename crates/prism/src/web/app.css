@@ -312,6 +312,9 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-fcaret { width: 14px; flex: none; color: var(--ui-text-secondary); }
 .app-fname { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .app-fsize { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ui-type-caption); color: var(--ui-text-secondary); direction: rtl; }
+/* The words keep their own order inside the right-to-left box ("303 B", never "B 303"); the box
+   only makes a long folder path lose its start, not its end. */
+.app-fsize > bdi { direction: ltr; unicode-bidi: isolate; }
 .app-frow.hit, .app-frow.commit { flex-direction: column; align-items: flex-start; gap: 0; padding-top: 4px; padding-bottom: 4px; }
 .app-frow.hit .app-fsize, .app-frow.commit .app-fsize { text-align: left; direction: ltr; width: 100%; flex: none; }
 .app-frow.commit .app-fname { max-width: 100%; }
@@ -424,6 +427,8 @@ dialog.ui-sheet { border-radius: 24px; }
 .app-nav .app-icon-wrap { display: inline-grid; place-items: center; }
 .app-fold { min-height: 44px !important; border-radius: 12px; }
 .app-fold-gap { flex: none; width: 32px; }
+/* A chat's topics: one step in from the chat's own label (past its fold button). */
+.app-navkids.app-navtopics { padding-left: calc(32px + 2 * var(--ui-space-4)); }
 .app-nav { overflow: hidden; }
 .app-navtree { padding: var(--ui-space-2) 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .app-nav .app-navitem { font-weight: 500; }
@@ -563,3 +568,96 @@ dialog.ui-sheet { border-radius: 24px; }
 .app-folderlist .app-frow { border-radius: 0 !important; }
 .app-folder .grow { flex: 1; }
 .app-push-error { color: var(--ui-status-error-fg); }
+
+/* ---------------------------------------------------------------- the top band of a Home Screen app
+   iOS 26 and later draw a system blur a little below the status bar of a Home Screen web app,
+   above the page, where no CSS reaches (WebKit bug 301994); it softens whatever sits in that band.
+   In the standalone app the bar's own content starts below the band; the bar stays one solid
+   surface (no translucency, no filter) and only the views below it scroll. */
+@media (display-mode: standalone) {
+  .ui-appbar { padding-top: calc(var(--ui-safe-top) + 12px); min-height: calc(var(--ui-appbar-h) + var(--ui-safe-top) + 12px); }
+  .app-nav { padding-top: calc(var(--ui-safe-top) + 12px + var(--ui-space-2)); }
+}
+
+/* ---------------------------------------------------------------- the chat panel (right) */
+.app-side { left: auto; right: 0; border-right: 0; border-left: 1px solid var(--ui-border-hairline); border-radius: 24px 0 0 24px; overflow: hidden; }
+.app-sidetop { display: flex; align-items: center; justify-content: space-between; gap: var(--ui-space-2); padding: 0 var(--ui-space-1) var(--ui-space-2) var(--ui-space-3); flex: none; }
+.app-sidetop strong { font: var(--ui-type-title); font-weight: 600; }
+.app-sidescroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: grid; align-content: start; gap: var(--ui-space-1); }
+.app-sidegroup { display: grid; }
+.app-sidehead { width: 100%; justify-content: flex-start; gap: var(--ui-space-2); min-height: 44px; font-weight: 600; }
+.app-sidehead .lbl { flex: 1; text-align: left; }
+.app-sidefold { width: 16px; color: var(--ui-text-secondary); font-size: 11px; }
+.app-sidecount { min-width: 22px; padding: 0 6px; border-radius: var(--ui-radius-pill); background: var(--app-circle); font: var(--ui-type-caption); text-align: center; }
+.app-sidebody { display: grid; gap: 2px; padding: 0 var(--ui-space-2) var(--ui-space-2) calc(16px + var(--ui-space-4)); }
+.app-sideempty { margin: 0; padding: var(--ui-space-1) 0; color: var(--ui-text-secondary); font: var(--ui-type-dense); }
+.app-kv { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: baseline; gap: 2px var(--ui-space-2); padding: 4px 0; font: var(--ui-type-dense); }
+.app-kv .k { color: var(--ui-text-secondary); }
+.app-kv .v { overflow-wrap: anywhere; }
+.app-kv .v.quiet { color: var(--ui-text-secondary); }
+.app-kv .app-meter { grid-column: 2; }
+.app-meter { height: 4px; border-radius: 2px; background: var(--app-circle); overflow: hidden; }
+.app-meter > span { display: block; height: 100%; background: var(--ui-status-running-fg); }
+.app-sidechips { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }
+.app-refchat { color: var(--ui-text-secondary); }
+.app-sidefile { border-bottom: 0; border-radius: 12px; padding: 4px var(--ui-space-2); min-height: 44px; }
+.app-sidename { flex: 1; min-width: 0; display: grid; }
+.app-sidedir { font: var(--ui-type-caption); color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-sidenote { font: var(--ui-type-caption); color: var(--ui-text-secondary); }
+.app-counts { display: inline-flex; gap: 6px; flex: none; font: var(--ui-type-caption); font-weight: 600; }
+.app-counts .add { color: var(--ui-status-ok-fg); }
+.app-counts .del { color: var(--ui-status-error-fg); }
+
+/* ---------------------------------------------------------------- syntax colours (highlight.js classes, token colours) */
+.hljs-comment, .hljs-quote, .hljs-meta { color: var(--ui-text-secondary); font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-doctag, .hljs-section, .hljs-name { color: var(--ui-primary); font-weight: 600; }
+.hljs-string, .hljs-regexp, .hljs-symbol, .hljs-template-tag, .hljs-template-variable, .hljs-addition, .hljs-link { color: var(--ui-status-ok-fg); }
+.hljs-number, .hljs-literal, .hljs-bullet { color: var(--ui-status-usage-fg); }
+.hljs-title, .hljs-title.function_, .hljs-title.class_ { color: var(--ui-status-running-fg); }
+.hljs-attr, .hljs-attribute, .hljs-property, .hljs-variable, .hljs-params, .hljs-selector-class, .hljs-selector-id { color: var(--ui-accent-fg); }
+.hljs-type, .hljs-deletion { color: var(--ui-status-error-fg); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+.app-tl { display: inline; }
+.app-tl.add { background: var(--ui-status-ok-bg); }
+.app-tl.del { background: var(--ui-status-error-bg); }
+
+/* ---------------------------------------------------------------- changes, the way the Claude app shows them */
+.app-dv { min-width: min-content; font: var(--ui-type-mono); font-size: 12px; line-height: 18px; padding-bottom: var(--ui-space-2); }
+.app-dfile { display: flex; align-items: center; gap: var(--ui-space-2); position: sticky; left: 0; padding: var(--ui-space-2) var(--ui-space-3); font: var(--ui-type-label); border-bottom: 1px solid var(--ui-border-hairline); background: var(--ui-surface-sunken); }
+.app-dfile .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-drow { display: grid; grid-template-columns: 40px 40px 16px max-content; white-space: pre; }
+.app-drow .n { position: sticky; text-align: right; padding-right: 6px; color: var(--ui-text-secondary); background: var(--ui-surface-paper); user-select: none; }
+.app-drow .n.o { left: 0; }
+.app-drow .n.w { left: 40px; border-right: 1px solid var(--ui-border-hairline); }
+.app-drow .s { text-align: center; color: var(--ui-text-secondary); user-select: none; }
+.app-drow .t { padding-right: var(--ui-space-4); }
+.app-drow.add { background: var(--ui-status-ok-bg); }
+.app-drow.add .n, .app-drow.add .s { background: var(--ui-status-ok-bg); color: var(--ui-status-ok-fg); }
+.app-drow.del { background: var(--ui-status-error-bg); }
+.app-drow.del .n, .app-drow.del .s { background: var(--ui-status-error-bg); color: var(--ui-status-error-fg); }
+.app-dmore { position: sticky; left: 0; display: block; width: 100%; min-height: 32px; padding: 0 var(--ui-space-3); border: 0; border-top: 1px solid var(--ui-border-hairline); border-bottom: 1px solid var(--ui-border-hairline); background: var(--ui-surface-sunken); color: var(--ui-text-secondary); font: var(--ui-type-caption); text-align: left; cursor: pointer; }
+.app-dmore:hover { color: var(--ui-text-primary); }
+
+/* ---------------------------------------------------------------- scrollers stop at their edges
+   A finger past the edge of a file, a diff or a code box moves nothing: no rubber band that
+   slides the line numbers away, and the page behind never scrolls along. */
+.app-vscroll, .app-code, .app-diff, .app-dv, .app-tool-out, .app-tool-in, .md-code pre { overscroll-behavior: none; }
+.app-fscroll, .app-transcript, .app-sidescroll, .ui-dialog-body, .app-folderlist { overscroll-behavior: contain; }
+
+/* ---------------------------------------------------------------- sheets: only their list scrolls
+   The sheet itself never scrolls or rubber-bands: the head, then the body (the one scroller),
+   then the foot, padded by the phone's home bar. */
+dialog.ui-sheet[open], dialog.ui-dialog[open] { overflow: hidden; overscroll-behavior: none; }
+dialog.ui-sheet .ui-dialog-body { min-height: 0; }
+@media (max-width: 599px) {
+  dialog.ui-sheet:has(.ui-dialog-foot) { padding-bottom: 0; }
+}
+/* Add a project: places, the folder, the folder list (the only scroller), the typed path, then
+   Cancel and Add, all inside the sheet at any height. */
+dialog#add-project { height: min(640px, calc(100dvh - 64px)); }
+@media (max-width: 599px) { dialog#add-project { height: 85dvh; } }
+#add-project .ui-dialog-body { display: flex; flex-direction: column; overflow: hidden; padding-bottom: var(--ui-space-2); }
+#add-project .app-folders { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+#add-project .app-folders > * { flex: none; }
+#add-project .app-folderlist { flex: 1 1 auto; min-height: 0; max-height: none; overflow-y: auto; }

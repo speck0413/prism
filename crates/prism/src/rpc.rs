@@ -267,6 +267,7 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "session.model" => session_model(c),
         "chats" => chats_list(c),
         "chat.delete" => chat_delete(c),
+        "chat.info" => chat_info(c),
         "chat.choices" => chat_choices(c),
         "slash.list" => slash_list(c),
         "run" => run(c),
@@ -490,12 +491,13 @@ fn sessions_list(c: &Call) -> Res {
 fn effort_param(c: &Call) -> Result<Option<&str>, RpcError> {
     let e = c.opt_str("effort")?;
     if let Some(e) = e {
-        if !e.is_empty() && !prism_core::settings::EFFORTS.contains(&e) {
+        if !e.is_empty() && !prism_core::settings::is_level(e) {
             return Err(err(
                 ErrorKind::BadParams,
                 format!(
-                    "`effort` is empty or one of {}",
-                    prism_core::settings::EFFORTS.join(", ")
+                    "`effort` is empty, one of {} or a pi thinking level ({})",
+                    prism_core::settings::EFFORTS.join(", "),
+                    prism_core::settings::PI_THINKING.join(", ")
                 ),
             ));
         }
@@ -674,6 +676,65 @@ fn chat_delete(c: &Call) -> Res {
         .delete_chat(chat)
         .map_err(internal)?;
     Ok(json!({ "ok": true }))
+}
+
+/// What a saved chat has to do with files and other topics, across all its topics: the files
+/// its edit and write tool calls changed (project-relative; ones outside the project are left
+/// out), the files sent with its messages, and the topics of other chats it points to. A chat
+/// that is not saved (`new`, `live:<session>`) has none yet.
+fn chat_info(c: &Call) -> Res {
+    let ws = c.ws()?;
+    let chat = c.str("chat")?;
+    let empty = || Ok(json!({ "changed": [], "shared": [], "refs": [] }));
+    if check_name(chat).is_err() {
+        return empty();
+    }
+    let Some(idx) = prism_core::topics::Index::load(&ws, chat) else {
+        return empty();
+    };
+    let rel = |p: &str| -> Option<String> {
+        let path = Path::new(p);
+        let r = if path.is_absolute() {
+            path.strip_prefix(&ws.root).ok()?.to_path_buf()
+        } else {
+            path.to_path_buf()
+        };
+        let r = r.display().to_string().replace('\\', "/");
+        let r = r.strip_prefix("./").unwrap_or(&r).to_string();
+        (!r.is_empty() && !r.split('/').any(|s| s == "..")).then_some(r)
+    };
+    let push = |list: &mut Vec<String>, f: String| {
+        list.retain(|x| x != &f);
+        list.push(f);
+    };
+    let (mut changed, mut shared) = (Vec::new(), Vec::new());
+    for t in &idx.threads {
+        for f in t.changed.iter().filter_map(|f| rel(f)) {
+            push(&mut changed, f);
+        }
+        for b in prism_core::topic_edit::read_blocks(&ws, chat, &t.id) {
+            if let prism_core::topic_edit::Block::Turn { user, .. } = b {
+                // Each line that names an attached file (`@` reference lines may come first).
+                for line in user.lines() {
+                    let (files, _) = prism_core::modes::split_attachments(Some(&ws), line);
+                    for f in files.iter().filter_map(|f| rel(f)) {
+                        push(&mut shared, f);
+                    }
+                }
+            }
+        }
+    }
+    let refs: Vec<Value> = idx
+        .imported
+        .iter()
+        .filter_map(|r| {
+            let (other, thread) = r.split_once('/')?;
+            let o = prism_core::topics::Index::load(&ws, other)?;
+            let t = o.threads.iter().find(|t| t.id == thread)?;
+            Some(json!({ "ref": r, "label": t.label, "chat": o.name() }))
+        })
+        .collect();
+    Ok(json!({ "changed": changed, "shared": shared, "refs": refs }))
 }
 
 /// What a chat's Model and effort picker offers.
@@ -1339,7 +1400,7 @@ fn git_status(c: &Call) -> Res {
 }
 
 fn git_diff(c: &Call) -> Res {
-    filesrpc::git_diff(&c.ws()?.root, c.opt_str("file")?)
+    filesrpc::git_diff(&c.ws()?.root, c.opt_str("file")?, c.flag("full", false))
 }
 
 fn git_log(c: &Call) -> Res {

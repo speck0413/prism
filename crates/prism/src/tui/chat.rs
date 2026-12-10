@@ -273,7 +273,7 @@ impl App {
                 Some(m.name.clone())
             })
             .unwrap_or_default();
-        self.chat.limit = setup.backend(None).ok().and_then(|b| {
+        self.chat.limit = setup.backend(Some(&spec.backend)).ok().and_then(|b| {
             let p = b.provider()?;
             setup
                 .models

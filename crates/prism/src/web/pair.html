@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Pair this browser · Prism</title>
 <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#1C1F25" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#14161A" media="(prefers-color-scheme: dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Prism">
 <link rel="manifest" href="/manifest.webmanifest">
@@ -80,6 +80,13 @@
     go.disabled = false;
   });
   code.focus();
+  // The status bar area takes this page's own background.
+  (function () {
+    const m = getComputedStyle(document.body).backgroundColor.match(/\d+(\.\d+)?/g);
+    if (!m || m.length < 3) return;
+    const hex = '#' + m.slice(0, 3).map((x) => Math.round(Number(x)).toString(16).padStart(2, '0')).join('').toUpperCase();
+    document.querySelectorAll('meta[name=theme-color]').forEach((t) => { t.content = hex; });
+  })();
 </script>
 </body>
 </html>

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Prism</title>
 <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#1C1F25" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#1A1A1A" media="(prefers-color-scheme: dark)">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -18,9 +18,10 @@
   (function () {
     var t = localStorage.getItem('prism.theme');
     if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-    // A theme chosen in Settings colours the phone's status bar area too.
+    // A theme chosen in Settings colours the phone's status bar area too (app.js then reads the
+    // page's own background and keeps it in step).
     if (t === 'light' || t === 'dark') {
-      document.querySelectorAll('meta[name=theme-color]').forEach(function (m) { m.content = t === 'dark' ? '#1C1F25' : '#FFFFFF'; });
+      document.querySelectorAll('meta[name=theme-color]').forEach(function (m) { m.content = t === 'dark' ? '#1A1A1A' : '#FFFFFF'; });
     }
   })();
 </script>
@@ -35,6 +36,7 @@
     <button class="ui-btn ui-btn-quiet app-crumbs" id="crumbs" type="button" aria-label="Where you are. Open the menu"></button>
     <nav class="ui-tabs" aria-label="Sections" id="toptabs"></nav>
     <span id="link" class="app-link" role="status" aria-live="polite"></span>
+    <button class="ui-btn ui-btn-quiet app-round" id="side-open" type="button" aria-label="This chat: context and files" aria-controls="side" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M14 5v14"/></svg></button>
     <button class="ui-btn ui-btn-quiet app-round" id="chat-more" type="button" aria-label="Chat actions" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="3"/></svg></button>
   </header>
   <main class="ui-body">
@@ -59,7 +61,10 @@
 </dialog>
 <div class="app-navscrim" id="nav-scrim" hidden></div>
 <nav class="app-nav" id="nav" aria-label="Projects and chats" hidden></nav>
+<div class="app-navscrim" id="side-scrim" hidden></div>
+<aside class="app-nav app-side" id="side" aria-label="This chat" hidden></aside>
 <div class="ui-toasts" id="toasts" aria-live="polite"></div>
+<script src="/vendor/highlight.min.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

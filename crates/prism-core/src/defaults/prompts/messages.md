@@ -142,6 +142,8 @@ auto_switch_free: Switch to {{to}} for this? The conversation reloads.
 auto_switch_yes: Switch
 auto_switch_keep: Keep {{from}}
 auto_switched: Now on {{to}}.
+model_switch_fresh: {{to}} starts a new conversation: it can't continue the one {{from}} had, so it is pointed to this topic's messages instead.
+model_switch_context: This conversation began on another model. What was said so far is in {{path}}; read it if you need it.
 auto_kept: Staying on {{from}}.
 auto_switch_keys: S = switch | K = keep {{from}}
 topic_reference: The user points you to the topic {{label}}. Its messages are in {{path}}; read it only if you need it.

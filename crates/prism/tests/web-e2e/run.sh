@@ -26,7 +26,7 @@ cleanup() {
     [ "$pid" = "$$" ] && continue
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
     case "$cwd" in "$work"|"$work"/*) ;; *) continue ;; esac
-    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE "^($PRISM_BIN (session serve|run|flow)|/bin/(ba)?sh $work/bin/claude)" && kill "$pid" 2>/dev/null || true
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE "^($PRISM_BIN (session serve|run|flow)|/bin/(ba)?sh $work/bin/(claude|pi))" && kill "$pid" 2>/dev/null || true
   done
   rm -rf "$work"
 }
@@ -34,6 +34,19 @@ trap cleanup EXIT
 mkdir -p "$work"/{bin,t,state,cache/prism,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
+# A fake pi for models of your own: it notes its arguments in the project folder (the only place
+# its sandbox lets it write) and answers in one line.
+cat > "$work/bin/pi" <<'SH'
+#!/bin/sh
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat .pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .pi-n
+printf '%s\0' "$@" > ".pi-argv.$n"
+cat > /dev/null
+echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+SH
+chmod +x "$work/bin/pi"
 # Real model names, so the model chip and the picker can be checked for them.
 cat > "$work/catalogue.json" <<'JSON'
 {"anthropic": {"models": {
@@ -44,7 +57,7 @@ JSON
 echo '{"label":"Claude Code","cli_version":"9.9.9","model":"seed","input_total":1,"ts":"t"}' > "$work/cache/prism/cli-fingerprints.jsonl"
 # The browsers stay where Playwright put them (the test moves XDG_CACHE_HOME).
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright}"
-export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_TEST_DIR="$work/t" PRISM_NO_TMUX=1 \
+export PRISM_CLAUDE_BIN="$work/bin/claude" PRISM_PI_BIN="$work/bin/pi" PRISM_TEST_DIR="$work/t" PRISM_NO_TMUX=1 \
   PRISM_STATE_DIR="$work/state" PRISM_LINK_DIR="$work/links" PRISM_TRUST_DIR="$work/trust" \
   PRISM_CATALOGUE_URL="file://$work/catalogue.json" XDG_CACHE_HOME="$work/cache" \
   PRISM_CLAUDE_VERSIONS="$work/versions"
@@ -83,6 +96,9 @@ def edit(name, check, ask):
     open(f"{root}/{name}/CLAUDE.md", "w").write(rules)
 edit("build", "test -f built", False)
 edit("stuck", "false", True)
+# `other` has a model of your own that pi runs (a provider of pi's, so no address is needed).
+with open(f"{root}/other/.prism/prism.toml", "a") as f:
+    f.write('\n[models.qwen4]\nbackend = "pi"\nprovider = "lab"\nmodel = "qwen4-35b-a3b"\n')
 # The push run (push.cjs) has its own root, so the main run's dashboard counts stay as they are.
 root = sys.argv[2]
 edit("notify", "false", True)

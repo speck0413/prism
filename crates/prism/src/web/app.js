@@ -243,7 +243,10 @@ function renderNav() {
     const open = nav.open.has(p.path);
     const chats = (nav.chats.get(p.path) || []).slice().sort((a, b) => b.last_used - a.last_used);
     const rows = open ? [
-      item('New chat', 'app-navnew', false, null, () => { navShow(false); setProject(p.path); show('chat'); newChat(); }, null, 'plus'),
+      // New chat and every chat of the project share one indent (the gap where a chat's fold
+      // button goes); a chat's topics sit one step further in.
+      h('div', { class: 'app-navrow' }, h('span', { class: 'app-fold-gap' }),
+        item('New chat', 'app-navnew', false, null, () => { navShow(false); setProject(p.path); show('chat'); newChat(); }, null, 'plus')),
       ...chats.map((c) => {
         const key = `${p.path}\n${c.id}`;
         const cur0 = p.path === chat.path && c.id === here;
@@ -254,7 +257,7 @@ function renderNav() {
         return h('div', { class: 'app-navgroup' },
           h('div', { class: 'app-navrow' }, many ? fold(key, c.title) : h('span', { class: 'app-fold-gap' }),
             item(c.title, 'app-navchat', cur && app.tab === 'chat', st, () => navChat(p.path, c))),
-          copen ? h('div', { class: 'app-navkids' },
+          copen ? h('div', { class: 'app-navkids app-navtopics' },
             (cur && topicCount() > (c.threads || []).length ? chat.topics.choices.filter((x) => x.key !== 'auto').map((x) => ({ label: x.label })) : (c.threads || [])).map((t) => item(t.label, 'app-navtopic', cur && chat.topics.current === t.label, null, () => navChat(p.path, c, t.label))),
             item('New topic', 'app-navnew', false, null, async () => { await navChat(p.path, c); topicSheet(); }, `New topic in ${c.title}`, 'plus')) : null);
       })] : [];
@@ -317,6 +320,9 @@ function crumbs() {
   el.setAttribute('aria-label', `${title}${sub ? `, ${sub}` : ''}. Open the menu`);
   const more = $('#chat-more');
   if (more) more.hidden = !(app.tab === 'chat' && app.project);
+  const panel = $('#side-open');
+  if (panel) panel.hidden = !sideAvailable();
+  if (!sideAvailable() && $('#side') && !$('#side').hidden) sideShow(false);
 }
 // What can be done with this chat: new chat, topics, delete.
 function chatActions() {
@@ -328,24 +334,153 @@ function chatActions() {
     row('Topics', topicSheet),
     here && !here.unsaved ? row('Delete this chat', () => deleteChat(chat.path, here)) : null));
 }
-// A swipe in from the left edge opens the menu; a swipe back to the left closes it.
+// Edge swipes: in from the left edge opens the menu, in from the right edge opens this chat's
+// panel (only on the chat screen); a swipe back the way it came closes the one that is open.
+// Only one panel is open at a time, and a swipe that starts inside the screen opens nothing, so
+// scrolling and the phone's own back swipe are left alone.
+const EDGE = 24;
 (function swipe() {
-  let x0 = null; let y0 = 0; let fromEdge = false;
+  let x0 = null; let y0 = 0; let fromLeft = false; let fromRight = false;
   addEventListener('touchstart', (e) => {
     const t = e.touches[0];
     x0 = t.clientX; y0 = t.clientY;
-    fromEdge = x0 < 24 && $('#nav').hidden;
+    const none = $('#nav').hidden && $('#side').hidden;
+    fromLeft = none && x0 < EDGE;
+    fromRight = none && x0 > innerWidth - EDGE && sideAvailable();
   }, { passive: true });
   addEventListener('touchend', (e) => {
     if (x0 === null) return;
     const t = e.changedTouches[0];
     const dx = t.clientX - x0; const dy = Math.abs(t.clientY - y0);
-    if (fromEdge && dx > 60 && dy < 60) navShow(true);
-    else if (!$('#nav').hidden && dx < -60 && dy < 60) navShow(false);
+    if (dy < 60) {
+      if (fromLeft && dx > 60) navShow(true);
+      else if (fromRight && dx < -60) sideShow(true);
+      else if (!$('#nav').hidden && dx < -60) navShow(false);
+      else if (!$('#side').hidden && dx > 60) sideShow(false);
+    }
     x0 = null;
   }, { passive: true });
 })();
 
+// ------------------------------------------------------------------ the chat panel (right)
+// What this chat is working with, in folding groups that remember open or closed: its model,
+// context, cost, topic and @ references; the files it changed; the files shared in it. It
+// mirrors the menu panel on the right: the panel button in the top bar, or a swipe in from the
+// right edge; a tap outside, Escape or a swipe back closes it.
+const side = { open: new Set(JSON.parse(localStorage.getItem('prism.side') || '["context","changed","shared"]')), info: null, git: null, ask: 0, timer: 0 };
+const SIDE_EVENTS = new Set(['user', 'tool_use', 'done', 'topics', 'usage', 'init']);
+const sideAvailable = () => app.tab === 'chat' && !!app.project;
+// A path as the project knows it (project-relative), or null for one outside the project.
+function relPath(p) {
+  if (!p || typeof p !== 'string') return null;
+  let r = p.replace(/\\/g, '/');
+  const root = (chat.path || '').replace(/\\/g, '/').replace(/\/$/, '');
+  if (root && r.startsWith(root + '/')) r = r.slice(root.length + 1);
+  else if (r.startsWith('/') || /^[A-Za-z]:\//.test(r)) return null;
+  r = r.replace(/^(\.\/)+/, '');
+  return r && !r.split('/').includes('..') ? r : null;
+}
+// The file an edit or write tool call changes (Claude Code's and pi's names), project-relative.
+function changedPath(name, input) {
+  if (!/^(edit|multiedit|write|notebookedit)$/i.test(name || '') || !input || typeof input !== 'object') return null;
+  return relPath(input.file_path || input.notebook_path || input.path);
+}
+function sideShow(on) {
+  if (on && !sideAvailable()) return;
+  if (on) navShow(false);
+  $('#side').hidden = !on;
+  $('#side-scrim').hidden = !on;
+  $('#side-open').setAttribute('aria-expanded', String(on));
+  if (on) {
+    renderSide();
+    sideLoad();
+    const f = $('#side button');
+    if (f) f.focus({ preventScroll: true });
+  }
+}
+async function sideLoad() {
+  const path = chat.path;
+  const id = chat.topics && chat.topics.chat;
+  const ask = ++side.ask;
+  if (!path || !rpc.up) return;
+  const [info, git] = await Promise.all([
+    id ? rpc.call('chat.info', { path, chat: id }).catch(() => null) : null,
+    rpc.call('git.status', { path }).catch(() => null)]);
+  if (ask !== side.ask || path !== chat.path) return;
+  side.info = info; side.git = git;
+  if (!$('#side').hidden) renderSide();
+}
+// Drawn again as the chat goes on; the saved lists are read again a moment after.
+function sideRefresh() {
+  if ($('#side').hidden) return;
+  renderSide();
+  clearTimeout(side.timer);
+  side.timer = setTimeout(sideLoad, 800);
+}
+const thousands = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+function sideOpen(kind, rel) {
+  sideShow(false);
+  files.seg = kind === 'diff' ? 'changes' : 'files';
+  show('files');
+  if (kind === 'diff') openDiff(rel, rel.split('/').pop()); else openFile(rel);
+}
+function sideFileRow(rel, label, kind, extra) {
+  const cut = rel.lastIndexOf('/');
+  return h('button', { class: 'app-frow app-sidefile', type: 'button', 'aria-label': `${label}: ${rel}`, onclick: () => sideOpen(kind, rel) },
+    extra && extra.mark ? h('span', { class: 'app-fmark ' + extra.mark[0], 'aria-hidden': 'true' }, extra.mark[1]) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('files')),
+    h('span', { class: 'app-sidename' }, h('span', { class: 'app-fname' }, rel.slice(cut + 1)), cut > 0 ? h('span', { class: 'app-sidedir' }, rel.slice(0, cut)) : null),
+    extra && extra.counts ? h('span', { class: 'app-counts ui-num' }, h('span', { class: 'add' }, `+${extra.counts[0]}`), h('span', { class: 'del' }, `−${extra.counts[1]}`)) : null,
+    extra && extra.note ? h('span', { class: 'app-sidenote' }, extra.note) : null);
+}
+function renderSide() {
+  const el = $('#side');
+  const group = (id, title, count, body) => {
+    const on = side.open.has(id);
+    return h('section', { class: 'app-sidegroup', 'data-group': id, 'aria-label': title },
+      h('button', {
+        class: 'ui-btn ui-btn-quiet app-sidehead', type: 'button', 'aria-expanded': String(on), 'aria-controls': `side-${id}`,
+        onclick: () => { if (on) side.open.delete(id); else side.open.add(id); localStorage.setItem('prism.side', JSON.stringify([...side.open])); renderSide(); },
+      }, h('span', { class: 'app-sidefold', 'aria-hidden': 'true' }, on ? '▾' : '▸'), h('span', { class: 'lbl' }, title),
+      count !== null ? h('span', { class: 'app-sidecount ui-num' }, String(count)) : null),
+      on ? h('div', { class: 'app-sidebody', id: `side-${id}` }, body) : null);
+  };
+  const empty = (text) => h('p', { class: 'app-sideempty' }, text);
+  const kv = (k, v, extra) => h('div', { class: 'app-kv' }, h('span', { class: 'k' }, k), h('span', { class: 'v' }, v), extra || null);
+  // Context: model and effort, what the window holds, the cost, the topic and its @ references.
+  const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / app.window)) : null;
+  const t = chat.topics;
+  const n = topicCount();
+  const refs = [...((side.info && side.info.refs) || []).map((r) => ({ label: r.label, chat: r.chat })),
+    ...(chat.refs || []).map((r) => ({ label: r.label, chat: 'With your next message' }))];
+  const context = [
+    kv('Model', models.choices ? chipText() : 'Loading…'),
+    chat.lastModel ? kv('Last answer', modelName(chat.path, chat.lastModel)) : null,
+    kv('Context', pct !== null ? `${thousands(chat.tokens)} of ${thousands(app.window)} (${pct}%)` : 'Nothing used yet',
+      pct !== null ? h('div', { class: 'app-meter', role: 'meter', 'aria-label': 'Context used', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }, h('span', { style: `width:${pct}%` })) : null),
+    kv('Cost', `${usd(chat.cost)} this session`),
+    kv('Topic', t && t.current ? (n > 1 ? `${t.current} (one of ${n})` : t.current) : 'Not named yet'),
+    h('div', { class: 'app-kv refs' }, h('span', { class: 'k' }, 'References'),
+      refs.length ? h('div', { class: 'app-sidechips' }, refs.map((r) => h('span', { class: 'app-ref', title: r.chat }, `@${r.label}`, h('span', { class: 'app-refchat' }, ` · ${r.chat}`))))
+        : h('span', { class: 'v quiet' }, 'None yet. Type @ in the message box to point to a topic.'))];
+  // Files changed during this chat: from its saved topics and from this session's tool calls.
+  const changed = [...new Set([...((side.info && side.info.changed) || []), ...chat.changed])];
+  const g = side.git;
+  const markOf = (f) => (!g ? null : g.new.includes(f) ? ['new', '+'] : g.deleted.includes(f) ? ['deleted', '−'] : g.changed.includes(f) ? ['changed', 'M'] : null);
+  const changedRows = changed.map((f) => {
+    const mark = markOf(f);
+    const counts = g && g.counts && g.counts[f];
+    return sideFileRow(f, 'Changed', 'diff', { mark, counts: mark && counts ? counts : null, note: g && !mark ? 'Committed or undone' : null });
+  });
+  const shared = [...new Set([...((side.info && side.info.shared) || []), ...chat.shared])];
+  const sharedRows = shared.map((f) => sideFileRow(f, 'Shared', 'file', null));
+  el.replaceChildren(
+    h('div', { class: 'app-sidetop' }, h('strong', {}, 'This chat'),
+      h('button', { class: 'ui-btn ui-btn-quiet app-round', type: 'button', 'aria-label': 'Close the chat panel', onclick: () => sideShow(false) }, '×')),
+    h('div', { class: 'app-sidescroll' },
+      group('context', 'Context', null, context),
+      group('changed', 'Files changed in this chat', changed.length, changedRows.length ? changedRows : empty("Claude hasn't changed any files in this chat yet.")),
+      group('shared', 'Files shared', shared.length, sharedRows.length ? sharedRows : empty('No files shared in this chat yet. Use + in the message box to attach one.'))));
+}
 
 // ------------------------------------------------------------------ home (dashboard)
 const STATE = {
@@ -524,7 +659,7 @@ function codeBlock(code, lang) {
   return h('div', { class: 'md-code' },
     h('div', { class: 'md-code-head' }, h('span', {}, lang || 'Code'),
       h('button', { class: 'ui-btn ui-btn-quiet md-copy', type: 'button', 'aria-label': `Copy ${lang || 'code'}`, onclick: () => copyText(code) }, 'Copy')),
-    h('pre', {}, h('code', {}, code)));
+    h('pre', {}, h('code', { html: colour(code, langOf(lang, true)) })));
 }
 const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
 const isRule = (l) => /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l);
@@ -642,13 +777,16 @@ const chat = {
   tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
   // The saved chat to open with the next session (`new` or its id), and what the session says.
   want: 'new', topics: null,
+  // Files this chat's tool calls changed and files sent with its messages, as they stream in.
+  changed: new Set(), shared: new Set(),
 };
 const models = { path: null, choices: null, byPath: new Map() };
 // A model id of a record as people read it ("Haiku 5.5"), from the picker of that project.
 function modelName(path, id) {
   const c = models.byPath.get(path);
   const m = c && c.models.find((x) => x.value !== 'auto' && ((x.id && x.id === id) || x.value === id));
-  return m ? (m.own ? m.label : m.name || m.label) : id;
+  // A model of your own reads as the model id it runs ("qwen4-35b-a3b"), so you see what runs.
+  return m ? (m.own ? m.id || m.label : m.name || m.label) : id;
 }
 async function choicesFor(path) {
   if (models.byPath.has(path) || !rpc.up) return;
@@ -663,7 +801,8 @@ function setPick(p) {
   localStorage.setItem(pickKey(), JSON.stringify(p));
   chip();
   if (chat.id && rpc.up) {
-    rpc.call('session.model', { path: chat.path, id: chat.id, model: p.model, effort: p.effort }).catch(() => {});
+    // The next message waits for this, so it runs on the model just chosen.
+    chat.modelSet = rpc.call('session.model', { path: chat.path, id: chat.id, model: p.model, effort: p.effort }).catch(() => {});
   }
 }
 async function loadChoices() {
@@ -676,7 +815,11 @@ async function loadChoices() {
   } catch (e) { return; }
   chip();
 }
-const EFFORT = { '': 'Default', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+const EFFORT = { '': 'Default', off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+// A model's own words for a level: a model whose thinking is only on or off reads On for its level.
+const effortWord = (m, e) => (m && m.on_off && e && e !== 'off' ? 'On' : EFFORT[e] || e);
+// A model in a list: its name, and for a model of your own the model id it runs beside it.
+const pickWords = (x) => (x.own ? (x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.label) : x.name || x.label);
 function choiceOf(value) {
   const c = models.choices;
   return c && c.models.find((m) => m.value === value);
@@ -691,7 +834,10 @@ function chipText() {
   const m = choiceOf(p.model) || choiceOf('auto');
   const effort = p.effort !== null && p.effort !== undefined ? p.effort : (models.choices ? models.choices.effort : '');
   const words = modelWords(m || { value: p.model, label: p.model });
-  return m && !m.efforts.length ? words : `${words} · ${EFFORT[effort] || effort}`;
+  if (m && !m.efforts.length) return words;
+  // The default of a model pi runs is its entry's own thinking, not the Claude effort setting.
+  if (m && m.own && !p.effort) return `${words} · Default`;
+  return `${words} · ${effortWord(m, effort)}`;
 }
 // One round button in the box: Send (an arrow) when there is something to send, Stop (a square)
 // while the agent works and the box is empty, and dimmed when there is nothing to do.
@@ -748,9 +894,11 @@ function confirmIt(title, text, yes) {
   });
 }
 
-function modelSheet() {
+async function modelSheet() {
+  // A tap before the choices arrived (a slow link, a just-opened chat) waits for them.
+  if (!models.choices || models.path !== chat.path) await loadChoices();
   const c = models.choices;
-  if (!c) return;
+  if (!c) { toast("The models couldn't be loaded. Try again in a moment."); return; }
   const draw = () => {
     const p = pick();
     const m = choiceOf(p.model) || choiceOf('auto');
@@ -760,7 +908,7 @@ function modelSheet() {
     h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
     const one = (x) => item(x.value === (m ? m.value : 'auto'),
       x.value === 'auto' ? 'Auto' : (x.own ? x.label : x.name || x.label),
-      null,
+      x.own && x.id && x.id !== x.label ? x.id : null,
       () => {
         const fit = nearestEffort(p.effort, x.efforts);
         if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort]}; effort is now ${EFFORT[fit]}.` : `${x.name || x.label} sets its own thinking.`);
@@ -774,12 +922,13 @@ function modelSheet() {
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Auto' }, auto),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Model' }, list),
-      efforts.length ? h('div', { class: 'ui-menu-heading' }, 'Effort') : null,
+      efforts.length ? h('div', { class: 'ui-menu-heading' }, m && m.own ? 'Thinking' : 'Effort') : null,
       efforts.length ? h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Effort' },
-        item(effort === null || effort === undefined, 'Default', c.effort ? `Your setting: ${EFFORT[c.effort] || c.effort}` : null,
+        item(effort === null || effort === undefined, 'Default', m && m.own ? 'Its own setting' : c.effort ? `Your setting: ${EFFORT[c.effort] || c.effort}` : null,
           () => { setPick({ model: p.model, effort: null }); draw(); }),
-        efforts.map((e) => item(effort === e, EFFORT[e] || e, null, () => { setPick({ model: p.model, effort: e }); draw(); })))
+        efforts.map((e) => item(effort === e, effortWord(m, e), null, () => { setPick({ model: p.model, effort: e }); draw(); })))
         : null,
+      m && m.on_off ? h('p', { class: 'ui-secondary' }, "This model's server only turns thinking on or off, so those are the choices.") : null,
       h('p', { class: 'ui-secondary' }, 'Applies from your next message.'));
   };
   const body = h('div', { class: 'app-sheet-list' });
@@ -906,7 +1055,10 @@ function resetChat(path, want) {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
     starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
     want: want || 'new', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
+    changed: new Set(), shared: new Set(),
   });
+  side.info = null;
+  side.ask++;
   $('#view-chat').dataset.built = '-';
 }
 
@@ -1084,6 +1236,7 @@ function send(text, quiet) {
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
       sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text || null, queued));
   }
+  for (const a of sent) { const r = relPath(a.path); if (r) chat.shared.add(r); }
   chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path) });
   flush();
 }
@@ -1116,6 +1269,7 @@ async function flush(open) {
     while (chat.outbox.length && gen === chat.gen) {
       if (!chat.id && !(await startSession(gen))) return;
       const m = chat.outbox[0];
+      if (chat.modelSet) { const w = chat.modelSet; chat.modelSet = null; await w; }
       try {
         await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [] });
         chat.outbox.shift();
@@ -1352,12 +1506,24 @@ function toolInput(name, input) {
   return { label: 'Input', text: typeof input === 'string' ? input : JSON.stringify(input || {}, null, 2) };
 }
 // The open card: the exact input with Copy, then the output in a box that scrolls on its own.
+// The file a tool call reads or writes, when it names one.
+const toolFile = (input) => (input && typeof input === 'object' && typeof (input.file_path || input.path) === 'string' ? input.file_path || input.path : null);
 function toolBody(name, input) {
   const inp = toolInput(name, input);
+  const lang = langOf(toolFile(input));
+  let html = null;
+  // A file's contents or its change, coloured by the file's type.
+  if (lang && name === 'Write') html = colour(inp.text, lang);
+  else if (lang && name === 'Edit') {
+    html = inp.text.split('\n').map((l) => {
+      const kind = l.startsWith('- ') ? 'del' : l.startsWith('+ ') ? 'add' : '';
+      return `<span class="app-tl ${kind}">${esc(l.slice(0, 2))}${colour(l.slice(2), lang)}</span>`;
+    }).join('\n');
+  }
   return h('div', { class: 'app-tool-body' },
     h('div', { class: 'app-tool-head' }, h('span', { class: 'app-tool-label' }, inp.label),
       h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Copy ${name} input`, onclick: () => copyText(inp.text) }, 'Copy')),
-    h('pre', { class: 'app-tool-in' }, inp.text));
+    html !== null ? h('pre', { class: 'app-tool-in', html }) : h('pre', { class: 'app-tool-in' }, inp.text));
 }
 function setTool(t, isError, preview, chars) {
   t.done = true;
@@ -1365,7 +1531,11 @@ function setTool(t, isError, preview, chars) {
   const i = $('.app-icon-wrap', t.el.firstChild);
   i.replaceWith(icon(isError ? 'error' : 'ok'));
   if (!preview) return;
-  const out = h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': isError ? 'Error' : 'Output' }, preview);
+  // What a Read returned is the file: coloured by its type.
+  const lang = !isError && /^read$/i.test(t.name || '') ? langOf(toolFile(t.input)) : null;
+  const out = lang
+    ? h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': 'Output', html: colour(preview, lang) })
+    : h('pre', { class: 'app-tool-out', tabindex: '0', 'aria-label': isError ? 'Error' : 'Output' }, preview);
   const all = h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => {
     const on = out.classList.toggle('all');
     all.textContent = on ? 'Show less' : 'Show all';
@@ -1395,6 +1565,7 @@ function onEvent(e) {
     case 'user': {
       const mine = e.cid && chat.own.has(e.cid);
       const files = e.files || [];
+      for (const f of files) { const r = relPath(f); if (r) chat.shared.add(r); }
       if (!mine) {
         add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only') },
           files.length ? h('span', { class: 'app-sentfiles' }, files.map(sentFile)) : null, e.text));
@@ -1457,7 +1628,9 @@ function onEvent(e) {
       const el = h('details', { class: 'app-tool', 'data-status': 'running' },
         h('summary', {}, icon('running'), h('span', { class: 'name' }, e.name), h('span', { class: 'what' }, toolSummary(e.name, e.input))),
         toolBody(e.name, e.input));
-      chat.tools.set(e.id, { el, done: false });
+      chat.tools.set(e.id, { el, done: false, name: e.name, input: e.input });
+      const changed = changedPath(e.name, e.input);
+      if (changed) chat.changed.add(changed);
       add(el);
       break;
     }
@@ -1515,6 +1688,7 @@ function onEvent(e) {
     default:
       break;
   }
+  if (SIDE_EVENTS.has(e.type)) sideRefresh();
   status();
 }
 
@@ -1884,15 +2058,21 @@ async function change(call, okText, failText, key) {
   }
 }
 
+// The phone's status bar area takes the page's own background (theme-color), read from the page
+// as drawn, never a fixed colour that can drift from the theme.
+function syncThemeColor() {
+  const c = getComputedStyle(document.body).backgroundColor;
+  const m = c.match(/\d+(\.\d+)?/g);
+  if (!m || m.length < 3) return;
+  const hex = '#' + m.slice(0, 3).map((x) => Math.round(Number(x)).toString(16).padStart(2, '0')).join('').toUpperCase();
+  for (const t of document.querySelectorAll('meta[name=theme-color]')) t.content = hex;
+}
 function themeSetting() {
   const cur = localStorage.getItem('prism.theme') || 'system';
   const pick = (t) => {
     if (t === 'system') { localStorage.removeItem('prism.theme'); delete document.documentElement.dataset.theme; }
     else { localStorage.setItem('prism.theme', t); document.documentElement.dataset.theme = t; }
-    const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
-    for (const m of document.querySelectorAll('meta[name=theme-color]')) {
-      m.content = t === 'system' ? (m.media.includes('dark') ? '#1C1F25' : '#FFFFFF') : dark ? '#1C1F25' : '#FFFFFF';
-    }
+    syncThemeColor();
     renderSettings();
   };
   return h('div', { class: 'app-setting' }, h('span', { class: 'ui-label', id: 'theme-label' }, 'Theme'),
@@ -1997,12 +2177,12 @@ function sizesSection() {
         }
       },
     }, optional ? h('option', { value: '', selected: !now }, 'Nothing more') : null,
-    models.map((x) => h('option', { value: x.value, selected: x.value === now }, x.own ? x.label : x.name || x.label)),
+    models.map((x) => h('option', { value: x.value, selected: x.value === now }, pickWords(x))),
     now && !m ? h('option', { value: now, selected: true }, now) : null);
     const pickEffort = levels.length ? h('select', {
       class: 'ui-input', 'aria-label': `${word} effort`,
       onchange: (e) => set(`route.effort_${size}`, e.target.value, `${word} effort: ${EFFORT[e.target.value]}`),
-    }, ['', ...levels].map((l) => h('option', { value: l, selected: l === effort }, EFFORT[l] || l))) : null;
+    }, ['', ...levels].map((l) => h('option', { value: l, selected: l === effort }, effortWord(m, l)))) : null;
     return h('div', { class: 'app-size' }, h('span', { class: 'ui-label' }, word), pickModel, pickEffort);
   };
   const name = (size) => { const m = models.find((x) => x.value === route[size]); return m ? m.name || m.label : route[size] || ''; };
@@ -2472,6 +2652,8 @@ function resetFiles(path) {
     git: null, log: null, gitError: null,
   });
 }
+// The quiet text at the right of a file row (a size, a folder): its words in their own order.
+const fsize = (text) => h('span', { class: 'app-fsize' }, h('bdi', {}, text));
 const sizeWords = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 async function openFiles() {
   if (!app.project) { resetFiles(null); noProject('files', 'its files'); return; }
@@ -2523,54 +2705,23 @@ function searchFiles(q) {
 }
 const esc = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-// ---- a small syntax colourer: comments, strings, numbers and keywords for common languages
-const words = (s) => new Set(s.split(' '));
-const KW_C = words('if else for while do switch case break continue return goto sizeof struct union enum typedef static const extern volatile void int char short long unsigned signed float double bool true false NULL nullptr class public private protected new delete this namespace using template typename virtual override try catch throw auto inline');
-const KW_JS = words('const let var function return if else for while do switch case break continue new delete typeof instanceof in of class extends super this import export from default async await yield try catch finally throw null undefined true false static get set interface type enum implements public private readonly as');
-const KW_PY = words('def class return if elif else for while in not and or is import from as with try except finally raise pass break continue lambda yield None True False global nonlocal async await self');
-const KW_RS = words('fn let mut const static struct enum impl trait pub use mod crate self super match if else for while loop break continue return as in where type unsafe move ref dyn async await true false Self Some None Ok Err');
-const KW_GO = words('func var const type struct interface map chan package import return if else for range switch case default break continue go defer select nil true false fallthrough');
-const KW_SH = words('if then else elif fi for while do done case esac in function return exit export local echo cd set unset source true false');
-const KW_JAVA = words('class interface enum extends implements public private protected static final abstract void int long double float boolean char byte short new return if else for while do switch case break continue try catch finally throw throws import package this super null true false instanceof var');
-const STR2 = /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/;
-const LANGS = {
-  c: { kw: KW_C, line: '//', block: true, str: STR2 },
-  js: { kw: KW_JS, line: '//', block: true, str: /"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`/ },
-  py: { kw: KW_PY, line: '#', str: /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/ },
-  rs: { kw: KW_RS, line: '//', block: true, str: /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'/ },
-  go: { kw: KW_GO, line: '//', block: true, str: /"(?:\\.|[^"\\\n])*"|`[^`]*`|'(?:\\.|[^'\\\n])*'/ },
-  sh: { kw: KW_SH, line: '#', str: STR2 },
-  java: { kw: KW_JAVA, line: '//', block: true, str: STR2 },
-  json: { kw: words('true false null'), str: /"(?:\\.|[^"\\\n])*"/ },
-  toml: { kw: words('true false'), line: '#', str: STR2 },
-  css: { kw: new Set(), block: true, str: STR2 },
-  html: { kw: new Set(), htmlc: true, str: STR2 },
-};
-const EXT = {
-  c: 'c', h: 'c', cc: 'c', cpp: 'c', hpp: 'c', cs: 'c', ino: 'c', js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js',
-  py: 'py', rs: 'rs', go: 'go', sh: 'sh', bash: 'sh', yml: 'toml', yaml: 'toml', java: 'java', kt: 'java', json: 'json', toml: 'toml',
-  css: 'css', html: 'html', htm: 'html', svg: 'html', xml: 'html', ini: 'toml', cfg: 'toml',
-};
-function highlight(text, name) {
-  const lang = LANGS[EXT[(name.split('.').pop() || '').toLowerCase()]];
-  if (!lang) return esc(text);
-  const parts = [];
-  if (lang.block) parts.push('(?<c>/\\*[\\s\\S]*?(?:\\*/|$))');
-  if (lang.htmlc) parts.push('(?<c><!--[\\s\\S]*?(?:-->|$))');
-  if (lang.line) parts.push(`(?<l>${lang.line.replace(/[#/]/g, '\\$&')}[^\\n]*)`);
-  parts.push(`(?<s>${lang.str.source})`, '(?<n>\\b(?:0x[0-9a-fA-F_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)', '(?<w>[A-Za-z_][A-Za-z0-9_]*)');
-  const re = new RegExp(parts.join('|'), 'g');
-  let out = ''; let at = 0; let m;
-  while ((m = re.exec(text))) {
-    out += esc(text.slice(at, m.index));
-    at = m.index + m[0].length;
-    const g = m.groups;
-    const cls = g.c !== undefined || g.l !== undefined ? 'c' : g.s !== undefined ? 's' : g.n !== undefined ? 'n' : lang.kw.has(m[0]) ? 'k' : '';
-    out += cls ? `<span class="tok-${cls}">${esc(m[0])}</span>` : esc(m[0]);
-    if (m[0].length === 0) re.lastIndex++;
-  }
-  return out + esc(text.slice(at));
+// ---- syntax colours: highlight.js (vendored, /vendor/highlight.min.js), by file type or by the
+// language a code block names. Colours come from the tokens (app.css, .hljs-*).
+const LANG_OF = { h: 'c', hpp: 'cpp', cc: 'cpp', ino: 'cpp', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', tsx: 'typescript', htm: 'xml', html: 'xml', svg: 'xml', yml: 'yaml', toml: 'ini', cfg: 'ini', conf: 'ini', zsh: 'bash', md: 'markdown', rs: 'rust', py: 'python' };
+// The highlight.js language of a file name or a code block's word, or null.
+function langOf(name, isWord) {
+  if (!window.hljs || !name) return null;
+  const w = String(name).toLowerCase();
+  const ext = isWord ? w : (w.includes('.') ? w.split('.').pop() : (w === 'makefile' ? 'makefile' : (w === 'dockerfile' ? 'dockerfile' : '')));
+  const lang = LANG_OF[ext] || ext;
+  return lang && hljs.getLanguage(lang) ? lang : null;
 }
+// HTML of `text` coloured as `lang` (escaped text when there is none).
+function colour(text, lang) {
+  if (!lang) return esc(text);
+  try { return hljs.highlight(text, { language: lang, ignoreIllegals: true }).value; } catch (e) { return esc(text); }
+}
+function highlight(text, name) { return colour(text, langOf(name)); }
 // Text with a line-number gutter, scrolling inside its own box.
 function codeView(text, name) {
   const lines = text.split('\n');
@@ -2580,19 +2731,80 @@ function codeView(text, name) {
     h('pre', { class: 'app-gutter', 'aria-hidden': 'true' }, lines.map((_, i) => i + 1).join('\n')),
     h('pre', { class: 'app-src' }, body));
 }
-// A unified diff, coloured by line.
+// ---- changes as the Claude app shows them: per file, its name with lines added and removed, the
+// changed lines green and red with old and new line numbers and syntax colours, and the
+// unchanged lines folded away behind "Show N more lines".
+const CONTEXT = 3;
+function parseDiff(text) {
+  const out = [];
+  let f = null; let o = 0; let n = 0;
+  for (const l of text.split('\n')) {
+    if (l.startsWith('diff --git ')) {
+      const m = l.match(/ b\/(.*)$/);
+      f = { name: m ? m[1] : l.slice(11), rows: [], add: 0, del: 0 };
+      out.push(f);
+      continue;
+    }
+    if (!f) { f = { name: '', rows: [], add: 0, del: 0 }; out.push(f); }
+    const hunk = l.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    if (hunk) { o = Number(hunk[1]); n = Number(hunk[2]); f.rows.push({ kind: 'hunk', text: hunk[3].trim() }); continue; }
+    if (!f.rows.length) { if (l.startsWith('+++ ') && !f.name) f.name = l.slice(6); continue; }
+    if (l.startsWith('\\')) continue;
+    if (l.startsWith('+')) { f.rows.push({ kind: 'add', n: n++, text: l.slice(1) }); f.add++; }
+    else if (l.startsWith('-')) { f.rows.push({ kind: 'del', o: o++, text: l.slice(1) }); f.del++; }
+    else if (l.startsWith(' ') || (l === '' && f.rows.length)) f.rows.push({ kind: 'ctx', o: o++, n: n++, text: l.slice(1) });
+  }
+  // A blank last line is the end of the text, not a line of the file.
+  for (const x of out) { const r = x.rows[x.rows.length - 1]; if (r && r.kind === 'ctx' && r.text === '') x.rows.pop(); }
+  return out.filter((x) => x.name || x.rows.length);
+}
+function diffRow(r, lang) {
+  return h('div', { class: 'app-drow ' + r.kind },
+    h('span', { class: 'n o' }, r.o !== undefined ? String(r.o) : ''),
+    h('span', { class: 'n w' }, r.n !== undefined ? String(r.n) : ''),
+    h('span', { class: 's', 'aria-hidden': 'true' }, r.kind === 'add' ? '+' : r.kind === 'del' ? '−' : ''),
+    h('span', { class: 't', html: colour(r.text, lang) || ' ' }));
+}
+function diffFile(f, many) {
+  const lang = langOf(f.name);
+  const kids = [];
+  if (many || f.name) {
+    kids.push(h('div', { class: 'app-dfile' }, h('span', { class: 'name' }, f.name),
+      h('span', { class: 'app-counts ui-num' }, h('span', { class: 'add' }, `+${f.add}`), h('span', { class: 'del' }, `−${f.del}`))));
+  }
+  const rows = f.rows;
+  let i = 0;
+  while (i < rows.length) {
+    const r = rows[i];
+    if (r.kind === 'hunk') {
+      if (i > 0) kids.push(h('div', { class: 'app-dmore', role: 'separator' }, r.text || '⋯'));
+      i++;
+      continue;
+    }
+    if (r.kind !== 'ctx') { kids.push(diffRow(r, lang)); i++; continue; }
+    let j = i;
+    while (j < rows.length && rows[j].kind === 'ctx') j++;
+    const run = rows.slice(i, j);
+    const head = i === 0 || rows[i - 1].kind === 'hunk' ? 0 : CONTEXT;
+    const tail = j === rows.length || rows[j].kind === 'hunk' ? 0 : CONTEXT;
+    if (run.length > head + tail + 1) {
+      run.slice(0, head).forEach((x) => kids.push(diffRow(x, lang)));
+      const hidden = run.slice(head, run.length - tail);
+      const more = h('button', {
+        class: 'app-dmore', type: 'button', 'aria-label': `Show ${hidden.length} more unchanged lines`,
+        onclick: () => more.replaceWith(...hidden.map((x) => diffRow(x, lang))),
+      }, `Show ${hidden.length} more ${hidden.length === 1 ? 'line' : 'lines'}`);
+      kids.push(more);
+      run.slice(run.length - tail).forEach((x) => kids.push(diffRow(x, lang)));
+    } else run.forEach((x) => kids.push(diffRow(x, lang)));
+    i = j;
+  }
+  return kids;
+}
 function diffView(text, label) {
-  const lines = text.split('\n');
-  if (lines[lines.length - 1] === '') lines.pop();
-  const rows = lines.map((l) => {
-    let cls = '';
-    if (l.startsWith('@@')) cls = 'hunk';
-    else if (/^(diff |index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(l)) cls = 'meta';
-    else if (l.startsWith('+')) cls = 'add';
-    else if (l.startsWith('-')) cls = 'del';
-    return h('div', { class: 'app-dl ' + cls }, l || ' ');
-  });
-  return h('div', { class: 'app-diff', tabindex: '0', role: 'region', 'aria-label': label }, rows);
+  const parsed = parseDiff(text);
+  return h('div', { class: 'app-dv', tabindex: '0', role: 'region', 'aria-label': label },
+    parsed.flatMap((f) => diffFile(f, parsed.length > 1)));
 }
 
 function fileRow(name, rel, kind, depth, extra) {
@@ -2604,7 +2816,7 @@ function fileRow(name, rel, kind, depth, extra) {
     onclick: () => (dir ? toggleDir(rel) : openFile(rel)),
   }, h('span', { class: 'app-fcaret', 'aria-hidden': 'true' }, dir ? (open ? '▾' : '▸') : ''),
   h('span', { class: 'app-fname' }, name + (dir ? '/' : '')),
-  extra && extra.size !== undefined && !dir ? h('span', { class: 'app-fsize' }, sizeWords(extra.size)) : null);
+  extra && extra.size !== undefined && !dir ? fsize(sizeWords(extra.size)) : null);
   return row;
 }
 function treeRows(dir, depth, out) {
@@ -2650,7 +2862,7 @@ function filesPane() {
     for (const rel of files.hits.hits) {
       const cut = rel.lastIndexOf('/');
       kids.push(h('button', { class: 'app-frow hit', type: 'button', onclick: () => openFile(rel), 'aria-label': `File ${rel}` },
-        h('span', { class: 'app-fname' }, rel.slice(cut + 1)), h('span', { class: 'app-fsize' }, cut > 0 ? rel.slice(0, cut) : '')));
+        h('span', { class: 'app-fname' }, rel.slice(cut + 1)), fsize(cut > 0 ? rel.slice(0, cut) : '')));
     }
     if (files.hits.cut) kids.push(h('div', { class: 'app-fempty' }, 'Only the first 200 are shown. Type more to narrow it.'));
     return kids;
@@ -2679,13 +2891,13 @@ async function openFile(rel) {
   renderFiles();
 }
 async function openDiff(rel, label) {
-  files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : '', loading: true, kind: 'diff' };
+  files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : 'Everything that changed since the last commit', loading: true, kind: 'diff' };
   renderFiles();
   const path = files.path;
   try {
-    const r = await rpc.call('git.diff', rel ? { path, file: rel } : { path });
+    const r = await rpc.call('git.diff', rel ? { path, file: rel, full: true } : { path });
     if (path !== files.path || !files.view) return;
-    files.view = { title: label || rel, sub: 'Changes since the last commit', kind: 'diff', diff: r.diff, cut: r.cut };
+    files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : 'Everything that changed since the last commit', kind: 'diff', diff: r.diff, cut: r.cut };
   } catch (e) {
     if (e.link || !files.view) return;
     files.view = { title: label || rel, sub: '', kind: 'diff', failed: "The changes couldn't be read." };
@@ -2756,7 +2968,8 @@ function changesPane() {
       const cut = f.lastIndexOf('/');
       kids.push(h('button', { class: 'app-frow change', type: 'button', onclick: () => (id === 'deleted' ? openDiff(f, f.slice(cut + 1)) : openDiff(f, f.slice(cut + 1))), 'aria-label': `${title}: ${f}` },
         h('span', { class: 'app-fmark ' + id, 'aria-hidden': 'true' }, mark),
-        h('span', { class: 'app-fname' }, f.slice(cut + 1)), h('span', { class: 'app-fsize' }, cut > 0 ? f.slice(0, cut) : '')));
+        h('span', { class: 'app-fname' }, f.slice(cut + 1)), fsize(cut > 0 ? f.slice(0, cut) : ''),
+        g.counts && g.counts[f] ? h('span', { class: 'app-counts ui-num' }, h('span', { class: 'add' }, `+${g.counts[f][0]}`), h('span', { class: 'del' }, `−${g.counts[f][1]}`)) : null));
     }
   };
   group('changed', 'Changed', g.changed, 'M');
@@ -2767,7 +2980,7 @@ function changesPane() {
   for (const c of files.log) {
     kids.push(h('button', { class: 'app-frow commit', type: 'button', onclick: () => openCommit(c), 'aria-label': `Commit: ${c.subject}` },
       h('span', { class: 'app-fname' }, c.subject || '(no message)'),
-      h('span', { class: 'app-fsize' }, `${c.author} · ${ago(c.time * 1000)}`)));
+      fsize(`${c.author} · ${ago(c.time * 1000)}`)));
   }
   return kids;
 }
@@ -2921,7 +3134,7 @@ function interviewerWords() {
   const l = plan.list || {};
   const c = models.byPath.get(plan.path);
   const m = c && l.model ? c.models.find((x) => x.value === l.model) : null;
-  const name = !l.model ? 'Same as chat' : m ? (m.own ? m.label : m.name || m.label) : l.model;
+  const name = !l.model ? 'Same as chat' : m ? pickWords(m) : l.model;
   return l.effort ? `${name} · ${EFFORT[l.effort] || l.effort}` : name;
 }
 function interviewerChip() {
@@ -2938,7 +3151,7 @@ function interviewerSheet() {
   const draw = () => {
     const l = plan.list;
     const list = c.models.filter((x) => x.value !== 'auto');
-    const name = (x) => (x.own ? x.label : x.name || x.label);
+    const name = pickWords;
     const item = (on, label, caption, onclick) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(on), onclick },
       h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''), h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
     const pickModel = async (v) => {
@@ -3725,6 +3938,11 @@ $('#chat-more').addEventListener('click', chatActions);
 $('#crumbs').addEventListener('click', () => navShow(true));
 $('#nav-scrim').addEventListener('click', () => navShow(false));
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#nav').hidden) navShow(false); });
+syncThemeColor();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeColor);
+$('#side-open').addEventListener('click', () => sideShow($('#side').hidden));
+$('#side-scrim').addEventListener('click', () => sideShow(false));
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#side').hidden) sideShow(false); });
 $('#stop-keep').addEventListener('click', () => $('#confirm-stop').close());
 $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {

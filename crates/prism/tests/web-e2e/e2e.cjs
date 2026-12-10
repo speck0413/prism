@@ -104,6 +104,15 @@ let page;
     });
     check(bars.main >= bars.top - 1 && bars.mainEnd <= bars.bottom + 1 && bars.a1 === 1 && bars.a2 === 1, `solid bars, content between them (${JSON.stringify(bars)})`);
     check(await page.locator('meta[name=apple-mobile-web-app-status-bar-style]').getAttribute('content') === 'black-translucent', 'the app bar colours the status bar area');
+    // The status bar tint is the page's own background (iOS 26 takes it from there; older ones from theme-color).
+    const themeMatches = () => page.evaluate(() => {
+      const hex = (c) => '#' + c.match(/\d+/g).slice(0, 3).map((x) => Number(x).toString(16).padStart(2, '0')).join('').toUpperCase();
+      const bg = hex(getComputedStyle(document.body).backgroundColor);
+      const metas = [...document.querySelectorAll('meta[name=theme-color]')].map((m) => m.content.toUpperCase());
+      return { ok: metas.length > 0 && metas.every((m) => m === bg), bg, metas };
+    });
+    const tl = await themeMatches();
+    check(tl.ok, `theme-color is the page background in light (${JSON.stringify(tl)})`);
 
     // Open the project: the chat, empty, with the message box.
     await demo.click();
@@ -286,6 +295,17 @@ let page;
     await shot(page, 'topic-new');
     await openMenu();
     await menu.getByRole('button', { name: 'Unfold hello' }).click();
+    await menu.locator('.app-navtopic', { hasText: /^hello$/ }).waitFor();
+    // The tree: New chat and the project's chats share one indent; topics sit one step further in.
+    const indent = () => menu.evaluate((m) => {
+      // Where a row's content starts: its icon or status dot, else its words.
+      const x = (q) => [...m.querySelectorAll(q)].filter((e) => e.offsetParent).map((e) => Math.round((e.firstElementChild || e).getBoundingClientRect().left));
+      return { fresh: x('.app-navkids > .app-navrow > .app-navnew'), chats: x('.app-navchat'), topics: x('.app-navtopic'), words: x('.app-navchat .lbl'), topicWords: x('.app-navtopic .lbl') };
+    });
+    const ind = await indent();
+    check(ind.chats.length > 0 && ind.chats.every((v) => v === ind.fresh[0]) && ind.fresh.every((v) => v === ind.fresh[0]), `New chat and the chats line up (${JSON.stringify(ind)})`);
+    check(ind.topics.length >= 2 && ind.topicWords.every((v) => v > Math.max(...ind.words) + 8), `topics sit one step further in (${JSON.stringify(ind)})`);
+    await shot(page, 'menu-tree-indent');
     await menu.locator('.app-navtopic', { hasText: /^hello$/ }).click();
     await crumbs.getByText(/· hello/).waitFor({ timeout: 20000 });
 
@@ -294,6 +314,19 @@ let page;
     await menu.locator('.app-navnew', { hasText: 'New chat' }).first().click();
     await page.getByText('Ask Claude about demo').waitFor();
     check((await crumbs.innerText()).includes('New chat'), 'a new chat is empty');
+    const side = page.locator('#side');
+    await page.locator('#side-open').click();
+    await side.waitFor();
+    check(await side.getByText("Claude hasn't changed any files in this chat yet.").isVisible() && await side.getByText('No files shared in this chat yet. Use + in the message box to attach one.').isVisible(), 'the chat panel says in plain words when a list is empty');
+    await shot(page, 'side-empty');
+    await page.locator('#side-scrim').click({ position: { x: 20, y: 400 } });
+    await side.waitFor({ state: 'hidden' });
+    check(true, 'a tap outside closes the chat panel');
+    await openMenu();
+    const ind2 = await indent();
+    check(ind2.chats.length >= 1 && ind2.chats.every((v) => v === ind2.fresh[0]), `chats with and without topics line up with New chat (${JSON.stringify(ind2)})`);
+    await page.locator('#nav-scrim').click({ position: { x: 370, y: 400 } });
+    await menu.waitFor({ state: 'hidden' });
     await box.fill('second');
     await box.press('Enter');
     await log.getByText('echo second').waitFor({ timeout: 20000 });
@@ -414,12 +447,15 @@ let page;
     fs.writeFileSync(path.join(demoDir, 'src/app.js'), 'const greeting = "hi"; // say hi\nfunction go() { return 42; }\n');
     const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
     fs.writeFileSync(path.join(demoDir, 'pic.png'), PNG);
+    const longLines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+    fs.writeFileSync(path.join(demoDir, 'long.txt'), longLines.join('\n') + '\n');
     git('init', '-q'); git('add', '-A'); git('commit', '-q', '-m', 'add readme and app');
     fs.writeFileSync(path.join(demoDir, 'src/app.js'), 'const greeting = "hello"; // say hello\nfunction go() { return 42; }\n');
     git('add', '-A'); git('commit', '-q', '-m', 'change greeting');
     fs.writeFileSync(path.join(demoDir, 'README.md'), '# Demo\nmore words\n');
     fs.writeFileSync(path.join(demoDir, 'notes.txt'), 'a\nb\n');
     fs.unlinkSync(path.join(demoDir, 'old.txt'));
+    fs.writeFileSync(path.join(demoDir, 'long.txt'), longLines.map((l, i) => (i === 19 ? 'line twenty' : l)).join('\n') + '\n');
     await openProject('demo');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
     await box.waitFor();
@@ -491,17 +527,97 @@ let page;
     await log.getByText('handled slow and more').waitFor({ timeout: 20000 });
     await page.getByText('Ready', { exact: true }).waitFor();
 
+    // The chat panel (right): Claude edits a file; the panel lists it, the shared files and the context.
+    const readme = path.join(demoDir, 'README.md');
+    fs.writeFileSync(`${D}/tools.edit`, [
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'e1', name: 'Edit', input: { file_path: readme, old_string: '# Demo', new_string: '# Demo' } }], usage: {} } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'e1', is_error: false, content: 'edited' }] } },
+    ].map((x) => JSON.stringify(x)).join('\n') + '\n');
+    await box.fill('edit');
+    await box.press('Enter');
+    await log.getByText('done edit').waitFor({ timeout: 20000 });
+    await page.getByText('Ready', { exact: true }).waitFor();
+    const sidePanel = page.locator('#side');
+    // Opened by a swipe in from the right edge.
+    await page.evaluate(() => {
+      const w = innerWidth;
+      const at = (x) => new Touch({ identifier: 2, target: document.body, clientX: x, clientY: 300 });
+      dispatchEvent(new TouchEvent('touchstart', { touches: [at(w - 4)], changedTouches: [at(w - 4)] }));
+      dispatchEvent(new TouchEvent('touchend', { touches: [], changedTouches: [at(w - 160)] }));
+    });
+    await sidePanel.waitFor();
+    check(await menu.isHidden(), 'a swipe from the right edge opens the chat panel, not the menu');
+    const groups = await sidePanel.locator('.app-sidegroup').evaluateAll((g) => g.map((x) => x.dataset.group));
+    check(groups.join(',') === 'context,changed,shared', `the panel has Context, Files changed and Files shared (${groups})`);
+    const changedRow = sidePanel.getByRole('button', { name: 'Changed: README.md' });
+    await changedRow.waitFor();
+    await changedRow.locator('.app-counts').waitFor();
+    check(/\+1\s*−0/.test(await changedRow.locator('.app-counts').innerText()), 'a changed file shows its lines added and removed');
+    const sharedRows = sidePanel.getByRole('button', { name: /^Shared: \.prism\/uploads\/.*\.png$/ });
+    await sharedRows.first().waitFor();
+    check(await sharedRows.count() === 2, 'the files shared in this chat are listed');
+    const ctxText = await sidePanel.locator('[data-group=context]').innerText();
+    check(/Model[\s\S]*Context[\s\S]*Cost[\s\S]*Topic[\s\S]*References/.test(ctxText), `the context names model, context, cost, topic and references (${ctxText.slice(0, 200)})`);
+    await shot(page, 'side-panel');
+    // Folding a group is remembered: when the panel opens again, and after a reload.
+    await sidePanel.getByRole('button', { name: /^Files shared/ }).click();
+    check(await sharedRows.count() === 0, 'a group folds');
+    await page.keyboard.press('Escape');
+    await sidePanel.waitFor({ state: 'hidden' });
+    await page.locator('#side-open').click();
+    await sidePanel.waitFor();
+    check(await sidePanel.getByRole('button', { name: /^Files shared/ }).getAttribute('aria-expanded') === 'false', 'a folded group stays folded when the panel opens again');
+    await page.reload();
+    await log.getByText('done edit').waitFor({ timeout: 20000 });
+    await page.locator('#side-open').click();
+    await sidePanel.waitFor();
+    check(await sidePanel.getByRole('button', { name: /^Files shared/ }).getAttribute('aria-expanded') === 'false', 'a folded group stays folded after a reload');
+    await sidePanel.getByRole('button', { name: 'Changed: README.md' }).waitFor();
+    check(true, 'the changed files come back from the saved chat after a reload');
+    await sidePanel.getByRole('button', { name: /^Files shared/ }).click();
+    await sharedRows.first().waitFor();
+    check(await sharedRows.count() === 2, 'the shared files come back from the saved chat after a reload');
+    // Items open their targets: a changed file its diff, a shared file the file.
+    await sidePanel.getByRole('button', { name: 'Changed: README.md' }).click();
+    await page.locator('.app-drow.add', { hasText: 'more words' }).waitFor();
+    check(await sidePanel.isHidden(), 'a changed file opens its diff');
+    await shot(page, 'side-diff');
+    await tab('Chat');
+    await page.locator('#side-open').click();
+    await sidePanel.waitFor();
+    await sharedRows.filter({ hasText: 'shot.png' }).click();
+    await page.locator('.app-vimg img').waitFor();
+    check(await page.locator('.app-vimg img').evaluate((i) => i.complete), 'a shared picture opens');
+    await page.getByRole('button', { name: 'Back' }).click();
+    await tab('Chat');
+    await log.getByText('done edit').waitFor({ timeout: 20000 });
+
     // Files: the tree, a file with line numbers and colours, an image, a binary, search, ignored.
     await tab('Files');
     check((await crumbs.innerText()).includes('Files'), 'the top bar says Files');
     await page.getByRole('button', { name: 'Folder src' }).waitFor();
     check(await page.getByRole('button', { name: 'Folder .git' }).count() === 0 && await page.getByRole('button', { name: 'Folder skip' }).count() === 0, '.git and ignored folders are hidden');
     await shot(page, 'files-tree');
+    const sizeText = await page.locator('.app-fsize').first().evaluate((e) => {
+      const node = e.querySelector('bdi').firstChild;
+      const t = node.textContent;
+      const r = document.createRange();
+      r.setStart(node, 0); r.setEnd(node, 1);
+      const first = r.getBoundingClientRect().left;
+      r.setStart(node, t.length - 1); r.setEnd(node, t.length);
+      return { t, numberFirst: first < r.getBoundingClientRect().left };
+    });
+    check(/^\d[\d.,]* (B|KB|MB|GB)$/.test(sizeText.t) && sizeText.numberFirst, `a size reads number then unit (${JSON.stringify(sizeText)})`);
     await page.getByRole('button', { name: 'Folder src' }).click();
     await page.getByRole('button', { name: 'File app.js' }).click();
     await page.locator('.app-code').waitFor();
     check((await page.locator('.app-gutter').innerText()).trim() === '1\n2', 'a file shows line numbers');
-    check(await page.locator('.app-src .tok-k').count() > 0 && await page.locator('.app-src .tok-s').count() > 0 && await page.locator('.app-src .tok-c').count() > 0, 'keywords, strings and comments are coloured');
+    check(await page.locator('.app-src .hljs-keyword').count() > 0 && await page.locator('.app-src .hljs-string').count() > 0 && await page.locator('.app-src .hljs-comment').count() > 0, 'keywords, strings and comments are coloured (highlight.js)');
+    const kw = await page.locator('.app-src .hljs-keyword').first().evaluate((e) => getComputedStyle(e).color);
+    const plain = await page.locator('.app-src').evaluate((e) => getComputedStyle(e).color);
+    check(kw !== plain, `keywords take a token colour (${kw} vs ${plain})`);
+    const over = await page.evaluate(() => ['.app-vscroll', '.app-code'].map((q) => getComputedStyle(document.querySelector(q)).overscrollBehaviorX + '/' + getComputedStyle(document.querySelector(q)).overscrollBehaviorY));
+    check(over.every((v) => v === 'none/none'), `a file stops at its edges: no overscroll (${over})`);
     await shot(page, 'files-code');
     await page.getByRole('button', { name: 'Back' }).click();
     await page.getByRole('button', { name: 'File pic.png' }).click();
@@ -527,13 +643,36 @@ let page;
     await page.getByRole('button', { name: 'Deleted: old.txt' }).waitFor();
     await shot(page, 'changes');
     await page.getByRole('button', { name: 'Changed: README.md' }).click();
-    await page.locator('.app-dl.add', { hasText: 'more words' }).waitFor();
-    check(await page.locator('.app-dl.hunk').count() > 0, 'a diff is coloured by line');
+    await page.locator('.app-drow.add', { hasText: 'more words' }).waitFor();
+    check(await page.locator('.app-drow.add', { hasText: 'more words' }).locator('.n.w').innerText() === '2', 'an added line shows its new line number');
+    check(await page.locator('.app-drow.ctx', { hasText: '# Demo' }).count() === 1, 'the unchanged line around it shows');
+    check(await page.locator('.app-dfile .app-counts').innerText().then((t) => /\+1\s*−0/.test(t)), 'the file names its lines added and removed');
     await shot(page, 'changes-diff');
     await page.getByRole('button', { name: 'Back' }).click();
+    // A long file: only the lines around the change, the rest behind Show more.
+    await page.getByRole('button', { name: 'Changed: long.txt' }).click();
+    await page.locator('.app-drow.add', { hasText: 'line twenty' }).waitFor();
+    const before = await page.locator('.app-drow').count();
+    check(before < 12, `unchanged lines are folded away (${before} rows)`);
+    const more = page.getByRole('button', { name: /^Show \d+ more unchanged lines$/ });
+    check(await more.count() === 2, 'Show more above and below the change');
+    await shot(page, 'changes-diff-long');
+    await more.first().click();
+    check(await page.locator('.app-drow').count() > before, 'Show more opens the folded lines');
+    check(await page.locator('.app-drow.ctx .t').evaluateAll((t) => t.some((x) => x.textContent === 'line 1')), 'the first line shows after Show more');
+    const dvOver = await page.evaluate(() => [...document.querySelectorAll('.app-dv, .app-diff')].map((e) => getComputedStyle(e).overscrollBehaviorY));
+    check(dvOver.length > 0 && dvOver.every((v) => v === 'none'), `a diff stops at its edges (${dvOver})`);
+    await page.getByRole('button', { name: 'Back' }).click();
+    // See all: every change, the new (untracked) file too.
+    await page.getByRole('button', { name: 'See all', exact: true }).click();
+    await page.locator('.app-dfile').first().waitFor();
+    const dfiles = await page.locator('.app-dfile .name').allInnerTexts();
+    check(dfiles.includes('notes.txt') && dfiles.includes('README.md'), `See all includes the new file (${dfiles})`);
+    await page.getByRole('button', { name: 'Back' }).click();
     await page.getByRole('button', { name: 'Commit: change greeting' }).click();
-    await page.locator('.app-dl.add', { hasText: 'say hello' }).waitFor();
-    check(await page.locator('.app-dl.del', { hasText: 'say hi' }).count() === 1, "a commit's diff shows what it removed and added");
+    await page.locator('.app-drow.add', { hasText: 'say hello' }).waitFor();
+    check(await page.locator('.app-drow.del', { hasText: 'say hi' }).count() === 1, "a commit's diff shows what it removed and added");
+    check(await page.locator('.app-drow.add .hljs-string').count() > 0, 'a diff is coloured by the file type');
     await shot(page, 'commit-diff');
     await page.getByRole('button', { name: 'Back' }).click();
     // A path that climbs out is refused.
@@ -597,6 +736,9 @@ let page;
     await page.locator('details[data-sec=checkup] summary').click();
     await shot(page, 'settings-checkup');
     await page.getByRole('button', { name: 'Dark' }).click();
+    await page.waitForFunction(() => getComputedStyle(document.body).backgroundColor !== 'rgb(255, 255, 255)');
+    const td = await themeMatches();
+    check(td.ok && td.bg !== tl.bg, `theme-color is the page background in dark (${JSON.stringify(td)})`);
     await shot(page, 'settings-dark');
     await openMenu();
     await shot(page, 'menu-dark');
@@ -818,11 +960,57 @@ let page;
     await page.getByRole('button', { name: /^Resume a notes app/ }).click();
     await page.getByText('Plan done', { exact: true }).waitFor();
 
+    // A model of your own run by pi: its real id, pi's thinking levels, and the level reaches pi.
+    await openProject('other');
+    await tab('Chat');
+    await page.evaluate(() => newChat());
+    await page.getByText('Ask Claude about other').waitFor();
+    await chip.click();
+    await msheet.waitFor();
+    const own = msheet.getByRole('menuitemradio', { name: /qwen4/ });
+    check(await own.count() === 1 && (await own.innerText()).includes('qwen4-35b-a3b'), 'a model of your own shows its real model id');
+    await own.click();
+    await msheet.getByText('Thinking', { exact: true }).waitFor();
+    const levels = (await msheet.getByRole('menuitemradio').allInnerTexts()).map((t) => t.replace('✓', '').trim());
+    const want = ['Off', 'Minimal', 'Low', 'Medium', 'High', 'Extra high', 'Maximum'];
+    check(want.every((w) => levels.includes(w)), `pi's thinking levels are offered (${levels})`);
+    await msheet.getByRole('menuitemradio', { name: 'Minimal', exact: true }).click();
+    await shot(page, 'model-sheet-pi');
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    check(/Minimal/.test(await chip.innerText()), `the chip shows the thinking level (${await chip.innerText()})`);
+    await box.fill('think');
+    await box.press('Enter');
+    await log.getByText('pi says hi').waitFor({ timeout: 20000 });
+    const otherDir = path.join(ROOT, 'other');
+    const pn = Number(fs.readFileSync(path.join(otherDir, '.pi-n'), 'utf8'));
+    const piArgv = fs.readFileSync(path.join(otherDir, `.pi-argv.${pn}`), 'utf8').split('\0');
+    check(piArgv[piArgv.indexOf('--thinking') + 1] === 'minimal', `the chosen level reaches pi (${piArgv.join(' ')})`);
+    check(piArgv.includes('--model') && !piArgv.includes('--effort'), 'pi gets its model and no Claude effort flag');
+    await log.locator('.app-model-tag', { hasText: 'qwen4-35b-a3b' }).first().waitFor({ timeout: 10000 });
+    check(true, 'the reply names the real model id');
+    await shot(page, 'chat-pi');
+
     // Add a project: a folder in the home folder, set up, planned, and in the menu's tree.
     await openMenu();
     await menu.locator('.app-navtop', { hasText: 'Add a project' }).click();
     const ap = page.locator('#add-project');
     await ap.getByRole('button', { name: 'Folder shop' }).waitFor();
+    // The sheet fits: only the folder list scrolls; the path field and the buttons stay in view.
+    const fits = async () => ap.evaluate((d) => {
+      const vh = innerHeight;
+      const r = (e) => e.getBoundingClientRect();
+      const field = r(d.querySelector('input[aria-label="Folder path"]'));
+      const foot = r(d.querySelector('.ui-dialog-foot'));
+      const body = d.querySelector('.ui-dialog-body');
+      return { vh, field: [field.top, field.bottom], foot: [foot.top, foot.bottom], ok: field.top >= 0 && field.bottom <= vh && foot.bottom <= vh && field.bottom <= foot.top + 1,
+        still: d.scrollHeight <= d.clientHeight + 1 && body.scrollHeight <= body.clientHeight + 1, list: getComputedStyle(d.querySelector('.app-folderlist')).overflowY };
+    });
+    const f1 = await fits();
+    check(f1.ok && f1.still && f1.list === 'auto', `the path field and buttons are in view; only the list scrolls (${JSON.stringify(f1)})`);
+    await page.setViewportSize({ width: 390, height: 500 });
+    const f2 = await fits();
+    check(f2.ok && f2.still, `still in view on a short screen (${JSON.stringify(f2)})`);
+    await page.setViewportSize({ width: 390, height: 664 });
     check(await ap.getByRole('button', { name: /^Folder \./ }).count() === 0, 'hidden folders are not listed');
     await shot(page, 'add-project-home');
     await ap.getByRole('button', { name: 'Folder shop' }).click();

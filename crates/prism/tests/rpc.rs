@@ -1176,6 +1176,7 @@ fn the_method_list_names_every_new_method() {
         "projects.add",
         "projects.remove",
         "fs.dirs",
+        "chat.info",
     ] {
         assert!(prism_core::rpc::METHODS.contains(&m), "{m}");
     }
@@ -1563,7 +1564,7 @@ fn chat_choices_offer_auto_the_families_and_your_own_models_with_their_efforts()
     let text = std::fs::read_to_string(&toml).unwrap();
     std::fs::write(
         &toml,
-        format!("{text}\n[models.qwen4]\nmodel = \"qwen4\"\n"),
+        format!("{text}\n[models.qwen4]\nmodel = \"qwen4\"\n[models.qwen5]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen5-35b-a3b\"\nthinking = \"high\"\nthinking_format = \"qwen-chat-template\"\n[models.local]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"local-9b\"\n"),
     )
     .unwrap();
     let c = r.call("chat.choices", json!({"path": p}));
@@ -1581,8 +1582,22 @@ fn chat_choices_offer_auto_the_families_and_your_own_models_with_their_efforts()
     assert_eq!(
         own["efforts"],
         json!([]),
-        "a model of your own has no effort"
+        "a Claude Code entry of your own fixes its own effort"
     );
+    // A model pi runs: named by the model id it runs, with pi's thinking levels.
+    let local = models.iter().find(|m| m["value"] == "local").unwrap();
+    assert_eq!(local["label"], "local");
+    assert_eq!(local["name"], "local-9b", "{local}");
+    assert_eq!(
+        local["efforts"],
+        json!(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(local["on_off"], false);
+    // A server that only switches thinking on or off offers just that.
+    let q = models.iter().find(|m| m["value"] == "qwen5").unwrap();
+    assert_eq!(q["name"], "qwen5-35b-a3b");
+    assert_eq!(q["efforts"], json!(["off", "high"]));
+    assert_eq!(q["on_off"], true);
     r.close();
 }
 
@@ -1895,5 +1910,154 @@ fn the_folder_browser_lists_folders_in_the_home_folder_only() {
             .unwrap();
     assert_eq!(listed["added"], json!([]));
     assert_eq!(listed["hidden"].as_array().unwrap().len(), 1);
+    r.close();
+}
+
+// ---- a model of your own runs on pi in a chat holder ----
+
+/// A fake `pi --mode json`: call N logs its argv and prompt (`pi-argv.N`, `pi-stdin.N`) and
+/// answers "pi says hi".
+const FAKE_PI: &str = r#"#!/bin/sh
+D="$PRISM_TEST_DIR"
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+n=$(( $(cat "$D/pn" 2>/dev/null || echo 0) + 1 ))
+echo $n > "$D/pn"
+printf '%s\0' "$@" > "$D/pi-argv.$n"
+cat > "$D/pi-stdin.$n"
+echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#;
+
+/// A project with `qwen4`, a model of your own that pi runs (no sandbox: the fake logs to t/),
+/// and a fake pi; `medium` is qwen4 when `routed`.
+fn pi_project(routed: bool) -> T {
+    let mut t = T::new();
+    std::fs::write(t.p("bin/pi"), FAKE_PI).unwrap();
+    make_executable(&t.p("bin/pi"));
+    t.extra_env
+        .push(("PRISM_PI_BIN".into(), t.p("bin/pi").display().to_string()));
+    let toml = t.proj().join(".prism/prism.toml");
+    let mut text =
+        std::fs::read_to_string(&toml)
+            .unwrap()
+            .replacen("enabled = true", "enabled = false", 1);
+    if routed {
+        text = text.replacen("medium = \"sonnet\"", "medium = \"qwen4\"", 1);
+    }
+    std::fs::write(
+        &toml,
+        format!("{text}\n[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n"),
+    )
+    .unwrap();
+    t
+}
+
+fn pi_argv(t: &T, n: usize) -> Vec<String> {
+    let text = tfile(t, &format!("pi-argv.{n}"));
+    assert!(!text.is_empty(), "pi call {n} did not happen");
+    text.split('\0').map(String::from).collect()
+}
+
+fn model_of(a: &[String]) -> String {
+    a.iter()
+        .position(|x| x == "--model")
+        .map(|i| a[i + 1].clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_chat_holder_runs_a_picked_pi_model_on_pi() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "qwen4", "effort": "minimal"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    let a = pi_argv(&t, 1);
+    assert_eq!(model_of(&a), "qwen4-35b-a3b", "{a:?}");
+    let level = a.iter().position(|x| x == "--thinking").map(|i| &a[i + 1]);
+    assert_eq!(level.map(String::as_str), Some("minimal"), "{a:?}");
+    assert_eq!(t.fake_calls(), 0, "the claude CLI was started");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn auto_routes_a_message_to_a_pi_model_on_pi() {
+    let t = pi_project(true);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    std::fs::write(t.p("t/size"), "MEDIUM").unwrap();
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "design it"}),
+    );
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    assert!(tfile(&t, "route.1").contains("design it"));
+    assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b");
+    assert_eq!(t.fake_calls(), 0, "the claude CLI was started");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn a_switch_from_haiku_to_a_pi_model_starts_fresh_on_pi_and_says_so() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "haiku"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    assert_eq!(t.fake_calls(), 1);
+    // The model change and the message right behind it: the message goes to the new model.
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "qwen4"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    assert_eq!(
+        t.fake_calls(),
+        1,
+        "the second message went to the claude CLI"
+    );
+    assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b");
+    wait_event(&t, &id, "the switch note", |e| {
+        note_has(e, "starts a new conversation")
+    });
+    let prompt = tfile(&t, "pi-stdin.1");
+    assert!(
+        prompt.contains("This conversation began on another model")
+            && prompt.contains("topics/")
+            && prompt.contains("two"),
+        "{prompt}"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
     r.close();
 }

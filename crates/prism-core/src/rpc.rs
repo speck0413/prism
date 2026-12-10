@@ -27,6 +27,7 @@ pub const METHODS: &[&str] = &[
     "session.model",
     "chats",
     "chat.delete",
+    "chat.info",
     "chat.choices",
     "slash.list",
     "run",

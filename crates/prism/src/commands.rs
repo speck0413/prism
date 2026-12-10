@@ -413,7 +413,6 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     prism_core::stop::install();
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
-    let backend = setup.backend(None)?;
     auto_fingerprint(&setup);
     let req = setup.turn(
         &ws,
@@ -424,6 +423,8 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
             ..Overrides::default()
         },
     );
+    // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
+    let backend = setup.backend(Some(&req.spec.backend))?;
     backend::preflight(backend.as_ref(), &req.spec)?;
     let outcome = dispatch::run_with_mcp(&ws, &setup, backend.as_ref(), &req, print_event)?;
     if let Some(done) = &outcome.done {
@@ -526,13 +527,14 @@ struct Chat {
     hints_seen: Arc<Mutex<HashSet<String>>>,
     /// `[topics] enabled`: the chat's index and the offer in front of it.
     topics: Option<Topics>,
+    /// The backend the running session is on (empty before the first start).
+    backend: String,
 }
 
 impl Chat {
     /// Start (or restart) the session with the current settings.
     fn start(&mut self) -> Result<()> {
         let setup = &self.rl.setup;
-        let backend = setup.backend(None)?;
         let id = self.sid.lock().unwrap().clone();
         let resume = if self.succeeded.load(Ordering::SeqCst) && !id.is_empty() {
             Some(id)
@@ -553,7 +555,26 @@ impl Chat {
         if let Some(t) = &self.topics {
             hide_other_chats(&mut req.spec, &self.ws, t, setup.config.sandbox.enabled);
         }
+        // A conversation can't move to another backend (Claude's session ids mean nothing to
+        // pi): the new model starts fresh, and says so.
+        if req.spec.resume.is_some() && !self.backend.is_empty() && self.backend != req.spec.backend
+        {
+            req.spec.resume = None;
+            self.succeeded.store(false, Ordering::SeqCst);
+            *self.sid.lock().unwrap() = String::new();
+            println!(
+                "{}",
+                prism_core::templates::message(
+                    Some(&self.ws),
+                    "model_switch_fresh",
+                    &[("from", &self.model), ("to", &req.spec.model)]
+                )
+            );
+        }
+        // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
+        let backend = setup.backend(Some(&req.spec.backend))?;
         backend::preflight(backend.as_ref(), &req.spec)?;
+        self.backend = req.spec.backend.clone();
         self.model = req.spec.model.clone();
         self.family = req.spec.family.clone();
         self.tools = req.spec.tools.clone();
@@ -679,7 +700,12 @@ impl Chat {
     /// was a family.
     fn rejected(&mut self, model: &str) -> Result<()> {
         catalogue::mark(model, false);
-        let provider = self.rl.setup.backend(None)?.provider().map(str::to_string);
+        let provider = self
+            .rl
+            .setup
+            .backend(Some(&self.backend))?
+            .provider()
+            .map(str::to_string);
         let next = match (&self.family, &provider, self.retried) {
             (Some(family), Some(p), false) => self.rl.setup.models.fallback(p, model, family),
             _ => None,
@@ -844,6 +870,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
         retried: false,
         hints_seen: Arc::new(Mutex::new(HashSet::new())),
         topics: None,
+        backend: String::new(),
     };
     if chat.rl.setup.config.topics.enabled {
         chat.topics = Some(Topics::open(

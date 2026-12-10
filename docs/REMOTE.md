@@ -94,7 +94,8 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `session.model` | `path`, `id`, `model` (`auto`, a family or a model of your own), `effort`? | `{ok}`: from the next message on; `session_ended` when the holder is gone |
 | `chats` | `path` | `{chats:[{id,title,last_used,cost_usd,topics,session}]}`, newest first; `session` is a live holder's id or null |
 | `chat.delete` | `path`, `chat` | `{ok}`: stops the chat's holders and deletes it; `not_found` when there is no such chat |
-| `chat.choices` | `path` | `{show,model,effort,models:[{value,label,name,id,own,efforts}]}`: Auto (named by its router model), the families and your own models, each with its effort levels |
+| `chat.info` | `path`, `chat` | `{changed:[file], shared:[file], refs:[{ref,label,chat}]}` across the chat's topics: files its edit and write tool calls changed and files sent with its messages (project-relative), and topics of other chats it points to; empty for a chat that is not saved |
+| `chat.choices` | `path` | `{show,model,effort,models:[{value,label,name,id,own,efforts,on_off}]}`: Auto (named by its router model), the families and your own models (`name` is the model id the entry runs), each with its effort levels (pi's thinking levels for a model pi runs; `on_off` when its server only turns thinking on or off) |
 | `slash.list` | `path`, `filter`? | `{commands:[{name,category,args,about,completion}]}` from commands.md, best match first |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
 | `session.detach` | `id` | `{detached: n}`: ends that session's attach streams (`end` is `detached`) |
@@ -109,8 +110,8 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `files.list` | `path`, `dir`? (project-relative, default the top), `ignored`? | `{dir, entries:[{name,kind: dir/file/link,size,ignored}]}`, folders first; `.git` is never listed and git-ignored entries only with `ignored`. Read-only; a path that is absolute, climbs out with `..` or leads through a link out is `bad_path` |
 | `files.read` | `path`, `file` | `{kind: text/image/binary/large, size, text?, mime?, data?}`: text up to 512 KB, an image up to 6 MB as base64 |
 | `files.search` | `path`, `query`, `ignored`? | `{hits:[path], cut}`: files whose name or path holds the query (up to 200), ignored files left out |
-| `git.status` | `path` | `{branch, changed, new, deleted}`: the working tree's files by group; `not_found` when the folder is not a git repository |
-| `git.diff` | `path`, `file`? | `{diff, cut}`: unified diff against the last commit of one file or of everything (a new file reads as added lines) |
+| `git.status` | `path` | `{branch, changed, new, deleted, counts}`: the working tree's files by group against the last commit, `counts` the lines added and removed per file (`{file: [added, removed]}`); `not_found` when the folder is not a git repository |
+| `git.diff` | `path`, `file`?, `full`? | `{diff, cut}`: unified diff of the working tree against the last commit (HEAD) of one file or of everything, untracked files included (a new file reads as added lines); `full` gives the whole file as context |
 | `git.log` | `path` | `{commits:[{hash,short,author,time,subject}]}`: the last 30 |
 | `git.show` | `path`, `commit` | `{hash,author,time,subject,body,diff,cut}` |
 | `checkup` | `path` | `{lines:[{level: ok/warn/problem, text, fix: {id, label}\|null}]}`: Check setup in plain words with the one action per problem |

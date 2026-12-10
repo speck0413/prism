@@ -71,6 +71,13 @@ const FILES: &[(&str, &str, &[u8])] = &[
         "text/css; charset=utf-8",
         include_bytes!("../../prism-core/src/defaults/design/base.css"),
     ),
+    // highlight.js 11.11.1, its "common" build (BSD-3-Clause, web/vendor/highlight.LICENSE),
+    // vendored so the app colours code offline; never fetched from a CDN.
+    (
+        "/vendor/highlight.min.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("web/vendor/highlight.min.js"),
+    ),
     (
         "/sw.js",
         "text/javascript; charset=utf-8",

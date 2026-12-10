@@ -512,6 +512,7 @@ fn pump(
     let result_at = end.result_at;
     let name = spec.backend.clone();
     let parse = spec.parse;
+    let model = spec.model.clone();
     let price = spec.price;
     let ext = spec.ext.clone();
     let watch = end.watch;
@@ -526,6 +527,15 @@ fn pump(
             }
         }
         let mut events = parse(&line);
+        // A backend whose stream does not name the model (pi) answers on the one it was started
+        // with: the windows tag each answer with it.
+        for e in &mut events {
+            if let Event::Init { model: m, .. } = e {
+                if m.is_empty() {
+                    m.clone_from(&model);
+                }
+            }
+        }
         if let Some(price) = price {
             for e in &mut events {
                 if let Event::Done(d) = e {

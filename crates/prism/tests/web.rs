@@ -136,6 +136,7 @@ fn serves_the_page_its_files_and_the_projects() {
     assert!(body.contains("/manifest.webmanifest"), "{body}");
     for (path, kind) in [
         ("/app.js", "text/javascript"),
+        ("/vendor/highlight.min.js", "text/javascript"),
         ("/app.css", "text/css"),
         ("/tokens.css", "text/css"),
         ("/manifest.webmanifest", "application/manifest+json"),

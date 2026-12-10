@@ -293,7 +293,7 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
                 bail!("{k:?} is not a setting that can be changed here");
             };
             let w = text(value)?;
-            if key.starts_with("effort") && !EFFORTS.contains(&w.trim()) && !w.trim().is_empty() {
+            if key.starts_with("effort") && !is_level(w.trim()) && !w.trim().is_empty() {
                 bail!("{:?} is not an effort level", w.trim());
             }
             edit::set_choice(ws, &edit::Choice { table, key, empty }, &w)?;
@@ -304,6 +304,25 @@ pub fn set(ws: &Workspace, key: &str, value: &Value) -> Result<String> {
 
 /// The effort levels Claude Code takes (`claude --effort`).
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The thinking levels pi takes (`pi --thinking`, from `pi --help`).
+pub const PI_THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A pi model whose server only switches thinking on or off (`thinking_format =
+/// "qwen-chat-template"`: pi sends `enable_thinking` and nothing of the level), so only the two
+/// levels that make a difference are offered.
+pub const ON_OFF_THINKING: [&str; 2] = ["off", "high"];
+
+/// An effort or thinking level some model takes.
+pub fn is_level(level: &str) -> bool {
+    EFFORTS.contains(&level) || PI_THINKING.contains(&level)
+}
+
+/// Whether a model entry of your own (`[models.<name>]`) only turns thinking on or off.
+pub fn thinking_on_off(entry: &Value) -> bool {
+    entry["backend"].as_str() == Some("pi")
+        && entry["thinking_format"].as_str() == Some("qwen-chat-template")
+}
 
 /// The word settings of Models & effort: key to `(table, key, may be empty)`.
 fn choice_key(k: &str) -> Option<(&'static str, &'static str, bool)> {
@@ -322,9 +341,10 @@ fn choice_key(k: &str) -> Option<(&'static str, &'static str, bool)> {
 }
 
 /// The effort levels a model setting can take, from `prism.toml` as structured data: the
-/// levels of Claude Code for a Claude model, none for a model of your own (pi has its own
-/// `thinking`, and a Claude Code entry on another server fixes its own `effort`) and for a
-/// backend that is not Claude Code. `auto` and an empty setting mean the small model of `[route]`.
+/// levels of Claude Code for a Claude model; pi's thinking levels for a model of your own that
+/// pi runs (only off and on when its server takes no level); none for a Claude Code entry on
+/// another server (it fixes its own `effort`) and for a backend that is not Claude Code. `auto`
+/// and an empty setting mean the small model of `[route]`.
 pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
     let small = config["route"]["small"].as_str().unwrap_or("haiku");
     let model = if matches!(model, "" | "auto") {
@@ -332,7 +352,14 @@ pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
     } else {
         model
     };
-    if config["models"][model].is_object() {
+    let entry = &config["models"][model];
+    if entry.is_object() {
+        if thinking_on_off(entry) {
+            return &ON_OFF_THINKING;
+        }
+        if entry["backend"].as_str() == Some("pi") {
+            return &PI_THINKING;
+        }
         return &[];
     }
     let backend = config["backend"].as_str().unwrap_or("claude");
@@ -353,12 +380,17 @@ pub struct ModelChoice {
     /// The model id it runs now (what run records name), empty when unknown.
     #[serde(default)]
     pub id: String,
-    /// The model it runs now, for people ("Haiku 4.5"); empty when the catalogue does not say.
+    /// The model it runs now, for people ("Haiku 4.5"); for a model of your own its real model
+    /// id ("qwen4-35b-a3b"), so you see exactly what runs; empty when the catalogue does not say.
     pub name: String,
     /// A model of your own (`[models.<name>]` in a settings file).
     pub own: bool,
-    /// The effort levels it takes (none: it has no effort of its own).
+    /// The effort levels it takes (none: it has no effort of its own). For a model pi runs,
+    /// pi's thinking levels.
     pub efforts: Vec<String>,
+    /// Its thinking is only on or off (`off` and one level that means on).
+    #[serde(default)]
+    pub on_off: bool,
 }
 
 /// What a chat's Model and effort picker offers, and the defaults a chat starts on.
@@ -403,24 +435,38 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             .collect()
     };
     let small = config.route.small.clone();
+    // A model of your own is named by the model id its entry runs.
+    let own_id = |name: &str| -> Option<String> {
+        let e = &structured["models"][name];
+        e.is_object().then(|| {
+            e["model"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(name)
+                .to_string()
+        })
+    };
+    let small_own = own_id(&small);
     let mut models = vec![ModelChoice {
         value: "auto".into(),
         label: "Auto".into(),
-        id: rows
-            .iter()
-            .find(|r| r.family == small)
-            .map(|r| r.id.clone())
-            .unwrap_or_default(),
-        name: {
+        id: small_own.clone().unwrap_or_else(|| {
+            rows.iter()
+                .find(|r| r.family == small)
+                .map(|r| r.id.clone())
+                .unwrap_or_default()
+        }),
+        name: small_own.clone().unwrap_or_else(|| {
             let n = named(&small);
             if n.is_empty() && !small.is_empty() {
                 capital(&crate::words::model_name(&small))
             } else {
                 n
             }
-        },
+        }),
         own: false,
         efforts: efforts("auto"),
+        on_off: thinking_on_off(&structured["models"][&small]),
     }];
     for r in &rows {
         models.push(ModelChoice {
@@ -430,18 +476,21 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             name: r.name.clone(),
             own: false,
             efforts: efforts(&r.family),
+            on_off: false,
         });
     }
     if let Some(own) = structured["models"].as_object() {
         for (name, e) in own {
             if e.is_object() {
+                let id = own_id(name).unwrap_or_else(|| name.clone());
                 models.push(ModelChoice {
                     value: name.clone(),
                     label: name.clone(),
-                    id: e["model"].as_str().unwrap_or(name).to_string(),
-                    name: String::new(),
+                    id: id.clone(),
+                    name: id,
                     own: true,
                     efforts: efforts(name),
+                    on_off: thinking_on_off(e),
                 });
             }
         }

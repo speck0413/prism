@@ -425,7 +425,6 @@ fn open_session(
 ) -> Result<(session::SessionControl, mpsc::Receiver<Event>, String)> {
     context::expose_binary_on_path()?;
     let setup = Setup::load(ws)?;
-    let backend = setup.backend(None)?;
     let req = setup.session(
         ws,
         Overrides {
@@ -433,6 +432,8 @@ fn open_session(
             ..Overrides::default()
         },
     );
+    // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
+    let backend = setup.backend(Some(&req.spec.backend))?;
     backend::preflight(backend.as_ref(), &req.spec)?;
     let name = req.spec.model.clone();
     let (control, events) = session::start(&backend, &req)?.into_parts();
@@ -444,11 +445,13 @@ fn hold(cx: &Ctx, heartbeat_secs: u64, mut driver: impl Driver) -> Result<()> {
     let mut beat = Instant::now();
     let mut counted = Instant::now();
     while !cx.ended.load(Ordering::SeqCst) {
-        for line in inbox.read(&cx.paths.inbox()) {
-            driver.line(&line);
-        }
+        // Commands first: a model or effort chosen just before a message (`session.model`, then
+        // `session.send`) applies to that message even when both arrive in the same tick.
         for line in ctl.read(&cx.paths.control()) {
             driver.control(line.trim());
+        }
+        for line in inbox.read(&cx.paths.inbox()) {
+            driver.line(&line);
         }
         if counted.elapsed() >= Duration::from_secs(1) {
             counted = Instant::now();
@@ -529,6 +532,8 @@ struct Live {
     auto_model: Option<String>,
     /// The context the live session carries (its last message's input, cache reads and writes).
     ctx_tokens: u64,
+    /// The backend that runs `sid`: a session resumes only on its own backend.
+    backend: String,
 }
 
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
@@ -655,6 +660,8 @@ struct Chat {
     forced: Vec<String>,
     turn_text: String,
     turn_files: Vec<String>,
+    /// The files the turn's edit and write tool calls changed.
+    turn_changed: Vec<String>,
     turn_tools: Vec<(String, String)>,
     turn_tokens: Option<u64>,
     turn_asked: u64,
@@ -724,10 +731,12 @@ impl Worker {
             let (id, session) = (t.index.chat.clone(), t.index.current().session.clone());
             touch(&self.cx.state, |s| s.chat = id);
             persist(&self.cx.paths, &self.cx.state);
+            let backend = t.index.current().backend.clone();
             {
                 let mut l = self.live.lock().unwrap();
                 l.succeeded = !session.is_empty();
                 l.sid = session;
+                l.backend = backend;
             }
             self.replay(t);
         }
@@ -1239,6 +1248,9 @@ impl Worker {
                         c.turn_files.push(p.to_string());
                     }
                 }
+                if let Some(p) = prism_core::topics::changed_path(&name, &input) {
+                    c.turn_changed.push(p);
+                }
                 c.turn_tools.push((name.clone(), tool_line(&name, &input)));
             }
             Event::Usage(u) => {
@@ -1247,6 +1259,7 @@ impl Worker {
             Event::Done(d) => {
                 let text = std::mem::take(&mut c.turn_text);
                 let files = std::mem::take(&mut c.turn_files);
+                let changed = std::mem::take(&mut c.turn_changed);
                 let tools = std::mem::take(&mut c.turn_tools);
                 let asked = std::mem::take(&mut c.turn_asked);
                 let tokens = c.turn_tokens.take();
@@ -1264,6 +1277,8 @@ impl Worker {
                         tools,
                     };
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+                    let backend = self.live.lock().unwrap().backend.clone();
+                    t.record_turn(&d.session_id, &backend, &changed);
                     self.topics_event();
                 }
             }
@@ -1298,16 +1313,41 @@ impl Worker {
     /// Run `text` as a turn of `kind`: start the session, or restart it with `--resume` when
     /// (and only when) the profile differs.
     fn deliver(&mut self, setup: &Setup, text: &str, kind: Kind) {
-        let control = match self.ensure(setup, kind) {
+        let (control, crossed) = match self.ensure(setup, kind) {
             Ok(c) => c,
             Err(e) => return self.say_error(&format!("{e:#}")),
         };
-        if let Err(e) = control.send(text) {
+        let mut text = text.to_string();
+        if let Some((from, to)) = crossed {
+            let msg = |key: &str, vars: &[(&str, &str)]| {
+                prism_core::templates::message(Some(&self.ws), key, vars)
+            };
+            self.note(msg("model_switch_fresh", &[("from", &from), ("to", &to)]));
+            // What was said so far reaches the new session as the topic's file, never its text.
+            let file = self
+                .chat
+                .as_ref()
+                .and_then(|c| c.topics.as_ref())
+                .map(|t| prism_core::topics::topic_file_rel(&t.index.chat, &t.index.current));
+            if let Some(path) = file {
+                text = format!(
+                    "{}\n{text}",
+                    msg("model_switch_context", &[("path", &path)])
+                );
+            }
+        }
+        if let Err(e) = control.send(&text) {
             self.say_error(&format!("{e:#}"));
         }
     }
 
-    fn ensure(&mut self, setup: &Setup, kind: Kind) -> Result<session::SessionControl> {
+    /// The live session for a turn of `kind`, and `(from, to)` when it had to start anew on
+    /// another backend.
+    fn ensure(
+        &mut self,
+        setup: &Setup,
+        kind: Kind,
+    ) -> Result<(session::SessionControl, Option<(String, String)>)> {
         let hide = self
             .chat
             .as_ref()
@@ -1319,15 +1359,28 @@ impl Worker {
             l.model_override.clone().or_else(|| l.auto_model.clone()),
             l.enabled.clone(),
         );
-        let effort = l
-            .effort_override
-            .clone()
-            .unwrap_or_else(|| setup.config.chat.effort.clone());
+        // The chat's chosen level; else `[chat] effort`, which is Claude Code's: a model pi runs
+        // starts on its entry's own `thinking`.
+        let pi_model = |m: &str| setup.config.model_entry(m).is_some_and(|e| e.is_pi());
+        let chat_model = override_.clone().unwrap_or_else(|| {
+            if setup.config.model == "auto" {
+                setup.config.route.small.clone()
+            } else {
+                setup.config.model.clone()
+            }
+        });
+        let effort = l.effort_override.clone().unwrap_or_else(|| {
+            if pi_model(&chat_model) {
+                String::new()
+            } else {
+                setup.config.chat.effort.clone()
+            }
+        });
         let (wanted, _) =
             setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled)?;
         if let (Some(c), false) = (&l.control, l.stale) {
             if l.profile.as_ref() == Some(&wanted) && l.effort == effort {
-                return Ok(c.clone());
+                return Ok((c.clone(), None));
             }
         }
         let resume = (l.succeeded && !l.sid.is_empty()).then(|| l.sid.clone());
@@ -1338,6 +1391,18 @@ impl Worker {
             resume.as_deref(),
             &enabled,
         )?;
+        // Another backend (Claude Code to pi, or back) cannot resume this session: a new one
+        // starts there, and the message points it to the topic's file.
+        let crossed =
+            req.spec.resume.is_some() && !l.backend.is_empty() && l.backend != req.spec.backend;
+        let from = l
+            .profile
+            .as_ref()
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        if crossed {
+            req.spec.resume = None;
+        }
         req.spec.effort = effort.clone();
         // The answer shows while it is written.
         req.spec.meta.partial_text = true;
@@ -1367,6 +1432,11 @@ impl Worker {
         let (control, events) = session::start(&backend, &req)?.into_parts();
         l.profile = Some(profile);
         l.effort = effort;
+        l.backend = req.spec.backend.clone();
+        if crossed {
+            l.succeeded = false;
+            l.sid.clear();
+        }
         touch(&self.cx.state, |s| s.model = req.spec.model.clone());
         let (seen, end_live, end_cx) = (self.live.clone(), self.live.clone(), self.cx.clone());
         let work = self.work.clone();
@@ -1415,7 +1485,7 @@ impl Worker {
             },
         );
         l.control = Some(control.clone());
-        Ok(control)
+        Ok((control, crossed.then_some((from, req.spec.model.clone()))))
     }
 }
 

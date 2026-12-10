@@ -336,7 +336,9 @@ fn not_repo() -> RpcError {
     err(ErrorKind::NotFound, "this project is not a git repository")
 }
 
-/// `git.status`: the working tree grouped as changed, new and deleted.
+/// `git.status`: the working tree against the last commit, grouped as changed, new and
+/// deleted, with the lines added and removed of each file (`counts`: file to `[added, removed]`;
+/// a binary file has none).
 pub fn git_status(root: &Path) -> Res {
     if !is_repo(root) {
         return Err(not_repo());
@@ -348,6 +350,7 @@ pub fn git_status(root: &Path) -> Res {
     )
     .ok_or_else(|| err(ErrorKind::Internal, "git status failed"))?;
     let (mut changed, mut new, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
+    let mut untracked = Vec::new();
     let mut parts = out.split(|b| *b == 0).filter(|s| !s.is_empty());
     while let Some(entry) = parts.next() {
         let s = String::from_utf8_lossy(entry).into_owned();
@@ -360,7 +363,10 @@ pub fn git_status(root: &Path) -> Res {
             // The old name follows as its own entry.
             parts.next();
         }
-        if x == '?' || (x == 'A' && y != 'D') {
+        if x == '?' {
+            untracked.push(file.clone());
+            new.push(file);
+        } else if x == 'A' && y != 'D' {
             new.push(file);
         } else if x == 'D' || y == 'D' {
             deleted.push(file);
@@ -371,7 +377,60 @@ pub fn git_status(root: &Path) -> Res {
     let branch = git(root, &["rev-parse", "--abbrev-ref", "HEAD"], None)
         .map(|o| String::from_utf8_lossy(&o).trim().to_string())
         .unwrap_or_default();
-    Ok(json!({ "branch": branch, "changed": changed, "new": new, "deleted": deleted }))
+    let mut counts = serde_json::Map::new();
+    let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"], None).is_some();
+    let mut args = vec!["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff"];
+    if has_head {
+        args.push("HEAD");
+    }
+    for entry in git(root, &args, None)
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+    {
+        let line = String::from_utf8_lossy(entry);
+        let mut f = line.splitn(3, '\t');
+        let (a, d, name) = (f.next(), f.next(), f.next());
+        if let (Some(a), Some(d), Some(name)) = (a, d, name) {
+            if let (Ok(a), Ok(d)) = (a.parse::<u64>(), d.parse::<u64>()) {
+                counts.insert(name.to_string(), json!([a, d]));
+            }
+        }
+    }
+    for f in &untracked {
+        if let Some(text) = new_text(root, f) {
+            counts.insert(f.clone(), json!([text.lines().count(), 0]));
+        }
+    }
+    Ok(
+        json!({ "branch": branch, "changed": changed, "new": new, "deleted": deleted, "counts": counts }),
+    )
+}
+
+/// The text of an untracked file inside the project, when it is a plain text file small enough
+/// to show.
+fn new_text(root: &Path, f: &str) -> Option<String> {
+    let full = confine(root, f).ok()?;
+    let meta = full.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_TEXT {
+        return None;
+    }
+    String::from_utf8(std::fs::read(&full).ok()?).ok()
+}
+
+/// An untracked file as a diff that adds every line.
+fn new_file_diff(f: &str, text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut d = format!(
+        "diff --git a/{f} b/{f}\nnew file\n--- /dev/null\n+++ b/{f}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for l in lines {
+        d.push('+');
+        d.push_str(l);
+        d.push('\n');
+    }
+    d
 }
 
 /// A diff text cut to its limit at a whole line.
@@ -391,9 +450,10 @@ fn cut_diff(bytes: Vec<u8>) -> (String, bool) {
     (text, true)
 }
 
-/// `git.diff`: the unified diff of the working tree against the last commit, of one file or of
-/// everything. A new file reads as all added lines.
-pub fn git_diff(root: &Path, file: Option<&str>) -> Res {
+/// `git.diff`: the unified diff of the working tree against the last commit (HEAD), of one
+/// file or of everything, untracked files included (a new file reads as all added lines).
+/// `full`: the whole file as context, so a viewer can fold the unchanged lines and open them.
+pub fn git_diff(root: &Path, file: Option<&str>, full: bool) -> Res {
     if !is_repo(root) {
         return Err(not_repo());
     }
@@ -416,32 +476,18 @@ pub fn git_diff(root: &Path, file: Option<&str>) -> Res {
         let tracked = git(root, &["ls-files", "--error-unmatch", "--", f], None).is_some();
         if !tracked {
             // Untracked: show it as new, if it is a plain text file inside the project.
-            let full = confine(root, f)?;
-            let meta = full
-                .symlink_metadata()
-                .map_err(|e| err(ErrorKind::Internal, e.to_string()))?;
-            if !meta.is_file() || meta.len() > MAX_TEXT {
-                return Ok(json!({ "diff": "", "cut": false }));
-            }
-            let bytes = std::fs::read(&full).unwrap_or_default();
-            let Ok(text) = String::from_utf8(bytes) else {
-                return Ok(json!({ "diff": "", "cut": false }));
-            };
-            let lines: Vec<&str> = text.lines().collect();
-            let mut d = format!(
-                "diff --git a/{f} b/{f}\nnew file\n--- /dev/null\n+++ b/{f}\n@@ -0,0 +1,{} @@\n",
-                lines.len()
-            );
-            for l in lines {
-                d.push('+');
-                d.push_str(l);
-                d.push('\n');
-            }
+            confine(root, f)?;
+            let d = new_text(root, f)
+                .map(|t| new_file_diff(f, &t))
+                .unwrap_or_default();
             return Ok(json!({ "diff": d, "cut": false }));
         }
     }
     let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"], None).is_some();
     let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
+    if full {
+        args.push("--unified=1000000");
+    }
     if has_head {
         args.push("HEAD");
     }
@@ -449,7 +495,22 @@ pub fn git_diff(root: &Path, file: Option<&str>) -> Res {
         args.push("--");
         args.push(f);
     }
-    let out = git(root, &args, None).unwrap_or_default();
+    let mut out = git(root, &args, None).unwrap_or_default();
+    if file.is_none() {
+        // The untracked files too, each as a new file.
+        let list = git(
+            root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            None,
+        )
+        .unwrap_or_default();
+        for f in list.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let f = String::from_utf8_lossy(f).into_owned();
+            if let Some(t) = new_text(root, &f) {
+                out.extend_from_slice(new_file_diff(&f, &t).as_bytes());
+            }
+        }
+    }
     let (diff, cut) = cut_diff(out);
     Ok(json!({ "diff": diff, "cut": cut }))
 }
@@ -581,8 +642,8 @@ mod tests {
         }
         assert!(read(r, "../x").is_err());
         assert!(list(r, "..", false).is_err());
-        assert!(git_diff(r, Some("../x")).is_err());
-        assert!(git_diff(r, Some("--output=x")).is_err());
+        assert!(git_diff(r, Some("../x"), false).is_err());
+        assert!(git_diff(r, Some("--output=x"), false).is_err());
         assert!(git_show(r, "--output=x").is_err());
     }
 
@@ -684,21 +745,34 @@ mod tests {
         assert_eq!(s["changed"], json!(["src/main.rs"]));
         assert_eq!(s["new"], json!(["fresh.txt"]));
         assert_eq!(s["deleted"], json!(["gone.txt"]));
-        let diff = git_diff(r, Some("src/main.rs")).unwrap()["diff"]
+        assert_eq!(s["counts"]["fresh.txt"], json!([2, 0]), "{s}");
+        assert_eq!(s["counts"]["src/main.rs"][0], json!(1), "{s}");
+        let diff = git_diff(r, Some("src/main.rs"), false).unwrap()["diff"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(diff.contains("+fn main() { println!"), "{diff}");
-        let fresh = git_diff(r, Some("fresh.txt")).unwrap()["diff"]
+        let fresh = git_diff(r, Some("fresh.txt"), false).unwrap()["diff"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(fresh.contains("+two"), "{fresh}");
-        let all = git_diff(r, None).unwrap()["diff"]
+        let all = git_diff(r, None, false).unwrap()["diff"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(all.contains("-bye"));
+        // Untracked files are part of everything that changed since the last commit.
+        assert!(
+            all.contains("+++ b/fresh.txt") && all.contains("+two"),
+            "{all}"
+        );
+        // The whole file as context, for a viewer that folds unchanged lines.
+        let full = git_diff(r, Some("src/main.rs"), true).unwrap()["diff"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(full.contains("@@"), "{full}");
     }
 
     #[test]

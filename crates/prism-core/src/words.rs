@@ -15,6 +15,8 @@ pub fn kind(k: crate::modes::Kind) -> &'static str {
 pub fn effort(level: &str) -> String {
     match level {
         "" => "Default".into(),
+        "off" => "Off".into(),
+        "minimal" => "Minimal".into(),
         "low" => "Low".into(),
         "medium" => "Medium".into(),
         "high" => "High".into(),

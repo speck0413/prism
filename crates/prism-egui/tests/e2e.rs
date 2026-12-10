@@ -2537,15 +2537,22 @@ fn effort_options_follow_the_backend_of_the_chosen_model() {
     wait_until(&mut h, "saved", |_| {
         toml_of(&env).contains("effort = \"low\"")
     });
-    // A model of your own (pi): no effort drop-down, one plain line instead.
+    // A model of your own (pi), named with the model id it runs: pi's thinking levels.
     click(&mut h, "Chat model");
-    click(&mut h, "qwen4");
-    wait_until(&mut h, "own model", |h| {
-        !has(h, "Chat effort")
-            && h.query_all_by_label_contains("sets its own thinking")
-                .next()
-                .is_some()
-    });
+    click(&mut h, "qwen4 · qwen4-35b");
+    wait_until(&mut h, "own model", |h| has(h, "Chat effort"));
+    click(&mut h, "Chat effort");
+    for l in [
+        "Off",
+        "Minimal",
+        "Low",
+        "Medium",
+        "High",
+        "Extra high",
+        "Maximum",
+    ] {
+        assert!(has(&h, l), "{l}");
+    }
     shot(&mut h, "91-models-effort-own-model");
 }
 

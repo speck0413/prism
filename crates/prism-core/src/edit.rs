@@ -234,7 +234,7 @@ mod tests {
         std::fs::create_dir_all(&prefs).unwrap();
         std::fs::write(
             prefs.join("prism.toml"),
-            "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
+            "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"qwen4-35b-a3b\"\n[models.qwen3]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:1/v1\"\nthinking = \"high\"\nthinking_format = \"qwen-chat-template\"\n[models.work]\nbackend = \"claude\"\nbase_url = \"http://127.0.0.1:2\"\n",
         )
         .unwrap();
         crate::userprefs::TEST_PREFS.with(|t| *t.borrow_mut() = Some(prefs));
@@ -367,9 +367,15 @@ mod tests {
             ["low", "medium", "high", "xhigh", "max"]
         );
         assert_eq!(effort_levels(&cfg, "opus").len(), 5);
-        assert!(
-            effort_levels(&cfg, "qwen4").is_empty(),
-            "pi has its own thinking setting"
+        assert_eq!(
+            effort_levels(&cfg, "qwen4"),
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "a model pi runs offers pi's thinking levels"
+        );
+        assert_eq!(
+            effort_levels(&cfg, "qwen3"),
+            ["off", "high"],
+            "a server that only switches thinking on or off"
         );
         assert!(
             effort_levels(&cfg, "work").is_empty(),

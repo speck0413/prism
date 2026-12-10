@@ -34,7 +34,14 @@ fn models_to_pick(d: &Settings, now: &str) -> Vec<Choice> {
     if let Some(t) = d.config["models"].as_object() {
         for (name, e) in t {
             if e.is_object() {
-                v.push((name.clone(), name.clone()));
+                // The real model id beside its name, so you see exactly what runs.
+                let id = e["model"].as_str().unwrap_or("");
+                let words = if id.is_empty() || id == name {
+                    name.clone()
+                } else {
+                    format!("{name} · {id}")
+                };
+                v.push((name.clone(), words));
             }
         }
     }

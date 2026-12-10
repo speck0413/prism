@@ -69,6 +69,18 @@ impl PiCli {
         out
     }
 
+    /// The thinking level of a call: the level the chat or the run chose when pi takes it (the
+    /// effort a picker offers for a pi model is pi's thinking level), else the entry's own
+    /// `thinking`. Only ever passed as `--thinking`.
+    fn thinking(&self, spec: &crate::backend::CallSpec) -> String {
+        let chosen = spec.effort.trim();
+        if crate::settings::PI_THINKING.contains(&chosen) {
+            chosen.to_string()
+        } else {
+            self.entry.thinking.clone()
+        }
+    }
+
     /// The arguments of `pi` (the prompt is sent on stdin).
     fn args(&self, spec: &crate::backend::CallSpec) -> Vec<String> {
         let s = |v: &str| v.to_string();
@@ -92,8 +104,9 @@ impl PiCli {
             s("--model"),
             spec.model.clone(),
         ];
-        if !self.entry.thinking.is_empty() {
-            a.extend([s("--thinking"), self.entry.thinking.clone()]);
+        let thinking = self.thinking(spec);
+        if !thinking.is_empty() {
+            a.extend([s("--thinking"), thinking]);
         }
         a.extend([s("--system-prompt"), spec.system_prompt.clone()]);
         let tools = Self::tools(&spec.tools);
@@ -116,7 +129,7 @@ impl PiCli {
         let mut model = json!({
             "id": spec.model,
             "name": spec.model,
-            "reasoning": !matches!(e.thinking.as_str(), "" | "off"),
+            "reasoning": !matches!(self.thinking(spec).as_str(), "" | "off"),
             "input": ["text"],
         });
         if e.context_window > 0 {
@@ -531,18 +544,30 @@ mod tests {
             compaction_over: None,
             guard: Default::default(),
             hide: vec![],
-            // A run's size or the chat's effort is Claude Code's: pi ignores it, cleanly.
-            effort: "max".into(),
+            // No level chosen: the entry's own thinking.
+            effort: String::new(),
         };
         let a = pi.args(&spec);
-        let at = |f: &str| {
+        let at = |a: &[String], f: &str| {
             a.iter()
                 .position(|x| x == f)
                 .unwrap_or_else(|| panic!("{f}"))
         };
-        assert_eq!(a[at("--model") + 1], "qwen4-35b");
-        assert_eq!(a[at("--thinking") + 1], "high");
-        assert!(!a.iter().any(|x| x == "--effort" || x == "max"), "{a:?}");
+        assert_eq!(a[at(&a, "--model") + 1], "qwen4-35b");
+        assert_eq!(a[at(&a, "--thinking") + 1], "high");
+        // A level chosen in the chat's picker is pi's thinking level, only ever as --thinking.
+        let mut chosen = spec.clone();
+        chosen.effort = "minimal".into();
+        let a = pi.args(&chosen);
+        assert_eq!(a[at(&a, "--thinking") + 1], "minimal");
+        chosen.effort = "off".into();
+        let a = pi.args(&chosen);
+        assert_eq!(a[at(&a, "--thinking") + 1], "off");
+        // A word pi does not take leaves the entry's own level.
+        chosen.effort = "loud".into();
+        let a = pi.args(&chosen);
+        assert_eq!(a[at(&a, "--thinking") + 1], "high");
+        assert!(!a.iter().any(|x| x == "--effort"), "{a:?}");
     }
 
     fn run(lines: &[&str]) -> Vec<Event> {

@@ -5140,3 +5140,75 @@ fn projects_remove_takes_projects_off_the_list_only() {
     assert!(here.is_dir(), "the folder stays");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- a model of your own runs on its own backend ----
+
+/// A model of your own that pi runs, in the user settings file (`<state>/prefs/prism.toml`).
+fn pi_model(env: &Env) {
+    let prefs = env.path("state/prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
+        "[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"qwen4-35b-a3b\"\n",
+    )
+    .unwrap();
+    set_sandbox(env, false);
+}
+
+fn pi_argv(env: &Env, n: usize) -> Vec<String> {
+    let text = env.read(&format!("t/pi-argv.{n}"));
+    assert!(!text.is_empty(), "pi call {n} did not happen");
+    text.split('\0').map(str::to_string).collect()
+}
+
+#[test]
+fn ask_with_a_pi_model_runs_pi_not_the_claude_cli() {
+    let env = Env::new();
+    env.init_plain();
+    pi_model(&env);
+    env.ok(&["ask", "--model", "qwen4", "hi"]);
+    let argv = pi_argv(&env, 1);
+    assert_eq!(flag_of(&argv, "--model"), "qwen4-35b-a3b", "{argv:?}");
+    assert!(
+        !env.path("argv").exists(),
+        "the claude CLI was started: {}",
+        env.read("argv")
+    );
+}
+
+#[test]
+fn line_chat_with_a_pi_model_runs_pi_and_a_switch_from_claude_starts_fresh() {
+    let env = Env::live();
+    pi_model(&env);
+    let pi = env.path("fake-pi").display().to_string();
+    // Picked at the start: pi runs it, the claude CLI never starts.
+    let mut chat = env.chat_with(&["--model", "qwen4"], &[("PRISM_PI_BIN", &pi)]);
+    chat.send("one");
+    chat.wait_for("SIGNAL: done ok");
+    chat.finish();
+    assert_eq!(flag_of(&pi_argv(&env, 1), "--model"), "qwen4-35b-a3b");
+    assert_eq!(starts(&env), "", "the claude CLI was started");
+
+    // A chat on Claude whose model becomes qwen4: a new conversation on pi, said in plain words.
+    let mut chat = env.chat_with(&[], &[("PRISM_PI_BIN", &pi)]);
+    chat.send("two");
+    chat.wait_for("echo two");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    set_toml(
+        &env,
+        &text.replacen("model = \"sonnet\"", "model = \"qwen4\"", 1),
+    );
+    chat.send("/reload config");
+    chat.wait_for("starts a new conversation");
+    chat.send("three");
+    chat.wait_for("SIGNAL: done ok");
+    chat.finish();
+    assert_eq!(starts(&env), "1", "only the first session ran on claude");
+    let argv = pi_argv(&env, 2);
+    assert_eq!(flag_of(&argv, "--model"), "qwen4-35b-a3b");
+    assert!(
+        !argv.iter().any(|a| a == "live-1"),
+        "pi was asked to resume Claude's session: {argv:?}"
+    );
+}
