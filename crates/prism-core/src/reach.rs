@@ -47,7 +47,7 @@ fn is_local(host: &str) -> bool {
 }
 
 /// Whether something answers a TCP connect at `host:port` (within [`CONNECT`]).
-fn connects(host: &str, port: u16) -> bool {
+pub(crate) fn connects(host: &str, port: u16) -> bool {
     use std::net::ToSocketAddrs;
     let Ok(addrs) = (host, port).to_socket_addrs() else {
         return false;

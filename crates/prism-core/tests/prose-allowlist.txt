@@ -77,3 +77,9 @@ crates/prism/src/commands.rs :: Fallbacks in this project so far
 crates/prism/src/commands.rs :: When a harness is out of tokens or can't be reached
 crates/prism/src/commands.rs :: Type the numbers or names in order
 crates/prism/src/commands.rs :: No fallback list: a harness that is out of tokens
+
+# What a person reads when they add a model server of their own: the test result and the errors.
+crates/prism-core/src/modelserver.rs :: *
+# `prism setup model` talks to the person at a terminal.
+crates/prism/src/commands.rs :: Harnesses that can take a server of your own
+crates/prism/src/commands.rs :: Use it: prism ask --model

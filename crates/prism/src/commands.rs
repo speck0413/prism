@@ -1470,6 +1470,7 @@ fn provider(setup: &Setup) -> Result<&'static str> {
 }
 
 pub fn models_list() -> Result<()> {
+    print_model_servers();
     let ws = workspace()?;
     let setup = Setup::load(&ws)?;
     let provider = provider(&setup)?;
@@ -1805,6 +1806,177 @@ pub fn dashboard(json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What `prism setup model` was given.
+pub struct ModelArgs {
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
+    pub one_at_a_time: bool,
+    pub key_file: Option<String>,
+    pub no_test: bool,
+    pub remove: bool,
+}
+
+/// `prism setup model`: add (or change) a model server of your own in the user settings file, or
+/// remove one (`--remove`). Asks for what is missing; tests the server before saving.
+pub fn setup_model(a: ModelArgs) -> Result<()> {
+    use prism_core::modelserver as ms;
+    use std::io::{BufRead, IsTerminal, Write};
+    let tty = std::io::stdin().is_terminal();
+    let ask = |question: &str, default: Option<&str>| -> Result<String> {
+        if !tty {
+            return match default {
+                Some(d) if !d.is_empty() => Ok(d.to_string()),
+                _ => bail!(
+                    "{question} is needed: give it as an option (see prism setup model --help)"
+                ),
+            };
+        }
+        match default {
+            Some(d) => print!("{question} [{d}]: "),
+            None => print!("{question}: "),
+        }
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        let line = line.trim();
+        Ok(if line.is_empty() {
+            default.unwrap_or_default().to_string()
+        } else {
+            line.to_string()
+        })
+    };
+    let name = match a.name {
+        Some(n) => n,
+        None => ask("Name for the model (letters, digits, - and _)", None)?,
+    };
+    if a.remove {
+        println!("{}", ms::remove(&name)?);
+        return Ok(());
+    }
+    let existing = ms::list().into_iter().find(|r| r.name == name);
+    if existing.is_some() {
+        println!("{name} is already a model server; its settings are changed.");
+    }
+    let harnesses = ms::harnesses();
+    let harness = match a.harness {
+        Some(h) => h,
+        None => {
+            println!("Harnesses that can take a server of your own (Antigravity can't: it only talks to Google's models):");
+            for h in &harnesses {
+                println!("  {:<7} {} needs {}", h.key, h.label, h.api);
+            }
+            ask(
+                "Harness",
+                Some(existing.as_ref().map_or("claude", |e| e.harness.as_str())),
+            )?
+        }
+    };
+    let address = match a.address {
+        Some(x) => x,
+        None => ask(
+            "Server address",
+            existing.as_ref().map(|e| e.address.as_str()),
+        )?,
+    };
+    // The key: a file, $PRISM_MODEL_KEY, or typed (only when asking is possible and wanted).
+    let key = match (&a.key_file, std::env::var("PRISM_MODEL_KEY")) {
+        (Some(f), _) => std::fs::read_to_string(f)
+            .with_context(|| format!("reading {f}"))?
+            .trim()
+            .to_string(),
+        (None, Ok(k)) => k.trim().to_string(),
+        _ if tty && a.model.is_none() => ask(
+            "API key (Enter for none; it is saved in a private file and never shown again)",
+            Some(""),
+        )?,
+        _ => String::new(),
+    };
+    let key_opt = (!key.is_empty()).then_some(key.as_str());
+    let mut model = a.model.unwrap_or_default();
+    let mut window = a.context_window.unwrap_or(0);
+    let need_probe = !a.no_test || model.is_empty() || window == 0;
+    if need_probe {
+        let p = ms::probe(&harness, &address, &model, key_opt);
+        for l in &p.lines {
+            println!("{l}");
+        }
+        if model.is_empty() {
+            let default = (p.models.len() == 1).then(|| p.models[0].clone());
+            model = ask("Model id", default.as_deref())?;
+        }
+        if window == 0 {
+            window = match p.context_window {
+                Some(w) => w,
+                None => ask("Context window in tokens", Some("131072"))?
+                    .parse()
+                    .context("the context window is a number of tokens")?,
+            };
+        }
+        if !a.no_test {
+            let p = if p.messages.is_none() && harness == "claude" {
+                let again = ms::probe(&harness, &address, &model, key_opt);
+                for l in again.lines.iter().filter(|l| !p.lines.contains(l)) {
+                    println!("{l}");
+                }
+                again
+            } else {
+                p
+            };
+            if !p.ok {
+                bail!("the server did not pass the test (nothing saved). Fix it, or use --no-test to save anyway.");
+            }
+        }
+    }
+    let msg = ms::save(
+        &ms::Spec {
+            name: name.clone(),
+            harness,
+            address,
+            model,
+            context_window: window,
+            one_at_a_time: a.one_at_a_time || existing.as_ref().is_some_and(|e| e.one_at_a_time),
+            key,
+            clear_key: false,
+        },
+        existing.is_some(),
+    )?;
+    println!("{msg}");
+    println!("Use it: prism ask --model {name} \"hello\"; it is in the picker and can join the fallback order (prism setup fallback).");
+    Ok(())
+}
+
+/// The model servers of your own, as `prism models` shows them.
+fn print_model_servers() {
+    let rows = prism_core::modelserver::list();
+    if rows.is_empty() {
+        return;
+    }
+    println!("model servers (your own, from your settings file):");
+    for r in rows {
+        println!(
+            "{}\t{}\tvia {}\tcontext {}\t{}{}{}",
+            r.name,
+            r.model,
+            r.harness,
+            if r.context_window > 0 {
+                r.context_window.to_string()
+            } else {
+                "not set".into()
+            },
+            r.address,
+            if r.one_at_a_time {
+                "\tone call at a time"
+            } else {
+                ""
+            },
+            if r.has_key { "\tkey saved" } else { "" },
+        );
+    }
 }
 
 /// `prism setup fallback`: show, set or clear `[fallback] order` in the user's settings file;

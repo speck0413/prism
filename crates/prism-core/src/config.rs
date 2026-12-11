@@ -740,9 +740,22 @@ pub struct ModelEntry {
     /// (a local server with a single slot), else no limit. With one, calls from every chat and
     /// front end take turns, and a waiting chat says the model is busy.
     pub slots: u32,
+    /// A file holding the server's API key (one line, kept beside the user settings with only the
+    /// owner allowed to read it). Only the user file may set it; the key is never in `prism.toml`.
+    pub api_key_file: String,
 }
 
 impl ModelEntry {
+    /// The API key in `api_key_file`, if the entry has one and it can be read.
+    pub fn api_key(&self) -> Option<String> {
+        if self.api_key_file.is_empty() {
+            return None;
+        }
+        let key = std::fs::read_to_string(&self.api_key_file).ok()?;
+        let key = key.trim();
+        (!key.is_empty()).then(|| key.to_string())
+    }
+
     pub fn is_pi(&self) -> bool {
         self.backend == "pi"
     }

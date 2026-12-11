@@ -2547,7 +2547,7 @@ const CHECK_LEVEL = {
 
 async function openSettings() {
   renderSettings();
-  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback()]);
+  if (rpc.up) await Promise.all([loadSettings(), loadRemote(), loadNotif(), loadFallback(), loadModelServers()]);
 }
 async function loadSettings() {
   if (!app.project) return;
@@ -2748,9 +2748,123 @@ function modelsSection() {
     h('p', { class: 'ui-secondary' }, 'Shown: the models the picker offers. Auto may still propose a hidden model, always with a card that says what it costs, up to the daily amount below. Your own settings, for every project.'),
     settings.errors.models ? errorBox(settings.errors.models.text, settings.errors.models.details) : null,
     h('div', { class: 'app-items', 'data-models': 'visibility' }, rows),
+    ...modelServerBlock(),
     listField('auto', 'Auto may use, cheapest first', c.auto || [], 'empty: the sizes above'),
     listField('pick', 'The picker offers only', c.pick || [], 'empty: every model shown above'),
     cap]);
+}
+
+// Settings > Models > Model servers: an open-weights model reached through Claude Code (a server
+// that speaks /v1/messages) or pi (an OpenAI-style /v1 server). Saved in your own settings file;
+// an API key is set-only and never shown back.
+const ms = { data: null, failed: false, form: null, busy: '', result: null, error: null };
+const msBlank = () => ({ edit: false, name: '', harness: 'claude', address: '', model: '', context: '', one: true, key: '', hasKey: false, clearKey: false, models: [], ctxFromServer: false });
+async function loadModelServers() {
+  try { ms.data = await rpc.call('modelserver.get', {}); ms.failed = false; } catch (e) { if (e.link) return; ms.failed = true; }
+  if (app.tab === 'settings') renderSettings();
+}
+function msBody(f, extra) {
+  return { harness: f.harness, address: f.address, model: f.model, name: f.edit ? f.name : undefined, key: f.key, clear_key: f.clearKey, ...extra };
+}
+// The result of a test, one plain line each; what it learned fills the form (the models it lists,
+// its context size when the person has not typed one).
+function msTook(f, p) {
+  ms.result = p;
+  f.models = p.models || [];
+  if (f.models.length && (!f.model || !f.models.includes(f.model)) && !f.model) f.model = f.models[0];
+  if (p.context_window && (!f.context || f.ctxFromServer)) { f.context = String(p.context_window); f.ctxFromServer = true; }
+}
+async function msTest() {
+  const f = ms.form;
+  if (!f.address.trim()) { ms.error = 'Type the server address first.'; renderSettings(); return; }
+  ms.busy = 'test'; ms.error = null; renderSettings();
+  try { msTook(f, await rpc.call('modelserver.test', msBody(f))); } catch (e) { if (e.link) toast('Reconnecting. Try again in a moment.'); else ms.error = "The test couldn't run."; }
+  ms.busy = ''; renderSettings();
+}
+async function msSave(force) {
+  const f = ms.form;
+  const need = !f.name.trim() ? 'Give the model a name.' : !f.address.trim() ? 'Type the server address.' : !f.model.trim() ? 'Pick or type the model id.'
+    : !(Number(f.context) > 0) ? "Type the model's context window in tokens (for example 131072)." : '';
+  if (need) { ms.error = need; renderSettings(); return; }
+  ms.busy = 'save'; ms.error = null; renderSettings();
+  try {
+    const r = await rpc.call('modelserver.save', msBody(f, { name: f.name.trim(), context_window: Number(f.context), one_at_a_time: f.one, replace: f.edit, force: !!force }));
+    if (r.saved) {
+      toast(r.message || 'Saved');
+      ms.form = null; ms.result = null;
+      models.path = null; models.byPath.clear();
+      await Promise.all([loadSettings(), loadModelServers(), loadFallback()]);
+    } else { msTook(f, r.probe); ms.result.refused = true; }
+  } catch (e) { if (e.link) toast('Reconnecting. Try again in a moment.'); else ms.error = e.message || "That server couldn't be saved."; }
+  ms.busy = ''; renderSettings();
+}
+async function msRemove(row) {
+  if (!(await confirmIt(`Remove ${row.name}?`, `${row.name} is removed from your settings, the picker and the fallback list${row.has_key ? ', and its saved key is deleted' : ''}. The server itself is not touched.`, 'Remove'))) return;
+  try {
+    toast((await rpc.call('modelserver.remove', { name: row.name })).message || 'Removed');
+    models.path = null; models.byPath.clear();
+    await Promise.all([loadSettings(), loadModelServers(), loadFallback()]);
+  } catch (e) { if (!e.link) { ms.error = e.message; renderSettings(); } }
+}
+function modelServerBlock() {
+  if (ms.failed) return [errorBox("The model servers couldn't be read.")];
+  if (!ms.data) return [h('div', { class: 'ui-skeleton' })];
+  const d = ms.data;
+  const hv = (k) => d.harnesses.find((x) => x.key === k) || d.harnesses[0];
+  const rows = d.servers.map((r) => h('div', { class: 'app-item', 'data-ms-row': r.name },
+    h('div', { class: 'app-item-main' }, h('span', { class: 'app-item-name' }, r.name),
+      h('span', { class: 'app-item-detail' }, `${r.model} · ${hv(r.harness).label} · ${r.context_window ? `${r.context_window} tokens` : 'context not set'}${r.one_at_a_time ? ' · one call at a time' : ''}${r.has_key ? ' · key saved' : ''}`),
+      h('span', { class: 'app-item-detail' }, r.address)),
+    h('button', { class: 'ui-btn', type: 'button', 'data-ms-edit': r.name, 'aria-label': `Edit ${r.name}`, onclick: () => {
+      ms.result = null; ms.error = null;
+      ms.form = { ...msBlank(), edit: true, name: r.name, harness: r.harness, address: r.address, model: r.model, context: r.context_window ? String(r.context_window) : '', one: r.one_at_a_time, hasKey: r.has_key };
+      renderSettings();
+    } }, 'Edit'),
+    h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'data-ms-remove': r.name, 'aria-label': `Remove ${r.name}`, onclick: () => msRemove(r) }, 'Remove')));
+  const out = [h('div', { class: 'app-sub' }, 'Model servers'),
+    h('p', { class: 'ui-secondary' }, 'Run an open-weights model: give Prism a server and the harness that talks to it. Claude Code needs an Anthropic-style /v1/messages server; pi takes an OpenAI-style /v1 server. Antigravity (agy) is not offered: it only talks to Google’s models. Your own settings, for every project.'),
+    rows.length ? h('div', { class: 'app-items', 'data-ms': 'list' }, rows) : h('span', { class: 'ui-secondary' }, 'No model servers yet.')];
+  const f = ms.form;
+  if (!f) {
+    out.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', 'data-ms-add': '1', onclick: () => { ms.form = msBlank(); ms.result = null; ms.error = null; renderSettings(); } }, 'Add a model server')));
+    return out;
+  }
+  const field = (id, label, input, help) => h('div', { class: 'ui-field' }, h('label', { for: `f-ms-${id}` }, label), input, help ? h('span', { class: 'ui-secondary' }, help) : null);
+  const text = (id, key, o) => h('input', { class: 'ui-input', id: `f-ms-${id}`, 'data-ms': id, type: 'text', value: f[key], autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', ...o,
+    oninput: (e) => { f[key] = e.target.value; if (key === 'context') f.ctxFromServer = false; } });
+  const hsel = h('select', { class: 'ui-select', id: 'f-ms-harness', 'data-ms': 'harness', onchange: (e) => { f.harness = e.target.value; ms.result = null; f.models = []; renderSettings(); } },
+    d.harnesses.map((x) => h('option', { value: x.key, selected: x.key === f.harness }, `${x.label}${x.installed ? '' : ' (not installed)'}`)));
+  const modelInput = f.models.length
+    ? h('select', { class: 'ui-select', id: 'f-ms-model', 'data-ms': 'model', onchange: (e) => { f.model = e.target.value; } },
+      [...new Set([...(f.model && !f.models.includes(f.model) ? [f.model] : []), ...f.models])].map((m) => h('option', { value: m, selected: m === f.model }, m)))
+    : text('model', 'model', { placeholder: 'the model id the server knows' });
+  const keyInput = h('input', { class: 'ui-input', id: 'f-ms-key', 'data-ms': 'key', type: 'password', autocomplete: 'new-password', value: f.key,
+    placeholder: f.hasKey && !f.clearKey ? 'A key is saved. Type a new one to replace it.' : 'Only if the server asks for one', oninput: (e) => { f.key = e.target.value; } });
+  const res = ms.result;
+  const form = h('form', { class: 'ui-form', 'data-ms': 'form', onsubmit: (e) => { e.preventDefault(); msSave(false); } },
+    field('name', 'Name', text('name', 'name', f.edit ? { disabled: true } : { placeholder: 'qwen-open' }), f.edit ? '' : 'Letters, numbers, - and _. Shown in the picker.'),
+    field('harness', 'Harness', hsel, `${hv(f.harness).label} needs ${hv(f.harness).api}.`),
+    field('address', 'Server address', text('address', 'address', { placeholder: hv(f.harness).example, inputmode: 'url' })),
+    h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', 'data-ms-test': '1', disabled: !!ms.busy, onclick: msTest }, ms.busy === 'test' ? 'Testing…' : 'Test the server')),
+    field('model', 'Model', modelInput, f.models.length ? 'The models the server lists.' : 'Test the server to see the models it lists, or type the id.'),
+    field('context', 'Context window (tokens)', text('context', 'context', { inputmode: 'numeric', placeholder: 'for example 131072' }), f.ctxFromServer ? 'Taken from the server. Change it if it is wrong.' : 'The server did not say, or you have not tested yet: type it.'),
+    h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'one', checked: f.one, 'aria-label': 'One call at a time', onchange: (e) => { f.one = e.target.checked; } }),
+      h('span', { class: 'app-switch-main' }, h('span', { class: 'app-item-name' }, 'One call at a time'), h('span', { class: 'app-item-detail' }, 'For a server with a single slot: chats and runs take turns instead of failing.'))),
+    field('key', 'API key (optional)', keyInput, 'Kept in a private file beside your settings. It is never shown again.'),
+    f.hasKey ? h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'clearkey', checked: f.clearKey, 'aria-label': 'Remove the saved key', onchange: (e) => { f.clearKey = e.target.checked; renderSettings(); } }),
+      h('span', { class: 'app-switch-main' }, h('span', { class: 'app-item-name' }, 'Remove the saved key'))) : null,
+    ms.error ? errorBox(ms.error) : null,
+    res ? h('div', { class: `app-note${res.ok ? '' : ' error'}`, 'data-ms': 'result', role: 'status' }, res.lines.map((l) => h('div', {}, l))) : null,
+    h('div', { class: 'app-actions' },
+      h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', 'data-ms-save': '1', disabled: !!ms.busy }, ms.busy === 'save' ? 'Testing and saving…' : f.edit ? 'Save changes' : 'Save'),
+      res && res.refused ? h('button', { class: 'ui-btn', type: 'button', 'data-ms-force': '1', disabled: !!ms.busy, onclick: () => msSave(true) }, 'Save anyway') : null,
+      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { ms.form = null; ms.result = null; ms.error = null; renderSettings(); } }, 'Cancel')));
+  out.push(h('h3', { class: 'app-sub' }, f.edit ? `Edit ${f.name}` : 'Add a model server'), form);
+  return out;
+}
+function modelServersOnly() {
+  const n = ms.data ? ms.data.servers.length : 0;
+  return section('models', 'Models', n ? `${n} model server${n === 1 ? '' : 's'}` : '', settings.open.models ?? false, modelServerBlock());
 }
 
 // Settings > Harness updates: whether Claude Code, pi or Antigravity is out of date, from their
@@ -2862,7 +2976,7 @@ function listSection(key) {
 function userLevelNote() {
   const cfg = (settings.data && settings.data.config) || {};
   const names = [];
-  for (const [table, key] of [['models', 'base_url'], ['models', 'profile'], ['backends', 'command'], ['backends', 'cli']]) {
+  for (const [table, key] of [['models', 'base_url'], ['models', 'api_key_file'], ['models', 'profile'], ['backends', 'command'], ['backends', 'cli']]) {
     for (const [name, entry] of Object.entries(cfg[table] || {})) if (entry && entry[key]) names.push(`${table}.${name}.${key}`);
   }
   return h('div', { class: 'app-setting' },
@@ -3295,7 +3409,7 @@ function renderSettings() {
   const view = $('#view-settings');
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
-    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), harnessSection(), updatesSection(),
+    view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(),
       h('p', { class: 'ui-secondary' }, 'Pick a project on Home to see its settings.'),
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => show('home') }, 'Go to Home')));
     return;
@@ -4711,7 +4825,7 @@ rpc.onUp(async () => {
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
-  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); }
+  if (app.tab === 'settings') { loadSettings(); loadRemote(); loadNotif(); loadFallback(); loadModelServers(); }
   if (app.wantOpen) { const w = app.wantOpen; app.wantOpen = null; await openTarget(w); }
   if (app.tab === 'plan') { models.byPath.delete(plan.path); loadPlans(); }
   if (app.tab === 'board' && typeof loadBoard === 'function') loadBoard();

@@ -419,9 +419,9 @@ Two files hold settings, and the project one wins where both say something.
 
 Prism reads the built-in defaults, then the user file, then the project file, key by key, so a
 project can override a single value and leave the rest. The tables `[remote]`, `[notify]` and
-`[fallback]` may only come from the user file. Four keys may only come from the user file,
+`[fallback]` may only come from the user file. Five keys may only come from the user file,
 because the project is shared and your hosts must not travel with it: `models.<name>.base_url`,
-`models.<name>.profile`, `backends.<name>.command` and `backends.<name>.cli`. If the project file
+`models.<name>.api_key_file`, `models.<name>.profile`, `backends.<name>.command` and `backends.<name>.cli`. If the project file
 sets one, Prism ignores that value and says so in `prism doctor` and Check setup; a project can still
 name a model (`model = "qwen4"`) that your user file defines. The list is `PROTECTED` in
 `crates/prism-core/src/userprefs.rs`. `[chat] router` is protected too when it holds a shell
@@ -514,6 +514,43 @@ and get Claude's tool names. Like pi it has no hooks, so it runs in the same age
 own folder `~/.gemini` writable; a call given no write tools (a chat's Ask mode) gets the project
 itself read-only. `agy` is looked up on PATH, then `~/.local/bin/agy`; `$PRISM_AGY_BIN` overrides it.
 Details and the recorded wire format: `docs/BACKENDS.md`.
+
+## Using an open-weights model (`modelserver.rs`)
+
+Point Prism at a server you run and say which harness talks to it. Two harnesses take a custom
+server (Antigravity does not: `agy` has no server setting and only talks to Google's models):
+
+| Harness | `backend` | The server must speak | `base_url` |
+|---|---|---|---|
+| Claude Code | `claude` | Anthropic's `/v1/messages` | the server's root, `https://models.example.ts.net:8000` |
+| pi | `pi` | OpenAI's `/v1/chat/completions` | ends in `/v1`, `https://models.example.ts.net:8000/v1` |
+
+Set it up in Settings > Models > Model servers in the web app (Add, Edit, Remove), or with
+`prism setup model NAME --address URL --harness claude|pi` (it asks for what is missing;
+`prism models` lists your servers). Both write one `[models.NAME]` entry in your user settings file
+and nothing else in it (comments and other tables stay); the entry's name is then in the picker
+with the server's real model id, in Auto's lists and in the fallback order. Before saving, the
+server is tested: it answers (the reach probe), `/v1/models` lists its models and, when it says so,
+their context size (`max_model_len`, `context_length`, `meta.n_ctx_train`), and for Claude Code a
+one-token `/v1/messages` call works. A failed test refuses the save unless you choose Save anyway.
+
+```toml
+[models.qwen-open]
+backend = "claude"          # or "pi"
+base_url = "https://models.example.ts.net:8000"
+model = "qwen-35b"          # the id the server knows
+context_window = 131072     # the chat's context bar and Claude's auto-compact point (70%) use it
+slots = 1                   # the server takes one call at a time: chats and runs take turns
+api_key_file = "~/.config/prism/keys/qwen-open.key"   # only with a key
+```
+
+A call on it costs nothing (no prices, so no Anthropic pricing). **API keys are set-only**: typed in
+the form (or `--key-file`, or `$PRISM_MODEL_KEY`), saved in `<prefs>/keys/NAME.key` (mode 0600 on
+Unix; on Windows it inherits your profile folder's rights), named by `api_key_file` (user file only)
+and never shown back, written into `prism.toml` or logged. Claude Code gets it as its bearer token;
+pi gets it in `$PRISM_MODEL_API_KEY`, named in its provider file, so the key is not in that file
+either. Removing the server deletes the key file and takes the name out of the Auto, picker and
+fallback lists. The desktop app has no form for this yet (the web app and `prism setup model` have).
 
 ## Tiered fallback (`[fallback] order`)
 When the harness a chat or run is on says it cannot serve the call, read only from its structured

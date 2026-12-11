@@ -489,6 +489,38 @@ enum SetupCommand {
         #[arg(long)]
         show: bool,
     },
+    /// Add or change a model server of your own (an open-weights model) in your settings file;
+    /// asks for what is not given. Claude Code takes an Anthropic-style /v1/messages server, pi an
+    /// OpenAI-style /v1 server.
+    Model {
+        /// The name the model is shown as
+        name: Option<String>,
+        /// Server address, e.g. https://models.example.ts.net:8000
+        #[arg(long)]
+        address: Option<String>,
+        /// The harness that talks to it: claude (Claude Code) or pi
+        #[arg(long)]
+        harness: Option<String>,
+        /// The model id the server knows (default: asked, from the server's list)
+        #[arg(long)]
+        model: Option<String>,
+        /// The context window in tokens (default: what the server reports, else asked)
+        #[arg(long)]
+        context_window: Option<u64>,
+        /// The server takes one call at a time
+        #[arg(long)]
+        one_at_a_time: bool,
+        /// A file holding the API key (copied into Prism's private key file; or set
+        /// $PRISM_MODEL_KEY; or type it when asked)
+        #[arg(long)]
+        key_file: Option<String>,
+        /// Save without testing the server first
+        #[arg(long)]
+        no_test: bool,
+        /// Remove this model server instead
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -629,6 +661,27 @@ fn main() -> Result<()> {
         Some(Command::Setup(SetupCommand::Fallback { order, clear, show })) => {
             commands::setup_fallback(order.as_deref(), clear, show)
         }
+        Some(Command::Setup(SetupCommand::Model {
+            name,
+            address,
+            harness,
+            model,
+            context_window,
+            one_at_a_time,
+            key_file,
+            no_test,
+            remove,
+        })) => commands::setup_model(commands::ModelArgs {
+            name,
+            address,
+            harness,
+            model,
+            context_window,
+            one_at_a_time,
+            key_file,
+            no_test,
+            remove,
+        }),
         Some(Command::Sandbox { undo }) => commands::sandbox(undo),
         Some(Command::Clean {
             dry_run,

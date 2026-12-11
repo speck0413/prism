@@ -274,7 +274,13 @@ fn resolve_model(
             input: model.price_in,
             output: model.price_out,
         },
-        env: model.env.clone().into_iter().collect(),
+        // The server's key goes in as the bearer token; an `env` entry of the same name wins.
+        env: model
+            .api_key()
+            .map(|k| ("ANTHROPIC_AUTH_TOKEN".to_string(), k))
+            .into_iter()
+            .chain(model.env.clone())
+            .collect(),
     };
     Ok(Arc::new(
         ClaudeCli::at_endpoint(name, cli, endpoint)?.with_sandbox(&config.sandbox, &model.profile),

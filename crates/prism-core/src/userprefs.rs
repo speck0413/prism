@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 pub const POINTER: &str = "prism-settings.toml";
 
 /// Keys only the user file may set, as (table, key): `<table>.<any name>.<key>`.
-pub const PROTECTED: [(&str, &str); 4] = [
+pub const PROTECTED: [(&str, &str); 5] = [
     ("models", "base_url"),
+    ("models", "api_key_file"),
     ("models", "profile"),
     ("backends", "command"),
     ("backends", "cli"),

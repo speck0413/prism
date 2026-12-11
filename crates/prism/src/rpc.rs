@@ -324,6 +324,10 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "push.forget" => push_forget(c),
         "fallback.get" => fallback_get(c),
         "fallback.set" => fallback_set(c),
+        "modelserver.get" => modelserver_get(c),
+        "modelserver.test" => modelserver_test(c),
+        "modelserver.save" => modelserver_save(c),
+        "modelserver.remove" => modelserver_remove(c),
         "updates.check" => updates_check(c),
         "updates.run" => updates_run(c),
         other => Err(err(
@@ -1430,6 +1434,61 @@ fn fallback_set(c: &Call) -> Res {
         "order": order,
         "message": if order.is_empty() { "No fallback list.".to_string() } else { format!("Fallback order: {}", order.join(" → ")) },
     }))
+}
+
+/// Settings > Models > Model servers: the harnesses a server of your own can be given to (and why
+/// Antigravity is not one), and the servers saved in your own settings file. Never a key.
+fn modelserver_get(_c: &Call) -> Res {
+    use prism_core::modelserver as ms;
+    Ok(json!({ "harnesses": ms::harnesses(), "servers": ms::list(), "agy_note": ms::AGY_NOTE }))
+}
+
+/// The key the person typed, else (for a server already saved) the one on file.
+fn modelserver_key(c: &Call) -> Result<Option<String>, RpcError> {
+    Ok(
+        match c.opt_str("key")?.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => Some(k.to_string()),
+            None if c.flag("clear_key", false) => None,
+            None => c
+                .opt_str("name")?
+                .and_then(prism_core::modelserver::saved_key),
+        },
+    )
+}
+
+/// Test a server: it answers, what it lists, and (Claude Code) a one-token /v1/messages call.
+fn modelserver_test(c: &Call) -> Res {
+    let key = modelserver_key(c)?;
+    let probe = prism_core::modelserver::probe(
+        c.str("harness")?,
+        c.str("address")?,
+        c.opt_str("model")?.unwrap_or_default(),
+        key.as_deref(),
+    );
+    serde_json::to_value(probe).map_err(internal)
+}
+
+/// Save a server in the user's settings file. It is tested first; a server that fails the test is
+/// not saved unless `force` (the person pressed Save anyway).
+fn modelserver_save(c: &Call) -> Res {
+    use prism_core::modelserver as ms;
+    let spec: ms::Spec = serde_json::from_value(c.params.clone())
+        .map_err(|e| err(ErrorKind::BadParams, format!("not a model server: {e}")))?;
+    let replace = c.flag("replace", false);
+    if !c.flag("force", false) {
+        let key = modelserver_key(c)?;
+        let probe = ms::probe(&spec.harness, &spec.address, &spec.model, key.as_deref());
+        if !probe.ok {
+            return Ok(json!({ "saved": false, "probe": probe }));
+        }
+    }
+    let message = ms::save(&spec, replace).map_err(plain)?;
+    Ok(json!({ "saved": true, "message": message }))
+}
+
+fn modelserver_remove(c: &Call) -> Res {
+    let message = prism_core::modelserver::remove(c.str("name")?).map_err(plain)?;
+    Ok(json!({ "message": message }))
 }
 
 fn settings_add(c: &Call) -> Res {

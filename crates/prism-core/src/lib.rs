@@ -49,6 +49,7 @@ pub mod lineedit;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod modelserver;
 pub mod modes;
 pub mod pi;
 pub mod plan;

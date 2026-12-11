@@ -15,6 +15,10 @@ use std::cell::RefCell;
 use std::process::Command;
 use std::time::Instant;
 
+/// The variable that carries an entry's API key to pi, and how pi's provider file names it.
+const KEY_ENV: &str = "PRISM_MODEL_API_KEY";
+const KEY_ENV_REF: &str = "$PRISM_MODEL_API_KEY";
+
 /// Environment variable that overrides the `pi` binary (tests point it at a fake).
 pub const BIN_ENV: &str = "PRISM_PI_BIN";
 
@@ -148,7 +152,8 @@ impl PiCli {
             "name": self.name,
             "baseUrl": e.base_url,
             "api": "openai-completions",
-            "apiKey": "none",
+            // A key is handed over in the call's environment (never written into this file).
+            "apiKey": if e.api_key().is_some() { KEY_ENV_REF } else { "none" },
             "models": [model],
         }}});
         let path = dir.join("models.json");
@@ -253,6 +258,9 @@ impl Backend for PiCli {
         env.push(("TMPDIR".into(), tmp));
         if let Some(dir) = shims {
             env.push(("PATH".into(), crate::shim::path_with(&dir)));
+        }
+        if let Some(key) = self.entry.api_key() {
+            env.push((KEY_ENV.into(), key));
         }
         if !self.entry.base_url.is_empty() {
             env.push((
