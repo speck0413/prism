@@ -83,3 +83,4 @@ crates/prism-core/src/modelserver.rs :: *
 # `prism setup model` talks to the person at a terminal.
 crates/prism/src/commands.rs :: Harnesses that can take a server of your own
 crates/prism/src/commands.rs :: Use it: prism ask --model
+crates/prism/src/commands.rs :: API key (Enter for none

@@ -1808,6 +1808,36 @@ pub fn dashboard(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Read one line from the terminal without showing it (a key is set-only: never echoed).
+fn read_secret(prompt: &str) -> Result<String> {
+    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let mut out = String::new();
+    let result = loop {
+        match read() {
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => match k.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Backspace => {
+                    out.pop();
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err(anyhow::anyhow!("cancelled"));
+                }
+                KeyCode::Char(c) => out.push(c),
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(e.into()),
+        }
+    };
+    let _ = crossterm::terminal::disable_raw_mode();
+    println!();
+    result.map(|()| out.trim().to_string())
+}
+
 /// What `prism setup model` was given.
 pub struct ModelArgs {
     pub name: Option<String>,
@@ -1890,9 +1920,8 @@ pub fn setup_model(a: ModelArgs) -> Result<()> {
             .trim()
             .to_string(),
         (None, Ok(k)) => k.trim().to_string(),
-        _ if tty && a.model.is_none() => ask(
-            "API key (Enter for none; it is saved in a private file and never shown again)",
-            Some(""),
+        _ if tty && a.model.is_none() => read_secret(
+            "API key (Enter for none; it is saved in a private file and never shown again): ",
         )?,
         _ => String::new(),
     };

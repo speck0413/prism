@@ -2776,17 +2776,17 @@ function msTook(f, p) {
 }
 async function msTest() {
   const f = ms.form;
-  if (!f.address.trim()) { ms.error = 'Type the server address first.'; renderSettings(); return; }
-  ms.busy = 'test'; ms.error = null; renderSettings();
+  if (!f.address.trim()) { ms.error = 'Type the server address first.'; renderSettings(true); return; }
+  ms.busy = 'test'; ms.error = null; renderSettings(true);
   try { msTook(f, await rpc.call('modelserver.test', msBody(f))); } catch (e) { if (e.link) toast('Reconnecting. Try again in a moment.'); else ms.error = "The test couldn't run."; }
-  ms.busy = ''; renderSettings();
+  ms.busy = ''; renderSettings(true);
 }
 async function msSave(force) {
   const f = ms.form;
   const need = !f.name.trim() ? 'Give the model a name.' : !f.address.trim() ? 'Type the server address.' : !f.model.trim() ? 'Pick or type the model id.'
     : !(Number(f.context) > 0) ? "Type the model's context window in tokens (for example 131072)." : '';
-  if (need) { ms.error = need; renderSettings(); return; }
-  ms.busy = 'save'; ms.error = null; renderSettings();
+  if (need) { ms.error = need; renderSettings(true); return; }
+  ms.busy = 'save'; ms.error = null; renderSettings(true);
   try {
     const r = await rpc.call('modelserver.save', msBody(f, { name: f.name.trim(), context_window: Number(f.context), one_at_a_time: f.one, replace: f.edit, force: !!force }));
     if (r.saved) {
@@ -2796,7 +2796,7 @@ async function msSave(force) {
       await Promise.all([loadSettings(), loadModelServers(), loadFallback()]);
     } else { msTook(f, r.probe); ms.result.refused = true; }
   } catch (e) { if (e.link) toast('Reconnecting. Try again in a moment.'); else ms.error = e.message || "That server couldn't be saved."; }
-  ms.busy = ''; renderSettings();
+  ms.busy = ''; renderSettings(true);
 }
 async function msRemove(row) {
   if (!(await confirmIt(`Remove ${row.name}?`, `${row.name} is removed from your settings, the picker and the fallback list${row.has_key ? ', and its saved key is deleted' : ''}. The server itself is not touched.`, 'Remove'))) return;
@@ -2804,7 +2804,7 @@ async function msRemove(row) {
     toast((await rpc.call('modelserver.remove', { name: row.name })).message || 'Removed');
     models.path = null; models.byPath.clear();
     await Promise.all([loadSettings(), loadModelServers(), loadFallback()]);
-  } catch (e) { if (!e.link) { ms.error = e.message; renderSettings(); } }
+  } catch (e) { if (!e.link) { ms.error = e.message; renderSettings(true); } }
 }
 function modelServerBlock() {
   if (ms.failed) return [errorBox("The model servers couldn't be read.")];
@@ -2818,7 +2818,7 @@ function modelServerBlock() {
     h('button', { class: 'ui-btn', type: 'button', 'data-ms-edit': r.name, 'aria-label': `Edit ${r.name}`, onclick: () => {
       ms.result = null; ms.error = null;
       ms.form = { ...msBlank(), edit: true, name: r.name, harness: r.harness, address: r.address, model: r.model, context: r.context_window ? String(r.context_window) : '', one: r.one_at_a_time, hasKey: r.has_key };
-      renderSettings();
+      renderSettings(true);
     } }, 'Edit'),
     h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'data-ms-remove': r.name, 'aria-label': `Remove ${r.name}`, onclick: () => msRemove(r) }, 'Remove')));
   const out = [h('div', { class: 'app-sub' }, 'Model servers'),
@@ -2826,20 +2826,20 @@ function modelServerBlock() {
     rows.length ? h('div', { class: 'app-items', 'data-ms': 'list' }, rows) : h('span', { class: 'ui-secondary' }, 'No model servers yet.')];
   const f = ms.form;
   if (!f) {
-    out.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', 'data-ms-add': '1', onclick: () => { ms.form = msBlank(); ms.result = null; ms.error = null; renderSettings(); } }, 'Add a model server')));
+    out.push(h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', 'data-ms-add': '1', onclick: () => { ms.form = msBlank(); ms.result = null; ms.error = null; renderSettings(true); } }, 'Add a model server')));
     return out;
   }
   const field = (id, label, input, help) => h('div', { class: 'ui-field' }, h('label', { for: `f-ms-${id}` }, label), input, help ? h('span', { class: 'ui-secondary' }, help) : null);
   const text = (id, key, o) => h('input', { class: 'ui-input', id: `f-ms-${id}`, 'data-ms': id, type: 'text', value: f[key], autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', ...o,
-    oninput: (e) => { f[key] = e.target.value; if (key === 'context') f.ctxFromServer = false; } });
-  const hsel = h('select', { class: 'ui-select', id: 'f-ms-harness', 'data-ms': 'harness', onchange: (e) => { f.harness = e.target.value; ms.result = null; f.models = []; renderSettings(); } },
+    oninput: (e) => { f.dirty = true; f[key] = e.target.value; if (key === 'context') f.ctxFromServer = false; } });
+  const hsel = h('select', { class: 'ui-select', id: 'f-ms-harness', 'data-ms': 'harness', onchange: (e) => { f.dirty = true; f.harness = e.target.value; ms.result = null; f.models = []; renderSettings(true); } },
     d.harnesses.map((x) => h('option', { value: x.key, selected: x.key === f.harness }, `${x.label}${x.installed ? '' : ' (not installed)'}`)));
   const modelInput = f.models.length
-    ? h('select', { class: 'ui-select', id: 'f-ms-model', 'data-ms': 'model', onchange: (e) => { f.model = e.target.value; } },
+    ? h('select', { class: 'ui-select', id: 'f-ms-model', 'data-ms': 'model', onchange: (e) => { f.dirty = true; f.model = e.target.value; } },
       [...new Set([...(f.model && !f.models.includes(f.model) ? [f.model] : []), ...f.models])].map((m) => h('option', { value: m, selected: m === f.model }, m)))
     : text('model', 'model', { placeholder: 'the model id the server knows' });
   const keyInput = h('input', { class: 'ui-input', id: 'f-ms-key', 'data-ms': 'key', type: 'password', autocomplete: 'new-password', value: f.key,
-    placeholder: f.hasKey && !f.clearKey ? 'A key is saved. Type a new one to replace it.' : 'Only if the server asks for one', oninput: (e) => { f.key = e.target.value; } });
+    placeholder: f.hasKey && !f.clearKey ? 'A key is saved. Type a new one to replace it.' : 'Only if the server asks for one', oninput: (e) => { f.dirty = true; f.key = e.target.value; } });
   const res = ms.result;
   const form = h('form', { class: 'ui-form', 'data-ms': 'form', onsubmit: (e) => { e.preventDefault(); msSave(false); } },
     field('name', 'Name', text('name', 'name', f.edit ? { disabled: true } : { placeholder: 'qwen-open' }), f.edit ? '' : 'Letters, numbers, - and _. Shown in the picker.'),
@@ -2848,17 +2848,17 @@ function modelServerBlock() {
     h('div', { class: 'app-actions' }, h('button', { class: 'ui-btn', type: 'button', 'data-ms-test': '1', disabled: !!ms.busy, onclick: msTest }, ms.busy === 'test' ? 'Testing…' : 'Test the server')),
     field('model', 'Model', modelInput, f.models.length ? 'The models the server lists.' : 'Test the server to see the models it lists, or type the id.'),
     field('context', 'Context window (tokens)', text('context', 'context', { inputmode: 'numeric', placeholder: 'for example 131072' }), f.ctxFromServer ? 'Taken from the server. Change it if it is wrong.' : 'The server did not say, or you have not tested yet: type it.'),
-    h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'one', checked: f.one, 'aria-label': 'One call at a time', onchange: (e) => { f.one = e.target.checked; } }),
+    h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'one', checked: f.one, 'aria-label': 'One call at a time', onchange: (e) => { f.dirty = true; f.one = e.target.checked; } }),
       h('span', { class: 'app-switch-main' }, h('span', { class: 'app-item-name' }, 'One call at a time'), h('span', { class: 'app-item-detail' }, 'For a server with a single slot: chats and runs take turns instead of failing.'))),
     field('key', 'API key (optional)', keyInput, 'Kept in a private file beside your settings. It is never shown again.'),
-    f.hasKey ? h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'clearkey', checked: f.clearKey, 'aria-label': 'Remove the saved key', onchange: (e) => { f.clearKey = e.target.checked; renderSettings(); } }),
+    f.hasKey ? h('label', { class: 'app-switch' }, h('input', { type: 'checkbox', role: 'switch', 'data-ms': 'clearkey', checked: f.clearKey, 'aria-label': 'Remove the saved key', onchange: (e) => { f.clearKey = e.target.checked; renderSettings(true); } }),
       h('span', { class: 'app-switch-main' }, h('span', { class: 'app-item-name' }, 'Remove the saved key'))) : null,
     ms.error ? errorBox(ms.error) : null,
     res ? h('div', { class: `app-note${res.ok ? '' : ' error'}`, 'data-ms': 'result', role: 'status' }, res.lines.map((l) => h('div', {}, l))) : null,
     h('div', { class: 'app-actions' },
       h('button', { class: 'ui-btn ui-btn-primary', type: 'submit', 'data-ms-save': '1', disabled: !!ms.busy }, ms.busy === 'save' ? 'Testing and saving…' : f.edit ? 'Save changes' : 'Save'),
       res && res.refused ? h('button', { class: 'ui-btn', type: 'button', 'data-ms-force': '1', disabled: !!ms.busy, onclick: () => msSave(true) }, 'Save anyway') : null,
-      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { ms.form = null; ms.result = null; ms.error = null; renderSettings(); } }, 'Cancel')));
+      h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { ms.form = null; ms.result = null; ms.error = null; renderSettings(true); } }, 'Cancel')));
   out.push(h('h3', { class: 'app-sub' }, f.edit ? `Edit ${f.name}` : 'Add a model server'), form);
   return out;
 }
@@ -3405,8 +3405,11 @@ async function openTarget(href) {
   await navChat(path, c);
 }
 
-function renderSettings() {
+function renderSettings(force) {
   const view = $('#view-settings');
+  // A model-server form being typed in is not drawn again by a background reload: that would drop
+  // the text and the cursor. Its own actions draw it (force).
+  if (!force && ms.form && (ms.form.dirty || view.querySelector('form[data-ms=form]')?.contains(document.activeElement))) return;
   if (!app.project) {
     for (const d of document.querySelectorAll('#view-settings details.app-sec')) settings.open[d.dataset.sec] = d.open;
     view.replaceChildren(h('div', { class: 'app-page' }, themeSetting(), remoteSection(), notifSection(), modelServersOnly(), harnessSection(), updatesSection(),

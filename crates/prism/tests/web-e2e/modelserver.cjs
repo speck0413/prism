@@ -97,6 +97,12 @@ function check(cond, what) {
     check(await form.locator('[data-ms=context]').inputValue() === '65536', 'the context window is prefilled from the server');
     check(await form.locator('[data-ms=one]').isChecked(), 'one call at a time is on by default');
     await form.locator('[data-ms=key]').fill('sk-test-key-9876');
+    // A background reload (the page's own loaders) must not drop typed text or the cursor.
+    await form.locator('[data-ms=name]').click();
+    await page.keyboard.type('x');
+    await page.evaluate(() => Promise.all([loadSettings(), loadFallback(), loadModelServers(), loadRemote()]));
+    check(await form.locator('[data-ms=name]').inputValue() === 'open-ccx' && await page.evaluate(() => document.activeElement && document.activeElement.dataset.ms) === 'name', 'a background reload keeps the typed text and the focus');
+    await page.keyboard.press('Backspace');
     await form.scrollIntoViewIfNeeded();
     await shot(page, 'form-390');
     // Enter in a field saves (the form submits).
