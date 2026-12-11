@@ -622,7 +622,7 @@ fn context_view_shows_the_breakdown_numbers() {
     // The panel is short: scroll for the lists.
     t.key(KeyCode::PageDown);
     let frame = t.draw();
-    for needle in ["Loaded items", "MCP servers", "Memory ("] {
+    for needle in ["Loaded items", "MCP servers", "Rules we keep ("] {
         assert!(frame.contains(needle), "{needle} missing\n{frame}");
     }
     // The lists are collapsed; 1 expands the first.
@@ -647,7 +647,7 @@ fn setup_adds_and_removes_mcp_servers_agents_skills_and_workflows() {
     let frame = t.assert_frame("MCP servers");
     // The list order is the ribbon's: Memory first.
     assert!(
-        frame.find("Memory").unwrap() < frame.find("MCP servers").unwrap(),
+        frame.find("Rules we keep").unwrap() < frame.find("MCP servers").unwrap(),
         "{frame}"
     );
     t.app.select_section(Section::Mcp);

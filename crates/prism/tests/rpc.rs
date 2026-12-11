@@ -1318,6 +1318,47 @@ fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
 }
 
 #[test]
+fn a_rule_kept_mid_chat_reaches_the_same_chats_next_turn() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    assert!(!argv(&t, 1).join(" ").contains("<memory>"));
+    // Nothing changed: no restart.
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    t.wait_text(&t.proj(), &id, "echo two");
+    assert_eq!(t.fake_calls(), 1);
+    // A rule kept now: the session restarts, resuming, and its prompt carries the rule.
+    r.call(
+        "settings.add",
+        json!({"path": p, "section": "memory", "text": "totals show two decimals"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo three");
+    assert_eq!(t.fake_calls(), 2);
+    let b = argv(&t, 2);
+    assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
+    assert!(
+        b.iter()
+            .any(|x| x.contains("<memory>\n- totals show two decimals\n</memory>")),
+        "{b:?}"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
 fn session_model_changes_the_model_and_effort_from_the_next_message() {
     let t = T::new();
     let mut r = Rpc::open(&t);

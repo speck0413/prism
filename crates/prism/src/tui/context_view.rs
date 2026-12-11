@@ -228,7 +228,10 @@ impl App {
                                 })
                                 .collect(),
                         ),
-                        (format!("Memory ({} lines)", b.memory_lines), Vec::new()),
+                        (
+                            format!("Rules we keep ({} lines)", b.memory_lines),
+                            Vec::new(),
+                        ),
                     ];
                     for (i, (title, items)) in sections.iter().enumerate() {
                         lines.push(Line::from(vec![

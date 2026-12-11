@@ -54,7 +54,7 @@ impl Section {
     pub fn name(self) -> &'static str {
         match self {
             Section::Checkup => "Check setup",
-            Section::Memory => "Memory",
+            Section::Memory => "Rules we keep",
             Section::Mcp => "MCP servers",
             Section::Subagents => "Subagents",
             Section::Skills => "Skills",
@@ -84,7 +84,7 @@ impl Section {
     pub(crate) fn about(self) -> &'static str {
         match self {
             Section::Checkup => "What works on this computer and in this folder, and the one thing to do about each problem.",
-            Section::Memory => "Facts Claude should always know about this project. Nothing is remembered unless you add it here.",
+            Section::Memory => "Short rules Claude gets with every chat and run in this project. Nothing is added unless you say so.",
             Section::Mcp => "MCP servers give Claude extra tools, such as files or databases. Each one is a program or a web address.",
             Section::Subagents => "Subagents are helpers with their own instructions, for jobs like reviewing or exploring.",
             Section::Skills => "Written know-how Claude loads only when a task needs it.",
@@ -786,9 +786,9 @@ impl App {
     }
 
     fn memory_section(&mut self, ui: &mut Ui, memory: &[String]) {
-        section(ui, "What Claude remembers", |ui| {
+        section(ui, "Rules", |ui| {
             if memory.is_empty() {
-                help(ui, "Nothing is remembered yet.");
+                help(ui, "No rules yet.");
             }
             for (i, line) in memory.iter().enumerate() {
                 if list_row(
@@ -796,27 +796,27 @@ impl App {
                     line.trim_start_matches("- "),
                     "",
                     "Forget",
-                    &format!("Forget memory {}", i + 1),
+                    &format!("Delete rule {}", i + 1),
                 ) {
                     self.writing_memory();
                     self.change(
                         "Forgotten",
                         |api| api.settings_remove("memory", &(i + 1).to_string()),
-                        "That memory couldn't be removed.",
+                        "That rule couldn't be deleted.",
                     );
                 }
             }
         });
-        section(ui, "Add a memory", |ui| {
+        section(ui, "Add a rule", |ui| {
             field(
                 ui,
-                "New memory",
+                "New rule",
                 &mut self.setup.memory_new,
                 "For example: we use tabs, not spaces",
             );
             if primary_compact(
                 ui,
-                "Remember this",
+                "Keep this rule",
                 !self.setup.memory_new.trim().is_empty(),
             )
             .clicked()
@@ -824,9 +824,9 @@ impl App {
                 let fact = std::mem::take(&mut self.setup.memory_new);
                 self.writing_memory();
                 self.change(
-                    "Remembered",
+                    "Kept as a rule",
                     |api| api.settings_add("memory", &fact),
-                    "That couldn't be saved as a memory. A memory is one line of text.",
+                    "That couldn't be kept as a rule. A rule is one line, and all of them must fit in the size that is sent.",
                 );
             }
         });

@@ -18,7 +18,7 @@ use ratatui::Frame;
 /// The order of the ribbon and of the desktop app: Memory first.
 const SECTIONS: [(Section, &str); 9] = [
     (Section::Checkup, "Check setup"),
-    (Section::Memory, "Memory"),
+    (Section::Memory, "Rules we keep"),
     (Section::Mcp, "MCP servers"),
     (Section::Agents, "Subagents"),
     (Section::Skills, "Skills"),

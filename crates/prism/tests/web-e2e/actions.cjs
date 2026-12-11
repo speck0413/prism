@@ -129,6 +129,7 @@ function check(cond, what) {
     await box.fill('propose'); await box.press('Enter');
     await page.getByText('Keep this as a rule for every later chat and run?').waitFor({ timeout: 20000 });
     check(fs.readFileSync(rulesFile, 'utf8').split('\n').length === 2, 'a proposed rule is not kept before the tap');
+    check(!(await log.innerText()).includes('SIGNAL: rule') && (await log.locator('.app-msg.assistant').last().getAttribute('data-text')) === 'Done.', 'the SIGNAL: rule line is not in the answer or its copy');
     await shot(page, 'rule-card');
     await page.getByRole('button', { name: 'Keep as a rule' }).click();
     await page.getByText('Kept as a rule: dates are written as YYYY-MM-DD').waitFor();

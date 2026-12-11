@@ -17,7 +17,7 @@ msg:edit | | number words | Change one of your messages and run it again from th
 msg:resend | | number | Send one of your messages again from there
 msg:branch | | number | A new chat with the conversation up to that message; this one stays
 memory:add | /remember | fact | Remember a one-line fact for every new conversation
-context:memory | /memory | | Add the remembered facts to your next message
+context:memory | /memory | | Add the rules we keep to your next message
 model:auto | /model auto | | The next messages use the automatic model again
 model:show | /model | | Say which model the chat uses
 web:ask | /web | question | Ask with a web search

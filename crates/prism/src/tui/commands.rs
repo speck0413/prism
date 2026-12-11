@@ -56,7 +56,7 @@ pub const CMDS: &[CmdDef] = &[
         Cmd::Section(Section::Memory),
         Ribbon::Settings,
         0,
-        "Memory",
+        "Rules we keep",
         "",
     ),
     d(

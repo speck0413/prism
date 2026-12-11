@@ -230,9 +230,9 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     wait_until(&mut h, "settings", |h| has(h, "Reload everything"));
     shot_both(&mut h, "70-setup");
     // Memory.
-    click(&mut h, "Memory section");
-    type_into(&mut h, "New memory", "we use tabs");
-    click(&mut h, "Remember this");
+    click(&mut h, "Rules we keep section");
+    type_into(&mut h, "New rule", "we use tabs");
+    click(&mut h, "Keep this rule");
     wait_until(&mut h, "memory shown", |h| has(h, "we use tabs"));
     assert!(
         std::fs::read_to_string(env.ws_root().join(".prism/memory.md"))
@@ -414,9 +414,9 @@ fn settings_search_filters_the_categories_live() {
     let env = Env::new();
     let mut h = open_main(&env);
     click(&mut h, "Settings");
-    wait_until(&mut h, "settings", |h| has(h, "Memory section"));
+    wait_until(&mut h, "settings", |h| has(h, "Rules we keep section"));
     type_into(&mut h, "Search settings", "mcp");
-    wait_until(&mut h, "filtered", |h| !has(h, "Memory section"));
+    wait_until(&mut h, "filtered", |h| !has(h, "Rules we keep section"));
     assert!(has(&h, "MCP servers section"));
     shot(&mut h, "74-setup-search");
     type_into(&mut h, "Search settings", "zzzz");
@@ -1411,7 +1411,7 @@ fn a_tour_of_every_page_leaves_a_picture_of_each() {
     h.run_ok();
     for s in [
         "Check setup",
-        "Memory",
+        "Rules we keep",
         "MCP servers",
         "Subagents",
         "Skills",

@@ -529,6 +529,9 @@ struct Live {
     enabled: Vec<String>,
     /// `reload` was asked: the next message restarts the session.
     stale: bool,
+    /// The rules we keep as the live session's prompt carries them: a change restarts it, so a
+    /// rule kept mid-chat applies to the next turn.
+    rules: String,
     stopping: bool,
     /// The model Auto switched the chat to (`None`: the small size).
     auto_model: Option<String>,
@@ -2831,8 +2834,12 @@ impl Worker {
         });
         let (wanted, _) =
             setup.chat_session(&self.ws, kind, override_.as_deref(), None, &enabled)?;
+        let rules = prism_core::memory::sent(
+            &prism_core::memory::read(&self.ws).unwrap_or_default(),
+            prism_core::memory::cap(&self.ws),
+        );
         if let (Some(c), false) = (&l.control, l.stale) {
-            if l.profile.as_ref() == Some(&wanted) && l.effort == effort {
+            if l.profile.as_ref() == Some(&wanted) && l.effort == effort && l.rules == rules {
                 return Ok((c.clone(), None));
             }
         }
@@ -2892,6 +2899,7 @@ impl Worker {
             old.close();
         }
         l.stale = false;
+        l.rules = rules;
         let (control, events) = session::start(&backend, &req)?.into_parts();
         l.profile = Some(profile);
         l.effort = effort;
@@ -2975,7 +2983,7 @@ impl Worker {
 /// What an added context item is called in a note.
 fn context_words(item: &str) -> String {
     match item.split_once(':') {
-        None if item == "memory" => "the remembered facts".into(),
+        None if item == "memory" => "the rules we keep".into(),
         Some(("design", n)) => format!("the design guide {n}"),
         Some(("skill", n)) => format!("the skill {n}"),
         Some(("rules", n)) => format!("the project rules ({n})"),

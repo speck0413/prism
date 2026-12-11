@@ -659,6 +659,7 @@ impl App {
             Event::ThinkingDelta { text } => c.thinking(&text, None),
             Event::Thinking { text } => c.thinking("", Some(text)),
             Event::Text { text } => {
+                let text = prism_core::memory::without_proposal(&text);
                 c.partial.clear();
                 c.turn_text.push_str(&text);
                 c.turn_text.push('\n');
@@ -3213,11 +3214,11 @@ impl App {
     }
 }
 
-/// A context item in words (X-02): "memory" is "Remembered facts", "design:ui" is "Design guide:
+/// A context item in words (X-02): "memory" is "Rules we keep", "design:ui" is "Design guide:
 /// ui", and so on; the slug never shows.
 pub(crate) fn context_name(item: &str) -> String {
     match item.split_once(':') {
-        None if item == "memory" => "Remembered facts".into(),
+        None if item == "memory" => "Rules we keep".into(),
         None if item == "topics" => "Topics of other chats".into(),
         Some(("design", n)) => format!("Design guide: {n}"),
         Some(("skill", n)) => format!("Skill: {n}"),

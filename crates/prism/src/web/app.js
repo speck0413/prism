@@ -761,7 +761,16 @@ function mdBlocks(lines) {
 function markdown(text) {
   return mdBlocks(String(text || '').replace(/\r\n?/g, '\n').split('\n'));
 }
+// The reply's last line `SIGNAL: rule …` proposes a rule: the card shows it, the answer does not.
+function stripRule(t) {
+  const lines = String(t || '').split('\n');
+  let i = lines.length - 1;
+  while (i >= 0 && !lines[i].trim()) i--;
+  if (i < 0 || !/^SIGNAL: rule \S/.test(lines[i].replace(/[*`]/g, '').trim())) return t;
+  return lines.slice(0, i).join('\n').replace(/\s+$/, '');
+}
 function answer(text, partial) {
+  text = stripRule(text);
   const el = h('div', { class: 'app-msg assistant md' + (partial ? ' partial' : '') }, markdown(text));
   if (!partial) {
     el.dataset.text = text;
@@ -2000,7 +2009,7 @@ function drawPartial() {
   if (!chat.partial || !chat.partial.isConnected) return;
   const t = chat.el;
   const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
-  chat.partial.replaceChildren(...markdown(chat.partialText));
+  chat.partial.replaceChildren(...markdown(stripRule(chat.partialText)));
   if (stick) t.scrollTop = t.scrollHeight;
 }
 function dropPartial() {

@@ -54,6 +54,19 @@ pub fn proposed(reply: &str) -> Option<String> {
     (!rule.is_empty()).then(|| rule.to_string())
 }
 
+/// The reply without its proposed-rule line (the card shows it); the text itself when it has none.
+pub fn without_proposal(reply: &str) -> String {
+    if proposed(reply).is_none() {
+        return reply.to_string();
+    }
+    let mut lines: Vec<&str> = reply.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.pop();
+    lines.join("\n").trim_end().to_string()
+}
+
 /// Append `- <rule>`; refused when the rules would pass the cap.
 pub fn add(ws: &Workspace, fact: &str) -> Result<()> {
     let fact = fact.trim();
@@ -141,6 +154,11 @@ mod tests {
         assert_eq!(
             proposed("Done.\n\nSIGNAL: rule totals show two decimals\n").as_deref(),
             Some("totals show two decimals")
+        );
+        assert_eq!(without_proposal("Done.\n\nSIGNAL: rule x\n"), "Done.");
+        assert_eq!(
+            without_proposal("keep\nSIGNAL: rule x\nmore"),
+            "keep\nSIGNAL: rule x\nmore"
         );
         assert_eq!(proposed("SIGNAL: rule x\nmore text"), None);
         assert_eq!(proposed("SIGNAL: rule  "), None);

@@ -728,6 +728,7 @@ impl App {
                 }
             }
             Event::Text { text } => {
+                let text = prism_core::memory::without_proposal(&text);
                 self.chat.turn_text.push_str(&text);
                 self.chat.turn_text.push('\n');
                 self.chat.clear_queued();

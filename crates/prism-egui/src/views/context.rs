@@ -43,7 +43,7 @@ fn category_name(c: &Category) -> &str {
         "mcp_tools" => "MCP servers",
         "system_prompt" => "Instructions",
         "skills" => "List of skills and context",
-        "memory" => "Remembered facts",
+        "memory" => "Rules we keep",
         "loaded_context" => "Things you added",
         _ => &c.label,
     }
@@ -266,8 +266,8 @@ impl App {
                     row(ui, &format!("{} ({tools})", s.name), &tk, "", Color32::TRANSPARENT, &t);
                 }
             });
-            group(ui, format!("Remembered facts ({})", b.memory_lines), &mut |ui| {
-                help(ui, "Remembered facts are added to every new conversation. Edit them in Settings.");
+            group(ui, format!("Rules we keep ({})", b.memory_lines), &mut |ui| {
+                help(ui, "These rules go with every chat and run. Edit them in Settings.");
             });
                 });
         });
