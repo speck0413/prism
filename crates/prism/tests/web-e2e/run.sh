@@ -121,6 +121,16 @@ if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/re
 if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
 if [ -z "$only" ] || [ "$only" = viewer ]; then node "$here/viewer.cjs"; fi
 if [ -z "$only" ] || [ "$only" = actions ]; then node "$here/actions.cjs"; fi
-if [ -z "$only" ] || [ "$only" = actions-ios ]; then node "$here/actions-ios.cjs"; fi
+# The iPhone (WebKit) run needs WebKit's system libraries (`npx playwright install-deps webkit`).
+# Without them it says so and is skipped, unless WEB_E2E_WEBKIT=1 makes it required.
+if [ -z "$only" ] || [ "$only" = actions-ios ]; then
+  if node -e "require('playwright').webkit.launch().then(b=>b.close()).catch(()=>process.exit(1))" 2>/dev/null; then
+    node "$here/actions-ios.cjs"
+  elif [ "${WEB_E2E_WEBKIT:-}" = 1 ] || [ "$only" = actions-ios ]; then
+    echo "actions-ios: WebKit cannot start here (missing system libraries: npx playwright install-deps webkit)" >&2; exit 1
+  else
+    echo "SKIPPED actions-ios: WebKit cannot start here (npx playwright install-deps webkit); set WEB_E2E_WEBKIT=1 to require it"
+  fi
+fi
 if [ -z "$only" ] || [ "$only" = modelserver ]; then node "$here/modelserver.cjs"; fi
 echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS $VIEWER_SHOTS"

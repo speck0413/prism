@@ -1129,8 +1129,11 @@ mod tests {
                     continue; // the per-model tables, not a key
                 }
                 assert!(
-                    body.lines()
-                        .any(|l| l.trim_start().starts_with(&format!("{name} ="))),
+                    // A user-only key is shown commented out, so a project file does not set it.
+                    body.lines().any(|l| {
+                        let l = l.trim_start();
+                        l.starts_with(&format!("{name} =")) || l.starts_with(&format!("# {name} ="))
+                    }),
                     "[{section}] lacks `{name} =` in defaults/prism.toml"
                 );
             }

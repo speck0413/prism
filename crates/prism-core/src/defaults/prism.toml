@@ -80,10 +80,10 @@ large = ""                       # where a failed check on medium sends it; empt
 effort_small = "low"             # Claude Code's effort for each
 effort_medium = "medium"
 effort_large = "high"
-auto = []                        # the models Auto may route a chat to, cheapest first (e.g. ["haiku", "sonnet", "opus", "fable"]); empty = small, medium, large above. User settings only
-pick = []                        # the models the chat's picker offers by hand; empty = every model your harnesses reach (newest of each family). User settings only
-hidden = []                      # models switched off in the picker (Settings > Models). User settings only
-above_pick_usd_per_day = 2.0     # what Auto may spend a day on models the picker does not offer, always after a cost card (0 = never). User settings only
+# auto = []                        # the models Auto may route a chat to, cheapest first (e.g. ["haiku", "sonnet", "opus", "fable"]); empty = small, medium, large above. User settings only
+# pick = []                        # the models the chat's picker offers by hand; empty = every model your harnesses reach (newest of each family). User settings only
+# hidden = []                      # models switched off in the picker (Settings > Models). User settings only
+# above_pick_usd_per_day = 2.0     # what Auto may spend a day on models the picker does not offer, always after a cost card (0 = never). User settings only
 handoff_tokens = 45000           # a bigger model reloads a conversation below this size; at or above it a handoff note starts it fresh
 jump = 2                         # mid-conversation, Auto offers a switch only for a model this many steps up `auto`; smaller changes wait for a free point (first message, new topic, after compaction, cache expired)
 traits = { cross_file = "medium", multi_defect = "large", concurrency = "large", design = "medium", repeated_failure = "next" }   # the model each trait the router rates calls for (a size word, a model, or next = one step up auto); no trait = the first of auto
