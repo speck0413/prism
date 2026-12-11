@@ -2506,3 +2506,103 @@ fn a_chat_without_a_fallback_list_never_moves() {
     );
     r.close();
 }
+
+#[test]
+fn a_message_with_device_context_reaches_the_agent_with_a_short_block_and_shows_without_it() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = wait_event(&t, &id, "topics", |e| e["type"] == "topics");
+    let chat = first["chat"].as_str().unwrap().to_string();
+    let device = json!({"width": 390, "height": 664, "standalone": true, "touch": true,
+        "screen": "chat", "picked": "div.app-box > button#send"});
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "the bar got huge", "device": device}),
+    );
+    wait_event(&t, &id, "the reply", |e| {
+        e["type"] == "text" && e["text"] == "echo the bar got huge"
+    });
+    let got = std::fs::read_to_string(t.p("t/live-last")).unwrap();
+    let got = got.as_str();
+    for line in [
+        "the bar got huge",
+        "viewport: 390 x 664 px",
+        "mode: Home Screen app",
+        "touch: yes",
+        "screen: chat",
+        "picked element: div.app-box > button#send",
+    ] {
+        assert!(got.contains(line), "{line}: {got}");
+    }
+    // A slash command carries none, and a message without a device none either.
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "/help", "device": device}),
+    );
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    // Reopened, the person's own words show, not the block.
+    let again = r.call("session.start", json!({"path": p, "chat": chat}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shown = wait_event(&t, &again, "replayed", |e| e["type"] == "user");
+    assert_eq!(shown["text"], "the bar got huge", "{shown}");
+}
+
+#[test]
+fn a_code_turn_that_changed_no_file_says_so_and_offers_no_undo() {
+    let t = T::new();
+    let proj = t.proj();
+    std::fs::write(proj.join("a.txt"), "one\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "first"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .current_dir(&proj)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success());
+    }
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "mode", "mode": "code"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "just look"}),
+    );
+    wait_event(&t, &id, "no change", |e| note_has(e, "No file changed"));
+    t.wait_status(&proj, &id, "idle");
+    // A turn that did change a file says nothing of the kind and offers its undo.
+    std::fs::write(t.p("t/tools.edit it"), "").unwrap();
+    std::fs::write(t.p("t/run.edit it"), "echo two >> a.txt").unwrap();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "edit it"}),
+    );
+    wait_event(&t, &id, "checkpoint", |e| {
+        e["type"] == "checkpoint" && e["files"].as_array().is_some_and(|f| !f.is_empty())
+    });
+}

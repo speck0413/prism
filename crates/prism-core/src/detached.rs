@@ -170,7 +170,12 @@ impl Paths {
         cid: Option<&str>,
         opts: &crate::modes::SendOpts,
     ) -> Result<()> {
-        if !opts.routed() && opts.mcp.is_empty() && opts.refs.is_empty() && opts.files.is_empty() {
+        if !opts.routed()
+            && opts.mcp.is_empty()
+            && opts.refs.is_empty()
+            && opts.files.is_empty()
+            && opts.device.is_none()
+        {
             return self.send_as(text, cid);
         }
         if let Some(cid) = cid {

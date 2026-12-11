@@ -273,6 +273,14 @@ impl App {
                 | Outcome::Install { why }
                 | Outcome::GatesChanged { why },
             ) => (false, format!("The run needs you: {why} Cost {cost}.")),
+            Ok(Outcome::NothingChanged { reply }) => (
+                false,
+                format!(
+                    "{} Cost {cost}.\n{}",
+                    prism_core::templates::message(Some(&self.ws), "run_nothing_changed", &[]),
+                    reply.trim()
+                ),
+            ),
             Ok(Outcome::Choose(_)) => (
                 false,
                 format!("The run needs you: pick the next step. Cost {cost}."),

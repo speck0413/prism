@@ -635,7 +635,8 @@ fn a_blocked_agent_leaves_answerable_options_and_the_dashboard_says_needs_you() 
     )
     .unwrap();
     env.hook(2, "touch built");
-    let out = env.with(&["run", "price the basket"], "");
+    // One model only: with a bigger one a give-up first steps up (see below).
+    let out = env.with(&["run", "--model", "haiku", "price the basket"], "");
     assert_eq!(out.status.code(), Some(2), "{}", text(&out));
     assert!(text(&out).contains("discount code rates"), "{}", text(&out));
     let s = state(&env);
@@ -977,4 +978,133 @@ fn a_missing_fact_is_stored_as_one_line() {
     ]);
     let rules = std::fs::read_to_string(env.workspace().join("CLAUDE.md")).unwrap();
     assert!(rules.ends_with("\nids are u16 in wire.rs\n"), "{rules}");
+}
+
+/// The workspace as a git repo with one commit (git's account of the tree is what tells a run
+/// that changed nothing from one that did).
+fn in_git(env: &Env) {
+    let ws = env.workspace();
+    std::fs::write(ws.join(".gitignore"), ".prism\n").unwrap();
+    std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "first"],
+    ] {
+        let ok = Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+}
+
+#[test]
+fn a_run_that_changed_no_file_is_not_done_and_shows_the_last_reply() {
+    let env = Env::new(None);
+    in_git(&env);
+    std::fs::write(
+        env.path("t/reply.1"),
+        "Which bar do you mean?\\nSIGNAL: done ok",
+    )
+    .unwrap();
+    let out = env.with(
+        &["run", "--headless", "--model", "haiku", "make it bigger"],
+        "",
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(4), "{said}");
+    assert!(said.contains("nothing changed"), "{said}");
+    assert!(said.contains("Which bar do you mean?"), "{said}");
+    assert!(!said.lines().any(|l| l.trim() == "done"), "{said}");
+    assert_eq!(
+        env.calls(),
+        1,
+        "one model only: nothing above to step up to"
+    );
+}
+
+#[test]
+fn a_run_that_changed_a_file_is_done() {
+    let env = Env::new(None);
+    in_git(&env);
+    env.hook(1, "echo two >> a.txt");
+    let out = env.with(&["run", "--headless", "--model", "haiku", "edit it"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+#[test]
+fn an_empty_run_steps_up_once_and_a_run_that_gave_up_does_too() {
+    for (first, what) in [
+        ("SIGNAL: done ok", "changed no file"),
+        ("SIGNAL: blocked which bar", "gave up"),
+    ] {
+        let env = Env::new(None);
+        in_git(&env);
+        std::fs::write(env.path("t/reply.1"), first).unwrap();
+        if what == "gave up" {
+            // It got part of the way: a file changed, and it still said it could not go on.
+            env.hook(1, "echo one >> a.txt");
+        }
+        env.hook(2, "echo two >> a.txt");
+        let out = env.with(&["run", "--headless", "make it bigger"], "");
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert_eq!(env.calls(), 2, "{said}");
+        assert!(flag(&env.call(1), "--model").contains("haiku"));
+        assert!(flag(&env.call(2), "--model").contains("sonnet"));
+        assert!(env.stdin(2).contains(what), "{}", env.stdin(2));
+        // The log says what happened and that it costs more.
+        assert!(said.contains("costs more"), "{said}");
+    }
+}
+
+#[test]
+fn a_second_empty_try_ends_nothing_changed_and_a_step_up_happens_once() {
+    let env = Env::new(None);
+    in_git(&env);
+    let out = env.with(&["run", "--headless", "make it bigger"], "");
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn stepping_up_on_empty_is_off_when_escalation_is_not_automatic() {
+    let env = Env::new(None);
+    in_git(&env);
+    env.recommend();
+    let out = env.with(&["run", "--headless", "make it bigger"], "");
+    assert_eq!(out.status.code(), Some(4), "{}", text(&out));
+    assert_eq!(env.calls(), 1);
+}
+
+#[test]
+fn only_an_unattended_run_on_its_last_model_is_asked_for_its_best_guess() {
+    let env = Env::new(None);
+    in_git(&env);
+    env.hook(1, "echo two >> a.txt");
+    env.ok(&["run", "--headless", "--model", "haiku", "make it bigger"]);
+    assert!(env.stdin(1).contains("Assumed:"), "{}", env.stdin(1));
+    // The first rung of a ladder has a bigger model to hand over to: no such line.
+    let env = Env::new(None);
+    in_git(&env);
+    env.hook(1, "echo two >> a.txt");
+    env.ok(&["run", "--headless", "make it bigger"]);
+    assert!(!env.stdin(1).contains("Assumed:"), "{}", env.stdin(1));
+}
+
+#[test]
+fn without_git_a_run_is_judged_as_before() {
+    let env = Env::new(None);
+    let out = env.with(
+        &["run", "--headless", "--model", "haiku", "make it bigger"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }

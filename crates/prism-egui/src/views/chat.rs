@@ -1311,6 +1311,7 @@ impl App {
             mcp: Vec::new(),
             refs: Vec::new(),
             files: Vec::new(),
+            device: None,
         }
     }
 

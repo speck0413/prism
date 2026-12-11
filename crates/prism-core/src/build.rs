@@ -690,6 +690,9 @@ impl Runner for RealRunner {
                 }
                 Outcome::GatesChanged { why } => return Ok(Verdict::GatesChanged(why)),
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
+                Outcome::NothingChanged { .. } => {
+                    return Ok(Verdict::Red(say("run_nothing_changed")))
+                }
                 Outcome::NoTests { why } | Outcome::Install { why } => {
                     return Ok(ask_how_tests_run(tests, Verdict::Red(why)))
                 }
