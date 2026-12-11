@@ -47,7 +47,11 @@ for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
 inited=0
 content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
-  text=$(content "$line")
+  full=$(content "$line")
+  # The device block of the web app (see `modes::with_device`) is kept apart: the commands of the
+  # tests below key on the person's own words; the whole line is in "$D/live-last".
+  text=${full%%\\n\\nDevice context (from the web app):*}
+  printf '%s' "$full" > "$D/live-last"
   res=x
   if [ $inited = 0 ]; then
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"'$model'","tools":[],"mcp_servers":[]}'

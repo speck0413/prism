@@ -1879,6 +1879,9 @@ impl App {
                 &[("n", &n), ("files", &files.join(", "))],
             ));
         }
+        if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
+            notes.push(msg("code_turn_nothing", &[]));
+        }
         if !end.gates_changed.is_empty() {
             let files = end.gates_changed.join(", ");
             notes.push(msg("gates_changed_chat", &[("files", &files)]));

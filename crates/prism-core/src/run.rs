@@ -187,6 +187,9 @@ pub struct Opts {
     pub choice: Option<Choice>,
     /// A check command for this run only (the window's run box); `None`: the project's.
     pub check: Option<String>,
+    /// Nobody is there to answer a question (`prism run --headless`, no terminal): on the last
+    /// model of the ladder the agent is asked to make its best guess and say what it assumed.
+    pub unattended: bool,
 }
 
 /// What the user picked when a run stopped after two failed checks.
@@ -338,6 +341,9 @@ pub enum Outcome {
     Choose(Box<Recommendation>),
     /// The check passed, or there was none, but no test ran: Prism cannot tell if it works.
     NoTests { why: String },
+    /// The agent edited no file (git's own account of the tree), so the run is not done: the
+    /// agent's last reply is kept for the person.
+    NothingChanged { reply: String },
     /// A gate file (`.prism/prism.toml`, agents, prompts, extensions, `mcp.json`) changed since
     /// the run's snapshot: nothing was accepted. Why, in plain words; a new run approves them.
     GatesChanged { why: String },
@@ -619,6 +625,12 @@ fn run_locked(
         }
     }
     state.request = request.clone();
+    // The tree as it is now: an ordinary run that leaves it as it was changed nothing. Not for a
+    // run that carries on another (its files are already partly changed) or a build's card.
+    let start_tree = (opts.tests == Tests::Off && opts.choice.is_none() && !opts.cont)
+        .then(|| crate::checkpoint::mark(&ws.root))
+        .flatten();
+    let mut stepped = false;
     loop {
         if crate::stop::cancelled() {
             return Ok(stopped_by_person(ws));
@@ -650,8 +662,14 @@ fn run_locked(
             .take()
             .filter(|(_, m)| m.as_deref().is_none_or(|m| m == rung.model))
             .map(|(id, _)| id);
+        // No one to ask and no bigger model to hand over to: the best guess, said out loud.
+        let mut call_prompt = prompt.clone();
+        if opts.unattended && last_rung && opts.tests == Tests::Off {
+            call_prompt.push_str("\n\n");
+            call_prompt.push_str(templates::text(Some(ws), "run-assume", &[]).trim());
+        }
         let call = Call {
-            prompt: prompt.clone(),
+            prompt: call_prompt,
             agent: Some(agent.clone()),
             model: Some(rung.model.clone()),
             effort: Some(rung.effort.clone()).filter(|e| !e.is_empty()),
@@ -683,7 +701,12 @@ fn run_locked(
         if crate::stop::cancelled() {
             return Ok(stopped_by_person(ws));
         }
-        state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+        let cost = out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+        state.spent_usd += cost;
+        let spent_now = format!("{:.2}", state.spent_usd);
+        if crate::autoroute::above_pick(cfg, &rung.model) {
+            crate::autoroute::spend_above_pick(&rung.model, cost);
+        }
         state.session_id = out.session_id.clone();
         state.session_model = Some(rung.model.clone());
         state.needs_you = None;
@@ -791,6 +814,47 @@ fn run_locked(
         // A package that would not install is red only when the check cannot pass without it: the
         // check below decides, and a pass (skips of an optional package allowed) is a pass.
         let missing = (signal == Signal::InstallFailed).then(|| note.clone());
+        // No file changed, or the agent gave up: one more try a size up before anything stops.
+        // Git's account of the tree decides "no file changed"; the signal decides "gave up".
+        let empty = missing.is_none()
+            && start_tree.as_deref().is_some_and(|m| {
+                crate::checkpoint::changed_since(&ws.root, m).is_some_and(|f| f.is_empty())
+            });
+        if (empty || signal == Signal::Blocked)
+            && !stepped
+            && can_step_up(cfg, setup, &rungs, ri, log)
+        {
+            stepped = true;
+            let from = setup.model_words(&rung.model);
+            let spent = spent_now.clone();
+            ri += 1;
+            let to = setup.model_words(&rungs[ri].model);
+            let (line, what) = if empty {
+                ("run_up_empty", "run_what_empty")
+            } else {
+                ("run_up_gaveup", "run_what_gaveup")
+            };
+            log(&say(
+                line,
+                &[("from", &from), ("spent", &spent), ("model", &to)],
+            ));
+            let tried = if signal == Signal::Malformed {
+                String::new()
+            } else {
+                note.clone()
+            };
+            prompt = templates::text(
+                Some(ws),
+                "run-again",
+                &[
+                    ("request", &request),
+                    ("what", &say(what, &[])),
+                    ("note", &tried),
+                ],
+            );
+            strikes = 0;
+            continue;
+        }
         if signal == Signal::Blocked {
             return held(
                 say(
@@ -799,6 +863,11 @@ fn run_locked(
                 ),
                 &note,
             );
+        }
+        if empty {
+            return Ok(Outcome::NothingChanged {
+                reply: out.last_text.clone(),
+            });
         }
         let need = need_with_missing(opts.tests, missing.is_some());
         let now = if need == Tests::Setup {
@@ -959,6 +1028,43 @@ fn run_locked(
         state.save(ws);
         return Ok(Outcome::Choose(Box::new(rec)));
     }
+}
+
+/// Whether the run may take one more call on the next rung up: `[escalate] auto` is on, a rung
+/// is left, and a model outside the picker still has room under the daily cap (said in the log
+/// when it does not).
+fn can_step_up(
+    cfg: &Config,
+    setup: &Setup,
+    rungs: &[Rung],
+    ri: usize,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    if !cfg.escalate.auto || ri + 1 >= rungs.len() {
+        return false;
+    }
+    let to = &rungs[ri + 1].model;
+    let spent = crate::autoroute::spent_above_pick_today();
+    if room_for(cfg, to, spent) {
+        return true;
+    }
+    log(&templates::message(
+        None,
+        "run_up_capped",
+        &[
+            ("model", &setup.model_words(to)),
+            ("spent", &format!("{spent:.2}")),
+            ("cap", &format!("{:.2}", cfg.route.above_pick_usd_per_day)),
+        ],
+    ));
+    false
+}
+
+/// Whether a call on `model` fits: a model of the picker always does; one outside it only while
+/// today's spend on such models (`spent`) is under `[route] above_pick_usd_per_day`.
+fn room_for(cfg: &Config, model: &str, spent: f64) -> bool {
+    !crate::autoroute::above_pick(cfg, model)
+        || (cfg.route.above_pick_usd_per_day > 0.0 && spent < cfg.route.above_pick_usd_per_day)
 }
 
 /// A stop after a call keeps the options in the run-state file, so every front end shows it as
@@ -1220,6 +1326,23 @@ fn handoff(ws: &Workspace, request: &str, cmd: &str, ruled_out: &str, log_tail: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_step_up_to_a_model_outside_the_picker_stops_at_the_daily_cap() {
+        use super::*;
+        let mut cfg = Config::default();
+        assert!(
+            room_for(&cfg, "sonnet", 99.0),
+            "no picker list: every model is in it"
+        );
+        cfg.route.pick = vec!["haiku".into()];
+        cfg.route.above_pick_usd_per_day = 2.0;
+        assert!(room_for(&cfg, "haiku", 99.0));
+        assert!(room_for(&cfg, "sonnet", 1.99));
+        assert!(!room_for(&cfg, "sonnet", 2.0));
+        cfg.route.above_pick_usd_per_day = 0.0;
+        assert!(!room_for(&cfg, "sonnet", 0.0), "0 = never");
+    }
+
     #[test]
     fn only_an_ordinary_run_lets_the_review_judge_changed_tests() {
         use super::*;

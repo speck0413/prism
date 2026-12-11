@@ -959,6 +959,7 @@ impl Worker {
                     if !user.trim().is_empty() {
                         // The lines that named attached files show as the files again.
                         let (files, text) = modes::split_attachments(Some(&self.ws), &user);
+                        let text = modes::split_device(&text);
                         self.cx.emit(&Event::User {
                             text,
                             cid: None,
@@ -1064,6 +1065,12 @@ impl Worker {
             &opts.files
         };
         let text = modes::with_attachments(Some(&self.ws), files, text);
+        // Where the person is looking (the web app): a short block after the message.
+        let text = if text.trim_start().starts_with('/') {
+            text
+        } else {
+            modes::with_device(Some(&self.ws), opts.device.as_ref(), &text)
+        };
         let text = text.as_str();
         let mut lines: Vec<String> = Vec::new();
         if self.chat.is_none() || opts.routed() {
@@ -1747,6 +1754,10 @@ impl Worker {
                 files: files.clone(),
             });
         }
+        // A Code turn that left every file as it was says so (git's account, not the reply's).
+        if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
+            self.say("code_turn_nothing", &[]);
+        }
         if !end.gates_changed.is_empty() {
             self.asked += 1;
             let id = format!("gates-{}", self.asked);
@@ -2365,7 +2376,7 @@ impl Worker {
     fn rerun(&mut self, text: &str) {
         let (files, shown) = modes::split_attachments(Some(&self.ws), text);
         self.cx.emit(&Event::User {
-            text: shown,
+            text: modes::split_device(&shown),
             cid: None,
             files,
         });

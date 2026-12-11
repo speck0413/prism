@@ -290,6 +290,7 @@ impl App {
             mcp: self.chat.enabled.clone(),
             refs: Vec::new(),
             files: Vec::new(),
+            device: None,
         }
     }
 

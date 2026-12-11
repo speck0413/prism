@@ -91,6 +91,7 @@ pub fn run(a: Args) -> Result<()> {
         choice,
         check: a.check.clone().filter(|c| !c.trim().is_empty()),
         tests: Default::default(),
+        unattended: !interactive,
     };
     if pending {
         let rec = prism_core::runstate::RunState::load(&ws, 0, "run").and_then(|s| s.needs_you);
@@ -117,6 +118,13 @@ pub fn run(a: Args) -> Result<()> {
             Outcome::Left => {
                 println!("{}", say("esc_left", &[]));
                 return Ok(());
+            }
+            // Not done, and not a question for the person: the exit code says so (4).
+            Outcome::NothingChanged { reply } => {
+                println!("nothing changed");
+                println!("{}", say("run_nothing_changed", &[]));
+                println!("{}", reply.trim());
+                std::process::exit(4);
             }
             Outcome::NeedsYou { why }
             | Outcome::NoTests { why }

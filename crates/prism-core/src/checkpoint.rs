@@ -137,6 +137,23 @@ fn snapshot(root: &Path) -> Result<String> {
     made
 }
 
+/// The working tree now, to compare later with [`changed_since`]; `None` when the project is not
+/// a git work tree (or git failed): then nothing can be said about a change.
+pub fn mark(root: &Path) -> Option<String> {
+    if !available(root) {
+        return None;
+    }
+    snapshot(root).ok()
+}
+
+/// The files that differ now from the tree [`mark`] took (Prism's own folder left out); `None`
+/// when that cannot be told.
+pub fn changed_since(root: &Path, mark: &str) -> Option<Vec<String>> {
+    let now = snapshot(root).ok()?;
+    let files = changed_between(root, mark, &now).ok()?;
+    Some(files.into_iter().map(|(_, p)| p).collect())
+}
+
 /// Take the checkpoint before turn `n` of `chat`; its id.
 pub fn begin(root: &Path, chat: &str, n: u64) -> Result<String> {
     let id = n.to_string();

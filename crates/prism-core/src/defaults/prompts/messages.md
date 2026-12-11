@@ -30,6 +30,13 @@ retro_needs_pack: The council retro is part of the owner pack, which is off. Set
 run_review: Reading the change against the request ({{model}}).
 run_review_found: The review found lines not met ({{lines}}). The agent fixes them once.
 run_escalated: Trying again in a new session on {{model}}.
+run_up_empty: {{from}} changed no file. Spent ${{spent}} so far. Trying once more in a new session on {{model}}, which costs more.
+run_up_gaveup: {{from}} gave up. Spent ${{spent}} so far. Trying once more in a new session on {{model}}, which costs more.
+run_up_capped: Not stepping up to {{model}}: today's limit for models outside the picker is used (${{spent}} of ${{cap}}).
+run_nothing_changed: Nothing changed: the agent edited no file, so this is not done. Its last reply is below.
+run_what_empty: changed no file
+run_what_gaveup: gave up
+code_turn_nothing: No file changed in this turn.
 run_retry: The check `{{cmd}}` failed. Trying once more at the same size, in a new session.
 run_check_failed: The check `{{cmd}}` still fails after {{model}}.
 esc_stopped: The check `{{cmd}}` failed twice on {{model}} (the {{size}} size). The run stopped and your files are as the agent left them.

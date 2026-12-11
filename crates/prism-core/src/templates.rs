@@ -36,6 +36,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         include_str!("defaults/prompts/run-handoff.md"),
     ),
     (
+        "device-context",
+        include_str!("defaults/prompts/device-context.md"),
+    ),
+    ("run-again", include_str!("defaults/prompts/run-again.md")),
+    ("run-assume", include_str!("defaults/prompts/run-assume.md")),
+    (
         "mcp-continue",
         include_str!("defaults/prompts/mcp-continue.md"),
     ),

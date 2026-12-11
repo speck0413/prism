@@ -496,6 +496,25 @@ let page;
     check(await page.getByRole('group', { name: 'A run needs you' }).count() === 0, 'no stop for a change the request needed');
     await shot(page, 'runs-tests-changed');
 
+    // A run that edited no file is not done, whatever the agent said: it steps up once, then says
+    // so with the agent's last reply (exit code 4).
+    {
+      const genv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+      const { execFileSync: ex } = require('child_process');
+      for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'seed']]) ex('git', a, { cwd: buildDir, env: genv, stdio: 'pipe' });
+    }
+    k = nextShot();
+    for (const n of [k, k + 1]) fs.writeFileSync(`${D}/reply.${n}`, 'Which bar do you mean?\\nSIGNAL: done');
+    await ask.fill('make the bar smaller');
+    await page.getByRole('button', { name: 'Start' }).click();
+    await page.getByText('Nothing changed: the agent edited no file', { exact: false }).waitFor({ timeout: 40000 });
+    const nothing = page.locator('.app-result');
+    check(/Nothing changed/.test(await nothing.locator('.ui-status').innerText()) && !/Done/.test(await nothing.innerText()), 'a run that changed no file says Nothing changed, not Done');
+    await nothing.locator('details.app-raw summary').click();
+    check((await nothing.locator('pre').innerText()).includes('Which bar do you mean?'), "the agent's last reply is shown");
+    check(Number(fs.readFileSync(`${D}/oneshot`, 'utf8')) >= k + 1, 'it stepped up once first');
+    await shot(page, 'runs-nothing-changed');
+
     // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
     await openProject('stuck');
     await tab('Runs');
@@ -605,6 +624,35 @@ let page;
     git('check-ignore', '-q', `.prism/uploads/${up}/shot.png`);
     check(true, 'the uploads are ignored by git');
 
+    // What the person sees travels with the message: a screenshot action, the device block, and an
+    // element they pointed at.
+    await page.locator('#attach-btn').click();
+    check(await page.getByRole('menuitem', { name: /Attach a screenshot/ }).isVisible() && await page.getByRole('menuitem', { name: /Attach photos or files/ }).isVisible(), 'the + offers photos or files, a screenshot, and pointing at something');
+    await shot(page, 'attach-sheet');
+    await page.keyboard.press('Escape');
+    await page.locator('#attach-sheet').waitFor({ state: 'detached' });
+    await page.locator('#shot-input').setInputFiles({ name: 'phone.png', mimeType: 'image/png', buffer: PNG });
+    await page.locator('#attached .app-chip[title="phone.png"]').waitFor();
+    check(await page.locator('#shot-input').getAttribute('accept') === 'image/*', 'the screenshot action takes pictures');
+    await page.locator('#attach-btn').click();
+    await page.locator('#attach-point').click();
+    await page.locator('#attach-sheet').waitFor({ state: 'detached' });
+    await page.locator('#mode-chip').click();
+    await page.locator('#picked-chip').waitFor();
+    check(await page.locator('#mode-sheet').count() === 0, 'the tap that points at something does nothing else');
+    await shot(page, 'device-picked');
+    await box.fill('the bar got huge');
+    await box.press('Enter');
+    const lastLine = async (word) => { for (let i = 0; i < 100; i++) { const t = fs.existsSync(`${D}/live-last`) ? fs.readFileSync(`${D}/live-last`, 'utf8') : ''; if (t.includes(word)) return t; await page.waitForTimeout(200); } return ''; };
+    const dev = await lastLine('the bar got huge');
+    check(/phone\.png/.test(dev) && /mode: (browser tab|Home Screen app)/.test(dev) && /touch: (yes|no)/.test(dev) && /screen: chat/.test(dev) && /picked element: .*mode-chip/.test(dev), `the agent gets the screenshot and the device block (${dev.slice(0, 300)})`);
+    const vp = page.viewportSize();
+    check(dev.includes(`viewport: ${vp.width} x `), 'the block carries the real viewport width');
+    check(await page.locator('#picked-chip').count() === 0, 'the pointed-at element goes with that message only');
+    await box.fill('and one more thing');
+    await box.press('Enter');
+    check(!/picked element/.test(await lastLine('one more thing')) && /viewport:/.test(fs.readFileSync(`${D}/live-last`, 'utf8')), 'the next message does not point at it again, but still carries the device');
+
     // The agent works: the send button becomes Stop, and the box says it queues.
     await box.fill('slow');
     await box.press('Enter');
@@ -644,7 +692,7 @@ let page;
     check(/\+1\s*−0/.test(await changedRow.locator('.app-counts').innerText()), 'a changed file shows its lines added and removed');
     const sharedRows = sidePanel.getByRole('button', { name: /^Shared: \.prism\/uploads\/.*\.png$/ });
     await sharedRows.first().waitFor();
-    check(await sharedRows.count() === 2, 'the files shared in this chat are listed');
+    check(await sharedRows.count() === 3, 'the files shared in this chat are listed');
     check(await sharedRows.first().locator('.app-fileicon').getAttribute('data-icon') === 'image', 'a shared picture shows a picture icon, not a folder');
     const ctxText = await sidePanel.locator('[data-group=context]').innerText();
     check(/Model[\s\S]*Context[\s\S]*Cost[\s\S]*Topic[\s\S]*References/.test(ctxText), `the context names model, context, cost, topic and references (${ctxText.slice(0, 200)})`);
@@ -666,7 +714,7 @@ let page;
     check(true, 'the changed files come back from the saved chat after a reload');
     await sidePanel.getByRole('button', { name: /^Files shared/ }).click();
     await sharedRows.first().waitFor();
-    check(await sharedRows.count() === 2, 'the shared files come back from the saved chat after a reload');
+    check(await sharedRows.count() === 3, 'the shared files come back from the saved chat after a reload');
     // Items open their targets: a changed file its diff, a shared file the file.
     await sidePanel.getByRole('button', { name: 'Changed: README.md' }).click();
     await page.locator('.app-drow.add', { hasText: 'more words' }).waitFor();

@@ -273,6 +273,78 @@ pub struct SendOpts {
     /// in a line before the message (never the file's bytes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What the web app knows about the screen the message was sent from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<Device>,
+}
+
+/// The device a message was sent from, as the web app reports it: the agent gets it as a short
+/// block (`device-context`) after the message, so "the bar got huge" can be read against a real
+/// screen. `picked` is the element the person tapped to point at, when they did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// Opened from the Home Screen (no browser bars).
+    #[serde(default)]
+    pub standalone: bool,
+    #[serde(default)]
+    pub touch: bool,
+    /// The screen or tab the person is on.
+    #[serde(default)]
+    pub screen: String,
+    #[serde(default)]
+    pub picked: String,
+}
+
+/// The first line of the device block: how a shown message drops it again.
+const DEVICE_HEAD: &str = "Device context (from the web app):";
+
+fn one_line(s: &str, max: usize) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// `text` with the device block after it (from the `device-context` template); without a device,
+/// the text as it is.
+pub fn with_device(ws: Option<&Workspace>, device: Option<&Device>, text: &str) -> String {
+    let Some(d) = device else {
+        return text.to_string();
+    };
+    let block = crate::templates::text(
+        ws,
+        "device-context",
+        &[
+            ("width", &d.width.to_string()),
+            ("height", &d.height.to_string()),
+            (
+                "mode",
+                if d.standalone {
+                    "Home Screen app (no browser bars)"
+                } else {
+                    "browser tab"
+                },
+            ),
+            ("touch", if d.touch { "yes" } else { "no" }),
+            ("screen", &one_line(&d.screen, 40)),
+            ("picked", &one_line(&d.picked, 200)),
+        ],
+    );
+    format!("{text}\n\n{}", block.trim())
+}
+
+/// The message without the device block `with_device` added.
+pub fn split_device(message: &str) -> String {
+    match message.rfind(&format!("\n\n{DEVICE_HEAD}")) {
+        Some(i) => message[..i].to_string(),
+        None => message.to_string(),
+    }
 }
 
 impl SendOpts {
@@ -487,6 +559,45 @@ pub fn recall(ws: &Workspace, session_id: &str) -> Option<Saved> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_block_follows_the_message_and_comes_off_again() {
+        let d = Device {
+            width: 390,
+            height: 664,
+            standalone: true,
+            touch: true,
+            screen: "chat".into(),
+            picked: "button#send \n  \"Send\"".into(),
+        };
+        let sent = with_device(None, Some(&d), "the bar got huge");
+        assert!(
+            sent.starts_with("the bar got huge\n\nDevice context"),
+            "{sent}"
+        );
+        for want in [
+            "viewport: 390 x 664 px",
+            "Home Screen app",
+            "touch: yes",
+            "screen: chat",
+            "picked element: button#send \"Send\"",
+        ] {
+            assert!(sent.contains(want), "{want}: {sent}");
+        }
+        assert_eq!(split_device(&sent), "the bar got huge");
+        // Nothing picked: no such line. No device: the text as it is.
+        let plain = with_device(
+            None,
+            Some(&Device {
+                picked: String::new(),
+                ..d
+            }),
+            "x",
+        );
+        assert!(!plain.contains("picked"), "{plain}");
+        assert_eq!(with_device(None, None, "x"), "x");
+        assert_eq!(split_device("no block here"), "no block here");
+    }
+
     use super::*;
 
     #[test]

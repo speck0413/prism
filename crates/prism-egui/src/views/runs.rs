@@ -446,6 +446,14 @@ impl App {
                     | Outcome::GatesChanged { why } => {
                         (false, format!("Needs you: {why} Cost {cost}."))
                     }
+                    Outcome::NothingChanged { reply } => (
+                        false,
+                        format!(
+                            "{} Cost {cost}.\n{}",
+                            prism_core::templates::message(self.ws(), "run_nothing_changed", &[]),
+                            reply.trim()
+                        ),
+                    ),
                     Outcome::Choose(_) => (
                         false,
                         format!("Needs you: pick the next step above. Cost {cost}."),

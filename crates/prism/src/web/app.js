@@ -51,6 +51,7 @@ const ICONS = {
   think: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>',
   undo: '<path d="M9 14l-5-5 5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/>',
+  target: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
   board: '<rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="7" rx="1"/>',
 };
 const icon = (name, cls = 'app-icon') =>
@@ -1225,7 +1226,9 @@ function chatView() {
         h('div', { class: 'app-composer-row' },
           h('input', { type: 'file', id: 'file-input', multiple: true, accept: 'image/*,*/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1',
             onchange: (e) => { attachFiles([...e.target.files]); e.target.value = ''; } }),
-          h('button', { class: 'ui-btn ui-btn-quiet app-attach', type: 'button', id: 'attach-btn', 'aria-label': 'Attach photos or files', onclick: () => $('#file-input').click() }, icon('plus')),
+          h('input', { type: 'file', id: 'shot-input', accept: 'image/*', hidden: true, 'aria-hidden': 'true', tabindex: '-1',
+            onchange: (e) => { attachFiles([...e.target.files]); e.target.value = ''; } }),
+          h('button', { class: 'ui-btn ui-btn-quiet app-attach', type: 'button', id: 'attach-btn', 'aria-label': 'Attach or point', onclick: attachSheet }, icon('plus')),
           h('button', { class: 'ui-btn ui-btn-quiet app-modelchip', type: 'button', id: 'model-chip', onclick: modelSheet },
             h('span', { class: 'lbl' }, ''), h('span', { 'aria-hidden': 'true' }, '▾')),
           h('button', { class: 'ui-btn ui-btn-quiet app-modelchip app-modechip', type: 'button', id: 'mode-chip', onclick: modeSheet },
@@ -1498,11 +1501,56 @@ function attachChip(a, remove) {
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
     remove ? h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove ${a.name}`, onclick: remove }, '×') : null);
 }
+// ---- what the person sees: each message carries the device (viewport, Home Screen mode, touch,
+// the screen) and, when they pointed at one, the element. The server turns it into a short block.
+let pickedEl = '';
+function deviceNow() {
+  return {
+    width: Math.round(window.innerWidth), height: Math.round(window.innerHeight),
+    standalone: !!((window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone),
+    touch: navigator.maxTouchPoints > 0 || 'ontouchstart' in window,
+    screen: app.tab || '', picked: pickedEl,
+  };
+}
+function describeEl(el) {
+  const word = (el.getAttribute('aria-label') || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 50);
+  const one = (n) => n.tagName.toLowerCase() + (n.id ? `#${n.id}` : '') + [...n.classList].slice(0, 2).map((c) => `.${c}`).join('');
+  const up = el.parentElement && el.parentElement !== document.body ? `${one(el.parentElement)} > ` : '';
+  return `${up}${one(el)}${word ? ` "${word}"` : ''}`.slice(0, 200);
+}
+// The + of the message box: what can go with the message.
+function attachSheet() {
+  const row = (id, words, about, go) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitem', id,
+    onclick: () => { $('#attach-sheet').close(); go(); } },
+    h('span', { class: 'app-choice-main' }, h('span', {}, words), h('span', { class: 'app-choice-cap' }, about)));
+  sheet('attach-sheet', 'Add to your message', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Add to your message' },
+    row('attach-files', 'Attach photos or files', 'Anything on this device.', () => $('#file-input').click()),
+    row('attach-shot', 'Attach a screenshot', 'A picture of what you see.', () => $('#shot-input').click()),
+    row('attach-point', 'Point at something', 'Tap the part of the screen you mean.', pickElement)));
+}
+// The next tap on the page chooses the element (and does nothing else).
+function pickElement() {
+  toast('Tap the part of the screen you mean.');
+  const take = (ev) => {
+    ev.preventDefault(); ev.stopPropagation();
+    document.removeEventListener('pointerdown', take, true);
+    const swallow = (c) => { c.preventDefault(); c.stopPropagation(); document.removeEventListener('click', swallow, true); };
+    document.addEventListener('click', swallow, true);
+    setTimeout(() => document.removeEventListener('click', swallow, true), 500);
+    pickedEl = describeEl(ev.target);
+    attachDraw();
+  };
+  document.addEventListener('pointerdown', take, true);
+}
 function attachDraw() {
   const el = $('#attached');
   if (!el) return;
-  el.hidden = !chat.attach.length;
-  el.replaceChildren(...chat.attach.map((a) => attachChip(a, () => { chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
+  el.hidden = !chat.attach.length && !pickedEl;
+  el.replaceChildren(
+    ...(pickedEl ? [h('span', { class: 'app-chip', id: 'picked-chip', title: pickedEl },
+      h('span', { class: 'app-chipname' }, `Pointing at ${pickedEl}`),
+      h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': 'Stop pointing', onclick: () => { pickedEl = ''; attachDraw(); } }, '×'))] : []),
+    ...chat.attach.map((a) => attachChip(a, () => { chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
   const box = $('#message');
   updateSend();
 }
@@ -1547,7 +1595,9 @@ function send(text, quiet) {
       sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => (/\.html?$/i.test(a.path) ? sentFile(a.path) : attachChip(a, null)))) : null, text || null, queued));
   }
   for (const a of sent) { const r = relPath(a.path); if (r) chat.shared.add(r); }
-  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path) });
+  const device = command || quiet ? null : deviceNow();
+  if (device) { pickedEl = ''; attachDraw(); }
+  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device });
   flush();
 }
 
@@ -1586,7 +1636,7 @@ async function flush(open) {
         chat.mode = mode; chat.modeWant = null;
       }
       try {
-        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [] });
+        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         chat.outbox.shift();
       } catch (e) {
         if (e.type === 'session_ended' || e.type === 'not_found') {
@@ -2392,6 +2442,12 @@ async function followLog(id) {
     const first = tc.length ? `Existing tests changed, as your request needed (look at them in the diff): ${tc.join(', ')}. ` : '';
     runs.result = { ok: true, text: first + (last === 'done' || !last ? 'Done: the check passed.' : last) + cost };
   }
+  // Not done: the agent edited no file. Its last reply follows the headline in the log.
+  else if (code === 4) {
+    const at = runs.logText.lastIndexOf('nothing changed\n');
+    const said = at < 0 ? '' : runs.logText.slice(at).split('\n').slice(2).join('\n').trim();
+    runs.result = { ok: false, label: 'Nothing changed', text: `Nothing changed: the agent edited no file, so this is not done.${cost}`, details: said || null };
+  }
   else if (code === 3) runs.result = { ok: false, text: `Needs you: pick the next step above.${cost}` };
   else if (code === 2) runs.result = { ok: false, text: last.replace(/^needs you:\s*/i, 'Needs you: ') + cost };
   else runs.result = { ok: false, text: 'The run could not start or go on.', details: runs.logText };
@@ -2481,9 +2537,9 @@ function runBox() {
   });
   const result = !going && runs.result
     ? h('div', { class: 'app-result', 'data-status': runs.result.ok ? 'ok' : 'error' },
-      h('span', { class: 'ui-status' }, icon(runs.result.ok ? 'ok' : 'person'), runs.result.ok ? 'Done' : 'Needs you'),
+      h('span', { class: 'ui-status' }, icon(runs.result.ok ? 'ok' : 'person'), runs.result.ok ? 'Done' : (runs.result.label || 'Needs you')),
       h('span', {}, runs.result.text),
-      runs.result.details ? h('details', { class: 'app-raw' }, h('summary', {}, 'Details'), h('pre', {}, runs.result.details)) : null)
+      runs.result.details ? h('details', { class: 'app-raw' }, h('summary', {}, runs.result.label ? 'What the agent said' : 'Details'), h('pre', {}, runs.result.details)) : null)
     : null;
   return h('div', { class: 'ui-card app-runbox' },
     h('label', { class: 'ui-label', for: 'run-request' }, 'Start a run'),
