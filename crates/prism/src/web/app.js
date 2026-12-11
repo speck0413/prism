@@ -2049,6 +2049,10 @@ function onEvent(e) {
       chat.asks.set(e.id, { el: card });
       chat.busy = false;
       add(card);
+      // A question waits for the person: bring it into view even when the chat is scrolled back to
+      // an older message (Resend and Edit of one ask "Delete the later ones?" at the end). One that
+      // is answered by the time the frame comes (a record replayed) stays where it is.
+      requestAnimationFrame(() => { if (card.isConnected && !card.classList.contains('done')) card.scrollIntoView({ block: 'nearest' }); });
       break;
     }
     case 'answered': {

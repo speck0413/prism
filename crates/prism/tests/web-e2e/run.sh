@@ -11,7 +11,7 @@
 #   VIEWER_SHOTS=DIR   screenshots of the in-app viewer (default: $WEB_SHOTS/viewer)
 #   ACTS_SHOTS=DIR     screenshots of the message actions (default: $WEB_SHOTS/actions)
 #   MS_SHOTS=DIR       screenshots of Settings > Models > Model servers (default: $WEB_SHOTS/modelserver)
-#   WEB_E2E_ONLY=main|remote|push|viewer|actions|modelserver  run one of the scripts
+#   WEB_E2E_ONLY=main|remote|push|viewer|actions|modelserver|actions-ios  run one of the scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -34,7 +34,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-mkdir -p "$work"/{bin,t,state,cache/prism,aroot/acts,mroot/ms,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
+mkdir -p "$work"/{bin,t,state,cache/prism,aroot/acts,mroot/ms,iroot/acts,root/demo,root/other,root/build,root/stuck,proot/notify,home/shop,home/.hidden}
 cp "$repo/crates/prism-core/tests/fixtures/remote/claude" "$work/bin/claude"
 chmod +x "$work/bin/claude"
 # A fake pi for models of your own: it notes its arguments in the project folder (the only place
@@ -86,6 +86,7 @@ for p in demo other build stuck; do (cd "$work/root/$p" && "$PRISM_BIN" init >/d
 (cd "$work/proot/notify" && "$PRISM_BIN" init >/dev/null)
 (cd "$work/aroot/acts" && "$PRISM_BIN" init >/dev/null)
 (cd "$work/mroot/ms" && "$PRISM_BIN" init >/dev/null)
+(cd "$work/iroot/acts" && "$PRISM_BIN" init >/dev/null)
 # `build` passes its check once the agent made the file; `stuck` never does and asks the person.
 python3 - "$work/root" "$work/proot" <<'PY'
 import sys, re
@@ -112,7 +113,7 @@ PY
 export PRISM_BIN WEB_HOME="$work/home" WEB_ROOT="$work/root" WEB_SHOTS="${WEB_SHOTS:-${CARGO_TARGET_DIR:-$repo/target}/web-shots}"
 export REMOTE_SHOTS="${REMOTE_SHOTS:-$WEB_SHOTS/remote}" PUSH_SHOTS="${PUSH_SHOTS:-$WEB_SHOTS/push}" PUSH_ROOT="$work/proot"
 export VIEWER_SHOTS="${VIEWER_SHOTS:-$WEB_SHOTS/viewer}" ACTS_SHOTS="${ACTS_SHOTS:-$WEB_SHOTS/actions}" ACTS_ROOT="$work/aroot"
-export MS_SHOTS="${MS_SHOTS:-$WEB_SHOTS/modelserver}" MS_ROOT="$work/mroot"
+export MS_SHOTS="${MS_SHOTS:-$WEB_SHOTS/modelserver}" MS_ROOT="$work/mroot" IOS_ROOT="$work/iroot"
 mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS" "$ACTS_SHOTS" "$MS_SHOTS"
 only="${WEB_E2E_ONLY:-}"
 if [ -z "$only" ] || [ "$only" = main ]; then node "$here/e2e.cjs"; fi
@@ -120,5 +121,6 @@ if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/re
 if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
 if [ -z "$only" ] || [ "$only" = viewer ]; then node "$here/viewer.cjs"; fi
 if [ -z "$only" ] || [ "$only" = actions ]; then node "$here/actions.cjs"; fi
+if [ -z "$only" ] || [ "$only" = actions-ios ]; then node "$here/actions-ios.cjs"; fi
 if [ -z "$only" ] || [ "$only" = modelserver ]; then node "$here/modelserver.cjs"; fi
 echo "screenshots: $WEB_SHOTS $REMOTE_SHOTS $PUSH_SHOTS $VIEWER_SHOTS"
