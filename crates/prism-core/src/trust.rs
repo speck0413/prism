@@ -237,6 +237,50 @@ pub fn hash_matching(root: &Path, patterns: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Test-file layouts every run protects, whatever `[checks] test_glob` says: the usual test
+/// folders at any depth and the usual test-file names. Only files that exist when the run starts
+/// are held (a change or a deletion stops the run); new test files are always allowed.
+pub const DEFAULT_TEST_GLOB: &str = "test/** tests/** spec/** specs/** e2e/** __tests__/** \
+    **/test/** **/tests/** **/spec/** **/specs/** **/e2e/** **/__tests__/** \
+    **/*.test.* **/*.spec.* **/*_test.* **/*_spec.* **/test_*.* **/*Test.java **/*Tests.cs";
+
+/// Files the check command itself runs, found without reading prose: every word of the command
+/// that is a relative path of an existing file inside the workspace (`node test/public.js`,
+/// `pytest checks/run.py -x`). Options, absolute paths, `..` and Prism's own folders are skipped.
+pub fn check_files(root: &Path, cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in cmd.split_whitespace() {
+        let w = w.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|' | '(' | ')'));
+        let w = w.strip_prefix("./").unwrap_or(w);
+        if w.is_empty()
+            || w.starts_with(['-', '/', '~'])
+            || w.contains("..")
+            || w.starts_with(".prism/")
+            || w.starts_with(".git/")
+            || w.starts_with("node_modules/")
+            || w.starts_with("target/")
+        {
+            continue;
+        }
+        if root.join(w).is_file() && !out.iter().any(|o| o == w) {
+            out.push(w.to_string());
+        }
+    }
+    out
+}
+
+/// The hashes of every protected file: the configured glob, the default layouts and the files
+/// the check command runs.
+pub fn frozen_hashes(root: &Path, glob: &str, check_cmd: &str) -> BTreeMap<String, String> {
+    let mut out = hash_matching(root, &format!("{glob} {DEFAULT_TEST_GLOB}"));
+    for f in check_files(root, check_cmd) {
+        if let Ok(bytes) = std::fs::read(root.join(&f)) {
+            out.insert(f, sha256_text(&bytes));
+        }
+    }
+    out
+}
+
 /// Build artefacts are never tests: drop files git ignores (tracked files are never "ignored").
 /// Outside a git repo, or when git is missing, nothing is dropped.
 fn drop_ignored(root: &Path, out: &mut BTreeMap<String, String>) {
@@ -335,6 +379,43 @@ pub fn trust_extensions(ws: &Workspace) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frozen_set_covers_usual_layouts_and_files_the_check_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = tmp.path();
+        for f in [
+            "test/public.js",
+            "spec/a.rb",
+            "pkg/__tests__/x.js",
+            "pkg/foo_test.go",
+            "pkg/test_foo.py",
+            "src/a.spec.ts",
+            "checks/run.sh",
+            "src/main.js",
+        ] {
+            let p = r.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let got: Vec<String> = frozen_hashes(r, "", "bash ./checks/run.sh -x src/main.js nope.js")
+            .into_keys()
+            .collect();
+        for f in [
+            "test/public.js",
+            "spec/a.rb",
+            "pkg/__tests__/x.js",
+            "pkg/foo_test.go",
+            "pkg/test_foo.py",
+            "src/a.spec.ts",
+            "checks/run.sh",
+            "src/main.js",
+        ] {
+            assert!(got.contains(&f.to_string()), "{f} in {got:?}");
+        }
+        assert_eq!(got.len(), 8, "{got:?}");
+        assert!(check_files(r, "cat ../x /etc/passwd").is_empty());
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {

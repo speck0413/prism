@@ -536,7 +536,7 @@ fn run_locked(
     let before = if opts.unfrozen {
         Default::default()
     } else {
-        trust::hash_matching(&ws.root, &freeze)
+        trust::frozen_hashes(&ws.root, &freeze, gate.as_deref().unwrap_or(""))
     };
     let lists = list_texts(&ws.root, &before);
     let hide = if opts.blind {
@@ -772,7 +772,7 @@ fn run_locked(
         }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
-            let now_hashes = trust::hash_matching(&ws.root, &freeze);
+            let now_hashes = trust::frozen_hashes(&ws.root, &freeze, gate.as_deref().unwrap_or(""));
             let mut bad = changed(&before, &now_hashes, &opts.own, &lists, &ws.root);
             // What the review accepted stays accepted only while it is byte for byte as reviewed.
             bad.retain(|f| {
@@ -813,7 +813,18 @@ fn run_locked(
             Some(c) => c,
             // Nothing the agent did not write to judge by: the agent's word stands, and says so.
             None if need == Tests::Off && missing.is_none() && pending_tests.is_empty() => {
-                return Ok(Outcome::Done)
+                // The agent's word stands, but only when it says it is done: a
+                // `changes_needed` is not a verdict that ends the run done.
+                if signal == Signal::ChangesNeeded {
+                    return held(
+                        say(
+                            "stalled_blocked",
+                            &[("model", &rung.model), ("note", &note)],
+                        ),
+                        &note,
+                    );
+                }
+                return Ok(Outcome::Done);
             }
             None if !pending_tests.is_empty() => {
                 // Nothing ran, so there is nothing to review: today's stop.
@@ -873,7 +884,8 @@ fn run_locked(
                                 "",
                             ));
                         }
-                        let now_hashes = trust::hash_matching(&ws.root, &freeze);
+                        let now_hashes =
+                            trust::frozen_hashes(&ws.root, &freeze, gate.as_deref().unwrap_or(""));
                         for f in &pending_tests {
                             // A deleted test is accepted as deleted (empty hash).
                             let h = now_hashes.get(f).cloned().unwrap_or_default();

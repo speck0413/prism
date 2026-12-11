@@ -75,6 +75,10 @@ e2e = "npx playwright test"      # end-to-end check; `prism init` writes
                                  # one that fits the project it finds (Cargo.toml, package.json, pytest)
 e2e_list = "npx playwright test --list"   # must exit 0: the tests are found
 test_glob = "tests/** e2e/** **/*.spec.* **/*.test.*"   # test files a run may not change
+# Always protected as well, whatever test_glob says: the usual test layouts (test/, tests/, spec/,
+# e2e/, __tests__/ at any depth; *.test.*, *.spec.*, *_test.*, *_spec.*, test_*.*) and every file named
+# as a word of the check command (`node test/public.js`). Changing or deleting one that existed
+# when the run started holds the run (unless the review says `TESTS: expected`); new files are fine.
 
 [models]
 catalogue_url = "https://models.dev/api.json"
@@ -660,7 +664,7 @@ file or mechanism. Nothing is added automatically (every backend process gets
 ## System prompt (pi-derived default, `prompts/system.md`)
 Templated with `{{tools}}`, `{{context}}`, `{{cwd}}`. Empty sections are dropped.
 ```
-You are a coding assistant running inside prism, a coding agent prism. Help users inspect files, run commands, and modify code.
+You are a coding agent in prism.
 
 <tools>
 {{tools}}
@@ -669,7 +673,6 @@ You are a coding assistant running inside prism, a coding agent prism. Help user
 <rules>
 - Use bash for file operations like ls, rg, find
 - Be concise in your responses
-- Show file paths clearly when working with files
 - Question the user's assumptions and say plainly when you disagree or know a better way.
 - Do not guess at unclear requirements: ask. If you made a choice nobody stated, add one line to your reply: `Assumed: <the choice>`.
 - Never claim something works unless you checked it.

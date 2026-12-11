@@ -436,6 +436,49 @@ fn a_typed_answer_picks_an_option_and_enter_takes_the_default() {
 }
 
 #[test]
+fn a_test_in_a_usual_folder_or_one_the_check_runs_is_frozen_but_new_tests_are_allowed() {
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write("test/public.js", "ok(1)\n");
+    env.hook(1, "echo 'ok(2)' > test/public.js");
+    let out = env.with(&["run", "make it work"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("test/public.js"), "{}", text(&out));
+    // A file the check command names is held even outside test folders.
+    let c = Env::new(Some("sh checks/verify.sh"));
+    c.write("CLAUDE.md", GOOD_RULES);
+    c.write("checks/verify.sh", "exit 1\n");
+    c.hook(1, "echo 'exit 0' > checks/verify.sh");
+    let out = c.with(&["run", "make it work"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // New test files are fine.
+    let n = Env::new(Some("true"));
+    n.write("CLAUDE.md", GOOD_RULES);
+    n.hook(1, "mkdir -p test && echo 'ok(1)' > test/new.js");
+    n.ok(&["run", "add a test"]);
+}
+
+#[test]
+fn the_exit_code_follows_the_verdict_not_the_agents_changes_needed_word() {
+    // No check to judge by: a `changes_needed` is never "done".
+    let env = Env::new(Some(""));
+    env.write("CLAUDE.md", GOOD_RULES);
+    std::fs::write(
+        env.path("t/reply.1"),
+        "SIGNAL: changes_needed could not finish",
+    )
+    .unwrap();
+    let out = env.with(&["run", "make it work"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    // With a check, the check decides: green is done whatever the agent signalled.
+    let g = Env::new(Some("true"));
+    g.write("CLAUDE.md", GOOD_RULES);
+    std::fs::write(g.path("t/reply.1"), "SIGNAL: changes_needed unsure").unwrap();
+    let out = g.with(&["run", "make it work"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+#[test]
 fn a_green_check_the_agent_got_by_editing_the_tests_does_not_count() {
     let env = Env::new(Some("true"));
     env.write("CLAUDE.md", GOOD_RULES);
