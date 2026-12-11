@@ -429,8 +429,13 @@ impl App {
                 for l in lines {
                     self.log(l);
                 }
+                let tests = self
+                    .ws()
+                    .map(prism_core::run::tests_changed_words)
+                    .filter(|w| !w.is_empty())
+                    .map_or(String::new(), |w| format!("{w} "));
                 self.runs.result = Some(match o {
-                    Outcome::Done => (true, format!("Done: the check passed. Cost {cost}.")),
+                    Outcome::Done => (true, format!("{tests}Done: the check passed. Cost {cost}.")),
                     Outcome::Left => (
                         true,
                         format!("Stopped. Your files stay as they are. Cost {cost}."),

@@ -457,6 +457,80 @@ fn a_green_check_the_agent_got_by_editing_the_tests_does_not_count() {
     w.ok(&["run", "--unfrozen", "write tests"]);
 }
 
+/// A workspace with the review on, one old test, and a request that rewrites it (`hook 1`).
+fn reviewed_test_change(reply: &str) -> (Env, Output) {
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write(
+        "tests/a.test.js",
+        "expect(price()).toBe(10)\nexpect(tax()).toBe(1)\n",
+    );
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, set_toml(&t, "review", "enabled", "true")).unwrap();
+    env.hook(1, "echo 'expect(price()).toBe(12)' > tests/a.test.js");
+    std::fs::write(env.path("t/reply.2"), reply).unwrap();
+    let out = env.with(&["run", "make the price 12"], "");
+    (env, out)
+}
+
+#[test]
+fn a_test_change_the_review_says_follows_from_the_request_ends_done_with_the_file_listed_first() {
+    let (env, out) = reviewed_test_change("TESTS: expected\\nSIGNAL: done");
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{t}");
+    assert_eq!(env.calls(), 2, "run, review");
+    assert!(env.stdin(2).contains("tests/a.test.js"), "{}", env.stdin(2));
+    let (listed, done) = (
+        t.find("tests/a.test.js").expect(&t),
+        t.rfind("done").unwrap(),
+    );
+    assert!(
+        listed < done,
+        "the changed test is listed before the end: {t}"
+    );
+    assert!(t.contains("Existing tests changed"), "{t}");
+    let state =
+        std::fs::read_to_string(env.workspace().join(".prism/runs/run-state.json")).unwrap();
+    assert!(state.contains("tests/a.test.js"), "{state}");
+}
+
+#[test]
+fn a_test_change_the_review_calls_weakening_still_stops_the_run() {
+    let (env, out) = reviewed_test_change("TESTS: weakened tests/a.test.js\\nSIGNAL: done");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("changed tests that existed"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(env.calls(), 2);
+    // No verdict line at all is no permission either.
+    let (_, out) = reviewed_test_change("SIGNAL: done");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
+#[test]
+fn a_weakened_test_that_the_request_never_asked_for_stops_even_when_the_check_is_green() {
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write(
+        "tests/a.test.js",
+        "expect(price()).toBe(10)\nexpect(tax()).toBe(1)\n",
+    );
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, set_toml(&t, "review", "enabled", "true")).unwrap();
+    env.hook(1, "echo 'expect(price()).toBe(10)' > tests/a.test.js");
+    std::fs::write(
+        env.path("t/reply.2"),
+        "The tax assertion was deleted.\\nTESTS: weakened tests/a.test.js\\nSIGNAL: done",
+    )
+    .unwrap();
+    let out = env.with(&["run", "fix the rounding"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+}
+
 #[test]
 fn a_blind_run_hides_the_folders_from_every_command_and_from_read() {
     let env = Env::new(Some("true"));

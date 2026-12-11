@@ -239,6 +239,25 @@ pub fn pending(ws: &Workspace) -> Option<Recommendation> {
     RunState::load(ws, 0, "run").and_then(|s| s.needs_you)
 }
 
+/// The existing tests the last run changed and the review accepted as following from the
+/// request (empty when none): listed first in every front end's summary of a finished run.
+pub fn tests_changed(ws: &Workspace) -> Vec<String> {
+    RunState::load(ws, 0, "run").map_or_else(Vec::new, |s| s.tests_changed)
+}
+
+/// The words after a finished run's summary that name the changed tests (empty when none).
+pub fn tests_changed_words(ws: &Workspace) -> String {
+    let files = tests_changed(ws);
+    if files.is_empty() {
+        return String::new();
+    }
+    templates::message(
+        Some(ws),
+        "run_tests_expected",
+        &[("files", &files.join(", "))],
+    )
+}
+
 /// Answer the stopped run with option `id` (`text` for add-fact and split) and run on, as
 /// `prism run --continue --option id --text text` does; for the windows of the app.
 pub fn answer(
@@ -542,6 +561,13 @@ fn run_locked(
         && matches!(opts.tests, Tests::Off | Tests::Final)
         && !opts.unfrozen
         && !opts.blind);
+    // An ordinary run may change an existing test when the request needs it: the review decides
+    // from the diff (`TESTS:` line). Not for a build (its cards' tests are the spec), a blind
+    // run, `--unfrozen` (nothing to judge) or with the review off (nobody to judge).
+    let judge_tests = review_judges_tests(opts, cfg.review.enabled);
+    // Changed tests waiting for that verdict, and those the review accepted (name -> hash).
+    let mut pending_tests: Vec<String> = Vec::new();
+    let mut accepted: std::collections::BTreeMap<String, String> = Default::default();
     // The list keys of the harnesses that said they are unavailable during this run.
     let mut unavailable: Vec<String> = Vec::new();
     let mut ri = 0usize;
@@ -710,19 +736,15 @@ fn run_locked(
         // A stop after a call keeps the options in the run-state file, so every front end shows
         // it as needs-you and can answer it (`prism run --continue --option ...`).
         let mut held = |why: String, tried: &str| -> Result<Outcome> {
-            let mut rec = recommend(
+            Ok(hold(
                 ws,
                 setup,
-                ri,
-                &rungs,
+                &mut state,
+                (ri, &rungs),
                 gate.as_deref().unwrap_or(""),
-                "",
+                why,
                 tried,
-            );
-            rec.why = why.clone();
-            state.needs_you = Some(rec);
-            state.save(ws);
-            Ok(Outcome::NeedsYou { why })
+            ))
         };
         if let Some(rule) = &out.guard_tripped {
             return held(format!("guard tripped: {rule}"), "");
@@ -750,15 +772,20 @@ fn run_locked(
         }
         let (signal, note) = parse_signal(&out.last_text);
         if !opts.unfrozen {
-            let bad = changed(
-                &before,
-                &trust::hash_matching(&ws.root, &freeze),
-                &opts.own,
-                &lists,
-                &ws.root,
-            );
+            let now_hashes = trust::hash_matching(&ws.root, &freeze);
+            let mut bad = changed(&before, &now_hashes, &opts.own, &lists, &ws.root);
+            // What the review accepted stays accepted only while it is byte for byte as reviewed.
+            bad.retain(|f| {
+                accepted.get(f).map(String::as_str)
+                    != Some(now_hashes.get(f).map_or("", String::as_str))
+            });
             if !bad.is_empty() {
-                return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
+                if !judge_tests || reviewed {
+                    return held(say("run_tests_changed", &[("files", &bad.join(", "))]), "");
+                }
+                pending_tests = bad;
+            } else {
+                pending_tests.clear();
             }
         }
         // A package that would not install is red only when the check cannot pass without it: the
@@ -785,7 +812,14 @@ fn run_locked(
         let cmd = match now {
             Some(c) => c,
             // Nothing the agent did not write to judge by: the agent's word stands, and says so.
-            None if need == Tests::Off && missing.is_none() => return Ok(Outcome::Done),
+            None if need == Tests::Off && missing.is_none() && pending_tests.is_empty() => {
+                return Ok(Outcome::Done)
+            }
+            None if !pending_tests.is_empty() => {
+                // Nothing ran, so there is nothing to review: today's stop.
+                let files = pending_tests.join(", ");
+                return held(say("run_tests_changed", &[("files", &files)]), "");
+            }
             None => String::new(),
         };
         let cmd = &cmd;
@@ -812,11 +846,48 @@ fn run_locked(
                     let left = (cfg.budget.run_usd > 0.0)
                         .then_some(cfg.budget.run_usd - state.spent_usd)
                         .filter(|l| *l > 0.0);
-                    let found = review(ws, setup, opts, &request, left, &mut state, log);
+                    let seen = review(
+                        ws,
+                        setup,
+                        opts,
+                        &request,
+                        &pending_tests,
+                        left,
+                        &mut state,
+                        log,
+                    );
                     if crate::stop::cancelled() {
                         return Ok(stopped_by_person(ws));
                     }
-                    let Some(findings) = found else {
+                    if !pending_tests.is_empty() {
+                        // Only an explicit `TESTS: expected` lets the changed tests through.
+                        if seen.tests != Some(true) {
+                            let files = pending_tests.join(", ");
+                            return Ok(hold(
+                                ws,
+                                setup,
+                                &mut state,
+                                (ri, &rungs),
+                                gate.as_deref().unwrap_or(""),
+                                say("run_tests_changed", &[("files", &files)]),
+                                "",
+                            ));
+                        }
+                        let now_hashes = trust::hash_matching(&ws.root, &freeze);
+                        for f in &pending_tests {
+                            // A deleted test is accepted as deleted (empty hash).
+                            let h = now_hashes.get(f).cloned().unwrap_or_default();
+                            accepted.insert(f.clone(), h);
+                        }
+                        state.tests_changed = pending_tests.clone();
+                        state.save(ws);
+                        log(&say(
+                            "run_tests_expected",
+                            &[("files", &pending_tests.join(", "))],
+                        ));
+                        pending_tests.clear();
+                    }
+                    let Some(findings) = seen.findings else {
                         return Ok(Outcome::Done);
                     };
                     prompt = templates::text(Some(ws), "review-fix", &[("findings", &findings)]);
@@ -878,18 +949,70 @@ fn run_locked(
     }
 }
 
-/// The fresh, read-only look at a change whose check passed: the findings when the reviewer
-/// signals `changes_needed`, else `None` (also when the review itself could not run: it only
-/// ever adds, it never blocks). Prism reads the signal; the findings are passed on as written.
+/// A stop after a call keeps the options in the run-state file, so every front end shows it as
+/// needs-you and can answer it (`prism run --continue --option ...`).
+fn hold(
+    ws: &Workspace,
+    setup: &Setup,
+    state: &mut RunState,
+    (ri, rungs): (usize, &[Rung]),
+    cmd: &str,
+    why: String,
+    tried: &str,
+) -> Outcome {
+    let mut rec = recommend(ws, setup, ri, rungs, cmd, "", tried);
+    rec.why = why.clone();
+    state.needs_you = Some(rec);
+    state.save(ws);
+    Outcome::NeedsYou { why }
+}
+
+/// What the review said: the findings when it signalled `changes_needed` (else `None`, also when
+/// the review itself could not run: it only ever adds, it never blocks), and, when changed tests
+/// were put to it, its `TESTS:` verdict (`Some(true)` only for an explicit `expected`).
+struct Seen {
+    findings: Option<String>,
+    tests: Option<bool>,
+}
+
+/// The reviewer's `TESTS:` line: `expected` (the changes follow from the request) or
+/// `weakened <files>`. Anything else, or no line, is no verdict.
+fn parse_tests(text: &str) -> Option<bool> {
+    let line = text.lines().rev().find_map(|l| {
+        let l: String = l.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+        l.trim()
+            .strip_prefix("TESTS:")
+            .map(|r| r.trim().to_string())
+    })?;
+    let word = line
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';']);
+    match word {
+        "expected" => Some(true),
+        "weakened" => Some(false),
+        _ => None,
+    }
+}
+
+/// The fresh, read-only look at a change whose check passed. Prism reads the signals; the
+/// findings are passed on as written. `tests` names the existing tests the run changed, for the
+/// reviewer to judge against the request.
+#[allow(clippy::too_many_arguments)]
 fn review(
     ws: &Workspace,
     setup: &Setup,
     opts: &Opts,
     request: &str,
+    tests: &[String],
     left: Option<f64>,
     state: &mut RunState,
     log: &mut dyn FnMut(&str),
-) -> Option<String> {
+) -> Seen {
+    let none = Seen {
+        findings: None,
+        tests: None,
+    };
     let cfg = &setup.config;
     let model = match cfg.review.model.trim() {
         "" => cfg.route.small.clone(),
@@ -922,7 +1045,11 @@ fn review(
         prompt: templates::text(
             Some(ws),
             "review",
-            &[("request", request), ("spec_file", spec_file)],
+            &[
+                ("request", request),
+                ("spec_file", spec_file),
+                ("test_files", &tests.join(", ")),
+            ],
         ),
         agent: Some(agent),
         model: Some(model),
@@ -936,22 +1063,39 @@ fn review(
         },
         ..Call::default()
     };
-    let out = dispatch(ws, setup, call).ok()?;
+    let Ok(out) = dispatch(ws, setup, call) else {
+        return none;
+    };
     state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
     state.save(ws);
     if out.error.is_some() || out.unavailable.is_some() || out.guard_tripped.is_some() {
-        return None;
+        return none;
     }
+    let tests = (!tests.is_empty())
+        .then(|| parse_tests(&out.last_text))
+        .flatten();
     let (signal, note) = parse_signal(&out.last_text);
-    if signal != Signal::ChangesNeeded {
-        return None;
+    if signal != Signal::ChangesNeeded || tests == Some(false) {
+        return Seen {
+            findings: None,
+            tests,
+        };
     }
     log(&templates::message(
         Some(ws),
         "run_review_found",
         &[("lines", &note)],
     ));
-    Some(out.last_text.trim().to_string())
+    Seen {
+        findings: Some(out.last_text.trim().to_string()),
+        tests,
+    }
+}
+
+/// Whether the review may judge a changed existing test: only an ordinary run with the review on.
+/// A build's cards, a blind run and `--unfrozen` keep their rules.
+fn review_judges_tests(opts: &Opts, review_on: bool) -> bool {
+    review_on && opts.tests == Tests::Off && !opts.unfrozen && !opts.blind
 }
 
 /// With `auto` on the last size there is no retry: the first failure stops.
@@ -1064,6 +1208,37 @@ fn handoff(ws: &Workspace, request: &str, cmd: &str, ruled_out: &str, log_tail: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_ordinary_run_lets_the_review_judge_changed_tests() {
+        use super::*;
+        let run = Opts::default();
+        assert!(review_judges_tests(&run, true));
+        assert!(!review_judges_tests(&run, false), "no review, no judge");
+        for t in [Tests::Setup, Tests::Card, Tests::Final] {
+            let build = Opts {
+                tests: t,
+                ..Opts::default()
+            };
+            assert!(!review_judges_tests(&build, true), "{t:?} stays frozen");
+        }
+        let blind = Opts {
+            blind: true,
+            ..Opts::default()
+        };
+        assert!(!review_judges_tests(&blind, true));
+    }
+
+    #[test]
+    fn the_tests_line_is_a_verdict_only_when_explicit() {
+        use super::parse_tests;
+        assert_eq!(parse_tests("x\nTESTS: expected\nSIGNAL: done"), Some(true));
+        assert_eq!(
+            parse_tests("**TESTS: weakened a.js**\nSIGNAL: done"),
+            Some(false)
+        );
+        assert_eq!(parse_tests("TESTS: unsure\nSIGNAL: done"), None);
+        assert_eq!(parse_tests("SIGNAL: done"), None);
+    }
     #[test]
     fn every_card_of_a_build_may_run_the_check_script_and_an_ordinary_run_may_not() {
         for t in [Tests::Setup, Tests::Card, Tests::Final] {

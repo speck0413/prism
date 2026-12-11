@@ -59,6 +59,7 @@ esc_bad_option: That option is not on offer here.
 esc_need_text: That option needs a line of text: add --text "...".
 run_install_failed: The agent couldn't install a package it needed ({{name}}). Reopen with a note to say what to use instead.
 gate_files_changed: Gate files changed during the run: {{files}}. These are Prism's own settings, agents and prompts, which decide how the work is checked, so nothing was checked or accepted. Look at the change (for example `git diff .prism`). If you made it, run again (or `prism run --continue`, or Retry on the card) to approve the files as they are now; if you did not, put them back first.
+run_tests_expected: Existing tests changed, and the review found the change follows from your request ({{files}}). Look at them in the diff.
 run_tests_changed: The agent changed tests that existed before the run ({{files}}), so a green check would prove nothing. Look at the change, then run again.
 route_start: Starting on {{model}} (the small size), low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on {{model}} (the small size), low effort. A check that fails twice stops the run and asks you what next.

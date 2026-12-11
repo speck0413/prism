@@ -2382,7 +2382,12 @@ async function followLog(id) {
   const cost = ` Cost ${usd(Math.max(0, spentSoFar() - runs.spentBefore))}.`;
   const last = lastLine(runs.logText);
   const code = res.exit_code;
-  if (code === 0) runs.result = { ok: true, text: (last === 'done' || !last ? 'Done: the check passed.' : last) + cost };
+  if (code === 0) {
+    // Existing tests the run changed because the request needed it: shown first.
+    const tc = (runs.state && runs.state.tests_changed) || [];
+    const first = tc.length ? `Existing tests changed, as your request needed (look at them in the diff): ${tc.join(', ')}. ` : '';
+    runs.result = { ok: true, text: first + (last === 'done' || !last ? 'Done: the check passed.' : last) + cost };
+  }
   else if (code === 3) runs.result = { ok: false, text: `Needs you: pick the next step above.${cost}` };
   else if (code === 2) runs.result = { ok: false, text: last.replace(/^needs you:\s*/i, 'Needs you: ') + cost };
   else runs.result = { ok: false, text: 'The run could not start or go on.', details: runs.logText };

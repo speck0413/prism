@@ -479,6 +479,23 @@ let page;
     await row.locator('pre').waitFor();
     await shot(page, 'runs-details');
 
+    // An existing test the request needs changed: the review says it follows, the run ends done,
+    // and the page lists the changed test first.
+    const buildDir = path.join(ROOT, 'build');
+    fs.mkdirSync(`${buildDir}/tests`, { recursive: true });
+    fs.writeFileSync(`${buildDir}/tests/old.test.js`, 'expect(price()).toBe(10)\n');
+    k = nextShot();
+    fs.writeFileSync(`${D}/hook.${k}`, `echo 'expect(price()).toBe(12)' > tests/old.test.js`);
+    fs.writeFileSync(`${D}/reply.${k + 1}`, 'TESTS: expected\\nSIGNAL: done');
+    await ask.fill('make the price 12');
+    await page.getByRole('button', { name: 'Start' }).click();
+    await page.getByText('Existing tests changed', { exact: false }).waitFor({ timeout: 30000 });
+    const doneText = await page.locator('.app-result').innerText();
+    check(doneText.includes('tests/old.test.js') && doneText.includes('Done: the check passed.'), `a followed test change ends done and lists the file (${doneText})`);
+    check(doneText.indexOf('tests/old.test.js') < doneText.indexOf('Done: the check passed.'), 'the changed test is listed first');
+    check(await page.getByRole('group', { name: 'A run needs you' }).count() === 0, 'no stop for a change the request needed');
+    await shot(page, 'runs-tests-changed');
+
     // A run whose check keeps failing stops and asks; the card has the choices of the desktop app.
     await openProject('stuck');
     await tab('Runs');

@@ -127,6 +127,10 @@ pub struct RunState {
     /// Set while the run waits for the user: what failed and the options to pick from.
     #[serde(default)]
     pub needs_you: Option<Recommendation>,
+    /// Existing tests this run changed and the review judged to follow from the request: the run
+    /// ended done with them in the diff, and every front end lists them first.
+    #[serde(default)]
+    pub tests_changed: Vec<String>,
 }
 
 /// What a run that failed its check twice shows the user, and keeps in the run-state file so a
