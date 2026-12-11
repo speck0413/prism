@@ -1,5 +1,6 @@
-//! `.prism/memory.md`: facts the user asked to remember, one `- fact` per line.
-//! Nothing is ever added automatically.
+//! `.prism/memory.md`: the rules we keep, one `- rule` per line, always sent with every call (up
+//! to `[context] rules_max_chars`). Nothing is ever added automatically: a person adds a rule, or
+//! taps Keep on one the agent proposed.
 
 use crate::workspace::Workspace;
 use anyhow::{bail, Context, Result};
@@ -13,18 +14,71 @@ pub fn read(ws: &Workspace) -> Result<String> {
     std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
 }
 
-/// Append `- <fact>`.
+/// The most characters of rules that are sent.
+pub fn cap(ws: &Workspace) -> usize {
+    crate::config::Config::load(ws).map_or(1500, |c| c.context.rules_max_chars)
+}
+
+/// The rules as they are sent: the lines that fit in `cap` characters, in order.
+pub fn sent(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if out.chars().count() + line.chars().count() + 1 > cap {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A plain warning when the rules are over the cap (the last lines are then not sent).
+pub fn warning(ws: &Workspace) -> Option<String> {
+    let (n, cap) = (read(ws).ok()?.chars().count(), cap(ws));
+    (n > cap).then(|| over_words(ws, n, cap))
+}
+
+fn over_words(ws: &Workspace, n: usize, cap: usize) -> String {
+    crate::templates::message(
+        Some(ws),
+        "rules_over",
+        &[("n", &n.to_string()), ("cap", &cap.to_string())],
+    )
+}
+
+/// The rule an agent proposed: the final line of its reply, `SIGNAL: rule <one line>`.
+pub fn proposed(reply: &str) -> Option<String> {
+    let last = reply.lines().rev().find(|l| !l.trim().is_empty())?;
+    let last: String = last.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+    let rule = last.trim().strip_prefix("SIGNAL: rule ")?.trim();
+    (!rule.is_empty()).then(|| rule.to_string())
+}
+
+/// Append `- <rule>`; refused when the rules would pass the cap.
 pub fn add(ws: &Workspace, fact: &str) -> Result<()> {
     let fact = fact.trim();
     if fact.is_empty() || fact.contains('\n') {
-        bail!("a memory is one non-empty line");
+        bail!("a rule is one non-empty line");
     }
     let mut text = read(ws)?;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     text.push_str(&format!("- {fact}\n"));
+    check_cap(ws, &text)?;
     write(ws, &text)
+}
+
+fn check_cap(ws: &Workspace, text: &str) -> Result<()> {
+    let (n, cap) = (text.chars().count(), cap(ws));
+    if n > cap {
+        bail!(crate::templates::message(
+            Some(ws),
+            "rules_full",
+            &[("n", &n.to_string()), ("cap", &cap.to_string())]
+        ));
+    }
+    Ok(())
 }
 
 /// Remove line `n` (1-based) and return it.
@@ -32,7 +86,7 @@ pub fn forget(ws: &Workspace, n: usize) -> Result<String> {
     let text = read(ws)?;
     let mut lines: Vec<&str> = text.lines().collect();
     if n == 0 || n > lines.len() {
-        bail!("no memory line {n} ({} lines)", lines.len());
+        bail!("no rule {n} ({} lines)", lines.len());
     }
     let removed = lines.remove(n - 1).to_string();
     let mut out = lines.join("\n");
@@ -80,5 +134,34 @@ mod tests {
         let (_t, ws) = ws();
         assert!(add(&ws, "  ").is_err());
         assert!(add(&ws, "a\nb").is_err());
+    }
+
+    #[test]
+    fn a_proposed_rule_is_the_final_signal_line_only() {
+        assert_eq!(
+            proposed("Done.\n\nSIGNAL: rule totals show two decimals\n").as_deref(),
+            Some("totals show two decimals")
+        );
+        assert_eq!(proposed("SIGNAL: rule x\nmore text"), None);
+        assert_eq!(proposed("SIGNAL: rule  "), None);
+        assert_eq!(proposed("we could add a SIGNAL: rule later"), None);
+    }
+
+    #[test]
+    fn the_cap_refuses_a_rule_and_the_prompt_keeps_whole_lines() {
+        let (_t, ws) = ws();
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        std::fs::write(
+            ws.dir().join("prism.toml"),
+            "[context]\nrules_max_chars = 20\n",
+        )
+        .unwrap();
+        add(&ws, "0123456789").unwrap();
+        let e = add(&ws, "0123456789").unwrap_err().to_string();
+        assert!(e.contains("full") && e.contains("20"), "{e}");
+        assert_eq!(sent("- aaaa\n- bbbb\n- cccc\n", 15), "- aaaa\n- bbbb\n");
+        assert!(warning(&ws).is_none());
+        std::fs::write(ws.memory_path(), "- aaaaaaaaaa\n- bbbbbbbbbb\n").unwrap();
+        assert!(warning(&ws).unwrap().contains("left out"));
     }
 }

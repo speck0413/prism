@@ -155,6 +155,7 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
     }
     let memory = crate::memory::read(ws)?;
     if !memory.trim().is_empty() {
+        let kept = crate::memory::sent(&memory, crate::memory::cap(ws));
         out.push(Entry {
             name: "memory".into(),
             description: msg(
@@ -162,7 +163,7 @@ pub fn entries(ws: &Workspace) -> Result<Vec<Entry>> {
                 "ctx_memory_desc",
                 &[("lines", &memory.lines().count().to_string())],
             ),
-            inline_text: Some(memory),
+            inline_text: Some(kept),
         });
     }
     for s in crate::skills::list(ws)? {
@@ -212,13 +213,14 @@ fn workspace_designs(ws: &Workspace) -> Vec<String> {
     names
 }
 
-/// The prompt's `{{context}}` section: short rules and memory inline, everything else as manifest
+/// The prompt's `{{context}}` section: short rules files inline, the rules we keep always, everything else as manifest
 /// lines. Empty when there is nothing to show.
 pub fn render(entries: &[Entry], inline_max_chars: usize, preface: &str) -> String {
     let inline = |e: &&Entry| {
-        e.inline_text
-            .as_ref()
-            .is_some_and(|t| t.chars().count() <= inline_max_chars)
+        e.name == "memory"
+            || e.inline_text
+                .as_ref()
+                .is_some_and(|t| t.chars().count() <= inline_max_chars)
     };
     let rules: Vec<&Entry> = entries
         .iter()
@@ -260,9 +262,10 @@ fn manifest_lines(entries: &[Entry], inline_max_chars: usize) -> String {
     entries
         .iter()
         .filter(|e| {
-            e.inline_text
-                .as_ref()
-                .is_none_or(|t| t.chars().count() > inline_max_chars)
+            e.name != "memory"
+                && e.inline_text
+                    .as_ref()
+                    .is_none_or(|t| t.chars().count() > inline_max_chars)
         })
         .map(|e| format!("- {}: {}", e.name, e.description))
         .collect::<Vec<_>>()
@@ -496,6 +499,24 @@ mod tests {
         );
         let out = render(&e, 3, PREFACE);
         assert_eq!(out, format!("{PREFACE}\n- rules:AGENTS.md: project rules"));
+    }
+
+    #[test]
+    fn the_rules_we_keep_are_always_sent_even_when_nothing_else_is_inlined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        std::fs::write(
+            ws.dir().join("prism.toml"),
+            "[context]\nrules_max_chars = 30\n",
+        )
+        .unwrap();
+        std::fs::write(ws.memory_path(), "- one rule\n- two rule\n- three rule\n").unwrap();
+        // A lean chat turn (nothing inlined) and a run both carry the lines that fit the cap.
+        for inline_max in [0, 2000] {
+            let out = section_inlining(&ws, inline_max).unwrap();
+            assert_eq!(out, "<memory>\n- one rule\n- two rule\n</memory>", "{out}");
+        }
     }
 
     #[test]

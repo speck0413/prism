@@ -1260,7 +1260,11 @@ pub fn remember(fact: &str) -> Result<()> {
 }
 
 pub fn memory_show(numbered: bool) -> Result<()> {
-    let text = memory::read(&workspace()?)?;
+    let ws = workspace()?;
+    let text = memory::read(&ws)?;
+    if let Some(w) = memory::warning(&ws) {
+        eprintln!("warning: {w}");
+    }
     if numbered {
         for (i, l) in text.lines().enumerate() {
             println!("{}: {l}", i + 1);

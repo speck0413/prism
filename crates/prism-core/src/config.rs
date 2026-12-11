@@ -850,6 +850,8 @@ impl Default for AdvisorConfig {
 pub struct ContextConfig {
     /// Rules files and memory up to this many characters stay in the prompt.
     pub inline_max_chars: usize,
+    /// The rules we keep (`.prism/memory.md`) are always sent, up to this many characters.
+    pub rules_max_chars: usize,
     /// Seconds `prism breakdown` waits for an MCP server to list its tools.
     pub mcp_list_timeout_secs: u64,
 }
@@ -858,6 +860,7 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             inline_max_chars: 2000,
+            rules_max_chars: 1500,
             mcp_list_timeout_secs: 5,
         }
     }

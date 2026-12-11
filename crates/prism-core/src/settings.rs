@@ -77,6 +77,9 @@ pub struct Settings {
     pub skills: Vec<Named>,
     pub extensions: Vec<ExtRow>,
     pub memory: Vec<String>,
+    /// Plain words when the rules we keep are over the size that is sent.
+    #[serde(default)]
+    pub memory_warning: Option<String>,
     pub models: Vec<ModelRow>,
     #[serde(default)]
     pub models_error: Option<String>,
@@ -184,6 +187,7 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
         })
         .collect();
     s.memory = memory::read(ws)?.lines().map(String::from).collect();
+    s.memory_warning = memory::warning(ws);
     match model_rows(ws, &config) {
         Ok(rows) => s.models = rows,
         Err(e) => s.models_error = Some(format!("{e:#}")),
@@ -686,7 +690,7 @@ pub fn add(ws: &Workspace, section: &str, text: &str) -> Result<String> {
         "skills" => skills::new_skill(ws, name, desc).map(|_| added(name)),
         "extensions" => crate::ext::new_extension(ws, name)
             .map(|_| format!("Added {name}. It is not trusted yet: read it, then trust it.")),
-        "memory" => memory::add(ws, text).map(|_| "Remembered.".to_string()),
+        "memory" => memory::add(ws, text).map(|_| "Kept as a rule.".to_string()),
         other => bail!("{other:?} is not a list"),
     }
 }

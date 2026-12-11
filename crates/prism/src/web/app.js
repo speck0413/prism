@@ -826,6 +826,7 @@ function msgMenu(el) {
   if (msgMenuOpen()) return;
   const mine = el.classList.contains('user');
   const text = el.dataset.text || el.innerText;
+  const picked = selectionIn(el) ? String(window.getSelection()).trim() : '';
   const place = placeOf(el);
   const known = !!place;
   if (place && el.dataset.turn === undefined) { el.dataset.turn = place.n; if (place.topic) el.dataset.topic = place.topic; }
@@ -843,6 +844,7 @@ function msgMenu(el) {
   const rows = [
     row('Copy', null, () => copyText(text)),
     row('Select text', 'Pick words of it to copy', () => selectMode(el)),
+    row('Keep as a rule', 'Every later chat and run follows it', () => keepRule(picked || text)),
     mine ? row('Edit', why || 'Change it and run it again from there', () => { if (!busy()) startEdit(el); }, turnOff) : null,
     mine ? row('Resend', why || 'Run it again as it is', run(`/msg:resend ${n}`), turnOff) : null,
     row('Branch from here', why || 'A new chat with the conversation up to here; this one stays', run(`/msg:branch ${n}`, true), turnOff),
@@ -851,6 +853,22 @@ function msgMenu(el) {
     row('Hand off', 'Compact, or hand off to a fresh start', run('/chat:handoff'), !chat.topics),
   ];
   sheet('msg-actions', mine ? 'Your message' : 'Answer', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Message actions' }, rows));
+}
+// Keep a rule: the words are made one line and can be changed before they are kept.
+function keepRule(text) {
+  const one = text.replace(/\s+/g, ' ').trim().slice(0, 300);
+  const input = h('input', { class: 'ui-input', id: 'rule-text', type: 'text', 'aria-label': 'The rule', value: one });
+  const d = sheet('rule-keep', 'Keep as a rule', h('div', { class: 'ui-form' },
+    h('p', { class: 'ui-secondary' }, 'Claude gets this with every later chat and run in this project. Reword it as a short rule if you like.'), input),
+  h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: async () => {
+    const rule = input.value.trim();
+    if (!rule) return;
+    try {
+      await rpc.call('settings.add', { path: chat.path, section: 'memory', text: rule });
+      d.close(); toast('Kept as a rule');
+    } catch (e) { toast("That couldn't be kept as a rule. It must be one line, and all rules must fit in the size that is sent."); }
+  } }, 'Keep this rule'));
+  input.focus();
 }
 const msgMenuOpen = () => { const d = $('#msg-actions'); return !!(d && d.open); };
 // Select text: this one message takes the phone's own selection (and its Copy menu) until a tap
@@ -2526,14 +2544,14 @@ function renderRuns() {
 // ------------------------------------------------------------------ settings
 const settings = { path: null, data: null, checkup: null, selftest: null, open: {}, draft: {}, errors: {}, failed: false };
 const LISTS = {
-  memory: { title: 'What Claude remembers', short: 'Memory', none: 'Nothing is remembered yet.', add: 'Add a memory' },
+  memory: { title: 'Rules', short: 'Rules we keep', none: 'No rules yet.', add: 'Add a rule' },
   mcp: { title: 'MCP servers', short: 'MCP servers', none: 'No MCP servers yet.', add: 'Add an MCP server' },
   agents: { title: 'Subagents', short: 'Subagents', none: 'No subagents yet.', add: 'Add a subagent' },
   skills: { title: 'Your skills', short: 'Skills', none: 'No skills yet.', add: 'Add a skill' },
   extensions: { title: 'Extensions', short: 'Extensions', none: 'No extensions yet.', add: 'Add an extension' },
 };
 const SETTING_HELP = {
-  memory: 'Facts Claude should always know about this project. Nothing is remembered unless you add it here.',
+  memory: 'Short rules Claude gets with every chat and run in this project, such as "we use tabs". Nothing is added unless you say so.',
   mcp: 'MCP servers give Claude extra tools, such as files or databases. Each one is a program or a web address.',
   agents: 'Subagents are helpers with their own instructions, for jobs like reviewing or exploring.',
   skills: 'Written know-how Claude loads only when a task needs it.',
@@ -2930,9 +2948,34 @@ function listSection(key) {
   const nameFail = "couldn't be added. Use letters, numbers, - and _ in the name, and pick one that isn't taken.";
   let items; let form;
   if (key === 'memory') {
-    items = d.memory.map((line, i) => row(line.replace(/^- /, ''), '', rm(`memory ${i + 1}`, String(i + 1), 'Forgotten', "That memory couldn't be removed.", 'Forget')));
-    form = [field('text', 'New memory', 'For example: we use tabs, not spaces'),
-      add('Remember this', () => dv('text'), 'Remembered', "That couldn't be saved as a memory. A memory is one line of text.", ['text'])];
+    const edit = draft['memory.edit'];
+    const save = async (i, old) => {
+      const text = (draft['memory.editText'] || '').trim();
+      if (!text) return;
+      const done = () => { delete draft['memory.edit']; delete draft['memory.editText']; };
+      try {
+        await rpc.call('settings.remove', { path: settings.path, section: key, key: String(i + 1) });
+        try { await rpc.call('settings.add', { path: settings.path, section: key, text }); } catch (e) {
+          await rpc.call('settings.add', { path: settings.path, section: key, text: old });
+          throw e;
+        }
+        done(); toast('Rule changed'); await loadSettings();
+      } catch (e) { settings.errors[key] = { text: "That rule couldn't be changed. A rule is one line, and all of them must fit in the size that is sent.", details: e.message }; renderSettings(); }
+    };
+    items = d.memory.map((line, i) => {
+      const text = line.replace(/^- /, '');
+      if (edit === i) {
+        return h('div', { class: 'app-item' },
+          h('input', { class: 'ui-input', type: 'text', 'aria-label': `Rule ${i + 1}`, value: draft['memory.editText'] ?? text, oninput: (e) => { draft['memory.editText'] = e.target.value; } }),
+          h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => save(i, text) }, 'Save'),
+          h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', onclick: () => { delete draft['memory.edit']; delete draft['memory.editText']; renderSettings(); } }, 'Cancel'));
+      }
+      return row(text, '', h('span', {},
+        h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': `Edit rule ${i + 1}`, onclick: () => { draft['memory.edit'] = i; draft['memory.editText'] = text; renderSettings(); } }, 'Edit'),
+        rm(`rule ${i + 1}`, String(i + 1), 'Rule deleted', "That rule couldn't be deleted.", 'Delete')));
+    });
+    form = [field('text', 'New rule', 'For example: we use tabs, not spaces'),
+      add('Keep this rule', () => dv('text'), 'Kept as a rule', "That couldn't be kept as a rule. A rule is one line, and all of them must fit in the size that is sent.", ['text'])];
   } else if (key === 'mcp') {
     items = d.mcp.map((m) => row(m.name, m.detail, rm(`MCP server ${m.name}`, m.name, `MCP server ${m.name} removed`, "That MCP server couldn't be removed.")));
     form = [field('name', 'Name', 'files'), field('cmd', 'Command or web address', 'npx my-server, or https://example.com/mcp'),
@@ -2963,8 +3006,10 @@ function listSection(key) {
     }
   }
   const err = settings.errors[key];
+  const over = key === 'memory' && d.memory_warning;
   return section(key, L.short, String(items.length), settings.open[key] ?? false,
     [h('p', { class: 'ui-secondary' }, SETTING_HELP[key]),
+      over ? h('p', { class: 'ui-status', 'data-status': 'error', role: 'status' }, icon('error'), over) : null,
       h('h3', { class: 'app-sub' }, L.title),
       items.length ? h('div', { class: 'app-items' }, items) : h('p', { class: 'ui-secondary' }, L.none),
       h('h3', { class: 'app-sub' }, L.add),

@@ -445,16 +445,10 @@ pub fn breakdown(
     let entries = crate::context::entries(ws).unwrap_or_default();
     let memory_text = crate::memory::read(ws).unwrap_or_default();
     let lean = matches!(profile, Some(Kind::Ask | Kind::Research));
-    let inline_max = if lean {
-        0
-    } else {
-        setup.config.context.inline_max_chars
-    };
     let memory_inline = entries
         .iter()
         .find(|e| e.name == "memory")
-        .and_then(|e| e.inline_text.as_ref())
-        .filter(|t| t.chars().count() <= inline_max);
+        .and_then(|e| e.inline_text.as_ref());
     let memory_est = memory_inline.map_or(0, |t| estimate(&format!("<memory>\n{t}\n</memory>")));
     let manifest_est = if lean {
         estimate(&crate::context::section_inlining(ws, 0).unwrap_or_default())

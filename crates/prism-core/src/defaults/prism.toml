@@ -7,7 +7,8 @@ allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)"
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
-inline_max_chars = 2000       # rules files and memory up to this size stay in the prompt; larger items are loaded on demand
+rules_max_chars = 1500          # the rules we keep (.prism/memory.md) are always sent, up to this size
+inline_max_chars = 2000       # rules files up to this size stay in the prompt; larger items are loaded on demand
 mcp_list_timeout_secs = 5     # `prism breakdown` waits this long for an MCP server to list its tools
 
 [canary]

@@ -601,6 +601,7 @@ impl Routed {
             mode_key: String::new(),
             code_turn: None,
             gates_asked: None,
+            rule_asked: None,
             cid: None,
             replay: std::collections::VecDeque::new(),
             replay_asked: None,
@@ -776,6 +777,8 @@ struct Worker {
     code_turn: Option<prism_core::checkpoint::CodeTurn>,
     /// The question about changed gate files, while it waits: its id and the files as they were.
     gates_asked: Option<(String, prism_core::checkpoint::GateCopy)>,
+    /// The card that asks to keep a rule the agent proposed: its id and the rule.
+    rule_asked: Option<(String, String)>,
     /// The sender's id of the message being handled.
     cid: Option<String>,
     /// The person's later messages an Edit or Resend sends again, oldest first.
@@ -1309,10 +1312,8 @@ impl Worker {
                 self.note("Back to Auto: Prism picks the model.");
             }
             "remember" => match prism_core::settings::add(&self.ws, "memory", arg) {
-                Ok(_) => self.note("Remembered"),
-                Err(_) => {
-                    self.note("That couldn't be saved as a memory. A memory is one line of text.")
-                }
+                Ok(_) => self.note("Kept as a rule"),
+                Err(e) => self.say("rule_failed", &[("why", &format!("{e:#}"))]),
             },
             "reload" => self.reload(arg),
             n if n == "memory"
@@ -1562,6 +1563,21 @@ impl Worker {
         }
     }
 
+    /// A rule the agent proposed (`SIGNAL: rule <text>` ends its reply) becomes a one-tap card;
+    /// nothing is kept until the person says so.
+    fn rule_card(&mut self, reply: &str) {
+        let Some(rule) = prism_core::memory::proposed(reply) else {
+            return;
+        };
+        let choices = [
+            ("keep", self.words("rule_keep", &[])),
+            ("no", self.words("rule_no", &[])),
+        ];
+        let text = self.words("rule_card", &[("rule", &rule)]);
+        let id = self.ask_card("rule", text, &choices, None);
+        self.rule_asked = Some((id, rule));
+    }
+
     /// The answer to the question `id`: `switch` moves the chat to the offered model, anything
     /// else keeps it; the held message goes on either way.
     fn choose(&mut self, id: &str, key: &str) {
@@ -1580,6 +1596,22 @@ impl Worker {
                 key: if keep { "keep" } else { "restore" }.into(),
             });
             return self.say(if keep { "gates_kept" } else { "gates_put_back" }, &[]);
+        }
+        if self.rule_asked.as_ref().is_some_and(|(r, _)| r == id) {
+            let Some((id, rule)) = self.rule_asked.take() else {
+                return;
+            };
+            self.cx.emit(&Event::Answered {
+                id,
+                key: key.to_string(),
+            });
+            if key != "keep" {
+                return self.say("rule_not_kept", &[]);
+            }
+            return match prism_core::memory::add(&self.ws, &rule) {
+                Ok(()) => self.say("rule_kept", &[("rule", &rule)]),
+                Err(e) => self.say("rule_failed", &[("why", &format!("{e:#}"))]),
+            };
         }
         if self.fallback.as_ref().is_some_and(|f| f.id == id) {
             return self.fallback_answer(key);
@@ -1811,6 +1843,9 @@ impl Worker {
         self.idle_done = false;
         let troubled = d.is_error || self.turn_errors > 0;
         self.turn_errors = 0;
+        if !d.is_error {
+            self.rule_card(&d.result);
+        }
         self.troubled = if troubled { self.troubled + 1 } else { 0 };
         let Ok(cfg) = prism_core::config::Config::load(&self.ws) else {
             return false;

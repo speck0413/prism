@@ -207,7 +207,7 @@ mod tests {
         let out = render(TEMPLATE, &parts(&t, ""));
         for line in [
             "- Question the user's assumptions and say plainly when you disagree or know a better way.",
-            "- Do not guess at unclear requirements: ask. When nobody can answer (unattended run), state the assumption you made.",
+            "- Do not guess at unclear requirements: ask. If you made a choice nobody stated, add one line to your reply: `Assumed: <the choice>`.",
             "- Never claim something works unless you checked it.",
         ] {
             assert!(out.contains(line), "{line}");

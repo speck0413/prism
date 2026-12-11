@@ -111,6 +111,41 @@ function check(cond, what) {
     await page.locator('#crumbs').click();
     check(!(await mine.nth(1).evaluate((el) => el.classList.contains('selectable'))), 'a tap outside ends Select text');
 
+    // Keep as a rule: from a message, in one line that can be reworded, into the project's rules.
+    const rulesFile = path.join(ROOT, 'acts', '.prism', 'memory.md');
+    if (await page.locator('#nav-scrim').isVisible()) await page.locator('#nav-scrim').click({ position: { x: 370, y: 420 } });
+    await mine.nth(1).click({ button: 'right' });
+    await acts.getByRole('menuitem', { name: /^Keep as a rule/ }).click();
+    const ruleBox = page.getByLabel('The rule');
+    check((await ruleBox.inputValue()) === 'two', 'Keep as a rule starts from the message words');
+    await ruleBox.fill('totals are always shown with two decimals');
+    await shot(page, 'keep-rule');
+    await page.getByRole('button', { name: 'Keep this rule' }).click();
+    await page.locator('.ui-toast', { hasText: 'Kept as a rule' }).waitFor();
+    check(fs.readFileSync(rulesFile, 'utf8') === '- totals are always shown with two decimals\n', 'the rule is one line in the rules file');
+    // The agent proposes a rule: a card, nothing kept until the person taps Keep.
+    const D = process.env.PRISM_TEST_DIR;
+    fs.writeFileSync(`${D}/say.propose`, 'Done.\\nSIGNAL: rule dates are written as YYYY-MM-DD');
+    await box.fill('propose'); await box.press('Enter');
+    await page.getByText('Keep this as a rule for every later chat and run?').waitFor({ timeout: 20000 });
+    check(fs.readFileSync(rulesFile, 'utf8').split('\n').length === 2, 'a proposed rule is not kept before the tap');
+    await shot(page, 'rule-card');
+    await page.getByRole('button', { name: 'Keep as a rule' }).click();
+    await page.getByText('Kept as a rule: dates are written as YYYY-MM-DD').waitFor();
+    check(fs.readFileSync(rulesFile, 'utf8') === '- totals are always shown with two decimals\n- dates are written as YYYY-MM-DD\n', 'the tap keeps the proposed rule');
+    await ready();
+    // A wide screen shows the same sheet.
+    const wide = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
+    const wp = await wide.newPage();
+    await wp.goto(`http://127.0.0.1:${port}/`);
+    await wp.getByRole('button', { name: /^Open project acts/ }).click();
+    await wp.locator('#transcript .app-msg.user:not(.command)').first().waitFor({ timeout: 20000 });
+    await wp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
+    await wp.getByRole('menuitem', { name: /^Keep as a rule/ }).click();
+    await wp.screenshot({ path: path.join(SHOTS, 'wide-keep-rule.png') });
+    await wide.close();
+    await page.keyboard.press('Escape');
+
     // An older record: the topic file has no session or message ids, and the screen got no place
     // for the messages (as a session log from before the actions were sent).
     const topics = [];
@@ -122,7 +157,7 @@ function check(cond, what) {
     await mine.nth(2).waitFor({ timeout: 20000 });
     await ready();
     const placed = await mine.evaluateAll((els) => els.map((e) => e.dataset.turn));
-    check(placed.join(',') === '0,1,2', `after a reload the messages know their place again (${placed})`);
+    check(placed.join(',') === '0,1,2,3', `after a reload the messages know their place again (${placed})`);
     await mine.evaluateAll((els) => els.forEach((e) => { delete e.dataset.turn; delete e.dataset.topic; delete e.dataset.cid; }));
     await mine.nth(0).click({ button: 'right' });
     const items = await acts.getByRole('menuitem').evaluateAll((els) => els.map((e) => (e.disabled ? '-' : '') + e.querySelector('.app-choice-main > span').textContent.trim() + ' / ' + (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent));

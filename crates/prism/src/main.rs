@@ -268,15 +268,15 @@ enum Command {
     /// The projects Prism lists on its dashboard
     #[command(subcommand)]
     Projects(ProjectsCommand),
-    /// Save a fact to .prism/memory.md (nothing is remembered automatically)
+    /// Keep a rule for this project: one line in .prism/memory.md, sent with every chat and run
     Remember { fact: String },
-    /// Print .prism/memory.md
+    /// Print the rules we keep (.prism/memory.md)
     Memory {
         /// Prefix each line with its number (for `forget`)
         #[arg(long)]
         numbered: bool,
     },
-    /// Remove line N of .prism/memory.md
+    /// Delete rule N (see `prism memory --numbered`)
     Forget { n: usize },
     /// Lazy context: list the items an agent can load, or load one
     #[command(subcommand)]

@@ -429,6 +429,11 @@ impl Setup {
                 prompt.push_str(note.trim_end());
             }
         }
+        let note = crate::templates::entry(Some(ws), "messages", "chat_rule_note", &[]);
+        if !note.trim().is_empty() {
+            prompt.push('\n');
+            prompt.push_str(note.trim_end());
+        }
         req.spec.system_prompt = prompt;
         let profile = Profile {
             kind,

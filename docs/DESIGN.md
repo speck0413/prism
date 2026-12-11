@@ -62,7 +62,8 @@ allow = ["Bash(cargo:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(ls:*)"
 tools = ["Read", "Edit", "Write", "Bash"]
 
 [context]
-inline_max_chars = 2000          # rules files and memory up to this size stay in the prompt
+rules_max_chars = 1500           # the rules we keep (.prism/memory.md) are always sent, up to this size
+inline_max_chars = 2000          # rules files up to this size stay in the prompt
 
 [canary]
 # headroom_tokens = 20000        # `prism canary --max` is capped at the model's context limit minus this
@@ -631,13 +632,30 @@ and per-OS path logic: `prism-core/src/rpc.rs`; session files: `prism-core/src/d
 server: `crates/prism/src/rpc.rs`; client: `crates/prism/src/remote.rs`. Details and the
 method reference: `docs/REMOTE.md`.
 
-## Memory
-Nothing is remembered automatically: every backend process gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
-`prism remember "<fact>"` appends `- <fact>` to `.prism/memory.md`; `prism memory` prints it;
-`prism forget <n>` removes line n; `/remember <fact>` in `prism chat` does the same without
-sending it to the model. Memory is a context item (`memory`): inline as `<memory>...</memory>` when
-it is at most `[context] inline_max_chars`, else loaded on demand. It is read when a session or turn
-starts.
+## Rules we keep (`.prism/memory.md`)
+Constraints a person stated once ("totals show two decimals", "we use tabs") must reach every later
+chat and run. They are the existing memory file, one `- rule` per line, made always-sent: no second
+file or mechanism. Nothing is added automatically (every backend process gets
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`).
+- **Sent every call:** inline as `<memory>...</memory>` in every system prompt (chat turns of every
+  mode, `prism run`, build cards, the review step), never in the lazy manifest and independent of
+  `[context] inline_max_chars`. The cap is `[context] rules_max_chars` (default 1500 characters, about
+  375 tokens); lines past it are not sent, and every place that shows rules says so in plain words
+  (`rules_over` in `messages.md`: `prism memory`, Settings > Rules we keep).
+- **Adding:** `prism remember "<rule>"`, `/remember <rule>` in a chat (not sent to the model), Settings >
+  Rules we keep (add, edit, delete), and the web message menu "Keep as a rule" (starts from the
+  message or the selection, one line, can be reworded). A rule that would pass the cap is refused
+  (`rules_full`). `prism forget <n>` / Delete removes one.
+- **The agent proposes, never adds:** a chat prompt line (`chat_rule_note`, `messages.md`) lets the
+  agent end its reply with `SIGNAL: rule <one line>`. The session reads only that final line of
+  the reply (a structured signal, not prose) and emits a one-tap card (Keep as a rule / No); the rule is
+  written only on the tap. In a gated run `parse_signal` skips a `rule` line.
+- **Assumed line:** the system prompt's one requirements line ends "If you made a choice nobody stated,
+  add one line to your reply: `Assumed: <the choice>`". Optional, non-blocking, never parsed.
+- No ask-first step exists: nothing waits when a request names no target.
+- Cost: the prompt lines add about 45 tokens to a chat call (the rule note ~40; the Assumed line
+  replaces an older clause, net ~+4) and ~4 to a run, build card or review; the rules themselves cost
+  their size (at most about 375 tokens, none when there are none).
 
 ## System prompt (pi-derived default, `prompts/system.md`)
 Templated with `{{tools}}`, `{{context}}`, `{{cwd}}`. Empty sections are dropped.
@@ -653,7 +671,7 @@ You are a coding assistant running inside prism, a coding agent prism. Help user
 - Be concise in your responses
 - Show file paths clearly when working with files
 - Question the user's assumptions and say plainly when you disagree or know a better way.
-- Do not guess at unclear requirements: ask. When nobody can answer (unattended run), state the assumption you made.
+- Do not guess at unclear requirements: ask. If you made a choice nobody stated, add one line to your reply: `Assumed: <the choice>`.
 - Never claim something works unless you checked it.
 </rules>
 {{context}}
@@ -680,8 +698,9 @@ Items, each with a name and a one-line description:
 | `design:<name>` | built-in guides and `.prism/design/<name>.md` (see Design guides) |
 | `mcp:<name>` | servers in `.prism/mcp.json` |
 
-Inline exceptions: rules files and memory at most `[context] inline_max_chars` characters (default
-2000) stay in the prompt (`<project_context>`, `<memory>`); larger ones go into the manifest. The
+Inline exceptions: rules files at most `[context] inline_max_chars` characters (default
+2000) stay in the prompt (`<project_context>`); larger ones go into the manifest. `memory` (the rules we
+keep) is always inline, up to `[context] rules_max_chars`. The
 manifest is one line, "Load an item with `prism ctx load <name>` when the task needs it.", then one
 `- <name>: <description>` line per item. With no items the section is dropped.
 
@@ -707,8 +726,8 @@ manifest is one line, "Load an item with `prism ctx load <name>` when the task n
 
 ## Anti-sycophancy
 The default system prompt's rules carry three lines: question the user's assumptions and say plainly when
-you disagree or know a better way; do not guess at unclear requirements, ask, and when nobody can answer
-(an unattended run) state the assumption you made; never claim something works unless you checked it.
+you disagree or know a better way; do not guess at unclear requirements, ask, and when you made a choice
+nobody stated add one `Assumed: <the choice>` line to the reply; never claim something works unless you checked it.
 The default `run` role ends with `SIGNAL: done|changes_needed|blocked
 <short note; list assumptions you made>` and are told to block only when a requirement is too ambiguous to
 test, so an unattended run records what it assumed instead of stopping or guessing silently.

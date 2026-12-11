@@ -1,7 +1,7 @@
 ---
 ctx_preface: Load an item with `prism ctx load <name>` when the task needs it.
 ctx_rules_desc: project rules, {{chars}} chars
-ctx_memory_desc: remembered facts, {{lines}} lines
+ctx_memory_desc: the rules we keep, {{lines}} lines
 ctx_design_workspace: workspace design guide
 ctx_mcp_desc: MCP server ({{summary}}); loading it enables the server for the session
 ctx_mcp_requested: mcp:{{name}} will be enabled; end your turn and you will be resumed with it.
@@ -164,6 +164,15 @@ replay_stopped: Replay stopped: {{count}} {{what}} not sent.
 branch_name: {{name}} (branch)
 branch_note: Branched from {{place}} after message {{n}}.
 branched: Branched into a new chat: {{name}}
+chat_rule_note: If the person states something that should always hold in this project, end your reply with `SIGNAL: rule <the rule in one line>`; they choose whether to keep it.
+rules_over: The rules are {{n}} characters, over the {{cap}} that are sent: the last ones are left out. Delete or shorten some.
+rules_full: The rules are full ({{n}} of {{cap}} characters). Delete or shorten one first.
+rule_card: Keep this as a rule for every later chat and run? "{{rule}}"
+rule_keep: Keep as a rule
+rule_no: No
+rule_kept: Kept as a rule: {{rule}}
+rule_not_kept: Not kept.
+rule_failed: That could not be kept as a rule. {{why}}
 handoff_suggest: This conversation is long: {{pct}}% of {{model}}'s {{window}} context. It shortens itself at 70%. Hand it off to a fresh start?
 handoff_ask: Shorten this conversation? Compact shortens it in place; a handoff starts fresh from a note {{model}} writes.
 handoff_compact: Compact

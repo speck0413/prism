@@ -25,7 +25,7 @@ pub enum Signal {
 /// line. Markdown marks (`**`, backticks) and punctuation after the word are tolerated; the old
 /// words stay accepted (`pass` is done, `fail` is changes_needed). A final message with no
 /// signal, or a garbled one, is [`Signal::Malformed`] with the reason as its note; only an
-/// explicit `blocked` is a block.
+/// explicit `blocked` is a block. A `SIGNAL: rule` line is skipped (it only proposes a rule in a chat).
 pub fn parse_signal(text: &str) -> (Signal, String) {
     let mut garbled = None;
     for line in text.lines().rev() {
@@ -40,6 +40,10 @@ pub fn parse_signal(text: &str) -> (Signal, String) {
         let rest = rest.trim();
         let (word, note) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let word = word.trim_end_matches(['.', ',', ';', ':', '!']);
+        // A proposed rule is for a person to keep, not a verdict: look at the line above it.
+        if word == "rule" {
+            continue;
+        }
         let signal = match word {
             "done" | "pass" => Signal::Done,
             "changes_needed" | "fail" => Signal::ChangesNeeded,

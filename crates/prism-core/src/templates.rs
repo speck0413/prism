@@ -504,7 +504,7 @@ mod tests {
         );
         assert_eq!(
             message(Some(&ws), "ctx_memory_desc", &[("lines", "2")]),
-            "remembered facts, 2 lines"
+            "the rules we keep, 2 lines"
         );
     }
 

@@ -48,6 +48,7 @@ inited=0
 content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
+  res=x
   if [ $inited = 0 ]; then
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"'$model'","tools":[],"mcp_servers":[]}'
     inited=1
@@ -72,11 +73,12 @@ while IFS= read -r line; do
   elif [ -f "$D/say.$text" ]; then
     # A reply of the test's own (already escaped for JSON), e.g. markdown.
     reply=$(cat "$D/say.$text")
+    res=$reply
   else
     reply="echo $text"
   fi
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$reply"'"}],"usage":{}}}'
   # The context the turn carried: "$D/ctx" tokens when the test sets it.
   ctx=$(cat "$D/ctx" 2>/dev/null || echo 10)
-  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":'$ctx',"output_tokens":5},"result":"x"}'
+  echo '{"type":"result","session_id":"'$sid'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":'$ctx',"output_tokens":5},"result":"'"$res"'"}'
 done

@@ -49,7 +49,6 @@ crates/prism/src/sessions.rs :: Put it in front of a run
 crates/prism/src/sessions.rs :: Wait until the answer is finished
 crates/prism/src/sessions.rs :: Stopped. You can send a new message.
 crates/prism/src/sessions.rs :: Back to Auto: Prism picks the model.
-crates/prism/src/sessions.rs :: That couldn't be saved as a memory.
 crates/prism/src/sessions.rs :: I don't know /{name}.
 crates/prism/src/sessions.rs :: Use /reload alone, or name what to read again.
 crates/prism/src/sessions.rs :: Some settings couldn't be reloaded.
