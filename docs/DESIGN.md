@@ -1644,6 +1644,15 @@ orchestrator is a state machine; it reads only the check's exit code, the frozen
 agent's `SIGNAL:` line. A run starts on `[route] small` at low effort. `--continue` with words
 carries on the last session. `--unfrozen` turns the frozen-test check off for test authoring.
 
+An existing test the agent changed ends an ordinary run (not a build, not blind, review on) in one of
+two ways, decided by the review's structured `TESTS: expected | weakened <files>` line, never by
+Prism reading the diff: after the check passes the reviewer gets the names of the changed tests (Prism's
+hash facts) and the request; `expected` lets the run end done and lists the files first (log line,
+`run-state.json` `tests_changed`, `run.state`, TUI, egui and web summaries); `weakened`, a missing or
+unclear line, a review that could not run, or a review switched off keep the stop ("needs you"). A test
+file accepted this way stays accepted only byte for byte; a later change to it stops. A build's cards
+keep every existing test frozen: their tests are the spec.
+
 ### The check and its kind (`[check]`, `check.rs`)
 
 Not every project writes end-to-end tests. Measured (ladder-bench, SLOWDOWN.md): an unconditional

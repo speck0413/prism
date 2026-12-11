@@ -1135,12 +1135,17 @@ fn run_state(c: &Call) -> Res {
     let check = Config::load(&ws)
         .ok()
         .and_then(|cfg| prism_core::run::gate_command(&ws.root, &cfg));
+    let tests_changed = state
+        .as_ref()
+        .map_or(Vec::new(), |s| s.tests_changed.clone());
     Ok(json!({
         "running": running,
         "request": state.as_ref().map_or("", |s| s.request.as_str()),
         // A run that goes on has taken its question back.
         "needs_you": if running { None } else { state.and_then(|s| s.needs_you) },
         "check": check,
+        // Existing tests the last run changed as its request needed (listed first when it ended).
+        "tests_changed": tests_changed,
     }))
 }
 

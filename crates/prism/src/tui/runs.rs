@@ -236,6 +236,16 @@ impl App {
         out
     }
 
+    /// The changed tests first (with a space after), or nothing.
+    fn tests_note(&self) -> String {
+        let words = prism_core::run::tests_changed_words(&self.ws);
+        if words.is_empty() {
+            words
+        } else {
+            format!("{words} ")
+        }
+    }
+
     pub(super) fn on_run_answered(&mut self, r: Result<prism_core::run::Outcome, String>) {
         use prism_core::run::Outcome;
         self.runs.answering = false;
@@ -248,7 +258,10 @@ impl App {
         let (ok, text) = match r {
             Ok(Outcome::Done) => (
                 true,
-                format!("The run finished and its check passed. Cost {cost}."),
+                format!(
+                    "{}The run finished and its check passed. Cost {cost}.",
+                    self.tests_note()
+                ),
             ),
             Ok(Outcome::Left) => (
                 true,
