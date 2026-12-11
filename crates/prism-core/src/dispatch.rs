@@ -89,7 +89,13 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         },
     );
     if claude_code {
-        req.spec.meta.append_system = Some(role_text.to_string());
+        // The role text first, then the context the turn already carries (rules, manifest, cwd).
+        let context = req.spec.meta.append_system.take().unwrap_or_default();
+        let both: Vec<&str> = [role_text.trim(), context.trim()]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect();
+        req.spec.meta.append_system = Some(both.join("\n\n"));
     }
     if call.no_subagents {
         req.spec.agents.clear();

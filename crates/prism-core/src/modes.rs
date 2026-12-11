@@ -493,19 +493,28 @@ impl Setup {
             req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
         }
         req.spec.effort = self.config.chat.effort.clone();
-        let mut prompt = crate::prompt::render_lean(ws, &tools)?;
+        let mut notes = String::new();
         if research {
             let note = crate::templates::text(Some(ws), "mode-research", &[]);
             if !note.trim().is_empty() {
-                prompt.push('\n');
-                prompt.push_str(note.trim_end());
+                notes.push('\n');
+                notes.push_str(note.trim_end());
             }
         }
         let note = crate::templates::entry(Some(ws), "messages", "chat_rule_note", &[]);
         if !note.trim().is_empty() {
-            prompt.push('\n');
-            prompt.push_str(note.trim_end());
+            notes.push('\n');
+            notes.push_str(note.trim_end());
         }
+        if req.spec.meta.append_system.is_some() {
+            // Claude Code's own prompt: the lean context and the chat's notes ride along, and the
+            // mode's tool list stays (`--tools`), so ask and research remain read-only.
+            self.claude_code_context(ws, &mut req.spec, true);
+            let text = req.spec.meta.append_system.take().unwrap_or_default();
+            req.spec.meta.append_system = Some(format!("{text}{notes}"));
+            req.spec.meta.own_tools = true;
+        }
+        let prompt = format!("{}{notes}", crate::prompt::render_lean(ws, &tools)?);
         req.spec.system_prompt = prompt;
         let profile = Profile {
             kind,

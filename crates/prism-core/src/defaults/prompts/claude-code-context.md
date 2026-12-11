@@ -1,0 +1,2 @@
+{{context}}
+<cwd>{{cwd}}</cwd>

@@ -393,3 +393,54 @@ fn a_chat_starts_with_the_effort_set_in_prism_toml() {
         .expect("--effort given");
     assert_eq!(a[i + 1], "high");
 }
+
+#[test]
+fn in_claude_code_mode_a_chat_appends_the_rules_and_cwd_and_keeps_its_read_only_tools() {
+    let env = Env::new();
+    std::fs::write(
+        env.ws.root.join(".prism/memory.md"),
+        "- answers end with the word PRISMRULE\n",
+    )
+    .unwrap();
+    let path = env.ws.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("mode = \"own\""), "template changed");
+    std::fs::write(
+        &path,
+        text.replacen("mode = \"own\"", "mode = \"claude-code\"", 1),
+    )
+    .unwrap();
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, None, None, &[])
+        .unwrap();
+    env.run(&setup, &req);
+    let argv = env.argv(1);
+    assert!(!argv.contains(&"--system-prompt".to_string()), "{argv:?}");
+    assert_eq!(flag(&argv, "--tools"), Some("Read,Grep,Glob"), "{argv:?}");
+    let sys = flag(&argv, "--append-system-prompt").unwrap();
+    assert!(sys.contains("PRISMRULE"), "{sys}");
+    // The chat's lean section: rules files stay in the manifest, as in own mode.
+    assert!(!sys.contains("PROJECT-RULES-MARKER"), "{sys}");
+    assert!(sys.contains("rules:CLAUDE.md"), "{sys}");
+    assert!(
+        sys.contains(&format!("<cwd>{}</cwd>", env.ws.root.display())),
+        "{sys}"
+    );
+}
+
+#[test]
+fn in_own_mode_a_chat_appends_nothing() {
+    let env = Env::new();
+    let setup = Setup::load(&env.ws).unwrap();
+    let (_, req) = setup
+        .chat_session(&env.ws, Kind::Ask, None, None, &[])
+        .unwrap();
+    env.run(&setup, &req);
+    let argv = env.argv(1);
+    assert!(
+        !argv.contains(&"--append-system-prompt".to_string()),
+        "{argv:?}"
+    );
+    assert!(flag(&argv, "--system-prompt").is_some());
+}

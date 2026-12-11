@@ -688,6 +688,16 @@ You are a coding agent in prism.
   are dropped.
 - Default size with no skills, rules or memory: 1061 characters (512 before phase 5a; the manifest of the
   three design guides and the three rules lines account for the difference).
+- **`[prompt] mode = "claude-code"`:** Claude Code keeps its own system prompt and default tools
+  (`--append-system-prompt`, no `--system-prompt`). system.md is then not sent, so what it carried
+  rides in the appended text, after the role text, from the same code as own mode
+  (`prompt::claude_code_append`: the `{{context}}` section of Context (lazy), with the same
+  `inline_max_chars` cap, and the `<cwd>` line, from `prompts/claude-code-context.md`): the rules
+  we keep, inline rules, the manifest and the working folder. It applies to chat, `ask`, `prism run`,
+  build cards and review (every call built by `Setup::turn` or `Setup::session`). A chat turn uses
+  the lean section (rules files stay in the manifest, memory inline) and keeps its mode's `--tools`,
+  so ask and research stay read-only. The plan interviewer and the canary keep their own prompts.
+  `own` is the default and renders exactly as before.
 
 ## Context (lazy)
 Every context item is loaded only when needed. The system prompt carries at most a compact manifest.

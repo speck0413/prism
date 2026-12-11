@@ -1108,3 +1108,47 @@ fn without_git_a_run_is_judged_as_before() {
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
+
+/// A project with a rule kept in `.prism/memory.md` and a mode setting; the run's first call argv.
+fn mode_run_argv(mode: &str) -> (Vec<String>, String) {
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write(
+        ".prism/memory.md",
+        "- answers end with the word PRISMRULE\n",
+    );
+    env.hook(1, "touch built");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let toml = std::fs::read_to_string(&cfg).unwrap();
+    assert!(toml.contains("mode = \"own\""), "template changed");
+    std::fs::write(
+        &cfg,
+        toml.replacen("mode = \"own\"", &format!("mode = {mode:?}"), 1),
+    )
+    .unwrap();
+    env.ok(&["run", "change the page title"]);
+    (env.call(1), env.workspace().display().to_string())
+}
+
+#[test]
+fn in_claude_code_mode_a_run_sends_the_rules_and_the_working_folder_in_the_appended_prompt() {
+    let (argv, cwd) = mode_run_argv("claude-code");
+    assert!(!argv.contains(&"--system-prompt".to_string()), "{argv:?}");
+    let sys = flag(&argv, "--append-system-prompt");
+    assert!(sys.contains("PRISMRULE"), "{sys}");
+    assert!(sys.contains("<memory>"), "{sys}");
+    assert!(sys.contains(&format!("<cwd>{cwd}</cwd>")), "{sys}");
+    assert!(sys.contains("SIGNAL"), "the role text stays\n{sys}");
+}
+
+#[test]
+fn in_own_mode_the_rules_stay_in_the_system_prompt_and_nothing_is_appended() {
+    let (argv, cwd) = mode_run_argv("own");
+    assert!(
+        !argv.contains(&"--append-system-prompt".to_string()),
+        "{argv:?}"
+    );
+    let sys = flag(&argv, "--system-prompt");
+    assert!(sys.contains("PRISMRULE"), "{sys}");
+    assert!(sys.contains(&format!("<cwd>{cwd}</cwd>")), "{sys}");
+}

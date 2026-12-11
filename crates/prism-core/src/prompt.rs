@@ -54,6 +54,24 @@ pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Re
     render_with(ws, &tools, &context, has_agents)
 }
 
+/// What claude-code mode adds to Claude Code's own prompt besides the role text: the same context
+/// section own mode renders into system.md (rules we keep, inline rules, the manifest) and the
+/// working folder, from the `claude-code-context` template. `lean` is a chat turn's section.
+pub fn claude_code_append(ws: &Workspace, config: &Config, lean: bool) -> Result<String> {
+    let context = if lean {
+        crate::context::section_inlining(ws, 0)?
+    } else {
+        crate::context::section(ws, config)?
+    };
+    let cwd = ws.root.display().to_string();
+    let text = crate::templates::text(
+        Some(ws),
+        "claude-code-context",
+        &[("context", &context), ("cwd", &cwd)],
+    );
+    Ok(text.trim().to_string())
+}
+
 /// The prompt of a chat turn with its own tools: no subagents, and rules and memory left in the
 /// manifest instead of inlined.
 pub fn render_lean(ws: &Workspace, tools: &[String]) -> Result<String> {

@@ -1678,6 +1678,8 @@ pub fn canary(
         },
     );
     request.spec.compaction = prism_core::compaction::Compaction::Off;
+    // The canary's prompt is its own, whatever `[prompt] mode` says.
+    request.spec.meta.append_system = None;
     request.spec.allow.clear();
     if hard {
         request.spec.system_prompt = cn::hard_system_prompt(&scratch.root);

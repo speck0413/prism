@@ -1573,6 +1573,9 @@ fn ask(
     )?;
     interviewer_effort(&setup, &mut req.spec);
     req.spec.system_prompt = system_prompt(ws, plan);
+    // The interviewer's prompt is its own, whatever `[prompt] mode` says.
+    req.spec.meta.append_system = None;
+    req.spec.meta.own_tools = false;
     // A new app has nothing to read; a plan for an existing project reads it (never edits).
     if plan.mode == Mode::New {
         req.spec.tools.clear();
@@ -1854,6 +1857,8 @@ pub fn aside(
     )?;
     interviewer_effort(&setup, &mut req.spec);
     req.spec.system_prompt = templates::text(Some(ws), template, vars);
+    req.spec.meta.append_system = None;
+    req.spec.meta.own_tools = false;
     if plan.mode == Mode::New {
         req.spec.tools.clear();
     }

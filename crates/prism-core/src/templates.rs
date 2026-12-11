@@ -30,6 +30,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("messages", include_str!("defaults/prompts/messages.md")),
     ("ui-check", include_str!("defaults/prompts/ui-check.md")),
     ("dispatch", include_str!("defaults/prompts/dispatch.md")),
+    (
+        "claude-code-context",
+        include_str!("defaults/prompts/claude-code-context.md"),
+    ),
     ("repin", include_str!("defaults/prompts/repin.md")),
     (
         "run-handoff",

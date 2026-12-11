@@ -367,6 +367,7 @@ impl Setup {
     /// A one-shot call; `before_turn` handlers may edit its prompt, model and tools.
     pub fn turn(&self, ws: &Workspace, prompt: &str, o: Overrides) -> TurnRequest {
         let mut spec = self.spec(ws, o);
+        self.claude_code_context(ws, &mut spec, false);
         let mut turn = Turn {
             prompt: prompt.to_string(),
             model: spec.model.clone(),
@@ -388,8 +389,27 @@ impl Setup {
     }
 
     pub fn session(&self, ws: &Workspace, o: Overrides) -> SessionRequest {
-        SessionRequest {
-            spec: self.spec(ws, o),
+        let mut spec = self.spec(ws, o);
+        self.claude_code_context(ws, &mut spec, false);
+        SessionRequest { spec }
+    }
+
+    /// `[prompt] mode = "claude-code"`: system.md is not sent, so what it carried (the rules we
+    /// keep, the context manifest, the working folder) rides in `--append-system-prompt`, from
+    /// the same context section and caps as own mode. A caller with a prompt of its own
+    /// (canary, interviewer) clears `meta.append_system` again.
+    pub fn claude_code_context(&self, ws: &Workspace, spec: &mut CallSpec, lean: bool) {
+        if !self.config.prompt.claude_code()
+            || backend::kind_of(&self.config, &spec.backend) != "claude-cli"
+        {
+            return;
+        }
+        match prompt::claude_code_append(ws, &self.config, lean) {
+            Ok(text) => spec.meta.append_system = Some(text),
+            Err(e) => {
+                eprintln!("warning: context not sent in claude-code mode: {e:#}");
+                spec.meta.append_system = Some(String::new());
+            }
         }
     }
 }
