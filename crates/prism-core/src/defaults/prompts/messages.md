@@ -295,6 +295,7 @@ build_commit_failed: The work passed its check but could not be committed. Show 
 build_comments_none: Comments read; no card needed to change.
 build_comments_error: Comments could not be read yet ({{why}}); they stay queued.
 build_comments_changed: Comments read; changed {{ids}}. {{note}}
+build_subfolder: This project is inside another Git repository. Open the repository's top folder to build.
 build_no_check: No project check; the agent said it was done.
 build_final_acceptance: Every acceptance line of the plan holds in the finished app.
 build_tests_acceptance: A check that runs the plan's acceptance tests exists, and at least one test runs.

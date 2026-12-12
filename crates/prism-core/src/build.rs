@@ -609,6 +609,10 @@ impl Runner for RealRunner {
         if !self.ok(&["rev-parse", "--git-dir"]) {
             self.git(&["init", "-q"])?;
         }
+        // Checkout, staging and discard affect the whole repository, even from a subfolder.
+        if !self.git(&["rev-parse", "--show-prefix"])?.trim().is_empty() {
+            bail!("{}", crate::templates::message(None, "build_subfolder", &[]));
+        }
         if self.ok(&[
             "rev-parse",
             "--verify",
@@ -1447,6 +1451,29 @@ mod tests {
                 "{m}"
             );
         }
+    }
+
+    #[test]
+    fn a_build_in_a_subfolder_leaves_the_parent_repository_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        crate::init::init(&root).unwrap();
+        let mut r = RealRunner::new(&Workspace::at(&root)).unwrap();
+        r.git(&["init", "-q", ".."]).unwrap();
+        r.git(&["config", "user.name", "T"]).unwrap();
+        r.git(&["config", "user.email", "t@t"]).unwrap();
+        r.git(&["commit", "--allow-empty", "-qm", "start"]).unwrap();
+        let head = r.git(&["rev-parse", "HEAD"]).unwrap();
+        let branch = r.git(&["symbolic-ref", "HEAD"]).unwrap();
+        std::fs::write(d.path().join("private.txt"), "mine").unwrap();
+        r.git(&["add", "../private.txt"]).unwrap();
+
+        let result = r.prepare("prism/plan-x");
+        assert_eq!(r.git(&["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(r.git(&["symbolic-ref", "HEAD"]).unwrap(), branch);
+        assert_eq!(r.git(&["show", ":private.txt"]).unwrap(), "mine");
+        assert!(result.is_err());
     }
 
     #[test]
