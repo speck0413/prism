@@ -952,6 +952,44 @@ let page;
     await log.getByText('echo an older conversation').waitFor({ timeout: 20000 });
     check((await crumbs.innerText()).includes('older conversation') || (await crumbs.innerText()).includes('Chat started'), 'the top bar shows the chat name');
     await shot(page, 'unsaved-chat-open');
+    // A chat whose holder died before its record filled (the web service stopped mid-way): it is
+    // still in the menu, titled by its first message, and opens with its earlier messages.
+    const orphan = await page.evaluate(async (p) => {
+      const r = await rpc.call('session.start', { path: p, chat: 'new' });
+      await rpc.call('session.send', { path: p, id: r.id, text: 'Tell me about the project.' });
+      return r.id;
+    }, otherPath);
+    const liveDir = path.join(ROOT, 'other/.prism/runs/live', orphan);
+    let ostate = {};
+    for (let i = 0; i < 60; i++) {
+      try { ostate = JSON.parse(fs.readFileSync(path.join(liveDir, 'state.json'), 'utf8')); } catch (e) {}
+      if (ostate.chat && ostate.session_id && /Tell me about the project/.test(fs.readFileSync(path.join(liveDir, 'events.jsonl'), 'utf8'))) break;
+      await page.waitForTimeout(500);
+    }
+    try { process.kill(ostate.pid, 'SIGKILL'); } catch (e) {}
+    await page.waitForTimeout(500);
+    // Long enough ago for its heartbeat to have run out.
+    ostate.heartbeat = 0;
+    fs.writeFileSync(path.join(liveDir, 'state.json'), JSON.stringify(ostate));
+    const idxFile = path.join(ROOT, 'other/.prism/chats', ostate.chat, 'index.json');
+    const idx = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+    for (const t of idx.threads) { t.messages = []; t.label = ''; t.session = ostate.session_id; }
+    idx.name = '';
+    fs.writeFileSync(idxFile, JSON.stringify(idx));
+    const tdir = path.join(process.env.WEB_HOME, '.claude/projects/orphan');
+    fs.mkdirSync(tdir, { recursive: true });
+    fs.writeFileSync(path.join(tdir, `${ostate.session_id}.jsonl`), [
+      { type: 'user', message: { content: 'Tell me about the project.' } },
+      { type: 'assistant', uuid: 'o1', message: { content: [{ type: 'text', text: 'It is a show controller.' }] } },
+    ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+    await openProject('demo');
+    await openProject('other');
+    await openMenu();
+    await menu.locator('.app-navchat', { hasText: /^Tell me about the project/ }).waitFor({ timeout: 20000 });
+    check(true, 'a chat whose holder died before its record filled is in the menu with its first message as title');
+    await menu.locator('.app-navchat', { hasText: /^Tell me about the project/ }).click();
+    await log.getByText('It is a show controller.').waitFor({ timeout: 20000 });
+    check(await log.getByText('Tell me about the project.').count() > 0, 'the recovered chat opens with its earlier messages');
     await openProject('demo');
 
     // Settings: a memory is listed, added and removed; Check setup; theme.

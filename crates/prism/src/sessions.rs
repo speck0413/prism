@@ -199,6 +199,15 @@ pub struct StartOpts<'a> {
 
 /// [`start`] in a given workspace.
 pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
+    // A saved chat opened without a model keeps the choice its last holder had.
+    let pinned = match (o.model, o.chat) {
+        (None, Some(c)) if c != "new" => chat_pin(ws, c),
+        _ => None,
+    };
+    let o = &StartOpts {
+        model: o.model.or(pinned.as_deref()),
+        ..*o
+    };
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = o.model {
@@ -462,6 +471,16 @@ fn recovered_pin(cfg: &prism_core::config::Config, s: &State) -> (Option<String>
     )
 }
 
+/// The model choice the latest holder of the saved chat `chat` had (`None`: Auto, or none known).
+fn chat_pin(ws: &Workspace, chat: &str) -> Option<String> {
+    let cfg = prism_core::config::Config::load(ws).ok()?;
+    let s = detached::list(ws)
+        .into_iter()
+        .filter(|s| s.chat == chat)
+        .max_by_key(|s| s.updated)?;
+    recovered_pin(&cfg, &s).0
+}
+
 /// The holder: owns one live backend session and serves it through the session files. A
 /// `routed` holder runs every message on the profile it asks for; with a `chat` it also keeps
 /// that chat's topics and runs slash commands.
@@ -602,6 +621,11 @@ fn hold(
         }
         if counted.elapsed() >= Duration::from_secs(1) {
             counted = Instant::now();
+            // The project folder or the holder's own folder is gone (a deleted project, a
+            // finished test): nothing can reach this holder any more, so it ends.
+            if !cx.root.exists() || !cx.paths.dir.exists() {
+                break;
+            }
             let viewers = cx.paths.count_viewers();
             if cx.state.lock().is_ok_and(|s| s.viewers != viewers) {
                 touch(&cx.state, |s| s.viewers = viewers);
@@ -1173,6 +1197,8 @@ impl Worker {
                             t
                         })
                 } else {
+                    // A record its holder died before filling gets its messages back.
+                    prism_core::topics::Topics::seed_from_transcript(&self.ws, &cfg.topics, chat);
                     prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
                 };
             }
@@ -3512,6 +3538,38 @@ pub fn detach_exec(file: &str, args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    struct Nothing;
+    impl Driver for Nothing {
+        fn line(&mut self, _: &str) {}
+        fn control(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn a_holder_ends_when_its_folder_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let live = root.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let paths = Paths { dir: live };
+        let cx = Ctx {
+            paths: paths.clone(),
+            log: Arc::new(Mutex::new(EventLog::open(&paths))),
+            state: Arc::new(Mutex::new(State::new("x", ""))),
+            ended: Arc::new(AtomicBool::new(false)),
+            root: root.clone(),
+            gate: Arc::new(Mutex::new(Gate::default())),
+        };
+        let gone = root.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_dir_all(gone).unwrap();
+        });
+        let start = Instant::now();
+        hold(&cx, 3600, Nothing, None).unwrap();
+        t.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn tmux_holder_gets_the_whole_environment_through_a_private_file_not_the_command_line() {

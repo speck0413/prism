@@ -1072,6 +1072,28 @@ impl Topics {
         self.record_turn(&session, &backend, &[]);
     }
 
+    /// Fill a saved chat whose record has no messages (its holder died before the record
+    /// filled) from Claude's transcript of the thread's session. True when it got messages.
+    pub fn seed_from_transcript(ws: &Workspace, cfg: &TopicsConfig, chat: &str) -> bool {
+        let Some(index) = Index::load(ws, chat) else {
+            return false;
+        };
+        let t = index.current();
+        if !t.messages.is_empty() || t.session.is_empty() {
+            return false;
+        }
+        let (session, backend) = (t.session.clone(), t.backend.clone());
+        let (turns, at) =
+            crate::claude::transcript::load(&crate::claude::transcript::config_dirs(), &session);
+        let turns: Vec<_> = turns.into_iter().map(|x| (x.user, x.answer, x.msg)).collect();
+        if turns.is_empty() {
+            return false;
+        }
+        let mut topics = Self::from_index(ws, cfg, &backend, index);
+        topics.seed(&turns, at);
+        !topics.index.current().messages.is_empty()
+    }
+
     fn from_index(ws: &Workspace, cfg: &TopicsConfig, backend: &str, index: Index) -> Self {
         let judge: Option<Box<dyn Judge>> =
             (!cfg.judge.is_empty() && cfg.judge != "off").then(|| {

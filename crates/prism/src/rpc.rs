@@ -571,6 +571,31 @@ fn session_model(c: &Call) -> Res {
 
 /// The saved chats of the workspace that have a message, most recently used first: a title (the
 /// chat's first topic), when it was last used, what it cost, and the live session running it.
+/// The first thing the person said in a holder's event log (not a slash command).
+fn first_message(ws: &Workspace, id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(Paths::new(ws, id).ok()?.events()).ok()?;
+    text.lines()
+        .take(400)
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            let e = v.get("event")?;
+            (e.get("type")? == "user")
+                .then(|| e.get("text")?.as_str().map(str::to_string))
+                .flatten()
+        })
+        .filter(|t| !t.trim().is_empty() && !t.starts_with('/'))
+}
+
+/// A chat title from its first message: the first line, cut at 40 characters.
+fn title_of(t: &str) -> String {
+    let line = t.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 40 {
+        format!("{}…", line.chars().take(40).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 fn chats_list(c: &Call) -> Res {
     let ws = c.ws()?;
     let records = prism_core::stats::load(&ws, None).unwrap_or_default();
@@ -581,9 +606,42 @@ fn chats_list(c: &Call) -> Res {
         .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
         .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name())))
         .collect();
-    let chats: Vec<Value> = prism_core::topics::Index::all(&ws)
+    // A chat whose holder died before its record filled has no messages: they come back from
+    // Claude's transcript of its session; where there is none, a holder's first message is the title.
+    let topics_cfg = prism_core::config::Config::load(&ws).ok().map(|c| c.topics);
+    let all = prism_core::topics::Index::all(&ws);
+    let mut orphans: HashMap<String, String> = HashMap::new();
+    let all = if all.iter().any(|i| i.threads.iter().all(|t| t.messages.is_empty())) {
+        let held = detached::list(&ws);
+        let mut seeded = false;
+        for i in all.iter().filter(|i| i.threads.iter().all(|t| t.messages.is_empty())) {
+            if let Some(cfg) = &topics_cfg {
+                if prism_core::topics::Topics::seed_from_transcript(&ws, cfg, &i.chat) {
+                    seeded = true;
+                    continue;
+                }
+            }
+            let first = held
+                .iter()
+                .filter(|s| s.chat == i.chat)
+                .find_map(|s| first_message(&ws, &s.id));
+            if let Some(t) = first {
+                orphans.insert(i.chat.clone(), title_of(&t));
+            }
+        }
+        if seeded {
+            prism_core::topics::Index::all(&ws)
+        } else {
+            all
+        }
+    } else {
+        all
+    };
+    let chats: Vec<Value> = all
         .into_iter()
-        .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
+        .filter(|i| {
+            orphans.contains_key(&i.chat) || i.threads.iter().any(|t| !t.messages.is_empty())
+        })
         .map(|i| {
             let sessions: Vec<&str> = i
                 .threads
@@ -599,7 +657,7 @@ fn chats_list(c: &Call) -> Res {
             let topics = i.threads.iter().filter(|t| !t.messages.is_empty()).count();
             json!({
                 "id": i.chat,
-                "title": i.name(),
+                "title": orphans.get(&i.chat).cloned().unwrap_or_else(|| i.name()),
                 "last_used": i.last_used(),
                 "cost_usd": cost,
                 "topics": topics,
@@ -624,28 +682,8 @@ fn chats_list(c: &Call) -> Res {
         .into_iter()
         .filter(|s| s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
     {
-        let first = Paths::new(&ws, &s.id)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p.events()).ok())
-            .and_then(|t| {
-                t.lines().take(400).find_map(|l| {
-                    let v: Value = serde_json::from_str(l).ok()?;
-                    let e = v.get("event")?;
-                    (e.get("type")? == "user")
-                        .then(|| e.get("text")?.as_str().map(str::to_string))
-                        .flatten()
-                })
-            })
-            .filter(|t| !t.trim().is_empty() && !t.starts_with('/'));
-        let title = match first {
-            Some(t) => {
-                let line = t.lines().next().unwrap_or("").trim();
-                if line.chars().count() > 40 {
-                    format!("{}…", line.chars().take(40).collect::<String>())
-                } else {
-                    line.to_string()
-                }
-            }
+        let title = match first_message(&ws, &s.id) {
+            Some(t) => title_of(&t),
             None => format!(
                 "Chat started {}",
                 prism_core::text::local_iso(s.started)

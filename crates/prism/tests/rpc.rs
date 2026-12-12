@@ -1211,6 +1211,74 @@ fn argv(t: &T, n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Empty the messages of a chat's record, as when its holder died before the record filled.
+fn empty_record(t: &T, chat: &str, session: &str) {
+    let f = t.proj().join(format!(".prism/chats/{chat}/index.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    for th in v["threads"].as_array_mut().unwrap() {
+        th["messages"] = json!([]);
+        th["label"] = json!("");
+        th["session"] = json!(session);
+    }
+    v["name"] = json!("");
+    std::fs::write(&f, serde_json::to_string(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn a_chat_whose_record_never_filled_is_listed_and_seeded_from_its_transcript() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let chat = poll("the chat in the state", || {
+        t.state(&t.proj(), &id)["chat"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+    });
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "Tell me about the project."}),
+    );
+    t.wait_text(&t.proj(), &id, "echo Tell me about the project.");
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    t.wait_status(&t.proj(), &id, "stopped");
+    // No transcript to seed from: still listed, titled by what the holder was told.
+    empty_record(&t, &chat, "no-such-session");
+    let chats = r.call("chats", json!({"path": p}))["chats"].clone();
+    assert_eq!(chats.as_array().unwrap().len(), 1, "{chats}");
+    assert_eq!(chats[0]["id"], chat.as_str(), "{chats}");
+    assert_eq!(chats[0]["title"], "Tell me about the project.", "{chats}");
+    // With Claude's transcript, its messages come back into the record.
+    let dir = t.p("rhome/.claude/projects/p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("old-session.jsonl"),
+        concat!(
+            r#"{"type":"user","message":{"content":"Tell me about the project."}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"a1","message":{"content":[{"type":"text","text":"It is a show controller."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    empty_record(&t, &chat, "old-session");
+    let chats = r.call("chats", json!({"path": p}))["chats"].clone();
+    assert_eq!(chats.as_array().unwrap().len(), 1, "{chats}");
+    assert_eq!(chats[0]["topics"], 1, "{chats}");
+    let rec = std::fs::read_to_string(t.proj().join(format!(".prism/chats/{chat}/index.json")))
+        .unwrap();
+    assert!(rec.contains("Tell me about the project."), "{rec}");
+    r.close();
+}
+
 #[test]
 fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
     let t = T::new();
