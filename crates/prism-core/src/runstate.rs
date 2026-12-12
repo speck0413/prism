@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Whether a process with this id is running (an ended one not yet reaped is not).
-pub(crate) fn pid_alive(pid: u32) -> bool {
+pub fn pid_alive(pid: u32) -> bool {
     if cfg!(windows) {
         // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
         return std::process::Command::new("tasklist")

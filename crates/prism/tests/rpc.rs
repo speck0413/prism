@@ -3112,6 +3112,127 @@ fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
     );
 }
 
+/// A holder of a Prism from before holders handed over by themselves, idle, whose program file
+/// was replaced by this one: a shell run from a copy that is then replaced (so its program shows
+/// as deleted), which ends when asked to stop unless `stays`. Its inbox has a message it took
+/// (`one`, shown as a user event) and one it did not take yet (`pending`).
+/// A child process that is killed and waited for when the test ends, also when it fails.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
+    let exe = t.p("rbin/oldprism");
+    std::fs::copy("/bin/sh", &exe).unwrap();
+    let script = if stays {
+        "trap '' TERM; while :; do sleep 1; done"
+    } else {
+        "while :; do sleep 1; done"
+    };
+    let child = std::process::Command::new(&exe)
+        .args(["-c", script])
+        .spawn()
+        .unwrap();
+    poll("the old holder to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", child.id()))
+            .ok()
+            .filter(|l| *l == exe)
+    });
+    let next = t.p("rbin/oldprism.next");
+    std::fs::copy(env!("CARGO_BIN_EXE_prism"), &next).unwrap();
+    std::fs::rename(&next, &exe).unwrap();
+    let id = "s100".to_string();
+    let dir = t.live_dir(&t.proj(), &id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let state = json!({"id": id, "pid": child.id(), "session_id": "", "status": "idle",
+        "model": "", "started": now, "updated": now, "heartbeat": now});
+    std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    std::fs::write(
+        dir.join("inbox.jsonl"),
+        "{\"text\":\"one\",\"cid\":\"c1\"}\n{\"text\":\"pending\",\"cid\":\"c2\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("events.jsonl"),
+        "{\"seq\":1,\"event\":{\"type\":\"user\",\"text\":\"one\",\"cid\":\"c1\"}}\n",
+    )
+    .unwrap();
+    (id, Reap(child))
+}
+
+/// The processes that hold session `id` now.
+fn holders_of(id: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+        .filter(|c| {
+            let words: Vec<&[u8]> = c.split(|b| *b == 0).collect();
+            words
+                .windows(3)
+                .any(|w| w[0] == b"session" && w[1] == b"serve" && w[2] == id.as_bytes())
+        })
+        .count()
+}
+
+#[test]
+fn an_old_holder_is_replaced_once_and_its_unread_message_still_runs() {
+    let t = T::new();
+    let (id, mut old) = legacy_holder(&t, false);
+    let p = path(&t);
+    // Two viewers look at it at once: one takeover.
+    let mut a = Rpc::open(&t);
+    let mut b = Rpc::open(&t);
+    a.send("session.attach", json!({"path": p, "id": id}));
+    b.send("session.attach", json!({"path": p, "id": id}));
+    let _ = old.0.wait();
+    // The message the old holder never took runs on the new one, once; the one it took does not
+    // run again.
+    t.wait_text(&t.proj(), &id, "echo pending");
+    std::thread::sleep(Duration::from_secs(2));
+    let texts = t.texts(&t.proj(), &id);
+    assert_eq!(
+        texts.iter().filter(|x| *x == "echo pending").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|x| x == "echo one"), "{texts:?}");
+    assert_eq!(holders_of(&id), 1, "one holder took the session over");
+    let s = t.state(&t.proj(), &id);
+    assert!(s["build"].as_str().is_some_and(|b| !b.is_empty()), "{s}");
+    a.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    t.wait_status(&t.proj(), &id, "stopped");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn an_old_holder_that_does_not_stop_keeps_its_session() {
+    let t = T::new();
+    let (id, old) = legacy_holder(&t, true);
+    let p = path(&t);
+    let mut r = Rpc::open(&t);
+    r.send("session.attach", json!({"path": p, "id": id}));
+    // Attaching happens once the takeover was tried.
+    r.note("session.viewers");
+    assert_eq!(t.state(&t.proj(), &id)["pid"], old.0.id(), "no second holder");
+    assert_eq!(holders_of(&id), 0, "no second holder");
+    drop(old);
+    r.close();
+}
+
 /// A page's stall report lands as one plain line in the state folder; text it should not carry
 /// is cut, and a second note within a second is dropped.
 #[test]

@@ -1219,6 +1219,21 @@ impl Worker {
         match spawn_detached(&exe, &args, &self.ws.root, &self.cx.paths.log(), None) {
             Ok(()) => {
                 HANDED_OVER.store(true, Ordering::SeqCst);
+                // This holder ends once the new one has written its state, so the session never
+                // shows a holder that is gone while it is handed over.
+                let me = std::process::id();
+                let end = Instant::now() + Duration::from_secs(15);
+                let up = |p: &Paths| p.read_state().is_some_and(|n| n.pid != me);
+                while !up(&self.cx.paths) && Instant::now() < end {
+                    std::thread::sleep(TICK);
+                }
+                if !up(&self.cx.paths) {
+                    // The new holder did not come up: the session is stopped, so it opens again.
+                    let mut s = state;
+                    s.status = Status::Stopped;
+                    s.updated = detached::now();
+                    let _ = self.cx.paths.write_state(&s);
+                }
                 self.cx.ended.store(true, Ordering::SeqCst);
                 true
             }
@@ -3817,17 +3832,40 @@ mod tests {
 /// and it is idle, it is replaced by a holder of the program file that is there now, which
 /// resumes the same conversation in the same session files. Linux only (where a replaced program
 /// shows as deleted); elsewhere, and for a busy holder, nothing happens.
+///
+/// One takeover at a time (the session's takeover lock; the chat's lock too, so nobody starts
+/// another holder for the chat meanwhile). The old holder must be gone before the new one starts
+/// (one that is still there after being asked to stop is left as it is), the new one reads on
+/// from the first message the old one did not take, and this returns once the new holder's state
+/// is written. A new holder that does not come up leaves the session stopped, so it opens again.
 pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
     #[cfg(target_os = "linux")]
     {
-        let Some(s) = paths.read_state() else { return };
-        if !s.build.is_empty()
-            || s.status != Status::Idle
-            || s.is_stale(&detached::settings(ws))
-            || s.pid == 0
-        {
+        let old = |s: &State| {
+            s.build.is_empty()
+                && s.status == Status::Idle
+                && !s.is_stale(&detached::settings(ws))
+                && s.pid != 0
+        };
+        if !paths.read_state().is_some_and(|s| old(&s)) {
             return;
         }
+        let Ok(Some(_lock)) = detached::lock(&paths.takeover_lock(), Duration::from_secs(30))
+        else {
+            return;
+        };
+        // Another caller may have done it while this one waited for the lock.
+        let Some(s) = paths.read_state().filter(|s| old(s)) else {
+            return;
+        };
+        let _chat_lock = if s.chat.is_empty() {
+            None
+        } else {
+            match detached::lock(&detached::chat_lock(ws, &s.chat), Duration::from_secs(30)) {
+                Ok(Some(l)) => Some(l),
+                _ => return,
+            }
+        };
         let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", s.pid)) else {
             return;
         };
@@ -3846,11 +3884,15 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             .args(["-TERM", &s.pid.to_string()])
             .status();
         let end = Instant::now() + Duration::from_secs(5);
-        while Path::new(&format!("/proc/{}", s.pid)).exists() && Instant::now() < end {
+        while prism_core::runstate::pid_alive(s.pid) && Instant::now() < end {
             std::thread::sleep(TICK);
         }
+        if prism_core::runstate::pid_alive(s.pid) {
+            // Still there: two holders must never read the same inbox. It keeps the session.
+            return;
+        }
         let (inbox, ctl) = (
-            Tail::from_end(&paths.inbox()).offset(),
+            unread_from(paths),
             Tail::from_end(&paths.control()).offset(),
         );
         let (pin, note) = prism_core::config::Config::load(ws)
@@ -3870,14 +3912,56 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             note: note.as_deref(),
         }
         .args();
-        if spawn_detached(&path, &args, &ws.root, &paths.log(), None).is_err() {
-            return;
-        }
+        let started = spawn_detached(&path, &args, &ws.root, &paths.log(), None).is_ok();
         let end = Instant::now() + Duration::from_secs(15);
-        while paths.read_state().is_none_or(|n| n.pid == s.pid) && Instant::now() < end {
+        let up = |n: &State| n.pid != s.pid && prism_core::runstate::pid_alive(n.pid);
+        while started && !paths.read_state().is_some_and(|n| up(&n)) && Instant::now() < end {
             std::thread::sleep(TICK);
+        }
+        if !paths.read_state().is_some_and(|n| up(&n)) {
+            // No holder runs the session now: it is stopped, so every viewer and list sees it
+            // ended and the chat is opened again (its conversation resumes by id).
+            let mut s = s;
+            s.status = Status::Stopped;
+            s.updated = detached::now();
+            let _ = paths.write_state(&s);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (ws, paths);
+}
+
+/// Where a holder that takes over from an old one reads the inbox on: after the last message the
+/// old holder took (every message it takes shows as a `user` event with the sender's `cid`). The
+/// messages after it, sent with a `cid` it never showed, were not taken and are read again. A
+/// message without a `cid` cannot be told apart and counts as taken, as before.
+#[cfg(target_os = "linux")]
+fn unread_from(paths: &Paths) -> u64 {
+    let end = Tail::from_end(&paths.inbox()).offset();
+    let Ok(inbox) = std::fs::read_to_string(paths.inbox()) else {
+        return end;
+    };
+    let taken: std::collections::HashSet<String> = std::fs::read_to_string(paths.events())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(detached::parse_event_line)
+        .filter_map(|(_, e)| match e {
+            Event::User { cid: Some(c), .. } => Some(c),
+            _ => None,
+        })
+        .collect();
+    let mut at = end;
+    let mut start = 0u64;
+    let mut lines = Vec::new();
+    for l in inbox[..end as usize].split_inclusive('\n') {
+        lines.push((start, l));
+        start += l.len() as u64;
+    }
+    for (start, l) in lines.into_iter().rev() {
+        match detached::inbox_cid(l.trim_end()) {
+            Some(c) if !taken.contains(&c) => at = start,
+            _ => break,
+        }
+    }
+    at
 }
