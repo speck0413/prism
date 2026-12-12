@@ -313,9 +313,9 @@ impl<'a> Editor<'a> {
             let _ = std::fs::create_dir_all(dir);
         }
         let t = t.clone();
-        let _ = std::fs::write(
-            path,
-            format!("{}{}", header(&idx.chat, &t), join_blocks(blocks)),
+        let _ = crate::topics::write_whole(
+            &path,
+            format!("{}{}", header(&idx.chat, &t), join_blocks(blocks)).as_bytes(),
         );
     }
 

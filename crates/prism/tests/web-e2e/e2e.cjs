@@ -1114,6 +1114,29 @@ let page;
     await box.press('Enter');
     await log.getByText('echo still there').waitFor({ timeout: 20000 });
     check(true, 'a holder that died is noticed and the chat goes on');
+
+    // Two devices open the same saved chat at the same moment, from lists fetched before: one
+    // holder runs it, and both pages are on it.
+    const shared = await page.evaluate(() => chat.topics.chat);
+    const was = await page.evaluate(() => chat.id);
+    await page.evaluate(({ p, id }) => rpc.call('session.control', { path: p, id, cmd: 'stop' }), { p: otherPath, id: was });
+    for (let i = 0; i < 100 && stateOf(was).status !== 'stopped'; i++) await page.waitForTimeout(100);
+    check(stateOf(was).status === 'stopped', 'the chat is saved, with no holder');
+    await page.evaluate(() => newChat());
+    const page2 = await ctx.newPage();
+    page2.on('pageerror', (e) => { console.error('page error (second page)', e); process.exitCode = 1; });
+    await page2.goto(url);
+    await page2.waitForFunction(() => rpc.up);
+    await page2.evaluate((p) => { setProject(p); show('chat'); }, otherPath);
+    await page2.waitForFunction((p) => chat.path === p, otherPath);
+    await Promise.all([page, page2].map((pg) => pg.evaluate((id) => switchChat({ id }), shared)));
+    const both = await Promise.all([page, page2].map((pg) => pg.waitForFunction(() => chat.id && chat.attached && chat.id, null, { timeout: 20000 }).then((v) => v.jsonValue())));
+    const holders = fs.readdirSync(path.join(ROOT, 'other/.prism/runs/live')).filter((id) => {
+      const s = stateOf(id);
+      return s.chat === shared && s.status !== 'stopped' && s.status !== 'error' && !dead(s.pid);
+    });
+    check(both[0] === both[1] && holders.length === 1 && holders[0] === both[0], `both pages are on the one holder of the chat (${both}; holders ${holders})`);
+    await page2.close();
     await openProject('demo');
 
     // Settings: a memory is listed, added and removed; Check setup; theme.

@@ -213,6 +213,23 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
         model: o.model.or(pinned.as_deref()),
         ..*o
     };
+    // One holder per saved chat: whoever opens it while a holder runs it (or is being started
+    // for it, by another device) gets that holder. The lock is held until the new holder's state
+    // is written, so the next one to look finds it.
+    let _claim = match o.chat.filter(|c| *c != "new") {
+        Some(chat) => {
+            let Some(lock) =
+                detached::lock(&detached::chat_lock(ws, chat), Duration::from_secs(40))?
+            else {
+                bail!("this chat is being opened elsewhere; try again in a moment");
+            };
+            if let Some(id) = chat_holder(ws, chat)? {
+                return Ok(id);
+            }
+            Some(lock)
+        }
+        None => None,
+    };
     let (id, paths) = detached::create(ws)?;
     let mut args: Vec<OsString> = vec!["session".into(), "serve".into(), id.clone().into()];
     if let Some(m) = o.model {
@@ -248,6 +265,30 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
         std::thread::sleep(TICK);
     }
     Ok(id)
+}
+
+/// The live holder of the saved chat `chat`, if one runs it. One that was told to stop is waited
+/// for (it ends; a new one is started after it).
+fn chat_holder(ws: &Workspace, chat: &str) -> Result<Option<String>> {
+    let cfg = detached::settings(ws);
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let live = detached::list(ws)
+            .into_iter()
+            .find(|s| s.chat == chat && !s.status.is_over() && !s.is_gone(&cfg));
+        let Some(s) = live else { return Ok(None) };
+        let stopping = Paths::new(ws, &s.id)
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p.control()).ok())
+            .is_some_and(|t| t.lines().any(|l| l.trim() == "stop"));
+        if !stopping {
+            return Ok(Some(s.id));
+        }
+        if Instant::now() > end {
+            bail!("this chat's earlier session is still stopping; try again in a moment");
+        }
+        std::thread::sleep(TICK);
+    }
 }
 
 fn persist(paths: &Paths, state: &Mutex<State>) {

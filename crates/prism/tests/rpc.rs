@@ -1434,6 +1434,70 @@ fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
     r.close();
 }
 
+/// The holders that are live for the saved chat `chat` (by session id).
+fn live_holders_of(t: &T, chat: &str) -> Vec<String> {
+    std::fs::read_dir(t.proj().join(".prism/runs/live"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let s: Value =
+                serde_json::from_str(&std::fs::read_to_string(e.path().join("state.json")).ok()?)
+                    .ok()?;
+            let live = s["status"] != "stopped" && s["status"] != "error";
+            (s["chat"] == chat && live).then_some(id)
+        })
+        .collect()
+}
+
+#[test]
+fn two_devices_opening_the_same_saved_chat_get_one_holder() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "hello"}));
+    t.wait_text(&t.proj(), &id, "echo hello");
+    let chat = t.state(&t.proj(), &id)["chat"].as_str().unwrap().to_string();
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    t.wait_status(&t.proj(), &id, "stopped");
+    // Two devices open the saved chat at the same moment.
+    let mut a = Rpc::open(&t);
+    let mut b = Rpc::open(&t);
+    let (ia, ib) = (
+        a.send("session.start", json!({"path": p, "chat": chat})),
+        b.send("session.start", json!({"path": p, "chat": chat})),
+    );
+    let (sa, sb) = (a.response(ia), b.response(ib));
+    let (sa, sb) = (sa["result"]["id"].clone(), sb["result"]["id"].clone());
+    assert!(sa.is_string(), "{sa}");
+    assert_eq!(sa, sb, "both devices are on the one holder of the chat");
+    assert_eq!(live_holders_of(&t, &chat), vec![sa.as_str().unwrap().to_string()]);
+    // A third, later, joins it too; one stopped is not joined.
+    let sc = r.call("session.start", json!({"path": p, "chat": chat}))["id"].clone();
+    assert_eq!(sc, sa);
+    a.call(
+        "session.control",
+        json!({"path": p, "id": sa, "cmd": "stop"}),
+    );
+    let sd = r.call("session.start", json!({"path": p, "chat": chat}))["id"].clone();
+    assert_ne!(sd, sa, "a holder told to stop is not joined");
+    assert_eq!(live_holders_of(&t, &chat), vec![sd.as_str().unwrap().to_string()]);
+    r.call(
+        "session.control",
+        json!({"path": p, "id": sd, "cmd": "stop"}),
+    );
+    a.close();
+    b.close();
+    r.close();
+}
+
 #[test]
 fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
     let t = T::new();

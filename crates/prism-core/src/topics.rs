@@ -179,7 +179,7 @@ impl Index {
     pub fn save(&self, ws: &Workspace) -> Result<()> {
         let path = Self::path(ws, &self.chat);
         std::fs::create_dir_all(path.parent().context("no folder")?)?;
-        std::fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        write_whole(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 
@@ -728,7 +728,24 @@ fn write_turn(ws: &Workspace, chat: &str, t: &Thread, who: &str, text: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, out);
+    let _ = write_whole(&path, out.as_bytes());
+}
+
+/// Replace the file at `path` whole: written beside it under a name of this writer's own, then
+/// renamed over it, so a reader (or another writer) never sees half a file. Two writers that
+/// each read, change and write the same file can still lose one's change: the last rename wins.
+pub(crate) fn write_whole(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let name = path
+        .file_name()
+        .map_or_else(Default::default, |f| f.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// A topic's brief: the `[topics] brief` command's answer when one is set and answers, else the

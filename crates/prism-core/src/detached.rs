@@ -194,6 +194,10 @@ impl Paths {
     pub fn viewers(&self) -> PathBuf {
         self.dir.join("viewers")
     }
+    /// Held while another program takes the session over (one takeover at a time).
+    pub fn takeover_lock(&self) -> PathBuf {
+        self.dir.join("takeover.lock")
+    }
     pub fn exists(&self) -> bool {
         self.dir.is_dir()
     }
@@ -333,6 +337,37 @@ impl Drop for ViewerGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.file);
     }
+}
+
+/// Hold the exclusive lock of `path` (made when missing) until the returned file is dropped, or
+/// its process ends however it ends. Waits at most `wait` for another holder of it; `None`: it
+/// was not free in time.
+pub fn lock(path: &Path, wait: std::time::Duration) -> Result<Option<fs::File>> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let end = std::time::Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// The lock that is held while a holder is started for the saved chat `chat`, so two devices
+/// opening it at once get one holder.
+pub fn chat_lock(ws: &Workspace, chat: &str) -> PathBuf {
+    crate::topics::chats_dir(ws).join(chat).join("holder.lock")
 }
 
 /// Create a new session directory with a fresh id.
