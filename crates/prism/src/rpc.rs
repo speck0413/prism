@@ -1022,6 +1022,14 @@ fn session_send(c: &Call) -> Res {
     let (_lock, state) = accepting(&ws, &paths)?;
     let choice = match (c.opt_str("model")?, effort_param(c)?) {
         (None, None) => None,
+        // The browser repeats its picker on every send. Older holders can
+        // keep their current choice, but cannot apply a different one.
+        (model, _) if !state.message_choices && matches!(model, None | Some("" | "auto")) => None,
+        (Some(model), _)
+            if !state.message_choices && model == state.pin.as_deref().unwrap_or(&state.model) =>
+        {
+            None
+        }
         (model, effort) => {
             require_choices(&state)?;
             Some((model.unwrap_or("auto"), effort))

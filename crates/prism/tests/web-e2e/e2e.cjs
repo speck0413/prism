@@ -1126,6 +1126,8 @@ let page;
     await linkUp();
     await page.waitForFunction(() => rpc.up && !away.size && !chat.outbox.length);
     check(await page.evaluate(() => __attempts.join() === 'refused,before leaving,after returning'), 'one queue sends in order past a refusal');
+    check(await box.inputValue() === 'refused', 'a refused message is ready to edit and resend');
+    await box.fill('');
     await log.getByText('echo after returning').waitFor({ timeout: 20000 });
     check(eventsOf(second).includes('echo before leaving'), 'the send behind the refusal reached its chat');
     await page.evaluate(() => { rpc.call = window.__call; });

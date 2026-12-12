@@ -3396,15 +3396,28 @@ fn bound_pick_is_refused_by_an_older_busy_holder() {
     std::fs::create_dir_all(&dir).unwrap();
     let now = prism_core::detached::now();
     let state = json!({"id": id, "pid": std::process::id(), "session_id": "", "status": "working",
-        "build": "previous", "model": "", "started": now, "updated": now, "heartbeat": now});
+        "build": "previous", "model": "current", "started": now, "updated": now, "heartbeat": now});
     std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
     for method in ["session.model", "session.send"] {
         r.fail(
             method,
-            json!({"path": p, "id": id, "model": "auto", "text": "one"}),
+            json!({"path": p, "id": id, "model": "different", "text": "one"}),
         );
     }
     assert!(!dir.join("inbox.jsonl").exists());
+    for model in ["auto", "current"] {
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "model": model, "effort": "high", "text": model, "cid": model}),
+        );
+    }
+    let inbox = std::fs::read_to_string(dir.join("inbox.jsonl")).unwrap();
+    assert_eq!(inbox.lines().count(), 2);
+    for line in inbox.lines() {
+        let msg: Value = serde_json::from_str(line).unwrap();
+        assert!(msg.get("set_model").is_none());
+        assert_eq!(msg["text"], msg["cid"]);
+    }
     r.close();
 }
 

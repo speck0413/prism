@@ -1813,6 +1813,15 @@ function reclaimQueue() {
   }
 }
 
+function restoreDraft(text) {
+  note('Not sent: ' + text, true);
+  const input = $('#message');
+  if (input && !input.value && !chat.editing) {
+    input.value = text;
+    input.dispatchEvent(new Event('input'));
+  }
+}
+
 // Send what is waiting, in order; a dropped connection keeps it for the reconnect. The holder
 // ignores a `cid` it already has, so a resend never doubles a message. `open`: start the
 // session now even with nothing to send (a saved chat shows its conversation).
@@ -1883,7 +1892,7 @@ async function deliver(box, open) {
       const refused = box.shift();
       if (here()) {
         failed(e);
-        if (refused?.text) note('Not sent: ' + refused.text, true);
+        if (refused?.text) restoreDraft(refused.text);
       } else toast('A message in a chat you left could not be sent. Open that chat and send it again.');
       if (box.length) queueMicrotask(() => deliver(box));
     }
