@@ -637,6 +637,8 @@ fn chats_list(c: &Call) -> Res {
     } else {
         all
     };
+    // The model choice each chat's latest holder had: what will answer when it opens.
+    let pins = sessions::chat_pins(&ws);
     let chats: Vec<Value> = all
         .into_iter()
         .filter(|i| {
@@ -666,6 +668,8 @@ fn chats_list(c: &Call) -> Res {
                     .map(|t| json!({ "id": t.id, "label": t.label }))
                     .collect::<Vec<_>>(),
                 "session": live.get(&i.chat).map(|l| &l.0),
+                // The chat's model choice (`""`: Auto); absent when no holder of it is known.
+                "model": pins.get(&i.chat),
                 // running: answering now; idle: open and waiting; none: not open anywhere.
                 "state": match live.get(&i.chat).map(|l| l.1) {
                     Some("working") | Some("starting") => "running",
@@ -836,6 +840,9 @@ fn session_attach(c: &Call) -> Res {
     // Count as a viewer while attached, and tell this client how many there are.
     let viewer = paths.watch();
     let (mut beat, mut shown) = (Instant::now(), None);
+    // The model choice the holder keeps (`""`: Auto), told on attaching and whenever it changes,
+    // so every viewer's picker shows what will answer.
+    let mut shown_pin: Option<String> = None;
     let end = loop {
         if beat.elapsed() >= Duration::from_secs(2) {
             beat = Instant::now();
@@ -846,6 +853,15 @@ fn session_attach(c: &Call) -> Res {
             shown = Some(now);
             if !c.notify("session.viewers", json!({ "id": sid, "viewers": now })) {
                 return Ok(json!({ "end": "closed" }));
+            }
+        }
+        if let Some(pin) = paths.read_state().and_then(|s| s.pin) {
+            let pin = if pin == "auto" { String::new() } else { pin };
+            if shown_pin.as_deref() != Some(pin.as_str()) {
+                if !c.notify("session.model", json!({ "id": sid, "model": pin })) {
+                    return Ok(json!({ "end": "closed" }));
+                }
+                shown_pin = Some(pin);
             }
         }
         if c.shared.down() {

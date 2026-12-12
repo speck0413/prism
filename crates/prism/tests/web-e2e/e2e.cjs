@@ -1364,6 +1364,30 @@ let page;
     check(true, 'the reply names the real model id');
     await shot(page, 'chat-pi');
 
+    // Reopen that chat from the menu after its holder died, on a page that has no memory of the
+    // choice: the picker shows the model it was pinned to, and a new pick is followed.
+    const holderId = await page.evaluate(() => chat.id);
+    const hdir = path.join(ROOT, 'other/.prism/runs/live', holderId);
+    const hstate = JSON.parse(fs.readFileSync(path.join(hdir, 'state.json'), 'utf8'));
+    check(hstate.pin === 'qwen4', `the holder keeps the pinned entry (${hstate.pin})`);
+    try { process.kill(hstate.pid, 'SIGKILL'); } catch (e) {}
+    await page.waitForTimeout(500);
+    hstate.heartbeat = 0;
+    fs.writeFileSync(path.join(hdir, 'state.json'), JSON.stringify(hstate));
+    await page.evaluate(() => localStorage.removeItem(pickKey()));
+    await page.reload();
+    await openProject('demo');
+    await openProject('other');
+    await openMenu();
+    await menu.locator('.app-navchat', { hasText: /^think/ }).first().click();
+    check(/qwen4/.test(await chip.innerText()), `a reopened chat's picker shows its pinned entry (${await chip.innerText()})`);
+    await shot(page, 'chat-pinned-picker');
+    await chip.click();
+    await msheet.waitFor();
+    await msheet.getByRole('menuitemradio', { name: /^Auto/ }).first().click();
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    check(/Auto/.test(await chip.innerText()), `the picker follows a new pick (${await chip.innerText()})`);
+
     // Add a project: a folder in the home folder, set up, planned, and in the menu's tree.
     await openMenu();
     await menu.locator('.app-navtop', { hasText: 'Add a project' }).click();

@@ -471,14 +471,34 @@ fn recovered_pin(cfg: &prism_core::config::Config, s: &State) -> (Option<String>
     )
 }
 
+/// The model choice the latest holder of every saved chat had (`""`: Auto), by chat id; a chat
+/// no holder is known for is left out.
+pub fn chat_pins(ws: &Workspace) -> std::collections::HashMap<String, String> {
+    match prism_core::config::Config::load(ws) {
+        Ok(cfg) => pins_with(ws, &cfg),
+        Err(_) => Default::default(),
+    }
+}
+
+fn pins_with(
+    ws: &Workspace,
+    cfg: &prism_core::config::Config,
+) -> std::collections::HashMap<String, String> {
+    let mut latest: std::collections::HashMap<String, State> = Default::default();
+    for s in detached::list(ws).into_iter().filter(|s| !s.chat.is_empty()) {
+        if latest.get(&s.chat).is_none_or(|o| o.updated < s.updated) {
+            latest.insert(s.chat.clone(), s);
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(c, s)| (c, recovered_pin(cfg, &s).0.unwrap_or_default()))
+        .collect()
+}
+
 /// The model choice the latest holder of the saved chat `chat` had (`None`: Auto, or none known).
 fn chat_pin(ws: &Workspace, chat: &str) -> Option<String> {
-    let cfg = prism_core::config::Config::load(ws).ok()?;
-    let s = detached::list(ws)
-        .into_iter()
-        .filter(|s| s.chat == chat)
-        .max_by_key(|s| s.updated)?;
-    recovered_pin(&cfg, &s).0
+    chat_pins(ws).remove(chat).filter(|p| !p.is_empty())
 }
 
 /// The holder: owns one live backend session and serves it through the session files. A
@@ -3644,6 +3664,27 @@ mod tests {
         assert!(!auto.iter().any(|a| a == "--model"), "{auto:?}");
         let said_auto = h(Some("auto")).args();
         assert!(!said_auto.iter().any(|a| a == "--model"), "{said_auto:?}");
+    }
+
+    #[test]
+    fn a_saved_chat_lists_the_model_its_latest_holder_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let mut put = |chat: &str, pin: Option<&str>, updated: u64| {
+            let (id, paths) = detached::create(&ws).unwrap();
+            let mut s = State::new(&id, "qwen4-35b-a3b");
+            s.chat = chat.into();
+            s.pin = pin.map(String::from);
+            s.updated = updated;
+            paths.write_state(&s).unwrap();
+        };
+        put("pinned", Some("qwen4"), 5);
+        put("older", Some("qwen4"), 1);
+        put("older", Some(""), 9);
+        let pins = pins_with(&ws, &cfg_with_qwen());
+        assert_eq!(pins.get("pinned").map(String::as_str), Some("qwen4"));
+        assert_eq!(pins.get("older").map(String::as_str), Some(""));
+        assert!(pins.get("none").is_none());
     }
 
     #[test]

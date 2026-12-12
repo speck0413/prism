@@ -1407,7 +1407,16 @@ function attach(gen) {
   chat.attached = true;
   const id = chat.id;
   rpc.call('session.attach', { path: chat.path, id, from_seq: chat.seq }, (method, p) => {
-    if (gen !== chat.gen || method !== 'session.event' || p.id !== id) return;
+    if (gen !== chat.gen || p.id !== id) return;
+    // The model the holder keeps: the picker shows what will answer (unless this page just chose).
+    if (method === 'session.model') {
+      if (!chat.modelSet && (pick().model || 'auto') !== (p.model || 'auto')) {
+        localStorage.setItem(pickKey(), JSON.stringify({ model: p.model || 'auto', effort: pick().effort }));
+        chip();
+      }
+      return;
+    }
+    if (method !== 'session.event') return;
     if (p.seq <= chat.seq) return;
     chat.seq = p.seq;
     onEvent(p.event);
@@ -1688,6 +1697,10 @@ function switchChat(c) {
   if ((chat.topics && chat.topics.chat === c.id) || (c.session && c.session === chat.id)) return;
   leaveChat();
   resetChat(chat.path, c.id);
+  // The picker shows the model the chat's last holder kept, so it says what will answer.
+  if (typeof c.model === 'string' && (pick().model || 'auto') !== (c.model || 'auto')) {
+    localStorage.setItem(pickKey(), JSON.stringify({ model: c.model || 'auto', effort: pick().effort }));
+  }
   chatView();
   if (c.session) { chat.id = c.session; attach(chat.gen); } else flush(true);
 }
