@@ -1350,9 +1350,11 @@ let page;
     await log.locator('.app-msg.assistant').last().getByRole('button', { name: 'Copy answer' }).click();
     const auNotice = page.locator('.ui-toast', { hasText: /Copied|copy/ }).first();
     await auNotice.waitFor();
-    const auNp = await page.evaluate(() => {
+    const auNp = await auNotice.evaluate(async (toast) => {
+      // The app repositions this notice on each frame as the composer moves.
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
       const r = (s) => document.querySelector(s).getBoundingClientRect();
-      return { t: r('.ui-toast'), box: r('.app-box'), pill: r('#model-chip') };
+      return { t: toast.getBoundingClientRect(), box: r('.app-box'), pill: r('#model-chip') };
     });
     check(auNp.t.bottom <= auNp.box.top && auNp.t.bottom <= auNp.pill.top && auNp.t.height <= 28, `the auNotice is small and above the box (${JSON.stringify(auNp)})`);
     await shot(page, 'notice-above-box');

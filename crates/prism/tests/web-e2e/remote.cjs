@@ -199,6 +199,7 @@ function check(cond, what) {
     await page.locator('dialog#confirm').getByRole('button', { name: 'Restart' }).click();
     await page.waitForTimeout(500);
     check(fs.readFileSync(TS_LOG, 'utf8').includes(`serve --https=${port} off`), 'leaving Tailscale takes it off the tailnet');
+    const pairedSocket = page.waitForEvent('websocket');
     await page.reload();
     await page.locator('#nav-open').waitFor({ timeout: 15000 });
     await page.locator('#nav-open').click();
@@ -206,12 +207,14 @@ function check(cond, what) {
     const me = sec.locator('[data-browser="iPhone · Safari"]');
     await me.waitFor();
     await shot(page, 'remote-paired-browsers', sec.locator('.app-sub', { hasText: 'Pairing' }));
-    await page.evaluate(() => { window.__pairedSocket = rpc.ws; });
+    // Observe closure outside the page. Its own reload destroys the JS context.
+    const socket = await pairedSocket;
     await me.getByRole('button', { name: /^Remove/ }).click();
-    await page.locator('dialog#confirm').getByRole('button', { name: 'Remove' }).click();
-    await page.waitForFunction(() => __pairedSocket.readyState === WebSocket.CLOSED, null, { timeout: 5000 });
+    await Promise.all([
+      socket.waitForEvent('close', { timeout: 5000 }),
+      page.locator('dialog#confirm').getByRole('button', { name: 'Remove' }).click(),
+    ]);
     check(true, 'removing this browser closes its open connection');
-    await page.reload();
     await page.getByRole('heading', { name: 'Pair this browser' }).waitFor();
     check(true, 'a removed browser is asked to pair again');
     await shot(page, 'pair-again');

@@ -15,9 +15,19 @@ TMP=${TMPDIR:-/tmp}/prism-vm-smoke.$$
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 DEST='C:\Users\builder\wsp\harness'
-# A remote command that ends non-zero (a failed cargo test) must not end this script (set -e,
-# pipefail): the sections after it still have to run. The lines carry the verdict.
-ssh_vm() { { (cd "$VM" && ./ssh.sh "$1") 2>&1 || true; } | { grep -v "post-quantum\|store now\|be upgraded" || true; }; }
+ssh_vm() {
+  (cd "$VM" && ./ssh.sh "$1") 2>&1 | awk '!/post-quantum|store now|be upgraded/'
+}
+
+# Keep going through the desktop run and registry check even on failure.
+failed=0
+suite() {
+  local log="$TMP/$1.log"
+  if ! ssh_vm "$2" | tee "$log" | tidy; then failed=1; fi
+  if ! grep -q 'test result: ok\.' "$log" || grep -q 'test result: FAILED' "$log"; then
+    failed=1
+  fi
+}
 
 # With --nocapture a test's own printing lands after "test NAME ... " and its verdict ("ok") comes
 # on a later line, so a match on line starts alone prints the raw output where "ok" belongs. The
@@ -51,13 +61,13 @@ BEFORE=$(ssh_vm "$COUNT" | tr -d '\r' | tail -1)
 echo "== real project list before: $BEFORE"
 
 echo "== smoke suite, ssh session (elevated)"
-ssh_vm "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern '$PATTERN'" | tidy
+suite elevated "cd $DEST; cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture 2>&1 | Select-String -Pattern '$PATTERN'; exit \$LASTEXITCODE"
 
 echo "== smoke suite, desktop session"
 cat > "$TMP/desk.ps1" <<EOF
 \$log = 'C:\\Users\\builder\\prism-smoke-desktop.log'
 Remove-Item \$log -ErrorAction SilentlyContinue
-\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c cd /d $DEST && cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture > \$log 2>&1 & echo SMOKE-END >> \$log"
+\$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c cd /d $DEST && cargo test -j4 -p prism --test winsandbox -- --ignored --test-threads=1 --nocapture > \$log 2>&1 && echo SMOKE-OK >> \$log & echo SMOKE-END >> \$log"
 \$p = New-ScheduledTaskPrincipal -UserId builder -LogonType Interactive
 Register-ScheduledTask -TaskName PrismSandboxSmoke -Action \$a -Principal \$p -Force | Out-Null
 Start-ScheduledTask PrismSandboxSmoke
@@ -65,11 +75,12 @@ for (\$i = 0; \$i -lt 1800; \$i++) { Start-Sleep 2; if ((Test-Path \$log) -and (
 Unregister-ScheduledTask PrismSandboxSmoke -Confirm:\$false
 \$hits = @(Select-String -Path \$log -Pattern '$PATTERN' | ForEach-Object { \$_.Line })
 if (\$hits.Count -gt 0) { \$hits } else { 'desktop run printed no test lines; the end of its log:'; Get-Content \$log -Tail 30 }
+if (!(Select-String -Quiet '^SMOKE-END' \$log) -or !(Select-String -Quiet '^SMOKE-OK' \$log)) { exit 1 }
 EOF
-USERS=$(ssh_vm "query user 2>&1")
+USERS=$(ssh_vm "query user 2>&1" || true)
 if grep -qi "console.*active" <<<"$USERS"; then
   (cd "$VM" && scp -q -P 2222 -o UserKnownHostsFile=known_hosts "$TMP/desk.ps1" builder@127.0.0.1:C:/Users/builder/prism-smoke-desk.ps1)
-  ssh_vm "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1" | tidy
+  suite desktop "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\builder\\prism-smoke-desk.ps1"
 else
   echo "No one is signed in at the VM's desktop: sign in over VNC (127.0.0.1:5911) and run this again for the desktop-session run."
 fi
@@ -77,3 +88,4 @@ fi
 AFTER=$(ssh_vm "$COUNT" | tr -d '\r' | tail -1)
 echo "== real project list after: $AFTER"
 if [ "$BEFORE" != "$AFTER" ]; then echo "FAILED: the smoke runs added projects to the real list ($BEFORE -> $AFTER)"; exit 1; fi
+exit "$failed"
