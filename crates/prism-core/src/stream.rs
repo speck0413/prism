@@ -313,6 +313,10 @@ pub enum Event {
         current: String,
         #[serde(default)]
         choices: Vec<TopicChoice>,
+        /// How many messages the current topic holds: a window that numbers messages itself
+        /// (a chat opened without turn events) must not offer actions past it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<usize>,
     },
 }
 

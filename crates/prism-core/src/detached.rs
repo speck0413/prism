@@ -72,6 +72,11 @@ pub struct State {
     /// Where that program file is.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exe: String,
+    /// The model the person chose for the chat, as Prism knows it (a `[models]` entry name or a
+    /// setting; empty: Auto). `model` above is what the last turn ran on, which can be the
+    /// backend's own id. `None`: a holder of a Prism from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 impl State {
@@ -90,6 +95,7 @@ impl State {
             chat: String::new(),
             build: String::new(),
             exe: String::new(),
+            pin: None,
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.

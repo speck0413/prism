@@ -385,6 +385,81 @@ pub struct Serve {
     /// This holder takes over a session from another one (`inbox,control` byte offsets): same
     /// session files, no replay of what its viewers already saw.
     pub takeover: Option<(u64, u64)>,
+    /// A line the new holder says at once (what a recovery had to decide for the person).
+    pub note: Option<String>,
+}
+
+/// The arguments of a holder that takes a session over: the same session files, the chat's
+/// record, and the person's model CHOICE as Prism knows it (an entry name, or nothing for Auto;
+/// never a backend model id), so the backend follows the entry.
+struct HandOver<'a> {
+    id: &'a str,
+    chat: Option<&'a str>,
+    offsets: (u64, u64),
+    /// A Claude session a chat without a record carries on.
+    resume_sid: Option<&'a str>,
+    pin: Option<&'a str>,
+    effort: Option<&'a str>,
+    note: Option<&'a str>,
+}
+
+impl HandOver<'_> {
+    fn args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "session".into(),
+            "serve".into(),
+            self.id.into(),
+            "--routed".into(),
+            "--chat".into(),
+            self.chat.unwrap_or("new").into(),
+            "--takeover".into(),
+            format!("{},{}", self.offsets.0, self.offsets.1).into(),
+        ];
+        if let Some(sid) = self.resume_sid.filter(|s| !s.is_empty()) {
+            args.push("--resume-sid".into());
+            args.push(sid.into());
+        }
+        for (flag, v) in [
+            ("--model", self.pin),
+            ("--effort", self.effort),
+            ("--note", self.note),
+        ] {
+            if let Some(v) = v.filter(|v| !v.is_empty() && !(flag == "--model" && *v == "auto")) {
+                args.push(flag.into());
+                args.push(v.into());
+            }
+        }
+        args
+    }
+}
+
+/// The model choice an old holder's state stands for, and a line to say when it had to be
+/// guessed. A holder that kept its choice (`pin`) is taken at its word. An older one only has
+/// what its last turn ran on, which can be the backend's id of an entry's model: it maps back to
+/// the `[models]` entry with that name or that model. Anything else is not told from Auto's pick
+/// and the chat goes back to Auto.
+fn recovered_pin(cfg: &prism_core::config::Config, s: &State) -> (Option<String>, Option<String>) {
+    if let Some(p) = &s.pin {
+        return ((!p.is_empty() && p != "auto").then(|| p.clone()), None);
+    }
+    let m = s.model.trim();
+    if m.is_empty() || m == "auto" {
+        return (None, None);
+    }
+    if cfg.model_entry(m).is_some() {
+        return (Some(m.to_string()), None);
+    }
+    if let Some((name, _)) = cfg.models.entries.iter().find(|(_, e)| e.model == m) {
+        return (Some(name.clone()), None);
+    }
+    (
+        None,
+        Some(prism_core::templates::message(
+            None,
+            "handover_model_unknown",
+            &[],
+        )),
+    )
 }
 
 /// The holder: owns one live backend session and serves it through the session files. A
@@ -407,6 +482,18 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
     if o.routed && o.chat.is_none() {
         o.chat = Some("new".into());
     }
+    if o.routed || o.chat.is_some() {
+        // The chat's choice, as given: a handover carries it (never a backend model id), and
+        // none means Auto, also after a handover. Set before the first write of the state, so
+        // whoever sees the new holder sees it.
+        let pin = o
+            .model
+            .clone()
+            .filter(|m| !m.is_empty() && m != "auto")
+            .unwrap_or_default();
+        initial.model = pin.clone();
+        initial.pin = Some(pin);
+    }
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     let cx = Ctx {
@@ -422,9 +509,6 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
         let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
         return match start {
             Ok(_) => {
-                if o.takeover.is_none() || o.model.is_some() {
-                    touch(&state, |s| s.model = o.model.clone().unwrap_or_default());
-                }
                 let start = o.takeover;
                 let driver = Routed::new(cx.clone(), ws, o);
                 cx.set_status(Status::Idle);
@@ -686,6 +770,9 @@ impl Routed {
         };
         if let Some(chat) = o.chat {
             worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some());
+            if let Some(n) = o.note.as_deref().filter(|n| !n.is_empty()) {
+                worker.note(n);
+            }
         } else {
             // A holder without a chat keeps its mode under its own id.
             worker.mode_key = cx.state.lock().map(|s| s.id.clone()).unwrap_or_default();
@@ -701,6 +788,7 @@ impl Routed {
                 let item = match rx.recv_timeout(HANDOVER_TICK) {
                     Ok(i) => i,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        w.heal_status();
                         if w.hand_over(&rx) {
                             break;
                         }
@@ -787,7 +875,11 @@ impl Driver for Routed {
                     l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
                     l.auto_model = None;
                     l.effort_override = v["effort"].as_str().map(String::from);
-                    touch(&self.cx.state, |s| s.model = model.to_string());
+                    let pin = l.model_override.clone().unwrap_or_default();
+                    touch(&self.cx.state, |s| {
+                        s.model = model.to_string();
+                        s.pin = Some(pin);
+                    });
                     persist(&self.cx.paths, &self.cx.state);
                 }
             }
@@ -938,6 +1030,26 @@ impl Worker {
 
     /// Nothing is going on and nothing waits for an answer: a good moment to change programs.
     fn at_rest(&self) -> bool {
+        self.quiet() && self.cx.state.lock().is_ok_and(|s| s.status == Status::Idle)
+    }
+
+    /// A finished turn of a harness whose process ends a moment after its last event (pi) can
+    /// leave the status on working for good: nothing is going on, so it says so.
+    fn heal_status(&self) {
+        if self.quiet() {
+            let stale = self
+                .cx
+                .state
+                .lock()
+                .is_ok_and(|s| s.status == Status::Working);
+            if stale {
+                self.cx.set_status(Status::Idle);
+            }
+        }
+    }
+
+    /// Nothing is running, asked or waiting (whatever the status says).
+    fn quiet(&self) -> bool {
         !self.busy()
             && !self.compacting
             && self.pending.is_none()
@@ -953,7 +1065,6 @@ impl Worker {
             && self.after_note.is_none()
             && self.probe_asked.is_none()
             && self.room_retry.is_none()
-            && self.cx.state.lock().is_ok_and(|s| s.status == Status::Idle)
     }
 
     /// The program file this holder started from was replaced (an update): at rest, the session
@@ -994,28 +1105,16 @@ impl Worker {
                 l.effort_override.clone(),
             )
         };
-        let mut args: Vec<OsString> = vec![
-            "session".into(),
-            "serve".into(),
-            state.id.clone().into(),
-            "--routed".into(),
-            "--chat".into(),
-            chat.clone().unwrap_or_else(|| "new".into()).into(),
-            "--takeover".into(),
-            format!("{inbox},{ctl}").into(),
-        ];
-        if chat.is_none() && !sid.is_empty() {
-            args.push("--resume-sid".into());
-            args.push(sid.into());
+        let args = HandOver {
+            id: &state.id,
+            chat: Some(chat.as_deref().unwrap_or("new")),
+            offsets: (inbox, ctl),
+            resume_sid: if chat.is_none() { Some(&sid) } else { None },
+            pin: model.as_deref(),
+            effort: effort.as_deref(),
+            note: None,
         }
-        if let Some(m) = model {
-            args.push("--model".into());
-            args.push(m.into());
-        }
-        if let Some(e) = effort {
-            args.push("--effort".into());
-            args.push(e.into());
-        }
+        .args();
         // The old conversation's process is closed; the new holder resumes it at the next message.
         self.switch(None);
         {
@@ -1054,6 +1153,25 @@ impl Worker {
                 c.topics = if chat == "new" {
                     prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, resume)
                         .ok()
+                        .map(|mut t| {
+                            // A conversation carried over from a holder without a record: its
+                            // messages come from Claude's own transcript (a backend that keeps
+                            // none leaves the record empty).
+                            if let Some(sid) = resume.filter(|s| !s.is_empty()) {
+                                if prism_core::backend::kind_of(&cfg, &cfg.backend) == "claude-cli"
+                                {
+                                    let dirs = prism_core::claude::transcript::config_dirs();
+                                    let (turns, at) =
+                                        prism_core::claude::transcript::load(&dirs, sid);
+                                    let turns: Vec<_> = turns
+                                        .into_iter()
+                                        .map(|x| (x.user, x.answer, x.msg))
+                                        .collect();
+                                    t.seed(&turns, at);
+                                }
+                            }
+                            t
+                        })
                 } else {
                     prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
                 };
@@ -1200,6 +1318,7 @@ impl Worker {
                 .into_iter()
                 .map(|(key, label, _, on)| prism_core::stream::TopicChoice { key, label, on })
                 .collect(),
+            count: Some(t.index.current().messages.len()),
         });
     }
 
@@ -1504,6 +1623,8 @@ impl Worker {
             }
             "model" if arg == "auto" => {
                 self.live.lock().unwrap().model_override = None;
+                touch(&self.cx.state, |s| s.pin = Some(String::new()));
+                persist(&self.cx.paths, &self.cx.state);
                 self.note("Back to Auto: Prism picks the model.");
             }
             "remember" => match prism_core::settings::add(&self.ws, "memory", arg) {
@@ -2314,7 +2435,10 @@ impl Worker {
             l.model_override = Some(f.to.setting.clone());
             l.auto_model = None;
         }
-        touch(&self.cx.state, |s| s.model = f.to.setting.clone());
+        touch(&self.cx.state, |s| {
+            s.model = f.to.setting.clone();
+            s.pin = Some(f.to.setting.clone());
+        });
         persist(&self.cx.paths, &self.cx.state);
         self.cx.set_status(Status::Working);
         self.turn(&f.text, f.kind);
@@ -3086,6 +3210,12 @@ impl Worker {
         }
         // The model chosen for the chat brings its own backend (a model of your own runs on pi).
         let backend = setup.backend(Some(&req.spec.backend))?;
+        // A backend that keeps no session (pi) continues as a new conversation, pointed at the
+        // topic's messages, wherever the old session id came from (a handover included).
+        if req.spec.resume.is_some() && !backend.capabilities().resume {
+            req.spec.resume = None;
+            crossed = true;
+        }
         if l.control.is_none() {
             backend::preflight(backend.as_ref(), &req.spec)?;
         }
@@ -3426,6 +3556,83 @@ mod tests {
             "{args}"
         );
     }
+    fn cfg_with_qwen() -> prism_core::config::Config {
+        prism_core::config::Config::parse(
+            "[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n",
+        )
+        .unwrap()
+    }
+
+    fn has(args: &[OsString], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[test]
+    fn a_handover_carries_the_entry_and_no_pin_for_auto() {
+        let h = |pin| HandOver {
+            id: "s1",
+            chat: Some("c1"),
+            offsets: (3, 4),
+            resume_sid: None,
+            pin,
+            effort: None,
+            note: None,
+        };
+        let pi = h(Some("qwen4")).args();
+        assert!(has(&pi, "--model", "qwen4"), "{pi:?}");
+        assert!(has(&pi, "--routed", "--chat") || pi.iter().any(|a| a == "--routed"));
+        let auto = h(None).args();
+        assert!(auto.iter().any(|a| a == "--routed"));
+        assert!(!auto.iter().any(|a| a == "--model"), "{auto:?}");
+        let said_auto = h(Some("auto")).args();
+        assert!(!said_auto.iter().any(|a| a == "--model"), "{said_auto:?}");
+    }
+
+    #[test]
+    fn recovery_maps_a_resolved_model_id_back_to_its_entry() {
+        let cfg = cfg_with_qwen();
+        let mut s = State::new("s1", "qwen4-35b-a3b");
+        let (pin, note) = recovered_pin(&cfg, &s);
+        assert_eq!(pin.as_deref(), Some("qwen4"));
+        assert!(note.is_none());
+        // The entry's own name is kept as it is.
+        s.model = "qwen4".into();
+        assert_eq!(recovered_pin(&cfg, &s).0.as_deref(), Some("qwen4"));
+        // An id no entry has is not guessed: Auto, with a line saying so.
+        s.model = "claude-haiku-4-5".into();
+        let (pin, note) = recovered_pin(&cfg, &s);
+        assert!(pin.is_none());
+        assert!(note.is_some_and(|n| n.contains("Auto")));
+        // Auto stays Auto.
+        s.model = String::new();
+        assert_eq!(recovered_pin(&cfg, &s), (None, None));
+        // A holder that kept the choice is taken at its word, whatever its last turn ran on.
+        s.model = "qwen4-35b-a3b".into();
+        s.pin = Some(String::new());
+        assert_eq!(recovered_pin(&cfg, &s), (None, None));
+        s.pin = Some("qwen4".into());
+        assert_eq!(recovered_pin(&cfg, &s).0.as_deref(), Some("qwen4"));
+    }
+
+    #[test]
+    fn a_recovered_pi_chat_is_started_with_the_entry_not_the_id() {
+        let cfg = cfg_with_qwen();
+        let s = State::new("s1", "qwen4-35b-a3b");
+        let (pin, note) = recovered_pin(&cfg, &s);
+        let args = HandOver {
+            id: "s1",
+            chat: Some("new"),
+            offsets: (1, 2),
+            resume_sid: Some("claude-sid"),
+            pin: pin.as_deref(),
+            effort: None,
+            note: note.as_deref(),
+        }
+        .args();
+        assert!(has(&args, "--model", "qwen4"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "qwen4-35b-a3b"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--routed"));
+    }
 }
 
 /// A holder of a Prism from before holders handed over to an updated program cannot do it
@@ -3469,24 +3676,23 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             Tail::from_end(&paths.inbox()).offset(),
             Tail::from_end(&paths.control()).offset(),
         );
-        let mut args: Vec<OsString> = vec![
-            "session".into(),
-            "serve".into(),
-            s.id.clone().into(),
-            "--routed".into(),
-            "--chat".into(),
-            if s.chat.is_empty() { "new" } else { &s.chat }.into(),
-            "--takeover".into(),
-            format!("{inbox},{ctl}").into(),
-        ];
-        if s.chat.is_empty() && !s.session_id.is_empty() {
-            args.push("--resume-sid".into());
-            args.push(s.session_id.clone().into());
+        let (pin, note) = prism_core::config::Config::load(ws)
+            .map(|c| recovered_pin(&c, &s))
+            .unwrap_or((None, None));
+        let args = HandOver {
+            id: &s.id,
+            chat: Some(if s.chat.is_empty() { "new" } else { &s.chat }),
+            offsets: (inbox, ctl),
+            resume_sid: if s.chat.is_empty() {
+                Some(&s.session_id)
+            } else {
+                None
+            },
+            pin: pin.as_deref(),
+            effort: None,
+            note: note.as_deref(),
         }
-        if !s.model.is_empty() && s.model != "auto" {
-            args.push("--model".into());
-            args.push(s.model.clone().into());
-        }
+        .args();
         if spawn_detached(&path, &args, &ws.root, &paths.log(), None).is_err() {
             return;
         }

@@ -1043,6 +1043,35 @@ impl Topics {
         Ok(Self::from_index(ws, cfg, backend, index))
     }
 
+    /// A chat record made for a conversation that has no messages here yet (a chat recovered
+    /// after an update) gets that conversation's turns, so its messages are numbered and can be
+    /// edited, sent again and branched. Each turn can be continued from its last message of the
+    /// session. Does nothing when the thread already has messages.
+    pub fn seed(&mut self, turns: &[(String, String, String)], at: u64) {
+        if turns.is_empty() || !self.index.current().messages.is_empty() {
+            return;
+        }
+        let session = self.index.current().session.clone();
+        let backend = self.backend.clone();
+        // No small-model call for each turn of an old conversation.
+        let brief = std::mem::take(&mut self.cfg.brief);
+        for (user, answer, msg) in turns {
+            self.record(user);
+            let meta = crate::topic_edit::TurnMeta {
+                asked: at,
+                at,
+                session: session.clone(),
+                backend: backend.clone(),
+                msg: msg.clone(),
+                ..Default::default()
+            };
+            self.turn_done_with(&session, 0, &[], answer, &meta);
+        }
+        self.cfg.brief = brief;
+        self.notes.clear();
+        self.record_turn(&session, &backend, &[]);
+    }
+
     fn from_index(ws: &Workspace, cfg: &TopicsConfig, backend: &str, index: Index) -> Self {
         let judge: Option<Box<dyn Judge>> =
             (!cfg.judge.is_empty() && cfg.judge != "off").then(|| {
@@ -2724,6 +2753,38 @@ mod tests {
         let th = again.threads.iter().find(|x| x.session == "s1").unwrap();
         assert_eq!(th.backend, "pi");
         assert_eq!(th.changed, ["b.rs", "a.rs"], "deduped, latest last");
+    }
+
+    #[test]
+    fn a_recovered_chat_is_seeded_with_the_turns_of_its_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(tmp.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let mut t = Topics::open(&ws, &TopicsConfig::default(), "claude", Some("old-sid")).unwrap();
+        let turns = vec![
+            (
+                "one".to_string(),
+                "answer one".to_string(),
+                "m1".to_string(),
+            ),
+            (
+                "two".to_string(),
+                "answer two".to_string(),
+                "m2".to_string(),
+            ),
+        ];
+        t.seed(&turns, 5);
+        assert_eq!(t.index.current().messages.len(), 2);
+        assert_eq!(t.index.current().session, "old-sid");
+        let crate::topic_edit::Block::Turn { meta, .. } = t.blocks().remove(1) else {
+            panic!("not a turn")
+        };
+        let meta = crate::topic_edit::TurnMeta::parse(&meta).expect("meta");
+        assert_eq!(meta.msg, "m2");
+        assert_eq!(meta.session, "old-sid");
+        // A thread that has messages is left alone.
+        t.seed(&turns, 5);
+        assert_eq!(t.index.current().messages.len(), 2);
     }
 
     #[test]

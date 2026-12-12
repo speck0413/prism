@@ -2689,6 +2689,110 @@ fn a_holder_whose_program_was_replaced_hands_over_when_idle_and_keeps_the_conver
 }
 
 #[test]
+fn a_chat_on_a_pi_entry_keeps_the_entry_and_pi_after_a_handover() {
+    let t = pi_project(false);
+    let at = own_program(&t);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path": p, "chat": "new", "model": "haiku"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    // Switched to the entry, and a turn run on it: the state's model is the backend's id now.
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "qwen4"}),
+    );
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    t.wait_status(&t.proj(), &id, "idle");
+    let before = t.state(&t.proj(), &id);
+    assert_eq!(before["model"], "qwen4-35b-a3b", "{before}");
+    assert_eq!(before["pin"], "qwen4", "{before}");
+    replace_program(&t, &at);
+    let after = poll("the new holder", || {
+        let s = t.state(&t.proj(), &id);
+        (s["pid"] != before["pid"] && s["build"] != before["build"] && s["status"] == "idle")
+            .then_some(s)
+    });
+    // The choice, not the backend's id, is what was carried.
+    assert_eq!(after["pin"], "qwen4", "{after}");
+    assert_eq!(after["model"], "qwen4", "{after}");
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
+    poll("the third message on pi", || {
+        (!tfile(&t, "pi-argv.2").is_empty()).then_some(())
+    });
+    assert_eq!(model_of(&pi_argv(&t, 2)), "qwen4-35b-a3b");
+    assert_eq!(
+        t.fake_calls(),
+        1,
+        "the claude CLI answered after the handover"
+    );
+    let notes: Vec<String> = t
+        .events(&t.proj(), &id)
+        .into_iter()
+        .filter_map(|e| e["event"]["text"].as_str().map(String::from))
+        .collect();
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("issue with the selected model")),
+        "{notes:?}"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn an_auto_chat_stays_on_auto_after_a_handover() {
+    let t = pi_project(true);
+    let at = own_program(&t);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    std::fs::write(t.p("t/size"), "SMALL").unwrap();
+    let id = r.call("session.start", json!({"path": p, "routed": true}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    t.wait_status(&t.proj(), &id, "idle");
+    let before = t.state(&t.proj(), &id);
+    replace_program(&t, &at);
+    let after = poll("the new holder", || {
+        let s = t.state(&t.proj(), &id);
+        (s["pid"] != before["pid"] && s["build"] != before["build"] && s["status"] == "idle")
+            .then_some(s)
+    });
+    assert_eq!(after["pin"], "", "{after}");
+    assert_eq!(after["model"], "", "{after}");
+    // Still routed: a message the router rates larger goes to the pi entry of the medium size.
+    std::fs::write(t.p("t/size"), "MEDIUM").unwrap();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "design it"}),
+    );
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
 fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
     let t = T::new();
     let at = own_program(&t);

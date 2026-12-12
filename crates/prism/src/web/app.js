@@ -830,14 +830,21 @@ function placeOf(el) {
   if (at < 0) return null;
   let base = -1, from = -1, topic = null;
   for (let i = at; i >= 0; i--) if (mineList[i].dataset.turn !== undefined) { base = Number(mineList[i].dataset.turn); from = i; topic = mineList[i].dataset.topic || null; break; }
-  return { n: base + (at - from), topic };
+  const n = base + (at - from);
+  // The record holds fewer messages than the page shows (a chat an update restarted from a
+  // conversation it could not read): such a message has no number there.
+  const count = chat.topics && chat.topics.count;
+  if (typeof count === 'number' && n >= count) return { missing: true };
+  return { n, topic };
 }
 function msgMenu(el) {
   if (msgMenuOpen()) return;
   const mine = el.classList.contains('user');
   const text = el.dataset.text || el.innerText;
   const picked = selectionIn(el) ? String(window.getSelection()).trim() : '';
-  const place = placeOf(el);
+  const found = placeOf(el);
+  const missing = !!(found && found.missing);
+  const place = missing ? null : found;
   const known = !!place;
   if (place && el.dataset.turn === undefined) { el.dataset.turn = place.n; if (place.topic) el.dataset.topic = place.topic; }
   const here = known && chat.topics && chat.topics.choices
@@ -853,6 +860,7 @@ function msgMenu(el) {
   // A row that is off says why, in one line: never a button that silently does nothing.
   const noRecord = 'This chat has no topic record yet (an older Prism started it). It updates itself when idle; try again in a moment.';
   const turnWhy = !chat.topics ? noRecord
+    : missing ? 'This message is from before this chat kept its messages, so it can\'t be edited, sent again or branched. New messages can.'
     : !known ? 'Open this chat again to use this: its topics make the place of this message unclear'
     : !here ? 'This message is in another topic. Switch to that topic to use this.' : null;
   const chatWhy = chat.topics ? null : noRecord;
@@ -1055,7 +1063,8 @@ const effortWord = (m, e) => (m && m.on_off && e && e !== 'off' ? 'On' : EFFORT[
 const pickWords = (x) => (x.own ? (x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.label) : x.name || x.label);
 function choiceOf(value) {
   const c = models.choices;
-  return c && c.models.find((m) => m.value === value);
+  // A pick that is a backend model id (an older page or holder saved one) is the entry that runs it.
+  return c && (c.models.find((m) => m.value === value) || (value && value !== 'auto' ? c.models.find((m) => m.own && m.id === value) : undefined));
 }
 // Auto is the one meta choice; each answer carries the model that gave it.
 function modelWords(m) {

@@ -939,6 +939,12 @@ let page;
       await rpc.call('session.send', { path: p, id: r.id, text: 'an older conversation' });
       return r.id;
     }, otherPath);
+    // The chat record takes the first message a moment after the send; the menu lists chats as it opens.
+    for (let i = 0; i < 40; i++) {
+      const got = await page.evaluate((p) => rpc.call('chats', { path: p }).then((r) => r.chats.some((c) => /older conversation/.test(c.title))), otherPath);
+      if (got) break;
+      await page.waitForTimeout(500);
+    }
     await openMenu();
     await menu.locator('.app-navchat', { hasText: /older conversation|Chat started/ }).waitFor({ timeout: 20000 });
     await shot(page, 'menu-unsaved-chat');

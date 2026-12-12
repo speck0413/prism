@@ -207,6 +207,35 @@ function check(cond, what) {
     check(off.length >= 4 && off.every((r) => /updates itself when idle|another topic|Open this chat again/.test(r.cap)), `every row that is off says why (${rows.map((r) => (r.off ? '-' : '') + r.name + ' / ' + r.cap).join(' | ')})`);
     check(rows.some((r) => !r.off && r.name === 'Copy') && rows.some((r) => !r.off && r.name === 'Keep as a rule'), 'Copy and Keep as a rule stay on');
     await bare.close();
+    // A chat whose record holds fewer messages than the page shows (an update restarted it from a
+    // conversation it could not read): no number is guessed from the page; the rows say why.
+    const short = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    await short.addInitScript(() => {
+      const Real = window.WebSocket;
+      window.WebSocket = class extends Real {
+        set onmessage(f) {
+          super.onmessage = f && ((ev) => {
+            if (typeof ev.data === 'string') {
+              if (ev.data.includes('"type":"turn"')) return;
+              if (ev.data.includes('"type":"topics"')) ev = new MessageEvent('message', { data: ev.data.replace(/"count":\d+/, '"count":0') });
+            }
+            f(ev);
+          });
+        }
+      };
+    });
+    const sp = await short.newPage();
+    await sp.goto(`http://127.0.0.1:${port}/`);
+    await sp.getByRole('button', { name: /^Open project acts/ }).click();
+    const sbox = sp.getByRole('textbox', { name: 'Message' });
+    await sbox.fill('shorty'); await sbox.press('Enter');
+    await sp.getByRole('log', { name: 'Conversation' }).getByText('echo shorty').waitFor({ timeout: 20000 });
+    await sp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    await sp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
+    const srows = await sp.getByRole('menuitem').evaluateAll((els) => els.map((e) => ({ off: e.disabled, name: e.querySelector('.app-choice-main > span').textContent.trim(), cap: (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent })));
+    const resend = srows.find((r) => r.name === 'Resend');
+    check(resend && resend.off && /before this chat kept its messages/.test(resend.cap), `Resend of a message the record does not hold is off and says why (${srows.map((r) => (r.off ? '-' : '') + r.name).join(' | ')})`);
+    await short.close();
   } finally {
     await browser.close();
     if (server) server.kill();

@@ -6,6 +6,7 @@ pub mod cli;
 mod live;
 pub mod parse;
 mod probe;
+pub mod transcript;
 
 use crate::agents;
 use crate::backend::{
