@@ -1451,6 +1451,32 @@ fn live_holders_of(t: &T, chat: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_reopened_chat_has_an_owner_as_soon_as_start_returns() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let first = r.call("session.start", json!({"path": p, "chat": "new"}));
+    let id = first["id"].as_str().unwrap();
+    t.wait_status(&t.proj(), id, "idle");
+    let chat = t.state(&t.proj(), id)["chat"].clone();
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    t.wait_status(&t.proj(), id, "stopped");
+
+    let next = r.call("session.start", json!({"path": p, "chat": chat}));
+    let id = next["id"].as_str().unwrap();
+    // Another opener can take the lock now, even while this holder is starting.
+    assert_eq!(t.state(&t.proj(), id)["chat"], chat);
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
 fn two_devices_opening_the_same_saved_chat_get_one_holder() {
     let t = T::new();
     let mut r = Rpc::open(&t);

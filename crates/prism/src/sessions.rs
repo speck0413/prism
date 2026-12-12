@@ -579,6 +579,11 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
         initial.model = pin.clone();
         initial.pin = Some(pin);
     }
+    // The first state releases the opener's lock. Other devices must already be able
+    // to find this holder while it loads the saved chat.
+    if let Some(chat) = o.chat.as_deref().filter(|c| *c != "new") {
+        initial.chat = chat.to_string();
+    }
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     let cx = Ctx {
