@@ -1105,6 +1105,30 @@ let page;
     await page.waitForFunction(() => !away.size && !chat.outbox.length, null, { timeout: 10000 });
     check(!eventsOf(fresh).includes('in the second chat'), 'the second chat\'s message went nowhere else');
     await page.evaluate(() => { rpc.call = window.__call; });
+    // Refusing one send leaves the next one in place, even after leaving and returning.
+    await linkDown();
+    await page.evaluate(([a, b]) => {
+      const call = rpc.call.bind(rpc);
+      window.__attempts = [];
+      rpc.call = (method, p, ...rest) => {
+        if (method === 'session.send') {
+          __attempts.push(p.text);
+          if (p.text === 'refused') return Promise.reject(Object.assign(new Error('refused'), { type: 'bad_path' }));
+        }
+        return call(method, p, ...rest);
+      };
+      send('refused');
+      send('before leaving');
+      switchChat(b);
+      switchChat(a);
+      send('after returning');
+    }, [{ id: stateOf(second).chat, session: second }, { id: stateOf(fresh).chat, session: fresh }]);
+    await linkUp();
+    await page.waitForFunction(() => rpc.up && !away.size && !chat.outbox.length);
+    check(await page.evaluate(() => __attempts.join() === 'refused,before leaving,after returning'), 'one queue sends in order past a refusal');
+    await log.getByText('echo after returning').waitFor({ timeout: 20000 });
+    check(eventsOf(second).includes('echo before leaving'), 'the send behind the refusal reached its chat');
+    await page.evaluate(() => { rpc.call = window.__call; });
     // A message typed while the link is down, then the chat left: it still goes to its own chat.
     await linkDown();
     await page.getByText('Reconnecting…').waitFor();

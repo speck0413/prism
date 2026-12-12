@@ -1439,7 +1439,7 @@ function resetChat(path, want) {
   const left = chat.outbox.length ? chat.outbox : null;
   if (left) {
     away.set(left, {
-      gen: chat.gen, path: chat.path, id: chat.id, want: chat.want, topics: chat.topics,
+      path: chat.path, id: chat.id, want: chat.want, topics: chat.topics,
       modeWant: chat.modeWant,
     });
   }
@@ -1457,7 +1457,7 @@ function resetChat(path, want) {
   side.info = null;
   side.ask++;
   $('#view-chat').dataset.built = '-';
-  if (left) deliver(left, away.get(left).gen);
+  if (left) deliver(left);
 }
 
 async function openChat() {
@@ -1488,6 +1488,7 @@ async function join() {
     const live = rows.find((r) => !r.stale && r.status !== 'stopped' && r.status !== 'error');
     if (!live) { status(); return flush(); }
     chat.id = live.id;
+    reclaimQueue();
   }
   attach(gen);
   flush();
@@ -1762,10 +1763,10 @@ function watchSend(box, cid, quiet) {
 // Start the session for the chat that is wanted (a new one, or a saved one). `box`: the queue
 // it is started for, which may belong to a chat left meanwhile (it then gets the session, and the
 // screen does not follow it).
-async function startSession(box, gen) {
-  const t = target(box, gen);
+async function startSession(box) {
+  const t = target(box);
   if (!t) return false;
-  if (gen === chat.gen) { chat.starting = true; status(); }
+  if (box === chat.outbox) { chat.starting = true; status(); }
   // The model in effect for the first thing waiting (a choice made later applies after it).
   const head = box[0];
   const p = (head && (head.model !== undefined ? { model: head.model, effort: head.effort } : head.pick)) || pick(t.path);
@@ -1775,11 +1776,11 @@ async function startSession(box, gen) {
     if (p.model && p.model !== 'auto') params.model = p.model;
     if (p.effort !== null && p.effort !== undefined) params.effort = p.effort;
     id = (await rpc.call('session.start', params)).id;
-  } finally { if (gen === chat.gen) chat.starting = false; }
-  const now = target(box, gen);
+  } finally { if (box === chat.outbox) chat.starting = false; }
+  const now = target(box);
   if (!now) return false;
   now.id = id;
-  if (gen !== chat.gen) return true;
+  if (box !== chat.outbox) return true;
   // A saved chat opened again in place (its session ended or its holder died) replays its
   // conversation: the screen starts over from the note that says why, so nothing shows twice;
   // messages still waiting show again as they reach the chat.
@@ -1789,46 +1790,55 @@ async function startSession(box, gen) {
     Object.assign(chat, { tools: new Map(), partial: null, partialText: '', turn: null, turnTexts: [], lastGroup: null, curTurn: null, asks: new Map(), lastAnswer: null, checkpoints: new Map() });
   }
   chat.seq = 0;
-  attach(gen);
+  attach(chat.gen);
   return true;
 }
 
 // Queues of chats left before their messages were delivered (outbox -> what it goes to: path,
-// id, want, topics, modeWant, gen), and the queues a flush is sending now.
+// id, want, topics, modeWant), and the queues a flush is sending now.
 const away = new Map();
 const sending = new WeakSet();
-// What the queue `box` of chat generation `gen` goes to: the chat on screen, or the one it was
-// typed in when that chat was left.
-function target(box, gen) { return gen === chat.gen && box === chat.outbox ? chat : away.get(box) || null; }
+// A flush can outlive several visits. Keep its array, including any outstanding send.
+function target(box) { return box === chat.outbox ? chat : away.get(box) || null; }
+function reclaimQueue() {
+  for (const [box, t] of away) {
+    if (t.path !== chat.path) continue;
+    const saved = chat.want !== 'auto' && chat.want !== 'new' && chat.want;
+    if (!(chat.id && chat.id === t.id) && !(saved && (saved === t.want || saved === t.topics?.chat))) continue;
+    away.delete(box);
+    chat.outbox = box;
+    chat.modeWant = t.modeWant;
+    chat.id = chat.id || t.id;
+    return;
+  }
+}
 
 // Send what is waiting, in order; a dropped connection keeps it for the reconnect. The holder
 // ignores a `cid` it already has, so a resend never doubles a message. `open`: start the
 // session now even with nothing to send (a saved chat shows its conversation).
-function flush(open) { return deliver(chat.outbox, chat.gen, open); }
+function flush(open) { return deliver(chat.outbox, open); }
 // Each queue is sent on its own: a message leaves its queue only when its own send was taken,
 // so a chat switched to meanwhile is never touched, and its flush never waits for this one.
-async function deliver(box, gen, open) {
-  let t = target(box, gen);
+async function deliver(box, open) {
+  let t = target(box);
   if (!t || sending.has(box) || (!box.length && !open) || !rpc.up || !t.path) return;
   sending.add(box);
-  const here = () => gen === chat.gen && box === chat.outbox;
+  const here = () => box === chat.outbox;
   if (here() && sendNote && box.length) setLink('Sending…', 'running');
   try {
-    if (open && !t.id && !(await startSession(box, gen))) return;
+    if (open && !t.id && !(await startSession(box))) return;
     while (box.length) {
-      t = target(box, gen);
+      t = target(box);
       if (!t) return;
-      if (!t.id && !(await startSession(box, gen))) return;
-      t = target(box, gen);
+      if (!t.id && !(await startSession(box))) return;
+      t = target(box);
       if (!t) return;
       const m = box[0];
-      t = target(box, gen);
-      if (!t) return;
       if (t.modeWant) {
         const mode = t.modeWant;
         await rpc.call('session.control', { path: t.path, id: t.id, cmd: 'mode', mode });
         if (here()) chat.mode = mode;
-        t = target(box, gen);
+        t = target(box);
         if (!t) return;
         if (t.modeWant === mode) t.modeWant = null;
       }
@@ -1846,7 +1856,7 @@ async function deliver(box, gen, open) {
           // Once more at most: a chat whose new holder is gone again is not opened over and over.
           m.reopens = (m.reopens || 0) + 1;
           if (m.reopens > 2) throw Object.assign(new Error(e.message), { type: 'reopen_failed' });
-          t = target(box, gen);
+          t = target(box);
           if (!t) return;
           if (t.id === id) {
             if (t.topics && t.topics.chat) t.want = t.topics.chat;
@@ -1869,10 +1879,13 @@ async function deliver(box, gen, open) {
     }
   } catch (e) {
     if (!e.link) {
-      // Only this queue's messages: they could not be sent, and the person is told.
-      box.splice(0);
-      if (here()) failed(e);
-      else toast('A message in a chat you left could not be sent. Open that chat and send it again.');
+      // A refusal belongs only to the head. Keep its text available to copy.
+      const refused = box.shift();
+      if (here()) {
+        failed(e);
+        if (refused?.text) note('Not sent: ' + refused.text, true);
+      } else toast('A message in a chat you left could not be sent. Open that chat and send it again.');
+      if (box.length) queueMicrotask(() => deliver(box));
     }
   } finally {
     sending.delete(box);
@@ -1905,7 +1918,10 @@ function switchChat(c) {
     localStorage.setItem(pickKey(), JSON.stringify({ model: c.model || 'auto', effort: pick().effort }));
   }
   chatView();
-  if (c.session) { chat.id = c.session; attach(chat.gen); } else flush(true);
+  chat.id = c.session || null;
+  reclaimQueue();
+  if (chat.id && rpc.up) attach(chat.gen);
+  flush(true);
 }
 
 async function deleteChat(path, c) {
@@ -5175,7 +5191,7 @@ $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {
   await loadProjects();
   // Messages of chats left while the link was down go to their own sessions now.
-  for (const [box, t] of away) deliver(box, t.gen);
+  for (const box of away.keys()) deliver(box);
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();
