@@ -8,6 +8,7 @@ ctx_mcp_requested: mcp:{{name}} will be enabled; end your turn and you will be r
 mcp_enabled: mcp:{{name}} is now enabled
 check_needs_bash: Prism needs Git for Windows' bash to run this project's check.
 run_locked: Another `prism flow run` (pid {{pid}}) is already working in this workspace. Wait for it to finish, or stop it first.
+run_busy: A run or plan build is already working in this project. Wait for it to finish or stop it first.
 budget_spent: The run has spent ${{spent}} of its ${{limit}} run budget ([budget] run_usd in prism.toml). Raise the limit and run again, or take over.
 run_stopped: Stopped (signal {{signal}}): the session was ended and the run's state kept. Run the same command again to carry on.
 evidence_beginning: the beginning

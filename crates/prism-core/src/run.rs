@@ -444,7 +444,18 @@ pub fn run(
     opts: &Opts,
     log: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
-    let _lock = RunLock::take(ws)?;
+    run_under_lock(ws, setup, opts, log, &RunLock::take(ws)?)
+}
+
+/// A plan build already holds the workspace lock for the whole sequence of cards.
+pub(crate) fn run_under_lock(
+    ws: &Workspace,
+    setup: &Setup,
+    opts: &Opts,
+    log: &mut dyn FnMut(&str),
+    lock: &RunLock,
+) -> Result<Outcome> {
+    lock.check_workspace(ws)?;
     let mut gates = setup.gates.clone();
     crate::runstate::set_step(ws, "build");
     let out = match run_locked(ws, setup, opts, &mut gates, log) {

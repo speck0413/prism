@@ -39,10 +39,16 @@ fn lock_path(ws: &Workspace) -> PathBuf {
 
 /// Held while a `flow run` works in the workspace; dropping it frees the workspace.
 pub struct RunLock {
+    guard: std::fs::File,
     path: PathBuf,
 }
 
 impl RunLock {
+    pub(crate) fn check_workspace(&self, ws: &Workspace) -> Result<()> {
+        anyhow::ensure!(self.path == lock_path(ws), "wrong workspace for run lock");
+        Ok(())
+    }
+
     /// Whether a live process holds the lock now.
     pub fn held(ws: &Workspace) -> bool {
         crate::text::read(lock_path(ws))
@@ -51,13 +57,14 @@ impl RunLock {
             .is_some_and(pid_alive)
     }
 
-    /// Take the lock, or fail at once naming the pid that holds it. A lock whose process is
+    /// Take the lock, or fail at once if another run or build holds it. A lock whose process is
     /// gone is taken over.
     pub fn take(ws: &Workspace) -> Result<Self> {
         let path = lock_path(ws);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // A second process must not mistake a newly created, still empty PID file
+        // for a stale one. Keep the OS lock on a stable file across PID file removal.
+        let guard = crate::detached::lock(&ws.dir().join("run.guard"), std::time::Duration::ZERO)?
+            .ok_or_else(|| anyhow!(crate::templates::message(Some(ws), "run_busy", &[])))?;
         let me = std::process::id();
         for _ in 0..5 {
             match std::fs::OpenOptions::new()
@@ -69,7 +76,7 @@ impl RunLock {
                     use std::io::Write;
                     f.write_all(me.to_string().as_bytes())?;
                     crate::stop::hold_lock(path.clone());
-                    return Ok(Self { path });
+                    return Ok(Self { path, guard });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let held = crate::text::read(&path).unwrap_or_default();
@@ -105,6 +112,9 @@ impl Drop for RunLock {
         if held.trim() == std::process::id().to_string() {
             let _ = std::fs::remove_file(&self.path);
         }
+        // A concurrent fork can keep a copy of the descriptor until exec.
+        // Release explicitly so the next run can start immediately.
+        let _ = self.guard.unlock();
     }
 }
 

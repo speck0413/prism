@@ -9,6 +9,7 @@
 
 use crate::cards::{Aside, Status, FINAL_ID, TESTS_ID};
 use crate::plan::{Plan, Ticket};
+use crate::runstate::RunLock;
 use crate::workspace::Workspace;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
@@ -91,7 +92,7 @@ pub trait Runner: Send {
     /// Get the project ready: the plan's branch, a clean start.
     fn prepare(&mut self, branch: &str) -> Result<()>;
     /// Run one card to its end.
-    fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict>;
+    fn run(&mut self, card: &Ticket, ctl: &Ctl, run_lock: &RunLock) -> Result<Verdict>;
     /// Lines changed since the last commit.
     fn changed_lines(&mut self) -> Result<u64>;
     /// Commit what the card changed.
@@ -146,7 +147,7 @@ fn slug(p: &Plan) -> String {
 
 /// The branch the build commits to.
 pub fn branch_name(p: &Plan) -> String {
-    format!("prism/plan-{}", slug(p))
+    format!("prism/plan-{}-{}", slug(p), p.id)
 }
 
 enum Pick {
@@ -246,6 +247,8 @@ fn build_cards(
     ctl: &Ctl,
     split_over: u64,
 ) -> Result<End> {
+    // Checkout, staging and discard all use this worktree, including between cards.
+    let run_lock = RunLock::take(ws)?;
     let branch = {
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
@@ -299,7 +302,7 @@ fn build_cards(
             return Ok(if red { End::NeedsYou } else { End::Finished });
         };
         let id = t.id.clone();
-        let verdict = r.run(&t, ctl);
+        let verdict = r.run(&t, ctl, &run_lock);
         let spent = r.last_cost();
         if spent > 0.0 {
             edit(ws, plan_id, |p| p.build_cost += spent)?;
@@ -611,7 +614,10 @@ impl Runner for RealRunner {
         }
         // Checkout, staging and discard affect the whole repository, even from a subfolder.
         if !self.git(&["rev-parse", "--show-prefix"])?.trim().is_empty() {
-            bail!("{}", crate::templates::message(None, "build_subfolder", &[]));
+            bail!(
+                "{}",
+                crate::templates::message(None, "build_subfolder", &[])
+            );
         }
         if self.ok(&[
             "rev-parse",
@@ -632,7 +638,7 @@ impl Runner for RealRunner {
         Ok(())
     }
 
-    fn run(&mut self, card: &Ticket, ctl: &Ctl) -> Result<Verdict> {
+    fn run(&mut self, card: &Ticket, ctl: &Ctl, run_lock: &RunLock) -> Result<Verdict> {
         use crate::run::{self, Choice, Opts, Outcome, Tests};
         // The first card sets the check up, so what the project says now is read afresh; the gate
         // files are still judged against the build's snapshot, so a change one card (or anything
@@ -661,7 +667,7 @@ impl Runner for RealRunner {
         let mut log = |_: &str| {};
         self.cost = 0.0;
         for _ in 0..4 {
-            let out = run::run(&self.ws, &self.setup, &opts, &mut log)?;
+            let out = run::run_under_lock(&self.ws, &self.setup, &opts, &mut log, run_lock)?;
             // The run checked the gate files up to its end; what is there now (with Prism's own
             // write of the check command) is the snapshot for the rest of the build.
             if !matches!(out, Outcome::GatesChanged { .. }) {
@@ -851,7 +857,7 @@ impl Runner for ScriptRunner {
         self.log.push(format!("prepare {branch}"));
         Ok(())
     }
-    fn run(&mut self, card: &Ticket, _ctl: &Ctl) -> Result<Verdict> {
+    fn run(&mut self, card: &Ticket, _ctl: &Ctl, _run_lock: &RunLock) -> Result<Verdict> {
         self.log.push(format!("run {}", card.id));
         self.current = card.id.clone();
         if let Some(f) = self.on_run.as_mut() {
@@ -966,6 +972,40 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(r.join("a.py")).unwrap(), "1");
         assert!(!r.join("new.py").exists());
+    }
+
+    #[test]
+    fn a_second_build_cannot_prepare_or_discard_while_a_card_runs() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut other = Plan::new("a notes app for work");
+        other.id.push_str("-other");
+        other.tickets = vec![tk("T02", &[])];
+        other.save(&ws).unwrap();
+        let mut first = ScriptRunner::default();
+        let project = ws.clone();
+        first.on_run = Some(Box::new(move |_| {
+            let mut second = ScriptRunner::default();
+            let result = build(&project, &other.id, &mut second, &Ctl::default(), 300);
+            assert!(second.log.is_empty(), "{:?}", second.log);
+            assert!(result.is_err());
+            assert!(Plan::load(&project, &other.id)
+                .unwrap()
+                .build_branch
+                .is_empty());
+        }));
+        assert_eq!(
+            build(&ws, &id, &mut first, &Ctl::default(), 300).unwrap(),
+            End::Finished
+        );
+        RunLock::take(&ws).unwrap();
+    }
+
+    #[test]
+    fn plans_with_the_same_opening_words_get_separate_branches() {
+        let a = Plan::new("add a new button here");
+        let mut b = Plan::new("add a new button there");
+        b.id.push_str("-other");
+        assert_ne!(branch_name(&a), branch_name(&b));
     }
 
     #[test]
@@ -1336,7 +1376,7 @@ mod tests {
         assert!(!p.card("T01").commit.is_empty());
         assert_eq!(p.card("T02").status, Status::NeedsAttention);
         assert_eq!(p.card("T02").reason, "no luck");
-        assert_eq!(p.build_branch, "prism/plan-a-notes-app");
+        assert_eq!(p.build_branch, format!("prism/plan-a-notes-app-{id}"));
     }
 
     #[test]
