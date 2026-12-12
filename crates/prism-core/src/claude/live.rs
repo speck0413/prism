@@ -34,7 +34,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
     };
     // A sandbox that cannot start is not an error of starting the chat: it is the card that asks
     // "Run without it this once" (the next message starts the process again).
-    if let Err(e) = session.spawn() {
+    if let Err(e) = session.start_idle() {
         if e.downcast_ref::<crate::sandbox::Unavailable>().is_none() {
             return Err(e);
         }
@@ -96,6 +96,22 @@ struct Session {
 }
 
 impl Session {
+    // Preserve early startup errors, but never spend a one-use permission
+    // opening an idle chat or restarting after an interrupt.
+    fn start_idle(&mut self) -> Result<()> {
+        let ws = &self.req.spec.ws;
+        if self.cli.sandbox.as_ref().is_some_and(|c| c.enabled)
+            && (cfg!(windows) || std::env::var_os(crate::sandbox::FORCE_UNAVAILABLE_ENV).is_some())
+            && (crate::sandbox::bare_once_pending(ws)
+                || grants::next(ws)
+                    .iter()
+                    .any(|g| g.scope == grants::Scope::Turn))
+        {
+            return Ok(());
+        }
+        self.spawn()
+    }
+
     /// Start a process, resuming the session seen so far.
     fn spawn(&mut self) -> Result<()> {
         let mut spec = self.req.spec.clone();
@@ -207,7 +223,7 @@ impl Session {
     fn interrupt(&mut self) {
         self.stop();
         self.busy.store(false, Ordering::SeqCst);
-        if let Err(e) = self.spawn() {
+        if let Err(e) = self.start_idle() {
             self.fail_with(&e);
         }
     }

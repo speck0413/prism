@@ -917,6 +917,15 @@ mod tests {
 
     #[cfg(unix)]
     fn live_permissions(once: bool, check: impl FnOnce(&Workspace, &SessionHandle)) {
+        prepared_live_permissions(once, |_| {}, check);
+    }
+
+    #[cfg(unix)]
+    fn prepared_live_permissions(
+        once: bool,
+        prepare: impl FnOnce(&Workspace),
+        check: impl FnOnce(&Workspace, &SessionHandle),
+    ) {
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -956,6 +965,7 @@ done
         } else {
             cli.sandbox.as_mut().unwrap().fail_if_unavailable = false;
         }
+        prepare(&ws);
         let handle = cli.start_session(&SessionRequest { spec }).unwrap();
         check(&ws, &handle);
         handle.close();
@@ -1001,6 +1011,34 @@ done
                 1
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_before_opening_belongs_to_the_first_input() {
+        use crate::sandbox::grants::{self, Scope};
+        let folder = tempfile::tempdir().unwrap();
+        prepared_live_permissions(
+            false,
+            |ws| {
+                grants::add(ws, folder.path(), Scope::Turn, false).unwrap();
+            },
+            |ws, handle| {
+                assert!(grants::next(ws).iter().any(|g| g.scope == Scope::Turn));
+                for count in 1..=2 {
+                    handle.send("message").unwrap();
+                    assert!(matches!(answer(handle), crate::stream::Event::Done(_)));
+                    assert!(!grants::next(ws).iter().any(|g| g.scope == Scope::Turn));
+                    assert_eq!(
+                        std::fs::read_to_string(ws.root.join("starts"))
+                            .unwrap()
+                            .lines()
+                            .count(),
+                        count
+                    );
+                }
+            },
+        );
     }
 
     #[cfg(unix)]

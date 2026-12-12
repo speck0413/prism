@@ -803,6 +803,13 @@ pub fn allow_bare_once(ws: &Workspace) {
         .push(ws.root.clone());
 }
 
+pub(crate) fn bare_once_pending(ws: &Workspace) -> bool {
+    BARE_ONCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&ws.root)
+}
+
 fn take_bare_once(ws: &Workspace) -> bool {
     let mut v = BARE_ONCE.lock().unwrap_or_else(|e| e.into_inner());
     match v.iter().position(|r| *r == ws.root) {
