@@ -236,6 +236,24 @@ function check(cond, what) {
     const resend = srows.find((r) => r.name === 'Resend');
     check(resend && resend.off && /before this chat kept its messages/.test(resend.cap), `Resend of a message the record does not hold is off and says why (${srows.map((r) => (r.off ? '-' : '') + r.name).join(' | ')})`);
     await short.close();
+    // A socket that stays open but carries nothing (a phone that was locked): a menu action says
+    // it is sending, the page finds the link dead, reconnects, and the action is delivered.
+    const half = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    const hp = await half.newPage();
+    await hp.goto(`http://127.0.0.1:${port}/`);
+    await hp.getByRole('button', { name: /^Open project acts/ }).click();
+    const hbox = hp.getByRole('textbox', { name: 'Message' });
+    await hbox.fill('gamma'); await hbox.press('Enter');
+    await hp.getByRole('log', { name: 'Conversation' }).getByText('echo gamma').waitFor({ timeout: 20000 });
+    await hp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    await hp.evaluate(() => { window.__old = rpc.ws; rpc.ws.send = () => {}; });
+    await hp.locator('#transcript .app-msg.user:not(.command)').last().click({ button: 'right' });
+    await hp.getByRole('menuitem', { name: /^Resend/ }).click();
+    await hp.waitForFunction(() => /Sending/.test(document.querySelector('#link').textContent), null, { timeout: 1500 });
+    check(true, 'a menu action on a dead socket shows "Sending…" at once');
+    await hp.waitForFunction(() => rpc.up && rpc.ws !== window.__old && !chat.outbox.length, null, { timeout: 20000 });
+    check(true, 'the page finds the dead socket, reconnects, and the action is delivered');
+    await half.close();
   } finally {
     await browser.close();
     if (server) server.kill();

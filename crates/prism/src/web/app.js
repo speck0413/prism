@@ -89,22 +89,35 @@ function toast(text) {
 
 // ------------------------------------------------------------------ the connection
 // One WebSocket, reconnected with a pause that starts at 0.5 s and doubles up to 8 s. Calls made
-// while it is down fail at once with `link: true`; the views reload when it is back.
+// while it is down fail at once with `link: true`; the views reload when it is back. A phone
+// that was locked can leave the socket open but dead (nothing goes out, no close ever comes), so
+// a call that gets no answer in 15 s, or a check of 3 s when the page comes back to the front,
+// counts as a dead link: the socket is dropped and made anew, and the calls fail with `link: true`.
+// Long calls (a stream, an update, a build) wait as long as they need.
+const LONG_CALLS = /^(session\.attach|updates\.|build\.|projects\.clone|checkup|remote\.|modelserver\.test|run$|plan\.(start|send)|ws\.watch|cards\.ask)/;
 const rpc = {
   ws: null, next: 1, pending: new Map(), streams: new Map(), up: false, wait: 500, listeners: [], downListeners: [],
+  heard: Date.now(), born: 0, timer: 0, notes: [],
   connect() {
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
     this.ws = ws;
+    this.born = Date.now();
     ws.onopen = async () => {
+      if (this.ws !== ws) return;
       this.wait = 500;
       try {
         await this.call('hello', { protocol: 1, signin: false });
-      } catch (e) { /* an older or newer prism still answers the rest */ }
+      } catch (e) { if (e.link) return; /* an older or newer prism still answers the rest */ }
+      if (this.ws !== ws) return;
       this.up = true;
       setLink(null);
+      for (const n of this.notes.splice(0)) this.call('client.note', n, null, 3000).catch(() => {});
       for (const f of this.listeners) f();
+      status();
     };
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      this.heard = Date.now();
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.method) {
@@ -116,39 +129,75 @@ const rpc = {
       if (!p) return;
       this.pending.delete(msg.id);
       this.streams.delete(msg.id);
+      clearTimeout(p.timer);
       if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { type: msg.error.data && msg.error.data.type }));
       else p.resolve(msg.result);
     };
-    ws.onclose = () => {
-      const was = this.ws === ws;
-      if (!was) return;
-      this.up = false;
-      this.ws = null;
-      for (const [, p] of this.pending) p.reject(Object.assign(new Error('link down'), { link: true }));
-      this.pending.clear();
-      this.streams.clear();
-      setLink('Reconnecting…', 'needsYou');
-      // Removed from the paired browsers (or a new recipe asks for pairing): the pair page.
-      fetch('/api/projects').then((r) => { if (r.status === 401) location.reload(); }, () => {});
-      for (const f of this.downListeners) f();
-      setTimeout(() => this.connect(), this.wait);
-      this.wait = Math.min(this.wait * 2, 8000);
-    };
+    ws.onclose = () => this.lost(ws);
   },
-  call(method, params, onNote) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+  // The link is gone (closed, or found dead): fail the calls, tell the views, try again soon.
+  lost(ws) {
+    if (this.ws !== ws) return;
+    this.up = false;
+    this.ws = null;
+    for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(Object.assign(new Error('link down'), { link: true })); }
+    this.pending.clear();
+    this.streams.clear();
+    setLink('Reconnecting…', 'needsYou');
+    // Removed from the paired browsers (or a new recipe asks for pairing): the pair page.
+    fetch('/api/projects').then((r) => { if (r.status === 401) location.reload(); }, () => {});
+    for (const f of this.downListeners) f();
+    this.timer = setTimeout(() => this.connect(), this.wait);
+    this.wait = Math.min(this.wait * 2, 8000);
+  },
+  // A link that does not answer: report it (once it is back), close it, and go on as if it closed.
+  drop(ws, kind, extra) {
+    this.note(kind, { ...extra, ready: ws.readyState, up: this.up });
+    ws.onclose = null;
+    try { ws.close(); } catch (e) { /* already gone */ }
+    this.lost(ws);
+  },
+  // One line for the server's log, sent when a link is up: kind, ages and states, never text.
+  note(kind, extra) {
+    if (this.notes.length >= 5) return;
+    this.notes.push({
+      kind, idle_ms: Date.now() - this.heard, visible: !document.hidden,
+      standalone: !!((window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone),
+      outbox: typeof chat === 'object' && chat.outbox ? chat.outbox.length : 0, ...extra,
+    });
+  },
+  // The page is in front again (or the network is back): is the link alive?
+  wake(why) {
+    if (!this.ws) { clearTimeout(this.timer); this.wait = 500; this.connect(); return; }
+    if (this.up) this.check(why);
+    else if (Date.now() - this.born > 5000) this.drop(this.ws, 'stuck', { age_ms: Date.now() - this.born });
+  },
+  check(kind) {
+    return this.call('client.note', { kind: 'ping' }, null, 3000).then(() => true, () => false);
+  },
+  call(method, params, onNote, ms) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(Object.assign(new Error('link down'), { link: true }));
     }
     const id = this.next++;
+    const limit = ms === undefined ? (LONG_CALLS.test(method) ? 0 : method === 'session.start' ? 45000 : 15000) : ms;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const p = { resolve, reject, timer: 0 };
+      if (limit) {
+        const at = Date.now();
+        p.timer = setTimeout(() => { if (this.ws === ws && this.pending.has(id)) this.drop(ws, 'timeout', { method, age_ms: Date.now() - at }); }, limit);
+      }
+      this.pending.set(id, p);
       if (onNote) this.streams.set(id, onNote);
-      this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} }));
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} }));
     });
   },
   onUp(f) { this.listeners.push(f); },
   onDown(f) { this.downListeners.push(f); },
 };
+for (const ev of ['pageshow', 'online']) addEventListener(ev, () => rpc.wake(ev));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) rpc.wake('visible'); });
 function setLink(text, st) {
   const el = $('#link');
   el.textContent = text || '';
@@ -1621,7 +1670,27 @@ function send(text, quiet) {
   const device = command || quiet ? null : deviceNow();
   if (device) { pickedEl = ''; attachDraw(); }
   chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device });
+  watchSend(cid, quiet);
   flush();
+}
+// Never silence: a choice made in a sheet shows "Sending…" at once; one still not delivered
+// after 5 s says so in plain words (and is sent when the link is back); a page that has heard
+// nothing for a while checks its link now instead of waiting for the call to time out.
+let sendNote = false;
+function watchSend(cid, quiet) {
+  const waiting = () => chat.outbox.some((m) => m.cid === cid);
+  if (quiet) { sendNote = true; setLink('Sending…', 'running'); }
+  if (rpc.up && Date.now() - rpc.heard > 10000) rpc.check('send');
+  setTimeout(() => {
+    if (!waiting()) return;
+    sendNote = true;
+    setLink('Not sent yet. Reconnecting to Prism…', 'needsYou');
+    rpc.note('slow-send', { age_ms: 5000 });
+    rpc.wake('send');
+  }, 5000);
+  setTimeout(() => {
+    if (waiting()) setLink("Still not sent. It will go as soon as the connection is back.", 'needsYou');
+  }, 20000);
 }
 
 // Start the session for the chat that is wanted (a new one, or a saved one).
@@ -1646,6 +1715,7 @@ async function startSession(gen) {
 async function flush(open) {
   if (chat.flushing || (!chat.outbox.length && !open) || !rpc.up || !chat.path) return;
   chat.flushing = true;
+  if (sendNote && chat.outbox.length) setLink('Sending…', 'running');
   const gen = chat.gen;
   try {
     if (open && !chat.id && !(await startSession(gen))) return;
@@ -1677,6 +1747,7 @@ async function flush(open) {
     }
   } finally {
     chat.flushing = false;
+    if (sendNote && !chat.outbox.length && rpc.up) { sendNote = false; setLink(null); }
     status();
   }
 }

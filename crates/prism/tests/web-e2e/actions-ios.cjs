@@ -104,6 +104,43 @@ function check(cond, what) {
     await log.locator('.app-ask').last().getByRole('button', { name: 'Delete the later ones' }).tap();
     // The first message is answered again, and the chat is idle (a menu row waits while it works).
     await page.waitForFunction(() => document.querySelectorAll('#transcript .app-msg.user:not(.command)').length === 1 && document.querySelectorAll('#transcript .app-msg.assistant').length === 1 && !chat.busy, null, { timeout: 30000 });
+
+    // A phone that was locked leaves the socket open but dead: frames go nowhere and no close
+    // comes. Simulated by making the page's send a no-op while readyState stays OPEN.
+    const shots = process.env.ACTS_SHOTS;
+    const shot = async (name) => { if (shots) { require('fs').mkdirSync(shots, { recursive: true }); await page.screenshot({ path: `${shots}/${name}.png` }); } };
+    const deaden = () => page.evaluate(() => { window.__old = rpc.ws; rpc.ws.send = () => {}; });
+    const recovered = () => page.waitForFunction(() => rpc.up && rpc.ws && rpc.ws !== window.__old, null, { timeout: 15000 });
+    for (const w of ['alpha', 'beta']) {
+      await box.fill(w); await box.press('Enter');
+      await log.getByText('echo ' + w).waitFor({ timeout: 20000 });
+      await ready();
+    }
+    await box.blur();
+    // Coming back to the front with a dead socket: noticed within seconds, link made anew.
+    await deaden();
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await recovered();
+    check(true, 'back in front with a dead socket: the page notices and reconnects');
+    // Resend while the socket is dead: feedback at once, then delivered after the page recovers.
+    await deaden();
+    await touch(mine.first(), 'touchstart'); await page.waitForTimeout(650); await touch(mine.first(), 'touchend');
+    await acts.waitFor({ timeout: 3000 });
+    await acts.getByRole('menuitem', { name: /^Resend/ }).tap();
+    const link = page.locator('#link');
+    await page.waitForFunction(() => /Sending/.test(document.querySelector('#link').textContent), null, { timeout: 1500 });
+    check((await link.getAttribute('data-status')) === 'running', 'a tap on Resend shows "Sending…" at once');
+    await shot('ios-recover-sending');
+    await page.waitForFunction(() => /Not sent yet|Reconnecting/.test(document.querySelector('#link').textContent), null, { timeout: 9000 });
+    check(true, 'while the link is dead the page says in plain words that it is not sent yet');
+    await shot('ios-recover-notsent');
+    await recovered();
+    await log.locator('.app-ask').last().getByRole('button', { name: 'Delete the later ones' }).waitFor({ timeout: 15000 });
+    check(true, 'the Resend made during a dead socket is delivered after the page recovers');
+    await page.waitForFunction(() => !document.querySelector('#link').textContent, null, { timeout: 5000 });
+    await shot('ios-recover-done');
+    await log.locator('.app-ask').last().getByRole('button', { name: 'Delete the later ones' }).tap();
+    await page.waitForFunction(() => !chat.busy && document.querySelectorAll('#transcript .app-msg.assistant').length === 1, null, { timeout: 30000 });
     // Branch from here.
     await log.locator('.app-msg.assistant').last().getByRole('button', { name: 'More actions' }).tap();
     await acts.waitFor({ timeout: 3000 });

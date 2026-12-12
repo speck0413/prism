@@ -52,6 +52,8 @@ struct Shared {
     reloaders: Mutex<HashMap<PathBuf, prism_core::reload::Reloadable>>,
     /// Folders a client may browse and add besides the home folder (`prism web --root`).
     roots: Vec<PathBuf>,
+    /// When the last `client.note` was written (they are rate-limited).
+    note_at: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -204,6 +206,7 @@ pub fn serve_io_in(
         auth: Mutex::new(None),
         reloaders: Mutex::new(HashMap::new()),
         roots,
+        note_at: Mutex::new(None),
     });
     let mut workers = Vec::new();
     for line in input.lines() {
@@ -266,6 +269,7 @@ fn dispatch(method: &str, c: &Call) -> Res {
         "session.model" => session_model(c),
         "chats" => chats_list(c),
         "chat.delete" => chat_delete(c),
+        "client.note" => client_note(c),
         "chat.info" => chat_info(c),
         "chat.choices" => chat_choices(c),
         "slash.list" => slash_list(c),
@@ -738,6 +742,66 @@ fn chat_delete(c: &Call) -> Res {
 /// its edit and write tool calls changed (project-relative; ones outside the project are left
 /// out), the files sent with its messages, and the topics of other chats it points to. A chat
 /// that is not saved (`new`, `live:<session>`) has none yet.
+/// The most the client-note log keeps; past it notes are dropped.
+const NOTE_LOG_MAX: u64 = 256 * 1024;
+
+/// One short line from a web page that hit a stall (a call that timed out, a link that did not
+/// answer): only the kind of event, its method, and ages and states as numbers, never text. Kept
+/// in `web-client.log` of the state folder, at most one a second and 256 KiB in all.
+fn client_note(c: &Call) -> Res {
+    // A liveness check from a page that is waking up: answered, not logged.
+    if c.opt_str("kind")? == Some("ping") {
+        return Ok(json!({ "ok": true }));
+    }
+    {
+        let mut at = c.shared.note_at.lock().unwrap();
+        if at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return Ok(json!({ "ok": false }));
+        }
+        *at = Some(Instant::now());
+    }
+    let word = |v: &str| -> String {
+        v.chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            .take(32)
+            .collect()
+    };
+    let mut line = format!(
+        "{} kind={}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        word(c.opt_str("kind")?.unwrap_or("?"))
+    );
+    if let Some(m) = c.opt_str("method")? {
+        line.push_str(&format!(" method={}", word(m)));
+    }
+    for key in ["age_ms", "idle_ms", "ready", "outbox"] {
+        if let Some(n) = c.params.get(key).and_then(Value::as_u64) {
+            line.push_str(&format!(" {key}={}", n.min(1_000_000_000)));
+        }
+    }
+    for key in ["visible", "standalone", "up"] {
+        if let Some(b) = c.params.get(key).and_then(Value::as_bool) {
+            line.push_str(&format!(" {key}={b}"));
+        }
+    }
+    let file = prism_core::registry::state_dir().join("web-client.log");
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() > NOTE_LOG_MAX) {
+        return Ok(json!({ "ok": false }));
+    }
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d).map_err(internal)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(internal)?;
+    writeln!(f, "{line}").map_err(internal)?;
+    Ok(json!({ "ok": true }))
+}
+
 fn chat_info(c: &Call) -> Res {
     let ws = c.ws()?;
     let chat = c.str("chat")?;

@@ -2892,3 +2892,22 @@ fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
         json!({"path": p, "id": id, "cmd": "stop"}),
     );
 }
+
+/// A page's stall report lands as one plain line in the state folder; text it should not carry
+/// is cut, and a second note within a second is dropped.
+#[test]
+fn client_note_writes_one_short_line() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let ok = r.call(
+        "client.note",
+        json!({"kind": "timeout", "method": "session.send", "age_ms": 12000, "ready": 1,
+               "visible": true, "standalone": true, "text": "secret words"}),
+    );
+    assert_eq!(ok["ok"], true);
+    let log = std::fs::read_to_string(t.p("state/web-client.log")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("kind=timeout method=session.send age_ms=12000 ready=1 visible=true standalone=true"), "{log}");
+    assert!(!log.contains("secret"), "{log}");
+    assert_eq!(r.call("client.note", json!({"kind": "again"}))["ok"], false);
+}

@@ -98,6 +98,7 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `chats` | `path` | `{chats:[{id,title,last_used,cost_usd,topics,session}]}`, newest first; `session` is a live holder's id or null |
 | `chat.delete` | `path`, `chat` | `{ok}`: stops the chat's holders and deletes it; `not_found` when there is no such chat |
 | `chat.info` | `path`, `chat` | `{changed:[file], shared:[file], refs:[{ref,label,chat}]}` across the chat's topics: files its edit and write tool calls changed and files sent with its messages (project-relative), and topics of other chats it points to; empty for a chat that is not saved |
+| `client.note` | `kind`, `method`, `age_ms`, `idle_ms`, `ready`, `outbox`, `visible`, `standalone`, `up` | `{ok}`: the web page reports a stall (a call that timed out, a link that did not answer) as one line in `web-client.log` of the state folder; numbers and flags only, never text; at most one a second, 256 KiB in all |
 | `chat.choices` | `path` | `{show,model,effort,models:[{value,label,name,id,own,efforts,on_off}]}`: Auto (named by its router model), the families and your own models (`name` is the model id the entry runs), each with its effort levels (pi's thinking levels for a model pi runs; `on_off` when its server only turns thinking on or off) |
 | `slash.list` | `path`, `filter`? | `{commands:[{name,category,args,about,completion}]}` from commands.md, best match first |
 | `session.attach` | `path`, `id`, `from_seq`? (default 0) | streams `session.event` notifications; ends with `{end}` |
