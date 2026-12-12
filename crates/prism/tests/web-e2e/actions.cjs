@@ -185,6 +185,28 @@ function check(cond, what) {
     for (let i = 0; i < 40 && !found; i++) { found = branchFile().filter((t) => t.includes('four')).length >= 2; if (!found) await page.waitForTimeout(250); }
     check(found, 'Branch from here on an older message makes a new chat with the conversation up to it');
     await shot(page, 'older-message-branched');
+    // A chat whose holder sends no topics (an older Prism's): every row that is off says why, in
+    // one line, and none is a silent dead button.
+    const bare = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
+    await bare.addInitScript(() => {
+      const Real = window.WebSocket;
+      window.WebSocket = class extends Real {
+        set onmessage(f) { super.onmessage = f && ((ev) => { if (typeof ev.data === 'string' && ev.data.includes('"type":"topics"')) return; f(ev); }); }
+      };
+    });
+    const bp = await bare.newPage();
+    await bp.goto(`http://127.0.0.1:${port}/`);
+    await bp.getByRole('button', { name: /^Open project acts/ }).click();
+    const bbox = bp.getByRole('textbox', { name: 'Message' });
+    await bbox.fill('plain'); await bbox.press('Enter');
+    await bp.getByRole('log', { name: 'Conversation' }).getByText('echo plain').waitFor({ timeout: 20000 });
+    await bp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    await bp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
+    const rows = await bp.getByRole('menuitem').evaluateAll((els) => els.map((e) => ({ off: e.disabled, name: e.querySelector('.app-choice-main > span').textContent.trim(), cap: (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent })));
+    const off = rows.filter((r) => r.off);
+    check(off.length >= 4 && off.every((r) => /updates itself when idle|another topic|Open this chat again/.test(r.cap)), `every row that is off says why (${rows.map((r) => (r.off ? '-' : '') + r.name + ' / ' + r.cap).join(' | ')})`);
+    check(rows.some((r) => !r.off && r.name === 'Copy') && rows.some((r) => !r.off && r.name === 'Keep as a rule'), 'Copy and Keep as a rule stay on');
+    await bare.close();
   } finally {
     await browser.close();
     if (server) server.kill();

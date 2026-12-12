@@ -22,6 +22,11 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(50);
 /// How often an idle holder looks whether its conversation should be compacted.
 const IDLE_TICK: Duration = Duration::from_secs(20);
+/// How often an idle holder looks whether its program was replaced by an update.
+const HANDOVER_TICK: Duration = Duration::from_secs(2);
+/// Set once this holder has handed its session to a newer program: it writes nothing more, so
+/// the new holder's files are not overwritten by this one's last breath.
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 fn which(name: &str) -> Option<PathBuf> {
@@ -232,6 +237,9 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
 }
 
 fn persist(paths: &Paths, state: &Mutex<State>) {
+    if HANDED_OVER.load(Ordering::SeqCst) {
+        return;
+    }
     if let Ok(s) = state.lock() {
         let _ = paths.write_state(&s);
     }
@@ -253,6 +261,17 @@ struct Ctx {
     ended: Arc<AtomicBool>,
     /// The project's folder, for notifications.
     root: PathBuf,
+    /// Where the inbox and control tails are, and whether they are frozen for a handover.
+    gate: Arc<Mutex<Gate>>,
+}
+
+/// What a handover to a newer program needs fixed while it happens: the holder stops reading its
+/// inbox and control files, and the new holder reads on from these offsets.
+#[derive(Default)]
+struct Gate {
+    frozen: bool,
+    inbox: u64,
+    ctl: u64,
 }
 
 impl Ctx {
@@ -360,16 +379,34 @@ pub struct Serve {
     pub effort: Option<String>,
     pub routed: bool,
     pub chat: Option<String>,
+    /// The Claude session a chat without a record carries on (with `chat` `new`): the record
+    /// that is made for it starts from this conversation.
+    pub resume: Option<String>,
+    /// This holder takes over a session from another one (`inbox,control` byte offsets): same
+    /// session files, no replay of what its viewers already saw.
+    pub takeover: Option<(u64, u64)>,
 }
 
 /// The holder: owns one live backend session and serves it through the session files. A
 /// `routed` holder runs every message on the profile it asks for; with a `chat` it also keeps
 /// that chat's topics and runs slash commands.
-pub fn serve(id: &str, o: Serve) -> Result<()> {
+pub fn serve(id: &str, mut o: Serve) -> Result<()> {
     let ws = workspace()?;
     let paths = Paths::existing(&ws, id)?;
     let log = Arc::new(Mutex::new(EventLog::open(&paths)));
-    let initial = State::new(id, o.model.as_deref().unwrap_or(""));
+    let mut initial = match (o.takeover, paths.read_state()) {
+        (Some(_), Some(s)) => s,
+        _ => State::new(id, o.model.as_deref().unwrap_or("")),
+    };
+    initial.pid = std::process::id();
+    if let Some(exe) = detached::running_exe() {
+        initial.build = detached::binary_stamp(&exe);
+        initial.exe = exe.to_string_lossy().into_owned();
+    }
+    // Every chat on a routed holder has a record, so its messages can be edited and branched.
+    if o.routed && o.chat.is_none() {
+        o.chat = Some("new".into());
+    }
     let state = Arc::new(Mutex::new(initial));
     persist(&paths, &state);
     let cx = Ctx {
@@ -378,16 +415,20 @@ pub fn serve(id: &str, o: Serve) -> Result<()> {
         state: state.clone(),
         ended: Arc::new(AtomicBool::new(false)),
         root: ws.root.clone(),
+        gate: Arc::new(Mutex::new(Gate::default())),
     };
     let beat = detached::settings(&ws).heartbeat_secs;
     if o.routed || o.chat.is_some() {
         let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
         return match start {
             Ok(_) => {
-                touch(&state, |s| s.model = o.model.clone().unwrap_or_default());
+                if o.takeover.is_none() || o.model.is_some() {
+                    touch(&state, |s| s.model = o.model.clone().unwrap_or_default());
+                }
+                let start = o.takeover;
                 let driver = Routed::new(cx.clone(), ws, o);
                 cx.set_status(Status::Idle);
-                hold(&cx, beat, driver)
+                hold(&cx, beat, driver, start)
             }
             Err(e) => fail(&cx, &e),
         };
@@ -407,6 +448,7 @@ pub fn serve(id: &str, o: Serve) -> Result<()> {
                     control,
                     stopping: false,
                 },
+                None,
             )
         }
         Err(e) => fail(&cx, &e),
@@ -442,18 +484,37 @@ fn open_session(
     Ok((control, events, name))
 }
 
-fn hold(cx: &Ctx, heartbeat_secs: u64, mut driver: impl Driver) -> Result<()> {
-    let (mut inbox, mut ctl) = (Tail::new(), Tail::new());
+fn hold(
+    cx: &Ctx,
+    heartbeat_secs: u64,
+    mut driver: impl Driver,
+    start: Option<(u64, u64)>,
+) -> Result<()> {
+    let (mut inbox, mut ctl) = match start {
+        Some((i, c)) => (Tail::at(i), Tail::at(c)),
+        None => (Tail::new(), Tail::new()),
+    };
     let mut beat = Instant::now();
     let mut counted = Instant::now();
     while !cx.ended.load(Ordering::SeqCst) {
-        // Commands first: a model or effort chosen just before a message (`session.model`, then
-        // `session.send`) applies to that message even when both arrive in the same tick.
-        for line in ctl.read(&cx.paths.control()) {
-            driver.control(line.trim());
-        }
-        for line in inbox.read(&cx.paths.inbox()) {
-            driver.line(&line);
+        {
+            // Frozen: a handover to a newer program is under way and reads on from here.
+            let mut g = cx.gate.lock().unwrap();
+            if g.frozen {
+                drop(g);
+                std::thread::sleep(TICK);
+                continue;
+            }
+            // Commands first: a model or effort chosen just before a message (`session.model`,
+            // then `session.send`) applies to that message even when both arrive in one tick.
+            for line in ctl.read(&cx.paths.control()) {
+                driver.control(line.trim());
+            }
+            for line in inbox.read(&cx.paths.inbox()) {
+                driver.line(&line);
+            }
+            g.inbox = inbox.offset();
+            g.ctl = ctl.offset();
         }
         if counted.elapsed() >= Duration::from_secs(1) {
             counted = Instant::now();
@@ -621,9 +682,10 @@ impl Routed {
             probe_asked: None,
             room_retry: None,
             idle_done: false,
+            handover_failed: false,
         };
         if let Some(chat) = o.chat {
-            worker.open_chat(&chat);
+            worker.open_chat(&chat, o.resume.as_deref(), o.takeover.is_some());
         } else {
             // A holder without a chat keeps its mode under its own id.
             worker.mode_key = cx.state.lock().map(|s| s.id.clone()).unwrap_or_default();
@@ -632,26 +694,25 @@ impl Routed {
         }
         std::thread::spawn(move || {
             let mut w = worker;
+            let mut compacted = Instant::now();
             loop {
-                // A tick while nothing comes: an idle conversation is compacted in the background.
-                let item = match rx.recv_timeout(IDLE_TICK) {
+                // A tick while nothing comes: a program replaced by an update takes the session
+                // over, and an idle conversation is compacted in the background.
+                let item = match rx.recv_timeout(HANDOVER_TICK) {
                     Ok(i) => i,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        w.idle_tick();
+                        if w.hand_over(&rx) {
+                            break;
+                        }
+                        if compacted.elapsed() >= IDLE_TICK {
+                            compacted = Instant::now();
+                            w.idle_tick();
+                        }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                match item {
-                    Work::Line(text, cid, opts) => w.handle(&text, cid, opts),
-                    Work::Seen(e) => w.seen(e),
-                    Work::Choose(id, key) => w.choose(&id, &key),
-                    Work::Mode(word) => w.set_mode(&word, true),
-                    Work::Undo(id) => w.undo(Some(&id)),
-                    Work::Unavailable(u) => w.unavailable(u),
-                    Work::NoteReady(id, action, r) => w.note_ready(id, action, r),
-                    Work::Handoff(id, key, note) => w.handoff_answer(&id, &key, &note),
-                }
+                w.run(item);
             }
         });
         Self { cx, live, work }
@@ -813,6 +874,8 @@ struct Worker {
     after_note: Option<Pending>,
     /// The question "can't reach the model: try again?", while it waits: id, message, kind.
     probe_asked: Option<(String, String, Kind)>,
+    /// A handover to a newer program failed once: it is not tried again.
+    handover_failed: bool,
     /// A pi turn ran out of room thinking and is tried once more with thinking off: the chat's
     /// own effort to put back after it.
     room_retry: Option<Option<String>>,
@@ -860,9 +923,128 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
 }
 
 impl Worker {
+    fn run(&mut self, item: Work) {
+        match item {
+            Work::Line(text, cid, opts) => self.handle(&text, cid, opts),
+            Work::Seen(e) => self.seen(e),
+            Work::Choose(id, key) => self.choose(&id, &key),
+            Work::Mode(word) => self.set_mode(&word, true),
+            Work::Undo(id) => self.undo(Some(&id)),
+            Work::Unavailable(u) => self.unavailable(u),
+            Work::NoteReady(id, action, r) => self.note_ready(id, action, r),
+            Work::Handoff(id, key, note) => self.handoff_answer(&id, &key, &note),
+        }
+    }
+
+    /// Nothing is going on and nothing waits for an answer: a good moment to change programs.
+    fn at_rest(&self) -> bool {
+        !self.busy()
+            && !self.compacting
+            && self.pending.is_none()
+            && self.fallback.is_none()
+            && self.gates_asked.is_none()
+            && self.rule_asked.is_none()
+            && self.replay_asked.is_none()
+            && self.replay.is_empty()
+            && self.rewind_asked.is_none()
+            && self.handoff_asked.is_none()
+            && self.note.is_none()
+            && self.route_asked.is_none()
+            && self.after_note.is_none()
+            && self.probe_asked.is_none()
+            && self.room_retry.is_none()
+            && self.cx.state.lock().is_ok_and(|s| s.status == Status::Idle)
+    }
+
+    /// The program file this holder started from was replaced (an update): at rest, the session
+    /// goes to a holder of the new program, which resumes the same conversation in the same
+    /// session files, so every viewer carries on. Returns whether this holder is done.
+    fn hand_over(&mut self, rx: &mpsc::Receiver<Work>) -> bool {
+        if self.handover_failed || !self.at_rest() {
+            return false;
+        }
+        let Some(state) = self.cx.state.lock().ok().map(|s| s.clone()) else {
+            return false;
+        };
+        if !detached::binary_replaced(&state) {
+            return false;
+        }
+        // Stop reading the inbox, then see that nothing came in that the worker has not run.
+        let (inbox, ctl) = {
+            let mut g = self.cx.gate.lock().unwrap();
+            g.frozen = true;
+            (g.inbox, g.ctl)
+        };
+        if let Ok(item) = rx.try_recv() {
+            self.cx.gate.lock().unwrap().frozen = false;
+            self.run(item);
+            return false;
+        }
+        let (chat, sid, model, effort) = {
+            let l = self.live.lock().unwrap();
+            let chat = self
+                .chat
+                .as_ref()
+                .and_then(|c| c.topics.as_ref())
+                .map(|t| t.index.chat.clone());
+            (
+                chat,
+                l.sid.clone(),
+                l.model_override.clone(),
+                l.effort_override.clone(),
+            )
+        };
+        let mut args: Vec<OsString> = vec![
+            "session".into(),
+            "serve".into(),
+            state.id.clone().into(),
+            "--routed".into(),
+            "--chat".into(),
+            chat.clone().unwrap_or_else(|| "new".into()).into(),
+            "--takeover".into(),
+            format!("{inbox},{ctl}").into(),
+        ];
+        if chat.is_none() && !sid.is_empty() {
+            args.push("--resume-sid".into());
+            args.push(sid.into());
+        }
+        if let Some(m) = model {
+            args.push("--model".into());
+            args.push(m.into());
+        }
+        if let Some(e) = effort {
+            args.push("--effort".into());
+            args.push(e.into());
+        }
+        // The old conversation's process is closed; the new holder resumes it at the next message.
+        self.switch(None);
+        {
+            // `switch(None)` forgets the session to resume: keep it for a holder that fails.
+            let mut l = self.live.lock().unwrap();
+            if let Some(c) = self.chat.as_ref().and_then(|c| c.topics.as_ref()) {
+                l.sid = c.index.current().session.clone();
+                l.succeeded = !l.sid.is_empty();
+            }
+        }
+        let exe = PathBuf::from(&state.exe);
+        match spawn_detached(&exe, &args, &self.ws.root, &self.cx.paths.log(), None) {
+            Ok(()) => {
+                HANDED_OVER.store(true, Ordering::SeqCst);
+                self.cx.ended.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(_) => {
+                self.handover_failed = true;
+                self.cx.gate.lock().unwrap().frozen = false;
+                false
+            }
+        }
+    }
+
     /// Open the chat (`new`, or a saved chat's id): its topics, the conversation so far of its
-    /// topic (as events, so every viewer sees it), and the topic selector.
-    fn open_chat(&mut self, chat: &str) {
+    /// topic (as events, so every viewer sees it), and the topic selector. `resume`: the session
+    /// a new chat's record starts from; `quiet`: its viewers have the conversation already.
+    fn open_chat(&mut self, chat: &str, resume: Option<&str>, quiet: bool) {
         let mut c = Chat {
             reloadable: prism_core::reload::Reloadable::load(&self.ws).ok(),
             ..Chat::default()
@@ -870,7 +1052,8 @@ impl Worker {
         if let Ok(cfg) = prism_core::config::Config::load(&self.ws) {
             if cfg.topics.enabled {
                 c.topics = if chat == "new" {
-                    prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, None).ok()
+                    prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, resume)
+                        .ok()
                 } else {
                     prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
                 };
@@ -892,7 +1075,9 @@ impl Worker {
                 l.sid = session;
                 l.backend = backend;
             }
-            self.replay(t);
+            if !quiet {
+                self.replay(t);
+            }
         }
         self.mode_key = c
             .topics
@@ -1234,7 +1419,7 @@ impl Worker {
         if !t.reload() {
             c.topics = None;
             self.switch(None);
-            self.open_chat("new");
+            self.open_chat("new", None, false);
             return;
         }
         let now_on = t.index.current().session.clone();
@@ -3241,4 +3426,75 @@ mod tests {
             "{args}"
         );
     }
+}
+
+/// A holder of a Prism from before holders handed over to an updated program cannot do it
+/// itself: the first time someone looks at it (here: the server of the web app or any rpc client)
+/// and it is idle, it is replaced by a holder of the program file that is there now, which
+/// resumes the same conversation in the same session files. Linux only (where a replaced program
+/// shows as deleted); elsewhere, and for a busy holder, nothing happens.
+pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(s) = paths.read_state() else { return };
+        if !s.build.is_empty()
+            || s.status != Status::Idle
+            || s.is_stale(&detached::settings(ws))
+            || s.pid == 0
+        {
+            return;
+        }
+        let Ok(link) = std::fs::read_link(format!("/proc/{}/exe", s.pid)) else {
+            return;
+        };
+        let Some(path) = link
+            .to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(PathBuf::from)
+        else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        // Idle, so nothing is lost but the process: its conversation resumes by id.
+        let _ = Command::new("kill")
+            .args(["-TERM", &s.pid.to_string()])
+            .status();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Path::new(&format!("/proc/{}", s.pid)).exists() && Instant::now() < end {
+            std::thread::sleep(TICK);
+        }
+        let (inbox, ctl) = (
+            Tail::from_end(&paths.inbox()).offset(),
+            Tail::from_end(&paths.control()).offset(),
+        );
+        let mut args: Vec<OsString> = vec![
+            "session".into(),
+            "serve".into(),
+            s.id.clone().into(),
+            "--routed".into(),
+            "--chat".into(),
+            if s.chat.is_empty() { "new" } else { &s.chat }.into(),
+            "--takeover".into(),
+            format!("{inbox},{ctl}").into(),
+        ];
+        if s.chat.is_empty() && !s.session_id.is_empty() {
+            args.push("--resume-sid".into());
+            args.push(s.session_id.clone().into());
+        }
+        if !s.model.is_empty() && s.model != "auto" {
+            args.push("--model".into());
+            args.push(s.model.clone().into());
+        }
+        if spawn_detached(&path, &args, &ws.root, &paths.log(), None).is_err() {
+            return;
+        }
+        let end = Instant::now() + Duration::from_secs(15);
+        while paths.read_state().is_none_or(|n| n.pid == s.pid) && Instant::now() < end {
+            std::thread::sleep(TICK);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ws, paths);
 }

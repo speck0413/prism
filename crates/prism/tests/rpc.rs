@@ -2606,3 +2606,117 @@ fn a_code_turn_that_changed_no_file_says_so_and_offers_no_undo() {
         e["type"] == "checkpoint" && e["files"].as_array().is_some_and(|f| !f.is_empty())
     });
 }
+
+/// Put a copy of the program where the pretend host runs it from, so a test can replace it the
+/// way an update does (a new file renamed over the old one).
+fn own_program(t: &T) -> std::path::PathBuf {
+    let at = t.p("rbin/prism");
+    std::fs::remove_file(&at).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_prism"), &at).unwrap();
+    at
+}
+
+fn replace_program(t: &T, at: &std::path::Path) {
+    let next = t.p("rbin/prism.next");
+    std::fs::copy(env!("CARGO_BIN_EXE_prism"), &next).unwrap();
+    // A different size, so the new file differs however fast the clock and inodes are reused.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&next)
+        .and_then(|mut f| f.write_all(b"\0"))
+        .unwrap();
+    std::fs::rename(&next, at).unwrap();
+}
+
+#[test]
+fn a_holder_whose_program_was_replaced_hands_over_when_idle_and_keeps_the_conversation() {
+    let t = T::new();
+    let at = own_program(&t);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    // A routed holder started without a chat gets a chat record anyway.
+    let id = r.call("session.start", json!({"path": p, "routed": true}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = wait_event(&t, &id, "topics", |e| e["type"] == "topics");
+    let chat = first["chat"].as_str().unwrap().to_string();
+    assert!(!chat.is_empty(), "{first}");
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    t.wait_status(&t.proj(), &id, "idle");
+    let before = t.state(&t.proj(), &id);
+    assert!(before["build"].as_str().is_some_and(|b| !b.is_empty()));
+    // The update: nothing is asked of the person or the viewers.
+    replace_program(&t, &at);
+    let after = poll("the new holder", || {
+        let s = t.state(&t.proj(), &id);
+        (s["pid"] != before["pid"] && s["build"] != before["build"] && s["status"] == "idle")
+            .then_some(s)
+    });
+    assert_eq!(after["chat"], chat.as_str(), "{after}");
+    // Same session, same conversation: the next message resumes it, on the new program.
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    t.wait_text(&t.proj(), &id, "echo two");
+    assert_eq!(
+        t.fake_calls(),
+        2,
+        "one claude before the handover, one after"
+    );
+    assert!(
+        argv(&t, 2).iter().any(|x| x == "--resume"),
+        "{:?}",
+        argv(&t, 2)
+    );
+    let texts = t.texts(&t.proj(), &id);
+    assert_eq!(
+        texts.iter().filter(|x| *x == "echo one").count(),
+        1,
+        "{texts:?}"
+    );
+    // Its chat record answers: the topics event comes again, for the same chat.
+    let topics: Vec<Value> = t
+        .events(&t.proj(), &id)
+        .into_iter()
+        .map(|e| e["event"].clone())
+        .filter(|e| e["type"] == "topics")
+        .collect();
+    assert!(topics.len() >= 2 && topics.iter().all(|e| e["chat"] == chat.as_str()));
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+}
+
+#[test]
+fn a_busy_holder_finishes_its_turn_before_it_hands_over() {
+    let t = T::new();
+    let at = own_program(&t);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "routed": true}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_event(&t, &id, "topics", |e| e["type"] == "topics");
+    std::fs::write(t.p("t/tools.linger"), "").unwrap();
+    std::fs::write(t.p("t/pause.linger"), "5").unwrap();
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "linger"}),
+    );
+    t.wait_status(&t.proj(), &id, "working");
+    let before = t.state(&t.proj(), &id);
+    replace_program(&t, &at);
+    // While the turn runs, the same holder is there; its answer comes, then it hands over.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(t.state(&t.proj(), &id)["pid"], before["pid"]);
+    t.wait_text(&t.proj(), &id, "done linger");
+    poll("the new holder", || {
+        (t.state(&t.proj(), &id)["pid"] != before["pid"]).then_some(())
+    });
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+}

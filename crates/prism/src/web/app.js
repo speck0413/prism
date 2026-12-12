@@ -847,20 +847,25 @@ function msgMenu(el) {
   const run = (cmd, follow) => () => { if (busy()) return; if (follow) chat.follow = true; send(cmd, true); };
   const row = (label, about, f, off) => h('button', {
     class: 'ui-menu-item app-choice', type: 'button', role: 'menuitem', disabled: off ? true : null,
+    ...(off ? { 'data-why': off } : {}),
     onclick: () => { $('#msg-actions').close(); f(); },
-  }, h('span', { class: 'app-choice-main' }, h('span', {}, label), about ? h('span', { class: 'app-choice-cap' }, about) : null));
-  const turnOff = !known || !here;
-  const why = !known ? 'Open this chat again to use this: its topics make the place of this message unclear' : null;
+  }, h('span', { class: 'app-choice-main' }, h('span', {}, label), (off || about) ? h('span', { class: 'app-choice-cap' }, off || about) : null));
+  // A row that is off says why, in one line: never a button that silently does nothing.
+  const noRecord = 'This chat has no topic record yet (an older Prism started it). It updates itself when idle; try again in a moment.';
+  const turnWhy = !chat.topics ? noRecord
+    : !known ? 'Open this chat again to use this: its topics make the place of this message unclear'
+    : !here ? 'This message is in another topic. Switch to that topic to use this.' : null;
+  const chatWhy = chat.topics ? null : noRecord;
   const rows = [
     row('Copy', null, () => copyText(text)),
     row('Select text', 'Pick words of it to copy', () => selectMode(el)),
     row('Keep as a rule', 'Every later chat and run follows it', () => keepRule(picked || text)),
-    mine ? row('Edit', why || 'Change it and run it again from there', () => { if (!busy()) startEdit(el); }, turnOff) : null,
-    mine ? row('Resend', why || 'Run it again as it is', run(`/msg:resend ${n}`), turnOff) : null,
-    row('Branch from here', why || 'A new chat with the conversation up to here; this one stays', run(`/msg:branch ${n}`, true), turnOff),
-    row('Summarize and fork', 'A new chat that starts from a note of this one', run('/chat:summarize-fork', true), !chat.topics),
-    row('Summarize and clear', 'Start fresh here from a note of this chat', run('/chat:summarize-clear'), !chat.topics),
-    row('Hand off', 'Compact, or hand off to a fresh start', run('/chat:handoff'), !chat.topics),
+    mine ? row('Edit', 'Change it and run it again from there', () => { if (!busy()) startEdit(el); }, turnWhy) : null,
+    mine ? row('Resend', 'Run it again as it is', run(`/msg:resend ${n}`), turnWhy) : null,
+    row('Branch from here', 'A new chat with the conversation up to here; this one stays', run(`/msg:branch ${n}`, true), turnWhy),
+    row('Summarize and fork', 'A new chat that starts from a note of this one', run('/chat:summarize-fork', true), chatWhy),
+    row('Summarize and clear', 'Start fresh here from a note of this chat', run('/chat:summarize-clear'), chatWhy),
+    row('Hand off', 'Compact, or hand off to a fresh start', run('/chat:handoff'), chatWhy),
   ];
   sheet('msg-actions', mine ? 'Your message' : 'Answer', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Message actions' }, rows));
 }

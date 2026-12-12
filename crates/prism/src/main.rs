@@ -417,6 +417,12 @@ enum SessionCommand {
         /// Run a saved chat (its id, or `new`): its topics and the chat's slash commands
         #[arg(long)]
         chat: Option<String>,
+        /// The Claude session a new chat's record starts from (a handover)
+        #[arg(long)]
+        resume_sid: Option<String>,
+        /// Take the session over from another holder: inbox and control byte offsets, `a,b`
+        #[arg(long)]
+        takeover: Option<String>,
     },
     /// List sessions (id, status, live or stale, heartbeat age, start time)
     List,
@@ -753,6 +759,8 @@ fn main() -> Result<()> {
                 effort,
                 routed,
                 chat,
+                resume_sid,
+                takeover,
             } => sessions::serve(
                 &id,
                 sessions::Serve {
@@ -760,6 +768,11 @@ fn main() -> Result<()> {
                     effort,
                     routed,
                     chat,
+                    resume: resume_sid,
+                    takeover: takeover.and_then(|t| {
+                        let (a, b) = t.split_once(',')?;
+                        Some((a.parse().ok()?, b.parse().ok()?))
+                    }),
                 },
             ),
             SessionCommand::List => sessions::list(),

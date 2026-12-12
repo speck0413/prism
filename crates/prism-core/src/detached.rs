@@ -65,6 +65,13 @@ pub struct State {
     /// The saved chat (topics index) this holder runs, when it was started for one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chat: String,
+    /// The program file this holder runs, as it was when the holder started (see [`binary_stamp`]).
+    /// Empty: a holder of a Prism from before holders handed over to an updated program.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build: String,
+    /// Where that program file is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exe: String,
 }
 
 impl State {
@@ -81,12 +88,53 @@ impl State {
             heartbeat: t,
             viewers: 0,
             chat: String::new(),
+            build: String::new(),
+            exe: String::new(),
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.
     pub fn is_stale(&self, cfg: &crate::config::DetachedConfig) -> bool {
         !self.status.is_over() && now().saturating_sub(self.heartbeat) > cfg.stale_secs
     }
+}
+
+/// The path of the program this process runs, as a file that can be looked at again later (on
+/// Linux a replaced program shows as `path (deleted)`; the new file at `path` is what is meant).
+pub fn running_exe() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?;
+    let s = p.to_string_lossy();
+    Some(match s.strip_suffix(" (deleted)") {
+        Some(t) => PathBuf::from(t),
+        None => p,
+    })
+}
+
+/// What identifies the program file at `path` now: its size, change time and (on Unix) inode. A
+/// program replaced by an update has another stamp, whether it was swapped by rename or copy.
+pub fn binary_stamp(path: &Path) -> String {
+    let Ok(m) = fs::metadata(path) else {
+        return String::new();
+    };
+    let secs = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    format!("{ino}:{}:{secs}", m.len())
+}
+
+/// Whether the program file this holder started from has been replaced since (`state` is the
+/// holder's own state): nothing is replaced when the file cannot be told.
+pub fn binary_replaced(state: &State) -> bool {
+    if state.build.is_empty() || state.exe.is_empty() {
+        return false;
+    }
+    let now = binary_stamp(Path::new(&state.exe));
+    !now.is_empty() && now != state.build
 }
 
 /// The workspace's `[detached]` settings (defaults when the config cannot be read).
@@ -317,6 +365,16 @@ impl Tail {
                 .map_or(0, |i| i as u64 + 1)
         });
         Self { offset }
+    }
+
+    /// A tail that starts at byte `offset` (a holder taking over from another).
+    pub fn at(offset: u64) -> Self {
+        Self { offset }
+    }
+
+    /// Where the next read starts.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     /// New complete lines since the last call (none when the file does not exist yet).

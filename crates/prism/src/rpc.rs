@@ -553,6 +553,9 @@ fn session_start(c: &Call) -> Res {
 /// with `--resume` when they differ from what it runs).
 fn session_model(c: &Call) -> Res {
     let (_, paths) = c.session()?;
+    if let Ok(ws) = c.ws() {
+        sessions::update_old_holder(&ws, &paths);
+    }
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
     if paths.read_state().is_some_and(|s| s.status.is_over()) {
@@ -778,6 +781,9 @@ fn slash_list(c: &Call) -> Res {
 
 fn session_attach(c: &Call) -> Res {
     let (_, paths) = c.session()?;
+    if let Ok(ws) = c.ws() {
+        sessions::update_old_holder(&ws, &paths);
+    }
     let sid = c.session_id()?.to_string();
     let from = c.opt_u64("from_seq")?.unwrap_or(0);
     let detach = Arc::new(AtomicBool::new(false));
@@ -874,6 +880,9 @@ fn session_send(c: &Call) -> Res {
         }
     }
     let (_, paths) = c.session()?;
+    if let Ok(ws) = c.ws() {
+        sessions::update_old_holder(&ws, &paths);
+    }
     // Attached files may go alone, without words.
     let text = c.opt_str("text")?.unwrap_or("");
     if text.trim().is_empty() && opts.files.is_empty() {
