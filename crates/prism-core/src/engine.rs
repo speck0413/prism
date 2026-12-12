@@ -278,6 +278,8 @@ fn is_zero(n: &u64) -> bool {
 /// State shared between a live session's controller thread and its stdout reader.
 #[derive(Clone)]
 pub struct Live {
+    /// End the process with its first result when its permissions expire then.
+    pub one_turn: bool,
     /// Cleared when a result (or the end of the process) arrives.
     pub busy: Arc<AtomicBool>,
     /// Set before the process is killed on purpose, so its exit is not an error.
@@ -620,6 +622,10 @@ fn pump(
         for event in events {
             if let Some(live) = &live {
                 track(live, &event);
+                if live.one_turn && matches!(event, Event::Done(_)) {
+                    live.killed.store(true, Ordering::SeqCst);
+                    kill_now(child);
+                }
             }
             if matches!(event, Event::Done(_)) {
                 got_result = true;

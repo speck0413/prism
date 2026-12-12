@@ -2462,13 +2462,14 @@ fn a_sandbox_that_cannot_start_shows_a_red_card_and_nothing_runs_until_the_perso
         h.query_by_label_contains("echo first try").is_some()
     });
     assert!(!has(&h, "Run without it this once"));
-    // "Once" is the running process: the chat goes on in it, and a new process (after Stop, say)
-    // would ask again.
+    // The next message in the same chat needs permission again.
     send_msg(&mut h, "second try");
-    wait_until(&mut h, "the second answer", |h| {
-        h.query_by_label_contains("echo second try").is_some()
+    wait_until(&mut h, "the next turn", |h| {
+        has(h, "Run without it this once")
+            || h.query_by_label_contains("echo second try").is_some()
     });
-    assert!(!has(&h, "Run without it this once"));
+    assert!(has(&h, "Run without it this once"));
+    assert!(h.query_by_label_contains("echo second try").is_none());
 }
 
 #[test]

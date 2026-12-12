@@ -183,9 +183,19 @@ pub fn workspace_folders(ws: &Workspace) -> Vec<PathBuf> {
 
 /// Every grant of the workspace, for the Folders list.
 pub fn list(ws: &Workspace) -> Vec<Grant> {
+    snapshot(ws, true)
+}
+
+/// A live process compares the next call's grants, excluding spent turn grants
+/// that the folder list still shows for the running call.
+pub(crate) fn next(ws: &Workspace) -> Vec<Grant> {
+    snapshot(ws, false)
+}
+
+fn snapshot(ws: &Workspace, include_used: bool) -> Vec<Grant> {
     let mut out: Vec<Grant> = held()
         .iter()
-        .filter(|g| g.ws == ws.root)
+        .filter(|g| g.ws == ws.root && (include_used || !g.used))
         .map(|g| Grant {
             path: g.path.clone(),
             scope: g.scope,
@@ -215,16 +225,23 @@ pub fn peek(ws: &Workspace) -> Vec<PathBuf> {
 /// The session and turn grants a call that starts now gets. A turn grant counts for one call:
 /// the call after it no longer has it.
 pub fn for_call(ws: &Workspace) -> Vec<PathBuf> {
+    take_for_call(ws).0
+}
+
+/// Return the lifetime together with the grants, under the same lock.
+pub(super) fn take_for_call(ws: &Workspace) -> (Vec<PathBuf>, bool) {
     let mut h = held();
     h.retain(|g| !(g.ws == ws.root && g.scope == Scope::Turn && g.used));
     let mut out = Vec::new();
+    let mut once = false;
     for g in h.iter_mut().filter(|g| g.ws == ws.root) {
         if g.scope == Scope::Turn {
+            once = true;
             g.used = true;
         }
         out.push(g.path.clone());
     }
-    out
+    (out, once)
 }
 
 #[cfg(test)]

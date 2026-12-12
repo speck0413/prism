@@ -4,6 +4,7 @@
 use super::ClaudeCli;
 use crate::backend::SessionRequest;
 use crate::engine::{self, Live, Proc};
+use crate::sandbox::grants;
 use crate::session::{new_session, Cmd, SessionHandle};
 use crate::stream::Event;
 use anyhow::Result;
@@ -28,6 +29,8 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         busy: wiring.busy,
         session_id: Arc::new(Mutex::new(req.spec.resume.clone())),
         proc: None,
+        one_turn: false,
+        grants: None,
     };
     // A sandbox that cannot start is not an error of starting the chat: it is the card that asks
     // "Run without it this once" (the next message starts the process again).
@@ -38,12 +41,42 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         session.fail_with(&e);
     }
     thread::spawn(move || {
-        // A dropped handle ends the channel, which counts as close.
-        while let Ok(cmd) = wiring.cmds.recv() {
+        // A second message must wait for a one-turn process to finish. Keep
+        // accepting interrupts while it runs, even with messages waiting.
+        let mut pending = std::collections::VecDeque::<String>::new();
+        let mut closing = false;
+        loop {
+            if !pending.is_empty() && !session.finishing() {
+                let text = pending.pop_front().unwrap();
+                session.send(&text);
+                continue;
+            }
+            if closing {
+                if pending.is_empty() {
+                    break;
+                }
+                session.close();
+                continue;
+            }
+            let cmd = if pending.is_empty() {
+                wiring.cmds.recv().unwrap_or(Cmd::Close)
+            } else {
+                match wiring
+                    .cmds
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                {
+                    Ok(cmd) => cmd,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => Cmd::Close,
+                }
+            };
             match cmd {
-                Cmd::Send(text) | Cmd::SendRouted(text, _) => session.send(&text),
-                Cmd::Interrupt => session.interrupt(),
-                Cmd::Close => break,
+                Cmd::Send(text) | Cmd::SendRouted(text, _) => pending.push_back(text),
+                Cmd::Interrupt => {
+                    pending.clear();
+                    session.interrupt();
+                }
+                Cmd::Close => closing = true,
             }
         }
         session.close();
@@ -58,6 +91,8 @@ struct Session {
     busy: Arc<std::sync::atomic::AtomicBool>,
     session_id: Arc<Mutex<Option<String>>>,
     proc: Option<(Proc, Arc<AtomicBool>)>,
+    one_turn: bool,
+    grants: Option<Vec<grants::Grant>>,
 }
 
 impl Session {
@@ -67,12 +102,29 @@ impl Session {
         spec.resume = self.session_id.lock().ok().and_then(|s| s.clone());
         let spec = super::with_session_id(&spec);
         let killed = Arc::new(AtomicBool::new(false));
+        if let Some(cfg) = self.cli.sandbox.as_mut().filter(|c| {
+            c.enabled
+                && (cfg!(windows)
+                    || std::env::var_os(crate::sandbox::FORCE_UNAVAILABLE_ENV).is_some())
+        }) {
+            let current = grants::next(&spec.ws);
+            cfg.folders = current
+                .iter()
+                .filter(|g| g.scope == grants::Scope::Workspace)
+                .map(|g| g.path.display().to_string())
+                .collect();
+            self.grants = Some(current);
+        }
+        let (process, one_turn) = self
+            .cli
+            .process_with_lifetime(&spec, self.cli.argv(&spec, true))?;
         let live = Live {
+            one_turn,
             busy: self.busy.clone(),
             killed: killed.clone(),
             session_id: self.session_id.clone(),
         };
-        let process = self.cli.process(&spec, self.cli.argv(&spec, true))?;
+        self.one_turn = one_turn;
         let proc = engine::spawn_live(process, self.events.clone(), live)?;
         self.proc = Some((proc, killed));
         // A fork (or a resume at an earlier message) happens once: a restart after it resumes
@@ -98,6 +150,24 @@ impl Session {
         let _ = self.events.send(crate::sandbox::failure_event(e));
     }
 
+    fn finishing(&mut self) -> bool {
+        let Some((proc, killed)) = &mut self.proc else {
+            return false;
+        };
+        // A running process cannot change its writable folders. Close its input
+        // and let any work already sent finish before resuming with new rules.
+        if proc.stdin.is_some()
+            && self
+                .grants
+                .as_ref()
+                .is_some_and(|old| *old != grants::next(&self.req.spec.ws))
+        {
+            killed.store(true, Ordering::SeqCst);
+            drop(proc.stdin.take());
+        }
+        proc.stdin.is_none() && !proc.reader.is_finished()
+    }
+
     fn write(&mut self, line: &str) -> bool {
         let Some((proc, _)) = &mut self.proc else {
             return false;
@@ -105,9 +175,13 @@ impl Session {
         let Some(stdin) = &mut proc.stdin else {
             return false;
         };
-        writeln!(stdin, "{line}")
+        let sent = writeln!(stdin, "{line}")
             .and_then(|()| stdin.flush())
-            .is_ok()
+            .is_ok();
+        if sent && self.one_turn {
+            drop(proc.stdin.take());
+        }
+        sent
     }
 
     fn send(&mut self, text: &str) {
@@ -121,6 +195,7 @@ impl Session {
         }
         // The process died: start another, resuming the session, and try once more.
         self.stop();
+        self.busy.store(true, Ordering::SeqCst);
         if let Err(e) = self.spawn() {
             return self.fail_with(&e);
         }

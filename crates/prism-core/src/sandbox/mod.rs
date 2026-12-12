@@ -874,6 +874,7 @@ pub fn gate_command(
 /// prism keeps in `.prism/` read-only, which Claude's rules and write guard otherwise protect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSandbox {
+    pub(crate) one_turn: bool,
     pub mode: GateMode,
     pub rules: GateRules,
 }
@@ -920,22 +921,27 @@ impl AgentSandbox {
         if let GateMode::Bare(why) = &mode {
             refuse(why.clone())?;
         }
-        let rules = Self::rules(cfg, ws, hide, extra);
+        let (folders, one_turn) = grants::take_for_call(ws);
+        let mut extra = extra.to_vec();
+        extra.extend(folders);
+        let rules = Self::rules(cfg, ws, hide, &extra);
         if let Err(why) = prepare(&mode, &rules, ws) {
             refuse(why)?;
             mode = GateMode::Bare("the sandbox could not start".into());
         }
-        Ok(Self { mode, rules })
+        let one_turn = one_turn || (cfg.fail_if_unavailable && matches!(mode, GateMode::Bare(_)));
+        Ok(Self {
+            mode,
+            rules,
+            one_turn,
+        })
     }
 
-    /// The rules an agent's sandbox has (pure apart from reading which folders exist; uses the
-    /// turn grants up).
+    /// The sandbox rules with the grants already included in extra.
     fn rules(cfg: &SandboxConfig, ws: &Workspace, hide: &[String], extra: &[PathBuf]) -> GateRules {
         let mut rules = GateRules::resolve(cfg, ws);
         rules.network = true;
-        let mut more: Vec<PathBuf> = extra.to_vec();
-        more.extend(grants::for_call(ws));
-        for p in existing(more) {
+        for p in existing(extra.iter().cloned()) {
             if !rules.writable.contains(&p) {
                 rules.writable.push(p);
             }
@@ -1902,6 +1908,7 @@ mod tests {
         let ws = Workspace::at(tmp.path());
         // Built without `prepare`: a unit test must not label the real user folder.
         let sb = AgentSandbox {
+            one_turn: false,
             mode: GateMode::LowIl,
             rules: AgentSandbox::rules(&SandboxConfig::default(), &ws, &[], &[]),
         };
@@ -1921,6 +1928,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("tests")).unwrap();
         let grant = tempfile::tempdir().unwrap();
         let sb = AgentSandbox {
+            one_turn: false,
             mode: GateMode::LowIl,
             rules: AgentSandbox::rules(
                 &SandboxConfig::default(),

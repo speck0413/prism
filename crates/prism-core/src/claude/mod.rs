@@ -178,7 +178,7 @@ impl Endpoint {
 }
 
 /// The program, its arguments, and the environment variable the sandbox needs Claude told.
-type Wrapped = (String, Vec<String>, Option<(String, String)>);
+type Wrapped = (String, Vec<String>, Option<(String, String)>, bool);
 
 impl ClaudeCli {
     pub fn new(name: &str) -> Self {
@@ -228,6 +228,14 @@ impl ClaudeCli {
     }
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> Result<ProcessSpec> {
+        Ok(self.process_with_lifetime(spec, argv)?.0)
+    }
+
+    fn process_with_lifetime(
+        &self,
+        spec: &CallSpec,
+        argv: Vec<String>,
+    ) -> Result<(ProcessSpec, bool)> {
         let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         if spec.sandbox.is_some() {
             crate::sandbox::hide_placeholders(&spec.ws);
@@ -236,7 +244,7 @@ impl ClaudeCli {
         if !self.profile.trim().is_empty() {
             env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
         }
-        let (binary, argv, settings) = self.wrapped(spec, argv)?;
+        let (binary, argv, settings, one_turn) = self.wrapped(spec, argv)?;
         // Prism named the settings folder (the sandbox is on): bring in the user's MCP servers and
         // folder trust once per call, from outside the sandbox. Never fails the call.
         if let (Some((_, dir)), Some(home)) = (&settings, crate::sandbox::user_folder()) {
@@ -249,7 +257,7 @@ impl ClaudeCli {
             }
         }
         env.extend(settings);
-        Ok(ProcessSpec {
+        let process = ProcessSpec {
             stdin: None,
             ws: spec.ws.clone(),
             backend: self.name.clone(),
@@ -276,7 +284,8 @@ impl ClaudeCli {
                 Compaction::Window(n) => Some(n),
                 _ => None,
             },
-        })
+        };
+        Ok((process, one_turn))
     }
 
     /// The program and arguments as they must be run: inside Prism's sandbox on Windows (when
@@ -295,7 +304,7 @@ impl ClaudeCli {
             .as_ref()
             .filter(|c| c.enabled && (cfg!(windows) || forced.is_some()))
         else {
-            return Ok((self.binary.clone(), argv, None));
+            return Ok((self.binary.clone(), argv, None, false));
         };
         let (bin, mut line) = crate::pi::program_of(&self.binary);
         line.extend(argv);
@@ -341,7 +350,7 @@ impl ClaudeCli {
         .map_err(anyhow::Error::new)?;
         let (bin, line) = sandbox.wrap(&bin, &line);
         let settings = settings.map(|d| ("CLAUDE_CONFIG_DIR".to_string(), d));
-        Ok((bin, line, settings))
+        Ok((bin, line, settings, sandbox.one_turn))
     }
 
     fn version(&self) -> String {
@@ -904,6 +913,125 @@ mod tests {
             "'/opt/my dir/prism' hook repin"
         );
         assert!(v["hooks"].get("PreToolUse").is_none());
+    }
+
+    #[cfg(unix)]
+    fn live_permissions(once: bool, check: impl FnOnce(&Workspace, &SessionHandle)) {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                std::env::remove_var(crate::sandbox::FORCE_UNAVAILABLE_ENV);
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::sandbox::FORCE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(t.path());
+        std::fs::create_dir_all(ws.dir()).unwrap();
+        let fake = t.path().join("fake");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+echo "$*" >> starts
+while IFS= read -r line; do
+    echo "$line" >> received
+    echo '{"type":"result","session_id":"live","is_error":false,"num_turns":1,"result":"ok"}'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cli =
+            ClaudeCli::new("fake").with_sandbox(&crate::config::SandboxConfig::default(), "");
+        cli.binary = fake.display().to_string();
+        let mut spec = spec();
+        spec.ws = ws.clone();
+        std::env::set_var(crate::sandbox::FORCE_UNAVAILABLE_ENV, "no token");
+        let _restore = Restore;
+        if once {
+            crate::sandbox::allow_bare_once(&ws);
+        } else {
+            cli.sandbox.as_mut().unwrap().fail_if_unavailable = false;
+        }
+        let handle = cli.start_session(&SessionRequest { spec }).unwrap();
+        check(&ws, &handle);
+        handle.close();
+    }
+
+    #[cfg(unix)]
+    fn answer(handle: &SessionHandle) -> crate::stream::Event {
+        use crate::stream::Event;
+        use std::time::Duration;
+        loop {
+            let event = handle
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            if matches!(
+                event,
+                Event::Done(_) | Event::SandboxUnavailable { .. } | Event::Error { .. }
+            ) {
+                return event;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_permission_cannot_authorize_two_live_messages() {
+        use crate::stream::Event;
+        live_permissions(true, |ws, handle| {
+            handle.send("first").unwrap();
+            let first = answer(handle);
+            handle.send("second").unwrap();
+            let second = answer(handle);
+            assert!(matches!(first, Event::Done(_)), "{first:?}");
+            assert!(
+                matches!(second, Event::SandboxUnavailable { .. }),
+                "{second:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(ws.root.join("received"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_messages_follow_folder_grants_and_resume_after_they_expire() {
+        use crate::sandbox::grants::{self, Scope};
+        use crate::stream::Event;
+        live_permissions(false, |ws, handle| {
+            let folder = tempfile::tempdir().unwrap();
+            let send = || {
+                handle.send("message").unwrap();
+                let event = answer(handle);
+                assert!(matches!(event, Event::Done(_)), "{event:?}");
+            };
+            send();
+            grants::add(ws, folder.path(), Scope::Turn, false).unwrap();
+            send();
+            send();
+            send();
+            let grant = grants::add(ws, folder.path(), Scope::Session, false).unwrap();
+            send();
+            send();
+            grants::remove(ws, &grant).unwrap();
+            send();
+            let starts = std::fs::read_to_string(ws.root.join("starts")).unwrap();
+            assert_eq!(starts.lines().count(), 5);
+            assert!(starts
+                .lines()
+                .skip(1)
+                .all(|line| line.contains("--resume live")));
+        });
     }
 
     #[test]
