@@ -10,7 +10,8 @@
 //! Antigravity (`agy`) is not offered: it has no setting for another server and only talks to
 //! Google's own models.
 
-use crate::config::Config;
+use crate::config::{Config, ModelEntry};
+use crate::userprefs::read_user;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -329,10 +330,6 @@ pub struct Row {
     pub has_key: bool,
 }
 
-fn read_user() -> String {
-    std::fs::read_to_string(crate::userprefs::user_file()).unwrap_or_default()
-}
-
 fn write_user(text: &str) -> Result<()> {
     let path = crate::userprefs::user_file();
     if let Some(d) = path.parent() {
@@ -372,7 +369,7 @@ fn write_secret(path: &Path, text: &str) -> Result<()> {
 
 /// The servers in the user settings file: entries with a `base_url`.
 pub fn list() -> Vec<Row> {
-    let Ok(cfg) = Config::parse(&read_user()) else {
+    let Ok(cfg) = read_user().and_then(|text| Config::parse(&text)) else {
         return Vec::new();
     };
     cfg.models
@@ -391,15 +388,30 @@ pub fn list() -> Vec<Row> {
         .collect()
 }
 
-/// The key saved for server `name`, for testing it again without asking (never sent anywhere
-/// else, never shown).
-pub fn saved_key(name: &str) -> Option<String> {
-    Config::parse(&read_user())
-        .ok()?
-        .models
-        .entries
-        .get(name)?
-        .api_key()
+/// A name alone does not identify the server allowed to receive a saved key.
+fn check_destination(entry: &ModelEntry, harness: &str, base: &str) -> Result<()> {
+    let backend = if entry.backend.is_empty() {
+        "claude"
+    } else {
+        &entry.backend
+    };
+    if !entry.api_key_file.is_empty() && (backend != harness || entry.base_url != base) {
+        bail!(
+            "{}",
+            crate::templates::message(None, "model_key_destination", &[])
+        );
+    }
+    Ok(())
+}
+
+/// Check before reading the key for a probe, including when the edit is not saved.
+pub fn saved_key(name: &str, harness: &str, address: &str) -> Result<Option<String>> {
+    let cfg = Config::parse(&read_user()?)?;
+    let Some(entry) = cfg.models.entries.get(name) else {
+        return Ok(None);
+    };
+    check_destination(entry, harness, &normalize(harness, address)?)?;
+    Ok(entry.api_key())
 }
 
 /// `text` without the line `key` of `[table]`.
@@ -454,7 +466,7 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
     if model.is_empty() || model.contains(['"', '\\', '\n', '\r', '#']) {
         bail!("give the model id the server knows");
     }
-    let before = read_user();
+    let before = read_user()?;
     let existing = Config::parse(&before)
         .context("your settings file can't be read as it is; fix it first")?
         .models
@@ -464,6 +476,9 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
     match (&existing, replace) {
         (Some(_), false) => bail!("there is already a model called {name}"),
         (None, true) => bail!("there is no model called {name}"),
+        (Some(entry), true) if spec.key.trim().is_empty() && !spec.clear_key => {
+            check_destination(entry, h.key, &base)?;
+        }
         _ => {}
     }
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
@@ -521,7 +536,7 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
 /// lists of the user settings file.
 pub fn remove(name: &str) -> Result<String> {
     crate::workspace::check_name(name)?;
-    let before = read_user();
+    let before = read_user()?;
     let cfg = Config::parse(&before).context("your settings file can't be read as it is")?;
     if !cfg.models.entries.contains_key(name) {
         bail!("there is no model called {name}");
@@ -604,6 +619,39 @@ mod tests {
             harnesses().iter().map(|h| h.key).collect::<Vec<_>>(),
             ["claude", "pi"]
         );
+    }
+
+    #[test]
+    fn model_setup_does_not_replace_unreadable_preferences() {
+        let d = prefs();
+        let file = d.path().join("prism.toml");
+        std::fs::write(&file, [0xff]).unwrap();
+        let mut s = spec("lab");
+        s.key = "private-test-value".into();
+        assert!(save(&s, false).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), [0xff]);
+        assert!(!key_path("lab").exists());
+    }
+
+    #[test]
+    fn a_saved_server_key_stays_with_its_original_destination() {
+        let _d = prefs();
+        let mut s = spec("lab");
+        s.key = "private-test-value".into();
+        save(&s, false).unwrap();
+        s.key.clear();
+        s.address.push_str("v1/");
+        save(&s, true).unwrap();
+        let original = list();
+        s.harness = "pi".into();
+        assert!(save(&s, true).is_err());
+        s.harness = "claude".into();
+        s.address = "https://other.example.org".into();
+        assert!(save(&s, true).is_err());
+        assert_eq!(list(), original);
+        s.clear_key = true;
+        save(&s, true).unwrap();
+        assert!(!list()[0].has_key);
     }
 
     #[test]

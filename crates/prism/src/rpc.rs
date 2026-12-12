@@ -1656,9 +1656,13 @@ fn modelserver_key(c: &Call) -> Result<Option<String>, RpcError> {
         match c.opt_str("key")?.map(str::trim).filter(|k| !k.is_empty()) {
             Some(k) => Some(k.to_string()),
             None if c.flag("clear_key", false) => None,
-            None => c
-                .opt_str("name")?
-                .and_then(prism_core::modelserver::saved_key),
+            None => match c.opt_str("name")? {
+                Some(name) => {
+                    prism_core::modelserver::saved_key(name, c.str("harness")?, c.str("address")?)
+                        .map_err(plain)?
+                }
+                None => None,
+            },
         },
     )
 }

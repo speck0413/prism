@@ -3526,3 +3526,19 @@ fn auto_stays_on_its_only_entry_even_without_a_rating() {
         r.close();
     }
 }
+
+#[test]
+fn a_saved_server_key_cannot_follow_an_address_change_into_a_probe() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let mut server = json!({"name":"lab", "harness":"claude", "address":"http://127.0.0.1:1",
+        "model":"demo", "key":"private-test-value", "force":true});
+    r.call("modelserver.save", server.clone());
+    server["key"] = json!("");
+    server["address"] = json!("http://127.0.0.1:2");
+    server["replace"] = json!(true);
+    let (_, message) = r.fail("modelserver.test", server.clone());
+    assert!(message.contains("key") && !message.contains("private-test-value"));
+    r.fail("modelserver.save", server);
+    r.close();
+}

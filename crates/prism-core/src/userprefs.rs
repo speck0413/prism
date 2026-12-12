@@ -110,6 +110,15 @@ pub fn user_file() -> PathBuf {
     prefs_dir().join("prism.toml")
 }
 
+/// Only a missing file starts empty. An edit must preserve unreadable settings.
+pub(crate) fn read_user() -> Result<String> {
+    let path = user_file();
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// Lay `top` over `base`: tables merge key by key, anything else is replaced.
 fn merge(base: &mut toml::Value, top: toml::Value) {
     match (base, top) {

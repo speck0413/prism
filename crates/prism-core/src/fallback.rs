@@ -343,7 +343,7 @@ pub fn set_order(order: &[String]) -> Result<()> {
         }
     }
     let path = crate::userprefs::user_file();
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
+    let before = crate::userprefs::read_user()?;
     let value = toml::Value::Array(order.iter().cloned().map(toml::Value::String).collect());
     let after = crate::edit::with_value(&before, "fallback", "order", &value.to_string());
     Config::parse(&after).context("the fallback list could not be saved")?;
@@ -483,6 +483,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn fallback_does_not_replace_unreadable_preferences() {
+        let d = tempfile::tempdir().unwrap();
+        crate::userprefs::TEST_PREFS.with(|p| *p.borrow_mut() = Some(d.path().to_path_buf()));
+        let file = d.path().join("prism.toml");
+        std::fs::write(&file, [0xff]).unwrap();
+        assert!(set_order(&["claude".into()]).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), [0xff]);
     }
 
     #[test]
