@@ -113,6 +113,14 @@ pub fn current(cfg: &Config, switched: Option<&str>) -> String {
         })
 }
 
+/// Resolve the initial chat choice even when the router is off or has no answer.
+pub fn chat_setting(cfg: &Config, model: Option<&str>) -> String {
+    match model.unwrap_or(&cfg.model).trim() {
+        "" | "auto" => current(cfg, None),
+        m => m.to_owned(),
+    }
+}
+
 /// Whether the picker leaves `model` out: switched off in Settings (`[route] hidden`), or not on
 /// a `[route] pick` list that names models. Such a model is reached only through a cost card.
 pub fn above_pick(cfg: &Config, model: &str) -> bool {
@@ -288,6 +296,11 @@ pub fn rate(
 ) -> Option<Rated> {
     let cmd = cfg.chat.router.trim();
     if cmd.is_empty() || cmd == "off" {
+        return None;
+    }
+    // The built-in rater sends the prompt to a hosted service. A list
+    // consisting entirely of the user's own entries need not contact it.
+    if cmd == "auto" && auto_list(cfg).iter().all(|m| cfg.model_entry(m).is_some()) {
         return None;
     }
     let prompt = crate::templates::text(

@@ -3501,3 +3501,28 @@ fn a_stop_in_the_same_poll_runs_an_accepted_message_and_refuses_later_sends() {
         r.close();
     }
 }
+
+#[test]
+fn auto_stays_on_its_only_entry_even_without_a_rating() {
+    for router in ["off", "auto", "cat >/dev/null; echo TRAITS:"] {
+        let t = pi_project(false);
+        let prefs = t.p("state/prefs/prism.toml");
+        std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+        std::fs::write(
+            prefs,
+            format!("[route]\nauto = [\"qwen4\"]\n[chat]\nrouter = {router:?}\n"),
+        )
+        .unwrap();
+        let mut r = Rpc::open(&t);
+        let p = path(&t);
+        let start = r.call("session.start", json!({"path": p, "chat": "new"}));
+        let id = start["id"].as_str().unwrap();
+        r.call("session.send", json!({"path": p, "id": id, "text": "hello"}));
+        poll("a reply", || (!t.texts(&t.proj(), id).is_empty()).then_some(()));
+        assert_eq!(t.fake_calls(), 0, "wrong backend with {router}");
+        assert!(tfile(&t, "route.1").is_empty());
+        assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b");
+        r.call("session.control", json!({"path": p, "id": id, "cmd": "stop"}));
+        r.close();
+    }
+}

@@ -470,9 +470,18 @@ const HELPER_SECS: u64 = 20;
 /// Run `c` with `input` on stdin; its trimmed stdout when it succeeded in time. Offline, missing
 /// or slow means `None`, and the caller falls back to the rules.
 fn run_with_input(
+    c: std::process::Command,
+    input: &str,
+    dir: &std::path::Path,
+) -> Option<String> {
+    run_timed(c, input, dir, std::time::Duration::from_secs(HELPER_SECS))
+}
+
+fn run_timed(
     mut c: std::process::Command,
     input: &str,
     dir: &std::path::Path,
+    timeout: std::time::Duration,
 ) -> Option<String> {
     let mut child = c
         .current_dir(dir)
@@ -481,13 +490,18 @@ fn run_with_input(
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input = input.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
     let pid = child.id();
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+        // A full pipe can block just as long as waiting for an answer.
+        let sent = stdin.write_all(input.as_bytes());
+        drop(stdin);
+        let output = child.wait_with_output();
+        let _ = tx.send(sent.and(output));
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(HELPER_SECS)) {
+    match rx.recv_timeout(timeout) {
         Ok(Ok(out)) if out.status.success() => {
             Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
@@ -2646,6 +2660,20 @@ fn parse_pick(word: &str, count: usize) -> Option<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_never_reads_input_times_out() {
+        use std::time::{Duration, Instant};
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("3");
+        let start = Instant::now();
+        let text = "x".repeat(4 * 1024 * 1024);
+        let timeout = Duration::from_millis(100);
+        assert_eq!(run_timed(cmd, &text, std::path::Path::new("."), timeout), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
 
     fn thread(label: &str, msgs: &[&str], files: &[&str], tokens: u64) -> Thread {
         Thread {

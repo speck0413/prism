@@ -2650,13 +2650,7 @@ impl Worker {
         }
         drop(l);
         prism_core::config::Config::load(&self.ws)
-            .map(|c| {
-                if c.model == "auto" {
-                    prism_core::autoroute::current(&c, None)
-                } else {
-                    c.model.clone()
-                }
-            })
+            .map(|c| prism_core::autoroute::chat_setting(&c, None))
             .unwrap_or_default()
     }
 
@@ -3282,13 +3276,7 @@ impl Worker {
         // The chat's chosen level; else `[chat] effort`, which is Claude Code's: a model pi runs
         // starts on its entry's own `thinking`.
         let pi_model = |m: &str| setup.config.model_entry(m).is_some_and(|e| e.is_pi());
-        let chat_model = override_.clone().unwrap_or_else(|| {
-            if setup.config.model == "auto" {
-                setup.config.route.small.clone()
-            } else {
-                setup.config.model.clone()
-            }
-        });
+        let chat_model = prism_core::autoroute::chat_setting(&setup.config, override_.as_deref());
         let effort = l.effort_override.clone().unwrap_or_else(|| {
             if pi_model(&chat_model) {
                 String::new()

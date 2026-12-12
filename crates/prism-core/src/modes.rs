@@ -415,6 +415,7 @@ pub fn web_question(line: &str) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub kind: Kind,
+    pub backend: String,
     pub model: String,
     pub tools: Vec<String>,
     /// `mcp.json` servers attached (the ones the person enabled, plus `research_mcp` in research).
@@ -470,10 +471,11 @@ impl Setup {
             .filter(|t| tools.iter().any(|x| x == *t))
             .map(|t| t.to_string())
             .collect();
+        let setting = crate::autoroute::chat_setting(&self.config, model);
         let mut req = self.session(
             ws,
             Overrides {
-                model,
+                model: Some(&setting),
                 tools: Some(&tools),
                 extra_allow: &extra,
                 enabled_mcp: &mcp,
@@ -485,7 +487,7 @@ impl Setup {
         // A chat shortens itself at 70% of its model's window (where the backend can be told).
         if crate::backend::kind_of(&self.config, &req.spec.backend) == "claude-cli" {
             let window =
-                crate::settings::model_window(&self.config, model.unwrap_or(&self.config.model));
+                crate::settings::model_window(&self.config, &setting);
             let points = crate::compaction::points(&req.spec.model);
             req.spec.compaction = crate::compaction::for_chat(req.spec.compaction, window, &points);
         }
@@ -518,6 +520,7 @@ impl Setup {
         req.spec.system_prompt = prompt;
         let profile = Profile {
             kind,
+            backend: req.spec.backend.clone(),
             model: req.spec.model.clone(),
             tools,
             mcp: req.spec.enabled_mcp.clone(),
