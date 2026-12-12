@@ -441,6 +441,52 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_misnamed_item_leaves_its_namesake_alone() {
+        let (_dir, ws) = ws();
+        for section in ["agents", "skills"] {
+            let create = |name| {
+                if section == "agents" {
+                    crate::agents::new_agent(&ws, name, "test", None, &[]).unwrap()
+                } else {
+                    crate::skills::new_skill(&ws, name, "test").unwrap()
+                }
+            };
+            let a = create("first");
+            let b = create("second");
+            std::fs::write(&a, "---\nname: second\ndescription: mine\n---\n").unwrap();
+            let s = crate::settings::read(&ws).unwrap();
+            let key = if section == "agents" {
+                s.agents
+                    .iter()
+                    .find(|a| a.description == "mine")
+                    .unwrap()
+                    .name
+                    .clone()
+            } else {
+                s.skills
+                    .iter()
+                    .find(|a| a.detail == "mine")
+                    .unwrap()
+                    .name
+                    .clone()
+            };
+            crate::settings::remove(&ws, section, &key).unwrap();
+            assert!(b.is_file() && !a.exists(), "{section}");
+        }
+    }
+
+    #[test]
+    fn a_route_change_preserves_unreadable_preferences() {
+        let d = tempfile::tempdir().unwrap();
+        user_models(d.path());
+        let path = crate::userprefs::user_file();
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let result = crate::settings::set_route("auto", &serde_json::json!(["a"]));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[test]
     fn removes_agents_skills_and_extensions_and_refuses_unknown_or_unsafe_names() {
         let (_d, ws) = ws();
         crate::agents::new_agent(&ws, "scout", "looks", None, &[]).unwrap();

@@ -49,10 +49,7 @@ fn load(path: &Path) -> Result<Agent> {
     let (fields, body) = frontmatter::parse(&text);
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     Ok(Agent {
-        name: fields
-            .get("name")
-            .cloned()
-            .unwrap_or_else(|| stem.into_owned()),
+        name: stem.into_owned(),
         description: fields.get("description").cloned().unwrap_or_default(),
         model: fields.get("model").filter(|m| !m.is_empty()).cloned(),
         tools: fields

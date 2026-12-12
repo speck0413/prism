@@ -49,7 +49,11 @@ fn over_words(ws: &Workspace, n: usize, cap: usize) -> String {
 /// The rule an agent proposed: the final line of its reply, `SIGNAL: rule <one line>`.
 pub fn proposed(reply: &str) -> Option<String> {
     let last = reply.lines().rev().find(|l| !l.trim().is_empty())?;
-    let last: String = last.chars().filter(|c| !matches!(c, '*' | '`')).collect();
+    let last = last.trim();
+    let last = ["**", "*", "`"]
+        .into_iter()
+        .find_map(|mark| last.strip_prefix(mark)?.strip_suffix(mark))
+        .unwrap_or(last);
     let rule = last.trim().strip_prefix("SIGNAL: rule ")?.trim();
     (!rule.is_empty()).then(|| rule.to_string())
 }
@@ -162,6 +166,10 @@ mod tests {
         );
         assert_eq!(proposed("SIGNAL: rule x\nmore text"), None);
         assert_eq!(proposed("SIGNAL: rule  "), None);
+        assert_eq!(
+            proposed("SIGNAL: rule Avoid *.tmp and **/target").as_deref(),
+            Some("Avoid *.tmp and **/target")
+        );
         assert_eq!(proposed("we could add a SIGNAL: rule later"), None);
     }
 

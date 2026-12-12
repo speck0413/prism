@@ -38,10 +38,7 @@ fn load(path: &std::path::Path) -> Result<Option<Skill>> {
         .parent()
         .and_then(|p| p.file_name())
         .unwrap_or_default();
-    let name = fields
-        .get("name")
-        .cloned()
-        .unwrap_or_else(|| dir_name.to_string_lossy().into_owned());
+    let name = dir_name.to_string_lossy().into_owned();
     Ok(fields.get("description").map(|d| Skill {
         name,
         description: d.clone(),
