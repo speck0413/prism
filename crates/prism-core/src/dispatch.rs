@@ -25,8 +25,7 @@ pub struct Call {
     pub first_edit_tool_calls: Option<u64>,
     /// A lower wall-clock limit (minutes) for this call than `[guard] max_wall_minutes_per_call`.
     pub max_wall_minutes: Option<f64>,
-    /// A lower spend limit for this call than `[guard] max_budget_usd_per_call`: what is left of
-    /// the run's budget.
+    /// The remaining run or daily budget shared by the call and its MCP continuation.
     pub max_budget_usd: Option<f64>,
     /// Folders (relative to the workspace) the call may not read: a blind run's.
     pub hide: Vec<String>,
@@ -120,7 +119,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         };
     }
     if let Some(usd) = call.max_budget_usd {
-        req.spec.guard.max_budget_usd_per_call = usd;
+        limit_budget(&mut req, usd);
     }
     req.spec.effort = call.effort.clone().unwrap_or_default();
     if !call.hide.is_empty() {
@@ -137,7 +136,14 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     // The dispatch record gets what the call really runs with.
     req.spec.meta.tools = req.spec.tools.clone();
     preflight(backend.as_ref(), &req.spec)?;
-    let result = run_with_mcp(ws, setup, backend.as_ref(), &req, |_| {});
+    let result = run_budgeted(
+        ws,
+        setup,
+        backend.as_ref(),
+        &req,
+        call.max_budget_usd,
+        |_| {},
+    );
     // A run that was asked to stop does not record the killed call as a failure.
     crate::stop::checkpoint();
     result
@@ -152,13 +158,47 @@ pub fn run_with_mcp(
     setup: &Setup,
     backend: &dyn Backend,
     req: &TurnRequest,
+    on_event: impl FnMut(&Event),
+) -> Result<TurnOutcome> {
+    run_budgeted(ws, setup, backend, req, None, on_event)
+}
+
+fn limit_budget(req: &mut TurnRequest, left: f64) {
+    let limit = &mut req.spec.guard.max_budget_usd_per_call;
+    if *limit <= 0.0 || left < *limit {
+        *limit = left;
+    }
+}
+
+fn run_budgeted(
+    ws: &Workspace,
+    setup: &Setup,
+    backend: &dyn Backend,
+    req: &TurnRequest,
+    budget: Option<f64>,
     mut on_event: impl FnMut(&Event),
 ) -> Result<TurnOutcome> {
-    let (req, first) = run_learning(setup, backend, req, &mut on_event)?;
-    let Some(next) = setup.mcp_resume(ws, &req, &first.session_id) else {
+    let (req, mut first) = run_learning(setup, backend, req, &mut on_event)?;
+    let Some(mut next) = setup.mcp_resume(ws, &req, &first.session_id) else {
         return Ok(first);
     };
-    let (_, mut second) = run_learning(setup, backend, &next, &mut on_event)?;
+    if let Some(total) = budget {
+        let left = total - first.cost_usd();
+        // Zero disables the backend guard, so stop here instead.
+        if left <= 0.0 {
+            first.guard_tripped = Some(crate::guard::MAX_BUDGET.into());
+            return Ok(first);
+        }
+        limit_budget(&mut next, left);
+    }
+    let mut second = match run_learning(setup, backend, &next, &mut on_event) {
+        Ok((_, out)) => out,
+        Err(e) => TurnOutcome {
+            error: Some(format!("{e:#}")),
+            ..TurnOutcome::default()
+        },
+    };
+    second.prior_cost_usd = first.cost_usd();
     second.text = format!("{}\n{}", first.text, second.text);
     if second.rate_limit.is_none() {
         second.rate_limit = first.rate_limit;

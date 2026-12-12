@@ -192,6 +192,8 @@ pub struct TurnOutcome {
     /// The text of the final assistant message only (what a signal is read from).
     pub last_text: String,
     pub done: Option<Done>,
+    /// Spend before an MCP continuation, even if the continuation never settled.
+    pub prior_cost_usd: f64,
     pub error: Option<String>,
     /// The `[guard]` rule that stopped the call, if one did.
     pub guard_tripped: Option<String>,
@@ -201,6 +203,12 @@ pub struct TurnOutcome {
     pub rate_limit: Option<(String, Option<u64>)>,
     /// The harness said it cannot serve the call now (the first such event of the turn).
     pub unavailable: Option<crate::fallback::Unavailable>,
+}
+
+impl TurnOutcome {
+    pub fn cost_usd(&self) -> f64 {
+        self.prior_cost_usd + self.done.as_ref().map_or(0.0, |d| d.cost_usd)
+    }
 }
 
 /// One line of `runs/dispatches.jsonl`.

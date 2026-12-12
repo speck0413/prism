@@ -708,7 +708,7 @@ fn run_locked(
         if crate::stop::cancelled() {
             return Ok(stopped_by_person(ws));
         }
-        let cost = out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+        let cost = out.cost_usd();
         state.spent_usd += cost;
         let spent_now = format!("{:.2}", state.spent_usd);
         if crate::autoroute::above_pick(cfg, &rung.model) {
@@ -778,6 +778,9 @@ fn run_locked(
             ))
         };
         if let Some(rule) = &out.guard_tripped {
+            if rule == crate::guard::MAX_BUDGET {
+                return held(say("run_call_budget", &[]), "");
+            }
             return held(format!("guard tripped: {rule}"), "");
         }
         if let Some(e) =
@@ -1090,8 +1093,7 @@ fn dispatch_budget(
         let daily = cap - today;
         left = Some(left.map_or(daily, |l| l.min(daily)));
     }
-    let per_call = cfg.guard.max_budget_usd_per_call;
-    Ok(left.filter(|l| per_call <= 0.0 || *l < per_call))
+    Ok(left)
 }
 
 /// Whether a call on `model` fits: a model of the picker always does; one outside it only while
@@ -1214,7 +1216,7 @@ fn review(
     let Ok(out) = dispatch(ws, setup, call) else {
         return none;
     };
-    let cost = out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+    let cost = out.cost_usd();
     state.spent_usd += cost;
     if crate::autoroute::above_pick(cfg, model) {
         crate::autoroute::spend_above_pick(model, cost);

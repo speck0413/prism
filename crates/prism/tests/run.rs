@@ -1243,3 +1243,43 @@ fn dispatch_budget_stops_escalation_after_a_failed_check() {
     assert_eq!(env.calls(), 1, "{}", text(&out));
     assert!(text(&out).contains("today's limit"), "{}", text(&out));
 }
+
+fn run_with_mcp_request(limit: &str) -> (Env, Output) {
+    let env = Env::new(Some("true"));
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        cfg,
+        t.replace("run_usd = 10.0", &format!("run_usd = {limit}")),
+    )
+    .unwrap();
+    env.write(
+        ".prism/mcp.json",
+        r#"{"mcpServers":{"fs":{"command":"true"}}}"#,
+    );
+    env.write(
+        ".prism/runs/mcp-requests/fs.json",
+        r#"{"name":"fs","session_id":"sess-1"}"#,
+    );
+    let out = env.with(&["run", "--headless", "check the list"], "");
+    (env, out)
+}
+
+#[test]
+fn mcp_resume_only_gets_the_remaining_run_budget_and_both_calls_count() {
+    let (env, out) = run_with_mcp_request("0.02");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.calls(), 2);
+    assert_eq!(flag(&env.call(2), "--resume"), "sess-1");
+    assert_eq!(flag(&env.call(2), "--max-budget-usd"), "0.01");
+    assert_eq!(state(&env)["spent_usd"], 0.02);
+}
+
+#[test]
+fn mcp_resume_stops_when_the_first_call_spent_the_run_budget() {
+    let (env, out) = run_with_mcp_request("0.01");
+    assert_eq!(env.calls(), 1, "{}", text(&out));
+    assert!(!out.status.success());
+    assert!(text(&out).contains("spending limit"), "{}", text(&out));
+    assert_eq!(state(&env)["spent_usd"], 0.01);
+}
