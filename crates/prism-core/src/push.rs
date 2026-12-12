@@ -599,16 +599,17 @@ pub fn send_test() -> (Sent, String) {
 }
 
 fn send_all(store: &Store, n: &Notice) -> Sent {
+    send_with(store, n, &crate::access::pairing::Store::state())
+}
+
+fn send_with(store: &Store, n: &Notice, pairing: &crate::access::pairing::Store) -> Sent {
     let subs = store.all();
     let mut out = Sent::default();
     if subs.is_empty() {
         return out;
     }
     // A subscription of a paired browser that was removed is not sent to.
-    let paired: Vec<String> = crate::access::pairing::browsers()
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
+    let paired = pairing.try_browsers();
     let keys = match keys_in(&store.dir) {
         Ok(k) => k,
         Err(e) => {
@@ -623,9 +624,19 @@ fn send_all(store: &Store, n: &Notice) -> Sent {
     };
     let payload = n.payload();
     for s in subs {
-        if !s.browser.is_empty() && !paired.contains(&s.browser) {
-            store.record(&s.id, &Outcome::Gone);
-            continue;
+        if !s.browser.is_empty() {
+            let browsers = match &paired {
+                Ok(all) => all,
+                Err(e) => {
+                    out.failed += 1;
+                    out.error.get_or_insert_with(|| format!("{e:#}"));
+                    continue;
+                }
+            };
+            if !browsers.iter().any(|b| b.id == s.browser) {
+                store.record(&s.id, &Outcome::Gone);
+                continue;
+            }
         }
         let o = send_one(&s, &keys, &contact, n.kind, &payload);
         match &o {
@@ -1065,6 +1076,35 @@ mod tests {
         ] {
             assert!(Endpoint::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unreadable_pairings_keep_push_subscriptions() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::at(t.path());
+        let pairing = crate::access::pairing::Store::at(t.path());
+        std::fs::write(t.path().join("web-browsers.json"), "{").unwrap();
+        s.add(
+            "https://web.push.apple.com/abc",
+            &b64(&[4; 65]),
+            &b64(&[1; 16]),
+            "b1",
+            "",
+        )
+        .unwrap();
+        let sent = send_with(
+            &s,
+            &Notice {
+                kind: Kind::Finished,
+                title: String::new(),
+                body: String::new(),
+                url: String::new(),
+                tag: String::new(),
+            },
+            &pairing,
+        );
+        assert_eq!(s.browsers().len(), 1);
+        assert_eq!((sent.sent, sent.failed), (0, 1));
     }
 
     #[test]

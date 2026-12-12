@@ -324,12 +324,16 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     if let Some(rest) = req.path.strip_prefix("/view/") {
         return view_file(&mut sock, &req, rest);
     }
+    let mut paired = None;
     if let Some(name) = &ctx.pairing {
         if req.path == "/api/pair" {
             return pair(&mut sock, &mut reader, &req, ctx, name);
         }
-        let paired = cookie(&req, name).is_some_and(|t| pairing::Store::state().check(t).is_some());
-        if !paired {
+        let store = pairing::Store::state();
+        paired = cookie(&req, name)
+            .and_then(|t| store.check(t))
+            .map(|id| (store, id));
+        if paired.is_none() {
             if req.path == "/ws" || req.path.starts_with("/api/") {
                 return respond(
                     &mut sock,
@@ -344,7 +348,7 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
         }
     }
     if req.path == "/ws" {
-        return websocket(sock, reader, &req, ctx);
+        return websocket(sock, reader, &req, ctx, paired);
     }
     if req.path == "/api/push" {
         return push(&mut sock, &mut reader, &req, ctx);
@@ -825,11 +829,22 @@ fn upload(
     )
 }
 
+type Paired = Option<(pairing::Store, String)>;
+
+fn allowed(paired: &Paired) -> bool {
+    paired.as_ref().is_none_or(|(store, id)| {
+        store
+            .try_browsers()
+            .is_ok_and(|all| all.iter().any(|b| b.id == *id))
+    })
+}
+
 fn websocket(
     mut sock: TcpStream,
     reader: BufReader<TcpStream>,
     req: &Request,
     ctx: &Ctx,
+    paired: Paired,
 ) -> Result<()> {
     let root = ctx.root.as_path();
     let upgrade = req
@@ -859,16 +874,19 @@ fn websocket(
     sock.flush()?;
     let early = reader.buffer().to_vec();
     sock.set_read_timeout(Some(POLL))?;
+    sock.set_write_timeout(Some(Duration::from_secs(5)))?;
     sock.set_nodelay(true)?;
     let mut ws = WebSocket::from_partially_read(sock, early, Role::Server, None);
 
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
     let (out_tx, out_rx) = mpsc::channel::<String>();
     let roots = vec![root.to_path_buf()];
+    let reader_pair = paired.clone();
     let server = std::thread::spawn(move || {
         let _ = crate::rpc::serve_io_in(
             BufReader::new(Lines {
                 rx: in_rx,
+                paired: reader_pair,
                 buf: Vec::new(),
                 pos: 0,
             }),
@@ -879,10 +897,11 @@ fn websocket(
             roots,
         );
     });
-    pump(&mut ws, &in_tx, &out_rx);
+    pump_with(&mut ws, &in_tx, &out_rx, PING_AFTER, SILENT_LIMIT, &paired);
     drop(in_tx);
     let _ = ws.close(None);
     let _ = ws.flush();
+    drop(ws);
     // The rpc server ends once its input is closed: streams stop, sessions keep running.
     let _ = server.join();
     Ok(())
@@ -897,19 +916,23 @@ const SILENT_LIMIT: Duration = Duration::from_secs(45);
 
 /// Move frames to the rpc server and its lines back to the browser until either side ends, or
 /// the browser stops answering.
-fn pump(ws: &mut WebSocket<TcpStream>, input: &Sender<Vec<u8>>, output: &Receiver<String>) {
-    pump_with(ws, input, output, PING_AFTER, SILENT_LIMIT);
-}
-
 fn pump_with(
     ws: &mut WebSocket<TcpStream>,
     input: &Sender<Vec<u8>>,
     output: &Receiver<String>,
     ping_after: Duration,
     limit: Duration,
+    paired: &Paired,
 ) {
+    let mut checked = std::time::Instant::now();
     let (mut heard, mut pinged) = (std::time::Instant::now(), false);
     loop {
+        if checked.elapsed() >= Duration::from_millis(250) {
+            if !allowed(paired) {
+                return;
+            }
+            checked = std::time::Instant::now();
+        }
         if heard.elapsed() >= limit {
             return;
         }
@@ -922,7 +945,7 @@ fn pump_with(
         loop {
             match output.try_recv() {
                 Ok(line) => {
-                    if ws.send(Message::text(line)).is_err() {
+                    if !allowed(paired) || ws.send(Message::text(line)).is_err() {
                         return;
                     }
                 }
@@ -956,6 +979,7 @@ fn pump_with(
 
 /// The rpc server's input: the text frames, as bytes.
 struct Lines {
+    paired: Paired,
     rx: Receiver<Vec<u8>>,
     buf: Vec<u8>,
     pos: usize,
@@ -966,6 +990,9 @@ impl Read for Lines {
         while self.pos >= self.buf.len() {
             match self.rx.recv() {
                 Ok(b) => {
+                    if !allowed(&self.paired) {
+                        return Ok(0);
+                    }
                     self.buf = b;
                     self.pos = 0;
                 }
@@ -1052,6 +1079,29 @@ fn projects(root: &Path) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn removed_browser_cannot_send_on_an_open_connection() {
+        let t = tempfile::tempdir().unwrap();
+        let store = pairing::Store::at(t.path());
+        let code = store.issue().unwrap();
+        let Tried::Paired { id, .. } = store.try_code(&code, "phone").unwrap() else {
+            panic!("pairing failed");
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut input = Lines {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            paired: Some((store.clone(), id.clone())),
+        };
+        tx.send(b"first\n".to_vec()).unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(input.read(&mut buf).unwrap(), 6);
+        tx.send(b"second\n".to_vec()).unwrap();
+        store.forget(&id).unwrap();
+        assert_eq!(input.read(&mut buf).unwrap(), 0);
+    }
+
     /// The server's end of a websocket to a client that `client` drives, and how long `pump`
     /// ran on it (`None`: still running after `wait`).
     fn pump_against(
@@ -1075,6 +1125,7 @@ mod tests {
                 &out_rx,
                 Duration::from_millis(200),
                 Duration::from_millis(800),
+                &None,
             );
             let _ = done_tx.send(t.elapsed());
         });

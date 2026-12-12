@@ -290,8 +290,12 @@ impl Store {
     }
 
     pub fn browsers(&self) -> Vec<Browser> {
-        let mut v: Vec<Browser> = read_state::<Vec<Record>>(&self.browsers_file())
-            .unwrap_or_default()
+        self.try_browsers().unwrap_or_default()
+    }
+
+    /// A read failure is not evidence that a browser was removed.
+    pub fn try_browsers(&self) -> Result<Vec<Browser>> {
+        let mut v: Vec<Browser> = read_state::<Vec<Record>>(&self.browsers_file())?
             .into_iter()
             .map(|r| Browser {
                 id: r.id,
@@ -302,7 +306,7 @@ impl Store {
             })
             .collect();
         v.sort_by_key(|b| std::cmp::Reverse(b.last_seen));
-        v
+        Ok(v)
     }
 
     /// Forget a browser; whether it was there.

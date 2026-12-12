@@ -206,9 +206,11 @@ function check(cond, what) {
     const me = sec.locator('[data-browser="iPhone · Safari"]');
     await me.waitFor();
     await shot(page, 'remote-paired-browsers', sec.locator('.app-sub', { hasText: 'Pairing' }));
+    await page.evaluate(() => { window.__pairedSocket = rpc.ws; });
     await me.getByRole('button', { name: /^Remove/ }).click();
     await page.locator('dialog#confirm').getByRole('button', { name: 'Remove' }).click();
-    await me.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => __pairedSocket.readyState === WebSocket.CLOSED, null, { timeout: 5000 });
+    check(true, 'removing this browser closes its open connection');
     await page.reload();
     await page.getByRole('heading', { name: 'Pair this browser' }).waitFor();
     check(true, 'a removed browser is asked to pair again');
