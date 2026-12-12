@@ -172,6 +172,21 @@ pub struct Paths {
     pub dir: PathBuf,
 }
 
+/// Serializes publication with the final liveness check and inbox append.
+pub struct StateLock<'a> {
+    paths: &'a Paths,
+    _file: fs::File,
+}
+
+impl StateLock<'_> {
+    pub fn write(&self, s: &State) -> Result<()> {
+        let tmp = self.paths.dir.join("state.json.tmp");
+        fs::write(&tmp, serde_json::to_string(s)?)?;
+        fs::rename(&tmp, self.paths.state())?;
+        Ok(())
+    }
+}
+
 impl Paths {
     pub fn new(ws: &Workspace, id: &str) -> Result<Self> {
         check_name(id)?;
@@ -219,12 +234,15 @@ impl Paths {
         serde_json::from_str(&fs::read_to_string(self.state()).ok()?).ok()
     }
 
+    pub fn lock_state(&self) -> Result<StateLock<'_>> {
+        let file = lock(&self.dir.join("state.lock"), std::time::Duration::from_secs(2))?
+            .context("session state is busy")?;
+        Ok(StateLock { paths: self, _file: file })
+    }
+
     /// Write the state atomically (temp file, then rename).
     pub fn write_state(&self, s: &State) -> Result<()> {
-        let tmp = self.dir.join("state.json.tmp");
-        fs::write(&tmp, serde_json::to_string(s)?)?;
-        fs::rename(&tmp, self.state())?;
-        Ok(())
+        self.lock_state()?.write(s)
     }
 
     /// Append one user message to the inbox.

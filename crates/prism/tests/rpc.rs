@@ -3407,3 +3407,29 @@ fn bound_pick_is_refused_by_an_older_busy_holder() {
     assert!(!dir.join("inbox.jsonl").exists());
     r.close();
 }
+
+#[test]
+fn observers_never_accept_messages_for_a_stopped_or_unreadable_holder() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = "s101";
+    let dir = t.live_dir(&t.proj(), id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("state.json");
+    let mut state = prism_core::detached::State::new(id, "");
+    state.heartbeat = 0;
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let params = json!({"path": p, "id": id, "text": "hello"});
+    let send = r.send("session.send", params.clone());
+    // A second observer publishes Stopped during the handover grace period.
+    std::thread::sleep(Duration::from_millis(300));
+    state.status = prism_core::detached::Status::Stopped;
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let result = r.response(send);
+    assert!(result.get("error").is_some(), "{result}");
+    std::fs::write(file, "{").unwrap();
+    r.fail("session.send", params);
+    assert!(!dir.join("inbox.jsonl").exists());
+    r.close();
+}

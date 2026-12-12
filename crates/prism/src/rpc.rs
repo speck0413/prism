@@ -556,31 +556,14 @@ fn session_start(c: &Call) -> Res {
 /// The chat's model and effort from its next message on (a routed holder restarts its session
 /// with `--resume` when they differ from what it runs).
 fn session_model(c: &Call) -> Res {
-    let (_, paths) = c.session()?;
-    if let Ok(ws) = c.ws() {
-        sessions::update_old_holder(&ws, &paths);
-    }
+    let (ws, paths) = c.session()?;
+    sessions::update_old_holder(&ws, &paths);
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
-    if paths.read_state().is_some_and(|s| s.status.is_over()) {
-        return Err(err(
-            ErrorKind::SessionEnded,
-            format!("session {} has ended", c.session_id()?),
-        ));
-    }
-    // A choice for a holder that is gone would never apply: refused, so the client opens the
-    // chat again (and tells the person).
-    if let Ok(ws) = c.ws() {
-        if holder_gone(&ws, &paths) {
-            return Err(err(
-                ErrorKind::SessionEnded,
-                format!("the program holding session {} stopped", c.session_id()?),
-            ));
-        }
-    }
+    let (_lock, state) = accepting(&ws, &paths)?;
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
-    require_choices(&paths)?;
+    require_choices(&state)?;
     paths.set_model(model, effort).map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
@@ -976,8 +959,12 @@ fn session_attach(c: &Call) -> Res {
         // A holder that died says nothing more: the viewer is told, once its last events are out.
         if quiet && looked.elapsed() >= Duration::from_secs(1) {
             looked = Instant::now();
-            if ws.as_ref().is_some_and(|ws| holder_gone(ws, &paths)) {
-                break "gone";
+            if let Some(ws) = &ws {
+                match observe(ws, &paths) {
+                    Holder::Terminal => break "gone",
+                    Holder::Unknown => break "closed",
+                    Holder::Starting | Holder::Live(..) => {}
+                }
             }
         }
         std::thread::sleep(TICK);
@@ -1000,9 +987,9 @@ fn session_detach(c: &Call) -> Res {
     Ok(json!({ "detached": n }))
 }
 
-fn require_choices(paths: &Paths) -> Result<(), RpcError> {
-    if !paths.read_state().is_some_and(|s| s.message_choices) {
-        return Err(err(ErrorKind::Version, "This session cannot take a model choice. Wait for the update to finish or start a new chat."));
+fn require_choices(state: &detached::State) -> Result<(), RpcError> {
+    if !state.message_choices {
+        return Err(err(ErrorKind::Version, "This session cannot switch models."));
     }
     Ok(())
 }
@@ -1025,35 +1012,18 @@ fn session_send(c: &Call) -> Res {
             ));
         }
     }
-    let (_, paths) = c.session()?;
-    if let Ok(ws) = c.ws() {
-        sessions::update_old_holder(&ws, &paths);
-    }
+    let (ws, paths) = c.session()?;
+    sessions::update_old_holder(&ws, &paths);
     // Attached files may go alone, without words.
     let text = c.opt_str("text")?.unwrap_or("");
     if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
-    if paths.read_state().is_some_and(|s| s.status.is_over()) {
-        return Err(err(
-            ErrorKind::SessionEnded,
-            format!("session {} has ended", c.session_id()?),
-        ));
-    }
-    // A message for a holder that is gone would never run: refused, so the client opens the
-    // chat again (a resend with the same `cid` is still taken once).
-    if let Ok(ws) = c.ws() {
-        if holder_gone(&ws, &paths) {
-            return Err(err(
-                ErrorKind::SessionEnded,
-                format!("the program holding session {} stopped", c.session_id()?),
-            ));
-        }
-    }
+    let (_lock, state) = accepting(&ws, &paths)?;
     let choice = match (c.opt_str("model")?, effort_param(c)?) {
         (None, None) => None,
         (model, effort) => {
-            require_choices(&paths)?;
+            require_choices(&state)?;
             Some((model.unwrap_or("auto"), effort))
         }
     };
@@ -1063,45 +1033,66 @@ fn session_send(c: &Call) -> Res {
     Ok(json!({ "ok": true }))
 }
 
-/// The session is not over, yet no holder runs it (its process is gone, or its heartbeat ran
-/// out), also after a moment for a holder that hands over to a new one (which writes its own pid
-/// as it starts). Such a session is marked stopped, so every list and viewer sees it ended.
-fn holder_gone(ws: &Workspace, paths: &Paths) -> bool {
+enum Holder<'a> {
+    Starting,
+    Live(detached::StateLock<'a>, detached::State),
+    Terminal,
+    Unknown,
+}
+
+// Give a replacement time to publish its pid. Release the lock between polls,
+// then use one locked snapshot for both the decision and the write.
+fn observe<'a>(ws: &Workspace, paths: &'a Paths) -> Holder<'a> {
     let cfg = detached::settings(ws);
     let end = Instant::now() + Duration::from_secs(2);
     loop {
-        let Some(s) = paths.read_state() else {
-            return false;
+        let Ok(lock) = paths.lock_state() else {
+            return Holder::Unknown;
         };
-        if !s.is_gone(&cfg) {
-            return false;
+        let Some(mut s) = paths.read_state() else {
+            return Holder::Unknown;
+        };
+        if s.status.is_over() {
+            return Holder::Terminal;
         }
-        if Instant::now() >= end {
-            let mut s = s;
-            s.status = detached::Status::Stopped;
-            s.updated = detached::now();
-            let _ = paths.write_state(&s);
-            return true;
+        if s.is_gone(&cfg) {
+            if Instant::now() >= end {
+                s.status = detached::Status::Stopped;
+                s.updated = detached::now();
+                let _ = lock.write(&s);
+                return Holder::Terminal;
+            }
+        } else if s.status == detached::Status::Starting {
+            if Instant::now() >= end {
+                return Holder::Starting;
+            }
+        } else if s.pid == 0 {
+            return Holder::Unknown;
+        } else {
+            return Holder::Live(lock, s);
         }
+        drop(lock);
         std::thread::sleep(TICK);
     }
 }
 
-/// A session that has ended takes no more commands.
-fn live(paths: &detached::Paths, c: &Call) -> Result<(), RpcError> {
-    if paths.read_state().is_some_and(|s| s.status.is_over()) {
-        return Err(err(
-            ErrorKind::SessionEnded,
-            format!("session {} has ended", c.session_id()?),
-        ));
+fn accepting<'a>(
+    ws: &Workspace,
+    paths: &'a Paths,
+) -> Result<(detached::StateLock<'a>, detached::State), RpcError> {
+    match observe(ws, paths) {
+        Holder::Live(lock, state) => Ok((lock, state)),
+        Holder::Terminal => Err(err(ErrorKind::SessionEnded, "This session has ended.")),
+        Holder::Starting => Err(err(ErrorKind::Internal, "This session is still starting.")),
+        Holder::Unknown => Err(err(ErrorKind::Internal, "Prism cannot check this session.")),
     }
-    Ok(())
 }
 
 fn session_control(c: &Call) -> Res {
     let (ws, paths) = c.session()?;
     match c.str("cmd")? {
         "interrupt" => {
+            let _holder = accepting(&ws, &paths)?;
             paths.command("interrupt").map_err(internal)?;
             Ok(json!({ "ok": true }))
         }
@@ -1134,12 +1125,7 @@ fn session_control(c: &Call) -> Res {
                     ),
                 ));
             }
-            if paths.read_state().is_some_and(|s| s.status.is_over()) {
-                return Err(err(
-                    ErrorKind::SessionEnded,
-                    format!("session {} has ended", c.session_id()?),
-                ));
-            }
+            let _holder = accepting(&ws, &paths)?;
             paths
                 .command(&format!("choose {ask} {key}"))
                 .map_err(internal)?;
@@ -1153,7 +1139,7 @@ fn session_control(c: &Call) -> Res {
             if !matches!(key, "use" | "cancel") {
                 return Err(err(ErrorKind::BadParams, "`key` is use or cancel"));
             }
-            live(&paths, c)?;
+            let _holder = accepting(&ws, &paths)?;
             let note = c.opt_str("note")?.unwrap_or("");
             let line = json!({ "id": ask, "key": key, "note": note });
             paths
@@ -1175,7 +1161,7 @@ fn session_control(c: &Call) -> Res {
                     "`kind` is new, feature, bug or import",
                 ));
             }
-            live(&paths, c)?;
+            let _holder = accepting(&ws, &paths)?;
             paths
                 .command(format!("mode {mode} {kind}").trim_end())
                 .map_err(internal)?;
@@ -1187,7 +1173,7 @@ fn session_control(c: &Call) -> Res {
             if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
                 return Err(err(ErrorKind::BadParams, "`checkpoint` is a turn's number"));
             }
-            live(&paths, c)?;
+            let _holder = accepting(&ws, &paths)?;
             paths.command(&format!("undo {id}")).map_err(internal)?;
             Ok(json!({ "ok": true }))
         }
