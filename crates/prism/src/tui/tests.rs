@@ -1494,3 +1494,64 @@ fn remote_access_starts_stops_and_changes_the_recipe_here() {
         "{text}"
     );
 }
+
+fn reopened_local_chat() -> T {
+    let mut t = T::new();
+    let cfg = t.ws.root.join(".prism/prism.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text = text.replacen("enabled = true", "enabled = false", 1);
+    text.push_str("\n[models.lab]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"local\"\n");
+    std::fs::write(cfg, text).unwrap();
+    t.app.reload(&prism_core::reload::Item::ALL);
+    let cfg = prism_core::config::Config::load(&t.ws).unwrap();
+    let mut tp = prism_core::topics::Topics::open(&t.ws, &cfg.topics, "lab", None).unwrap();
+    tp.pin(Some(&tp.index.current.clone()));
+    tp.message("earlier", 10);
+    tp.turn_done("old-id", 500, &[], "earlier answer", 11);
+    t.app.chat.topics = Some(tp);
+    t.app.chat.resume_with("old-id".into());
+    t
+}
+
+#[test]
+fn a_reopened_topic_cannot_pass_another_backends_id_to_the_next_model() {
+    let mut t = reopened_local_chat();
+    send(&mut t, "/model haiku");
+    send(&mut t, "continue");
+    t.wait("the answer", |a| !a.chat_busy());
+    let args = std::fs::read_to_string(t.path("t/argv.live.1")).unwrap();
+    assert!(!args.contains("--resume"), "{args:?}");
+    let log = std::fs::read_to_string(t.path("t/order.log")).unwrap();
+    assert!(log.contains("What was said before"), "{log}");
+}
+
+#[test]
+fn a_reopened_topic_points_to_history_on_the_first_input_only() {
+    let mut t = reopened_local_chat();
+    let fake = t.path("pi");
+    std::fs::write(&fake, r#"#!/bin/sh
+cat >> "$PRISM_TEST_DIR/history"
+echo '{"type":"session","version":3,"id":"new","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"local reply"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#).unwrap();
+    make_executable(&fake);
+    let old = std::env::var_os("PRISM_PI_BIN");
+    std::env::set_var("PRISM_PI_BIN", &fake);
+    send(&mut t, "/model lab");
+    send(&mut t, "first");
+    t.wait_frame("local reply");
+    t.wait("first turn", |a| !a.chat_busy());
+    let first = std::fs::read_to_string(t.path("t/history")).unwrap();
+    send(&mut t, "second");
+    t.wait("second turn", |a| !a.chat_busy());
+    if let Some(v) = old {
+        std::env::set_var("PRISM_PI_BIN", v);
+    } else {
+        std::env::remove_var("PRISM_PI_BIN");
+    }
+    let both = std::fs::read_to_string(t.path("t/history")).unwrap();
+    assert!(first.contains("What was said before"), "{first}");
+    assert!(both.contains("second"));
+    assert_eq!(both.matches("What was said before").count(), 1);
+}

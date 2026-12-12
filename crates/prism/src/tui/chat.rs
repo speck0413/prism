@@ -492,8 +492,18 @@ impl App {
                 req.spec.resume = None;
                 self.chat.acts.pointer = true;
             }
+        } else if let Some(id) = req.spec.resume.as_deref() {
+            // A reopened topic owns its saved id. For a live model change
+            // without topics, the previous session supplies the backend.
+            let source = self.chat.topics.as_ref()
+                .map(|t| t.index.current())
+                .filter(|t| t.session == id && !t.backend.is_empty())
+                .map_or(self.chat.acts.backend.as_str(), |t| t.backend.as_str());
+            if !source.is_empty() && source != req.spec.backend {
+                req.spec.resume = None;
+                self.chat.acts.pointer = true;
+            }
         }
-        self.chat.acts.backend = req.spec.backend.clone();
         if let Some(t) = &self.chat.topics {
             // The wall between chats: other chats' topic folders are hidden from the agent.
             for p in t.hide_paths() {
@@ -525,6 +535,11 @@ impl App {
             .unwrap_or_default();
         self.chat.profile = Some(profile);
         let (control, events) = session::start(&backend, &req)?.into_parts();
+        self.chat.acts.backend = req.spec.backend;
+        if req.spec.resume.is_none() {
+            self.chat.sid.clear();
+            self.chat.succeeded = false;
+        }
         self.chat.gen += 1;
         let gen = self.chat.gen;
         let tx = self.tx.clone();
@@ -1753,6 +1768,10 @@ impl App {
     }
 
     fn chat_deliver(&mut self, text: &str, kind: Kind) {
+        if let Err(e) = self.chat_ensure(kind) {
+            self.chat_error(format!("{e:#}"));
+            return;
+        }
         let mut turn = prism_core::ext::Turn {
             prompt: text.to_string(),
             model: self.chat.model.clone(),
@@ -1779,10 +1798,6 @@ impl App {
             let mut parts = std::mem::take(&mut self.chat.forced);
             parts.push(std::mem::take(&mut turn.prompt));
             turn.prompt = parts.join("\n\n");
-        }
-        if let Err(e) = self.chat_ensure(kind) {
-            self.chat_error(format!("{e:#}"));
-            return;
         }
         if kind == Kind::Code && self.chat.code_turn.is_none() {
             let key = self.chat_mode_key();
