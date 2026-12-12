@@ -3446,3 +3446,58 @@ fn observers_never_accept_messages_for_a_stopped_or_unreadable_holder() {
     assert!(!dir.join("inbox.jsonl").exists());
     r.close();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_in_the_same_poll_runs_an_accepted_message_and_refuses_later_sends() {
+    struct Paused(i32);
+    impl Drop for Paused {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGCONT) };
+        }
+    }
+
+    for routed in [false, true] {
+        let t = T::new();
+        let mut r = Rpc::open(&t);
+        let p = path(&t);
+        let start = r.call("session.start", json!({"path": p, "routed": routed}));
+        let id = start["id"].as_str().unwrap();
+        t.wait_status(&t.proj(), id, "idle");
+        let pid = t.state(&t.proj(), id)["pid"].as_i64().unwrap() as i32;
+        assert!(pid > 1);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let paused = Paused(pid);
+        poll("paused holder", || {
+            let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            s.contains("State:\tT").then_some(())
+        });
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "text": "first"}),
+        );
+        let stop = r.send(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
+        let dir = t.live_dir(&t.proj(), id);
+        poll("stop requested", || {
+            std::fs::read_to_string(dir.join("control"))
+                .ok()?
+                .contains("stop")
+                .then_some(())
+        });
+        let mut other = Rpc::open(&t);
+        let late = other.send("session.send", json!({"path": p, "id": id, "text": "late"}));
+        let reply = other.response(late);
+        drop(paused);
+        r.response(stop);
+        assert!(
+            t.texts(&t.proj(), id).iter().any(|s| s == "echo first"),
+            "routed={routed}"
+        );
+        assert_eq!(reply["error"]["data"]["type"], "session_ended");
+        other.close();
+        r.close();
+    }
+}

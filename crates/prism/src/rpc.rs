@@ -560,7 +560,7 @@ fn session_model(c: &Call) -> Res {
     sessions::update_old_holder(&ws, &paths);
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
-    let (_lock, state) = accepting(&ws, &paths)?;
+    let (_lock, state) = accepting_input(&ws, &paths)?;
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
     require_choices(&state)?;
@@ -1019,7 +1019,7 @@ fn session_send(c: &Call) -> Res {
     if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
-    let (_lock, state) = accepting(&ws, &paths)?;
+    let (_lock, state) = accepting_input(&ws, &paths)?;
     let choice = match (c.opt_str("model")?, effort_param(c)?) {
         (None, None) => None,
         // The browser repeats its picker on every send. Older holders can
@@ -1094,6 +1094,18 @@ fn accepting<'a>(
         Holder::Starting => Err(err(ErrorKind::Internal, "This session is still starting.")),
         Holder::Unknown => Err(err(ErrorKind::Internal, "Prism cannot check this session.")),
     }
+}
+
+// Stop takes the same lock. Leave interrupts available while work finishes.
+fn accepting_input<'a>(
+    ws: &Workspace,
+    paths: &'a Paths,
+) -> Result<(detached::StateLock<'a>, detached::State), RpcError> {
+    let holder = accepting(ws, paths)?;
+    if sessions::stop_requested(paths).map_err(internal)? {
+        return Err(err(ErrorKind::SessionEnded, "This session has ended."));
+    }
+    Ok(holder)
 }
 
 fn session_control(c: &Call) -> Res {

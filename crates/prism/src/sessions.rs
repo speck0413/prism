@@ -277,10 +277,7 @@ fn chat_holder(ws: &Workspace, chat: &str) -> Result<Option<String>> {
             .into_iter()
             .find(|s| s.chat == chat && !s.status.is_over() && !s.is_gone(&cfg));
         let Some(s) = live else { return Ok(None) };
-        let stopping = Paths::new(ws, &s.id)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p.control()).ok())
-            .is_some_and(|t| t.lines().any(|l| l.trim() == "stop"));
+        let stopping = stop_requested(&Paths::new(ws, &s.id)?)?;
         if !stopping {
             return Ok(Some(s.id));
         }
@@ -683,11 +680,21 @@ fn hold(
             // Commands first. A model or effort chosen (`session.model`) comes in the inbox, so
             // it applies between the messages sent before and after it; a `model` command here
             // is from an older server and applies before the messages of this tick.
+            // Stop closes admission under the state lock. Drain messages
+            // already acknowledged before closing either kind of session.
+            let mut stop = false;
             for line in ctl.read(&cx.paths.control()) {
-                driver.control(line.trim());
+                if line.trim() == "stop" {
+                    stop = true;
+                } else {
+                    driver.control(line.trim());
+                }
             }
             for line in inbox.read(&cx.paths.inbox()) {
                 driver.line(&line);
+            }
+            if stop {
+                driver.control("stop");
             }
             g.inbox = inbox.offset();
             g.ctl = ctl.offset();
@@ -795,6 +802,7 @@ struct Live {
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
 /// chat's topics record each finished turn).
 enum Work {
+    Stop,
     Line(String, Option<String>, SendOpts, Option<String>),
     Seen(Event),
     /// The person answered the question `id` with `key`.
@@ -964,11 +972,8 @@ impl Driver for Routed {
             }
             "stop" if !l.stopping => {
                 l.stopping = true;
-                // The session's own end marks the holder stopped, once it is told.
-                match l.control.take() {
-                    Some(c) => c.close(),
-                    None => self.cx.session_ended(),
-                }
+                // The worker may still be opening the session for the last line.
+                let _ = self.work.send(Work::Stop);
             }
             _ => set_model(&mut l, &self.cx, cmd),
         }
@@ -1128,6 +1133,13 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
 impl Worker {
     fn run(&mut self, item: Work) {
         match item {
+            Work::Stop => {
+                let control = self.live.lock().unwrap().control.take();
+                match control {
+                    Some(c) => c.close(),
+                    None => self.cx.session_ended(),
+                }
+            }
             Work::Line(text, cid, opts, choice) => self.handle(&text, cid, opts, choice),
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
@@ -3476,9 +3488,18 @@ pub fn stop(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn stop_requested(paths: &Paths) -> std::io::Result<bool> {
+    match std::fs::read_to_string(paths.control()) {
+        Ok(t) => Ok(t.lines().any(|l| l.trim() == "stop")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// [`stop`] in a given workspace; returns what happened as one line.
 pub fn stop_in(ws: &Workspace, id: &str) -> Result<String> {
     let paths = Paths::existing(ws, id)?;
+    let lock = paths.lock_state()?;
     let Some(mut st) = paths.read_state() else {
         bail!("session {id} has no state.json");
     };
@@ -3488,12 +3509,13 @@ pub fn stop_in(ws: &Workspace, id: &str) -> Result<String> {
     if st.is_stale(&detached::settings(ws)) {
         st.status = Status::Stopped;
         st.updated = detached::now();
-        paths.write_state(&st)?;
+        lock.write(&st)?;
         return Ok(format!(
             "session {id} had no heartbeat (holder gone); marked stopped"
         ));
     }
     paths.command("stop")?;
+    drop(lock);
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
         if paths.read_state().is_some_and(|s| s.status.is_over()) {
@@ -3571,7 +3593,10 @@ pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
                         break 'follow;
                     }
                     "/interrupt" => paths.command("interrupt")?,
-                    "/stop" => paths.command("stop")?,
+                    "/stop" => {
+                        let _lock = paths.lock_state()?;
+                        paths.command("stop")?;
+                    }
                     "" => {}
                     text => paths.send(text)?,
                 },
