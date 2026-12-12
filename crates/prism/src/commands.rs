@@ -1952,37 +1952,38 @@ pub fn setup_model(a: ModelArgs) -> Result<()> {
     let key_opt = (!key.is_empty()).then_some(key.as_str());
     let mut model = a.model.unwrap_or_default();
     let mut window = a.context_window.unwrap_or(0);
-    let need_probe = !a.no_test || model.is_empty() || window == 0;
-    if need_probe {
-        let p = ms::probe(&harness, &address, &model, key_opt);
-        for l in &p.lines {
-            println!("{l}");
-        }
-        if model.is_empty() {
-            let default = (p.models.len() == 1).then(|| p.models[0].clone());
-            model = ask("Model id", default.as_deref())?;
-        }
-        if window == 0 {
-            window = match p.context_window {
-                Some(w) => w,
-                None => ask("Context window in tokens", Some("131072"))?
-                    .parse()
-                    .context("the context window is a number of tokens")?,
-            };
-        }
-        if !a.no_test {
-            let p = if p.messages.is_none() && harness == "claude" {
-                let again = ms::probe(&harness, &address, &model, key_opt);
-                for l in again.lines.iter().filter(|l| !p.lines.contains(l)) {
-                    println!("{l}");
-                }
-                again
-            } else {
-                p
-            };
-            if !p.ok {
-                bail!("the server did not pass the test (nothing saved). Fix it, or use --no-test to save anyway.");
+    let p = if a.no_test {
+        ms::Probe::default()
+    } else {
+        ms::probe(&harness, &address, &model, key_opt)
+    };
+    for l in &p.lines {
+        println!("{l}");
+    }
+    if model.is_empty() {
+        let default = (p.models.len() == 1).then(|| p.models[0].clone());
+        model = ask("Model id", default.as_deref())?;
+    }
+    if window == 0 {
+        window = match p.context_window {
+            Some(w) => w,
+            None => ask("Context window in tokens", Some("131072"))?
+                .parse()
+                .context("the context window is a number of tokens")?,
+        };
+    }
+    if !a.no_test {
+        let p = if p.messages.is_none() && harness == "claude" {
+            let again = ms::probe(&harness, &address, &model, key_opt);
+            for l in again.lines.iter().filter(|l| !p.lines.contains(l)) {
+                println!("{l}");
             }
+            again
+        } else {
+            p
+        };
+        if !p.ok {
+            bail!("the server did not pass the test (nothing saved). Fix it, or use --no-test to save anyway.");
         }
     }
     let msg = ms::save(

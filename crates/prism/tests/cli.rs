@@ -5278,3 +5278,14 @@ fn doctor_and_ask_follow_the_same_auto_entry() {
     env.ok(&["ask", "hi"]);
     assert_eq!(flag_of(&pi_argv(&env, 1), "--model"), "qwen4-35b-a3b");
 }
+
+#[test]
+fn no_test_skips_discovery_when_the_context_window_is_missing() {
+    let env = Env::new();
+    let out = env.ok(&[
+        "setup", "model", "lab", "--harness", "pi", "--address",
+        "http://127.0.0.1:1", "--model", "local", "--no-test",
+    ]);
+    assert!(!out.contains("answers") && !out.contains("127.0.0.1"), "{out}");
+    assert!(env.read("state/prefs/prism.toml").contains("context_window = 131072"));
+}

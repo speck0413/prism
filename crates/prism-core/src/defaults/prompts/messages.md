@@ -159,6 +159,7 @@ auto_switch_yes: Switch
 auto_switch_keep: Keep {{from}}
 auto_switched: Now on {{to}}.
 handover_model_unknown: Prism was updated and could not tell which model this chat was on, so it is on Auto again. Pick a model to change that.
+model_list_failed: The server answered HTTP {{status}} when pi asked for the model list. Check the address and try again.
 model_key_destination: This key belongs to a different server. Enter a new key or remove the saved key.
 model_switch_fresh: {{to}} starts a new conversation: it can't continue the one {{from}} had, so it is pointed to this topic's messages instead.
 actions_no_topics: This chat keeps no topics, so its messages have no actions.

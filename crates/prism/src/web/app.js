@@ -94,7 +94,7 @@ function toast(text) {
 // a call that gets no answer in 15 s, or a check of 3 s when the page comes back to the front,
 // counts as a dead link: the socket is dropped and made anew, and the calls fail with `link: true`.
 // Long calls (a stream, an update, a build) wait as long as they need.
-const LONG_CALLS = /^(session\.attach|updates\.|build\.|projects\.clone|checkup|remote\.|modelserver\.test|run$|plan\.(start|send)|ws\.watch|cards\.ask)/;
+const LONG_CALLS = /^(session\.attach|updates\.|build\.|projects\.clone|checkup|remote\.|modelserver\.(test|save)|run$|plan\.(start|send)|ws\.watch|cards\.ask)/;
 const rpc = {
   ws: null, next: 1, pending: new Map(), streams: new Map(), up: false, wait: 500, listeners: [], downListeners: [],
   heard: Date.now(), born: 0, timer: 0, notes: [],

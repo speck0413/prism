@@ -41,6 +41,10 @@ function fakeModelServer() {
     if (req.url === '/v1/models') return json({ object: 'list', data: [{ id: 'fake-model-7b', max_model_len: 65536 }] });
     if (req.url === '/v1/messages') {
       req.resume();
+      // Save can spend 90 seconds checking the model. Cross the short RPC deadline.
+      if (req.headers.authorization && seen.filter((c) => c.url === '/v1/messages' && c.auth).length === 1) {
+        return req.on('end', () => setTimeout(() => json({ content: [{ type: 'text', text: 'hi' }] }), 16000));
+      }
       return req.on('end', () => json({ id: 'm1', type: 'message', role: 'assistant', model: 'fake-model-7b', content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
     }
     res.statusCode = 404; res.end('{}');
@@ -106,8 +110,10 @@ function check(cond, what) {
     await form.scrollIntoViewIfNeeded();
     await shot(page, 'form-390');
     // Enter in a field saves (the form submits).
+    await page.evaluate(() => { window.saveSocket = rpc.ws; });
     await form.locator('[data-ms=name]').press('Enter');
     await sec.locator('[data-ms-row=open-cc]').waitFor({ timeout: 30000 });
+    check(await page.evaluate(() => rpc.ws === window.saveSocket && !ms.form), 'a slow save finishes on the original connection and closes the form');
     check((await sec.locator('[data-ms-row=open-cc]').innerText()).includes('fake-model-7b'), 'the saved server is listed with its model id');
     const text = fs.readFileSync(USER, 'utf8');
     check(text.includes('# my own notes') && text.includes('order = ["claude"] # first Claude'), 'the settings file kept its comments and tables');

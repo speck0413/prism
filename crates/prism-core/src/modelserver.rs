@@ -234,39 +234,7 @@ pub fn probe(harness_key: &str, address: &str, model: &str, key: Option<&str>) -
     } else {
         format!("{base}/v1/models")
     };
-    match http(&models_url, key, None, 10) {
-        Ok((200, body)) => {
-            let (ids, window) = read_models(&body, model);
-            if ids.is_empty() {
-                p.lines
-                    .push("The server doesn't list its models; type the model id yourself.".into());
-            } else {
-                p.lines.push(format!(
-                    "It lists {} model{}: {}.",
-                    ids.len(),
-                    if ids.len() == 1 { "" } else { "s" },
-                    ids.join(", ")
-                ));
-            }
-            if let Some(w) = window {
-                p.lines
-                    .push(format!("It reports a context window of {w} tokens."));
-            }
-            p.models = ids;
-            p.context_window = window;
-        }
-        Ok((401 | 403, _)) => {
-            ok = false;
-            p.lines
-                .push("The server wants an API key (or the key was refused).".into());
-        }
-        Ok((c, _)) => p.lines.push(format!(
-            "The server doesn't list its models (it answered {c}); type the model id yourself."
-        )),
-        Err(e) => p
-            .lines
-            .push(format!("The server didn't answer the model list: {e}")),
-    }
+    ok &= model_list(&mut p, harness_key, model, http(&models_url, key, None, 10));
     if harness_key == "claude" {
         if model.trim().is_empty() {
             p.lines
@@ -298,6 +266,50 @@ pub fn probe(harness_key: &str, address: &str, model: &str, key: Option<&str>) -
     }
     p.ok = ok;
     p
+}
+
+/// The list is pi's only HTTP check. The other harness also tests messages.
+fn model_list(p: &mut Probe, harness: &str, model: &str, response: Result<(u16, String)>) -> bool {
+    let mut ok = harness != "pi" || matches!(response, Ok((200, _)));
+    match response {
+        Ok((200, body)) => {
+            let (ids, window) = read_models(&body, model);
+            if ids.is_empty() {
+                p.lines
+                    .push("The server doesn't list its models; type the model id yourself.".into());
+            } else {
+                p.lines.push(format!(
+                    "It lists {} model{}: {}.",
+                    ids.len(),
+                    if ids.len() == 1 { "" } else { "s" },
+                    ids.join(", ")
+                ));
+            }
+            if let Some(w) = window {
+                p.lines
+                    .push(format!("It reports a context window of {w} tokens."));
+            }
+            p.models = ids;
+            p.context_window = window;
+        }
+        Ok((401 | 403, _)) => {
+            ok = false;
+            p.lines
+                .push("The server wants an API key (or the key was refused).".into());
+        }
+        Ok((c, _)) if harness == "pi" => p.lines.push(crate::templates::message(
+            None,
+            "model_list_failed",
+            &[("status", &c.to_string())],
+        )),
+        Ok((c, _)) => p.lines.push(format!(
+            "The server doesn't list its models (it answered {c}); type the model id yourself."
+        )),
+        Err(e) => p
+            .lines
+            .push(format!("The server didn't answer the model list: {e}")),
+    }
+    ok
 }
 
 // ---- the entries ----------------------------------------------------------------------------
@@ -791,6 +803,24 @@ mod tests {
         );
         assert!(!key_path("qwen-cc").exists());
         assert!(remove("qwen-cc").is_err());
+    }
+
+    #[test]
+    fn a_listening_pi_server_with_a_failed_request_does_not_pass() {
+        let mut p = Probe {
+            reachable: true,
+            ..Probe::default()
+        };
+        assert!(!model_list(&mut p, "pi", "lab", Ok((500, "{}".into()))));
+        assert!(p.lines.iter().any(|line| line.contains("500")));
+        assert!(!model_list(
+            &mut p,
+            "pi",
+            "lab",
+            Err(anyhow::anyhow!("timeout"))
+        ));
+        assert!(model_list(&mut p, "pi", "lab", Ok((200, "{}".into()))));
+        assert!(model_list(&mut p, "claude", "lab", Ok((404, "{}".into()))));
     }
 
     #[test]
