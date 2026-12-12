@@ -256,6 +256,10 @@ pub fn running(ws: &Workspace, id: &str) -> bool {
     })
 }
 
+/// Setup and FINAL share this snapshot for the lifetime of the workspace run lock.
+/// Finishing a different plan can replace the public export at any time.
+pub(crate) const BUILD_SPEC: &str = ".prism/runs/build-spec.md";
+
 fn build_cards(
     ws: &Workspace,
     plan_id: &str,
@@ -268,7 +272,7 @@ fn build_cards(
     let _plan_lock = crate::detached::lock(&plan_lock(ws, plan_id), std::time::Duration::ZERO)?
         .ok_or_else(|| anyhow!(crate::templates::message(Some(ws), "run_busy", &[])))?;
     crate::runstate::clear_step(ws);
-    let branch = {
+    let (spec, branch) = {
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
         p.recover();
@@ -279,9 +283,17 @@ fn build_cards(
         }
         p.save(ws)?;
         p.write_outputs(ws)?;
-        p.build_branch
+        (crate::plan::spec_markdown(&p), p.build_branch)
     };
     r.prepare(&branch)?;
+    // Write after checkout. Replace the old snapshot without following a file link.
+    let snapshot = ws.root.join(BUILD_SPEC);
+    std::fs::create_dir_all(ws.runs_dir())?;
+    match std::fs::remove_file(&snapshot) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    std::io::Write::write_all(&mut std::fs::File::create_new(&snapshot)?, spec.as_bytes())?;
     loop {
         if ctl.stopping() {
             return Ok(End::Stopped);
@@ -299,7 +311,11 @@ fn build_cards(
             p.ensure_tests_card(ws);
             p.ensure_final(ws);
             match pick(p) {
-                Pick::Card(t) => {
+                Pick::Card(mut t) => {
+                    if t.id == TESTS_ID {
+                        // The setup template is also stored on already saved cards.
+                        t.spec = t.spec.replace("plan/spec.md", BUILD_SPEC);
+                    }
                     let c = p.cards.entry(t.id.clone()).or_default();
                     c.status = Status::InProgress;
                     c.reason.clear();
@@ -1017,6 +1033,42 @@ mod tests {
             End::Finished
         );
         RunLock::take(&ws).unwrap();
+    }
+
+    #[test]
+    fn a_saved_build_keeps_its_spec_even_when_another_plan_finishes() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut plan = Plan::load(&ws, &id).unwrap();
+        // Even a setup card saved before the build still names the exported spec.
+        plan.ensure_tests_card(&ws);
+        plan.save(&ws).unwrap();
+        let expected = crate::plan::spec_markdown(&plan);
+        let export = ws.root.join("plan/spec.md");
+        std::fs::create_dir_all(export.parent().unwrap()).unwrap();
+        std::fs::write(&export, "another plan").unwrap();
+        let root = ws.root.clone();
+        let mut r = ScriptRunner::default();
+        r.on_run = Some(Box::new(move |card| {
+            let snapshot = ".prism/runs/build-spec.md";
+            if card.id == TESTS_ID {
+                assert!(card.spec.contains(snapshot), "{}", card.spec);
+                assert!(!card.spec.contains("plan/spec.md"));
+            }
+            if card.id == "T01" {
+                std::fs::write(&export, "yet another plan").unwrap();
+            }
+            if card.id == TESTS_ID || card.id == FINAL_ID {
+                assert_eq!(
+                    std::fs::read_to_string(root.join(snapshot)).unwrap(),
+                    expected
+                );
+            }
+        }));
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::Finished
+        );
+        assert_eq!(runs(&r), ["T01", "FINAL"]);
     }
 
     #[test]

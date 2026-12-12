@@ -1187,7 +1187,7 @@ fn review(
         prompt: String::new(),
     };
     let spec_file = if opts.tests == Tests::Final {
-        "plan/spec.md"
+        crate::build::BUILD_SPEC
     } else {
         ""
     };
