@@ -253,6 +253,11 @@ impl Chat {
         self.selected_tool = None;
     }
 
+    /// Auto and the planner can still have a message before a live turn starts.
+    pub(super) fn waiting_to_switch(&self) -> bool {
+        self.routing.is_some() || self.planning || self.acts.writing
+    }
+
     pub fn busy(&self) -> bool {
         self.live.as_ref().is_some_and(|c| c.is_busy())
     }

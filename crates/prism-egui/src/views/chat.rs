@@ -1784,7 +1784,8 @@ impl App {
         self.log("interrupted the running turn");
     }
 
-    pub(crate) fn new_chat(&mut self) {
+    fn reset_chat(&mut self) {
+        self.bus.chat_gen += 1;
         if let Conn::Ready(c) = &self.chat.conn {
             c.close();
         }
@@ -1793,6 +1794,10 @@ impl App {
             gen: self.chat.gen,
             ..ChatState::default()
         };
+    }
+
+    pub(crate) fn new_chat(&mut self) {
+        self.reset_chat();
         if self.is_remote() {
             // A session of its own there, not the one already running.
             self.chat.started_once = true;
@@ -1826,14 +1831,7 @@ impl App {
             topics.pin(Some(id));
             let _ = topics.index.save(&ws);
         }
-        if let Conn::Ready(c) = &self.chat.conn {
-            c.close();
-        }
-        self.chat.gen += 1;
-        self.chat = ChatState {
-            gen: self.chat.gen,
-            ..ChatState::default()
-        };
+        self.reset_chat();
         let key = topics.index.chat.clone();
         let topic = topics.index.current.clone();
         self.chat.items = items_from_blocks(topics.blocks(), &topic, |id| {

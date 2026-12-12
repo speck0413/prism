@@ -1555,3 +1555,39 @@ echo '{"type":"agent_settled","aborted":false}'
     assert!(both.contains("second"));
     assert_eq!(both.matches("What was said before").count(), 1);
 }
+
+fn try_switch_while_waiting(mode: &str) {
+    let mut t = T::new();
+    let cfg = &mut t.app.rl.setup.config;
+    cfg.chat.router = "auto".into();
+    let other = prism_core::topics::Topics::open(&t.ws, &cfg.topics, &cfg.backend, None).unwrap();
+    send(&mut t, mode);
+    send(&mut t, "design the schema");
+    // Don't pump the router or planner reply until after the open attempt.
+    assert!(!t.app.chat.busy());
+    let original = t.app.chat.topics.as_ref().unwrap().index.chat.clone();
+    assert_ne!(original, other.index.chat);
+    t.app.chat_open_saved(&other.index.chat, None);
+    assert_eq!(t.app.chat.topics.as_ref().unwrap().index.chat, original);
+    if mode == "/code" {
+        t.wait_frame("echo design the schema");
+    }
+    t.wait("the original answer", |a| {
+        !a.chat.waiting_to_switch() && !a.chat.busy()
+    });
+    t.app.chat_open_saved(&other.index.chat, None);
+    assert_eq!(
+        t.app.chat.topics.as_ref().unwrap().index.chat,
+        other.index.chat
+    );
+}
+
+#[test]
+fn switching_chats_waits_for_auto_in_code_mode() {
+    try_switch_while_waiting("/code");
+}
+
+#[test]
+fn switching_chats_waits_for_the_planner() {
+    try_switch_while_waiting("/plan");
+}

@@ -216,6 +216,7 @@ fallback_moved: Fallback {{n}}: {{why}} Moved to {{model}} via {{harness}}.
 fallback_stopped: {{why}} Stopped here; send the message again when you want to try again.
 fallback_none_left: {{why}} The fallback list has nothing left to try.
 auto_kept: Staying on {{from}}.
+chat_switch_choice: Choose Switch or Keep before opening another chat.
 auto_switch_keys: S = switch | K = keep {{from}}
 topic_reference: The user points you to the topic {{label}}. Its messages are in {{path}}; read it only if you need it.
 topic_import_empty: No other topics to bring from.

@@ -122,15 +122,16 @@ impl Problem {
 
 #[derive(Clone)]
 pub(crate) struct Bus {
-    tx: Sender<(u64, Msg)>,
+    tx: Sender<(u64, u64, Msg)>,
     // Workers clone the bus when they start, before the next folder can open.
     ws_gen: u64,
+    pub(crate) chat_gen: u64,
     pub(crate) ctx: egui::Context,
 }
 
 impl Bus {
     pub fn send(&self, m: Msg) {
-        let _ = self.tx.send((self.ws_gen, m));
+        let _ = self.tx.send((self.ws_gen, self.chat_gen, m));
         self.ctx.request_repaint();
     }
     pub fn wake(&self) {
@@ -218,7 +219,7 @@ impl Drop for WsState {
 pub struct App {
     pub(crate) cfg: AppConfig,
     pub(crate) bus: Bus,
-    rx: Receiver<(u64, Msg)>,
+    rx: Receiver<(u64, u64, Msg)>,
     pub(crate) settings: Settings,
     pub(crate) look: Look,
     pub(crate) last_class: Option<Width>,
@@ -296,6 +297,7 @@ impl App {
             bus: Bus {
                 tx,
                 ws_gen: 0,
+                chat_gen: 0,
                 ctx: ctx.clone(),
             },
             rx,
@@ -832,7 +834,13 @@ impl App {
     // ---- messages ----
 
     fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((gen, m)) = self.rx.try_recv() {
+        while let Ok((gen, chat, m)) = self.rx.try_recv() {
+            // These jobs outlive profile restarts, but belong to one conversation.
+            if chat != self.bus.chat_gen
+                && matches!(m, Msg::Routed(..) | Msg::Planned(_) | Msg::NoteReady(..))
+            {
+                continue;
+            }
             // Window-wide jobs survive a folder change. A late session still needs closing.
             if self.ws.as_ref().is_none_or(|w| w.gen != gen) {
                 match &m {
@@ -1246,5 +1254,27 @@ mod tests {
         app.pump(&app.bus.ctx.clone());
         assert!(!app.log_lines().iter().any(|l| l.contains("failed in A")));
         assert_eq!(app.plan.partial, "B");
+    }
+
+    #[test]
+    fn switching_chats_ignores_a_late_planner_reply() {
+        let a = tempfile::tempdir().unwrap();
+        prism_core::init::init(a.path()).unwrap();
+        let mut app = desktop(a.path());
+        let ws = app.ws().unwrap();
+        let cfg = prism_core::config::Config::load(ws).unwrap();
+        let other = prism_core::topics::Topics::open(ws, &cfg.topics, &cfg.backend, None).unwrap();
+        let old = app.bus.clone();
+        app.open_saved_chat(&other.index.chat);
+        old.send(Msg::Planned(Ok(prism_core::plan::ChatReply {
+            id: "old-plan".into(),
+            text: "old answer".into(),
+            done: false,
+            cost: 0.0,
+            error: None,
+        })));
+        app.pump(&app.bus.ctx.clone());
+        let mode = prism_core::modes::chat_mode(app.ws().unwrap(), &other.index.chat);
+        assert_eq!(mode.plan, None);
     }
 }

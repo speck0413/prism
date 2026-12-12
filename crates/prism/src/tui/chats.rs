@@ -176,7 +176,11 @@ impl App {
     /// Reopen a saved chat: its conversation from the topic file, its session resumed with the
     /// next message. On a topic: that topic, chosen for the next messages.
     pub(super) fn chat_open_saved(&mut self, chat: &str, topic: Option<&str>) {
-        if self.chat.busy() {
+        if self.chat.switch_card.is_some() {
+            let note = prism_core::templates::message(Some(&self.ws), "chat_switch_choice", &[]);
+            return self.set_flash(note, true);
+        }
+        if self.chat.busy() || self.chat.waiting_to_switch() {
             return self.set_flash("Wait until the answer is finished.", true);
         }
         let cfg = &self.rl.setup.config;
