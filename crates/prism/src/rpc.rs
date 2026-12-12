@@ -568,8 +568,19 @@ fn session_model(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
-    let line = json!({ "model": model, "effort": effort });
-    paths.command(&format!("model {line}")).map_err(internal)?;
+    // A choice for a holder that is gone would never apply: refused, so the client opens the
+    // chat again (and tells the person).
+    if let Ok(ws) = c.ws() {
+        if holder_gone(&ws, &paths) {
+            return Err(err(
+                ErrorKind::SessionEnded,
+                format!("the program holding session {} stopped", c.session_id()?),
+            ));
+        }
+    }
+    // In the inbox, in order with the messages: a choice sent before a message applies to it,
+    // one sent after it applies from the next one.
+    paths.set_model(model, effort).map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
 

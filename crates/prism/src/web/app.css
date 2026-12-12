@@ -803,3 +803,5 @@ body.app-viewing .ui-app { visibility: hidden; }
   .app-board-colhead { display: none; }
   .app-board-list { padding-inline: var(--ui-space-3); }
 }
+/* The last model choice was not taken: the picker says so in red. */
+.app-modelchip.failed, .app-composer .app-modelchip.failed { background: var(--ui-status-error-bg); border: 1px solid var(--ui-status-error-border); color: var(--ui-status-error-fg); }

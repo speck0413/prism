@@ -1535,6 +1535,46 @@ let page;
     await msheet.getByRole('button', { name: 'Done' }).click();
     check(/Auto/.test(await chip.innerText()), `the picker follows a new pick (${await chip.innerText()})`);
 
+    // Model choices and messages apply in the order they were made, also when they wait for the
+    // link: a message typed on Auto, then pi picked, then a message for pi.
+    await page.waitForFunction(() => chat.id && chat.attached && !chat.outbox.length, null, { timeout: 20000 });
+    const piCalls = () => Number(fs.readFileSync(path.join(otherDir, '.pi-n'), 'utf8'));
+    const piBefore = piCalls();
+    await linkDown();
+    await page.getByText('Reconnecting…').waitFor();
+    await box.fill('before the switch');
+    await box.press('Enter');
+    await chip.click();
+    await msheet.waitFor();
+    await msheet.getByRole('menuitemradio', { name: /qwen4/ }).click();
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    await box.fill('after the switch');
+    await box.press('Enter');
+    check(await page.evaluate(() => chat.outbox.length) === 3, 'the messages and the choice wait for the link, in order');
+    await linkUp();
+    // On Claude (a new conversation there after pi, so its answer starts with a pointer line).
+    await log.locator('.app-msg.assistant', { hasText: /echo [\s\S]*before the switch/ }).first().waitFor({ timeout: 20000 });
+    for (let i = 0; i < 80 && piCalls() === piBefore; i++) await page.waitForTimeout(250);
+    check(piCalls() === piBefore + 1, 'the message after the choice ran on pi');
+    await page.waitForFunction(() => !chat.outbox.length && !chat.busy, null, { timeout: 20000 });
+    check(await log.locator('.app-msg.assistant', { hasText: /echo [\s\S]*after the switch/ }).count() === 0, 'and only there');
+
+    // A choice the chat's session refuses: the picker says so in red and goes back to what the
+    // chat runs on; the conversation says so too, in plain words.
+    const shown = await chip.innerText();
+    await page.evaluate(() => setPick({ model: 'qwen4', effort: 'loud' }));
+    await page.locator('#model-chip.failed').waitFor({ timeout: 10000 });
+    await log.locator('.app-note.error', { hasText: 'The model was not changed' }).waitFor();
+    check(await chip.innerText() === shown, `the picker shows what the chat runs on (${await chip.innerText()})`);
+    check((await chip.getAttribute('aria-label')).startsWith('Model not changed'), 'the picker says the choice was not taken');
+    await shot(page, 'model-change-refused');
+    await chip.click();
+    await msheet.waitFor();
+    await msheet.getByRole('menuitemradio', { name: /^Auto/ }).first().click();
+    await msheet.getByRole('button', { name: 'Done' }).click();
+    await page.waitForFunction(() => !document.querySelector('#model-chip.failed') && !chat.outbox.length, null, { timeout: 10000 });
+    check(true, 'a choice that is taken clears the red');
+
     // Add a project: a folder in the home folder, set up, planned, and in the menu's tree.
     await openMenu();
     await menu.locator('.app-navtop', { hasText: 'Add a project' }).click();

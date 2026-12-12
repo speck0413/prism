@@ -1090,12 +1090,27 @@ function pick(path) {
   try { return JSON.parse(localStorage.getItem(pickKey(path)) || 'null') || { model: 'auto', effort: null }; } catch (e) { return { model: 'auto', effort: null }; }
 }
 function setPick(p) {
+  const prev = pick();
   localStorage.setItem(pickKey(), JSON.stringify(p));
+  chat.modelError = null;
   chip();
-  if (chat.id && rpc.up) {
-    // The next message waits for this, so it runs on the model just chosen.
-    chat.modelSet = rpc.call('session.model', { path: chat.path, id: chat.id, model: p.model, effort: p.effort }).catch(() => {});
+  // A chat with a session (or messages on their way to one) gets the choice in order with its
+  // messages: picked before a message, it applies to it; picked after, from the next one. Sent
+  // when the link is back if it is down.
+  if (chat.id || chat.outbox.length) {
+    chat.outbox.push({ cid: newCid(), model: p.model || 'auto', effort: p.effort, prev });
+    flush();
   }
+}
+// The chat's session did not take a model choice: the picker goes back to what the chat runs
+// on and says so in red, and so does the conversation.
+function modelFailed(m, e) {
+  const later = chat.outbox.some((x) => x.model !== undefined);
+  if (!later && m.prev) localStorage.setItem(pickKey(), JSON.stringify(m.prev));
+  const why = e.type === 'bad_params' ? 'that choice is not one this chat can use' : 'Prism could not pass it on';
+  chat.modelError = why;
+  chip();
+  note(`The model was not changed: ${why}. The chat stays on ${chipText()}. Pick it again to try once more.`, true, e.message);
 }
 async function loadChoices() {
   if (!chat.path || !rpc.up) return;
@@ -1157,7 +1172,9 @@ function chip() {
   const lbl = $('.lbl', el);
   const [model, ...rest] = chipText().split(' · ');
   lbl.replaceChildren(model, rest.length ? h('span', { class: 'app-effort' }, ` ${rest.join(' · ')}`) : null);
-  el.setAttribute('aria-label', `Model and effort: ${chipText()}`);
+  // Red while the last choice was not taken.
+  el.classList.toggle('failed', !!chat.modelError);
+  el.setAttribute('aria-label', chat.modelError ? `Model not changed (${chat.modelError}). Model and effort: ${chipText()}` : `Model and effort: ${chipText()}`);
 }
 
 // A bottom sheet on a phone, a small dialog on a wide screen; closed by a tap outside it.
@@ -1417,7 +1434,7 @@ function resetChat(path, want) {
   if (left) {
     away.set(left, {
       gen: chat.gen, path: chat.path, id: chat.id, want: chat.want, topics: chat.topics,
-      modelSet: chat.modelSet || null, modeWant: chat.modeWant,
+      modeWant: chat.modeWant,
     });
   }
   for (const a of chat.attach) dropPreview(a);
@@ -1425,7 +1442,7 @@ function resetChat(path, want) {
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], modelSet: null, reopened: false,
+    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
@@ -1477,7 +1494,7 @@ function attach(gen) {
     if (gen !== chat.gen || p.id !== id) return;
     // The model the holder keeps: the picker shows what will answer (unless this page just chose).
     if (method === 'session.model') {
-      if (!chat.modelSet && (pick().model || 'auto') !== (p.model || 'auto')) {
+      if (!chat.outbox.some((m) => m.model !== undefined) && (pick().model || 'auto') !== (p.model || 'auto')) {
         localStorage.setItem(pickKey(), JSON.stringify({ model: p.model || 'auto', effort: pick().effort }));
         chip();
       }
@@ -1708,7 +1725,7 @@ function send(text, quiet) {
   // Typed in a chat with no session yet: it belongs to this (new) chat, never to a session
   // that is found running later (on a reconnect).
   if (!chat.id && chat.want === 'auto') chat.want = 'new';
-  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device });
+  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device, pick: pick() });
   watchSend(chat.outbox, cid, quiet);
   flush();
 }
@@ -1739,7 +1756,9 @@ async function startSession(box, gen) {
   const t = target(box, gen);
   if (!t) return false;
   if (gen === chat.gen) { chat.starting = true; status(); }
-  const p = pick(t.path);
+  // The model in effect for the first thing waiting (a choice made later applies after it).
+  const head = box[0];
+  const p = (head && (head.model !== undefined ? { model: head.model, effort: head.effort } : head.pick)) || pick(t.path);
   let id;
   try {
     const params = { path: t.path, routed: true, chat: t.want && t.want !== 'auto' ? t.want : 'new' };
@@ -1765,7 +1784,7 @@ async function startSession(box, gen) {
 }
 
 // Queues of chats left before their messages were delivered (outbox -> what it goes to: path,
-// id, want, topics, modelSet, modeWant, gen), and the queues a flush is sending now.
+// id, want, topics, modeWant, gen), and the queues a flush is sending now.
 const away = new Map();
 const sending = new WeakSet();
 // What the queue `box` of chat generation `gen` goes to: the chat on screen, or the one it was
@@ -1793,7 +1812,6 @@ async function deliver(box, gen, open) {
       t = target(box, gen);
       if (!t) return;
       const m = box[0];
-      if (t.modelSet) { const w = t.modelSet; t.modelSet = null; await w; }
       t = target(box, gen);
       if (!t) return;
       if (t.modeWant) {
@@ -1805,8 +1823,11 @@ async function deliver(box, gen, open) {
         if (t.modeWant === mode) t.modeWant = null;
       }
       const id = t.id;
+      // A model choice goes in its place among the messages.
+      const choice = m.model !== undefined;
       try {
-        await rpc.call('session.send', { path: t.path, id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
+        if (choice) await rpc.call('session.model', { path: t.path, id, model: m.model, effort: m.effort });
+        else await rpc.call('session.send', { path: t.path, id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         const i = box.findIndex((x) => x.cid === m.cid);
         if (i >= 0) box.splice(i, 1);
       } catch (e) {
@@ -1822,6 +1843,15 @@ async function deliver(box, gen, open) {
             t.id = null;
             if (here()) { chat.attached = false; chat.seq = 0; chat.busy = false; }
           }
+          continue;
+        }
+        // A choice the session refused: it is dropped and the person is told; the messages after
+        // it go on (on the model the picker now shows).
+        if (choice && !e.link) {
+          const i = box.findIndex((x) => x.cid === m.cid);
+          if (i >= 0) box.splice(i, 1);
+          if (here()) modelFailed(m, e);
+          else toast('A model change in a chat you left was not made. Open that chat and pick the model again.');
           continue;
         }
         throw e;

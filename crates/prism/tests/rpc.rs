@@ -2441,6 +2441,81 @@ fn model_of(a: &[String]) -> String {
 }
 
 #[test]
+fn model_choices_and_messages_apply_in_the_order_they_were_sent() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "one"}));
+    t.wait_text(&t.proj(), &id, "echo one");
+    t.wait_status(&t.proj(), &id, "idle");
+    // While a turn runs, one after the other (each taken before the next is sent, as the web
+    // app sends them): pi for "two", then back to Auto for "three".
+    std::fs::write(t.p("t/tools.slow"), "").unwrap();
+    std::fs::write(t.p("t/pause.slow"), "2").unwrap();
+    r.call("session.send", json!({"path": p, "id": id, "text": "slow"}));
+    t.wait_status(&t.proj(), &id, "working");
+    r.call("session.model", json!({"path": p, "id": id, "model": "qwen4"}));
+    r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
+    r.call("session.model", json!({"path": p, "id": id, "model": "auto"}));
+    r.call("session.send", json!({"path": p, "id": id, "text": "three"}));
+    // Back on Claude (a new conversation there, pointed at the topic's messages).
+    let answered = |what: &'static str| {
+        poll(what, || {
+            t.texts(&t.proj(), &id)
+                .iter()
+                .any(|x| x.starts_with("echo ") && x.ends_with(what))
+                .then_some(())
+        })
+    };
+    answered("three");
+    assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b", "two ran on pi");
+    let texts = t.texts(&t.proj(), &id);
+    assert!(!texts.iter().any(|x| x == "echo two"), "{texts:?}");
+    // A choice sent after a message applies from the next one.
+    t.wait_status(&t.proj(), &id, "idle");
+    r.call("session.send", json!({"path": p, "id": id, "text": "slow"}));
+    t.wait_status(&t.proj(), &id, "working");
+    r.call("session.send", json!({"path": p, "id": id, "text": "four"}));
+    r.call("session.model", json!({"path": p, "id": id, "model": "qwen4"}));
+    poll("four answered", || {
+        t.texts(&t.proj(), &id)
+            .iter()
+            .any(|x| x.contains("four"))
+            .then_some(())
+    });
+    t.wait_status(&t.proj(), &id, "idle");
+    assert!(tfile(&t, "pi-argv.2").is_empty(), "four ran on pi");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn a_model_choice_for_a_holder_that_died_is_refused() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.wait_status(&t.proj(), &id, "idle");
+    crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
+    let (kind, msg) = r.fail(
+        "session.model",
+        json!({"path": p, "id": id, "model": "opus"}),
+    );
+    assert_eq!(kind, "session_ended", "{msg}");
+    r.close();
+}
+
+#[test]
 fn a_chat_holder_runs_a_picked_pi_model_on_pi() {
     let t = pi_project(false);
     let mut r = Rpc::open(&t);

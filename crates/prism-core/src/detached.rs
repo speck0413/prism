@@ -278,6 +278,15 @@ impl Paths {
         )
     }
 
+    /// The chat's model and effort from the next message on, queued in the inbox with the
+    /// messages, so it applies in the order it was sent: after the messages sent before it,
+    /// before the ones sent after it. (Its text is empty, so a holder that does not know the line
+    /// passes it by.)
+    pub fn set_model(&self, model: &str, effort: Option<&str>) -> Result<()> {
+        let line = serde_json::json!({ "text": "", "set_model": { "model": model, "effort": effort } });
+        append_line(&self.inbox(), &line.to_string())
+    }
+
     /// Register as a viewer of this session until the guard drops. The file is touched by
     /// [`ViewerGuard::beat`]; the holder counts files touched within [`VIEWER_FRESH`].
     pub fn watch(&self) -> ViewerGuard {
@@ -463,6 +472,14 @@ pub fn inbox_text(line: &str) -> String {
 /// The routing options of an inbox line (none for a bare or plain one).
 pub fn inbox_opts(line: &str) -> crate::modes::SendOpts {
     serde_json::from_str(line).unwrap_or_default()
+}
+
+/// The model command (`model {"model": .., "effort": ..}`) of an inbox line written by
+/// [`Paths::set_model`].
+pub fn inbox_model(line: &str) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let m = v.get("set_model")?;
+    Some(format!("model {m}"))
 }
 
 /// The sender's id of an inbox line, when it has one.

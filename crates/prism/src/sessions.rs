@@ -674,8 +674,9 @@ fn hold(
                 std::thread::sleep(TICK);
                 continue;
             }
-            // Commands first: a model or effort chosen just before a message (`session.model`,
-            // then `session.send`) applies to that message even when both arrive in one tick.
+            // Commands first. A model or effort chosen (`session.model`) comes in the inbox, so
+            // it applies between the messages sent before and after it; a `model` command here
+            // is from an older server and applies before the messages of this tick.
             for line in ctl.read(&cx.paths.control()) {
                 driver.control(line.trim());
             }
@@ -794,6 +795,8 @@ enum Work {
     Choose(String, String),
     /// The person picked the chat's mode (`ask`, `code`, `plan`).
     Mode(String),
+    /// The person picked the chat's model and effort (`model {..}`), in order with the messages.
+    Model(String),
     /// "Undo this turn": the Code turn of checkpoint `id`.
     Undo(String),
     /// The live session's harness said it cannot serve the turn (out of tokens, unreachable).
@@ -899,6 +902,11 @@ impl Routed {
 
 impl Driver for Routed {
     fn line(&mut self, line: &str) {
+        // A model choice, applied by the worker in order with the messages around it.
+        if let Some(cmd) = detached::inbox_model(line) {
+            let _ = self.work.send(Work::Model(cmd));
+            return;
+        }
         let text = detached::inbox_text(line);
         let opts = detached::inbox_opts(line);
         if (text.trim().is_empty() && opts.files.is_empty()) || self.live.lock().unwrap().stopping {
@@ -954,26 +962,28 @@ impl Driver for Routed {
                     None => self.cx.session_ended(),
                 }
             }
-            _ => {
-                // `model {"model": .., "effort": ..}`: the chat's model and effort from the next
-                // message on (`session.model`).
-                if let Some(v) = cmd
-                    .strip_prefix("model ")
-                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-                {
-                    let model = v["model"].as_str().unwrap_or("");
-                    l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
-                    l.auto_model = None;
-                    l.effort_override = v["effort"].as_str().map(String::from);
-                    let pin = l.model_override.clone().unwrap_or_default();
-                    touch(&self.cx.state, |s| {
-                        s.model = model.to_string();
-                        s.pin = Some(pin);
-                    });
-                    persist(&self.cx.paths, &self.cx.state);
-                }
-            }
+            _ => set_model(&mut l, &self.cx, cmd),
         }
+    }
+}
+
+/// `model {"model": .., "effort": ..}`: the chat's model and effort from the next message on
+/// (`session.model`).
+fn set_model(l: &mut Live, cx: &Ctx, cmd: &str) {
+    if let Some(v) = cmd
+        .strip_prefix("model ")
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+    {
+        let model = v["model"].as_str().unwrap_or("");
+        l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
+        l.auto_model = None;
+        l.effort_override = v["effort"].as_str().map(String::from);
+        let pin = l.model_override.clone().unwrap_or_default();
+        touch(&cx.state, |s| {
+            s.model = model.to_string();
+            s.pin = Some(pin);
+        });
+        persist(&cx.paths, &cx.state);
     }
 }
 
@@ -1111,6 +1121,7 @@ impl Worker {
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
             Work::Mode(word) => self.set_mode(&word, true),
+            Work::Model(cmd) => set_model(&mut self.live.lock().unwrap(), &self.cx, &cmd),
             Work::Undo(id) => self.undo(Some(&id)),
             Work::Unavailable(u) => self.unavailable(u),
             Work::NoteReady(id, action, r) => self.note_ready(id, action, r),
@@ -3933,8 +3944,9 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
 
 /// Where a holder that takes over from an old one reads the inbox on: after the last message the
 /// old holder took (every message it takes shows as a `user` event with the sender's `cid`). The
-/// messages after it, sent with a `cid` it never showed, were not taken and are read again. A
-/// message without a `cid` cannot be told apart and counts as taken, as before.
+/// messages after it, sent with a `cid` it never showed, were not taken and are read again (so are
+/// model choices among them, which an old holder does not know). A message without a `cid` cannot
+/// be told apart and counts as taken, as before.
 #[cfg(target_os = "linux")]
 fn unread_from(paths: &Paths) -> u64 {
     let end = Tail::from_end(&paths.inbox()).offset();
@@ -3958,6 +3970,11 @@ fn unread_from(paths: &Paths) -> u64 {
         start += l.len() as u64;
     }
     for (start, l) in lines.into_iter().rev() {
+        // A model choice: an old holder does not know the line, so the new one applies it.
+        if detached::inbox_model(l.trim_end()).is_some() {
+            at = start;
+            continue;
+        }
         match detached::inbox_cid(l.trim_end()) {
             Some(c) if !taken.contains(&c) => at = start,
             _ => break,
