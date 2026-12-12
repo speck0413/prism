@@ -1468,9 +1468,17 @@ pub fn new_plan(
     // Two plans made in the same second (a quick import, then the feature) keep their own files.
     let base = p.id.clone();
     let mut n = 1;
-    while Plan::path(ws, &p.id).exists() {
-        n += 1;
-        p.id = format!("{base}-{n}");
+    let plans = plans_dir(ws);
+    std::fs::create_dir_all(&plans)?;
+    loop {
+        match std::fs::create_dir(plans.join(&p.id)) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                p.id = format!("{base}-{n}");
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     p.app = app;
     if mode == Mode::Import {
@@ -2199,6 +2207,17 @@ mod tests {
         crate::init::init(t.path()).unwrap();
         let ws = Workspace::at(t.path());
         (t, ws)
+    }
+
+    #[test]
+    fn an_import_respects_a_directory_reserved_before_the_first_save() {
+        let (_t, ws) = import_ws();
+        let now = crate::topics::now();
+        for at in now..=now + 2 {
+            std::fs::create_dir_all(plans_dir(&ws).join(format!("plan-{at}"))).unwrap();
+        }
+        let p = new_plan(&ws, "", Mode::Import, None, false, &Default::default()).unwrap();
+        assert!(p.id.ends_with("-2"));
     }
 
     #[test]

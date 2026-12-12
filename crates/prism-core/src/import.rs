@@ -59,6 +59,10 @@ pub fn skipped_by<'a>(path: &str, skip: &'a [String]) -> Option<&'a str> {
 /// The project's files: git's list of tracked and untracked (not ignored) files, or a walk of
 /// the folder when it is not a git repository. `.prism/` and `.git/` are never listed.
 pub fn project_files(root: &Path) -> Vec<String> {
+    listing(root, WALK_MAX).0
+}
+
+fn listing(root: &Path, limit: usize) -> (Vec<String>, bool) {
     let out = Command::new("git")
         .args([
             "ls-files",
@@ -71,51 +75,46 @@ pub fn project_files(root: &Path) -> Vec<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
+    let mut truncated = false;
     let mut v: Vec<String> = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .split('\0')
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
-        _ => walk(root),
+        _ => {
+            let mut files = walk(root, limit + 1);
+            truncated = files.len() > limit;
+            files.truncate(limit);
+            files
+        }
     };
     v.retain(|p| !p.starts_with(".prism/") && !p.starts_with(".git/"));
     v.sort();
     v.dedup();
-    v
+    (v, truncated)
 }
 
 /// The most files a walk of a folder without git lists.
 const WALK_MAX: usize = 50_000;
 
-fn walk(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut todo = vec![root.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name == ".git" || name == ".prism" {
-                continue;
-            }
-            match e.file_type() {
-                Ok(t) if t.is_dir() => todo.push(p),
-                Ok(t) if t.is_file() => {
-                    if let Ok(rel) = p.strip_prefix(root) {
-                        out.push(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
-                _ => {}
-            }
-            if out.len() >= WALK_MAX {
-                return out;
-            }
-        }
-    }
-    out
+fn walk(root: &Path, limit: usize) -> Vec<String> {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .ignore(false)
+        .require_git(false)
+        .filter_entry(|e| {
+            e.depth() == 0 || !matches!(e.file_name().to_str(), Some(".git" | ".prism"))
+        })
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let path = e.path().strip_prefix(root).ok()?;
+            Some(path.to_string_lossy().replace('\\', "/"))
+        })
+        .take(limit)
+        .collect()
 }
 
 /// "120 under node_modules/, 30 *.png": the counts by rule, biggest first.
@@ -139,6 +138,10 @@ fn skip_words(counts: &BTreeMap<String, usize>) -> String {
 
 /// Gather the facts of an import of `ws` for the plan `plan` (see the module's words).
 pub fn gather(ws: &Workspace, plan: &str, opts: &Options) -> Result<Gathered> {
+    gather_with_limit(ws, plan, opts, WALK_MAX)
+}
+
+fn gather_with_limit(ws: &Workspace, plan: &str, opts: &Options, limit: usize) -> Result<Gathered> {
     let cfg = crate::config::Config::load(ws)
         .map(|c| c.plan)
         .unwrap_or_default();
@@ -153,7 +156,8 @@ pub fn gather(ws: &Workspace, plan: &str, opts: &Options) -> Result<Gathered> {
     let mut kept = Vec::new();
     let mut left = Vec::new();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for f in project_files(&ws.root) {
+    let (paths, truncated) = listing(&ws.root, limit);
+    for f in paths {
         match skipped_by(&f, &cfg.import_skip) {
             Some(r) => {
                 *counts.entry(r.to_string()).or_default() += 1;
@@ -161,6 +165,20 @@ pub fn gather(ws: &Workspace, plan: &str, opts: &Options) -> Result<Gathered> {
             }
             None => kept.push(f),
         }
+    }
+    let mut skipped = skip_words(&counts);
+    if truncated {
+        let warning = crate::templates::message(
+            Some(ws),
+            "import_truncated",
+            &[("limit", &limit.to_string())],
+        );
+        left.push(warning.clone());
+        skipped = if counts.is_empty() {
+            warning
+        } else {
+            format!("{skipped}. {warning}")
+        };
     }
     let files = d.join("files.txt");
     std::fs::write(&files, kept.join("\n") + "\n")?;
@@ -174,11 +192,22 @@ pub fn gather(ws: &Workspace, plan: &str, opts: &Options) -> Result<Gathered> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("doc-{i}.md"));
+            let mut input =
+                std::fs::File::open(src).with_context(|| format!("reading {}", src.display()))?;
             let mut to = dd.join(&name);
-            if to.exists() {
-                to = dd.join(format!("{i}-{name}"));
-            }
-            std::fs::copy(src, &to).with_context(|| format!("reading {}", src.display()))?;
+            let mut n = 2;
+            let mut output = loop {
+                match std::fs::File::create_new(&to) {
+                    Ok(file) => break file,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        to = dd.join(format!("{n}-{name}"));
+                        n += 1;
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("creating {}", to.display())),
+                }
+            };
+            std::io::copy(&mut input, &mut output)
+                .with_context(|| format!("copying {}", src.display()))?;
             docs.push(rel(&to));
         }
     }
@@ -192,7 +221,7 @@ pub fn gather(ws: &Workspace, plan: &str, opts: &Options) -> Result<Gathered> {
     Ok(Gathered {
         files: rel(&files),
         listed: kept.len(),
-        skipped: skip_words(&counts),
+        skipped,
         docs: docs.join(", "),
         issues,
         no_issues,
@@ -314,5 +343,58 @@ mod tests {
         assert!(g.docs.ends_with("docs/ROADMAP-extra.md"), "{g:?}");
         assert!(root.join(&g.docs).is_file());
         assert!(g.issues.is_empty() && g.no_issues.is_empty());
+    }
+
+    #[test]
+    fn the_fallback_respects_nested_ignore_rules() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.key\n").unwrap();
+        std::fs::write(root.join("src/.gitignore"), "!keep.key\n").unwrap();
+        for file in ["private.key", "src/hidden.key", "src/keep.key"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let files = project_files(root);
+        assert!(files.iter().any(|f| f == "src/keep.key"));
+        assert!(!files
+            .iter()
+            .any(|f| f == "private.key" || f == "src/hidden.key"));
+    }
+
+    #[test]
+    fn the_import_reports_a_shortened_list() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(t.path());
+        for name in ["a", "b", "c"] {
+            std::fs::write(ws.root.join(name), "").unwrap();
+        }
+        let g = gather_with_limit(&ws, "one", &Options::default(), 2).unwrap();
+        assert_eq!(g.listed, 2);
+        assert!(
+            g.skipped.contains("2") && g.skipped.contains("incomplete"),
+            "{g:?}"
+        );
+    }
+
+    #[test]
+    fn numbered_attachments_cannot_replace_one_another() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(t.path());
+        let mut opts = Options::default();
+        for (i, name) in ["a.md", "2-a.md", "a.md"].iter().enumerate() {
+            let dir = ws.root.join(i.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let doc = dir.join(name);
+            std::fs::write(&doc, i.to_string()).unwrap();
+            opts.docs.push(doc);
+        }
+        let g = gather(&ws, "one", &opts).unwrap();
+        let texts: Vec<_> = g
+            .docs
+            .split(", ")
+            .map(|p| std::fs::read_to_string(ws.root.join(p)).unwrap())
+            .collect();
+        assert_eq!(texts, ["0", "1", "2"]);
     }
 }

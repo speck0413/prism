@@ -283,6 +283,7 @@ import_no_draft: There is no draft to accept yet. Wait for the agent's draft.
 import_send_first: Send your changes first; the agent puts them in the draft, then you accept it.
 import_accepted: Accepted the draft.
 import_idea: Import this project.
+import_truncated: The file list is incomplete. Prism stopped after {{limit}} files.
 import_quick_idea: A quick import before a feature or a fix: draft the plan of what is built and what is to do.
 import_quick_failed: The quick import drafted no cards. Use Import app first, then try again.
 import_built_evidence: Built before the import.
