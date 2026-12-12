@@ -3254,7 +3254,14 @@ impl Worker {
             let msg = |key: &str, vars: &[(&str, &str)]| {
                 prism_core::templates::message(Some(&self.ws), key, vars)
             };
-            self.note(msg("model_switch_fresh", &[("from", &from), ("to", &to)]));
+            // A holder restarted on the same model (named by its entry, then by its id) starts a
+            // new conversation too, but it is not a model change.
+            let key = if same_model(&setup.config, &from, &to) {
+                "session_fresh"
+            } else {
+                "model_switch_fresh"
+            };
+            self.note(msg(key, &[("from", &from), ("to", &to)]));
             // What was said so far reaches the new session as the topic's file, never its text.
             let file = self
                 .chat
@@ -3679,6 +3686,15 @@ pub fn detach_in(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<PathBuf>
     Ok(log)
 }
 
+/// Whether two model settings (a `[models.<name>]` entry name or a model id) name one model.
+fn same_model(config: &prism_core::config::Config, a: &str, b: &str) -> bool {
+    let id = |m: &str| match config.model_entry(m) {
+        Some(e) if !e.model.is_empty() => e.model.clone(),
+        _ => m.to_string(),
+    };
+    id(a) == id(b)
+}
+
 /// The file next to a run log that holds the run's exit code once it has finished.
 pub fn exit_file(log: &Path) -> PathBuf {
     log.with_extension("exit")
@@ -3931,6 +3947,14 @@ mod tests {
             "[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_model_under_its_entry_name_and_its_id_is_one_model() {
+        let c = cfg_with_qwen();
+        assert!(same_model(&c, "qwen4", "qwen4-35b-a3b"));
+        assert!(same_model(&c, "qwen4", "qwen4"));
+        assert!(!same_model(&c, "qwen4", "opus"));
     }
 
     fn has(args: &[OsString], flag: &str, value: &str) -> bool {
