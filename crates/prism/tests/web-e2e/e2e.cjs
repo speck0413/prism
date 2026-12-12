@@ -592,7 +592,18 @@ let page;
     await page.locator('.ui-toast').waitFor({ state: 'detached', timeout: 4000 });
     check(true, 'the notice goes by itself');
 
-    // Attach a photo with the file input and one by paste; a third is removed again.
+    // Attach a photo with the file input and one by paste; a third is removed again. Every
+    // preview made is let go again (once its chip is removed, or its sent picture is drawn).
+    await page.evaluate(() => {
+      window.__previews = new Set();
+      const make = URL.createObjectURL.bind(URL), drop = URL.revokeObjectURL.bind(URL);
+      URL.createObjectURL = (b) => { const u = make(b); window.__previews.add(u); return u; };
+      URL.revokeObjectURL = (u) => { window.__previews.delete(u); drop(u); };
+    });
+    await page.locator('#file-input').setInputFiles({ name: 'gone.png', mimeType: 'image/png', buffer: PNG });
+    await page.locator('#attached .app-chip[title="gone.png"] img').waitFor();
+    await page.getByRole('button', { name: 'Remove gone.png' }).click();
+    check(await page.evaluate(() => window.__previews.size) === 0, 'a removed picture lets go of its preview');
     await page.locator('#file-input').setInputFiles({ name: 'shot.png', mimeType: 'image/png', buffer: PNG });
     await page.locator('#attached .app-chip[title="shot.png"]').waitFor();
     await page.locator('#file-input').setInputFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('some words') });
@@ -618,6 +629,9 @@ let page;
     check(/uploads\/\d{4}-\d\d-\d\d\/shot\.png/.test(echoed) && /uploads\/\d{4}-\d\d-\d\d\/image\.png/.test(echoed), `the message names both files by path (${echoed.slice(0, 160)})`);
     check(await page.locator('#attached .app-chip').count() === 0, 'the chips go with that message');
     check(await log.locator('.app-msg.user .app-chip').count() === 2, 'the transcript shows the attachments');
+    await page.waitForFunction(() => window.__previews.size === 0, null, { timeout: 5000 }).catch(() => {});
+    check(await page.evaluate(() => window.__previews.size) === 0, 'the sent pictures let go of their previews');
+    check(await page.evaluate(() => [...document.querySelectorAll('#transcript .app-msg.user img.app-thumb')].every((i) => i.complete && i.naturalWidth > 0)), 'and still show');
     await shot(page, 'attach-sent');
     const up = fs.readdirSync(path.join(demoDir, '.prism/uploads'))[0];
     check(fs.existsSync(path.join(demoDir, '.prism/uploads', up, 'shot.png')) && fs.existsSync(path.join(demoDir, '.prism/uploads', up, 'image.png')), 'both files are saved under .prism/uploads');

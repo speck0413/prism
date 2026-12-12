@@ -1420,6 +1420,7 @@ function resetChat(path, want) {
       modelSet: chat.modelSet || null, modeWant: chat.modeWant,
     });
   }
+  for (const a of chat.attach) dropPreview(a);
   chat.gen++;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
@@ -1594,11 +1595,15 @@ function submit() {
 // ---- attachments: photos and files picked or pasted are uploaded to the project at once, shown
 // as chips under the message box, and named by their project path in the message.
 const MAX_UPLOAD = 20 * 1024 * 1024;
+// A picture's preview holds the photo in memory until it is let go: when its chip leaves the
+// message box unsent, and once the sent message's picture is drawn (it stays on screen).
+function dropPreview(a) { if (a.url) { URL.revokeObjectURL(a.url); a.url = null; } }
 function attachChip(a, remove) {
   const image = a.file && a.file.type.startsWith('image/');
   if (image && !a.url) a.url = URL.createObjectURL(a.file);
+  const sent = remove ? null : () => dropPreview(a);
   return h('span', { class: 'app-chip' + (image ? ' pic' : '') + (a.state === 'error' ? ' failed' : '') + (a.state === 'uploading' ? ' up' : ''), title: a.name },
-    image ? h('img', { class: 'app-thumb', src: a.url, alt: '' }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')),
+    image ? h('img', { class: 'app-thumb', src: a.url, alt: '', onload: sent, onerror: sent }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')),
     h('span', { class: 'app-chipname' }, a.name),
     a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
@@ -1653,7 +1658,7 @@ function attachDraw() {
     ...(pickedEl ? [h('span', { class: 'app-chip', id: 'picked-chip', title: pickedEl },
       h('span', { class: 'app-chipname' }, `Pointing at ${pickedEl}`),
       h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': 'Stop pointing', onclick: () => { pickedEl = ''; attachDraw(); } }, '×'))] : []),
-    ...chat.attach.map((a) => attachChip(a, () => { chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
+    ...chat.attach.map((a) => attachChip(a, () => { dropPreview(a); chat.attach = chat.attach.filter((x) => x !== a); attachDraw(); })));
   const box = $('#message');
   updateSend();
 }
@@ -1690,7 +1695,7 @@ function send(text, quiet) {
   refsDraw();
   // Attached files go with this message only: their project paths, never their bytes.
   const sent = command || quiet ? [] : chat.attach.filter((a) => a.state === 'done');
-  if (!command && !quiet) { chat.attach = []; attachDraw(); }
+  if (!command && !quiet) { for (const a of chat.attach) if (!sent.includes(a)) dropPreview(a); chat.attach = []; attachDraw(); }
   if (!quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid, 'data-text': text },

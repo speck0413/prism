@@ -888,9 +888,37 @@ fn websocket(
     Ok(())
 }
 
-/// Move frames to the rpc server and its lines back to the browser until either side ends.
+/// A browser that has said nothing for this long is asked to answer (a ping; browsers answer it
+/// themselves, also for a page in the background)...
+const PING_AFTER: Duration = Duration::from_secs(15);
+/// ...and its connection is closed when it still said nothing after this long: a phone that went
+/// away without a goodbye (a half-open connection) stops being a viewer of its chat.
+const SILENT_LIMIT: Duration = Duration::from_secs(45);
+
+/// Move frames to the rpc server and its lines back to the browser until either side ends, or
+/// the browser stops answering.
 fn pump(ws: &mut WebSocket<TcpStream>, input: &Sender<Vec<u8>>, output: &Receiver<String>) {
+    pump_with(ws, input, output, PING_AFTER, SILENT_LIMIT);
+}
+
+fn pump_with(
+    ws: &mut WebSocket<TcpStream>,
+    input: &Sender<Vec<u8>>,
+    output: &Receiver<String>,
+    ping_after: Duration,
+    limit: Duration,
+) {
+    let (mut heard, mut pinged) = (std::time::Instant::now(), false);
     loop {
+        if heard.elapsed() >= limit {
+            return;
+        }
+        if !pinged && heard.elapsed() >= ping_after {
+            if ws.send(Message::Ping(Default::default())).is_err() {
+                return;
+            }
+            pinged = true;
+        }
         loop {
             match output.try_recv() {
                 Ok(line) => {
@@ -902,7 +930,11 @@ fn pump(ws: &mut WebSocket<TcpStream>, input: &Sender<Vec<u8>>, output: &Receive
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        match ws.read() {
+        let read = ws.read();
+        if read.is_ok() {
+            (heard, pinged) = (std::time::Instant::now(), false);
+        }
+        match read {
             Ok(Message::Text(t)) => {
                 let mut line = t.as_bytes().to_vec();
                 line.push(b'\n');
@@ -1019,6 +1051,67 @@ fn projects(root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's end of a websocket to a client that `client` drives, and how long `pump`
+    /// ran on it (`None`: still running after `wait`).
+    fn pump_against(
+        client: impl FnOnce(TcpStream) + Send + 'static,
+        wait: Duration,
+    ) -> Option<Duration> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || client(TcpStream::connect(addr).unwrap()));
+        let (sock, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(sock).unwrap();
+        ws.get_ref().set_read_timeout(Some(POLL)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (in_tx, _in_rx) = mpsc::channel::<Vec<u8>>();
+            let (_out_tx, out_rx) = mpsc::channel::<String>();
+            let t = std::time::Instant::now();
+            pump_with(
+                &mut ws,
+                &in_tx,
+                &out_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(800),
+            );
+            let _ = done_tx.send(t.elapsed());
+        });
+        done_rx.recv_timeout(wait).ok()
+    }
+
+    #[test]
+    fn a_browser_that_stops_answering_is_let_go() {
+        // Connected, then silent: it never reads, so it never answers the ping (a phone gone away).
+        let ran = pump_against(
+            |s| {
+                let (_ws, _) = tungstenite::client("ws://localhost/ws", s).unwrap();
+                std::thread::sleep(Duration::from_secs(10));
+            },
+            Duration::from_secs(5),
+        );
+        assert!(ran.is_some(), "a silent connection was kept open");
+        // One that answers the pings stays.
+        let ran = pump_against(
+            |s| {
+                let (mut ws, _) = tungstenite::client("ws://localhost/ws", s).unwrap();
+                ws.get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                let end = std::time::Instant::now() + Duration::from_secs(4);
+                while std::time::Instant::now() < end {
+                    let _ = ws.read();
+                    let _ = ws.flush();
+                }
+            },
+            Duration::from_secs(2),
+        );
+        assert!(
+            ran.is_none(),
+            "a connection that answers was closed after {ran:?}"
+        );
+    }
 
     #[test]
     fn every_interface_needs_any() {

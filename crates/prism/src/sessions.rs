@@ -71,7 +71,12 @@ pub fn spawn_detached(
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    cmd.spawn().context("starting the detached process")?;
+    let mut child = cmd.spawn().context("starting the detached process")?;
+    // This process stays its parent (a new session does not change that): it waits for the
+    // holder's end on a thread of its own, so a long-running server leaves no zombies behind.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -3633,6 +3638,39 @@ mod tests {
             "{args}"
         );
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_process_that_ends_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'", pidfile.display());
+        spawn_detached(
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            dir.path(),
+            &dir.path().join("log"),
+            None,
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+            {
+                break p;
+            }
+            assert!(Instant::now() < end, "the detached process did not start");
+            std::thread::sleep(TICK);
+        };
+        // Ended and waited for: no zombie stays behind (`/proc/<pid>` goes away).
+        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < end {
+            std::thread::sleep(TICK);
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(stat.is_empty(), "the ended process was not reaped: {stat}");
+    }
+
     fn cfg_with_qwen() -> prism_core::config::Config {
         prism_core::config::Config::parse(
             "[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n",
