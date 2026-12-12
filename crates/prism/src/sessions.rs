@@ -559,6 +559,7 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
         _ => State::new(id, o.model.as_deref().unwrap_or("")),
     };
     initial.pid = std::process::id();
+    initial.message_choices = o.routed || o.chat.is_some();
     if let Some(exe) = detached::running_exe() {
         initial.build = detached::binary_stamp(&exe);
         initial.exe = exe.to_string_lossy().into_owned();
@@ -794,7 +795,7 @@ struct Live {
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
 /// chat's topics record each finished turn).
 enum Work {
-    Line(String, Option<String>, SendOpts),
+    Line(String, Option<String>, SendOpts, Option<String>),
     Seen(Event),
     /// The person answered the question `id` with `key`.
     Choose(String, String),
@@ -907,14 +908,16 @@ impl Routed {
 
 impl Driver for Routed {
     fn line(&mut self, line: &str) {
-        // A model choice, applied by the worker in order with the messages around it.
-        if let Some(cmd) = detached::inbox_model(line) {
-            let _ = self.work.send(Work::Model(cmd));
-            return;
-        }
+        let choice = detached::inbox_model(line);
         let text = detached::inbox_text(line);
         let opts = detached::inbox_opts(line);
-        if (text.trim().is_empty() && opts.files.is_empty()) || self.live.lock().unwrap().stopping {
+        if text.trim().is_empty() && opts.files.is_empty() {
+            if let Some(cmd) = choice {
+                let _ = self.work.send(Work::Model(cmd));
+            }
+            return;
+        }
+        if self.live.lock().unwrap().stopping {
             return;
         }
         self.cx.set_status(Status::Working);
@@ -925,7 +928,7 @@ impl Driver for Routed {
         });
         let _ = self
             .work
-            .send(Work::Line(text, detached::inbox_cid(line), opts));
+            .send(Work::Line(text, detached::inbox_cid(line), opts, choice));
     }
 
     fn control(&mut self, cmd: &str) {
@@ -980,8 +983,11 @@ fn set_model(l: &mut Live, cx: &Ctx, cmd: &str) {
         .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
     {
         let model = v["model"].as_str().unwrap_or("");
-        l.model_override = (!model.is_empty() && model != "auto").then(|| model.into());
-        l.auto_model = None;
+        let next = (!model.is_empty() && model != "auto").then(|| model.into());
+        if l.model_override != next {
+            l.auto_model = None;
+        }
+        l.model_override = next;
         l.effort_override = v["effort"].as_str().map(String::from);
         let pin = l.model_override.clone().unwrap_or_default();
         touch(&cx.state, |s| {
@@ -1122,7 +1128,7 @@ fn tool_line(name: &str, input: &serde_json::Value) -> String {
 impl Worker {
     fn run(&mut self, item: Work) {
         match item {
-            Work::Line(text, cid, opts) => self.handle(&text, cid, opts),
+            Work::Line(text, cid, opts, choice) => self.handle(&text, cid, opts, choice),
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
             Work::Mode(word) => self.set_mode(&word, true),
@@ -1458,7 +1464,7 @@ impl Worker {
             .is_some_and(|c| c.is_busy())
     }
 
-    fn handle(&mut self, text: &str, cid: Option<String>, opts: SendOpts) {
+    fn handle(&mut self, text: &str, cid: Option<String>, opts: SendOpts, choice: Option<String>) {
         self.cid = cid;
         // A new message while a question waits: the held message goes on as it is.
         if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
@@ -1478,6 +1484,9 @@ impl Worker {
         self.unavailable_keys.clear();
         {
             let mut l = self.live.lock().unwrap();
+            if let Some(cmd) = choice {
+                set_model(&mut l, &self.cx, &cmd);
+            }
             for m in &opts.mcp {
                 if !l.enabled.contains(m) {
                     l.enabled.push(m.clone());

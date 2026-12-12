@@ -1087,10 +1087,13 @@ async function choicesFor(path) {
 
 function pickKey(path) { return 'prism.chatmodel:' + ((path === undefined ? chat.path : path) || ''); }
 function pick(path) {
+  // Other viewers can change the saved default while this page has its own choice.
+  if (path === undefined && chat.pick) return chat.pick;
   try { return JSON.parse(localStorage.getItem(pickKey(path)) || 'null') || { model: 'auto', effort: null }; } catch (e) { return { model: 'auto', effort: null }; }
 }
 function setPick(p) {
   const prev = pick();
+  chat.pick = p;
   localStorage.setItem(pickKey(), JSON.stringify(p));
   chat.modelError = null;
   chip();
@@ -1106,7 +1109,10 @@ function setPick(p) {
 // on and says so in red, and so does the conversation.
 function modelFailed(m, e) {
   const later = chat.outbox.some((x) => x.model !== undefined);
-  if (!later && m.prev) localStorage.setItem(pickKey(), JSON.stringify(m.prev));
+  if (!later && m.prev) {
+    chat.pick = m.prev;
+    localStorage.setItem(pickKey(), JSON.stringify(m.prev));
+  }
   const why = e.type === 'bad_params' ? 'that choice is not one this chat can use' : 'Prism could not pass it on';
   chat.modelError = why;
   chip();
@@ -1442,7 +1448,7 @@ function resetChat(path, want) {
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], modelError: null, reopened: false,
+    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
@@ -1494,7 +1500,7 @@ function attach(gen) {
     if (gen !== chat.gen || p.id !== id) return;
     // The model the holder keeps: the picker shows what will answer (unless this page just chose).
     if (method === 'session.model') {
-      if (!chat.outbox.some((m) => m.model !== undefined) && (pick().model || 'auto') !== (p.model || 'auto')) {
+      if (!chat.pick && !chat.outbox.some((m) => m.model !== undefined) && (pick().model || 'auto') !== (p.model || 'auto')) {
         localStorage.setItem(pickKey(), JSON.stringify({ model: p.model || 'auto', effort: pick().effort }));
         chip();
       }
@@ -1603,7 +1609,8 @@ function submit() {
   if (frontEnd(text)) return;
   if (/^\/model(:auto|\s+auto)\s*$/.test(text)) {
     const p = pick();
-    localStorage.setItem(pickKey(), JSON.stringify({ model: 'auto', effort: p.effort }));
+    chat.pick = { model: 'auto', effort: p.effort };
+    localStorage.setItem(pickKey(), JSON.stringify(chat.pick));
     chip();
   }
   send(text, false);
@@ -1830,7 +1837,7 @@ async function deliver(box, gen, open) {
       const choice = m.model !== undefined;
       try {
         if (choice) await rpc.call('session.model', { path: t.path, id, model: m.model, effort: m.effort });
-        else await rpc.call('session.send', { path: t.path, id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
+        else await rpc.call('session.send', { path: t.path, id, model: m.pick.model || 'auto', effort: m.pick.effort, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         const i = box.findIndex((x) => x.cid === m.cid);
         if (i >= 0) box.splice(i, 1);
       } catch (e) {
@@ -1849,7 +1856,7 @@ async function deliver(box, gen, open) {
           continue;
         }
         // A choice the session refused: it is dropped and the person is told; the messages after
-        // it go on (on the model the picker now shows).
+        // it still carry their own choices.
         if (choice && !e.link) {
           const i = box.findIndex((x) => x.cid === m.cid);
           if (i >= 0) box.splice(i, 1);

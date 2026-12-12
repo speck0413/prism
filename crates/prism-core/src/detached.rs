@@ -77,6 +77,9 @@ pub struct State {
     /// backend's own id. `None`: a holder of a Prism from before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// This holder reads choices from the inbox, including choices on individual messages.
+    #[serde(default)]
+    pub message_choices: bool,
 }
 
 impl State {
@@ -96,6 +99,7 @@ impl State {
             build: String::new(),
             exe: String::new(),
             pin: None,
+            message_choices: false,
         }
     }
     /// No heartbeat for more than `[detached] stale_secs`.
@@ -234,8 +238,10 @@ impl Paths {
         text: &str,
         cid: Option<&str>,
         opts: &crate::modes::SendOpts,
+        choice: Option<(&str, Option<&str>)>,
     ) -> Result<()> {
-        if !opts.routed()
+        if choice.is_none()
+            && !opts.routed()
             && opts.mcp.is_empty()
             && opts.refs.is_empty()
             && opts.files.is_empty()
@@ -252,6 +258,9 @@ impl Paths {
         }
         let mut line = serde_json::to_value(opts)?;
         line["text"] = text.into();
+        if let Some((model, effort)) = choice {
+            line["set_model"] = serde_json::json!({ "model": model, "effort": effort });
+        }
         if let Some(cid) = cid {
             line["cid"] = cid.into();
         }

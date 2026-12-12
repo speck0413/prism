@@ -3352,3 +3352,58 @@ fn client_note_writes_one_short_line() {
     assert!(!log.contains("secret"), "{log}");
     assert_eq!(r.call("client.note", json!({"kind": "again"}))["ok"], false);
 }
+
+#[test]
+fn bound_pick_overrides_another_viewers_choice() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"].clone();
+    let config = std::fs::read_to_string(t.proj().join(".prism/prism.toml")).unwrap();
+    let entry = config
+        .rsplit("[models.")
+        .next()
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "auto"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "one", "model": entry, "effort": "minimal"}),
+    );
+    let id = id.as_str().unwrap();
+    t.wait_text(&t.proj(), id, "pi says hi");
+    let args = pi_argv(&t, 1);
+    assert!(args.windows(2).any(|w| w == ["--thinking", "minimal"]));
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
+fn bound_pick_is_refused_by_an_older_busy_holder() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = "s100";
+    let dir = t.live_dir(&t.proj(), id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = prism_core::detached::now();
+    let state = json!({"id": id, "pid": std::process::id(), "session_id": "", "status": "working",
+        "build": "previous", "model": "", "started": now, "updated": now, "heartbeat": now});
+    std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    for method in ["session.model", "session.send"] {
+        r.fail(
+            method,
+            json!({"path": p, "id": id, "model": "auto", "text": "one"}),
+        );
+    }
+    assert!(!dir.join("inbox.jsonl").exists());
+    r.close();
+}

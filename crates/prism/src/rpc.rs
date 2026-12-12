@@ -580,6 +580,7 @@ fn session_model(c: &Call) -> Res {
     }
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
+    require_choices(&paths)?;
     paths.set_model(model, effort).map_err(internal)?;
     Ok(json!({ "ok": true }))
 }
@@ -999,6 +1000,13 @@ fn session_detach(c: &Call) -> Res {
     Ok(json!({ "detached": n }))
 }
 
+fn require_choices(paths: &Paths) -> Result<(), RpcError> {
+    if !paths.read_state().is_some_and(|s| s.message_choices) {
+        return Err(err(ErrorKind::Version, "This session cannot take a model choice. Wait for the update to finish or start a new chat."));
+    }
+    Ok(())
+}
+
 fn session_send(c: &Call) -> Res {
     let opts: prism_core::modes::SendOpts =
         serde_json::from_value(c.params.clone()).map_err(|e| {
@@ -1042,8 +1050,15 @@ fn session_send(c: &Call) -> Res {
             ));
         }
     }
+    let choice = match (c.opt_str("model")?, effort_param(c)?) {
+        (None, None) => None,
+        (model, effort) => {
+            require_choices(&paths)?;
+            Some((model.unwrap_or("auto"), effort))
+        }
+    };
     paths
-        .send_routed(text, c.opt_str("cid")?, &opts)
+        .send_routed(text, c.opt_str("cid")?, &opts, choice)
         .map_err(internal)?;
     Ok(json!({ "ok": true }))
 }

@@ -1077,12 +1077,20 @@ let page;
       const real = rpc.call.bind(rpc);
       window.__call = rpc.call;
       rpc.call = (m, p, n, ms) => {
+        if (m === 'session.send' && p.text === 'slow ack') window.__sentPick = p;
         const r = real(m, p, n, ms);
         return m === 'session.send' && p.text === 'slow ack' ? r.then((v) => new Promise((ok) => setTimeout(() => ok(v), 3000))) : r;
       };
     });
+    await page.evaluate(() => setPick({ model: 'auto', effort: 'low' }));
+    await page.waitForFunction(() => !chat.outbox.length);
+    // Another tab writes its own choice before this tab sends.
+    await page.evaluate(() => localStorage.setItem(pickKey(), JSON.stringify({ model: 'auto', effort: 'high' })));
     await box.fill('slow ack');
     await box.press('Enter');
+
+    await page.waitForFunction(() => window.__sentPick);
+    check(await page.evaluate(() => __sentPick.model === 'auto' && __sentPick.effort === 'low'), 'the message carries its own model and effort');
     // New chat of this project (the menu's first New chat is the first project's).
     await page.evaluate(() => newChat());
     await page.getByText('Ask Claude about other').waitFor();
