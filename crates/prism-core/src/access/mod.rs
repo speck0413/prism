@@ -178,14 +178,10 @@ pub fn set(key: &str, value: &Value) -> Result<String> {
         }
         k => bail!("{k:?} is not a remote-access setting"),
     };
-    let path = crate::userprefs::user_file();
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let after = crate::edit::with_value(&before, "remote", key, &text);
+    let edit = crate::userprefs::UserEdit::begin()?;
+    let after = crate::edit::with_value(&edit.before, "remote", key, &text);
     RemoteSettings::from_toml(&after)?;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    std::fs::write(&path, after).with_context(|| format!("writing {}", path.display()))?;
+    edit.commit(&after)?;
     Ok(said)
 }
 

@@ -75,6 +75,7 @@ pub fn set_model_profile(ws: &Workspace, name: &str, folder: &str) -> Result<()>
     if folder.contains(['\n', '\r']) || folder.contains('#') {
         bail!("a folder name with a line break or # cannot be saved");
     }
+    let edit = crate::userprefs::UserEdit::begin()?;
     let has_entry = crate::config::Config::load(ws)?
         .models
         .entries
@@ -84,16 +85,9 @@ pub fn set_model_profile(ws: &Workspace, name: &str, folder: &str) -> Result<()>
     }
     let value = toml::Value::String(folder.to_string()).to_string();
     // A sign-in folder is the user's own, so it is saved in the user's settings file.
-    let path = crate::userprefs::user_file();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::write(
-        &path,
-        with_value(&text, &format!("models.{name}"), "profile", &value),
-    )
-    .with_context(|| format!("writing {}", path.display()))
+    let after = with_value(&edit.before, &format!("models.{name}"), "profile", &value);
+    after.parse::<toml::Value>()?;
+    edit.commit(&after)
 }
 
 /// Set the check runs are judged by (`[check] cmd`; the kind stays).
@@ -130,16 +124,23 @@ pub fn set_choice(ws: &Workspace, c: &Choice, word: &str) -> Result<()> {
     // A model size is yours across projects: it goes to your settings file, unless this
     // project's prism.toml sets it (then the project's value is the one to change).
     let project = ws.config_path();
-    let path = if c.table == "route"
+    if c.table == "route"
         && !has_value(
             &std::fs::read_to_string(&project).unwrap_or_default(),
             c.table,
             c.key,
-        ) {
-        crate::userprefs::user_file()
-    } else {
-        project
-    };
+        )
+    {
+        let edit = crate::userprefs::UserEdit::begin()?;
+        let after = with_value(&edit.before, c.table, c.key, &format!("\"{word}\""));
+        return edit.commit_checked(&after, |temp| {
+            let (text, _) = crate::userprefs::layered_at(Some(ws), temp, &project)?;
+            crate::config::Config::parse(&text)
+                .with_context(|| format!("{word:?} is not a choice for {}", c.key))?;
+            Ok(())
+        });
+    }
+    let path = project;
     let before = std::fs::read_to_string(&path).unwrap_or_default();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;

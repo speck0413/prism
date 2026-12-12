@@ -10,6 +10,8 @@ ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+tempfile = "3"
+toml_edit = "0.22"
 rquickjs = { version = "0.15", default-features = false }
 # Feature `web`, for front ends that host the phone web app: the pairing helpers (src/secure.rs)
 # and Web Push (src/push.rs), which posts to the browsers' push services over HTTPS (rustls with
@@ -39,5 +41,4 @@ features = [
 web = ["dep:rustls", "dep:ring", "dep:webpki-roots"]
 
 [dev-dependencies]
-tempfile = "3"
 syn = { version = "2", features = ["full"] }

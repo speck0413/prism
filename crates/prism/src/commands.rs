@@ -1844,6 +1844,10 @@ fn read_secret(prompt: &str) -> Result<String> {
     result.map(|()| out.trim().to_string())
 }
 
+fn clear_model_key(asked: bool, answer: &str) -> bool {
+    asked && answer.is_empty()
+}
+
 /// What `prism setup model` was given.
 pub struct ModelArgs {
     pub name: Option<String>,
@@ -1920,15 +1924,19 @@ pub fn setup_model(a: ModelArgs) -> Result<()> {
         )?,
     };
     // The key: a file, $PRISM_MODEL_KEY, or typed (only when asking is possible and wanted).
+    let mut asked = false;
     let key = match (&a.key_file, std::env::var("PRISM_MODEL_KEY")) {
         (Some(f), _) => std::fs::read_to_string(f)
             .with_context(|| format!("reading {f}"))?
             .trim()
             .to_string(),
         (None, Ok(k)) => k.trim().to_string(),
-        _ if tty && a.model.is_none() => read_secret(
-            "API key (Enter for none; it is saved in a private file and never shown again): ",
-        )?,
+        _ if tty && a.model.is_none() => {
+            asked = true;
+            read_secret(
+                "API key (Enter for none; it is saved in a private file and never shown again): ",
+            )?
+        }
         _ => String::new(),
     };
     let key_opt = (!key.is_empty()).then_some(key.as_str());
@@ -1975,8 +1983,8 @@ pub fn setup_model(a: ModelArgs) -> Result<()> {
             model,
             context_window: window,
             one_at_a_time: a.one_at_a_time || existing.as_ref().is_some_and(|e| e.one_at_a_time),
+            clear_key: clear_model_key(asked, &key),
             key,
-            clear_key: false,
         },
         existing.is_some(),
     )?;
@@ -2105,6 +2113,13 @@ pub fn setup_fallback(order: Option<&str>, clear: bool, show: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_for_none_clears_the_key_only_when_asked() {
+        assert!(clear_model_key(true, ""));
+        assert!(!clear_model_key(false, ""));
+        assert!(!clear_model_key(true, "new"));
+    }
 
     #[test]
     fn env_pairs_parse() {

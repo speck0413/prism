@@ -4,7 +4,7 @@
 //!
 //! Only the user file is written (a server address is the person's own and never travels with a
 //! project, see [`crate::userprefs::PROTECTED`]); comments and other tables stay as they were. An API
-//! key is set-only: it goes into `<prefs>/keys/<name>.key` (read by its owner only) and the entry
+//! key is set-only: it goes into `<prefs>/keys/` (read by its owner only) and the entry
 //! names that file in `api_key_file`. It is never shown back, put in `prism.toml`, or logged.
 //!
 //! Antigravity (`agy`) is not offered: it has no setting for another server and only talks to
@@ -330,14 +330,6 @@ pub struct Row {
     pub has_key: bool,
 }
 
-fn write_user(text: &str) -> Result<()> {
-    let path = crate::userprefs::user_file();
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
-}
-
 /// Where a server's key is kept.
 pub fn key_path(name: &str) -> PathBuf {
     crate::userprefs::prefs_dir()
@@ -345,26 +337,45 @@ pub fn key_path(name: &str) -> PathBuf {
         .join(format!("{name}.key"))
 }
 
-/// Write a secret file that only its owner may read.
-fn write_secret(path: &Path, text: &str) -> Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o
-        .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    #[cfg(unix)]
+/// Publish complete bytes at a fresh path. Until settings point there, the old
+/// entry still reads the old secret. Dropping the guard rolls back a failed save.
+fn stage_key(name: &str, key: &str, first: bool) -> Result<tempfile::TempPath> {
+    let path = key_path(name);
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".prism-")
+        .tempfile_in(dir)?;
+    writeln!(file, "{key}")?;
+    file.as_file().sync_all()?;
+    let dest = if first && !path.try_exists()? {
+        path
+    } else {
+        let suffix = file.path().file_name().unwrap().to_string_lossy();
+        dir.join(format!("{name}{suffix}.key"))
+    };
+    file.persist_noclobber(&dest)?;
+    Ok(tempfile::TempPath::try_from_path(dest)?)
+}
+
+/// Leave manually configured files and keys shared by another entry alone.
+fn retire_key(name: &str, old: &ModelEntry, after: &Config) {
+    let path = Path::new(&old.api_key_file);
+    let default = key_path(name);
+    let generated = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(&format!("{name}.prism-")) && n.ends_with(".key"));
+    if path.parent() == default.parent()
+        && (path == default || generated)
+        && !after
+            .models
+            .entries
+            .values()
+            .any(|e| e.api_key_file == old.api_key_file)
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("protecting {}", path.display()))?;
+        let _ = std::fs::remove_file(path);
     }
-    f.write_all(text.as_bytes())
-        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// The servers in the user settings file: entries with a `base_url`.
@@ -414,44 +425,6 @@ pub fn saved_key(name: &str, harness: &str, address: &str) -> Result<Option<Stri
     Ok(entry.api_key())
 }
 
-/// `text` without the line `key` of `[table]`.
-fn without_value(text: &str, table: &str, key: &str) -> String {
-    let header = format!("[{table}]");
-    let mut inside = false;
-    let mut out: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            inside = t.split('#').next().unwrap_or("").trim() == header;
-        } else if inside && t.split('=').next().map(str::trim) == Some(key) {
-            continue;
-        }
-        out.push(line);
-    }
-    out.join("\n") + "\n"
-}
-
-/// `text` without `[models.<name>]` and its sub-tables.
-fn without_table(text: &str, name: &str) -> String {
-    let head = format!("[models.{name}");
-    let mut inside = false;
-    let mut out: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            let h = t.split('#').next().unwrap_or("").trim();
-            inside = h == format!("{head}]") || h.starts_with(&format!("{head}."));
-        }
-        if !inside {
-            out.push(line);
-        }
-    }
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-    out.join("\n") + "\n"
-}
-
 /// Add a server (`replace` false: the name must be free) or change one (`replace` true: it must
 /// exist), in the user settings file only. Nothing else in the file changes.
 pub fn save(spec: &Spec, replace: bool) -> Result<String> {
@@ -466,8 +439,8 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
     if model.is_empty() || model.contains(['"', '\\', '\n', '\r', '#']) {
         bail!("give the model id the server knows");
     }
-    let before = read_user()?;
-    let existing = Config::parse(&before)
+    let edit = crate::userprefs::UserEdit::begin()?;
+    let existing = Config::parse(&edit.before)
         .context("your settings file can't be read as it is; fix it first")?
         .models
         .entries
@@ -481,53 +454,64 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
         }
         _ => {}
     }
-    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
-    let table = format!("models.{name}");
-    let mut text = crate::edit::with_value(&before, &table, "backend", &q(h.key));
-    text = crate::edit::with_value(&text, &table, "base_url", &q(&base));
-    text = crate::edit::with_value(&text, &table, "model", &q(model));
-    text = if spec.context_window > 0 {
-        crate::edit::with_value(
-            &text,
-            &table,
+    let mut doc = edit.before.parse::<toml_edit::DocumentMut>()?;
+    if !doc.contains_key("models") {
+        let mut models = toml_edit::Table::new();
+        models.set_implicit(true);
+        doc["models"] = toml_edit::Item::Table(models);
+    }
+    if existing.is_none() {
+        doc["models"][name] = if doc["models"].is_inline_table() {
+            toml_edit::value(toml_edit::InlineTable::new())
+        } else {
+            toml_edit::Item::Table(toml_edit::Table::new())
+        };
+    }
+    let entry = doc["models"][name]
+        .as_table_like_mut()
+        .context("invalid model entry")?;
+    entry.insert("backend", toml_edit::value(h.key));
+    entry.insert("base_url", toml_edit::value(base));
+    entry.insert("model", toml_edit::value(model));
+    if spec.context_window > 0 {
+        entry.insert(
             "context_window",
-            &spec.context_window.to_string(),
-        )
+            toml_edit::value(i64::try_from(spec.context_window)?),
+        );
     } else {
-        without_value(&text, &table, "context_window")
-    };
-    text = if spec.one_at_a_time {
-        crate::edit::with_value(&text, &table, "slots", "1")
+        entry.remove("context_window");
+    }
+    if spec.one_at_a_time {
+        entry.insert("slots", toml_edit::value(1));
     } else {
-        without_value(&text, &table, "slots")
-    };
-    let path = key_path(name);
+        entry.remove("slots");
+    }
     let new_key = spec.key.trim();
     if new_key.contains(['\n', '\r']) {
         bail!("an API key is one line");
     }
-    let mut wrote_key = false;
-    if !new_key.is_empty() {
-        write_secret(&path, &format!("{new_key}\n"))?;
-        wrote_key = true;
-        text = crate::edit::with_value(
-            &text,
-            &table,
-            "api_key_file",
-            &q(&path.display().to_string()),
-        );
-    } else if spec.clear_key {
-        text = without_value(&text, &table, "api_key_file");
-    }
-    if let Err(e) = Config::parse(&text) {
-        if wrote_key && existing.is_none() {
-            let _ = std::fs::remove_file(&path);
+    let staged = if !new_key.is_empty() {
+        let path = stage_key(name, new_key, existing.is_none())?;
+        entry.insert("api_key_file", toml_edit::value(path.display().to_string()));
+        Some(path)
+    } else {
+        if spec.clear_key {
+            entry.remove("api_key_file");
         }
-        return Err(e.context("the model could not be saved"));
+        None
+    };
+    let text = doc.to_string();
+    let after = Config::parse(&text).context("the model could not be saved")?;
+    anyhow::ensure!(
+        after.models.entries.contains_key(name),
+        "invalid model entry"
+    );
+    edit.commit(&text)?;
+    if let Some(mut path) = staged {
+        path.disable_cleanup(true);
     }
-    write_user(&text)?;
-    if spec.clear_key && new_key.is_empty() {
-        let _ = std::fs::remove_file(&path);
+    if let Some(old) = existing {
+        retire_key(name, &old, &after);
     }
     Ok(format!("{name} is saved: {model} through {}.", h.label))
 }
@@ -536,44 +520,34 @@ pub fn save(spec: &Spec, replace: bool) -> Result<String> {
 /// lists of the user settings file.
 pub fn remove(name: &str) -> Result<String> {
     crate::workspace::check_name(name)?;
-    let before = read_user()?;
-    let cfg = Config::parse(&before).context("your settings file can't be read as it is")?;
-    if !cfg.models.entries.contains_key(name) {
+    let edit = crate::userprefs::UserEdit::begin()?;
+    let cfg = Config::parse(&edit.before).context("your settings file can't be read as it is")?;
+    let Some(old) = cfg.models.entries.get(name) else {
         bail!("there is no model called {name}");
-    }
-    let mut text = without_table(&before, name);
-    let value: toml::Value = text
-        .parse()
-        .unwrap_or(toml::Value::Table(Default::default()));
+    };
+    let mut doc = edit.before.parse::<toml_edit::DocumentMut>()?;
+    doc["models"]
+        .as_table_like_mut()
+        .context("invalid models table")?
+        .remove(name);
     for (table, key) in [
         ("route", "auto"),
         ("route", "pick"),
         ("route", "hidden"),
         ("fallback", "order"),
     ] {
-        let Some(list) = value
-            .get(table)
-            .and_then(|t| t.get(key))
-            .and_then(|v| v.as_array())
-        else {
-            continue;
-        };
-        if list.iter().any(|v| v.as_str() == Some(name)) {
-            let kept: Vec<toml::Value> = list
-                .iter()
-                .filter(|v| v.as_str() != Some(name))
-                .cloned()
-                .collect();
-            text =
-                crate::edit::with_value(&text, table, key, &toml::Value::Array(kept).to_string());
+        if let Some(list) = doc
+            .get_mut(table)
+            .and_then(|t| t.get_mut(key))
+            .and_then(|v| v.as_array_mut())
+        {
+            list.retain(|v| v.as_str() != Some(name));
         }
     }
-    Config::parse(&text).context("the model could not be removed")?;
-    write_user(&text)?;
-    let key = key_path(name);
-    if cfg.models.entries[name].api_key_file == key.display().to_string() {
-        let _ = std::fs::remove_file(&key);
-    }
+    let text = doc.to_string();
+    let after = Config::parse(&text).context("the model could not be removed")?;
+    edit.commit(&text)?;
+    retire_key(name, old, &after);
     Ok(format!("{name} is removed."))
 }
 
@@ -619,6 +593,70 @@ mod tests {
             harnesses().iter().map(|h| h.key).collect::<Vec<_>>(),
             ["claude", "pi"]
         );
+    }
+
+    #[test]
+    fn removing_a_quoted_name_also_cleans_multiline_lists() {
+        let d = prefs();
+        let file = d.path().join("prism.toml");
+        std::fs::write(&file, "[models.\"lab\"]\nmodel = 'large'\n[models.other]\nmodel = 'small'\n[route]\nauto = [\n'lab', 'other',\n]\n").unwrap();
+        remove("lab").unwrap();
+        let cfg = Config::parse(&read_user().unwrap()).unwrap();
+        assert!(!cfg.models.entries.contains_key("lab"));
+        assert!(cfg.models.entries.contains_key("other"));
+        assert_eq!(cfg.route.auto, ["other"]);
+    }
+
+    #[test]
+    fn a_failed_settings_commit_preserves_the_old_key() {
+        let _d = prefs();
+        let mut s = spec("lab");
+        s.key = "old".into();
+        save(&s, false).unwrap();
+        let path = crate::userprefs::user_file();
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        s.key = "new".into();
+        assert!(save(&s, true).is_err());
+        assert_eq!(std::fs::read_to_string(key_path("lab")).unwrap(), "old\n");
+        assert_eq!(
+            key_path("lab")
+                .parent()
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn replacing_a_key_keeps_old_settings_and_secret_handles_isolated() {
+        let d = prefs();
+        let mut s = spec("lab");
+        s.key = "old".into();
+        save(&s, false).unwrap();
+        let before = read_user().unwrap();
+        std::fs::hard_link(crate::userprefs::user_file(), d.path().join("snapshot")).unwrap();
+        std::fs::hard_link(key_path("lab"), d.path().join("secret")).unwrap();
+        s.key = "new".into();
+        s.model = "different".into();
+        save(&s, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("snapshot")).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("secret")).unwrap(),
+            "old\n"
+        );
+        assert_eq!(
+            saved_key("lab", &s.harness, &s.address).unwrap().as_deref(),
+            Some("new")
+        );
+        remove("lab").unwrap();
+        assert_eq!(d.path().join("keys").read_dir().unwrap().count(), 0);
     }
 
     #[test]

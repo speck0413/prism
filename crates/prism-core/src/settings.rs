@@ -348,18 +348,10 @@ pub fn set_route(key: &str, value: &Value) -> Result<String> {
         }
         k => bail!("route.{k} is not a setting that can be changed here"),
     };
-    let path = crate::userprefs::user_file();
-    let before = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let after = edit::with_value(&before, "route", key, &toml_value.to_string());
+    let edit = crate::userprefs::UserEdit::begin()?;
+    let after = edit::with_value(&edit.before, "route", key, &toml_value.to_string());
     Config::parse(&after).context("the setting could not be saved")?;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    std::fs::write(&path, after).with_context(|| format!("writing {}", path.display()))?;
+    edit.commit(&after)?;
     Ok("Saved in your own settings.".to_string())
 }
 

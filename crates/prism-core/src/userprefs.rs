@@ -119,6 +119,59 @@ pub(crate) fn read_user() -> Result<String> {
     }
 }
 
+/// Lock a stable sibling: replacing prism.toml changes the file behind its name.
+pub(crate) struct UserEdit {
+    _lock: std::fs::File,
+    pub before: String,
+}
+
+impl UserEdit {
+    pub fn begin() -> Result<Self> {
+        let dir = prefs_dir();
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("prism.toml.lock"))?;
+        lock.lock()?;
+        let before = read_user()?;
+        Ok(Self {
+            _lock: lock,
+            before,
+        })
+    }
+
+    pub fn commit(&self, text: &str) -> Result<()> {
+        self.commit_checked(text, |_| Ok(()))
+    }
+
+    pub fn commit_checked(
+        &self,
+        text: &str,
+        check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        use std::io::Write;
+        let path = user_file();
+        let mut staged = tempfile::NamedTempFile::new_in(prefs_dir())?;
+        staged.write_all(text.as_bytes())?;
+        staged.as_file().sync_all()?;
+        check(staged.path())?;
+        // Rename can otherwise silently replace a read-only file or a settings link.
+        if let Ok(meta) = path.symlink_metadata() {
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                    .with_context(|| format!("writing {}", path.display()));
+            }
+        }
+        staged
+            .persist(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+}
+
 /// Lay `top` over `base`: tables merge key by key, anything else is replaced.
 fn merge(base: &mut toml::Value, top: toml::Value) {
     match (base, top) {
@@ -258,6 +311,29 @@ mod tests {
 
     fn w(p: &Path, text: &str) {
         std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn a_settings_edit_keeps_the_same_lock_across_replacement() {
+        let d = tempfile::tempdir().unwrap();
+        TEST_PREFS.with(|t| *t.borrow_mut() = Some(d.path().to_path_buf()));
+        let edit = UserEdit::begin().unwrap();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(d.path().join("prism.toml.lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        edit.commit("# saved").unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(edit);
+        other.try_lock().unwrap();
     }
 
     #[test]

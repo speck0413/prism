@@ -342,15 +342,11 @@ pub fn set_order(order: &[String]) -> Result<()> {
             bail!("{k:?} is not a harness or model name");
         }
     }
-    let path = crate::userprefs::user_file();
-    let before = crate::userprefs::read_user()?;
+    let edit = crate::userprefs::UserEdit::begin()?;
     let value = toml::Value::Array(order.iter().cloned().map(toml::Value::String).collect());
-    let after = crate::edit::with_value(&before, "fallback", "order", &value.to_string());
+    let after = crate::edit::with_value(&edit.before, "fallback", "order", &value.to_string());
     Config::parse(&after).context("the fallback list could not be saved")?;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    std::fs::write(&path, after).with_context(|| format!("writing {}", path.display()))
+    edit.commit(&after)
 }
 
 #[cfg(test)]

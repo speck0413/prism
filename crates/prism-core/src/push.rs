@@ -156,14 +156,10 @@ pub fn set(kind: &str, on: bool) -> Result<String> {
         .into_iter()
         .find(|k| k.word() == kind)
         .ok_or_else(|| anyhow!("{kind:?} is not needs_you, finished or failed"))?;
-    let path = crate::userprefs::user_file();
-    let before = std::fs::read_to_string(&path).unwrap_or_default();
-    let after = crate::edit::with_value(&before, "notify", k.word(), &on.to_string());
+    let edit = crate::userprefs::UserEdit::begin()?;
+    let after = crate::edit::with_value(&edit.before, "notify", k.word(), &on.to_string());
     Settings::from_toml(&after)?;
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
-    }
-    std::fs::write(&path, after).with_context(|| format!("writing {}", path.display()))?;
+    edit.commit(&after)?;
     Ok(format!(
         "{} notifications are {}.",
         k.label(),
