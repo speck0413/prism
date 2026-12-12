@@ -1216,10 +1216,10 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn desktop(root: &Path) -> App {
+    pub(crate) fn desktop(root: &Path) -> App {
         let mut cfg = AppConfig::production();
         cfg.config_dir = root.join("config");
         cfg.registry = prism_core::registry::Registry::at(root);

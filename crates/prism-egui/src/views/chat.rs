@@ -551,6 +551,16 @@ impl App {
         });
     }
 
+    // A retry is a new send. Keep the visible messages, not their queued copies
+    // or the checkpoint taken before an unsent Code turn.
+    fn cancel_pending(&mut self) {
+        if !self.chat.pending.is_empty() {
+            self.chat.pending.clear();
+            self.chat.code_turn = None;
+            self.chat.acts.pause_replay();
+        }
+    }
+
     pub(crate) fn on_chat_started(&mut self, gen: u64, r: Result<Started, String>) {
         if gen != self.chat.gen {
             if let Ok(s) = r {
@@ -587,6 +597,7 @@ impl App {
                 }
             }
             Err(e) if self.is_remote() => {
+                self.cancel_pending();
                 self.chat.conn = Conn::Failed;
                 self.log(format!("could not start the assistant: {e}"));
                 let host = self.api().and_then(|a| a.host()).unwrap_or_default();
@@ -598,6 +609,7 @@ impl App {
                 );
             }
             Err(e) => {
+                self.cancel_pending();
                 self.chat.conn = Conn::Failed;
                 self.log(format!("could not start the assistant: {e}"));
                 self.chat.notice("The assistant couldn't start. Check that you're signed in (Settings shows the details), then send your message again.", true);
@@ -1770,6 +1782,7 @@ impl App {
     }
 
     pub(crate) fn stop_chat(&mut self) {
+        self.cancel_pending();
         if let Conn::Ready(c) = &self.chat.conn {
             c.interrupt();
         }
@@ -3896,6 +3909,36 @@ impl ChatState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_start_does_not_send_the_old_copy_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::desktop(dir.path());
+        app.chat.conn = Conn::Starting;
+        app.send_text("first");
+        app.send_text("second");
+        app.on_chat_started(0, Err("failed".into()));
+        app.chat.conn = Conn::Starting;
+        app.send_text("first");
+        assert_eq!(app.chat.pending.len(), 1);
+        assert_eq!(app.chat.pending[0].0, "first");
+    }
+
+    #[test]
+    fn stopping_during_start_cancels_waiting_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::desktop(dir.path());
+        app.chat.conn = Conn::Starting;
+        app.send_text("cancel this");
+        app.on_chat_started(1, Err("stale".into()));
+        assert_eq!(
+            app.chat.pending.len(),
+            1,
+            "an unrelated failure must not cancel it"
+        );
+        app.stop_chat();
+        assert!(app.chat.pending.is_empty());
+    }
+
     /// A saved pi chat reopened with the session id it kept: pi keeps no session, so the chat
     /// goes on as a new conversation pointed at its topic's file instead of failing to start.
     #[test]
@@ -3922,7 +3965,10 @@ mod tests {
             None,
         )
         .expect("a saved pi chat opens");
-        assert!(started.pointer, "the first message is pointed at the topic's file");
+        assert!(
+            started.pointer,
+            "the first message is pointed at the topic's file"
+        );
         started.control.close();
     }
 }
