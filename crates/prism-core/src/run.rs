@@ -562,6 +562,7 @@ fn run_locked(
         format!("{request}\n\n{check_line}")
     };
     let mut resume = None;
+    let mut fixing_review = false;
     // The review reads a passing change once; its findings go to the agent once.
     let mut reviewed = !(cfg.review.enabled
         && matches!(opts.tests, Tests::Off | Tests::Final)
@@ -662,8 +663,13 @@ fn run_locked(
             .take()
             .filter(|(_, m)| m.as_deref().is_none_or(|m| m == rung.model))
             .map(|(id, _)| id);
+        // A fresh review retry (including a fallback) has no conversation to refer to.
+        let mut call_prompt = if fixing_review && resume_id.is_none() {
+            format!("{request}\n\n{check_line}\n\n{prompt}")
+        } else {
+            prompt.clone()
+        };
         // No one to ask and no bigger model to hand over to: the best guess, said out loud.
-        let mut call_prompt = prompt.clone();
         if opts.unattended && last_rung && opts.tests == Tests::Off {
             call_prompt.push_str("\n\n");
             call_prompt.push_str(templates::text(Some(ws), "run-assume", &[]).trim());
@@ -756,6 +762,7 @@ fn run_locked(
                 ),
             });
         }
+        fixing_review = false;
         // A stop after a call keeps the options in the run-state file, so every front end shows
         // it as needs-you and can answer it (`prism run --continue --option ...`).
         let mut held = |why: String, tried: &str| -> Result<Outcome> {
@@ -973,7 +980,14 @@ fn run_locked(
                         return Ok(Outcome::Done);
                     };
                     prompt = templates::text(Some(ws), "review-fix", &[("findings", &findings)]);
-                    resume = Some((state.session_id.clone(), state.session_model.clone()));
+                    fixing_review = true;
+                    let backend =
+                        crate::backend::name_for(cfg, Some(&rung.model), agent.backend.as_deref());
+                    if !state.session_id.is_empty()
+                        && setup.backend(Some(backend))?.capabilities().resume
+                    {
+                        resume = Some((state.session_id.clone(), state.session_model.clone()));
+                    }
                     continue;
                 }
                 Judged::Pass => return Ok(Outcome::Done),

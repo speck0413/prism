@@ -1163,3 +1163,48 @@ fn in_own_mode_the_rules_stay_in_the_system_prompt_and_nothing_is_appended() {
     assert!(sys.contains("PRISMRULE"), "{sys}");
     assert!(sys.contains(&format!("<cwd>{cwd}</cwd>")), "{sys}");
 }
+
+#[test]
+fn review_fix_starts_fresh_with_context_when_resume_is_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(Some("test -f built"));
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    let t = set_toml(&t, "review", "enabled", "true");
+    let t = t.replacen("enabled = true", "enabled = false", 1);
+    std::fs::write(
+        &cfg,
+        format!("{t}\n[models.local]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"fixture\"\n"),
+    )
+    .unwrap();
+    let fake = env.path("pi");
+    std::fs::write(&fake, r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+if [ -f built ]; then cat > retry; else cat > first; touch built; fi
+echo '{"type":"session","version":3,"id":"implementation","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"SIGNAL: done"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.path("t/reply.1"),
+        "missing empty state\\nSIGNAL: changes_needed 2",
+    )
+    .unwrap();
+    let out = env
+        .command(&["run", "--model", "local", "add the list view"])
+        .env("PRISM_PI_BIN", fake)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let retry = std::fs::read_to_string(env.workspace().join("retry")).unwrap();
+    assert!(
+        retry.contains("add the list view") && retry.contains("missing empty state"),
+        "{retry}"
+    );
+    let role = std::fs::read_to_string(env.workspace().join(".prism/agents/run.md")).unwrap();
+    assert!(
+        retry.contains(role.splitn(3, "---").last().unwrap().trim()),
+        "{retry}"
+    );
+}
