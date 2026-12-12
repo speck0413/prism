@@ -527,9 +527,9 @@ pub fn cache_dir() -> PathBuf {
 /// [`launch::SUBCOMMAND`]), or `$PRISM_SANDBOX_EXE` (tests, whose own binary does not).
 pub fn launcher_exe() -> String {
     std::env::var("PRISM_SANDBOX_EXE").unwrap_or_else(|_| {
-        std::env::current_exe()
+        crate::detached::running_exe()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "prism".into())
+            .unwrap_or_else(|| "prism".into())
     })
 }
 

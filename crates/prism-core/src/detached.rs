@@ -118,12 +118,16 @@ impl State {
 /// The path of the program this process runs, as a file that can be looked at again later (on
 /// Linux a replaced program shows as `path (deleted)`; the new file at `path` is what is meant).
 pub fn running_exe() -> Option<PathBuf> {
-    let p = std::env::current_exe().ok()?;
-    let s = p.to_string_lossy();
-    Some(match s.strip_suffix(" (deleted)") {
+    std::env::current_exe().ok().map(without_deleted)
+}
+
+/// `path` without the ` (deleted)` Linux appends to the program of a process whose file was
+/// replaced.
+fn without_deleted(p: PathBuf) -> PathBuf {
+    match p.to_string_lossy().strip_suffix(" (deleted)") {
         Some(t) => PathBuf::from(t),
         None => p,
-    })
+    }
 }
 
 /// What identifies the program file at `path` now: its size, change time and (on Unix) inode. A
@@ -235,9 +239,15 @@ impl Paths {
     }
 
     pub fn lock_state(&self) -> Result<StateLock<'_>> {
-        let file = lock(&self.dir.join("state.lock"), std::time::Duration::from_secs(2))?
-            .context("session state is busy")?;
-        Ok(StateLock { paths: self, _file: file })
+        let file = lock(
+            &self.dir.join("state.lock"),
+            std::time::Duration::from_secs(2),
+        )?
+        .context("session state is busy")?;
+        Ok(StateLock {
+            paths: self,
+            _file: file,
+        })
     }
 
     /// Write the state atomically (temp file, then rename).
@@ -310,7 +320,8 @@ impl Paths {
     /// before the ones sent after it. (Its text is empty, so a holder that does not know the line
     /// passes it by.)
     pub fn set_model(&self, model: &str, effort: Option<&str>) -> Result<()> {
-        let line = serde_json::json!({ "text": "", "set_model": { "model": model, "effort": effort } });
+        let line =
+            serde_json::json!({ "text": "", "set_model": { "model": model, "effort": effort } });
         append_line(&self.inbox(), &line.to_string())
     }
 
@@ -572,6 +583,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_replaced_program_is_named_by_its_path_again() {
+        assert_eq!(
+            without_deleted(PathBuf::from("/opt/prism/bin/prism (deleted)")),
+            PathBuf::from("/opt/prism/bin/prism")
+        );
+        assert_eq!(
+            without_deleted(PathBuf::from("/opt/prism/bin/prism")),
+            PathBuf::from("/opt/prism/bin/prism")
+        );
+    }
+
+    #[test]
     fn tail_returns_only_complete_lines_once() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
@@ -652,7 +675,11 @@ mod tests {
         assert!(!s.is_gone(&cfg));
         // A holder killed a moment ago: its heartbeat is fresh, its pid is no process.
         let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
-            .args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+            .args(if cfg!(windows) {
+                &["/C", "exit"][..]
+            } else {
+                &[][..]
+            })
             .spawn()
             .unwrap();
         s.pid = child.id();

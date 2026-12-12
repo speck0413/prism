@@ -22,7 +22,7 @@ use std::sync::Arc;
 /// tool call: there it is the `prism` beside the window (as `cargo build`, the packages and
 /// Prism.app place it), or none, and the call runs without the hook. Elsewhere this process.
 pub fn cli_exe() -> Option<PathBuf> {
-    cli_exe_for(&std::env::current_exe().ok()?)
+    cli_exe_for(&crate::detached::running_exe()?)
 }
 
 fn cli_exe_for(me: &Path) -> Option<PathBuf> {

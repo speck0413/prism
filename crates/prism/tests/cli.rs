@@ -5269,10 +5269,13 @@ fn doctor_and_ask_follow_the_same_auto_entry() {
         .append(true)
         .open(env.path("state/prefs/prism.toml"))
         .unwrap()
-        .write_all(b"\n[route]\nauto = ['qwen4']\n").unwrap();
+        .write_all(b"\n[route]\nauto = ['qwen4']\n")
+        .unwrap();
     let out = env.ok(&["doctor"]);
     assert!(
-        out.contains("backend: qwen4 (pi)") && out.contains("pi: ") && out.contains("qwen4-35b-a3b"),
+        out.contains("backend: qwen4 (pi)")
+            && out.contains("pi: ")
+            && out.contains("qwen4-35b-a3b"),
         "{out}"
     );
     env.ok(&["ask", "hi"]);
@@ -5283,9 +5286,22 @@ fn doctor_and_ask_follow_the_same_auto_entry() {
 fn no_test_skips_discovery_when_the_context_window_is_missing() {
     let env = Env::new();
     let out = env.ok(&[
-        "setup", "model", "lab", "--harness", "pi", "--address",
-        "http://127.0.0.1:1", "--model", "local", "--no-test",
+        "setup",
+        "model",
+        "lab",
+        "--harness",
+        "pi",
+        "--address",
+        "http://127.0.0.1:1",
+        "--model",
+        "local",
+        "--no-test",
     ]);
-    assert!(!out.contains("answers") && !out.contains("127.0.0.1"), "{out}");
-    assert!(env.read("state/prefs/prism.toml").contains("context_window = 131072"));
+    assert!(
+        !out.contains("answers") && !out.contains("127.0.0.1"),
+        "{out}"
+    );
+    assert!(env
+        .read("state/prefs/prism.toml")
+        .contains("context_window = 131072"));
 }

@@ -24,7 +24,9 @@ pub fn pid_alive(pid: u32) -> bool {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             return false;
         };
-        let state = stat.rsplit_once(')').map_or("", |(_, rest)| rest.trim_start());
+        let state = stat
+            .rsplit_once(')')
+            .map_or("", |(_, rest)| rest.trim_start());
         return !(state.starts_with('Z') || state.starts_with('X'));
     }
     std::process::Command::new("kill")

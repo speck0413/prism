@@ -469,11 +469,7 @@ const HELPER_SECS: u64 = 20;
 
 /// Run `c` with `input` on stdin; its trimmed stdout when it succeeded in time. Offline, missing
 /// or slow means `None`, and the caller falls back to the rules.
-fn run_with_input(
-    c: std::process::Command,
-    input: &str,
-    dir: &std::path::Path,
-) -> Option<String> {
+fn run_with_input(c: std::process::Command, input: &str, dir: &std::path::Path) -> Option<String> {
     run_timed(c, input, dir, std::time::Duration::from_secs(HELPER_SECS))
 }
 
@@ -1143,7 +1139,10 @@ impl Topics {
         let backend = t.backend.clone();
         let (turns, at) =
             crate::claude::transcript::load(&crate::claude::transcript::config_dirs(), &session);
-        let turns: Vec<_> = turns.into_iter().map(|x| (x.user, x.answer, x.msg)).collect();
+        let turns: Vec<_> = turns
+            .into_iter()
+            .map(|x| (x.user, x.answer, x.msg))
+            .collect();
         if turns.is_empty() {
             return false;
         }
@@ -2670,10 +2669,12 @@ mod tests {
         let start = Instant::now();
         let text = "x".repeat(4 * 1024 * 1024);
         let timeout = Duration::from_millis(100);
-        assert_eq!(run_timed(cmd, &text, std::path::Path::new("."), timeout), None);
+        assert_eq!(
+            run_timed(cmd, &text, std::path::Path::new("."), timeout),
+            None
+        );
         assert!(start.elapsed() < Duration::from_secs(2));
     }
-
 
     fn thread(label: &str, msgs: &[&str], files: &[&str], tokens: u64) -> Thread {
         Thread {

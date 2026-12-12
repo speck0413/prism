@@ -461,8 +461,7 @@ fn hello(c: &Call) -> Res {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        prism_path: std::env::current_exe()
-            .map_or_else(|_| String::new(), |p| p.display().to_string()),
+        prism_path: detached::running_exe().map_or_else(String::new, |p| p.display().to_string()),
         claude,
         logged_in,
     })
@@ -610,10 +609,16 @@ fn chats_list(c: &Call) -> Res {
     let topics_cfg = prism_core::config::Config::load(&ws).ok().map(|c| c.topics);
     let all = prism_core::topics::Index::all(&ws);
     let mut orphans: HashMap<String, String> = HashMap::new();
-    let all = if all.iter().any(|i| i.threads.iter().all(|t| t.messages.is_empty())) {
+    let all = if all
+        .iter()
+        .any(|i| i.threads.iter().all(|t| t.messages.is_empty()))
+    {
         let held = detached::list(&ws);
         let mut seeded = false;
-        for i in all.iter().filter(|i| i.threads.iter().all(|t| t.messages.is_empty())) {
+        for i in all
+            .iter()
+            .filter(|i| i.threads.iter().all(|t| t.messages.is_empty()))
+        {
             if let Some(cfg) = &topics_cfg {
                 if prism_core::topics::Topics::seed_from_transcript(&ws, cfg, &i.chat) {
                     seeded = true;
@@ -989,7 +994,10 @@ fn session_detach(c: &Call) -> Res {
 
 fn require_choices(state: &detached::State) -> Result<(), RpcError> {
     if !state.message_choices {
-        return Err(err(ErrorKind::Version, "This session cannot switch models."));
+        return Err(err(
+            ErrorKind::Version,
+            "This session cannot switch models.",
+        ));
     }
     Ok(())
 }

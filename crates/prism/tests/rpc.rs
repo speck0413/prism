@@ -1273,8 +1273,8 @@ fn a_chat_whose_record_never_filled_is_listed_and_seeded_from_its_transcript() {
     let chats = r.call("chats", json!({"path": p}))["chats"].clone();
     assert_eq!(chats.as_array().unwrap().len(), 1, "{chats}");
     assert_eq!(chats[0]["topics"], 1, "{chats}");
-    let rec = std::fs::read_to_string(t.proj().join(format!(".prism/chats/{chat}/index.json")))
-        .unwrap();
+    let rec =
+        std::fs::read_to_string(t.proj().join(format!(".prism/chats/{chat}/index.json"))).unwrap();
     assert!(rec.contains("Tell me about the project."), "{rec}");
     r.close();
 }
@@ -1316,7 +1316,10 @@ fn a_message_for_a_holder_that_died_is_refused_and_its_viewers_are_told() {
         .as_str()
         .unwrap()
         .to_string();
-    r.call("session.send", json!({"path": p, "id": id, "text": "hello", "cid": "c1"}));
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "hello", "cid": "c1"}),
+    );
     t.wait_text(&t.proj(), &id, "echo hello");
     t.wait_status(&t.proj(), &id, "idle");
     // A phone stays attached while the holder dies.
@@ -1415,7 +1418,10 @@ fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
     let rec: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
     assert_eq!(rec["threads"][0]["session"], sid.as_str(), "{rec}");
     assert_eq!(rec["threads"][0]["messages"], json!(["hang"]), "{rec}");
-    r.call("session.send", json!({"path": p, "id": again, "text": "next"}));
+    r.call(
+        "session.send",
+        json!({"path": p, "id": again, "text": "next"}),
+    );
     t.wait_text(&t.proj(), &again, "echo next");
     let starts: usize = std::fs::read_to_string(t.p("t/starts"))
         .unwrap()
@@ -1485,9 +1491,15 @@ fn two_devices_opening_the_same_saved_chat_get_one_holder() {
         .as_str()
         .unwrap()
         .to_string();
-    r.call("session.send", json!({"path": p, "id": id, "text": "hello"}));
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "hello"}),
+    );
     t.wait_text(&t.proj(), &id, "echo hello");
-    let chat = t.state(&t.proj(), &id)["chat"].as_str().unwrap().to_string();
+    let chat = t.state(&t.proj(), &id)["chat"]
+        .as_str()
+        .unwrap()
+        .to_string();
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),
@@ -1504,7 +1516,10 @@ fn two_devices_opening_the_same_saved_chat_get_one_holder() {
     let (sa, sb) = (sa["result"]["id"].clone(), sb["result"]["id"].clone());
     assert!(sa.is_string(), "{sa}");
     assert_eq!(sa, sb, "both devices are on the one holder of the chat");
-    assert_eq!(live_holders_of(&t, &chat), vec![sa.as_str().unwrap().to_string()]);
+    assert_eq!(
+        live_holders_of(&t, &chat),
+        vec![sa.as_str().unwrap().to_string()]
+    );
     // A third, later, joins it too; one stopped is not joined.
     let sc = r.call("session.start", json!({"path": p, "chat": chat}))["id"].clone();
     assert_eq!(sc, sa);
@@ -1514,7 +1529,10 @@ fn two_devices_opening_the_same_saved_chat_get_one_holder() {
     );
     let sd = r.call("session.start", json!({"path": p, "chat": chat}))["id"].clone();
     assert_ne!(sd, sa, "a holder told to stop is not joined");
-    assert_eq!(live_holders_of(&t, &chat), vec![sd.as_str().unwrap().to_string()]);
+    assert_eq!(
+        live_holders_of(&t, &chat),
+        vec![sd.as_str().unwrap().to_string()]
+    );
     r.call(
         "session.control",
         json!({"path": p, "id": sd, "cmd": "stop"}),
@@ -2484,10 +2502,19 @@ fn model_choices_and_messages_apply_in_the_order_they_were_sent() {
     std::fs::write(t.p("t/pause.slow"), "2").unwrap();
     r.call("session.send", json!({"path": p, "id": id, "text": "slow"}));
     t.wait_status(&t.proj(), &id, "working");
-    r.call("session.model", json!({"path": p, "id": id, "model": "qwen4"}));
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "qwen4"}),
+    );
     r.call("session.send", json!({"path": p, "id": id, "text": "two"}));
-    r.call("session.model", json!({"path": p, "id": id, "model": "auto"}));
-    r.call("session.send", json!({"path": p, "id": id, "text": "three"}));
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "auto"}),
+    );
+    r.call(
+        "session.send",
+        json!({"path": p, "id": id, "text": "three"}),
+    );
     // Back on Claude (a new conversation there, pointed at the topic's messages).
     let answered = |what: &'static str| {
         poll(what, || {
@@ -2506,7 +2533,10 @@ fn model_choices_and_messages_apply_in_the_order_they_were_sent() {
     r.call("session.send", json!({"path": p, "id": id, "text": "slow"}));
     t.wait_status(&t.proj(), &id, "working");
     r.call("session.send", json!({"path": p, "id": id, "text": "four"}));
-    r.call("session.model", json!({"path": p, "id": id, "model": "qwen4"}));
+    r.call(
+        "session.model",
+        json!({"path": p, "id": id, "model": "qwen4"}),
+    );
     poll("four answered", || {
         t.texts(&t.proj(), &id)
             .iter()
@@ -3328,7 +3358,11 @@ fn an_old_holder_that_does_not_stop_keeps_its_session() {
     r.send("session.attach", json!({"path": p, "id": id}));
     // Attaching happens once the takeover was tried.
     r.note("session.viewers");
-    assert_eq!(t.state(&t.proj(), &id)["pid"], old.0.id(), "no second holder");
+    assert_eq!(
+        t.state(&t.proj(), &id)["pid"],
+        old.0.id(),
+        "no second holder"
+    );
     assert_eq!(holders_of(&id), 0, "no second holder");
     drop(old);
     r.close();
@@ -3348,7 +3382,12 @@ fn client_note_writes_one_short_line() {
     assert_eq!(ok["ok"], true);
     let log = std::fs::read_to_string(t.p("state/web-client.log")).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(log.contains("kind=timeout method=session.send age_ms=12000 ready=1 visible=true standalone=true"), "{log}");
+    assert!(
+        log.contains(
+            "kind=timeout method=session.send age_ms=12000 ready=1 visible=true standalone=true"
+        ),
+        "{log}"
+    );
     assert!(!log.contains("secret"), "{log}");
     assert_eq!(r.call("client.note", json!({"kind": "again"}))["ok"], false);
 }
@@ -3517,12 +3556,20 @@ fn auto_stays_on_its_only_entry_even_without_a_rating() {
         let p = path(&t);
         let start = r.call("session.start", json!({"path": p, "chat": "new"}));
         let id = start["id"].as_str().unwrap();
-        r.call("session.send", json!({"path": p, "id": id, "text": "hello"}));
-        poll("a reply", || (!t.texts(&t.proj(), id).is_empty()).then_some(()));
+        r.call(
+            "session.send",
+            json!({"path": p, "id": id, "text": "hello"}),
+        );
+        poll("a reply", || {
+            (!t.texts(&t.proj(), id).is_empty()).then_some(())
+        });
         assert_eq!(t.fake_calls(), 0, "wrong backend with {router}");
         assert!(tfile(&t, "route.1").is_empty());
         assert_eq!(model_of(&pi_argv(&t, 1)), "qwen4-35b-a3b");
-        r.call("session.control", json!({"path": p, "id": id, "cmd": "stop"}));
+        r.call(
+            "session.control",
+            json!({"path": p, "id": id, "cmd": "stop"}),
+        );
         r.close();
     }
 }

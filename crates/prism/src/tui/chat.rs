@@ -500,7 +500,10 @@ impl App {
         } else if let Some(id) = req.spec.resume.as_deref() {
             // A reopened topic owns its saved id. For a live model change
             // without topics, the previous session supplies the backend.
-            let source = self.chat.topics.as_ref()
+            let source = self
+                .chat
+                .topics
+                .as_ref()
                 .map(|t| t.index.current())
                 .filter(|t| t.session == id && !t.backend.is_empty())
                 .map_or(self.chat.acts.backend.as_str(), |t| t.backend.as_str());

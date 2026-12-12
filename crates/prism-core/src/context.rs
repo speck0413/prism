@@ -459,7 +459,10 @@ fn msg(ws: &Workspace, key: &str, vars: &[(&str, &str)]) -> String {
 
 /// Make `prism` resolve to this binary for the processes started from here on.
 pub fn expose_binary_on_path() -> Result<()> {
-    if let Some(dir) = std::env::current_exe()?.parent() {
+    if let Some(dir) = crate::detached::running_exe()
+        .context("cannot find the prism program")?
+        .parent()
+    {
         // Once is enough: a long-lived `prism serve` calls this for every request.
         let current = std::env::var_os("PATH").unwrap_or_default();
         if std::env::split_paths(&current)

@@ -248,7 +248,7 @@ pub fn start_in(ws: &Workspace, o: &StartOpts) -> Result<String> {
         args.push(c.into());
     }
     spawn_detached(
-        &std::env::current_exe()?,
+        &detached::running_exe().context("cannot find the prism program")?,
         &args,
         &ws.root,
         &paths.log(),
@@ -528,7 +528,10 @@ fn pins_with(
     cfg: &prism_core::config::Config,
 ) -> std::collections::HashMap<String, String> {
     let mut latest: std::collections::HashMap<String, State> = Default::default();
-    for s in detached::list(ws).into_iter().filter(|s| !s.chat.is_empty()) {
+    for s in detached::list(ws)
+        .into_iter()
+        .filter(|s| !s.chat.is_empty())
+    {
         if latest.get(&s.chat).is_none_or(|o| o.updated < s.updated) {
             latest.insert(s.chat.clone(), s);
         }
@@ -3666,7 +3669,13 @@ pub fn detach_in(ws: &Workspace, cwd: &Path, args: &[String]) -> Result<PathBuf>
     let mut wrapped: Vec<OsString> =
         vec!["detach-exec".into(), exit_file(&log).into(), "--".into()];
     wrapped.extend(args.iter().map(OsString::from));
-    spawn_detached(&std::env::current_exe()?, &wrapped, cwd, &log, None)?;
+    spawn_detached(
+        &detached::running_exe().context("cannot find the prism program")?,
+        &wrapped,
+        cwd,
+        &log,
+        None,
+    )?;
     Ok(log)
 }
 
@@ -3679,7 +3688,7 @@ pub fn exit_file(log: &Path) -> PathBuf {
 /// its exit code to FILE atomically when it ends. That file is the end marker `remote logs
 /// --follow` waits for.
 pub fn detach_exec(file: &str, args: &[String]) -> Result<()> {
-    let code = Command::new(std::env::current_exe()?)
+    let code = Command::new(detached::running_exe().context("cannot find the prism program")?)
         .args(args)
         .status()
         .map_or(127, |s| s.code().unwrap_or(137));

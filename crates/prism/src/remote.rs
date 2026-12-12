@@ -280,7 +280,7 @@ pub fn install(host: &str, yes: bool) -> Result<()> {
             std::env::consts::ARCH
         ),
     };
-    let exe = std::env::current_exe()?;
+    let exe = prism_core::detached::running_exe().context("cannot find the prism program")?;
     if !yes {
         println!(
             "Copy {} to {host}:{}? [y/N]",

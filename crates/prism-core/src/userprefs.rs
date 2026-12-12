@@ -64,7 +64,7 @@ fn from_pointer(exe_dir: &Path) -> Option<PathBuf> {
 /// The preferences folder when something says so: `$PRISM_PREFS_DIR`, else the pointer file.
 pub fn pointed_dir() -> Option<PathBuf> {
     env("PRISM_PREFS_DIR").or_else(|| {
-        let exe = std::env::current_exe().ok()?;
+        let exe = crate::detached::running_exe()?;
         from_pointer(exe.parent()?)
     })
 }
