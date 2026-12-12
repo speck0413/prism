@@ -382,7 +382,7 @@ impl Ctx {
         events: mpsc::Receiver<Event>,
         seen: impl Fn(&Event) + Send + 'static,
         on_end: impl FnOnce() + Send + 'static,
-    ) {
+    ) -> std::thread::JoinHandle<()> {
         let cx = self.clone();
         std::thread::spawn(move || {
             for event in events {
@@ -402,7 +402,7 @@ impl Ctx {
                 persist(&cx.paths, &cx.state);
             }
             on_end();
-        });
+        })
     }
 
     fn session_ended(&self) {
@@ -598,9 +598,14 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
         return match start {
             Ok(_) => {
                 let start = o.takeover;
-                let driver = Routed::new(cx.clone(), ws, o);
+                let (driver, worker) = Routed::new(cx.clone(), ws, o);
                 cx.set_status(Status::Idle);
-                hold(&cx, beat, driver, start)
+                hold(&cx, beat, driver, start)?;
+                // A deleted workspace can also end the poll loop, without a backend EOF.
+                if cx.ended.load(Ordering::SeqCst) {
+                    let _ = worker.join();
+                }
+                Ok(())
             }
             Err(e) => fail(&cx, &e),
         };
@@ -804,6 +809,8 @@ struct Live {
 /// chat's topics record each finished turn).
 enum Work {
     Stop,
+    /// Queued by the pump after the final event of this session generation.
+    End(u64),
     Line(String, Option<String>, SendOpts, Option<String>),
     Seen(Event),
     /// The person answered the question `id` with `key`.
@@ -834,7 +841,7 @@ struct Routed {
 }
 
 impl Routed {
-    fn new(cx: Ctx, ws: Workspace, o: Serve) -> Self {
+    fn prepare(cx: Ctx, ws: Workspace, o: Serve) -> (Self, Worker, mpsc::Receiver<Work>) {
         let live = Arc::new(Mutex::new(Live {
             model_override: o.model.filter(|m| !m.is_empty() && m != "auto"),
             effort_override: o.effort,
@@ -887,15 +894,23 @@ impl Routed {
             worker.mode = modes::chat_mode(&worker.ws, &worker.mode_key);
             worker.mode_event();
         }
-        std::thread::spawn(move || {
+        (Self { cx, live, work }, worker, rx)
+    }
+
+    fn new(cx: Ctx, ws: Workspace, o: Serve) -> (Self, std::thread::JoinHandle<()>) {
+        let (driver, worker, rx) = Self::prepare(cx, ws, o);
+        let thread = std::thread::spawn(move || {
             let mut w = worker;
             let mut compacted = Instant::now();
-            loop {
+            while !w.cx.ended.load(Ordering::SeqCst) {
                 // A tick while nothing comes: a program replaced by an update takes the session
                 // over, and an idle conversation is compacted in the background.
                 let item = match rx.recv_timeout(HANDOVER_TICK) {
                     Ok(i) => i,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if w.live.lock().unwrap().stopping {
+                            continue;
+                        }
                         w.heal_status();
                         if w.hand_over(&rx) {
                             break;
@@ -911,7 +926,7 @@ impl Routed {
                 w.run(item);
             }
         });
-        Self { cx, live, work }
+        (driver, thread)
     }
 }
 
@@ -1135,10 +1150,16 @@ impl Worker {
     fn run(&mut self, item: Work) {
         match item {
             Work::Stop => {
-                let control = self.live.lock().unwrap().control.take();
+                let control = self.live.lock().unwrap().control.clone();
                 match control {
                     Some(c) => c.close(),
                     None => self.cx.session_ended(),
+                }
+            }
+            Work::End(gen) => {
+                // A replaced session can finish after its successor starts.
+                if self.live.lock().unwrap().gen == gen {
+                    self.cx.session_ended();
                 }
             }
             Work::Line(text, cid, opts, choice) => self.handle(&text, cid, opts, choice),
@@ -2324,6 +2345,9 @@ impl Worker {
             self.live.lock().unwrap().effort_override = effort;
             return false;
         }
+        if self.live.lock().unwrap().stopping {
+            return false;
+        }
         // pi says the model stopped at its length limit (`stopReason` = length) with no answer:
         // the thinking used all the room. Once more with thinking off, said in plain words.
         if self.chat_on_pi() && d.stop_reason == "length" && d.result.trim().is_empty() {
@@ -2467,6 +2491,9 @@ impl Worker {
                     t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
                     t.record_turn(&d.session_id, &meta.backend, &changed);
                     self.topics_event();
+                }
+                if self.live.lock().unwrap().stopping {
+                    return;
                 }
                 if !self.replay.is_empty() {
                     if d.is_error || self.gates_asked.is_some() {
@@ -3367,15 +3394,28 @@ impl Worker {
             l.sid.clear();
         }
         touch(&self.cx.state, |s| s.model = req.spec.model.clone());
-        let (seen, end_live, end_cx) = (self.live.clone(), self.live.clone(), self.cx.clone());
-        let work = self.work.clone();
-        let chat = self.chat.is_some();
         let on_claude = setup
             .config
             .model_entry(&chat_model)
             .is_none_or(|e| !e.is_other_harness());
+        self.watch_session(control.clone(), events, gen, on_claude);
+        l.control = Some(control.clone());
+        Ok((control, crossed.then_some((from, req.spec.model.clone()))))
+    }
+
+    fn watch_session(
+        &self,
+        control: session::SessionControl,
+        events: mpsc::Receiver<Event>,
+        gen: u64,
+        on_claude: bool,
+    ) -> std::thread::JoinHandle<()> {
+        let seen = self.live.clone();
+        let end = self.work.clone();
+        let work = self.work.clone();
+        let chat = self.chat.is_some();
         self.cx.pump(
-            control.clone(),
+            control,
             events,
             move |e| {
                 match e {
@@ -3427,14 +3467,10 @@ impl Worker {
                 }
             },
             move || {
-                // Only the newest session's end ends the holder.
-                if end_live.lock().unwrap().gen == gen {
-                    end_cx.session_ended();
-                }
+                // Done still has to finish its checkpoint and save the topic.
+                let _ = end.send(Work::End(gen));
             },
-        );
-        l.control = Some(control.clone());
-        Ok((control, crossed.then_some((from, req.spec.model.clone()))))
+        )
     }
 }
 
@@ -3662,6 +3698,121 @@ mod tests {
     impl Driver for Nothing {
         fn line(&mut self, _: &str) {}
         fn control(&mut self, _: &str) {}
+    }
+
+    fn paused_chat(root: &Path) -> (Routed, Worker, mpsc::Receiver<Work>) {
+        prism_core::init::init(root).unwrap();
+        let ws = Workspace::at(root);
+        let (id, paths) = detached::create(&ws).unwrap();
+        let cx = Ctx {
+            paths: paths.clone(),
+            log: Arc::new(Mutex::new(EventLog::open(&paths))),
+            state: Arc::new(Mutex::new(State::new(&id, ""))),
+            ended: Arc::new(AtomicBool::new(false)),
+            root: root.to_owned(),
+            gate: Arc::new(Mutex::new(Gate::default())),
+        };
+        Routed::prepare(
+            cx,
+            ws,
+            Serve {
+                chat: Some("new".into()),
+                ..Serve::default()
+            },
+        )
+    }
+
+    #[test]
+    fn stop_waits_for_history_and_undo_after_the_stream_closes() {
+        use prism_core::topic_edit::{read_blocks, Block, TurnMeta};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let (mut driver, mut worker, rx) = paused_chat(root);
+        let topics = worker.chat.as_mut().unwrap().topics.as_mut().unwrap();
+        topics.message_here("make a file");
+        let topic = topics.index.current.clone();
+        worker.begin_code_turn();
+        std::fs::write(root.join("added"), "new").unwrap();
+
+        let (handle, wire) = session::new_session();
+        let (control, events) = handle.into_parts();
+        driver.live.lock().unwrap().control = Some(control.clone());
+        let pump = worker.watch_session(control, events, 0, true);
+        driver.control("stop");
+        worker.run(rx.try_recv().unwrap());
+        assert!(matches!(wire.cmds.try_recv(), Ok(session::Cmd::Close)));
+        wire.events
+            .send(Event::Text {
+                text: "made it".into(),
+            })
+            .unwrap();
+        wire.events
+            .send(Event::Done(prism_core::stream::Done {
+                session_id: "sid".into(),
+                ..Default::default()
+            }))
+            .unwrap();
+        drop(wire.events);
+
+        // Hold the worker queue until the pump has observed EOF. No sleep or live backend.
+        pump.join().unwrap();
+        assert!(!driver.cx.ended.load(Ordering::SeqCst));
+        assert!(!driver.cx.paths.read_state().unwrap().status.is_over());
+        worker.run(rx.try_recv().unwrap()); // text
+        worker.run(rx.try_recv().unwrap()); // Done
+        assert!(!driver.cx.ended.load(Ordering::SeqCst));
+        let blocks = read_blocks(&worker.ws, &worker.mode_key, &topic);
+        let Block::Turn { answer, meta, .. } = blocks.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(answer.trim(), "made it");
+        let id = TurnMeta::parse(meta).unwrap().checkpoint.unwrap();
+        assert!(prism_core::checkpoint::can_undo(
+            root,
+            &worker.mode_key,
+            &id
+        ));
+        worker.run(rx.try_recv().unwrap()); // EOF
+        assert!(driver.cx.ended.load(Ordering::SeqCst));
+        assert_eq!(
+            driver.cx.paths.read_state().unwrap().status,
+            Status::Stopped
+        );
+        prism_core::checkpoint::undo(root, &worker.mode_key, &id).unwrap();
+        assert!(!root.join("added").exists());
+    }
+
+    #[test]
+    fn a_replaced_stream_cannot_end_the_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (driver, mut worker, rx) = paused_chat(dir.path());
+        let (handle, wire) = session::new_session();
+        let (control, events) = handle.into_parts();
+        let pump = worker.watch_session(control, events, 0, true);
+        drop(wire.events);
+        pump.join().unwrap();
+        driver.live.lock().unwrap().gen += 1;
+        worker.run(rx.try_recv().unwrap());
+        assert!(!driver.cx.ended.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interrupt_still_reaches_a_session_draining_after_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut driver, mut worker, rx) = paused_chat(dir.path());
+        let (handle, wire) = session::new_session();
+        driver.live.lock().unwrap().control = Some(handle.control());
+        driver.control("stop");
+        worker.run(rx.try_recv().unwrap());
+        driver.control("interrupt");
+        assert!(matches!(wire.cmds.try_recv(), Ok(session::Cmd::Close)));
+        assert!(matches!(wire.cmds.try_recv(), Ok(session::Cmd::Interrupt)));
     }
 
     #[test]
