@@ -1054,8 +1054,10 @@ const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
   outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
   tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
-  // The saved chat to open with the next session (`new` or its id), and what the session says.
-  want: 'new', topics: null,
+  // What the next session opens: `auto` (no preference: the project was opened, so a running
+  // session of it is attached), `new` (a new chat was asked for: never an existing session), or
+  // a saved chat's id; and what the session says.
+  want: 'auto', topics: null,
   // Files this chat's tool calls changed and files sent with its messages, as they stream in.
   changed: new Set(), shared: new Set(),
   // The chat's mode (ask, code, plan) as the session says it; a pick made before the session
@@ -1083,9 +1085,9 @@ async function choicesFor(path) {
   try { models.byPath.set(path, await rpc.call('chat.choices', { path })); } catch (e) { /* the ids show */ }
 }
 
-function pickKey() { return 'prism.chatmodel:' + (chat.path || ''); }
-function pick() {
-  try { return JSON.parse(localStorage.getItem(pickKey()) || 'null') || { model: 'auto', effort: null }; } catch (e) { return { model: 'auto', effort: null }; }
+function pickKey(path) { return 'prism.chatmodel:' + ((path === undefined ? chat.path : path) || ''); }
+function pick(path) {
+  try { return JSON.parse(localStorage.getItem(pickKey(path)) || 'null') || { model: 'auto', effort: null }; } catch (e) { return { model: 'auto', effort: null }; }
 }
 function setPick(p) {
   localStorage.setItem(pickKey(), JSON.stringify(p));
@@ -1234,7 +1236,7 @@ function chatTitle() {
   if (t && t.name) return t.name;
   const live = (nav.chats.get(chat.path) || []).find((c) => c.session && c.session === chat.id);
   if (live) return live.title;
-  return chat.id || chat.want !== 'new' ? 'Chat' : 'New chat';
+  return chat.id || (chat.want !== 'new' && chat.want !== 'auto') ? 'Chat' : 'New chat';
 }
 
 function chatView() {
@@ -1409,12 +1411,21 @@ function status() {
 function resetChat(path, want) {
   // Leave the old session's stream (the session itself keeps running).
   if (chat.id && chat.attached) rpc.call('session.detach', { id: chat.id }).catch(() => {});
+  // Messages of the old chat not delivered yet stay with that chat: they go on to its session
+  // (a flush running for them carries on; a dropped link sends them when it is back).
+  const left = chat.outbox.length ? chat.outbox : null;
+  if (left) {
+    away.set(left, {
+      gen: chat.gen, path: chat.path, id: chat.id, want: chat.want, topics: chat.topics,
+      modelSet: chat.modelSet || null, modeWant: chat.modeWant,
+    });
+  }
   chat.gen++;
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [],
-    want: want || 'new', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
+    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], modelSet: null, reopened: false,
+    want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
     curTurn: null, editing: null, follow: false, quietDone: false, window: null,
@@ -1422,6 +1433,7 @@ function resetChat(path, want) {
   side.info = null;
   side.ask++;
   $('#view-chat').dataset.built = '-';
+  if (left) deliver(left, away.get(left).gen);
 }
 
 async function openChat() {
@@ -1440,10 +1452,15 @@ async function join() {
   if (!chat.path || chat.attached || !rpc.up) return;
   const gen = chat.gen;
   if (!chat.id) {
-    if (chat.want !== 'new') { flush(true); return; }
+    // A new chat that was asked for never joins a session that runs already (nor do the
+    // messages typed in it); a saved chat opens its own.
+    if (chat.want === 'new') { status(); return flush(); }
+    if (chat.want !== 'auto') { flush(true); return; }
     let rows;
     try { rows = (await rpc.call('sessions', { path: chat.path })).sessions || []; } catch (e) { return failed(e); }
-    if (gen !== chat.gen) return;
+    // A message typed meanwhile made this a new chat.
+    if (gen !== chat.gen || chat.id || chat.attached) return;
+    if (chat.want !== 'auto') return join();
     const live = rows.find((r) => !r.stale && r.status !== 'stopped' && r.status !== 'error');
     if (!live) { status(); return flush(); }
     chat.id = live.id;
@@ -1470,16 +1487,29 @@ function attach(gen) {
     chat.seq = p.seq;
     onEvent(p.event);
   }).then((r) => {
-    if (gen !== chat.gen) return;
+    // A chat that moved on to another session meanwhile (its holder was replaced) keeps it.
+    if (gen !== chat.gen || chat.id !== id) return;
     chat.attached = false;
-    if (r && r.end === 'stopped') {
-      chat.id = null; chat.seq = 0; chat.busy = false;
+    if (r && (r.end === 'stopped' || r.end === 'gone')) {
+      chat.id = null; chat.seq = 0; chat.busy = false; chat.status = null;
       if (chat.topics && chat.topics.chat) chat.want = chat.topics.chat;
+      else if (chat.want === 'auto') chat.want = 'new';
+      // A holder that died is not a session that ended: a saved chat opens again at once (once;
+      // after that, or for a chat with no record, the next message does it), said in red.
+      if (r.end === 'gone') {
+        const reopen = chat.want !== 'new' && !chat.reopened;
+        chat.reopened = true;
+        note(reopen ? 'The program running this chat stopped. Opening the chat again…' : 'The program running this chat stopped. Send a message to go on: the chat opens again.', true);
+        status();
+        return flush(reopen);
+      }
       note('This session has ended. Send a message to go on.');
       status();
+      // Messages waiting for it go to the chat opened again.
+      flush();
     }
   }, (e) => {
-    if (gen !== chat.gen) return;
+    if (gen !== chat.gen || chat.id !== id) return;
     chat.attached = false;
     if (!e.link) { chat.id = null; chat.seq = 0; failed(e); }
   });
@@ -1494,6 +1524,7 @@ function failed(e) {
     not_initialised: 'This folder is not set up for Prism yet.',
     bad_path: 'This project folder was not found.',
     not_found: 'That chat is gone.',
+    reopen_failed: 'This chat could not be opened again, so the message was not sent. Try again in a moment.',
   };
   note(words[e.type] || 'That did not work. Try again.', true, words[e.type] ? null : e.message);
   status();
@@ -1669,16 +1700,19 @@ function send(text, quiet) {
   for (const a of sent) { const r = relPath(a.path); if (r) chat.shared.add(r); }
   const device = command || quiet ? null : deviceNow();
   if (device) { pickedEl = ''; attachDraw(); }
+  // Typed in a chat with no session yet: it belongs to this (new) chat, never to a session
+  // that is found running later (on a reconnect).
+  if (!chat.id && chat.want === 'auto') chat.want = 'new';
   chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device });
-  watchSend(cid, quiet);
+  watchSend(chat.outbox, cid, quiet);
   flush();
 }
 // Never silence: a choice made in a sheet shows "Sending…" at once; one still not delivered
 // after 5 s says so in plain words (and is sent when the link is back); a page that has heard
 // nothing for a while checks its link now instead of waiting for the call to time out.
 let sendNote = false;
-function watchSend(cid, quiet) {
-  const waiting = () => chat.outbox.some((m) => m.cid === cid);
+function watchSend(box, cid, quiet) {
+  const waiting = () => box.some((m) => m.cid === cid);
   if (quiet) { sendNote = true; setLink('Sending…', 'running'); }
   if (rpc.up && Date.now() - rpc.heard > 10000) rpc.check('send');
   setTimeout(() => {
@@ -1693,48 +1727,96 @@ function watchSend(cid, quiet) {
   }, 20000);
 }
 
-// Start the session for the chat that is wanted (a new one, or a saved one).
-async function startSession(gen) {
-  chat.starting = true; status();
-  const p = pick();
+// Start the session for the chat that is wanted (a new one, or a saved one). `box`: the queue
+// it is started for, which may belong to a chat left meanwhile (it then gets the session, and the
+// screen does not follow it).
+async function startSession(box, gen) {
+  const t = target(box, gen);
+  if (!t) return false;
+  if (gen === chat.gen) { chat.starting = true; status(); }
+  const p = pick(t.path);
+  let id;
   try {
-    const params = { path: chat.path, routed: true, chat: chat.want || 'new' };
+    const params = { path: t.path, routed: true, chat: t.want && t.want !== 'auto' ? t.want : 'new' };
     if (p.model && p.model !== 'auto') params.model = p.model;
     if (p.effort !== null && p.effort !== undefined) params.effort = p.effort;
-    const r = await rpc.call('session.start', params);
-    if (gen !== chat.gen) return false;
-    chat.id = r.id; chat.seq = 0;
-  } finally { chat.starting = false; }
+    id = (await rpc.call('session.start', params)).id;
+  } finally { if (gen === chat.gen) chat.starting = false; }
+  const now = target(box, gen);
+  if (!now) return false;
+  now.id = id;
+  if (gen !== chat.gen) return true;
+  // A saved chat opened again in place (its session ended or its holder died) replays its
+  // conversation: the screen starts over from the note that says why, so nothing shows twice;
+  // messages still waiting show again as they reach the chat.
+  if (t.want && t.want !== 'new' && t.want !== 'auto' && chat.el && chat.el.querySelector('.app-msg')) {
+    chat.el.replaceChildren(...[...chat.el.querySelectorAll('.app-note.error')].slice(-1));
+    for (const m of box) chat.own.delete(m.cid);
+    Object.assign(chat, { tools: new Map(), partial: null, partialText: '', turn: null, turnTexts: [], lastGroup: null, curTurn: null, asks: new Map(), lastAnswer: null, checkpoints: new Map() });
+  }
+  chat.seq = 0;
   attach(gen);
   return true;
 }
 
+// Queues of chats left before their messages were delivered (outbox -> what it goes to: path,
+// id, want, topics, modelSet, modeWant, gen), and the queues a flush is sending now.
+const away = new Map();
+const sending = new WeakSet();
+// What the queue `box` of chat generation `gen` goes to: the chat on screen, or the one it was
+// typed in when that chat was left.
+function target(box, gen) { return gen === chat.gen && box === chat.outbox ? chat : away.get(box) || null; }
+
 // Send what is waiting, in order; a dropped connection keeps it for the reconnect. The holder
 // ignores a `cid` it already has, so a resend never doubles a message. `open`: start the
 // session now even with nothing to send (a saved chat shows its conversation).
-async function flush(open) {
-  if (chat.flushing || (!chat.outbox.length && !open) || !rpc.up || !chat.path) return;
-  chat.flushing = true;
-  if (sendNote && chat.outbox.length) setLink('Sending…', 'running');
-  const gen = chat.gen;
+function flush(open) { return deliver(chat.outbox, chat.gen, open); }
+// Each queue is sent on its own: a message leaves its queue only when its own send was taken,
+// so a chat switched to meanwhile is never touched, and its flush never waits for this one.
+async function deliver(box, gen, open) {
+  let t = target(box, gen);
+  if (!t || sending.has(box) || (!box.length && !open) || !rpc.up || !t.path) return;
+  sending.add(box);
+  const here = () => gen === chat.gen && box === chat.outbox;
+  if (here() && sendNote && box.length) setLink('Sending…', 'running');
   try {
-    if (open && !chat.id && !(await startSession(gen))) return;
-    while (chat.outbox.length && gen === chat.gen) {
-      if (!chat.id && !(await startSession(gen))) return;
-      const m = chat.outbox[0];
-      if (chat.modelSet) { const w = chat.modelSet; chat.modelSet = null; await w; }
-      if (chat.modeWant) {
-        const mode = chat.modeWant;
-        await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'mode', mode });
-        chat.mode = mode; chat.modeWant = null;
+    if (open && !t.id && !(await startSession(box, gen))) return;
+    while (box.length) {
+      t = target(box, gen);
+      if (!t) return;
+      if (!t.id && !(await startSession(box, gen))) return;
+      t = target(box, gen);
+      if (!t) return;
+      const m = box[0];
+      if (t.modelSet) { const w = t.modelSet; t.modelSet = null; await w; }
+      t = target(box, gen);
+      if (!t) return;
+      if (t.modeWant) {
+        const mode = t.modeWant;
+        await rpc.call('session.control', { path: t.path, id: t.id, cmd: 'mode', mode });
+        if (here()) chat.mode = mode;
+        t = target(box, gen);
+        if (!t) return;
+        if (t.modeWant === mode) t.modeWant = null;
       }
+      const id = t.id;
       try {
-        await rpc.call('session.send', { path: chat.path, id: chat.id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
-        chat.outbox.shift();
+        await rpc.call('session.send', { path: t.path, id, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
+        const i = box.findIndex((x) => x.cid === m.cid);
+        if (i >= 0) box.splice(i, 1);
       } catch (e) {
+        // Its session ended, or its holder is gone: the chat opens again and the message goes there.
         if (e.type === 'session_ended' || e.type === 'not_found') {
-          if (chat.topics && chat.topics.chat) chat.want = chat.topics.chat;
-          chat.id = null;
+          // Once more at most: a chat whose new holder is gone again is not opened over and over.
+          m.reopens = (m.reopens || 0) + 1;
+          if (m.reopens > 2) throw Object.assign(new Error(e.message), { type: 'reopen_failed' });
+          t = target(box, gen);
+          if (!t) return;
+          if (t.id === id) {
+            if (t.topics && t.topics.chat) t.want = t.topics.chat;
+            t.id = null;
+            if (here()) { chat.attached = false; chat.seq = 0; chat.busy = false; }
+          }
           continue;
         }
         throw e;
@@ -1742,13 +1824,18 @@ async function flush(open) {
     }
   } catch (e) {
     if (!e.link) {
-      chat.outbox = [];
-      failed(e);
+      // Only this queue's messages: they could not be sent, and the person is told.
+      box.splice(0);
+      if (here()) failed(e);
+      else toast('A message in a chat you left could not be sent. Open that chat and send it again.');
     }
   } finally {
-    chat.flushing = false;
-    if (sendNote && !chat.outbox.length && rpc.up) { sendNote = false; setLink(null); }
-    status();
+    sending.delete(box);
+    if (!box.length) away.delete(box);
+    if (here()) {
+      if (sendNote && !box.length && rpc.up) { sendNote = false; setLink(null); }
+      status();
+    }
   }
 }
 
@@ -5042,6 +5129,8 @@ $('#stop-keep').addEventListener('click', () => $('#confirm-stop').close());
 $('#stop-yes').addEventListener('click', stopNow);
 rpc.onUp(async () => {
   await loadProjects();
+  // Messages of chats left while the link was down go to their own sessions now.
+  for (const [box, t] of away) deliver(box, t.gen);
   if (chat.path) { loadChoices(); await join(); status(); }
   if (app.tab === 'runs') runsReconnected();
   if (app.tab === 'files' && files.path) openFiles();

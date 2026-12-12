@@ -952,30 +952,52 @@ let page;
     await log.getByText('echo an older conversation').waitFor({ timeout: 20000 });
     check((await crumbs.innerText()).includes('older conversation') || (await crumbs.innerText()).includes('Chat started'), 'the top bar shows the chat name');
     await shot(page, 'unsaved-chat-open');
-    // A chat whose holder died before its record filled (the web service stopped mid-way): it is
-    // still in the menu, titled by its first message, and opens with its earlier messages.
+    // A holder killed the way a crash does it: no goodbye, its files left as they are (and the
+    // fake claude it ran goes too).
+    const dead = (pid) => { try { return /^\S+ \(.*\) [ZX]/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch (e) { return true; } };
+    const crash = async (id) => {
+      let pid;
+      for (let i = 0; i < 40 && !pid; i++) { pid = stateOf(id).pid; if (!pid) await page.waitForTimeout(50); }
+      check(pid > 0, `the holder of ${id} has a pid`);
+      const kids = [];
+      try {
+        for (const t of fs.readdirSync(`/proc/${pid}/task`)) {
+          try { kids.push(...fs.readFileSync(`/proc/${pid}/task/${t}/children`, 'utf8').split(/\s+/).filter(Boolean)); } catch (e) {}
+        }
+      } catch (e) {}
+      try { process.kill(pid, 'SIGKILL'); } catch (e) {}
+      for (const k of kids) { try { process.kill(Number(k), 'SIGKILL'); } catch (e) {} }
+      for (let i = 0; i < 100 && !dead(pid); i++) await page.waitForTimeout(50);
+      check(dead(pid), `the holder of ${id} is killed`);
+    };
+    const liveOf = (id) => path.join(ROOT, 'other/.prism/runs/live', id);
+    const stateOf = (id) => { try { return JSON.parse(fs.readFileSync(path.join(liveOf(id), 'state.json'), 'utf8')); } catch (e) { return {}; } };
+    const eventsOf = (id) => { try { return fs.readFileSync(path.join(liveOf(id), 'events.jsonl'), 'utf8'); } catch (e) { return ''; } };
+    // A chat whose holder died in its first turn (the web service stopped mid-way): the record has
+    // the message and no session yet, Claude's transcript has the turn. It is still in the menu,
+    // titled by its first message, and opens with its earlier messages and answer.
+    const TD = process.env.PRISM_TEST_DIR;
+    fs.writeFileSync(path.join(TD, 'tools.Tell me about the project.'), '');
+    fs.writeFileSync(path.join(TD, 'pause.Tell me about the project.'), '30');
     const orphan = await page.evaluate(async (p) => {
       const r = await rpc.call('session.start', { path: p, chat: 'new' });
       await rpc.call('session.send', { path: p, id: r.id, text: 'Tell me about the project.' });
       return r.id;
     }, otherPath);
-    const liveDir = path.join(ROOT, 'other/.prism/runs/live', orphan);
     let ostate = {};
     for (let i = 0; i < 60; i++) {
-      try { ostate = JSON.parse(fs.readFileSync(path.join(liveDir, 'state.json'), 'utf8')); } catch (e) {}
-      if (ostate.chat && ostate.session_id && /Tell me about the project/.test(fs.readFileSync(path.join(liveDir, 'events.jsonl'), 'utf8'))) break;
+      ostate = stateOf(orphan);
+      let rec = '';
+      try { rec = ostate.chat ? fs.readFileSync(path.join(ROOT, 'other/.prism/chats', ostate.chat, 'index.json'), 'utf8') : ''; } catch (e) {}
+      if (ostate.session_id && /Tell me about the project/.test(rec)) break;
       await page.waitForTimeout(500);
     }
-    try { process.kill(ostate.pid, 'SIGKILL'); } catch (e) {}
-    await page.waitForTimeout(500);
-    // Long enough ago for its heartbeat to have run out.
-    ostate.heartbeat = 0;
-    fs.writeFileSync(path.join(liveDir, 'state.json'), JSON.stringify(ostate));
-    const idxFile = path.join(ROOT, 'other/.prism/chats', ostate.chat, 'index.json');
-    const idx = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
-    for (const t of idx.threads) { t.messages = []; t.label = ''; t.session = ostate.session_id; }
-    idx.name = '';
-    fs.writeFileSync(idxFile, JSON.stringify(idx));
+    check(ostate.status === 'working', 'the first turn is still running when its holder dies');
+    await crash(orphan);
+    fs.rmSync(path.join(TD, 'tools.Tell me about the project.'));
+    fs.rmSync(path.join(TD, 'pause.Tell me about the project.'));
+    const idx = JSON.parse(fs.readFileSync(path.join(ROOT, 'other/.prism/chats', ostate.chat, 'index.json'), 'utf8'));
+    check(idx.threads[0].session === '', 'the record has no session yet, as a crash leaves it');
     const tdir = path.join(process.env.WEB_HOME, '.claude/projects/orphan');
     fs.mkdirSync(tdir, { recursive: true });
     fs.writeFileSync(path.join(tdir, `${ostate.session_id}.jsonl`), [
@@ -986,10 +1008,98 @@ let page;
     await openProject('other');
     await openMenu();
     await menu.locator('.app-navchat', { hasText: /^Tell me about the project/ }).waitFor({ timeout: 20000 });
-    check(true, 'a chat whose holder died before its record filled is in the menu with its first message as title');
+    check(true, 'a chat whose holder died in its first turn is in the menu with its first message as title');
     await menu.locator('.app-navchat', { hasText: /^Tell me about the project/ }).click();
     await log.getByText('It is a show controller.').waitFor({ timeout: 20000 });
     check(await log.getByText('Tell me about the project.').count() > 0, 'the recovered chat opens with its earlier messages');
+    const resumed = await page.evaluate(() => chat.id);
+    await page.waitForFunction(() => chat.id && !chat.starting, null, { timeout: 20000 });
+    check(fs.readFileSync(path.join(ROOT, 'other/.prism/chats', ostate.chat, 'index.json'), 'utf8').includes(ostate.session_id), `the chat goes on in the session its holder had (${resumed})`);
+
+    // An explicit new chat never joins a session that runs already: a link drop before its first
+    // message reached Prism, the message queued, and the reconnect send it to a chat of its own.
+    const earlier = await page.evaluate((p) => rpc.call('sessions', { path: p }).then((r) => r.sessions), otherPath);
+    check(earlier.some((r) => !r.stale && r.status !== 'stopped' && r.status !== 'error'), 'another session of the project is live');
+    // New chat of this project (the menu's first New chat is the first project's).
+    await page.evaluate(() => newChat());
+    await page.getByText('Ask Claude about other').waitFor();
+    const linkDown = () => page.evaluate(() => { window.__connect = rpc.connect; rpc.connect = () => {}; rpc.drop(rpc.ws, 'test'); });
+    // Back the way a phone comes back (pageshow, online): the retry timer is replaced, not doubled.
+    const linkUp = () => page.evaluate(() => { rpc.connect = window.__connect; rpc.wake('online'); });
+    await linkDown();
+    await page.getByText('Reconnecting…').waitFor();
+    await box.fill('which chat am I in');
+    await box.press('Enter');
+    check(await page.evaluate(() => chat.outbox.length) === 1, 'the message waits while the link is down');
+    await linkUp();
+    await log.getByText('echo which chat am I in').waitFor({ timeout: 20000 });
+    const fresh = await page.evaluate(() => chat.id);
+    check(!earlier.some((r) => r.id === fresh), `the new chat got a session of its own (${fresh})`);
+    check(earlier.every((r) => !eventsOf(r.id).includes('which chat am I in')), 'no other conversation got the message');
+
+    // Switching chats while a message waits for its acknowledgement: each message reaches its own
+    // chat, and the chat switched to sends at once.
+    await page.evaluate(() => {
+      const real = rpc.call.bind(rpc);
+      window.__call = rpc.call;
+      rpc.call = (m, p, n, ms) => {
+        const r = real(m, p, n, ms);
+        return m === 'session.send' && p.text === 'slow ack' ? r.then((v) => new Promise((ok) => setTimeout(() => ok(v), 3000))) : r;
+      };
+    });
+    await box.fill('slow ack');
+    await box.press('Enter');
+    // New chat of this project (the menu's first New chat is the first project's).
+    await page.evaluate(() => newChat());
+    await page.getByText('Ask Claude about other').waitFor();
+    check(await page.evaluate(() => away.size) === 1, 'the left chat keeps its waiting message');
+    await box.fill('in the second chat');
+    await box.press('Enter');
+    await log.getByText('echo in the second chat').waitFor({ timeout: 20000 });
+    const second = await page.evaluate(() => chat.id);
+    check(second !== fresh, 'the second chat has a session of its own');
+    for (let i = 0; i < 40 && !eventsOf(fresh).includes('echo slow ack'); i++) await page.waitForTimeout(250);
+    check(eventsOf(fresh).includes('echo slow ack') && !eventsOf(second).includes('slow ack'), 'the slow message reached the chat it was typed in');
+    await page.waitForFunction(() => !away.size && !chat.outbox.length, null, { timeout: 10000 });
+    check(!eventsOf(fresh).includes('in the second chat'), 'the second chat\'s message went nowhere else');
+    await page.evaluate(() => { rpc.call = window.__call; });
+    // A message typed while the link is down, then the chat left: it still goes to its own chat.
+    await linkDown();
+    await page.getByText('Reconnecting…').waitFor();
+    await box.fill('left behind');
+    await box.press('Enter');
+    await page.evaluate(() => newChat());
+    check(await page.evaluate(() => away.size) === 1, 'the left chat keeps its message while the link is down');
+    await linkUp();
+    for (let i = 0; i < 60 && !eventsOf(second).includes('echo left behind'); i++) await page.waitForTimeout(250);
+    check(eventsOf(second).includes('echo left behind'), 'a message of a chat left while offline reaches that chat when the link is back');
+    check(!eventsOf(fresh).includes('left behind'), 'and no other chat');
+    await page.waitForFunction(() => !away.size, null, { timeout: 10000 });
+
+    // A holder killed while the page looks at its chat: the next message is not lost to it. The
+    // chat opens again and the message is answered there, once.
+    await openMenu();
+    await menu.locator('.app-navchat', { hasText: /^which chat/ }).first().click();
+    await log.getByText('echo which chat am I in').waitFor({ timeout: 20000 });
+    await page.waitForFunction((id) => chat.id === id && chat.attached, fresh, { timeout: 10000 });
+    await crash(fresh);
+    await box.fill('after the crash');
+    await box.press('Enter');
+    await log.getByText('echo after the crash').waitFor({ timeout: 30000 });
+    check(await log.locator('.app-msg.user', { hasText: /^after the crash$/ }).count() === 1, 'the message shows once');
+    const healed = await page.evaluate(() => chat.id);
+    check(healed !== fresh && !eventsOf(fresh).includes('echo after the crash'), `the chat went on in a new holder (${healed})`);
+    check(await log.getByText('echo which chat am I in').count() === 1, 'the conversation shows once after it opened again');
+    await shot(page, 'holder-crash-recovered');
+    // Killed while nothing is sent: the page sees it, says so in red, and opens the chat again.
+    await crash(healed);
+    await log.locator('.app-note.error', { hasText: 'The program running this chat stopped' }).waitFor({ timeout: 20000 });
+    await page.waitForFunction((id) => chat.id && chat.id !== id && chat.attached, healed, { timeout: 20000 });
+    await shot(page, 'holder-crash-noticed');
+    await box.fill('still there');
+    await box.press('Enter');
+    await log.getByText('echo still there').waitFor({ timeout: 20000 });
+    check(true, 'a holder that died is noticed and the chat goes on');
     await openProject('demo');
 
     // Settings: a memory is listed, added and removed; Check setup; theme.
