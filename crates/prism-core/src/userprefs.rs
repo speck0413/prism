@@ -206,6 +206,15 @@ pub fn layered_at(
             )
         })
         .collect();
+    // Every initialized project carries router = "auto". It must not turn rating
+    // back on or replace the user's own command. A project can still turn it off.
+    if merged.get("chat").and_then(|c| c.get("router")).is_some() {
+        if let Some(toml::Value::Table(chat)) = theirs.get_mut("chat") {
+            if chat.get("router").and_then(|v| v.as_str()).map(str::trim) == Some("auto") {
+                chat.remove("router");
+            }
+        }
+    }
     merge(&mut merged, theirs);
     Ok((toml::to_string(&merged)?, warnings))
 }
@@ -336,6 +345,18 @@ mod tests {
         assert!(warn.iter().any(|w| w.contains("models.qwen4.base_url")
             && w.contains("u.toml")
             && w.contains("p.toml")));
+    }
+
+    #[test]
+    fn a_projects_default_router_respects_the_users_choice() {
+        let t = tempfile::tempdir().unwrap();
+        let (u, p) = (t.path().join("u.toml"), t.path().join("p.toml"));
+        w(&p, include_str!("defaults/prism.toml"));
+        for router in ["off", "my-router"] {
+            w(&u, &format!("[chat]\nrouter = {router:?}\n"));
+            let (text, _) = layered_at(None, &u, &p).unwrap();
+            assert_eq!(Config::parse(&text).unwrap().chat.router, router);
+        }
     }
 
     #[test]
