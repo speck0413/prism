@@ -33,6 +33,7 @@ run_escalated: Trying again in a new session on {{model}}.
 run_up_empty: {{from}} changed no file. Spent ${{spent}} so far. Trying once more in a new session on {{model}}, which costs more.
 run_up_gaveup: {{from}} gave up. Spent ${{spent}} so far. Trying once more in a new session on {{model}}, which costs more.
 run_up_capped: Not stepping up to {{model}}: today's limit for models outside the picker is used (${{spent}} of ${{cap}}).
+run_no_verdict: The agent did not confirm it finished, and there was no check to verify the work.
 run_nothing_changed: Nothing changed: the agent edited no file, so this is not done. Its last reply is below.
 run_what_empty: changed no file
 run_what_gaveup: gave up

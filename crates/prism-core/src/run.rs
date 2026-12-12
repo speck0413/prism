@@ -882,8 +882,9 @@ fn run_locked(
             Some(c) => c,
             // Nothing the agent did not write to judge by: the agent's word stands, and says so.
             None if need == Tests::Off && missing.is_none() && pending_tests.is_empty() => {
-                // The agent's word stands, but only when it says it is done: a
-                // `changes_needed` is not a verdict that ends the run done.
+                if signal == Signal::Done {
+                    return Ok(Outcome::Done);
+                }
                 if signal == Signal::ChangesNeeded {
                     return held(
                         say(
@@ -893,7 +894,7 @@ fn run_locked(
                         &note,
                     );
                 }
-                return Ok(Outcome::Done);
+                return held(say("run_no_verdict", &[]), "");
             }
             None if !pending_tests.is_empty() => {
                 // Nothing ran, so there is nothing to review: today's stop.

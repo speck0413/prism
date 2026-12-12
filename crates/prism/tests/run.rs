@@ -459,6 +459,17 @@ fn a_test_in_a_usual_folder_or_one_the_check_runs_is_frozen_but_new_tests_are_al
 }
 
 #[test]
+fn an_unchecked_run_needs_a_valid_done_signal() {
+    for reply in ["All done.", "SIGNAL: unknown"] {
+        let env = Env::new(Some(""));
+        env.write("CLAUDE.md", GOOD_RULES);
+        std::fs::write(env.path("t/reply.1"), reply).unwrap();
+        let out = env.with(&["run", "make it work"], "");
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    }
+}
+
+#[test]
 fn the_exit_code_follows_the_verdict_not_the_agents_changes_needed_word() {
     // No check to judge by: a `changes_needed` is never "done".
     let env = Env::new(Some(""));
