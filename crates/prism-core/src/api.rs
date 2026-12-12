@@ -60,7 +60,8 @@ pub fn session_rows(ws: &Folder) -> Vec<SessionRow> {
     detached::list(ws)
         .into_iter()
         .map(|s| SessionRow {
-            stale: s.is_stale(&cfg),
+            // Its holder is gone: the heartbeat ran out, or the process is no more.
+            stale: s.is_gone(&cfg),
             heartbeat_age: detached::now().saturating_sub(s.heartbeat),
             status: s.status.name().to_string(),
             id: s.id,

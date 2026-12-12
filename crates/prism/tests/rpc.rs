@@ -1279,6 +1279,85 @@ fn a_chat_whose_record_never_filled_is_listed_and_seeded_from_its_transcript() {
     r.close();
 }
 
+/// Kill a holder the way a crash does (no goodbye, its files left as they are), and the fake
+/// claude it runs. Returns once the holder's process is gone.
+fn crash_holder(pid: u64) {
+    let pid = pid.to_string();
+    let kids: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| c.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .collect();
+    std::process::Command::new("kill")
+        .args(["-KILL", &pid])
+        .status()
+        .unwrap();
+    for k in kids {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &k])
+            .stderr(Stdio::null())
+            .status();
+    }
+    poll("the holder to be gone", || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // Gone, or a zombie its parent (the test's server) has not reaped yet.
+        (stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z")).then_some(())
+    });
+}
+
+#[test]
+fn a_message_for_a_holder_that_died_is_refused_and_its_viewers_are_told() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path": p, "id": id, "text": "hello", "cid": "c1"}));
+    t.wait_text(&t.proj(), &id, "echo hello");
+    t.wait_status(&t.proj(), &id, "idle");
+    // A phone stays attached while the holder dies.
+    let mut viewer = Rpc::open(&t);
+    let attach = viewer.send("session.attach", json!({"path": p, "id": id}));
+    viewer.note("session.viewers");
+    crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
+    // Its heartbeat is still fresh: a message now would never run, so it is not taken.
+    let (kind, msg) = r.fail(
+        "session.send",
+        json!({"path": p, "id": id, "text": "anyone there?", "cid": "c2"}),
+    );
+    assert_eq!(kind, "session_ended", "{msg}");
+    let inbox = std::fs::read_to_string(t.live_dir(&t.proj(), &id).join("inbox.jsonl")).unwrap();
+    assert!(!inbox.contains("anyone there?"), "{inbox}");
+    assert_eq!(t.state(&t.proj(), &id)["status"], "stopped");
+    // The attached viewer hears that it ended, and how.
+    let end = viewer.response(attach)["result"]["end"].clone();
+    assert!(end == "gone" || end == "stopped", "{end}");
+    viewer.close();
+    r.close();
+}
+
+#[test]
+fn an_attached_viewer_is_told_when_the_holder_dies() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.wait_status(&t.proj(), &id, "idle");
+    let attach = r.send("session.attach", json!({"path": p, "id": id}));
+    r.note("session.viewers");
+    crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
+    assert_eq!(r.response(attach)["result"]["end"], "gone");
+    assert_eq!(t.state(&t.proj(), &id)["status"], "stopped");
+    r.close();
+}
+
 #[test]
 fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
     let t = T::new();

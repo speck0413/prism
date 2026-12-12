@@ -607,7 +607,7 @@ fn chats_list(c: &Call) -> Res {
     // A chat runs in at most one holder; several chats of a folder may be live at once.
     let live: HashMap<String, (String, &'static str)> = detached::list(&ws)
         .into_iter()
-        .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
+        .filter(|s| !s.chat.is_empty() && !s.status.is_over() && !s.is_gone(&cfg))
         .map(|s| (s.chat.clone(), (s.id.clone(), s.status.name())))
         .collect();
     // A chat whose holder died before its record filled has no messages: they come back from
@@ -688,7 +688,7 @@ fn chats_list(c: &Call) -> Res {
     // of its own (`live:<session>`), titled by its first message, and opened by attaching.
     for s in detached::list(&ws)
         .into_iter()
-        .filter(|s| s.chat.is_empty() && !s.status.is_over() && !s.is_stale(&cfg))
+        .filter(|s| s.chat.is_empty() && !s.status.is_over() && !s.is_gone(&cfg))
     {
         let title = match first_message(&ws, &s.id) {
             Some(t) => title_of(&t),
@@ -907,6 +907,8 @@ fn session_attach(c: &Call) -> Res {
     // The model choice the holder keeps (`""`: Auto), told on attaching and whenever it changes,
     // so every viewer's picker shows what will answer.
     let mut shown_pin: Option<String> = None;
+    let ws = c.ws().ok();
+    let mut looked = Instant::now();
     let end = loop {
         if beat.elapsed() >= Duration::from_secs(2) {
             beat = Instant::now();
@@ -958,6 +960,13 @@ fn session_attach(c: &Call) -> Res {
         }
         if over && quiet {
             break "stopped";
+        }
+        // A holder that died says nothing more: the viewer is told, once its last events are out.
+        if quiet && looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            if ws.as_ref().is_some_and(|ws| holder_gone(ws, &paths)) {
+                break "gone";
+            }
         }
         std::thread::sleep(TICK);
     };
@@ -1012,10 +1021,44 @@ fn session_send(c: &Call) -> Res {
             format!("session {} has ended", c.session_id()?),
         ));
     }
+    // A message for a holder that is gone would never run: refused, so the client opens the
+    // chat again (a resend with the same `cid` is still taken once).
+    if let Ok(ws) = c.ws() {
+        if holder_gone(&ws, &paths) {
+            return Err(err(
+                ErrorKind::SessionEnded,
+                format!("the program holding session {} stopped", c.session_id()?),
+            ));
+        }
+    }
     paths
         .send_routed(text, c.opt_str("cid")?, &opts)
         .map_err(internal)?;
     Ok(json!({ "ok": true }))
+}
+
+/// The session is not over, yet no holder runs it (its process is gone, or its heartbeat ran
+/// out), also after a moment for a holder that hands over to a new one (which writes its own pid
+/// as it starts). Such a session is marked stopped, so every list and viewer sees it ended.
+fn holder_gone(ws: &Workspace, paths: &Paths) -> bool {
+    let cfg = detached::settings(ws);
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Some(s) = paths.read_state() else {
+            return false;
+        };
+        if !s.is_gone(&cfg) {
+            return false;
+        }
+        if Instant::now() >= end {
+            let mut s = s;
+            s.status = detached::Status::Stopped;
+            s.updated = detached::now();
+            let _ = paths.write_state(&s);
+            return true;
+        }
+        std::thread::sleep(TICK);
+    }
 }
 
 /// A session that has ended takes no more commands.

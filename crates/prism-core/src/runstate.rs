@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Whether a process with this id is running.
+/// Whether a process with this id is running (an ended one not yet reaped is not).
 pub(crate) fn pid_alive(pid: u32) -> bool {
     if cfg!(windows) {
         // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
@@ -20,7 +20,12 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
             });
     }
     if std::path::Path::new("/proc/self").exists() {
-        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+        // A process that ended and that its parent has not reaped yet (a zombie) runs no more.
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let state = stat.rsplit_once(')').map_or("", |(_, rest)| rest.trim_start());
+        return !(state.starts_with('Z') || state.starts_with('X'));
     }
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])

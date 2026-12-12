@@ -102,6 +102,13 @@ impl State {
     pub fn is_stale(&self, cfg: &crate::config::DetachedConfig) -> bool {
         !self.status.is_over() && now().saturating_sub(self.heartbeat) > cfg.stale_secs
     }
+    /// Not over, yet no holder runs it: its process is gone (a recorded pid that is no longer a
+    /// running process), or its heartbeat ran out (a pid that was reused, or a holder that hangs).
+    /// A message left for it would never run.
+    pub fn is_gone(&self, cfg: &crate::config::DetachedConfig) -> bool {
+        !self.status.is_over()
+            && (self.is_stale(cfg) || (self.pid != 0 && !crate::runstate::pid_alive(self.pid)))
+    }
 }
 
 /// The path of the program this process runs, as a file that can be looked at again later (on
@@ -556,5 +563,34 @@ mod tests {
         assert!(s.is_stale(&crate::config::DetachedConfig::default()));
         s.status = Status::Stopped;
         assert!(!s.is_stale(&crate::config::DetachedConfig::default()));
+    }
+
+    #[test]
+    fn gone_means_a_dead_pid_or_an_old_heartbeat() {
+        let cfg = crate::config::DetachedConfig::default();
+        // This process runs and beats.
+        let mut s = State::new("a", "m");
+        assert!(!s.is_gone(&cfg));
+        // A holder killed a moment ago: its heartbeat is fresh, its pid is no process.
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) { &["/C", "exit"][..] } else { &[][..] })
+            .spawn()
+            .unwrap();
+        s.pid = child.id();
+        // Ended and not reaped yet (as a holder its server started is): gone already.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !s.is_gone(&cfg) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(s.is_gone(&cfg), "an ended, unreaped holder is gone");
+        child.wait().unwrap();
+        assert!(s.is_gone(&cfg), "a dead pid with a fresh heartbeat is gone");
+        // A live pid whose heartbeat ran out (a reused pid, a hung holder) is gone too.
+        s.pid = std::process::id();
+        s.heartbeat -= 100;
+        assert!(s.is_gone(&cfg));
+        // Over is over, not gone.
+        s.status = Status::Stopped;
+        assert!(!s.is_gone(&cfg));
     }
 }
