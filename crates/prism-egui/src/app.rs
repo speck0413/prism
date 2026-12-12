@@ -77,7 +77,7 @@ pub(crate) enum Msg {
     /// The folder dialog came back at once with nothing: no dialog could be shown (no desktop
     /// portal), so the person types the path instead.
     PickerMissing,
-    Ws(u64, WsEvent),
+    Ws(WsEvent),
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, prism_core::stream::Event),
     ChatEnded(u64),
@@ -122,13 +122,15 @@ impl Problem {
 
 #[derive(Clone)]
 pub(crate) struct Bus {
-    tx: Sender<Msg>,
+    tx: Sender<(u64, Msg)>,
+    // Workers clone the bus when they start, before the next folder can open.
+    ws_gen: u64,
     pub(crate) ctx: egui::Context,
 }
 
 impl Bus {
     pub fn send(&self, m: Msg) {
-        let _ = self.tx.send(m);
+        let _ = self.tx.send((self.ws_gen, m));
         self.ctx.request_repaint();
     }
     pub fn wake(&self) {
@@ -216,12 +218,11 @@ impl Drop for WsState {
 pub struct App {
     pub(crate) cfg: AppConfig,
     pub(crate) bus: Bus,
-    rx: Receiver<Msg>,
+    rx: Receiver<(u64, Msg)>,
     pub(crate) settings: Settings,
     pub(crate) look: Look,
     pub(crate) last_class: Option<Width>,
     pub(crate) ws: Option<WsState>,
-    ws_gen: u64,
     pub(crate) auth: Option<auth::Status>,
     auth_inflight: bool,
     pub(crate) sign_in: SignIn,
@@ -294,13 +295,13 @@ impl App {
         let mut app = Self {
             bus: Bus {
                 tx,
+                ws_gen: 0,
                 ctx: ctx.clone(),
             },
             rx,
             look,
             last_class: None,
             ws: None,
-            ws_gen: 0,
             auth: None,
             auth_inflight: false,
             sign_in: SignIn::Idle,
@@ -685,8 +686,23 @@ impl App {
         }
     }
 
+    fn reset_workspace(&mut self) {
+        self.bus.ws_gen += 1;
+        self.plan = PlanState::default();
+        self.board = Default::default();
+        self.tree = Default::default();
+        self.chat = ChatState::default();
+        self.runs = RunsState::default();
+        self.context = ContextState::default();
+        self.setup = SetupState::default();
+        self.hints.clear();
+        self.banner = None;
+        self.drawer = None;
+        self.dash.dirty = true;
+    }
+
     pub(crate) fn open_workspace(&mut self, root: &Path) {
-        self.ws_gen += 1;
+        self.reset_workspace();
         let ws = Workspace::at(root);
         let api = prism_core::api::LocalWorkspace::shared(ws.clone());
         let stop = self.watch_events(&api);
@@ -698,14 +714,6 @@ impl App {
         let _ = self.cfg.registry.touch(&prism_core::registry::Entry::local(
             abs.display().to_string(),
         ));
-        self.chat = ChatState::default();
-        self.runs = RunsState::default();
-        self.context = ContextState::default();
-        self.setup = SetupState::default();
-        self.hints.clear();
-        self.banner = None;
-        self.drawer = None;
-        self.dash.dirty = true;
         // Dashboard first when several workspaces are known; otherwise straight to Chat.
         self.main = if self.cfg.registry.list().len() > 1 {
             Main::Dashboard
@@ -715,7 +723,7 @@ impl App {
         self.ws = Some(WsState {
             ws: Some(ws),
             api,
-            gen: self.ws_gen,
+            gen: self.bus.ws_gen,
             stop,
             initialised,
         });
@@ -726,10 +734,10 @@ impl App {
     fn watch_events(&self, api: &Arc<dyn prism_core::api::Workspace>) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         let rx = api.watch();
-        let (bus, gen, flag) = (self.bus.clone(), self.ws_gen, stop.clone());
+        let (bus, flag) = (self.bus.clone(), stop.clone());
         std::thread::spawn(move || loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(e) => bus.send(Msg::Ws(gen, e)),
+                Ok(e) => bus.send(Msg::Ws(e)),
                 Err(RecvTimeoutError::Timeout) if !flag.load(Ordering::SeqCst) => {}
                 Err(_) => return,
             }
@@ -742,7 +750,7 @@ impl App {
         &mut self,
         remote: Arc<prism_core::remote::RemoteWorkspace>,
     ) {
-        self.ws_gen += 1;
+        self.reset_workspace();
         let api: Arc<dyn prism_core::api::Workspace> = remote;
         let stop = self.watch_events(&api);
         self.log(format!(
@@ -757,20 +765,12 @@ impl App {
                 api.host().unwrap_or_default(),
                 api.path(),
             ));
-        self.chat = ChatState::default();
-        self.runs = RunsState::default();
-        self.context = ContextState::default();
-        self.setup = SetupState::default();
-        self.hints.clear();
-        self.banner = None;
-        self.drawer = None;
-        self.dash.dirty = true;
         self.link_down = false;
         self.main = Main::Chat;
         self.ws = Some(WsState {
             ws: None,
             api,
-            gen: self.ws_gen,
+            gen: self.bus.ws_gen,
             stop,
             initialised: true,
         });
@@ -832,7 +832,24 @@ impl App {
     // ---- messages ----
 
     fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok(m) = self.rx.try_recv() {
+        while let Ok((gen, m)) = self.rx.try_recv() {
+            // Window-wide jobs survive a folder change. A late session still needs closing.
+            if self.ws.as_ref().is_none_or(|w| w.gen != gen) {
+                match &m {
+                    Msg::Wake
+                    | Msg::Auth(_)
+                    | Msg::Picked(_)
+                    | Msg::PickerMissing
+                    | Msg::Dashboard(_)
+                    | Msg::Connected(_)
+                    | Msg::ConnectProblem(_) => {}
+                    Msg::ChatStarted(_, Ok(s)) => {
+                        s.control.close();
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
             match m {
                 Msg::Wake => {}
                 Msg::Auth(s) => self.on_auth(s),
@@ -842,10 +859,7 @@ impl App {
                     self.log("no folder dialog could be shown; asking for the path");
                     self.path_dialog = Some((String::new(), true));
                 }
-                Msg::Ws(gen, e) if self.ws.as_ref().is_some_and(|w| w.gen == gen) => {
-                    self.on_ws_event(e)
-                }
-                Msg::Ws(..) => {}
+                Msg::Ws(e) => self.on_ws_event(e),
                 Msg::ChatStarted(g, r) => self.on_chat_started(g, r),
                 Msg::Chat(g, e) => self.on_chat_event(g, e),
                 Msg::ChatEnded(g) => self.on_chat_ended(g),
@@ -1190,5 +1204,47 @@ impl App {
     /// The items the "changed outside Prism" banner is about, when it shows (tests read it).
     pub fn reload_hint(&self) -> Option<Vec<String>> {
         self.chat.reload_hint.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop(root: &Path) -> App {
+        let mut cfg = AppConfig::production();
+        cfg.config_dir = root.join("config");
+        cfg.registry = prism_core::registry::Registry::at(root);
+        cfg.host_remote = false;
+        let mut app = App::new(&egui::Context::default(), cfg);
+        app.open_workspace(root);
+        app
+    }
+
+    #[test]
+    fn switching_folders_drops_the_previous_plan_draft() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut app = desktop(a.path());
+        app.plan.idea = "import A".into();
+        app.plan.input = "answer for A".into();
+        app.open_workspace(b.path());
+        assert!(app.plan.idea.is_empty() && app.plan.input.is_empty());
+    }
+
+    #[test]
+    fn switching_folders_ignores_late_chat_and_plan_results() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut app = desktop(a.path());
+        let old = app.bus.clone();
+        app.open_workspace(b.path());
+        // Both folders have the same local chat and plan counters.
+        old.send(Msg::ChatStarted(0, Err("failed in A".into())));
+        old.send(Msg::Plan(0, PlanMsg::Partial("A".into())));
+        app.bus.send(Msg::Plan(0, PlanMsg::Partial("B".into())));
+        app.pump(&app.bus.ctx.clone());
+        assert!(!app.log_lines().iter().any(|l| l.contains("failed in A")));
+        assert_eq!(app.plan.partial, "B");
     }
 }

@@ -67,7 +67,7 @@ pub(crate) enum Item {
 }
 
 pub(crate) struct Started {
-    control: SessionControl,
+    pub(crate) control: SessionControl,
     model: String,
     limits: std::collections::BTreeMap<String, u64>,
     /// The whole context window of the model the chat was opened on (its own entry's
