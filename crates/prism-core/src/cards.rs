@@ -373,6 +373,9 @@ impl Plan {
             return false;
         }
         self.card_mut(id).held = on;
+        if !on {
+            self.release_waiting(id);
+        }
         true
     }
 
@@ -381,6 +384,7 @@ impl Plan {
             return false;
         }
         self.card_mut(id).dropped = true;
+        self.release_waiting(id);
         true
     }
 
@@ -415,10 +419,20 @@ impl Plan {
         c.status = Status::NotStarted;
         c.archived = false;
         c.fix_of = wrong;
+        c.commit.clear();
+        c.evidence.clear();
         c.reason.clear();
         c.detail.clear();
         c.waiting_on.clear();
         self.release_waiting(id);
+        if id != FINAL_ID && self.card(FINAL_ID).status == Status::Done {
+            let check = self.card_mut(FINAL_ID);
+            check.status = Status::NotStarted;
+            check.archived = false;
+            check.commit.clear();
+            check.evidence.clear();
+            check.detail.clear();
+        }
         true
     }
 

@@ -814,7 +814,14 @@ impl App {
                     p.move_card(&id, step);
                 }
                 Act::Hold(id, on) => {
-                    p.hold(&id, on);
+                    if !p.hold(&id, on) {
+                        self.plan.cards.notice = Some(prism_core::templates::message(
+                            Some(&ws),
+                            "card_started",
+                            &[],
+                        ));
+                        return;
+                    }
                     say = Some(if on {
                         format!("{id} is on hold; the build skips it.")
                     } else {
@@ -822,7 +829,14 @@ impl App {
                     });
                 }
                 Act::Drop(id) => {
-                    p.drop_card(&id);
+                    if !p.drop_card(&id) {
+                        self.plan.cards.notice = Some(prism_core::templates::message(
+                            Some(&ws),
+                            "card_started",
+                            &[],
+                        ));
+                        return;
+                    }
                     say = Some(format!("{id} is dropped; the build skips it."));
                 }
                 Act::MarkDone(id) => {

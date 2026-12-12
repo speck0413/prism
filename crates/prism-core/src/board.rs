@@ -126,6 +126,7 @@ pub fn column_of(p: &Plan, id: &str, running: bool, step: Option<&str>) -> Colum
     match c.status {
         Status::Done => Column::Done,
         Status::NeedsAttention => Column::NeedsYou,
+        Status::InProgress if !running => Column::Todo,
         Status::InProgress if step == Some("check") => Column::Checking,
         Status::InProgress => Column::Building,
         Status::NotStarted if (running && !c.held) || p.next_card == id => Column::Planned,
@@ -202,11 +203,8 @@ pub fn board(ws: &Workspace, running: &dyn Fn(&str) -> bool) -> Board {
         summary: main.map(|p| summary(ws, p)),
         ..Board::default()
     };
-    // A build in another process holds the run lock while one of its cards is in progress.
-    let locked = crate::runstate::RunLock::held(ws);
     for p in &plans {
-        let run =
-            running(&p.id) || (locked && p.cards.values().any(|c| c.status == Status::InProgress));
+        let run = running(&p.id) || crate::build::running(ws, &p.id);
         let mut total = 0;
         let mut done = 0;
         for t in &p.tickets {
@@ -347,6 +345,21 @@ mod tests {
         f.app = true;
         f.idea = "Excel clone".into();
         f.save(&ws).unwrap();
+        let _other = crate::runstate::RunLock::take(&ws).unwrap();
+        crate::runstate::set_step(&ws, "check");
+        let stale = board(&ws, &|_| false);
+        assert!(stale.column(Column::Checking).is_empty());
+        assert!(stale.column(Column::Building).is_empty());
+        let path = Plan::path(&ws, "plan-2").with_file_name("build.lock");
+        let active_lock = crate::detached::lock(&path, std::time::Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        crate::runstate::set_step(&ws, "check");
+        let active = board(&ws, &|_| false);
+        assert_eq!(active.column(Column::Checking).len(), 1);
+        assert_eq!(active.column(Column::Checking)[0].plan, "plan-2");
+        drop(active_lock);
+        drop(_other);
         let b = board(&ws, &|id| id == "plan-2");
         assert_eq!(b.groups.len(), 2);
         assert_eq!(b.groups[0].label, "The app (imported)");
@@ -357,7 +370,7 @@ mod tests {
             "the dropped card of each plan is left out"
         );
         assert_eq!(b.column(Column::Planned).len(), 1, "plan-2 builds");
-        assert_eq!(b.column(Column::Todo).len(), 1);
+        assert_eq!(b.column(Column::Todo).len(), 2);
         assert_eq!(b.summary.as_ref().unwrap().plan, "plan-1");
         let s = text(&ws, &b);
         assert!(s.starts_with("Board · 8 cards · 2 done"), "{s}");

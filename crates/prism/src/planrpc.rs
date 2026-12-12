@@ -378,7 +378,8 @@ pub fn get(ws: &Workspace, id: &str) -> Res {
     let p = {
         let _g = build::lock();
         let mut p = load(ws, id)?;
-        if building(ws, id).is_none() && !is_busy(ws, id) && p.recover() {
+        if building(ws, id).is_none() && !build::running(ws, id) && !is_busy(ws, id) && p.recover()
+        {
             p.save(ws).map_err(internal)?;
         }
         p
@@ -483,7 +484,7 @@ pub fn board(ws: &Workspace) -> Res {
     let running: Vec<&str> = b
         .groups
         .iter()
-        .filter(|g| building(ws, &g.plan).is_some())
+        .filter(|g| building(ws, &g.plan).is_some() || build::running(ws, &g.plan))
         .map(|g| g.plan.as_str())
         .collect();
     Ok(json!({
@@ -624,7 +625,12 @@ pub fn act(ws: &Workspace, id: &str, a: &Value) -> Res {
             }
             "hold" => {
                 need(&p)?;
-                p.hold(&card, on);
+                if !p.hold(&card, on) {
+                    return Err(err(
+                        ErrorKind::BadParams,
+                        prism_core::templates::message(Some(ws), "card_started", &[]),
+                    ));
+                }
                 if on {
                     format!("{card} is on hold; the build skips it.")
                 } else {
@@ -633,7 +639,12 @@ pub fn act(ws: &Workspace, id: &str, a: &Value) -> Res {
             }
             "drop" => {
                 need(&p)?;
-                p.drop_card(&card);
+                if !p.drop_card(&card) {
+                    return Err(err(
+                        ErrorKind::BadParams,
+                        prism_core::templates::message(Some(ws), "card_started", &[]),
+                    ));
+                }
                 format!("{card} is dropped; the build skips it.")
             }
             "mark_done" => {
@@ -845,4 +856,20 @@ pub fn build_stop(ws: &Workspace, id: &str, now: bool) -> Res {
         c.stop_after_card();
     }
     Ok(json!({ "stopping": true }))
+}
+
+#[test]
+fn stale_hold_and_drop_do_not_claim_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::at(dir.path());
+    let mut p = Plan::new("Notes");
+    p.tickets.push(plan::Ticket {
+        id: "T01".into(),
+        ..Default::default()
+    });
+    p.mark_done("T01");
+    p.save(&ws).unwrap();
+    for action in ["hold", "drop"] {
+        assert!(act(&ws, &p.id, &json!({"act": action, "card": "T01"})).is_err());
+    }
 }

@@ -170,7 +170,7 @@ fn pick(p: &mut Plan) -> Pick {
         } else {
             t.depends
                 .iter()
-                .filter(|d| ids.contains(d))
+                .filter(|d| p.ticket(d).is_some() && !p.card(d).dropped)
                 .cloned()
                 .collect()
         };
@@ -206,7 +206,9 @@ fn pick(p: &mut Plan) -> Pick {
             let dep = t
                 .depends
                 .iter()
-                .find(|d| p.card(d).status != Status::Done)
+                .find(|d| {
+                    p.ticket(d).is_some() && !p.card(d).dropped && p.card(d).status != Status::Done
+                })
                 .cloned()
                 .or_else(|| {
                     (t.id == FINAL_ID)
@@ -240,6 +242,20 @@ pub fn build(
     end
 }
 
+// The workspace run lock alone cannot tell a board which plan is building.
+fn plan_lock(ws: &Workspace, id: &str) -> std::path::PathBuf {
+    Plan::path(ws, id).with_file_name("build.lock")
+}
+
+pub fn running(ws: &Workspace, id: &str) -> bool {
+    std::fs::File::open(plan_lock(ws, id)).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
 fn build_cards(
     ws: &Workspace,
     plan_id: &str,
@@ -249,6 +265,9 @@ fn build_cards(
 ) -> Result<End> {
     // Checkout, staging and discard all use this worktree, including between cards.
     let run_lock = RunLock::take(ws)?;
+    let _plan_lock = crate::detached::lock(&plan_lock(ws, plan_id), std::time::Duration::ZERO)?
+        .ok_or_else(|| anyhow!(crate::templates::message(Some(ws), "run_busy", &[])))?;
+    crate::runstate::clear_step(ws);
     let branch = {
         let _g = lock();
         let mut p = Plan::load(ws, plan_id).ok_or_else(|| anyhow!("The plan is gone."))?;
@@ -1207,6 +1226,41 @@ mod tests {
             End::NeedsYou
         );
         assert_eq!(status(&ws, &id, "T01"), Status::NeedsAttention);
+    }
+
+    #[test]
+    fn reopening_a_passed_card_runs_the_updated_final_check() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let mut r = ScriptRunner::default();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        edit(&ws, &id, |p| {
+            assert!(p.reopen("T01", "also check colour"));
+            assert_eq!(p.card(FINAL_ID).status, Status::NotStarted);
+        })
+        .unwrap();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T01", "FINAL", "T01", "FINAL"]);
+        let p = Plan::load(&ws, &id).unwrap();
+        assert!(p
+            .ticket(FINAL_ID)
+            .unwrap()
+            .spec
+            .contains("also check colour"));
+    }
+
+    #[test]
+    fn a_held_prerequisite_blocks_until_released() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[]), tk("T02", &["T01"])]);
+        edit(&ws, &id, |p| p.hold("T01", true)).unwrap();
+        let mut r = ScriptRunner::default();
+        assert_eq!(
+            build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
+            End::NeedsYou
+        );
+        assert!(runs(&r).is_empty());
+        edit(&ws, &id, |p| p.hold("T01", false)).unwrap();
+        build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap();
+        assert_eq!(runs(&r), ["T01", "T02", "FINAL"]);
     }
 
     #[test]
