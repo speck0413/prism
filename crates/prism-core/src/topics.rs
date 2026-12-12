@@ -674,6 +674,19 @@ pub fn fresh_cost(cfg: &TopicsConfig) -> f64 {
 // ---- topic files ----------------------------------------------------------------------------
 
 /// The workspace-relative path of a thread's transcript file (what the agent is told).
+/// The backend session the chat's last holder that no longer runs had (from its state, where the
+/// holder keeps it from the start of each turn), when no thread of the chat has it already.
+fn held_session(ws: &Workspace, index: &Index) -> Option<String> {
+    let cfg = crate::detached::settings(ws);
+    crate::detached::list(ws)
+        .into_iter()
+        .filter(|s| s.chat == index.chat && !s.session_id.is_empty())
+        .filter(|s| s.status.is_over() || s.is_gone(&cfg))
+        .max_by_key(|s| s.updated)
+        .map(|s| s.session_id)
+        .filter(|sid| !index.threads.iter().any(|t| &t.session == sid))
+}
+
 pub fn topic_file_rel(chat: &str, thread: &str) -> String {
     format!(".prism/chats/{chat}/topics/{thread}.md")
 }
@@ -1072,22 +1085,44 @@ impl Topics {
         self.record_turn(&session, &backend, &[]);
     }
 
-    /// Fill a saved chat whose record has no messages (its holder died before the record
-    /// filled) from Claude's transcript of the thread's session. True when it got messages.
+    /// Fill a saved chat whose record has no messages (its holder died before the record filled)
+    /// from Claude's transcript of the thread's session. A thread whose first turn never finished
+    /// has no session in the record yet (it is kept when a turn ends), but its holder knew it from
+    /// the start of that turn: the session of the chat's last holder that is no longer running is
+    /// taken then, and the messages recorded before the holder died come back from the transcript
+    /// with their answers. True when it got messages.
     pub fn seed_from_transcript(ws: &Workspace, cfg: &TopicsConfig, chat: &str) -> bool {
-        let Some(index) = Index::load(ws, chat) else {
+        let Some(mut index) = Index::load(ws, chat) else {
             return false;
         };
         let t = index.current();
-        if !t.messages.is_empty() || t.session.is_empty() {
+        // A branch starts from a fork of another session: not a first turn of its own.
+        let first_turn = t.session.is_empty() && t.fork_from.is_none();
+        if !first_turn && (!t.messages.is_empty() || t.session.is_empty()) {
             return false;
         }
-        let (session, backend) = (t.session.clone(), t.backend.clone());
+        let session = if first_turn {
+            match held_session(ws, &index) {
+                Some(s) => s,
+                None => return false,
+            }
+        } else {
+            t.session.clone()
+        };
+        let backend = t.backend.clone();
         let (turns, at) =
             crate::claude::transcript::load(&crate::claude::transcript::config_dirs(), &session);
         let turns: Vec<_> = turns.into_iter().map(|x| (x.user, x.answer, x.msg)).collect();
         if turns.is_empty() {
             return false;
+        }
+        if first_turn {
+            // What was recorded of the unfinished turn is in the transcript too: taken from there.
+            let th = index.current_mut();
+            th.session = session;
+            th.messages.clear();
+            th.turns = 0;
+            let _ = std::fs::remove_file(topic_file(ws, chat, &th.id));
         }
         let mut topics = Self::from_index(ws, cfg, &backend, index);
         topics.seed(&turns, at);

@@ -1359,6 +1359,82 @@ fn an_attached_viewer_is_told_when_the_holder_dies() {
 }
 
 #[test]
+fn a_holder_killed_in_its_first_turn_comes_back_with_its_session() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let chat = poll("the chat in the state", || {
+        t.state(&t.proj(), &id)["chat"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+    });
+    // A first turn that is still working when the holder dies.
+    std::fs::write(t.p("t/tools.hang"), "").unwrap();
+    std::fs::write(t.p("t/pause.hang"), "30").unwrap();
+    r.call("session.send", json!({"path": p, "id": id, "text": "hang"}));
+    let sid = poll("the holder to know its session", || {
+        t.state(&t.proj(), &id)["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    });
+    let index = t.proj().join(format!(".prism/chats/{chat}/index.json"));
+    poll("the message in the record", || {
+        std::fs::read_to_string(&index)
+            .ok()
+            .filter(|s| s.contains("hang"))
+    });
+    crash_holder(t.state(&t.proj(), &id)["pid"].as_u64().unwrap());
+    // What a crash leaves: the record has the message and no session yet; Claude's transcript
+    // has the turn so far.
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
+    assert_eq!(rec["threads"][0]["session"], "", "{rec}");
+    let dir = t.p("rhome/.claude/projects/p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{sid}.jsonl")),
+        concat!(
+            r#"{"type":"user","message":{"content":"hang"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"h1","message":{"content":[{"type":"text","text":"Looking into it."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    // Opened again, the chat carries on in the same session, with its first turn in the record.
+    let again = r.call("session.start", json!({"path": p, "chat": chat}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.wait_text(&t.proj(), &again, "Looking into it.");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&index).unwrap()).unwrap();
+    assert_eq!(rec["threads"][0]["session"], sid.as_str(), "{rec}");
+    assert_eq!(rec["threads"][0]["messages"], json!(["hang"]), "{rec}");
+    r.call("session.send", json!({"path": p, "id": again, "text": "next"}));
+    t.wait_text(&t.proj(), &again, "echo next");
+    let starts: usize = std::fs::read_to_string(t.p("t/starts"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let args = argv(&t, starts);
+    assert!(
+        args.windows(2).any(|w| w[0] == "--resume" && w[1] == sid),
+        "{args:?}"
+    );
+    r.call(
+        "session.control",
+        json!({"path": p, "id": again, "cmd": "stop"}),
+    );
+    r.close();
+}
+
+#[test]
 fn a_chat_holder_runs_slash_commands_and_topics_like_the_chat_windows() {
     let t = T::new();
     let mut r = Rpc::open(&t);
