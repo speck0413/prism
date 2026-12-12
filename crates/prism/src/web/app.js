@@ -1052,7 +1052,7 @@ function handoffCard(e) {
 // whole conversation shows; a new one starts with the first message.
 const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
-  outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
+  drafts: [], outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
   tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
   // What the next session opens: `auto` (no preference: the project was opened, so a running
   // session of it is attached), `new` (a new chat was asked for: never an existing session), or
@@ -1436,11 +1436,13 @@ function resetChat(path, want) {
   if (chat.id && chat.attached) rpc.call('session.detach', { id: chat.id }).catch(() => {});
   // Messages of the old chat not delivered yet stay with that chat: they go on to its session
   // (a flush running for them carries on; a dropped link sends them when it is back).
-  const left = chat.outbox.length ? chat.outbox : null;
+  const input = $('#message');
+  if (chat.restored && input?.value && !chat.editing) chat.drafts.unshift(input.value);
+  const left = chat.outbox.length || chat.drafts.length ? chat.outbox : null;
   if (left) {
     away.set(left, {
       path: chat.path, id: chat.id, want: chat.want, topics: chat.topics,
-      modeWant: chat.modeWant,
+      modeWant: chat.modeWant, drafts: chat.drafts,
     });
   }
   for (const a of chat.attach) dropPreview(a);
@@ -1448,7 +1450,7 @@ function resetChat(path, want) {
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], pick: null, modelError: null, reopened: false,
+    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
@@ -1596,6 +1598,7 @@ function submit() {
   const files = chat.attach.filter((a) => a.state === 'done');
   if ((!text && !files.length) || !chat.path) return;
   if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
+  chat.restored = false;
   box.value = '';
   box.style.height = 'auto';
   updateSend();
@@ -1615,6 +1618,7 @@ function submit() {
     chip();
   }
   send(text, false);
+  showDraft();
 }
 
 // ---- attachments: photos and files picked or pasted are uploaded to the project at once, shown
@@ -1809,17 +1813,21 @@ function reclaimQueue() {
     chat.outbox = box;
     chat.modeWant = t.modeWant;
     chat.id = chat.id || t.id;
+    chat.drafts = t.drafts;
+    showDraft();
     return;
   }
 }
 
-function restoreDraft(text) {
-  note('Not sent: ' + text, true);
+// Refused text stays out of automatic retries. Offer one draft at a time
+// without replacing a newer message or an edit.
+function showDraft() {
   const input = $('#message');
-  if (input && !input.value && !chat.editing) {
-    input.value = text;
-    input.dispatchEvent(new Event('input'));
-  }
+  if (!chat.drafts.length || !input || input.value || chat.editing) return;
+  input.value = chat.drafts.shift();
+  chat.restored = true;
+  note('Not sent: ' + input.value, true);
+  input.dispatchEvent(new Event('input'));
 }
 
 // Send what is waiting, in order; a dropped connection keeps it for the reconnect. The holder
@@ -1843,18 +1851,20 @@ async function deliver(box, open) {
       t = target(box);
       if (!t) return;
       const m = box[0];
-      if (t.modeWant) {
-        const mode = t.modeWant;
-        await rpc.call('session.control', { path: t.path, id: t.id, cmd: 'mode', mode });
-        if (here()) chat.mode = mode;
-        t = target(box);
-        if (!t) return;
-        if (t.modeWant === mode) t.modeWant = null;
-      }
       const id = t.id;
       // A model choice goes in its place among the messages.
       const choice = m.model !== undefined;
+      let settingMode = !!t.modeWant;
       try {
+        if (t.modeWant) {
+          const mode = t.modeWant;
+          await rpc.call('session.control', { path: t.path, id: t.id, cmd: 'mode', mode });
+          if (here()) chat.mode = mode;
+          t = target(box);
+          if (!t) return;
+          if (t.modeWant === mode) t.modeWant = null;
+        }
+        settingMode = false;
         if (choice) await rpc.call('session.model', { path: t.path, id, model: m.model, effort: m.effort });
         else await rpc.call('session.send', { path: t.path, id, model: m.pick.model || 'auto', effort: m.pick.effort, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         const i = box.findIndex((x) => x.cid === m.cid);
@@ -1876,7 +1886,7 @@ async function deliver(box, open) {
         }
         // A choice the session refused: it is dropped and the person is told; the messages after
         // it still carry their own choices.
-        if (choice && !e.link) {
+        if (choice && !settingMode && !e.link) {
           const i = box.findIndex((x) => x.cid === m.cid);
           if (i >= 0) box.splice(i, 1);
           if (here()) modelFailed(m, e);
@@ -1888,17 +1898,19 @@ async function deliver(box, open) {
     }
   } catch (e) {
     if (!e.link) {
-      // A refusal belongs only to the head. Keep its text available to copy.
+      // A refusal belongs only to the head, even after a chat switch.
       const refused = box.shift();
+      const owner = target(box);
+      if (owner && refused?.text) owner.drafts.push(refused.text);
       if (here()) {
         failed(e);
-        if (refused?.text) restoreDraft(refused.text);
+        showDraft();
       } else toast('A message in a chat you left could not be sent. Open that chat and send it again.');
       if (box.length) queueMicrotask(() => deliver(box));
     }
   } finally {
     sending.delete(box);
-    if (!box.length) away.delete(box);
+    if (!box.length && !away.get(box)?.drafts.length) away.delete(box);
     if (here()) {
       if (sendNote && !box.length && rpc.up) { sendNote = false; setLink(null); }
       status();

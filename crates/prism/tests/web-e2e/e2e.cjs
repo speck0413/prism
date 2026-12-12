@@ -1131,6 +1131,31 @@ let page;
     await log.getByText('echo after returning').waitFor({ timeout: 20000 });
     check(eventsOf(second).includes('echo before leaving'), 'the send behind the refusal reached its chat');
     await page.evaluate(() => { rpc.call = window.__call; });
+    // A late refusal belongs to the chat we left, even after its queue empties.
+    await page.evaluate((other) => {
+      rpc.call = (method, p, ...rest) => method === 'session.send'
+        ? Promise.reject(Object.assign(new Error('refused'), { type: 'version' }))
+        : window.__call.call(rpc, method, p, ...rest);
+      send('background draft');
+      switchChat(other);
+    }, { id: stateOf(fresh).chat, session: fresh });
+    check(await box.inputValue() === '', 'a late refusal never fills a different chat');
+    await page.evaluate((back) => { rpc.call = window.__call; switchChat(back); },
+      { id: stateOf(second).chat, session: second });
+    check(await box.inputValue() === 'background draft', 'the refused text follows its own chat');
+    await box.press('Enter');
+    await log.getByText('echo background draft').waitFor({ timeout: 20000 });
+    await page.evaluate(() => {
+      rpc.call = (method, p, ...rest) => method === 'session.control' && p.cmd === 'mode'
+        ? Promise.reject(Object.assign(new Error('refused'), { type: 'version' }))
+        : window.__call.call(rpc, method, p, ...rest);
+      chat.modeWant = 'ask';
+      send('mode draft');
+    });
+    check(await box.inputValue() === 'mode draft', 'a failed mode change keeps the unsent message');
+    await page.evaluate(() => { rpc.call = window.__call; });
+    await box.press('Enter');
+    await log.getByText('echo mode draft').waitFor({ timeout: 20000 });
     // A message typed while the link is down, then the chat left: it still goes to its own chat.
     await linkDown();
     await page.getByText('Reconnecting…').waitFor();
@@ -1151,6 +1176,7 @@ let page;
     await log.getByText('echo which chat am I in').waitFor({ timeout: 20000 });
     await page.waitForFunction((id) => chat.id === id && chat.attached, fresh, { timeout: 10000 });
     await crash(fresh);
+    await page.evaluate(() => { chat.modeWant = 'ask'; });
     await box.fill('after the crash');
     await box.press('Enter');
     await log.getByText('echo after the crash').waitFor({ timeout: 30000 });
