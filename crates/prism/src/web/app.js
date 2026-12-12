@@ -1681,7 +1681,9 @@ function attachDraw() {
 }
 async function attachFiles(list) {
   if (!chat.path) return;
+  const gen = chat.gen;
   for (const file of list) {
+    if (gen !== chat.gen) return;
     const name = file.name || (file.type.startsWith('image/') ? `image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}` : 'file');
     if (file.size > MAX_UPLOAD) { toast(`${name} is over 20 MB.`); continue; }
     if (!file.size) { toast(`${name} is empty.`); continue; }
@@ -1694,6 +1696,7 @@ async function attachFiles(list) {
       if (!r.ok) throw new Error(j.error || "It couldn't be uploaded.");
       a.path = j.path; a.state = 'done';
     } catch (e) {
+      if (gen !== chat.gen) return;
       a.state = 'error'; a.error = "Couldn't upload";
       toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${name} couldn't be uploaded.`);
     }

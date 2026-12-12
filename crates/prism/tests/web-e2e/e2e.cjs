@@ -258,9 +258,29 @@ let page;
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'the reload shows the conversation once');
 
-    // The menu switches project; coming back shows the conversation again.
+    // Leave the project while the first file of a batch is still uploading.
+    const uploads = [];
+    let releaseUpload;
+    const paused = new Promise((resolve) => { releaseUpload = resolve; });
+    await page.route('**/api/upload?*', async (route) => {
+      uploads.push(new URL(route.request().url()).searchParams.get('name'));
+      await paused;
+      await route.continue();
+    });
+    const uploading = page.waitForRequest('**/api/upload?*');
+    await page.evaluate(() => {
+      window.batch = attachFiles(['first.txt', 'second.txt'].map((name) => new File(['private'], name)));
+    });
+    await uploading;
     await openProject('other');
     await page.getByText('Ask Claude about other').waitFor();
+    releaseUpload();
+    await page.evaluate(() => window.batch);
+    await page.unroute('**/api/upload?*');
+    check(uploads.join() === 'first.txt', 'leaving the chat stops the rest of the upload batch');
+    check(await page.locator('.app-chip').count() === 0, 'the new project has no attachment from the old one');
+
+    // Coming back shows the conversation again.
     await openProject('demo');
     await log.getByText('echo again').waitFor({ timeout: 20000 });
     check(await log.getByText('echo hello').count() === 1, 'switching back shows the conversation once');
