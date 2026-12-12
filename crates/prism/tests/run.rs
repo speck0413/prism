@@ -1208,3 +1208,38 @@ echo '{"type":"agent_settled","aborted":false}'
         "{retry}"
     );
 }
+
+#[test]
+fn dispatch_budget_stops_review_at_the_run_limit() {
+    let env = Env::new(Some("true"));
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    let t = set_toml(&t, "review", "enabled", "true");
+    let t = t.replace("run_usd = 10.0", "run_usd = 0.01");
+    assert!(t.contains("run_usd = 0.01"));
+    std::fs::write(cfg, t).unwrap();
+    let out = env.with(&["run", "--headless", "check the list"], "");
+    assert_eq!(env.calls(), 1, "{}", text(&out));
+    assert!(text(&out).contains("run budget"), "{}", text(&out));
+}
+
+#[test]
+fn dispatch_budget_stops_escalation_after_a_failed_check() {
+    let env = Env::new(Some("test -f built"));
+    let ws = prism_core::workspace::Workspace::at(env.workspace());
+    let cfg = prism_core::config::Config::load(&ws).unwrap();
+    let prefs = env.path("state/prefs");
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::write(
+        prefs.join("prism.toml"),
+        format!(
+            "[route]\nhidden = [{:?}]\nabove_pick_usd_per_day = 0.0\n",
+            cfg.route.medium
+        ),
+    )
+    .unwrap();
+    env.hook(2, "touch built");
+    let out = env.with(&["run", "--headless", "check the list"], "");
+    assert_eq!(env.calls(), 1, "{}", text(&out));
+    assert!(text(&out).contains("today's limit"), "{}", text(&out));
+}

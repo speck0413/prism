@@ -639,25 +639,15 @@ fn run_locked(
         let rung = &rungs[ri];
         let last_rung = ri + 1 >= rungs.len();
         state.rung = ri;
-        let left = (cfg.budget.run_usd > 0.0).then_some(cfg.budget.run_usd - state.spent_usd);
-        if left.is_some_and(|l| l <= 0.0) {
-            return Ok(Outcome::NeedsYou {
-                why: say(
-                    "budget_spent",
-                    &[
-                        ("spent", &format!("{:.2}", state.spent_usd)),
-                        ("limit", &cfg.budget.run_usd.to_string()),
-                    ],
-                ),
-            });
-        }
+        let max_budget_usd = match dispatch_budget(ws, setup, &rung.model, state.spent_usd) {
+            Ok(limit) => limit,
+            Err(stop) => return Ok(stop),
+        };
         // Nothing is sent to an agent after a gate file changed (by the last call, its check, or
         // anything else since the run's snapshot).
         if let Some(refused) = refuse_changed_gates(ws, gates) {
             return Ok(refused);
         }
-        let per_call = cfg.guard.max_budget_usd_per_call;
-        let max_budget_usd = left.filter(|l| per_call <= 0.0 || *l < per_call);
         // A session continues only on the model it ran on.
         let resume_id = resume
             .take()
@@ -827,10 +817,7 @@ fn run_locked(
             && start_tree.as_deref().is_some_and(|m| {
                 crate::checkpoint::changed_since(&ws.root, m).is_some_and(|f| f.is_empty())
             });
-        if (empty || signal == Signal::Blocked)
-            && !stepped
-            && can_step_up(cfg, setup, &rungs, ri, log)
-        {
+        if (empty || signal == Signal::Blocked) && !stepped && cfg.escalate.auto && !last_rung {
             stepped = true;
             let from = setup.model_words(&rung.model);
             let spent = spent_now.clone();
@@ -931,16 +918,22 @@ fn run_locked(
             match judge(need, zero, read_report(ws)) {
                 Judged::Pass if !reviewed => {
                     reviewed = true;
-                    let left = (cfg.budget.run_usd > 0.0)
-                        .then_some(cfg.budget.run_usd - state.spent_usd)
-                        .filter(|l| *l > 0.0);
+                    let model = match cfg.review.model.trim() {
+                        "" => &cfg.route.small,
+                        m => m,
+                    };
+                    let limit = match dispatch_budget(ws, setup, model, state.spent_usd) {
+                        Ok(limit) => limit,
+                        Err(stop) => return Ok(stop),
+                    };
                     let seen = review(
                         ws,
                         setup,
                         opts,
                         &request,
                         &pending_tests,
-                        left,
+                        model,
+                        limit,
                         &mut state,
                         log,
                     );
@@ -1045,34 +1038,49 @@ fn run_locked(
     }
 }
 
-/// Whether the run may take one more call on the next rung up: `[escalate] auto` is on, a rung
-/// is left, and a model outside the picker still has room under the daily cap (said in the log
-/// when it does not).
-fn can_step_up(
-    cfg: &Config,
+/// All implementation and review calls share the run limit and daily picker allowance.
+/// None leaves the configured per-call guard in force.
+fn dispatch_budget(
+    ws: &Workspace,
     setup: &Setup,
-    rungs: &[Rung],
-    ri: usize,
-    log: &mut dyn FnMut(&str),
-) -> bool {
-    if !cfg.escalate.auto || ri + 1 >= rungs.len() {
-        return false;
+    model: &str,
+    spent: f64,
+) -> Result<Option<f64>, Outcome> {
+    let cfg = &setup.config;
+    let mut left = (cfg.budget.run_usd > 0.0).then_some(cfg.budget.run_usd - spent);
+    if left.is_some_and(|l| l <= 0.0) {
+        return Err(Outcome::NeedsYou {
+            why: templates::message(
+                Some(ws),
+                "budget_spent",
+                &[
+                    ("spent", &format!("{spent:.2}")),
+                    ("limit", &cfg.budget.run_usd.to_string()),
+                ],
+            ),
+        });
     }
-    let to = &rungs[ri + 1].model;
-    let spent = crate::autoroute::spent_above_pick_today();
-    if room_for(cfg, to, spent) {
-        return true;
+    if crate::autoroute::above_pick(cfg, model) {
+        let today = crate::autoroute::spent_above_pick_today();
+        let cap = cfg.route.above_pick_usd_per_day;
+        if !room_for(cfg, model, today) {
+            return Err(Outcome::NeedsYou {
+                why: templates::message(
+                    Some(ws),
+                    "run_up_capped",
+                    &[
+                        ("model", &setup.model_words(model)),
+                        ("spent", &format!("{today:.2}")),
+                        ("cap", &format!("{cap:.2}")),
+                    ],
+                ),
+            });
+        }
+        let daily = cap - today;
+        left = Some(left.map_or(daily, |l| l.min(daily)));
     }
-    log(&templates::message(
-        None,
-        "run_up_capped",
-        &[
-            ("model", &setup.model_words(to)),
-            ("spent", &format!("{spent:.2}")),
-            ("cap", &format!("{:.2}", cfg.route.above_pick_usd_per_day)),
-        ],
-    ));
-    false
+    let per_call = cfg.guard.max_budget_usd_per_call;
+    Ok(left.filter(|l| per_call <= 0.0 || *l < per_call))
 }
 
 /// Whether a call on `model` fits: a model of the picker always does; one outside it only while
@@ -1138,7 +1146,8 @@ fn review(
     opts: &Opts,
     request: &str,
     tests: &[String],
-    left: Option<f64>,
+    model: &str,
+    max_budget_usd: Option<f64>,
     state: &mut RunState,
     log: &mut dyn FnMut(&str),
 ) -> Seen {
@@ -1147,19 +1156,15 @@ fn review(
         tests: None,
     };
     let cfg = &setup.config;
-    let model = match cfg.review.model.trim() {
-        "" => cfg.route.small.clone(),
-        m => m.to_string(),
-    };
     log(&templates::message(
         Some(ws),
         "run_review",
-        &[("model", &setup.model_words(&model))],
+        &[("model", &setup.model_words(model))],
     ));
     let agent = agents::Agent {
         name: "review".into(),
         description: String::new(),
-        model: Some(model.clone()),
+        model: Some(model.into()),
         tools: Some(["Read", "Grep", "Glob", "Bash"].map(String::from).to_vec()),
         subagent: false,
         backend: None,
@@ -1173,7 +1178,6 @@ fn review(
     } else {
         ""
     };
-    let per_call = cfg.guard.max_budget_usd_per_call;
     let call = Call {
         prompt: templates::text(
             Some(ws),
@@ -1185,10 +1189,10 @@ fn review(
             ],
         ),
         agent: Some(agent),
-        model: Some(model),
+        model: Some(model.into()),
         effort: Some(cfg.route.effort_small.clone()).filter(|e| !e.is_empty()),
         no_subagents: true,
-        max_budget_usd: left.filter(|l| per_call <= 0.0 || *l < per_call),
+        max_budget_usd,
         meta: Meta {
             agent: Some("review".into()),
             label: Some(request.chars().take(120).collect()),
@@ -1199,7 +1203,11 @@ fn review(
     let Ok(out) = dispatch(ws, setup, call) else {
         return none;
     };
-    state.spent_usd += out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+    let cost = out.done.as_ref().map_or(0.0, |d| d.cost_usd);
+    state.spent_usd += cost;
+    if crate::autoroute::above_pick(cfg, model) {
+        crate::autoroute::spend_above_pick(model, cost);
+    }
     state.save(ws);
     if out.error.is_some() || out.unavailable.is_some() || out.guard_tripped.is_some() {
         return none;
