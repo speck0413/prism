@@ -514,7 +514,7 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 },
             }],
             Some("agent_settled") => {
-                let failed = acc.error.is_some() && acc.last_text.is_empty();
+                let failed = acc.error.is_some();
                 let mut out: Vec<Event> = if failed {
                     acc.error
                         .as_deref()
@@ -774,6 +774,23 @@ mod tests {
             r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"Connection error."}}"#,
             r#"{"type":"agent_settled","aborted":false}"#,
         ]);
+        let Some(Event::Done(d)) = events.last() else {
+            panic!()
+        };
+        assert!(d.is_error);
+        assert_eq!(d.result, "Connection error.");
+    }
+
+    #[test]
+    fn partial_text_does_not_hide_a_failed_request() {
+        let events = run(&[
+            r#"{"type":"session","id":"s3"}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Partway through"}],"stopReason":"error","errorMessage":"Connection error."}}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ]);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Text { text } if text == "Partway through")));
         let Some(Event::Done(d)) = events.last() else {
             panic!()
         };
