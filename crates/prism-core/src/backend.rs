@@ -384,6 +384,20 @@ pub fn provider_of(config: &Config, name: &str) -> Option<&'static str> {
     provider_for_kind(&kind_of(config, name))
 }
 
+/// A backend that keeps no session (pi) cannot continue one: the call starts a new conversation
+/// instead, and the caller points its first message at the earlier messages. Every client (the
+/// holder, the desktop app, the terminal) decides it here, before [`preflight`]. True when a
+/// session id was dropped.
+pub fn drop_unresumable(backend: &dyn Backend, spec: &mut CallSpec) -> bool {
+    if spec.resume.is_none() || backend.capabilities().resume {
+        return false;
+    }
+    spec.resume = None;
+    spec.resume_at = None;
+    spec.fork_session = false;
+    true
+}
+
 /// Before starting a call: warn on stderr about features the backend lacks, and refuse to resume
 /// on a backend that cannot.
 pub fn preflight(backend: &dyn Backend, spec: &CallSpec) -> Result<()> {

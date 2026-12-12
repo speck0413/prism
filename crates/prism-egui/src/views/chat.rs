@@ -3847,6 +3847,11 @@ fn open(
         req.spec.deny.push(format!("Read(./{rel})"));
         req.spec.deny.push(format!("Read(./{rel}/**)"));
     }
+    // A saved chat of a backend that keeps no session (pi) goes on as a new conversation,
+    // pointed at the topic's file, the way its holder does.
+    if prism_core::backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
+        pointer = true;
+    }
     prism_core::backend::preflight(backend.as_ref(), &req.spec)?;
     let model = req.spec.model.clone();
     let limits = backend
@@ -3886,5 +3891,40 @@ fn _bus_is_send(_: Bus) {}
 impl ChatState {
     pub fn input_text(&self) -> String {
         self.input.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved pi chat reopened with the session id it kept: pi keeps no session, so the chat
+    /// goes on as a new conversation pointed at its topic's file instead of failing to start.
+    #[test]
+    fn a_saved_pi_chat_reopens_without_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        // Never the person's own settings: an isolated state folder (its own empty preferences).
+        std::env::set_var("PRISM_STATE_DIR", dir.path().join("state"));
+        let ws = Workspace::at(dir.path().join("p"));
+        std::fs::create_dir_all(&ws.root).unwrap();
+        prism_core::init::init(&ws.root).unwrap();
+        let cfg = std::fs::read_to_string(ws.config_path()).unwrap();
+        std::fs::write(
+            ws.config_path(),
+            cfg + "\n[models.qwen4]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"qwen4-35b-a3b\"\n",
+        )
+        .unwrap();
+        let (started, _events) = open(
+            &ws,
+            Some("pi-session-1"),
+            Some("qwen4"),
+            None,
+            Kind::Ask,
+            &[],
+            None,
+        )
+        .expect("a saved pi chat opens");
+        assert!(started.pointer, "the first message is pointed at the topic's file");
+        started.control.close();
     }
 }

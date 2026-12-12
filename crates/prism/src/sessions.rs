@@ -3258,8 +3258,7 @@ impl Worker {
         let backend = setup.backend(Some(&req.spec.backend))?;
         // A backend that keeps no session (pi) continues as a new conversation, pointed at the
         // topic's messages, wherever the old session id came from (a handover included).
-        if req.spec.resume.is_some() && !backend.capabilities().resume {
-            req.spec.resume = None;
+        if backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
             crossed = true;
         }
         if l.control.is_none() {

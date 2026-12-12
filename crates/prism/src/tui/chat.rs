@@ -510,6 +510,11 @@ impl App {
         }
         // The model chosen for the chat brings its own backend.
         let backend = setup.backend(Some(&req.spec.backend))?;
+        // One that keeps no session (pi) goes on as a new conversation, pointed at the topic's
+        // file, the way its holder does.
+        if prism_core::backend::drop_unresumable(backend.as_ref(), &mut req.spec) {
+            self.chat.acts.pointer = true;
+        }
         self.chat.model = req.spec.model.clone();
         self.chat.family = req.spec.family.clone();
         self.chat.effort = req.spec.effort.clone();
