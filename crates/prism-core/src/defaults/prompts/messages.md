@@ -303,6 +303,7 @@ build_comments_none: Comments read; no card needed to change.
 build_comments_error: Comments could not be read yet ({{why}}); they stay queued.
 build_comments_changed: Comments read; changed {{ids}}. {{note}}
 build_subfolder: This project is inside another Git repository. Open the repository's top folder to build.
+build_missing_base: Prism cannot find the starting commit for this build. Switch to your project branch before starting a new plan.
 build_no_check: No project check; the agent said it was done.
 build_final_acceptance: Every acceptance line of the plan holds in the finished app.
 build_tests_acceptance: A check that runs the plan's acceptance tests exists, and at least one test runs.
@@ -314,7 +315,7 @@ build_red_stopped: The agent stopped before this card was done. Show evidence ha
 build_green_tests: The check passed and {{n}} tests ran.
 build_green_one_test: The check passed and 1 test ran.
 run_no_tests_tail: The check exited 0 but reported no test run. The check script must write {"ran": N, "skipped": M} to the file named by $PRISM_TESTS from the test runner's own report, and a test for this card must run.
-run_skipped_tests_tail: Acceptance tests are still skipped. Un-skip each one and make it pass.
+run_skipped_tests_tail: Acceptance tests are still skipped. Leave the tests unchanged and report which card needs attention.
 run_no_check_tail: The project has no check yet. Make the check run the tests (the first card sets it up).
 push_needs_you_title: {{project}} needs you
 push_finished_title: {{project}}: finished

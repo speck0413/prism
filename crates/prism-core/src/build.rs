@@ -578,6 +578,7 @@ pub struct RealRunner {
     ws: Workspace,
     setup: crate::setup::Setup,
     cost: f64,
+    base: String,
 }
 
 impl RealRunner {
@@ -585,6 +586,7 @@ impl RealRunner {
         Ok(Self {
             ws: ws.clone(),
             setup: crate::setup::Setup::load(ws)?,
+            base: String::new(),
             cost: 0.0,
         })
     }
@@ -625,6 +627,17 @@ impl RealRunner {
         Ok(())
     }
 
+    fn build_base(&self, branch: &str) -> Result<String> {
+        let base = self
+            .git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/prism/bases/{branch}^{{commit}}"),
+            ])
+            .with_context(|| crate::templates::message(None, "build_missing_base", &[]))?;
+        Ok(base.trim().to_string())
+    }
+
     fn commit_all(&self, msg: &str) -> Result<()> {
         let mut a: Vec<String> = Vec::new();
         for (k, v) in [("user.name", "Prism"), ("user.email", "prism@localhost")] {
@@ -636,7 +649,11 @@ impl RealRunner {
                 a.push(format!("{k}={v}"));
             }
         }
-        a.extend(["commit", "-q", "-m", msg].map(String::from));
+        a.push("commit".into());
+        if !self.ok(&["rev-parse", "--verify", "HEAD"]) {
+            a.push("--allow-empty".into());
+        }
+        a.extend(["-q", "-m", msg].map(String::from));
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         self.git(&a).map(|_| ())
     }
@@ -654,21 +671,39 @@ impl Runner for RealRunner {
                 crate::templates::message(None, "build_subfolder", &[])
             );
         }
-        if self.ok(&[
-            "rev-parse",
+        let saved = format!("refs/prism/bases/{branch}");
+        let existing = self.ok(&[
+            "show-ref",
             "--verify",
-            "-q",
+            "--quiet",
             &format!("refs/heads/{branch}"),
-        ]) {
+        ]);
+        if existing {
+            self.base = self.build_base(branch)?;
             self.git(&["checkout", "-q", branch])?;
         } else {
-            self.git(&["checkout", "-q", "-b", branch])?;
+            let current = self
+                .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .unwrap_or_default();
+            if current.starts_with("prism/plan-") {
+                // A sibling plan starts with the person's snapshot, before any card ran.
+                let base = self.build_base(current.trim())?;
+                self.git(&["checkout", "-q", "-b", branch, &base])?;
+            } else {
+                self.git(&["checkout", "-q", "-b", branch])?;
+            }
         }
         // What was there before the build is committed first, so a discarded card never takes
         // the person's own work with it.
         self.stage()?;
-        if !self.ok(&["diff", "--cached", "--quiet"]) {
+        if !self.ok(&["diff", "--cached", "--quiet"])
+            || !self.ok(&["rev-parse", "--verify", "HEAD"])
+        {
             self.commit_all("Before the plan build")?;
+        }
+        if !existing {
+            self.base = self.git(&["rev-parse", "HEAD"])?.trim().to_string();
+            self.git(&["update-ref", &saved, &self.base])?;
         }
         Ok(())
     }
@@ -697,6 +732,7 @@ impl Runner for RealRunner {
             request: card_request(&self.ws, card),
             tests,
             own: own.clone(),
+            base: self.base.clone(),
             ..Opts::default()
         };
         let mut log = |_: &str| {};
@@ -736,10 +772,10 @@ impl Runner for RealRunner {
                 Outcome::GatesChanged { why } => return Ok(Verdict::GatesChanged(why)),
                 Outcome::Left => return Ok(Verdict::Red("The run was left.".into())),
                 Outcome::NothingChanged { .. } => {
-                    return Ok(Verdict::Red(say("run_nothing_changed")))
+                    return Ok(Verdict::Red(say("run_nothing_changed")));
                 }
                 Outcome::NoTests { why } | Outcome::Install { why } => {
-                    return Ok(ask_how_tests_run(tests, Verdict::Red(why)))
+                    return Ok(ask_how_tests_run(tests, Verdict::Red(why)));
                 }
                 Outcome::NeedsYou { why } => {
                     return Ok(ask_how_tests_run(
@@ -748,7 +784,7 @@ impl Runner for RealRunner {
                             why: say("build_red_stopped"),
                             detail: why,
                         },
-                    ))
+                    ));
                 }
                 Outcome::Choose(rec) => {
                     if rec.options.iter().any(|o| o.id == "size-up") {
@@ -756,6 +792,7 @@ impl Runner for RealRunner {
                             choice: Some(Choice::SizeUp),
                             tests,
                             own: own.clone(),
+                            base: self.base.clone(),
                             ..Opts::default()
                         };
                     } else {
@@ -1668,5 +1705,30 @@ mod tests {
             std::fs::read_to_string(root.join("tests/test_a.py")).unwrap(),
             "def test_a(): pass\n"
         );
+
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join("only-x"), "x").unwrap();
+        r.stage().unwrap();
+        r.commit_all("first plan").unwrap();
+        let x = git(&["rev-parse", "HEAD"]);
+        let mut next = RealRunner::new(&ws).unwrap();
+        next.prepare("prism/plan-y").unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]), base);
+        assert!(!root.join("only-x").exists());
+        assert_eq!(next.base, base);
+        next.prepare("prism/plan-x").unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]), x);
+        assert_eq!(next.base, base);
+        assert_eq!(git(&["rev-parse", "refs/prism/bases/prism/plan-x"]), base);
+    }
+
+    #[test]
+    fn final_review_uses_the_recorded_commit_even_without_a_snapshot_commit() {
+        let review = crate::templates::text(
+            None,
+            "review",
+            &[("spec_file", BUILD_SPEC), ("base", "abc123")],
+        );
+        assert!(review.contains("git diff abc123"), "{review}");
     }
 }

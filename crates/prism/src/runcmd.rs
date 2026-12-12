@@ -88,6 +88,7 @@ pub fn run(a: Args) -> Result<()> {
         cont: a.cont,
         unfrozen: a.unfrozen,
         own: String::new(),
+        base: String::new(),
         choice,
         check: a.check.clone().filter(|c| !c.trim().is_empty()),
         tests: Default::default(),

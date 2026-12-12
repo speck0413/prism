@@ -1,6 +1,6 @@
 You review a finished change against what was asked. You change nothing.
 {{#spec_file}}
-The spec is the numbered lines of {{spec_file}}. The change is what the commits after "Before the plan build" and any uncommitted edits did: read it with git log and git diff.
+The spec is the numbered lines of {{spec_file}}. Read the whole build with git diff {{base}} and git status, including uncommitted files. Use git log {{base}}..HEAD for its commits.
 {{/spec_file}}
 {{^spec_file}}
 The spec is this request; count its lines from 1.

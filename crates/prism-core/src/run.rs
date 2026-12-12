@@ -155,21 +155,13 @@ fn check_script_allowed(tests: Tests) -> bool {
     tests != Tests::Off
 }
 
-/// What the check must show when the agent said a package would not install: the final card's
-/// "no acceptance test skipped" rule gives way (a test that skips without an optional package
-/// stays skipped), but a test must still have run and the check must still pass.
-fn need_with_missing(need: Tests, missing: bool) -> Tests {
-    match need {
-        Tests::Final if missing => Tests::Card,
-        t => t,
-    }
-}
-
 /// What the caller asks of a run.
 #[derive(Debug, Clone, Default)]
 pub struct Opts {
     /// What the check must show (a build's cards need tests to have run).
     pub tests: Tests,
+    /// Commit before the first card, for FINAL review.
+    pub base: String,
     /// The user's words; the agent gets them as they are.
     pub request: String,
     /// A model setting (or `[models.<name>]`) that beats the routing.
@@ -823,7 +815,7 @@ fn run_locked(
             }
         }
         // A package that would not install is red only when the check cannot pass without it: the
-        // check below decides, and a pass (skips of an optional package allowed) is a pass.
+        // check below decides, and the report counts only acceptance skips.
         let missing = (signal == Signal::InstallFailed).then(|| note.clone());
         // No file changed, or the agent gave up: one more try a size up before anything stops.
         // Git's account of the tree decides "no file changed"; the signal decides "gave up".
@@ -877,7 +869,7 @@ fn run_locked(
                 reply: out.last_text.clone(),
             });
         }
-        let need = need_with_missing(opts.tests, missing.is_some());
+        let need = opts.tests;
         let now = if need == Tests::Setup {
             let cmd = use_check_script(ws);
             // Prism's own write of `[check] cmd` is not a change behind the person's back.
@@ -1198,6 +1190,7 @@ fn review(
             &[
                 ("request", request),
                 ("spec_file", spec_file),
+                ("base", &opts.base),
                 ("test_files", &tests.join(", ")),
             ],
         ),
@@ -1553,29 +1546,11 @@ mod tests {
     }
 
     #[test]
-    fn a_package_that_would_not_install_is_red_only_if_the_check_needs_it() {
-        // pandas in tab-bug-j2: the final check passed with 324 run and 1 acceptance test skipped
-        // only because the optional package is absent.
-        let green = rep(324, 1);
-        assert_eq!(
-            judge(need_with_missing(Tests::Final, true), true, green),
-            Judged::Pass
-        );
-        assert_eq!(
-            judge(need_with_missing(Tests::Final, false), true, green),
-            Judged::Skipped
-        );
-        // A failing check, or one that ran nothing, stays red.
-        assert_eq!(
-            judge(need_with_missing(Tests::Final, true), false, green),
-            Judged::Failed
-        );
-        assert_eq!(
-            judge(need_with_missing(Tests::Final, true), true, rep(0, 0)),
-            Judged::NoTests
-        );
-        assert_eq!(need_with_missing(Tests::Card, true), Tests::Card);
-        assert_eq!(need_with_missing(Tests::Setup, true), Tests::Setup);
+    fn an_install_failure_cannot_explain_an_unrelated_acceptance_skip() {
+        let (signal, _) = parse_signal("SIGNAL: install_failed numpy");
+        assert_eq!(signal, Signal::InstallFailed);
+        assert_eq!(judge(Tests::Final, true, rep(1, 1)), Judged::Skipped);
+        assert_eq!(judge(Tests::Final, true, rep(1, 0)), Judged::Pass);
     }
 
     #[test]
