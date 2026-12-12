@@ -39,7 +39,7 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 /// Whether the project is a git work tree (checkpoints need one).
@@ -86,7 +86,13 @@ fn check_id(id: &str) -> Result<()> {
 fn snapshot(root: &Path) -> Result<String> {
     let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
     let dir = PathBuf::from(dir.trim());
-    let index = dir.join(format!("prism-checkpoint-index-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let index = dir.join(format!(
+        "prism-checkpoint-index-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let real = git(root, &["rev-parse", "--git-path", "index"], None)
         .map(|p| {
             let p = PathBuf::from(p.trim());
@@ -179,11 +185,14 @@ fn changed_between(root: &Path, a: &str, b: &str) -> Result<Vec<(char, String)>>
         &[
             "diff-tree",
             "-r",
+            "--relative",
             "--no-renames",
             "--name-status",
             "-z",
             a,
             b,
+            "--",
+            ".",
         ],
         None,
     )?;
@@ -253,12 +262,36 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
     let after = resolve(root, &ref_name(chat, id, true))
         .ok_or_else(|| anyhow!("this turn was undone already, or changed nothing"))?;
     let files = changed_between(root, &before, &after)?;
+    // Check the whole turn before removing anything. A deleted file may have been
+    // recreated under an ignore rule, so check the filesystem for it too.
+    let now = snapshot(root)?;
+    let later: std::collections::BTreeSet<_> = changed_between(root, &after, &now)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    for (st, path) in &files {
+        let full = root.join(path);
+        if later.contains(path)
+            || (*st == 'D'
+                && !matches!(full.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+            || full
+                .ancestors()
+                .skip(1)
+                .take_while(|p| *p != root)
+                .any(|p| p.is_symlink())
+        {
+            bail!(
+                "{}",
+                crate::templates::message(None, "checkpoint_conflict", &[("file", path)])
+            );
+        }
+    }
     let mut restore: Vec<String> = Vec::new();
     for (st, path) in &files {
         if *st == 'A' {
             // Made by the turn: removed (and the folders it left empty).
             let full = root.join(path);
-            let _ = std::fs::remove_file(&full);
+            std::fs::remove_file(&full)?;
             let mut dir = full.parent().map(Path::to_path_buf);
             while let Some(d) = dir {
                 if d == root || std::fs::remove_dir(&d).is_err() {
@@ -407,6 +440,49 @@ impl GateCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_is_relative_to_the_open_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        sh(tmp.path(), &["init", "-q", "."]);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/new"), "mine").unwrap();
+        std::fs::write(root.join("edit"), "before").unwrap();
+        let id = begin(&root, "chat", 1).unwrap();
+        std::fs::write(root.join("new"), "added").unwrap();
+        std::fs::write(root.join("edit"), "after").unwrap();
+        std::fs::write(tmp.path().join("outside"), "staged").unwrap();
+        sh(tmp.path(), &["add", "outside"]);
+        let files = finish(&root, "chat", &id).unwrap();
+        assert_eq!(undo(&root, "chat", &id).unwrap(), ["edit", "new"]);
+        assert_eq!(files, ["edit", "new"]);
+        assert_eq!(std::fs::read(root.join("app/new")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"before");
+        assert!(!root.join("new").exists());
+        assert!(tmp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn undo_checks_every_file_before_removing_any() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q", "."]);
+        std::fs::write(root.join("edit"), "before").unwrap();
+        let id = begin(root, "chat", 1).unwrap();
+        std::fs::write(root.join("added"), "new").unwrap();
+        std::fs::write(root.join("edit"), "after").unwrap();
+        finish(root, "chat", &id).unwrap();
+        std::fs::write(root.join("edit"), "later").unwrap();
+        assert!(undo(root, "chat", &id).is_err());
+        assert!(can_undo(root, "chat", &id));
+        assert!(root.join("added").exists());
+        assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"later");
+        std::fs::write(root.join("edit"), "after").unwrap();
+        std::fs::write(root.join("unrelated"), "mine").unwrap();
+        undo(root, "chat", &id).unwrap();
+        assert_eq!(std::fs::read(root.join("unrelated")).unwrap(), b"mine");
+    }
 
     fn sh(root: &Path, args: &[&str]) {
         let ok = Command::new("git")
