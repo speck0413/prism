@@ -945,7 +945,9 @@ fn pump_with(
         loop {
             match output.try_recv() {
                 Ok(line) => {
-                    if !allowed(paired) || ws.send(Message::text(line)).is_err() {
+                    // No check here: the reply that removes this very browser must still reach it. The
+                    // timed check above ends the connection right after.
+                    if ws.send(Message::text(line)).is_err() {
                         return;
                     }
                 }

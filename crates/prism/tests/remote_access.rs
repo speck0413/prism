@@ -323,6 +323,22 @@ fn by_ip_every_endpoint_needs_a_paired_browser() {
     let f = call(&mut w, 3, "remote.forget", json!({ "id": id }));
     assert_eq!(f["result"]["removed"], true, "{f}");
     assert!(get(port, "/api/projects", Some(&cookie)).0.contains("401"));
+    // The socket it was removed on is cut too, not left open with its old permission.
+    let _ = w.send(Message::text(
+        json!({"jsonrpc": "2.0", "id": 4, "method": "remote.get", "params": {}}).to_string(),
+    ));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match w.read() {
+            Ok(Message::Text(t)) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                assert_ne!(v["id"], json!(4), "removed browser got an answer: {v}");
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        assert!(Instant::now() < until, "socket stayed open after removal");
+    }
     let _ = host.child.kill();
 }
 
