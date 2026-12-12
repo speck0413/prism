@@ -1283,3 +1283,46 @@ fn mcp_resume_stops_when_the_first_call_spent_the_run_budget() {
     assert!(text(&out).contains("spending limit"), "{}", text(&out));
     assert_eq!(state(&env)["spent_usd"], 0.01);
 }
+
+#[test]
+fn a_failed_review_cannot_approve_changed_tests_with_partial_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(Some("true"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.write("tests/a.test.js", "expect(price()).toBe(10)\n");
+    env.hook(1, "echo 'expect(price()).toBe(12)' > tests/a.test.js");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    let t = set_toml(&t, "review", "enabled", "true");
+    let t = set_toml(&t, "review", "model", "\"local\"");
+    std::fs::write(
+        &cfg,
+        format!("{t}\n[models.local]\nbackend = \"pi\"\nprovider = \"lab\"\nmodel = \"fixture\"\n"),
+    )
+    .unwrap();
+    let fake = env.path("pi");
+    std::fs::write(&fake, r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
+cat > review-input
+echo '{"type":"session","version":3,"id":"review","cwd":"."}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"TESTS: expected"}],"stopReason":"error","errorMessage":"invalid response"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = env
+        .command(&["run", "--headless", "make the price 12"])
+        .env("PRISM_PI_BIN", fake)
+        .output()
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(env.workspace().join("review-input"))
+            .unwrap()
+            .contains("tests/a.test.js")
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("changed tests that existed"),
+        "{}",
+        text(&out)
+    );
+}

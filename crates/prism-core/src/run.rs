@@ -1222,7 +1222,12 @@ fn review(
         crate::autoroute::spend_above_pick(model, cost);
     }
     state.save(ws);
-    if out.error.is_some() || out.unavailable.is_some() || out.guard_tripped.is_some() {
+    // Partial text can include a verdict even when the reviewer failed to finish.
+    if out.done.as_ref().is_none_or(|d| d.is_error)
+        || out.error.is_some()
+        || out.unavailable.is_some()
+        || out.guard_tripped.is_some()
+    {
         return none;
     }
     let tests = (!tests.is_empty())
