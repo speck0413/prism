@@ -471,7 +471,7 @@ impl Setup {
             .filter(|t| tools.iter().any(|x| x == *t))
             .map(|t| t.to_string())
             .collect();
-        let setting = crate::autoroute::chat_setting(&self.config, model);
+        let setting = crate::autoroute::checked_chat_setting(&self.config, model)?;
         let mut req = self.session(
             ws,
             Overrides {

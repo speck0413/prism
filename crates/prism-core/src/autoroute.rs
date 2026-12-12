@@ -100,7 +100,8 @@ pub fn auto_list(cfg: &Config) -> Vec<String> {
     out
 }
 
-/// The model a chat on Auto is on: what Auto last switched to, else the first of `auto`.
+/// The model a chat on Auto is on: what Auto last switched to, else the first visible entry.
+/// Empty means that every choice requires consent.
 pub fn current(cfg: &Config, switched: Option<&str>) -> String {
     switched
         .map(str::to_string)
@@ -108,8 +109,8 @@ pub fn current(cfg: &Config, switched: Option<&str>) -> String {
         .unwrap_or_else(|| {
             auto_list(cfg)
                 .into_iter()
-                .next()
-                .unwrap_or_else(|| setting(cfg, Size::Small))
+                .find(|m| !above_pick(cfg, m))
+                .unwrap_or_default()
         })
 }
 
@@ -119,6 +120,18 @@ pub fn chat_setting(cfg: &Config, model: Option<&str>) -> String {
         "" | "auto" => current(cfg, None),
         m => m.to_owned(),
     }
+}
+
+/// Never turn an empty Auto selection into a backend's default model.
+pub fn checked_chat_setting(cfg: &Config, model: Option<&str>) -> anyhow::Result<String> {
+    let setting = chat_setting(cfg, model);
+    if setting.is_empty() {
+        anyhow::bail!(
+            "{}",
+            crate::templates::message(None, "auto_no_visible_model", &[])
+        );
+    }
+    Ok(setting)
 }
 
 /// Whether the picker leaves `model` out: switched off in Settings (`[route] hidden`), or not on
@@ -575,6 +588,9 @@ pub fn decide(
         quote,
         above_pick: above,
     };
+    if above && spent_above_pick >= cfg.route.above_pick_usd_per_day {
+        return out(Decision::Stay, "capped");
+    }
     if wanted.trim().is_empty() || from_d.id == to_d.id {
         return out(Decision::Stay, "same");
     }
@@ -589,9 +605,6 @@ pub fn decide(
         if jump < cfg.route.jump.max(1) {
             return out(Decision::Stay, "small_jump_waits");
         }
-    }
-    if above && spent_above_pick >= cfg.route.above_pick_usd_per_day {
-        return out(Decision::Stay, "capped");
     }
     if facts.tokens == 0 && !above {
         return out(Decision::Switch(wanted.clone()), "free");
@@ -986,6 +999,43 @@ mod tests {
         ];
         assert_eq!(auto_list(&c).len(), 4);
         assert_eq!(current(&c, None), "haiku");
+    }
+
+    #[test]
+    fn auto_needs_consent_before_starting_above_the_picker() {
+        let mut c = cfg("haiku", "sonnet", "opus");
+        c.route.auto = vec!["opus".into()];
+        c.route.hidden = vec!["opus".into()];
+        c.route.above_pick_usd_per_day = 0.0;
+        c.chat.router = "off".into();
+        let d = tempfile::tempdir().unwrap();
+        crate::init::init(d.path()).unwrap();
+        let ws = Workspace::at(d.path());
+        let setup = crate::setup::Setup::from_config(c.clone());
+        assert!(setup
+            .chat_session(&ws, crate::modes::Kind::Ask, None, None, &[])
+            .is_err());
+        assert_eq!(chat_setting(&c, Some("opus")), "opus");
+        c.route.auto.push("sonnet".into());
+        assert_eq!(chat_setting(&c, None), "sonnet");
+        assert_eq!(
+            decide(None, &c, &facts("opus", 0, None), &traits(&[]), false, 0.0).why,
+            "capped"
+        );
+        c.route.above_pick_usd_per_day = 10.0;
+        assert_eq!(current(&c, None), "sonnet");
+        assert!(matches!(
+            decide(
+                None,
+                &c,
+                &facts("sonnet", 0, None),
+                &traits(&[]),
+                false,
+                0.0
+            )
+            .decision,
+            Decision::Ask(_)
+        ));
     }
 
     #[test]

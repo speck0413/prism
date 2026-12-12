@@ -103,11 +103,8 @@ pub fn model_name(id: &str) -> String {
     }
 }
 
-/// Who answers a chat under this config: the name for people, and whether Claude is used anywhere
-/// in this project (so its sign-in matters). A model entry of your own (`[models.<name>]`) is named
-/// by its first word ("qwen4-35b" is Qwen); another backend by its own name. Claude counts as used
-/// when the chat model, or any rung of `[route]` a run can reach, is not a model of your own on
-/// another server.
+/// Who answers the chat and whether to show Claude sign-in. With no custom Auto
+/// list, keep the sign-in warning for other reachable sizes on the run ladder.
 pub fn answering(config: &crate::config::Config) -> (String, bool) {
     let word = |s: &str| {
         let w: String = s.chars().take_while(|c| c.is_alphabetic()).collect();
@@ -116,12 +113,14 @@ pub fn answering(config: &crate::config::Config) -> (String, bool) {
             .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
             .filter(|n| !n.is_empty())
     };
-    // `auto` is the small rung of `[route]`.
-    let chat = if config.model == "auto" {
-        config.route.small.as_str()
-    } else {
-        config.model.as_str()
-    };
+    let initial = crate::autoroute::chat_setting(config, None);
+    let chat = initial.as_str();
+    if chat.is_empty() {
+        return (
+            crate::templates::message(None, "auto_unavailable", &[]),
+            false,
+        );
+    }
     // The name a setting is answered under, or None when it is Claude.
     let other = |setting: &str| -> Option<String> {
         if let Some(e) = config.model_entry(setting) {
@@ -151,20 +150,14 @@ pub fn answering(config: &crate::config::Config) -> (String, bool) {
             other(&config.backend).filter(|_| config.model_entry(&config.backend).is_some())
         })
         .unwrap_or_else(|| "Claude".to_string());
-    // A run goes up the ladder only while `model` is `auto`; a model named there runs alone.
-    let rungs: Vec<&str> = if config.model == "auto" {
-        vec![
-            chat,
-            config.route.medium.as_str(),
-            config.route.large.as_str(),
-        ]
+    // With an explicit chat list, unrelated run sizes do not require signing in.
+    let claude_used = if crate::autoroute::is_auto(config, None) && config.route.auto.is_empty() {
+        crate::autoroute::auto_list(config)
+            .iter()
+            .any(|m| other(m).is_none())
     } else {
-        vec![chat]
+        other(chat).is_none()
     };
-    let claude_used = rungs
-        .iter()
-        .filter(|s| !s.is_empty())
-        .any(|s| other(s).is_none());
     (name, claude_used)
 }
 

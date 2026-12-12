@@ -47,13 +47,6 @@ fn probe_tools(setup: &Setup) -> Vec<String> {
     setup.config.effective_tools(!setup.agents.is_empty())
 }
 
-/// Run the fingerprint probe once per CLI version (silent when there is nothing to probe).
-fn auto_fingerprint(setup: &Setup) {
-    if let Ok(backend) = setup.backend(None) {
-        fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(setup));
-    }
-}
-
 /// The workspace of the current directory; it is remembered for the dashboard.
 pub(crate) fn workspace() -> Result<Workspace> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
@@ -274,13 +267,12 @@ pub fn sandbox(undo: bool) -> Result<()> {
 pub fn doctor() -> Result<()> {
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
-    let backend = setup.backend(None)?;
-    let name = backend.name();
-    println!(
-        "backend: {name} ({})",
-        backend::kind_of(&setup.config, name)
+    let setting = prism_core::autoroute::checked_chat_setting(&setup.config, None)?;
+    // Report pin warnings on stdout before resolving the request consumes them.
+    let provider = backend::provider_of(
+        &setup.config,
+        backend::name_for(&setup.config, Some(&setting), None),
     );
-    let provider = backend.provider();
     for site in models::sites(&ws, &setup.config)? {
         let Some(p) = provider else { break };
         let r = setup.models.resolve(p, &site.setting);
@@ -288,16 +280,28 @@ pub fn doctor() -> Result<()> {
             println!("warning: {w}");
         }
     }
+    let req = TurnRequest {
+        spec: setup.spec(
+            &ws,
+            Overrides {
+                model: Some(&setting),
+                ..Overrides::default()
+            },
+        ),
+        prompt: ELIDED.into(),
+    };
+    let backend = setup.backend(Some(&req.spec.backend))?;
+    let name = backend.name();
+    println!(
+        "backend: {name} ({})",
+        backend::kind_of(&setup.config, name)
+    );
     println!("{}", prism_core::userprefs::doctor_line(Some(&ws)));
     if let Ok((_, warnings)) = prism_core::userprefs::layered(&ws) {
         for w in warnings {
             println!("warning: {w}");
         }
     }
-    let req = TurnRequest {
-        spec: setup.spec(&ws, Overrides::default()),
-        prompt: ELIDED.into(),
-    };
     if setup.config.model == "auto" && !setup.config.show_models() {
         println!("model: auto (resolved: {})", req.spec.model);
     } else {
@@ -359,7 +363,7 @@ pub fn doctor() -> Result<()> {
     for line in backend.doctor(&req) {
         println!("{line}");
     }
-    auto_fingerprint(&setup);
+    fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(&setup));
     if let Some(r) = fingerprint::read().last() {
         println!(
             "fingerprint: {} input tokens per probe call on {} ({} {})",
@@ -415,18 +419,19 @@ pub fn ask(prompt: &str, resume: Option<String>, model: Option<String>) -> Resul
     prism_core::stop::install();
     let ws = workspace()?;
     let setup = load_setup(&ws)?;
-    auto_fingerprint(&setup);
+    let model = prism_core::autoroute::checked_chat_setting(&setup.config, model.as_deref())?;
     let req = setup.turn(
         &ws,
         prompt,
         Overrides {
-            model: model.as_deref(),
+            model: Some(&model),
             resume: resume.as_deref(),
             ..Overrides::default()
         },
     );
     // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
     let backend = setup.backend(Some(&req.spec.backend))?;
+    fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(&setup));
     backend::preflight(backend.as_ref(), &req.spec)?;
     let outcome = dispatch::run_with_mcp(&ws, &setup, backend.as_ref(), &req, print_event)?;
     if let Some(done) = &outcome.done {
@@ -575,7 +580,10 @@ impl Chat {
             None => setup.session(
                 &self.ws,
                 Overrides {
-                    model: self.model_override.as_deref(),
+                    model: Some(&prism_core::autoroute::checked_chat_setting(
+                        &setup.config,
+                        self.model_override.as_deref(),
+                    )?),
                     resume: resume.as_deref(),
                     enabled_mcp: &self.enabled,
                     ..Overrides::default()
@@ -605,6 +613,9 @@ impl Chat {
         }
         // The model brings its backend: a model of your own (`[models.<name>]`) may run on pi.
         let backend = setup.backend(Some(&req.spec.backend))?;
+        if self.backend.is_empty() {
+            fingerprint::ensure(backend.as_ref(), &setup.models, &probe_tools(setup));
+        }
         backend::preflight(backend.as_ref(), &req.spec)?;
         self.backend = req.spec.backend.clone();
         self.model = req.spec.model.clone();
@@ -985,7 +996,6 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
     let ws = workspace()?;
     context::expose_binary_on_path()?;
     let rl = Reloadable::load(&ws)?;
-    auto_fingerprint(&rl.setup);
     let (tx, rx) = std::sync::mpsc::channel();
     let mut chat = Chat {
         ws: ws.clone(),

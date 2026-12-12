@@ -393,15 +393,28 @@ fn choice_key(k: &str) -> Option<(&'static str, &'static str, bool)> {
     })
 }
 
+/// Resolve Auto for views that receive only the structured settings.
+pub fn auto_setting(config: &Value) -> String {
+    let cfg = Config {
+        route: serde_json::from_value(config["route"].clone()).unwrap_or_default(),
+        ..Config::default()
+    };
+    crate::autoroute::current(&cfg, None)
+}
+
 /// The effort levels a model setting can take, from `prism.toml` as structured data: the
 /// levels of Claude Code for a Claude model; pi's thinking levels for a model of your own that
 /// pi runs (only off and on when its server takes no level); none for a Claude Code entry on
 /// another server (it fixes its own `effort`) and for a backend that is not Claude Code. `auto`
-/// and an empty setting mean the small model of `[route]`.
+/// and an empty setting use the first visible Auto entry.
 pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
-    let small = config["route"]["small"].as_str().unwrap_or("haiku");
+    let auto;
     let model = if matches!(model, "" | "auto") {
-        small
+        auto = auto_setting(config);
+        if auto.is_empty() {
+            return &[];
+        }
+        &auto
     } else {
         model
     };
@@ -465,8 +478,13 @@ fn yes() -> bool {
 /// model of your own): its entry's `context_window` when set, else the model catalogue's, else
 /// 200k.
 pub fn model_window(config: &Config, setting: &str) -> u64 {
+    let auto;
     let setting = if setting.is_empty() || setting == "auto" {
-        config.route.small.as_str()
+        auto = crate::autoroute::current(config, None);
+        if auto.is_empty() {
+            return 0;
+        }
+        auto.as_str()
     } else {
         setting
     };
@@ -517,7 +535,7 @@ pub struct ChatChoices {
     pub spent_above_pick_today: f64,
 }
 
-/// The picker of a chat: Auto (named by its router model, the first size of `[route]`), the families of the catalogue, and the models
+/// The picker of a chat: Auto (named by its initial model), the families of the catalogue, and the models
 /// of your own from the effective settings, each with the effort levels it takes.
 pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
     let config = Config::load(ws)?;
@@ -545,7 +563,7 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             .map(|s| s.to_string())
             .collect()
     };
-    let small = config.route.small.clone();
+    let initial = crate::autoroute::current(&config, None);
     // A model of your own is named by the model id its entry runs.
     let own_id = |name: &str| -> Option<String> {
         let e = &structured["models"][name];
@@ -557,28 +575,31 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
                 .to_string()
         })
     };
-    let small_own = own_id(&small);
+    let initial_own = own_id(&initial);
     let mut models = vec![ModelChoice {
         value: "auto".into(),
         label: "Auto".into(),
-        id: small_own.clone().unwrap_or_else(|| {
+        id: initial_own.clone().unwrap_or_else(|| {
             rows.iter()
-                .find(|r| r.family == small)
+                .find(|r| r.family == initial)
                 .map(|r| r.id.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|| initial.clone())
         }),
-        name: small_own.clone().unwrap_or_else(|| {
-            let n = named(&small);
-            if n.is_empty() && !small.is_empty() {
-                capital(&crate::words::model_name(&small))
+        name: initial_own.unwrap_or_else(|| {
+            if initial.is_empty() {
+                return crate::templates::message(None, "auto_unavailable", &[]);
+            }
+            let n = named(&initial);
+            if n.is_empty() {
+                capital(&crate::words::model_name(&initial))
             } else {
                 n
             }
         }),
         own: false,
-        efforts: efforts("auto"),
-        on_off: thinking_on_off(&structured["models"][&small]),
-        window: model_window(&config, "auto"),
+        efforts: efforts(&initial),
+        on_off: thinking_on_off(&structured["models"][&initial]),
+        window: model_window(&config, &initial),
         pick: true,
         auto: None,
     }];
@@ -828,4 +849,42 @@ pub fn context_item(ws: &Workspace, name: &str) -> Result<String> {
     let text = crate::context::load(ws, name)?;
     let _ = crate::context::record_load(ws, name, text.len());
     Ok(crate::context::wrap(name, &text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_picker_and_sign_in_follow_the_actual_chat_destination() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        crate::init::init(d.path()).unwrap();
+        let prefs = d.path().join("prefs");
+        std::fs::create_dir(&prefs).unwrap();
+        crate::userprefs::TEST_PREFS.with(|t| *t.borrow_mut() = Some(prefs.clone()));
+        std::fs::write(
+            prefs.join("prism.toml"),
+            r#"
+[route]
+auto = ["lab"]
+[models.lab]
+backend = "pi"
+provider = "local"
+model = "local-7b"
+context_window = 45678
+"#,
+        )
+        .unwrap();
+        let choices = chat_choices(&ws).unwrap();
+        let row = &choices.models[0];
+        assert_eq!(row.id, "local-7b");
+        assert_eq!(row.name, "local-7b");
+        assert_eq!(row.window, 45678);
+        assert_eq!(row.efforts, PI_THINKING);
+        let setup = read(&ws).unwrap();
+        assert_eq!(setup.answering, "Lab");
+        assert!(setup.other_backend);
+        assert_eq!(effort_levels(&setup.config, "auto"), PI_THINKING);
+    }
 }

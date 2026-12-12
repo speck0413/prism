@@ -641,10 +641,11 @@ fn open_session(
 ) -> Result<(session::SessionControl, mpsc::Receiver<Event>, String)> {
     context::expose_binary_on_path()?;
     let setup = Setup::load(ws)?;
+    let setting = prism_core::autoroute::checked_chat_setting(&setup.config, model)?;
     let req = setup.session(
         ws,
         Overrides {
-            model,
+            model: Some(&setting),
             ..Overrides::default()
         },
     );

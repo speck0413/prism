@@ -1302,17 +1302,14 @@ impl App {
                 ),
             );
         });
-        let (model, small) = self
+        let (model, initial) = self
             .setup
             .data
             .as_ref()
             .map(|d| {
                 (
                     d.model.clone(),
-                    d.config["route"]["small"]
-                        .as_str()
-                        .unwrap_or("haiku")
-                        .to_string(),
+                    prism_core::settings::auto_setting(&d.config),
                 )
             })
             .unwrap_or_else(|| (String::new(), "haiku".into()));
@@ -1327,7 +1324,7 @@ impl App {
                     let next = if i == 0 {
                         "auto".to_string()
                     } else {
-                        small.clone()
+                        initial.clone()
                     };
                     if next != model {
                         self.change(

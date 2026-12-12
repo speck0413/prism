@@ -5259,3 +5259,22 @@ fn the_design_guides_are_offered_only_while_the_owner_pack_is_on() {
         .join(".prism/agents/council-chair.md")
         .exists());
 }
+
+#[test]
+fn doctor_and_ask_follow_the_same_auto_entry() {
+    let env = Env::new();
+    env.init_defaults();
+    pi_model(&env);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.path("state/prefs/prism.toml"))
+        .unwrap()
+        .write_all(b"\n[route]\nauto = ['qwen4']\n").unwrap();
+    let out = env.ok(&["doctor"]);
+    assert!(
+        out.contains("backend: qwen4 (pi)") && out.contains("pi: ") && out.contains("qwen4-35b-a3b"),
+        "{out}"
+    );
+    env.ok(&["ask", "hi"]);
+    assert_eq!(flag_of(&pi_argv(&env, 1), "--model"), "qwen4-35b-a3b");
+}

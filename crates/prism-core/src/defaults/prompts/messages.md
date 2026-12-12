@@ -151,6 +151,8 @@ auto_switch: It appears needs have changed and {{to}} is the ideal model. Loadin
 auto_switch_cold: It appears needs have changed and {{to}} is the ideal model. The cache has expired, so the conversation is re-read either way: {{to}} ${{switch}} vs {{from}} ${{stay}}; later turns about {{ratio}}x.
 auto_switch_handoff: It appears needs have changed and {{to}} is the ideal model. {{tokens}} is too much to reload, so {{to}} starts fresh from a handoff note {{from}} writes: about ${{switch}} to load (staying: ${{stay}}); later turns about {{ratio}}x.
 auto_switch_per_turn: Each later turn reads it for about ${{per_turn}} (now ${{per_turn_now}}).
+auto_unavailable: Auto (choose a model)
+auto_no_visible_model: Auto needs a starting model. Choose a model or show one of Auto’s models in the picker.
 auto_switch_above_pick: {{to}} is not in your picker; Auto may spend ${{left}} more on such models today.
 auto_switch_free: Switch to {{to}} for this? The conversation reloads.
 auto_switch_yes: Switch

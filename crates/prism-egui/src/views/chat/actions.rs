@@ -289,13 +289,7 @@ impl App {
         }
         self.ws()
             .and_then(|ws| prism_core::config::Config::load(ws).ok())
-            .map(|c| {
-                if c.model == "auto" {
-                    c.route.small.clone()
-                } else {
-                    c.model.clone()
-                }
-            })
+            .map(|c| prism_core::autoroute::chat_setting(&c, None))
             .unwrap_or_default()
     }
 

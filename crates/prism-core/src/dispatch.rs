@@ -41,11 +41,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     let tools = agent.and_then(|a| a.tools.clone());
     // A model of your own (`[models.<name>]`) brings its backend with it.
     let backend_name = agent.and_then(|a| a.backend.clone());
-    let backend_name = Some(
-        crate::backend::name_for(&setup.config, model.as_deref(), backend_name.as_deref())
-            .to_string(),
-    );
-    let backend = setup.backend(backend_name.as_deref())?;
+    let model = crate::autoroute::checked_chat_setting(&setup.config, model.as_deref())?;
     let compaction = match agent {
         Some(a) => a
             .compaction
@@ -77,7 +73,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
         ws,
         &prompt,
         Overrides {
-            model: model.as_deref(),
+            model: Some(&model),
             tools: tools.as_deref(),
             extra_allow: &extra_allow,
             resume: call.resume.as_deref(),
@@ -135,6 +131,7 @@ pub fn dispatch(ws: &Workspace, setup: &Setup, call: Call) -> Result<TurnOutcome
     }
     // The dispatch record gets what the call really runs with.
     req.spec.meta.tools = req.spec.tools.clone();
+    let backend = setup.backend(Some(&req.spec.backend))?;
     preflight(backend.as_ref(), &req.spec)?;
     let result = run_budgeted(
         ws,

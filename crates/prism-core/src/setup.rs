@@ -110,14 +110,11 @@ impl Setup {
     }
 
     /// A model setting as people read it: the model it runs now by the catalogue's name ("Haiku
-    /// 5.5"), a model of your own by its name ("qwen4"). `auto` (and empty) is the small
-    /// rung of `[route]`. Falls back to the family word when the catalogue has no name.
+    /// 5.5"), a model of your own by its name ("qwen4"). `auto` (and empty) uses the first
+    /// visible Auto entry. Falls back to the family word when the catalogue has no name.
     pub fn model_words(&self, setting: &str) -> String {
-        let setting = if matches!(setting, "" | "auto") {
-            self.config.route.small.as_str()
-        } else {
-            setting
-        };
+        let choice = crate::autoroute::chat_setting(&self.config, Some(setting));
+        let setting = choice.as_str();
         if self.config.model_entry(setting).is_some() {
             return setting.to_string();
         }
@@ -213,13 +210,7 @@ impl Setup {
     pub fn spec(&self, ws: &Workspace, o: Overrides) -> CallSpec {
         let has_agents = !self.agents.is_empty();
         let allow = crate::profile::effective_allow(ws, &self.config, None, o.extra_allow);
-        // `auto` is the small rung of `[route]`.
-        let setting = self.model(o.model);
-        let setting = if setting == "auto" {
-            self.config.route.small.clone()
-        } else {
-            setting
-        };
+        let setting = crate::autoroute::chat_setting(&self.config, o.model);
         // A model of your own (`[models.<name>]`) brings its backend with it.
         let backend = backend::name_for(&self.config, Some(&setting), o.backend).to_string();
         let model = self.resolve_model(&backend, &setting);

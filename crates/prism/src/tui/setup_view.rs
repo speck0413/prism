@@ -481,16 +481,13 @@ impl App {
         }
     }
 
-    /// Model: Auto (the small model of `[route]`), or the one named in the config.
+    /// Model: Auto (the first visible entry), or the one named in the config.
     fn setup_toggle_model_auto(&mut self) {
         let Some(st) = self.setup.settings.clone() else {
             return;
         };
         let next = if st.model == "auto" {
-            st.config["route"]["small"]
-                .as_str()
-                .unwrap_or("haiku")
-                .to_string()
+            prism_core::settings::auto_setting(&st.config)
         } else {
             "auto".to_string()
         };
