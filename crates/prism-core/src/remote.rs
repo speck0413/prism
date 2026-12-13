@@ -755,7 +755,7 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                                     *cid = Some(OWN.to_string());
                                 }
                             }
-                            Event::Done(_) | Event::Interrupted | Event::Error { .. } => {
+                            Event::Done(_) | Event::Interrupted { .. } | Event::Error { .. } => {
                                 w.busy.store(false, Ordering::SeqCst)
                             }
                             _ => {}

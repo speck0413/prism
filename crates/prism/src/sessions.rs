@@ -573,7 +573,7 @@ impl Ctx {
                             s.status = Status::Idle;
                         }
                     }
-                    Event::Interrupted if !control.is_busy() => s.status = Status::Idle,
+                    Event::Interrupted { .. } if !control.is_busy() => s.status = Status::Idle,
                     Event::Error { .. } if seq == 1 => s.status = Status::Error,
                     _ => {}
                 });
@@ -1437,7 +1437,9 @@ impl Worker {
                     c.interrupt();
                     // The backend confirms on the same stream as its last tool results.
                 } else {
-                    self.cx.emit(&Event::Interrupted);
+                    self.cx.emit(&Event::Interrupted {
+                        text: self.words("interrupt_done", &[]),
+                    });
                     self.idle_if_quiet();
                 }
             }
@@ -2766,14 +2768,14 @@ impl Worker {
                 }
             }
             Event::Error { .. } if !self.replay.is_empty() => self.pause_replay(),
-            Event::Interrupted | Event::Done(_) if self.compacting => {
+            Event::Interrupted { .. } | Event::Done(_) if self.compacting => {
                 self.compacting = false;
                 c.turn_text.clear();
                 c.turn_tools.clear();
                 c.turn_msg.clear();
                 c.turn_tokens = None;
             }
-            Event::Interrupted => {
+            Event::Interrupted { .. } => {
                 // A result that beat Stop already closed the turn.
                 if c.turn_asked == 0 && self.code_turn.is_none() {
                     return;
@@ -3794,7 +3796,7 @@ impl Worker {
                             | Event::ToolResult { .. }
                             | Event::Usage(_)
                             | Event::Done(_)
-                            | Event::Interrupted
+                            | Event::Interrupted { .. }
                             | Event::MessageId { .. }
                             | Event::Compacted { .. }
                             | Event::Error { .. }
@@ -4262,7 +4264,9 @@ mod tests {
         });
         worker.run(Work::Interrupt);
         backend.join().unwrap();
-        worker.run(Work::Seen(Event::Interrupted));
+        worker.run(Work::Seen(Event::Interrupted {
+            text: String::new(),
+        }));
         assert!(worker.code_turn.is_none());
         assert!(worker.chat.unwrap().turn_text.is_empty());
     }

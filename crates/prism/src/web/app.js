@@ -427,7 +427,7 @@ const EDGE = 24;
 // mirrors the menu panel on the right: the panel button in the top bar, or a swipe in from the
 // right edge; a tap outside, Escape or a swipe back closes it.
 const side = { open: new Set(JSON.parse(localStorage.getItem('prism.side') || '["context","changed","shared"]')), info: null, git: null, ask: 0, timer: 0 };
-const SIDE_EVENTS = new Set(['user', 'tool_use', 'done', 'topics', 'usage', 'init', 'checkpoint', 'undone', 'mode']);
+const SIDE_EVENTS = new Set(['user', 'tool_use', 'done', 'interrupted', 'topics', 'usage', 'init', 'checkpoint', 'undone', 'mode']);
 const sideAvailable = () => app.tab === 'chat' && !!app.project;
 // A path as the project knows it (project-relative), or null for one outside the project.
 function relPath(p) {
@@ -2131,8 +2131,7 @@ async function stopNow() {
   $('#confirm-stop').close();
   if (!chat.id) return;
   try {
-    await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'interrupt' });
-    note('Stopped. You can send a new message.');
+    await rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'interrupt', ordered: true });
   } catch (e) { failed(e); }
 }
 
@@ -2547,6 +2546,7 @@ function onEvent(e) {
     case 'status':
       chat.status = e.status || null;
       break;
+    case 'interrupted':
     case 'done':
       chat.busy = false;
       chat.status = null;
@@ -2554,6 +2554,13 @@ function onEvent(e) {
       finishTools();
       finishTurn(!!e.is_error);
       filesChanged();
+      for (const q of document.querySelectorAll('.app-queued')) q.remove();
+      if (e.type === 'interrupted') {
+        chat.quietDone = false;
+        chat.lastAnswer = null;
+        note(e.text);
+        break;
+      }
       chat.cost += e.cost_usd || 0;
       // Which model answered, and what it cost: on the answer's own row, beside Copy.
       if (chat.quietDone) chat.quietDone = false;
@@ -2567,7 +2574,6 @@ function onEvent(e) {
         else add(h('div', { class: 'app-actions app-foot alone' }, tags));
       }
       chat.lastAnswer = null;
-      for (const q of document.querySelectorAll('.app-queued')) q.remove();
       if (e.model_rejected) note("Your account can't use this model. Pick another one with the model button below.", true);
       else if (e.is_error) note("That didn't work. Try sending it again.", true, e.result || null);
       break;

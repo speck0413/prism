@@ -237,7 +237,7 @@ fn a_remote_interrupt_confirms_the_turn_ended_and_the_chat_continues() {
     });
     a.control.interrupt();
     collect(&a.events, |s| {
-        s.iter().any(|e| matches!(e, Event::Interrupted))
+        s.iter().any(|e| matches!(e, Event::Interrupted { .. }))
     });
     assert!(!a.control.is_busy());
     a.control.send("again").unwrap();

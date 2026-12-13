@@ -1257,6 +1257,14 @@ let page;
       return s.chat === shared && s.status !== 'stopped' && s.status !== 'error' && !dead(s.pid);
     });
     check(both[0] === both[1] && holders.length === 1 && holders[0] === both[0], `both pages are on the one holder of the chat (${both}; holders ${holders})`);
+    // The desktop sends an ordered interrupt to this same holder. The other
+    // viewer must also leave the running state, even without a result line.
+    await page2.evaluate(() => rpc.call('session.send', { path: chat.path, id: chat.id, text: 'slow', cid: 'desktop-slow' }));
+    await log.locator('details.app-tool[data-status="running"]').last().waitFor({ state: 'attached', timeout: 20000 });
+    check(await page.evaluate(() => chat.busy), 'the phone sees the other viewer working');
+    await page2.evaluate(() => rpc.call('session.control', { path: chat.path, id: chat.id, cmd: 'interrupt', ordered: true }));
+    await log.getByText('Stopped. You can send a new message.').waitFor();
+    check(await page.evaluate(() => !chat.busy && !chat.turn), 'the holder confirmed Stop to the phone');
     await page2.close();
     await openProject('demo');
 

@@ -242,7 +242,10 @@ pub enum Event {
         files: Vec<String>,
     },
     /// The holder processed an interrupt and the session is no longer busy.
-    Interrupted,
+    Interrupted {
+        #[serde(default)]
+        text: String,
+    },
     /// The turn of checkpoint `id` was undone: `files` were put back as they were before it.
     Undone {
         id: String,

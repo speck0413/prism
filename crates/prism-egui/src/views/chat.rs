@@ -700,7 +700,7 @@ impl App {
                     self.update_topics(&chat, choices);
                 }
             }
-            Event::Interrupted => {
+            Event::Interrupted { text } => {
                 c.fold_turn(None, None);
                 c.open_tools.clear();
                 c.acts.compacting = false;
@@ -712,7 +712,7 @@ impl App {
                         *queued = false;
                     }
                 }
-                self.say("interrupt_done", &[]);
+                c.notice(text, false);
             }
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
             Event::Mode { mode } => {
@@ -3195,7 +3195,12 @@ mod tests {
         app.chat.busy = true;
         app.stop_chat();
         assert!(app.chat.is_busy());
-        app.on_chat_event(0, Event::Interrupted);
+        app.on_chat_event(
+            0,
+            Event::Interrupted {
+                text: String::new(),
+            },
+        );
         assert!(!app.chat.is_busy());
     }
 

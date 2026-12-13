@@ -276,7 +276,9 @@ impl Session {
     fn interrupt(&mut self) {
         self.stop();
         self.busy.store(false, Ordering::SeqCst);
-        let _ = self.events.send(Event::Interrupted);
+        let _ = self.events.send(Event::Interrupted {
+            text: crate::templates::message(Some(&self.req.spec.ws), "interrupt_done", &[]),
+        });
         if let Err(e) = self.start_idle() {
             self.fail_with(&e);
         }
