@@ -228,21 +228,40 @@ impl App {
     pub(super) fn file_input(&mut self, ui: &mut Ui, focused: bool) {
         let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         self.attach(ui.ctx(), dropped);
-        // winit consumes the key press even if there is no plain text. The release
-        // still arrives. Suppress the matching release after a text paste.
-        if focused {
-            let paste = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-            let release = ui.input(|i| i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.command)
-            }));
-            if paste || (release && !self.chat.pasted) {
-                let files = (self.cfg.paste_files)();
-                if !files.is_empty() {
-                    ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
-                    self.attach(ui.ctx(), files);
+        // winit consumes the paste key-down, even when a file list has no
+        // text. In that case only V-up reaches us, possibly after Ctrl-up.
+        // Pair ordinary V presses and text pastes with their releases too.
+        let mut paste = false;
+        ui.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Paste(_) => {
+                        self.chat.v_handled = true;
+                        paste = true;
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed,
+                        modifiers,
+                        ..
+                    } => {
+                        if *pressed {
+                            self.chat.v_handled = true;
+                            paste |= modifiers.command || modifiers.ctrl;
+                        } else {
+                            paste |= !std::mem::take(&mut self.chat.v_handled);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            self.chat.pasted = (self.chat.pasted || paste) && !release;
+        });
+        if focused && paste {
+            let files = (self.cfg.paste_files)();
+            if !files.is_empty() {
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+                self.attach(ui.ctx(), files);
+            }
         }
         if self.chat.files.is_empty() {
             return;

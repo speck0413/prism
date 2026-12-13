@@ -387,3 +387,47 @@ fn changing_models_does_not_relabel_past_answers() {
     assert!(has(&h, "Assistant"));
     assert_eq!(h.state().chat_hint(), "Ask about this project");
 }
+
+#[test]
+fn paste_files_once_and_leave_text_paste_alone() {
+    use egui::{Key, Modifiers};
+    let (dir, mut h) = chat(2);
+    let path = dir.path().join("sample.txt");
+    std::fs::write(&path, "example").unwrap();
+    h.state_mut().cfg.paste_files = std::sync::Arc::new(move || {
+        vec![egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        }]
+    });
+    h.get_by_label("Message").click();
+    h.run_ok();
+    h.key_press_modifiers(Modifiers::CTRL, Key::V);
+    h.run_ok();
+    assert_eq!(h.state().chat.files.len(), 1);
+    // winit swallows the shortcut press when no text is offered. Ctrl may
+    // already be up when V is released.
+    let release = egui::Event::Key {
+        key: Key::V,
+        physical_key: Some(Key::V),
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    h.event(release.clone());
+    h.run_ok();
+    assert_eq!(h.state().chat.files.len(), 2);
+    h.key_press(Key::V);
+    h.run_ok();
+    assert_eq!(h.state().chat.files.len(), 2);
+    h.event(egui::Event::Paste("file:///sample.txt".into()));
+    h.run_ok();
+    h.event(release);
+    h.run_ok();
+    assert_eq!(h.state().chat.files.len(), 3);
+    assert!(h.state().chat.input.is_empty());
+    h.state_mut().cfg.paste_files = std::sync::Arc::new(Vec::new);
+    h.event(egui::Event::Paste("normal text".into()));
+    h.run_ok();
+    assert_eq!(h.state().chat.input, "normal text");
+}

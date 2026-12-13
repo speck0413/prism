@@ -104,7 +104,7 @@ pub struct ChatState {
     items: Vec<Item>,
     markdown: crate::markdown::Cache,
     files: Vec<files::Draft>,
-    pasted: bool,
+    v_handled: bool,
     input: String,
     gen: u64,
     conn: Conn,
