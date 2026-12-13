@@ -98,6 +98,7 @@ fn readable(
     use prism_core::stream::Event;
     let mut out: Vec<(String, String)> = Vec::new();
     if let Some(parse) = parse {
+        let failed = "It failed";
         for line in text.lines() {
             for e in parse(line) {
                 match e {
@@ -111,9 +112,12 @@ fn readable(
                     Event::ToolResult {
                         is_error, preview, ..
                     } if !preview.trim().is_empty() => out.push((
-                        if is_error { "It failed" } else { "It got back" }.into(),
+                        if is_error { failed } else { "It got back" }.into(),
                         preview,
                     )),
+                    Event::Done(d) if d.is_error && !d.result.trim().is_empty() => {
+                        out.push((failed.into(), d.result))
+                    }
                     _ => {}
                 }
             }
@@ -336,7 +340,8 @@ impl App {
 
     /// Read a call's record and show it in a window of its own.
     fn show_record(&mut self, r: &DispatchRecord) {
-        let path = std::path::PathBuf::from(&r.transcript);
+        let Some(ws) = self.ws() else { return };
+        let path = ws.root.join(&r.transcript);
         let parser = self
             .ws()
             .and_then(|ws| prism_core::config::Config::load(ws).ok())
@@ -1085,9 +1090,10 @@ fn row_details(
                     ),
                 );
             }
-            let path = std::path::PathBuf::from(&r.transcript);
             if !r.transcript.is_empty()
-                && path.is_file()
+                && app
+                    .ws()
+                    .is_some_and(|ws| ws.root.join(&r.transcript).is_file())
                 && button_compact(ui, "Show the full record", true).clicked()
             {
                 open = Some(r.clone());

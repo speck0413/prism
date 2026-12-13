@@ -80,6 +80,8 @@ async function earlierTries(browser, url) {
   await answers.first().getByText(/0 in, 0 out/).waitFor();
   check(await answers.first().getByText('It answered without using a tool.').count() === 1, 'only the successful call answered');
   await shot(page, 'runs-earlier-tries');
+  await answers.first().locator('.app-raw summary').last().click();
+  await answers.first().locator('.app-raw pre').filter({ hasText: 'offline' }).waitFor();
   await page.close();
   const home = await browser.newPage();
   await home.goto(url);

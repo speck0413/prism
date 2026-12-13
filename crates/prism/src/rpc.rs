@@ -1588,7 +1588,7 @@ fn run_record(c: &Call) -> Res {
         .iter()
         .find(|r| r.ts == ts && r.session_id == session && !r.transcript.is_empty())
         .ok_or_else(|| err(ErrorKind::NotFound, "no record of that call"))?;
-    let file = std::fs::File::open(&rec.transcript)
+    let file = std::fs::File::open(ws.root.join(&rec.transcript))
         .map_err(|_| err(ErrorKind::NotFound, "the record of that call is gone"))?;
     let mut buf = Vec::new();
     file.take(RECORD_MAX + 1)

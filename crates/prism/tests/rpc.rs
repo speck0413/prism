@@ -1122,6 +1122,12 @@ fn runs_and_dashboard_distinguish_an_answered_retry_from_an_unrelated_success() 
     assert_eq!(runs["earlier"]["3"]["calls"], json!([0, 2]), "{runs}");
     assert_eq!(runs["earlier"]["3"]["label"], "2 earlier tries failed");
     assert_eq!(r.call("status", json!({"path":p}))["state"], "idle");
+    let old = &runs["records"][0];
+    let record = r.call(
+        "run.record",
+        json!({"path":p, "ts":old["ts"], "session_id":old["session_id"]}),
+    );
+    assert!(record["text"].as_str().unwrap().contains("offline"));
     r.close();
 }
 

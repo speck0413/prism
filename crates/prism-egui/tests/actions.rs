@@ -201,6 +201,18 @@ fn runs_keeps_earlier_tries_under_the_answer_and_only_the_open_failure_red() {
         "only the successful call answered"
     );
     shot_both(&mut h, "runs-earlier-tries");
+    let records = h.query_all_by_label("Show the full record").count();
+    assert_eq!(records, 2, "both attempts have a record");
+    h.query_all_by_label("Show the full record")
+        .last()
+        .unwrap()
+        .click();
+    h.run_ok();
+    assert!(has(&h, "What happened in this call"));
+    assert!(
+        contains(&h, "offline"),
+        "the earlier error is in the record"
+    );
 }
 
 #[test]
