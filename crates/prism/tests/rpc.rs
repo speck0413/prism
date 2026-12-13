@@ -1132,6 +1132,44 @@ fn runs_and_dashboard_distinguish_an_answered_retry_from_an_unrelated_success() 
 }
 
 #[test]
+fn a_successful_edit_resolves_the_try_stopped_by_a_size_limit() {
+    let t = T::new();
+    let large = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":100001}}}
+"#;
+    std::fs::write(t.p("t/tools.large"), large).unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"sonnet","routed":true}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.call("session.send", json!({"path":p,"id":id,"text":"large"}));
+    let ask = wait_event(&t, &id, "size card", |e| e["type"] == "ask");
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"choose","ask":ask["id"],"key":"stop"}),
+    );
+    wait_event(&t, &id, "stopped", |e| e["type"] == "answered");
+    let before = r.call("runs", json!({"path":p}));
+    assert!(before["records"][0]["guard_tripped"].is_string());
+    assert!(before["earlier"].is_null());
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"text":"/msg:edit 1 water"}),
+    );
+    t.wait_text(&t.proj(), &id, "echo water");
+    t.wait_status(&t.proj(), &id, "idle");
+    let after = r.call("runs", json!({"path":p}));
+    assert_eq!(after["earlier"]["1"]["calls"], json!([0]), "{after}");
+    assert_eq!(r.call("status", json!({"path":p}))["state"], "idle");
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
 fn run_record_reads_a_call_by_its_time_and_session_never_by_a_path() {
     let t = T::new();
     let mut r = Rpc::open(&t);

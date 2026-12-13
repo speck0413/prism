@@ -36,33 +36,34 @@ impl History {
     pub fn failed(&self) -> usize {
         self.records
             .iter()
-            .filter(|r| r.is_error || r.guard_tripped.is_some())
+            .filter(|r| failed(r))
             .count()
             .saturating_sub(self.resolved().len())
     }
 }
 
+fn failed(r: &DispatchRecord) -> bool {
+    r.is_error || r.guard_tripped.is_some()
+}
+
 pub fn history(ws: &Workspace, since: Option<&str>) -> anyhow::Result<History> {
     let records = load(ws, None)?;
-    let link = records.iter().any(|r| chat_call(r) && r.is_error);
+    let link = records.iter().any(|r| chat_call(r) && failed(r));
     let mut history = History::default();
     let mut calls = Calls::new();
     for r in records {
         let visible = since.is_none_or(|s| r.ts.as_str() >= s);
         if link && chat_call(&r) {
             // Even a result outside the date range consumes its corresponding
-            // Done. Otherwise two identical results could trade places.
-            let key = (
-                r.session_id.clone(),
-                r.is_error,
-                r.duration_ms,
-                r.input_tokens,
-                r.output_tokens,
-            );
+            // event. Otherwise two identical results could trade places.
+            let result = match &r.guard_tripped {
+                Some(rule) => Outcome::Guard(rule.clone()),
+                None => Outcome::Done(r.is_error, r.duration_ms, r.input_tokens, r.output_tokens),
+            };
             calls
-                .entry(key)
+                .entry(r.session_id.clone())
                 .or_default()
-                .push_back(visible.then_some(history.records.len()));
+                .push_back((result, visible.then_some(history.records.len())));
         }
         if visible {
             history.records.push(r);
@@ -75,19 +76,32 @@ pub fn history(ws: &Workspace, since: Option<&str>) -> anyhow::Result<History> {
 }
 
 fn chat_call(r: &DispatchRecord) -> bool {
-    r.task.is_none()
-        && r.agent.is_none()
-        && r.guard_tripped.is_none()
-        && !r.session_id.is_empty()
-        && r.session_id != "unknown"
+    r.task.is_none() && r.agent.is_none() && !r.session_id.is_empty() && r.session_id != "unknown"
 }
 
-// Session, failure, milliseconds, input and output. The engine records this
-// same per-turn result in both logs. Break ties in append order.
-type ResultKey = (String, bool, u64, u64, u64);
-type Calls = HashMap<ResultKey, VecDeque<Option<usize>>>;
+// The engine writes a dispatch even when the backend never returned a
+// result. The holder sees the guard rule, or the usage before the exit.
+#[derive(PartialEq)]
+enum Outcome {
+    Done(bool, u64, u64, u64), // failure, milliseconds, input and output
+    Guard(String),
+    Exit(u64, u64),
+}
+
+impl Outcome {
+    fn matches(&self, record: &Self) -> bool {
+        match (self, record) {
+            (Self::Exit(i, o), Self::Done(true, _, input, output)) => i == input && o == output,
+            _ => self == record,
+        }
+    }
+}
+
+// Break ties in append order within each backend session.
+type Calls = HashMap<String, VecDeque<(Outcome, Option<usize>)>>;
 type Place = (String, String, usize); // chat, topic, turn number
 
+#[derive(Clone)]
 struct Turn {
     place: Place,
     rewind: bool,
@@ -113,9 +127,11 @@ fn retries(ws: &Workspace, mut calls: Calls) -> BTreeMap<usize, Earlier> {
         };
         let path = paths.events();
         let log = Log::read(&path, &state);
-        for (key, turn) in &log.results {
-            let (_, failed, ..) = *key;
-            let call = calls.get_mut(key).and_then(VecDeque::pop_front).flatten();
+        for (session, outcome, turn) in log.results.iter().chain(&log.exit) {
+            let call = calls.get_mut(session).and_then(|queue| {
+                let at = queue.iter().position(|(o, _)| outcome.matches(o))?;
+                queue.remove(at)?.1
+            });
             let Some(turn) = turn else { continue };
             let mut tries = pending.remove(&turn.place).unwrap_or_default();
             // Replay sends the same later messages with no sender id. A new
@@ -125,7 +141,7 @@ fn retries(ws: &Workspace, mut calls: Calls) -> BTreeMap<usize, Earlier> {
                 tries.calls.clear();
             }
             let Some(i) = call else { continue };
-            if failed {
+            if !matches!(outcome, Outcome::Done(false, ..)) {
                 tries.calls.push(i);
                 tries.message = turn.message;
                 pending.insert(turn.place.clone(), tries);
@@ -163,7 +179,11 @@ struct Log {
     message: Option<u64>,
     turn: Option<Turn>,
     rewind: Option<(String, usize)>,
-    results: Vec<(ResultKey, Option<Turn>)>,
+    session: String,
+    input: u64,
+    output: u64,
+    exit: Option<(String, Outcome, Option<Turn>)>,
+    results: Vec<(String, Outcome, Option<Turn>)>,
 }
 
 static LOGS: LazyLock<Mutex<HashMap<PathBuf, Log>>> = LazyLock::new(Default::default);
@@ -228,6 +248,11 @@ impl Log {
             }
             Event::Rewound { topic, n } => self.rewind = Some((topic, n)),
             Event::Turn { topic, n, cid } => {
+                if let Some(exit) = self.exit.take() {
+                    self.results.push(exit);
+                }
+                self.input = 0;
+                self.output = 0;
                 self.turn = Some(Turn {
                     rewind: self
                         .rewind
@@ -238,16 +263,39 @@ impl Log {
                     message: self.message.take(),
                 });
             }
-            Event::Interrupted { .. } => self.turn = None,
+            Event::Init { session_id, .. } => self.session = session_id,
+            Event::Usage(u) => {
+                self.input = self.input.saturating_add(u.input_tokens);
+                self.output = self.output.saturating_add(u.output_tokens);
+            }
+            Event::Interrupted { .. } => {
+                self.exit = None;
+                self.turn = None;
+            }
+            Event::Error { .. } if self.turn.is_some() => {
+                // An error may be a notice. A result or interruption for
+                // this turn takes precedence, even on a later refresh.
+                self.exit = Some((
+                    self.session.clone(),
+                    Outcome::Exit(self.input, self.output),
+                    self.turn.clone(),
+                ));
+            }
+            Event::GuardTripped { rule, .. } => {
+                self.exit = None;
+                self.results
+                    .push((self.session.clone(), Outcome::Guard(rule), self.turn.take()));
+            }
             Event::Done(d) => {
-                let key = (
-                    d.session_id,
+                self.exit = None;
+                self.session.clone_from(&d.session_id);
+                let outcome = Outcome::Done(
                     d.is_error,
                     d.duration_ms,
                     d.usage.input_tokens,
                     d.usage.output_tokens,
                 );
-                self.results.push((key, self.turn.take()));
+                self.results.push((d.session_id, outcome, self.turn.take()));
             }
             _ => {}
         }

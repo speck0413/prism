@@ -352,6 +352,71 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_without_a_result_can_be_retried_but_an_unrelated_error_cannot() {
+        use crate::detached::{self, EventLog, State};
+        use crate::stream::Event;
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        let (id, paths) = detached::create(&ws).unwrap();
+        paths.write_state(&State::new(&id, "m")).unwrap();
+        let mut log = EventLog::open(&paths);
+        let mut record = rec("2026-12-01T00:00:00Z", "m", None, 0., &[]);
+        record.input_tokens = 0;
+        record.output_tokens = 0;
+        let mut call = |sid: &str, failed| {
+            record.session_id = sid.into();
+            record.is_error = failed;
+            detached::append_line(
+                &ws.dispatches_path(),
+                &serde_json::to_string(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        let turn = |n| Event::Turn {
+            topic: "t1".into(),
+            n,
+            cid: None,
+        };
+        let init = |sid: &str| Event::Init {
+            session_id: sid.into(),
+            model: "m".into(),
+            tools: vec![],
+            mcp_servers: vec![],
+        };
+        let error = Event::Error {
+            message: "process exited".into(),
+        };
+        // A different process also failed, with identical numbers.
+        call("other", true);
+        log.append(&turn(0)).unwrap();
+        log.append(&init("exited")).unwrap();
+        log.append(&error).unwrap();
+        call("exited", true);
+        assert_eq!(history(&ws, None).unwrap().failed(), 2);
+
+        log.append(&Event::Rewound {
+            topic: "t1".into(),
+            n: 0,
+        })
+        .unwrap();
+        log.append(&turn(0)).unwrap();
+        log.append(&init("worked")).unwrap();
+        // A notice before a result doesn't end the call.
+        log.append(&error).unwrap();
+        log.append(&Event::Done(crate::stream::Done {
+            session_id: "worked".into(),
+            duration_ms: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+        call("worked", false);
+        let runs = history(&ws, None).unwrap();
+        assert_eq!(runs.failed(), 1);
+        assert_eq!(runs.earlier[&2].calls, [1]);
+    }
+
+    #[test]
     fn missing_log_is_empty() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(load(&Workspace::at(tmp.path()), None).unwrap().is_empty());
