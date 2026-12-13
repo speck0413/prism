@@ -159,7 +159,11 @@ impl App {
                 bus.send(Msg::Dashboard(list));
             });
         }
-        ctx.request_repaint_after(Duration::from_secs(5));
+        // The cards show relative times and progress from other processes. The
+        // welcome screen has neither; input or a workspace event wakes it.
+        if self.dash.list.as_ref().is_some_and(|list| !list.is_empty()) {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
     }
 
     pub(crate) fn dashboard_view(&mut self, ui: &mut Ui) {
@@ -325,7 +329,6 @@ impl App {
                                 size: egui::vec2(cw, h),
                                 now,
                                 open_now: open_key == Some((s.host.clone(), s.path.clone())),
-                                reduced_motion: self.reduced_motion(),
                             };
                             if let Some(p) = workspace_card(ui, s, &look, &t) {
                                 pick = Some(p);
@@ -545,7 +548,6 @@ struct CardLook {
     now: u64,
     /// This project is the one open in the window.
     open_now: bool,
-    reduced_motion: bool,
 }
 
 /// The sentence under a card's state, when there is one to say (N-02: no backticks).
@@ -710,16 +712,6 @@ fn workspace_card(ui: &mut Ui, s: &Summary, look: &CardLook, t: &Tokens) -> Opti
         word
     };
     let ic_c = if needs { t.error.fg } else { sc.fg };
-    if needs && !look.reduced_motion {
-        let time = ui.ctx().input(|i| i.time);
-        let k = ((time * std::f64::consts::PI).sin() * 0.5 + 0.5) as f32;
-        ui.painter().circle_filled(
-            Pos2::new(left + 8.0, y + 8.0),
-            8.0 + 3.0 * k,
-            t.error.solid.gamma_multiply(0.25 * (1.0 - k)),
-        );
-        ui.ctx().request_repaint_after(Duration::from_millis(60));
-    }
     icons::paint(
         ui,
         status::state_icon(s.state),
