@@ -272,6 +272,7 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
     for (st, path) in &files {
         let full = root.join(path);
         if later.contains(path)
+            || (*st != 'D' && (full.is_symlink() || !full.is_file()))
             || (*st == 'D'
                 && !matches!(full.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
             || full
@@ -286,29 +287,106 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
             );
         }
     }
-    let mut restore: Vec<String> = Vec::new();
-    for (st, path) in &files {
-        if *st == 'A' {
-            // Made by the turn: removed (and the folders it left empty).
+    // Materialize every replacement before touching the first original. checkout-index
+    // includes the project's prefix even when invoked from a subdirectory.
+    let stage = (|| -> Result<_> {
+        let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
+        let tmp = tempfile::Builder::new()
+            .prefix("prism-undo-")
+            .tempdir_in(dir.trim_end())?;
+        let index = tmp.path().join("index");
+        let prefix = git(root, &["rev-parse", "--show-prefix"], None)?;
+        let ready = tmp.path().join("ready");
+        let output = format!("--prefix={}/", ready.display());
+        git(root, &["read-tree", &before], Some(&index))?;
+        let mut args = vec!["checkout-index", &output, "--"];
+        args.extend(
+            files
+                .iter()
+                .filter(|(st, _)| *st != 'A')
+                .map(|(_, p)| p.as_str()),
+        );
+        if args.len() > 3 {
+            git(root, &args, Some(&index))?;
+        }
+        Ok((tmp, ready.join(prefix.trim_end_matches('\n'))))
+    })()
+    .map_err(|_| anyhow!("{}", crate::templates::message(None, "undo_stage", &[])))?;
+
+    let (tmp, ready) = stage;
+    let originals = tmp.path().join("originals");
+    let mut moved = Vec::new();
+    let mut installed = Vec::new();
+    let apply = (|| -> Result<()> {
+        for (st, path) in &files {
             let full = root.join(path);
-            std::fs::remove_file(&full)?;
-            let mut dir = full.parent().map(Path::to_path_buf);
-            while let Some(d) = dir {
-                if d == root || std::fs::remove_dir(&d).is_err() {
-                    break;
+            if *st != 'D' {
+                let backup = originals.join(path);
+                std::fs::create_dir_all(backup.parent().unwrap())?;
+                std::fs::rename(&full, &backup)?;
+                moved.push(path);
+                // Catch a save between preflight and rename, including ignored or
+                // normalized bytes. Never discard a different original.
+                let actual = git(
+                    root,
+                    &[
+                        "hash-object",
+                        "--no-filters",
+                        "--",
+                        backup.to_str().unwrap_or(""),
+                    ],
+                    None,
+                )?;
+                let expected = git(root, &["rev-parse", &format!("{after}:./{path}")], None)?;
+                if actual != expected {
+                    bail!("changed during undo");
                 }
-                dir = d.parent().map(Path::to_path_buf);
             }
+            if *st != 'A' {
+                std::fs::create_dir_all(full.parent().unwrap())?;
+                // Unlike rename, linking never overwrites a newly created destination.
+                std::fs::hard_link(ready.join(path), &full)?;
+                installed.push(path);
+            }
+        }
+        git(
+            root,
+            &["update-ref", "-d", &ref_name(chat, id, true), &after],
+            None,
+        )?;
+        Ok(())
+    })();
+    if apply.is_err() {
+        // Keep both sides even if a second failure prevents rollback.
+        let recovery = tmp.keep();
+        let mut complete = true;
+        for path in installed {
+            let partial = recovery.join("partial").join(path);
+            complete &= std::fs::create_dir_all(partial.parent().unwrap())
+                .and_then(|_| std::fs::rename(root.join(path), partial))
+                .is_ok();
+        }
+        for path in moved {
+            complete &= std::fs::hard_link(originals.join(path), root.join(path)).is_ok();
+        }
+        let key = if complete {
+            "undo_restored"
         } else {
-            restore.push(format!(":(literal){path}"));
+            "undo_recovery"
+        };
+        bail!(
+            "{}",
+            crate::templates::message(None, key, &[("folder", &recovery.display().to_string())])
+        );
+    }
+    for (_, path) in files.iter().filter(|(st, _)| *st == 'A') {
+        let full = root.join(path);
+        for d in full.ancestors().skip(1) {
+            if d == root || std::fs::remove_dir(d).is_err() {
+                break;
+            }
         }
     }
-    if !restore.is_empty() {
-        let mut args = vec!["restore", "--source", before.as_str(), "--worktree", "--"];
-        args.extend(restore.iter().map(String::as_str));
-        git(root, &args, None)?;
-    }
-    git(root, &["update-ref", "-d", &ref_name(chat, id, true)], None)?;
     Ok(files.into_iter().map(|(_, p)| p).collect())
 }
 
@@ -440,6 +518,67 @@ impl GateCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_restore_blob_keeps_every_original_and_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        std::fs::write(root.join("edit"), "before").unwrap();
+        let id = begin(root, "chat", 1).unwrap();
+        let blob = git(
+            root,
+            &[
+                "rev-parse",
+                &format!("{}:edit", ref_name("chat", &id, false)),
+            ],
+            None,
+        )
+        .unwrap();
+        std::fs::write(root.join("edit"), "after").unwrap();
+        std::fs::write(root.join("added"), "new").unwrap();
+        finish(root, "chat", &id).unwrap();
+        let (dir, name) = blob.trim().split_at(2);
+        std::fs::remove_file(root.join(".git/objects").join(dir).join(name)).unwrap();
+        let error = undo(root, "chat", &id).unwrap_err();
+        assert_eq!(std::fs::read(root.join("added")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"after");
+        assert!(error.to_string().contains("No files changed"), "{error}");
+        assert!(can_undo(root, "chat", &id));
+    }
+
+    #[test]
+    fn failure_closing_checkpoint_rolls_back_and_keeps_recovery_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        std::fs::write(root.join("edit"), "before").unwrap();
+        let id = begin(root, "chat", 1).unwrap();
+        std::fs::write(root.join("edit"), "after").unwrap();
+        std::fs::write(root.join("added"), "new").unwrap();
+        finish(root, "chat", &id).unwrap();
+        let lock = format!(".git/{}.lock", ref_name("chat", &id, true));
+        std::fs::write(root.join(lock), "").unwrap();
+        let error = undo(root, "chat", &id).unwrap_err();
+        assert_eq!(std::fs::read(root.join("added")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"after");
+        let recovery = std::fs::read_dir(root.join(".git"))
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("prism-undo-"))
+            .unwrap()
+            .path();
+        assert!(error.to_string().contains(&*recovery.to_string_lossy()));
+        assert_eq!(
+            std::fs::read(recovery.join("originals/added")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(recovery.join("originals/edit")).unwrap(),
+            b"after"
+        );
+        assert!(can_undo(root, "chat", &id));
+    }
 
     #[test]
     fn undo_is_relative_to_the_open_project() {

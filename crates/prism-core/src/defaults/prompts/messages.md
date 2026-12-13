@@ -276,6 +276,9 @@ undo_none: Nothing to undo: no Code turn of this chat that changed files is left
 checkpoint_failed: Prism couldn't save a checkpoint, so this turn can't be undone: {{why}}
 checkpoint_no_git: This folder doesn't use git, so Code turns can't be undone here.
 checkpoint_conflict: Cannot undo because {{file}} changed after this turn.
+undo_stage: No files changed because Prism could not prepare all the originals.
+undo_restored: Prism put your files back and kept a recovery copy in {{folder}}.
+undo_recovery: Some files need recovery from the originals folder in {{folder}}.
 gates_changed_chat: This turn changed Prism's own settings files: {{files}}. These files decide what an agent may do, so Prism doesn't keep such a change without you. Put them back, or keep the change if you asked for it.
 gates_restore: Put them back
 gates_keep: Keep the change
