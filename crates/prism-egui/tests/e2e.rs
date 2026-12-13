@@ -528,11 +528,8 @@ fn the_dashboard_filter_row_never_runs_under_the_connect_button() {
 
 // ---------------------------------------------------------------- chat modes
 
-#[test]
-fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
-    let env = Env::new();
+fn prepare_edit(env: &Env, h: &mut egui_kittest::Harness<'static, prism_egui::App>) {
     let root = env.ws_root();
-    let mut h = open_main(&env);
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
             .args(args)
@@ -551,11 +548,43 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
     git(&["add", "a.txt"]);
     git(&["commit", "-q", "-m", "one"]);
     std::fs::write(env.path("t/run.edit"), "echo after > a.txt\n").unwrap();
-    click(&mut h, "Code");
-    wait_until(&mut h, "Code mode", |h| {
+    click(h, "Code");
+    wait_until(h, "Code mode", |h| {
         h.query_by_label_contains("Code mode: it can edit files")
             .is_some()
     });
+}
+
+#[test]
+fn size_limit_keeps_undo_for_the_partial_edit() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    prepare_edit(&env, &mut h);
+    std::fs::write(env.path("t/tokens"), "100001").unwrap();
+    send_msg(&mut h, "edit");
+    wait_until(&mut h, "guard", |h| has(h, "Stop here"));
+    assert!(has(&h, "Undo this turn"));
+    shot(&mut h, "60-chat-size-limit");
+    click(&mut h, "Stop here");
+    wait_until(&mut h, "dismissed", |h| !has(h, "Stop here"));
+    assert_eq!(
+        std::fs::read(env.ws_root().join("a.txt")).unwrap(),
+        b"after\n"
+    );
+    click(&mut h, "Undo this turn");
+    wait_until(&mut h, "undone", |h| !has(h, "Undo this turn"));
+    assert_eq!(
+        std::fs::read(env.ws_root().join("a.txt")).unwrap(),
+        b"before\n"
+    );
+}
+
+#[test]
+fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
+    let env = Env::new();
+    let root = env.ws_root();
+    let mut h = open_main(&env);
+    prepare_edit(&env, &mut h);
     send_msg(&mut h, "edit");
     wait_until(&mut h, "the turn's row", |h| {
         has(h, "Undo this turn") && !h.state().chat_busy()

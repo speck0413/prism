@@ -214,12 +214,18 @@ fn needs_you(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui, &theme::Tokens)
             ui.spacing_mut().item_spacing.y = 4.0;
             body(ui, &t)
         });
+    let rect = r.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 3.0, rect.bottom())),
+        1.0,
+        t.needs_you.solid,
+    );
     accessible_name(ui.ctx(), &r.response, name);
 }
 
 fn question(ui: &mut Ui, t: &theme::Tokens, text: &str) {
     ui.horizontal(|ui| {
-        chip_icon(ui, Some(Icon::Error), "Needs you", &t.needs_you);
+        badge(ui, Icon::Error, "Needs you", &t.needs_you);
         ui.add(egui::Label::new(RichText::new(text).color(t.text_primary)).wrap());
     });
 }
@@ -303,14 +309,20 @@ impl App {
                                 key.push('-');
                                 key.push_str(&option.key);
                             }
-                            answer = Some(json!({"cmd":"choose","ask":ask.id,"key":key}));
+                            answer = Some((ask.id.clone(), key));
                         }
                     }
                 });
             });
         }
-        if let Some(params) = answer {
-            self.control(params);
+        if let Some((id, key)) = answer {
+            if self.is_remote() {
+                if !matches!(&self.chat.conn, Conn::Ready(c) if c.choose(&id, &key)) {
+                    self.say("session_ended", &[]);
+                }
+            } else {
+                self.control(json!({"cmd":"choose","ask":id,"key":key}));
+            }
         }
         self.note_card(ui);
     }

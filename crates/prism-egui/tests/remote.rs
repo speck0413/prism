@@ -104,3 +104,23 @@ fn two_windows_share_one_session_and_show_2_viewing() {
 }
 
 // ---------------------------------------------------------------- parity with a local workspace
+
+#[test]
+fn remote_size_limit_can_continue_and_stop() {
+    let s = setup();
+    let mut h = s.app();
+    s.connect(&mut h);
+    std::fs::write(s.env.path("t/tokens"), "100001").unwrap();
+    type_into(&mut h, "Message", "large");
+    click(&mut h, "Send");
+    wait_until(&mut h, "size question", |h| has(h, "Continue"));
+    std::fs::write(s.env.path("t/tokens"), "200001").unwrap();
+    click(&mut h, "Continue");
+    wait_until(&mut h, "extended limit", |h| {
+        has(h, "Stop here") && !has(h, "Continue")
+    });
+    click(&mut h, "Stop here");
+    wait_until(&mut h, "dismissed", |h| {
+        !has(h, "Stop here") && !h.state().chat_busy()
+    });
+}

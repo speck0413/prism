@@ -278,6 +278,21 @@ impl ChatState {
         words::activity_with_edits(names, thought, edited)
     }
 
+    // Fold before the holder's checkpoint arrives so Undo belongs to this turn.
+    fn finish_stopped_turn(&mut self) {
+        self.fold_turn(None, None);
+        self.open_tools.clear();
+        self.acts.compacting = false;
+        self.busy = false;
+        self.running = false;
+        self.partial.clear();
+        for it in &mut self.items {
+            if let Item::User { queued, .. } = it {
+                *queued = false;
+            }
+        }
+    }
+
     /// The turn is done: its thinking, tool calls and in-between text fold into one row.
     fn fold_turn(&mut self, checkpoint: Option<String>, edited: Option<usize>) {
         let start = self
@@ -674,6 +689,10 @@ impl App {
                 c.working();
                 c.acts.compacting = route == "compact";
             }
+            Event::GuardTripped { rule, .. } if prism_core::guard::size_limit(&rule) => {
+                // The following Ask carries the reason and the available actions.
+                c.finish_stopped_turn();
+            }
             Event::GuardTripped { message, .. } => {
                 c.notice(format!("Stopped to be safe: {message}"), true)
             }
@@ -701,17 +720,7 @@ impl App {
                 }
             }
             Event::Interrupted { text } => {
-                c.fold_turn(None, None);
-                c.open_tools.clear();
-                c.acts.compacting = false;
-                c.busy = false;
-                c.running = false;
-                c.partial.clear();
-                for it in &mut c.items {
-                    if let Item::User { queued, .. } = it {
-                        *queued = false;
-                    }
-                }
+                c.finish_stopped_turn();
                 c.notice(text, false);
             }
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
@@ -739,7 +748,7 @@ impl App {
             } => {
                 c.busy = false;
                 c.running = false;
-                if remote {
+                if remote && !id.starts_with("guard-") {
                     c.notice(text, false);
                 } else {
                     c.acts.asks.push(actions::Ask {
@@ -752,7 +761,7 @@ impl App {
             }
             Event::Answered { id, key } => {
                 c.acts.asks.retain(|q| q.id != id);
-                if key == "bare-once" {
+                if key == "bare-once" || (id.starts_with("guard-") && key == "continue") {
                     c.working();
                 }
             }

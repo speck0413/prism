@@ -362,3 +362,25 @@ fn summarize_and_fork_writes_a_note_and_opens_a_new_chat_from_it() {
     assert!(!new.current().seed.is_empty());
     assert!(notes(&env, new).join("\n").contains("tulips in autumn"));
 }
+
+#[test]
+fn size_limit_offers_one_decision_and_stops_without_sending_more() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    std::fs::write(env.path("t/tokens"), "100001").unwrap();
+    line(&mut h, "first");
+    wait_until(&mut h, "size question", |h| has(h, "Stop here"));
+    assert!(has(&h, "Needs you"));
+    assert!(has(&h, "Continue"));
+    assert_eq!(h.query_all_by_label_contains("grown very large").count(), 1);
+    click(&mut h, "Continue");
+    wait_until(&mut h, "continued", |h| {
+        contains(h, "echo Continue.") && !h.state().chat_busy()
+    });
+    assert!(!has(&h, "Stop here"));
+    line(&mut h, "next");
+    wait_until(&mut h, "new allowance", |h| has(h, "Continue"));
+    click(&mut h, "Stop here");
+    wait_until(&mut h, "dismissed", |h| !has(h, "Stop here"));
+    assert_eq!(received(&env), ["first", "Continue.", "next"]);
+}
