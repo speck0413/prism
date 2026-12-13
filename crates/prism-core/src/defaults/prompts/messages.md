@@ -104,7 +104,7 @@ harness_unavailable: Prism could not start {{name}}.
 harness_restart: If you just installed it, restart Prism and check again.
 harness_install: {{missing}} Install {{name}} from {{url}}
 harness_start: Install a harness to chat and run tasks.
-harness_choose: Choose one of these tools for the computer running Prism, then check setup.
+harness_choose: Choose one for the computer running Prism.
 harness_other: Install it or choose another harness in the model picker.
 harness_get: Get {{name}}
 harness_claude: Use Claude with your Claude account.

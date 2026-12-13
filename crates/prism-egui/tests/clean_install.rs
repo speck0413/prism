@@ -35,6 +35,40 @@ fn clean(env: &Env, initialised: bool) -> Harness<'static, App> {
     h
 }
 
+#[test]
+fn install_links_wrap_in_the_smallest_window() {
+    let env = Env::new();
+    env.init_workspace();
+    hide_harnesses(&env);
+    let mut h = env.sized(env.config(true), (360., 520.));
+    wait_until(&mut h, "setup card", |h| has(h, START));
+    shot_both(&mut h, "clean-small");
+    let heading = rect_of(&h, START);
+    for label in [
+        "Get Claude Code",
+        "Get pi",
+        "Get Codex",
+        "Get OpenCode",
+        "Check setup",
+    ] {
+        let rect = rect_of(&h, label);
+        assert!(
+            rect.min.x >= 0. && rect.max.x <= 360.,
+            "{label} at {rect:?}"
+        );
+    }
+    open_links(&mut h, &env);
+    click(&mut h, "Check setup");
+    shot_both(&mut h, "clean-small-check");
+    let action = rect_of(&h, "How to install");
+    assert!(
+        heading.min.y >= 166. && action.max.x <= 360.,
+        "heading at {heading:?}, install action at {action:?}"
+    );
+    click(&mut h, "How to install");
+    assert_eq!(env.seen.urls.lock().unwrap().last().unwrap(), LINKS[0].1);
+}
+
 fn open_links(h: &mut Harness<'static, App>, env: &Env) {
     for (name, url) in LINKS {
         let text = format!("Get {name}");

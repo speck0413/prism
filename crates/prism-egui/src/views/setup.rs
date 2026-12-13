@@ -1441,13 +1441,16 @@ pub(crate) fn check_row(
         Level::Ok => (t.ok, "OK", Icon::CheckCircle),
     };
     let mut fix = None;
-    ui.horizontal(|ui| {
+    // Keep the action in reach even when the status, 160 px of text and
+    // the button cannot fit side by side.
+    let room = if l.fix.is_some() { 190.0 } else { 0.0 };
+    let stacked = ui.available_width() < 100.0 + 160.0 + room;
+    let row = |ui: &mut Ui| {
         chip_icon(ui, Some(icon), word, &c);
-        // A long line wraps and leaves the room its button needs, so the button never sits off
-        // the right edge of the window.
-        let room = if l.fix.is_some() { 190.0 } else { 0.0 };
         ui.scope(|ui| {
-            ui.set_max_width((ui.available_width() - room).max(160.0));
+            if !stacked {
+                ui.set_max_width(ui.available_width() - room);
+            }
             ui.add(egui::Label::new(RichText::new(&l.text).color(t.text_primary)).wrap());
         });
         if let Some((f, label)) = &l.fix {
@@ -1455,7 +1458,12 @@ pub(crate) fn check_row(
                 fix = Some(*f);
             }
         }
-    });
+    };
+    if stacked {
+        ui.vertical(row);
+    } else {
+        ui.horizontal(row);
+    }
     fix
 }
 

@@ -75,11 +75,16 @@ impl App {
             ui.spacing_mut().item_spacing.y = 4.0;
             help(ui, if all { &guide.choose } else { &guide.other });
             ui.horizontal_wrapped(|ui| {
+                // Wrap between links, keeping each whole link clickable.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for d in &guide.tools {
                     if all || Some(d.tool.key) == self.chat.missing {
                         self.install_link(ui, &d.get, d.tool.url);
                     }
+                }
+                if ui.available_size_before_wrap().x < 112.0 {
+                    ui.end_row();
                 }
                 self.check_setup_button(ui);
             });
