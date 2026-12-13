@@ -249,22 +249,25 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
                     },
                     &[],
                 ),
-                "pdf" if claude => match pages {
-                    0 => msg("attached_unknown_pages", &[]),
-                    1 => msg("attached_single", &[]),
-                    _ => msg("attached_pdf", &[("pages", &pages.to_string())]),
-                },
                 "csv" if claude => read(path),
                 "pdf" | "docx" | "pptx" | "xlsx" | "csv" => {
                     if !stored(path) || crate::viewer::confined(&ws.root, &copy).is_none() {
                         msg("attached_missing", &[])
-                    } else if pages > 1 {
-                        msg(
-                            "attached_pdf_text",
-                            &[("pages", &pages.to_string()), ("how", &read(&copy))],
-                        )
                     } else {
-                        read(&copy)
+                        let visual = claude && kind == "pdf";
+                        let how = if visual {
+                            msg("attached_pdf_visual", &[("file", &copy)])
+                        } else {
+                            read(&copy)
+                        };
+                        match pages {
+                            1 if visual => msg("attached_pdf_single", &[("how", &how)]),
+                            0 | 1 => how,
+                            _ => msg(
+                                "attached_pdf_text",
+                                &[("pages", &pages.to_string()), ("how", &how)],
+                            ),
+                        }
                     }
                 }
                 "doc" | "xls" | "ppt" | "zip" | "heic" => msg("attached_missing", &[]),

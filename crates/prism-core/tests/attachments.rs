@@ -115,7 +115,13 @@ fn pdf_ranges_and_page_markers() {
     let (p, m) = send(&ws, "large.pdf", &bytes);
     let a = for_backend(&ws, &m, true);
     assert!(
-        a.contains("300 pages") && a.contains("1-10") && !a.contains(".md") && a.len() < 500,
+        a.contains("300 pages")
+            && a.contains("short page ranges")
+            && a.contains(&format!("{p}.md"))
+            && a.contains("only for figures")
+            && a.contains("no extractable text")
+            && a.contains("at most 10 pages")
+            && a.len() < 500,
         "{a}"
     );
     assert!(for_backend(&ws, &m, false).contains(".pdf.md"));
@@ -151,6 +157,9 @@ fn a_text_page_is_available_without_vision() {
     let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
     assert!(text.contains("Datasheet"), "{text}");
     assert!(for_backend(&ws, &m, true).contains("1 page."));
+    assert!(for_backend(&ws, &m, true).contains("sheet.pdf.md"));
+    std::fs::remove_file(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(for_backend(&ws, &m, true).contains("cannot read"));
     assert!(!for_backend(&ws, &m, true).contains("Datasheet"));
 }
 
