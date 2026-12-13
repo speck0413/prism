@@ -13,7 +13,7 @@ use crate::workspace::{check_name, Workspace};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -516,11 +516,12 @@ impl Tail {
 
     /// A tail that starts at the end of `path` as it is now (only later lines are returned).
     pub fn from_end(path: &Path) -> Self {
-        let offset = fs::read(path).map_or(0, |b| {
-            b.iter()
-                .rposition(|c| *c == b'\n')
-                .map_or(0, |i| i as u64 + 1)
-        });
+        let offset = fs::File::open(path)
+            .and_then(|mut file| {
+                let len = file.metadata()?.len();
+                boundary(&mut file, len)
+            })
+            .unwrap_or(0);
         Self { offset }
     }
 
@@ -536,28 +537,41 @@ impl Tail {
 
     /// New complete lines since the last call (none when the file does not exist yet).
     pub fn read(&mut self, path: &Path) -> Vec<String> {
-        let Ok(mut f) = fs::File::open(path) else {
+        self.lines(path, usize::MAX, u64::MAX)
+    }
+
+    /// Bound a replay batch, always allowing one whole event to make progress.
+    pub fn read_batch(&mut self, path: &Path) -> Vec<String> {
+        self.lines(path, 256, 64 * 1024)
+    }
+
+    fn lines(&mut self, path: &Path, count: usize, bytes: u64) -> Vec<String> {
+        let Ok(mut file) = fs::File::open(path) else {
             return Vec::new();
         };
-        let Ok(len) = f.metadata().map(|m| m.len()) else {
-            return Vec::new();
-        };
-        if len <= self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+        if file.metadata().map_or(true, |m| m.len() <= self.offset)
+            || file.seek(SeekFrom::Start(self.offset)).is_err()
+        {
             return Vec::new();
         }
+        let start = self.offset;
+        let mut reader = BufReader::new(measured(&mut file));
+        let mut lines = Vec::new();
         let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() {
-            return Vec::new();
+        while lines.len() < count && (lines.is_empty() || self.offset - start < bytes) {
+            buf.clear();
+            if reader.read_until(b'\n', &mut buf).is_err() || buf.last() != Some(&b'\n') {
+                break;
+            }
+            self.offset += buf.len() as u64;
+            buf.pop();
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                lines.push(line.to_owned());
+            }
         }
-        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
-            return Vec::new();
-        };
-        self.offset += end as u64 + 1;
-        String::from_utf8_lossy(&buf[..end])
-            .split('\n')
-            .map(|l| l.trim_end_matches('\r').to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
+        lines
     }
 }
 
@@ -591,6 +605,87 @@ pub fn inbox_cid(line: &str) -> Option<String> {
         .map(String::from)
 }
 
+// Find the last complete line boundary at or before end, even if the
+// writer is partway through a large record.
+fn boundary(file: &mut fs::File, mut end: u64) -> std::io::Result<u64> {
+    let mut buf = [0; 4096];
+    while end > 0 {
+        let n = end.min(buf.len() as u64) as usize;
+        end -= n as u64;
+        file.seek(SeekFrom::Start(end))?;
+        measured(file).read_exact(&mut buf[..n])?;
+        if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            return Ok(end + i as u64 + 1);
+        }
+    }
+    Ok(0)
+}
+
+fn sequence_at(file: &mut fs::File, offset: u64) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Record {
+        seq: u64,
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut line = Vec::new();
+    BufReader::with_capacity(512, measured(file)).read_until(b'\n', &mut line)?;
+    Ok(serde_json::from_slice::<Record>(&line)?.seq)
+}
+
+// Slot i points to the start of event (i + 1) * STRIDE. Older holders
+// ignore the file. Check the actual sequence before skipping any events.
+const STRIDE: u64 = 32;
+
+impl Paths {
+    pub fn event_tail(&self, from: u64) -> Tail {
+        if from < STRIDE {
+            return Tail::new();
+        }
+        let Ok(mut file) = fs::File::open(self.events()) else {
+            return Tail::new();
+        };
+        let slot = from / STRIDE - 1;
+        if let Ok(mut index) = fs::File::open(self.dir.join("events.v1")) {
+            if let Ok(offset) = read_word(&mut index, slot) {
+                if sequence_at(&mut file, offset).ok() == Some((slot + 1) * STRIDE) {
+                    return Tail::at(offset);
+                }
+            }
+        }
+        // No checkpoint (old writer, interrupted write or damaged cache).
+        // Probe backwards exponentially so even an old chat can resume near EOF.
+        let len = file.metadata().map_or(0, |m| m.len());
+        let mut back = 4096;
+        while back < len {
+            let Ok(offset) = boundary(&mut file, len - back) else {
+                break;
+            };
+            if sequence_at(&mut file, offset).is_ok_and(|s| s <= from.saturating_add(1)) {
+                return Tail::at(offset);
+            }
+            back = back.saturating_mul(2).max(len - offset + 1);
+        }
+        Tail::new()
+    }
+}
+
+fn last_sequence(path: &Path) -> Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = boundary(&mut file, len.saturating_sub(1))?;
+    if let Ok(seq) = sequence_at(&mut file, start) {
+        return Ok(seq);
+    }
+    // Preserve the old line-count fallback for malformed logs.
+    file.rewind()?;
+    let mut reader = BufReader::new(measured(&mut file));
+    let mut seq = 0;
+    while reader.skip_until(b'\n')? != 0 {
+        seq += 1;
+    }
+    Ok(seq)
+}
+
 /// Appends events with rising sequence numbers (continuing after any already in the file).
 pub struct EventLog {
     path: PathBuf,
@@ -599,7 +694,7 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn open(paths: &Paths) -> Self {
-        let seq = fs::read_to_string(paths.events()).map_or(0, |t| t.lines().count() as u64);
+        let seq = last_sequence(&paths.events()).unwrap_or(0);
         Self {
             path: paths.events(),
             seq,
@@ -607,10 +702,32 @@ impl EventLog {
     }
 
     pub fn append(&mut self, event: &Event) -> Result<u64> {
-        self.seq += 1;
-        let line = serde_json::json!({ "seq": self.seq, "event": event });
-        append_line(&self.path, &line.to_string())?;
-        Ok(self.seq)
+        let seq = self.seq.checked_add(1).context("event sequence overflow")?;
+        let line = serde_json::json!({ "seq": seq, "event": event }).to_string();
+        append_line(&self.path, &line)?;
+        self.seq = seq;
+        if seq % STRIDE == 0 {
+            let _ = self.checkpoint(line.len() as u64 + 1);
+        }
+        Ok(seq)
+    }
+
+    fn checkpoint(&self, bytes: u64) -> Result<()> {
+        let offset = fs::metadata(&self.path)?
+            .len()
+            .checked_sub(bytes)
+            .context("short event log")?;
+        let slot = self.seq / STRIDE - 1;
+        let mut index = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.with_file_name("events.v1"))?;
+        index.seek(SeekFrom::Start(
+            slot.checked_mul(WORD).context("invalid index slot")?,
+        ))?;
+        index.write_all(&checked_word(slot, offset))?;
+        Ok(())
     }
 }
 
@@ -826,6 +943,115 @@ mod tests {
         assert_eq!(p.count_viewers(), 1);
         drop(a);
         assert_eq!(p.count_viewers(), 0);
+    }
+
+    #[test]
+    fn long_chat_replay_reads_only_the_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths {
+            dir: d.path().to_owned(),
+        };
+        let mut log = EventLog::open(&p);
+        let event = Event::Text {
+            text: "hello".into(),
+        };
+        for _ in 0..20000 {
+            log.append(&event).unwrap();
+        }
+        BYTES.set(0);
+        let mut tail = p.event_tail(19995);
+        let lines = tail.read_batch(&p.events());
+        let seqs: Vec<_> = lines
+            .iter()
+            .filter_map(|l| parse_event_line(l))
+            .map(|e| e.0)
+            .filter(|&s| s > 19995)
+            .collect();
+        assert_eq!(seqs, (19996..=20000).collect::<Vec<_>>());
+        eprintln!("recent replay {} bytes", BYTES.get());
+        assert!(BYTES.get() < 16384);
+        let mut all = Tail::new();
+        let mut count = 0;
+        loop {
+            let batch = all.read_batch(&p.events());
+            if batch.is_empty() {
+                break;
+            }
+            assert!(batch.len() <= 256);
+            for line in batch {
+                count += 1;
+                assert_eq!(parse_event_line(&line).unwrap().0, count);
+            }
+        }
+        assert_eq!(count, 20000);
+        BYTES.set(0);
+        assert_eq!(EventLog::open(&p).seq, 20000);
+        assert_eq!(Tail::from_end(&p.events()).offset(), all.offset());
+        assert!(BYTES.get() < 16384);
+        fs::remove_file(p.dir.join("events.v1")).unwrap();
+        BYTES.set(0);
+        let mut old = p.event_tail(19995);
+        assert_eq!(
+            parse_event_line(old.read_batch(&p.events()).last().unwrap())
+                .unwrap()
+                .0,
+            20000
+        );
+        assert!(BYTES.get() < 16384);
+    }
+
+    #[test]
+    fn replay_survives_old_writers_damaged_offsets_and_partial_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths {
+            dir: d.path().to_owned(),
+        };
+        let mut log = EventLog::open(&p);
+        for _ in 0..320 {
+            log.append(&Event::Text { text: "abc".into() }).unwrap();
+        }
+        let index = d.path().join("events.v1");
+        let mut bytes = fs::read(&index).unwrap();
+        bytes.fill(0);
+        fs::write(&index, bytes).unwrap();
+        append_line(
+            &p.events(),
+            r#"{"seq":321,"event":{"type":"text","text":"old"}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let mut tail = p.event_tail(318);
+            let lines = tail.read_batch(&p.events());
+            let seqs: Vec<_> = lines
+                .iter()
+                .filter_map(|l| parse_event_line(l))
+                .map(|e| e.0)
+                .filter(|&s| s > 318)
+                .collect();
+            assert_eq!(seqs, [319, 320, 321]);
+            if index.exists() {
+                fs::remove_file(&index).unwrap();
+            }
+        }
+        let mut log = EventLog::open(&p);
+        assert_eq!(
+            log.append(&Event::Text {
+                text: "x".repeat(100000)
+            })
+            .unwrap(),
+            322
+        );
+        let mut tail = p.event_tail(321);
+        let lines = tail.read_batch(&p.events());
+        assert_eq!(parse_event_line(lines.last().unwrap()).unwrap().0, 322);
+        let end = fs::metadata(p.events()).unwrap().len();
+        let mut f = OpenOptions::new().append(true).open(p.events()).unwrap();
+        f.write_all(b"partial").unwrap();
+        let mut tail = Tail::from_end(&p.events());
+        assert_eq!(tail.offset(), end);
+        assert!(tail.read_batch(&p.events()).is_empty());
+        f.write_all(b" line\n").unwrap();
+        assert_eq!(tail.read_batch(&p.events()), ["partial line"]);
     }
 
     #[test]

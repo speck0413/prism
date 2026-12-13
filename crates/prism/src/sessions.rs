@@ -3826,11 +3826,13 @@ pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
     let mut out = std::io::stdout().lock();
     let mut emit =
         |text: &str| -> bool { writeln!(out, "{text}").and_then(|()| out.flush()).is_ok() };
-    let mut tail = Tail::new();
+    let mut tail = paths.event_tail(from);
+    // Finish the initial replay before stdin EOF can detach a piped viewer.
+    let replay_end = std::fs::metadata(paths.events()).map_or(0, |m| m.len());
     let end;
     'follow: loop {
         let over = paths.read_state().is_some_and(|s| s.status.is_over());
-        let lines = tail.read(&paths.events());
+        let lines = tail.read_batch(&paths.events());
         let quiet = lines.is_empty();
         for line in lines {
             let Some((seq, event)) = detached::parse_event_line(&line) else {
@@ -3854,6 +3856,9 @@ pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
                 }
             }
         }
+        if !quiet && tail.offset() < replay_end {
+            continue;
+        }
         while let Ok(input) = rx.try_recv() {
             match input {
                 In::Eof => {
@@ -3875,7 +3880,10 @@ pub fn attach(id: &str, from: u64, json: bool) -> Result<()> {
                 },
             }
         }
-        if over && quiet {
+        if !quiet {
+            continue;
+        }
+        if over {
             end = "stopped";
             break;
         }

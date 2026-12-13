@@ -641,11 +641,13 @@ fn session_model(c: &Call) -> Res {
 /// chat's first topic), when it was last used, what it cost, and the live session running it.
 /// The first thing the person said in a holder's event log (not a slash command).
 fn first_message(ws: &Workspace, id: &str) -> Option<String> {
-    let text = std::fs::read_to_string(Paths::new(ws, id).ok()?.events()).ok()?;
-    text.lines()
+    let file = std::fs::File::open(Paths::new(ws, id).ok()?.events()).ok()?;
+    std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
         .take(400)
         .find_map(|l| {
-            let v: Value = serde_json::from_str(l).ok()?;
+            let v: Value = serde_json::from_str(&l).ok()?;
             let e = v.get("event")?;
             (e.get("type")? == "user")
                 .then(|| e.get("text")?.as_str().map(str::to_string))
@@ -970,7 +972,7 @@ fn session_attach(c: &Call) -> Res {
         .entry(sid.clone())
         .or_default()
         .push(detach.clone());
-    let mut tail = detached::Tail::new();
+    let mut tail = paths.event_tail(from);
     // Count as a viewer while attached, and tell this client how many there are.
     let viewer = paths.watch();
     let (mut beat, mut shown) = (Instant::now(), None);
@@ -1007,7 +1009,7 @@ fn session_attach(c: &Call) -> Res {
             break "detached";
         }
         let over = paths.read_state().is_some_and(|s| s.status.is_over());
-        let lines = tail.read(&paths.events());
+        let lines = tail.read_batch(&paths.events());
         let quiet = lines.is_empty();
         for line in lines {
             let Ok(rec) = serde_json::from_str::<Value>(&line) else {
@@ -1028,11 +1030,14 @@ fn session_attach(c: &Call) -> Res {
                 return Ok(json!({ "end": "closed" }));
             }
         }
-        if over && quiet {
+        if !quiet {
+            continue;
+        }
+        if over {
             break "stopped";
         }
         // A holder that died says nothing more: the viewer is told, once its last events are out.
-        if quiet && looked.elapsed() >= Duration::from_secs(1) {
+        if looked.elapsed() >= Duration::from_secs(1) {
             looked = Instant::now();
             if let Some(ws) = &ws {
                 match observe(ws, &paths) {
