@@ -18,10 +18,15 @@ OutFile "${OUTFILE}"
 BrandingText "prism ${VERSION}"
 SetCompressor /SOLID lzma
 
+!define MUI_ICON "prism.ico"
+!define MUI_UNICON "prism.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_LICENSE "${STAGE}\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!searchparse /file "messages.md" "run_prism: " MUI_FINISHPAGE_RUN_TEXT
+!define MUI_FINISHPAGE_RUN_FUNCTION RunPrism
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -31,6 +36,19 @@ VIProductVersion "0.0.0.0"
 VIAddVersionKey "ProductName" "prism"
 VIAddVersionKey "FileDescription" "prism installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
+
+!searchparse /file "messages.md" "launch_failed: " LAUNCH_FAILED
+Function RunPrism
+  ClearErrors
+  !ifdef MODE_ALL
+    ; Ask the interactive shell to launch the window as the desktop user.
+    ExecShell "open" "$WINDIR\explorer.exe" '"$INSTDIR\prism-gui.exe"'
+  !else
+    ExecShell "open" "$INSTDIR\prism-gui.exe"
+  !endif
+  IfErrors 0 +2
+    MessageBox MB_ICONEXCLAMATION|MB_OK "${LAUNCH_FAILED}"
+FunctionEnd
 
 Section "Install"
   SetOutPath "$INSTDIR"
@@ -42,7 +60,7 @@ Section "Install"
 
   ; Start-menu shortcuts (current user or all users, set by SetShellVarContext in .onInit).
   CreateDirectory "$SMPROGRAMS\prism"
-  CreateShortCut "$SMPROGRAMS\prism\prism.lnk" "$INSTDIR\prism-gui.exe"
+  CreateShortCut "$SMPROGRAMS\prism\prism.lnk" "$INSTDIR\prism-gui.exe" "" "$INSTDIR\prism-gui.exe" 0
   CreateShortCut "$SMPROGRAMS\prism\Uninstall prism.lnk" "$INSTDIR\uninstall.exe"
 
   ; PATH

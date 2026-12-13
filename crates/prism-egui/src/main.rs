@@ -17,18 +17,25 @@ fn desktop(
     app
 }
 
-fn run(renderer: eframe::Renderer) -> eframe::Result {
-    let options = eframe::NativeOptions {
+fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+    let icon =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../prism/src/web/icon-180.png"))
+            .expect("Prism icon");
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Prism")
+            .with_icon(icon)
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([360.0, 520.0]),
         renderer,
         ..Default::default()
-    };
+    }
+}
+
+fn run(renderer: eframe::Renderer) -> eframe::Result {
     eframe::run_native(
         "Prism",
-        options,
+        options(renderer),
         Box::new(move |cc| {
             Ok(Box::new(prism_egui::window::Fitted::new(desktop(
                 &cc.egui_ctx,
@@ -70,5 +77,15 @@ fn the_renderer_fallback_appears_in_the_apps_log() {
                 .any(|line| line.contains("OpenGL did not start")),
             renderer == eframe::Renderer::Wgpu
         );
+    }
+}
+
+#[test]
+fn both_renderers_set_the_prism_window_icon() {
+    let mark =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../prism/src/web/icon-180.png"))
+            .unwrap();
+    for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
+        assert_eq!(options(renderer).viewport.icon.as_deref(), Some(&mark));
     }
 }
