@@ -232,7 +232,7 @@ impl Session {
     }
 
     fn send(&mut self, text: &str, card: bool) {
-        let prefix = &mut self.req.spec.meta.first_input;
+        let prefix = &self.req.spec.meta.first_input;
         let input = if prefix.is_empty() || text == "/compact" {
             text.to_string()
         } else {
@@ -244,7 +244,9 @@ impl Session {
         })
         .to_string();
         if self.write(&line) {
-            self.req.spec.meta.first_input.clear();
+            if text != "/compact" {
+                self.req.spec.meta.first_input.clear();
+            }
             return;
         }
         // The process died: start another, resuming the session, and try once more.
@@ -277,7 +279,7 @@ impl Session {
         }
         if !self.write(&line) {
             self.fail("could not write to the claude process".into());
-        } else {
+        } else if text != "/compact" {
             self.req.spec.meta.first_input.clear();
         }
     }

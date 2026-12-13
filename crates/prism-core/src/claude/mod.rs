@@ -946,7 +946,7 @@ mod tests {
             r#"#!/bin/sh
 echo "$*" >> starts
 while IFS= read -r line; do
-    echo "$line" >> received
+    printf '%s\n' "$line" >> received
     echo '{"type":"result","session_id":"live","is_error":false,"num_turns":1,"result":"ok"}'
 done
 "#,
@@ -958,6 +958,7 @@ done
         cli.binary = fake.display().to_string();
         let mut spec = spec();
         spec.ws = ws.clone();
+        spec.meta.first_input = "first input context".into();
         std::env::set_var(crate::sandbox::FORCE_UNAVAILABLE_ENV, "no token");
         let _restore = Restore;
         if once {
@@ -987,6 +988,29 @@ done
                 return event;
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compact_leaves_context_for_the_first_message() {
+        live_permissions(false, |ws, handle| {
+            for text in ["/compact", "first", "second"] {
+                handle.send(text).unwrap();
+                assert!(matches!(answer(handle), crate::stream::Event::Done(_)));
+            }
+            let received = std::fs::read_to_string(ws.root.join("received")).unwrap();
+            let inputs: Vec<_> = received
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["message"]["content"]
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                inputs,
+                ["/compact", "first input context\n\nfirst", "second"]
+            );
+        });
     }
 
     #[cfg(unix)]
@@ -1118,6 +1142,7 @@ done
             ClaudeCli::new("claude").with_sandbox(&crate::config::SandboxConfig::default(), "");
         let mut spec = spec();
         spec.ws = ws.clone();
+        spec.meta.first_input = "first input context".into();
         std::env::set_var(crate::sandbox::FORCE_UNAVAILABLE_ENV, "no token");
         let err = cli
             .process(&spec, vec!["-p".into()])
