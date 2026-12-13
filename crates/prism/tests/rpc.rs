@@ -3393,11 +3393,13 @@ fn legacy_holder(t: &T, stays: bool) -> (String, Reap) {
     (id, Reap(child))
 }
 
-/// The processes that hold session `id` now.
-fn holders_of(id: &str) -> usize {
+/// Session ids are local to a project. Other test projects also have an s100.
+fn holders_of(t: &T, id: &str) -> usize {
+    let project = t.proj().canonicalize().unwrap();
     std::fs::read_dir("/proc")
         .unwrap()
         .flatten()
+        .filter(|e| std::fs::read_link(e.path().join("cwd")).is_ok_and(|p| p == project))
         .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
         .filter(|c| {
             let words: Vec<&[u8]> = c.split(|b| *b == 0).collect();
@@ -3418,19 +3420,12 @@ fn an_old_holder_is_replaced_once_and_its_unread_message_still_runs() {
     let mut b = Rpc::open(&t);
     a.send("session.attach", json!({"path": p, "id": id}));
     b.send("session.attach", json!({"path": p, "id": id}));
-    let _ = old.0.wait();
+    poll("the old holder to stop", || old.0.try_wait().unwrap());
     // The message the old holder never took runs on the new one, once; the one it took does not
     // run again.
-    t.wait_text(&t.proj(), &id, "echo pending");
-    std::thread::sleep(Duration::from_secs(2));
-    let texts = t.texts(&t.proj(), &id);
-    assert_eq!(
-        texts.iter().filter(|x| *x == "echo pending").count(),
-        1,
-        "{texts:?}"
-    );
-    assert!(!texts.iter().any(|x| x == "echo one"), "{texts:?}");
-    assert_eq!(holders_of(&id), 1, "one holder took the session over");
+    a.events_until("echo pending");
+    b.events_until("echo pending");
+    assert_eq!(holders_of(&t, &id), 1, "one holder took the session over");
     let s = t.state(&t.proj(), &id);
     assert!(s["build"].as_str().is_some_and(|b| !b.is_empty()), "{s}");
     a.call(
@@ -3438,6 +3433,14 @@ fn an_old_holder_is_replaced_once_and_its_unread_message_still_runs() {
         json!({"path": p, "id": id, "cmd": "stop"}),
     );
     t.wait_status(&t.proj(), &id, "stopped");
+    // Count after the holder has finished writing, including any duplicate delivery.
+    let texts = t.texts(&t.proj(), &id);
+    assert_eq!(
+        texts.iter().filter(|x| *x == "echo pending").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|x| x == "echo one"), "{texts:?}");
     a.close();
     b.close();
 }
@@ -3456,7 +3459,7 @@ fn an_old_holder_that_does_not_stop_keeps_its_session() {
         old.0.id(),
         "no second holder"
     );
-    assert_eq!(holders_of(&id), 0, "no second holder");
+    assert_eq!(holders_of(&t, &id), 0, "no second holder");
     drop(old);
     r.close();
 }
