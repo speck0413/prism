@@ -280,6 +280,13 @@ pub struct DispatchRecord {
     pub mcp: Vec<String>,
 }
 
+impl DispatchRecord {
+    /// The result of this attempt. The Runs history also checks for a later retry.
+    pub fn failed(&self) -> bool {
+        self.is_error || self.guard_tripped.is_some()
+    }
+}
+
 fn is_zero(n: &u64) -> bool {
     *n == 0
 }

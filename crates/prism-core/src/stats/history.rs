@@ -36,19 +36,15 @@ impl History {
     pub fn failed(&self) -> usize {
         self.records
             .iter()
-            .filter(|r| failed(r))
+            .filter(|r| r.failed())
             .count()
             .saturating_sub(self.resolved().len())
     }
 }
 
-fn failed(r: &DispatchRecord) -> bool {
-    r.is_error || r.guard_tripped.is_some()
-}
-
 pub fn history(ws: &Workspace, since: Option<&str>) -> anyhow::Result<History> {
     let records = load(ws, None)?;
-    let link = records.iter().any(|r| chat_call(r) && failed(r));
+    let link = records.iter().any(|r| chat_call(r) && r.failed());
     let mut history = History::default();
     let mut calls = Calls::new();
     for r in records {

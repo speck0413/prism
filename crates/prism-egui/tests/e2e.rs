@@ -230,6 +230,7 @@ fn an_open_runs_page_updates_when_the_answer_lands_after_its_charge() {
     wait_until(&mut h, "both calls", |h| {
         has(h, "Total $0.30 · 2 calls · 1 failed")
     });
+    assert!(rect_of(&h, "Failed").top() < rect_of(&h, "Done").top());
 
     // The engine records the charge first. Only the holder can say it
     // answered the earlier question, and it can be in another process.
@@ -1562,17 +1563,18 @@ fn a_tour_of_every_page_leaves_a_picture_of_each() {
     send_msg(&mut h, "go on");
     wait_until(&mut h, "idle", |h| !h.state().chat_busy());
     click(&mut h, "Runs");
-    wait_until(&mut h, "runs", |h| has(h, "Start a run"));
-    // R-03: a click on a row opens what is known about that call.
-    h.query_all_by_label_contains("Details of the call at")
-        .next()
-        .unwrap()
-        .click();
-    h.run_ok();
+    wait_until(&mut h, "both chat calls", |h| {
+        has(h, "Start a run") && h.query_all_by_label("0.0 s").count() == 2
+    });
+    // R-03: the failure starts open. Both fake answers took 1 ms.
+    // Open the newer answer, the one that ran a command.
+    assert!(has(&h, "It ended with an error."));
+    click(&mut h, "0.0 s");
     wait_until(&mut h, "details", |h| {
         h.query_by_label_contains("What it did: Ran a command (1)")
             .is_some()
     });
+    assert!(has(&h, "It ended with an error."));
     shot_both(&mut h, "tour-06-runs");
     // R-04: one unit down the column.
     assert!(has(&h, "0.8 s") && has(&h, "1 min 35 s") && !has(&h, "771 ms"));

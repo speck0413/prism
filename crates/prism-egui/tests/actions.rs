@@ -186,6 +186,9 @@ fn runs_keeps_earlier_tries_under_the_answer_and_only_the_open_failure_red() {
             .count(),
         2
     );
+    assert_eq!(h.query_all_by_label("It ended with an error.").count(), 1);
+    shot_both(&mut h, "runs-one-open-failure");
+    click(&mut h, "Failed");
     assert!(!has(&h, "It ended with an error."));
     h.query_all_by_label_contains("1 earlier try failed")
         .next()

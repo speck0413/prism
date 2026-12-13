@@ -1,4 +1,4 @@
-//! Runs: every model call the prism made for this folder, newest first, as a dense table
+//! Runs: every model call the prism made for this folder, outstanding failures first, as a dense table
 //! (13 px cells, 34 px rows, hairlines), with totals by model when model choices are shown.
 
 use crate::app::{App, Problem};
@@ -32,8 +32,8 @@ pub struct RunsState {
     pub(crate) pending: Option<prism_core::runstate::Recommendation>,
     /// What that run was asked to do, in the person's words.
     pending_request: String,
-    /// Position in the append-only log, independent of how the rows are sorted.
-    open_row: Option<usize>,
+    /// Calls whose details the person opened or closed, by position in the append-only log.
+    toggled: std::collections::HashSet<usize>,
     /// The option picked that needs a line of text, and that line.
     pub(crate) picked: Option<String>,
     pub(crate) answer_text: String,
@@ -152,7 +152,10 @@ impl RunsState {
             .filter(|i| !resolved.contains(i))
             .collect();
         match self.sort {
-            SortBy::When => v.sort_by_key(|&i| &records[i].ts),
+            // The default puts outstanding failures first, newest first within each group.
+            SortBy::When => {
+                v.sort_by_key(|&i| (!self.ascending && records[i].failed(), &records[i].ts))
+            }
             SortBy::Model => v.sort_by_key(|&i| &records[i].model),
             SortBy::Duration => v.sort_by_key(|&i| records[i].duration_ms),
             SortBy::Cost => v.sort_by(|&a, &b| {
@@ -897,7 +900,8 @@ impl App {
                     // R-03: a click opens the row's details under it.
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(full, 32.0), Sense::click());
-                    let is_open = self.runs.open_row.as_ref() == Some(&key);
+                    let failed = r.failed();
+                    let is_open = failed != self.runs.toggled.contains(&key);
                     if resp.hovered() || is_open {
                         ui.painter().rect_filled(rect, 0, t.action_hover);
                     }
@@ -919,7 +923,6 @@ impl App {
                             .or_else(|| self.runs.chat_topics.get(&r.session_id).cloned())
                             .unwrap_or_default()
                     });
-                    let failed = r.is_error || r.guard_tripped.is_some();
                     // R-02: a result column with colour, edge and word.
                     let edge = if failed { t.error.solid } else { t.ok.solid };
                     ui.painter().rect_filled(
@@ -1009,7 +1012,9 @@ impl App {
                 }
             });
         if let Some(key) = toggle {
-            self.runs.open_row = (self.runs.open_row.as_ref() != Some(&key)).then_some(key);
+            if !self.runs.toggled.remove(&key) {
+                self.runs.toggled.insert(key);
+            }
         }
         if let Some(r) = open_record {
             self.show_record(&r);
@@ -1063,7 +1068,7 @@ fn row_details(
                 .collect();
             if !did.is_empty() {
                 line(ui, format!("What it did: {}", did.join(", ")));
-            } else if !r.is_error && r.guard_tripped.is_none() {
+            } else if !r.failed() {
                 line(ui, "It answered without using a tool.".into());
             }
             if r.num_turns > 1 {

@@ -473,7 +473,7 @@ impl App {
             .skip(r.scroll)
             .map(|(i, x)| {
                 let resolved = r.resolved.contains(&i);
-                let failed = !resolved && (x.is_error || x.guard_tripped.is_some());
+                let failed = !resolved && x.failed();
                 let style = if failed { th.fg(Tok::Error) } else { th.text() };
                 let mut cells = vec![
                     super::words::clock_iso(&x.ts),
