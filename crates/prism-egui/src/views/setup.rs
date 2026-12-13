@@ -754,8 +754,12 @@ impl App {
                     .or_insert_with(|| saved.clone());
                 ui.label(RichText::new(name).text_style(theme::dense()));
                 ui.horizontal(|ui| {
-                    let r = text_field(ui, draft, "The assistant's usual folder");
-                    accessible_name(ui.ctx(), &r, &format!("Sign-in folder for {name}"));
+                    // Leave room for Choose and Save even on a full-width page.
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - 160.0).max(80.0));
+                        let r = text_field(ui, draft, "The assistant's usual folder");
+                        accessible_name(ui.ctx(), &r, &format!("Sign-in folder for {name}"));
+                    });
                     if button_compact(ui, "Choose…", true).clicked() {
                         if let Some(p) = crate::os::pick_folder() {
                             *draft = p.display().to_string();
