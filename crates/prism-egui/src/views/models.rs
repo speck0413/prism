@@ -343,7 +343,20 @@ impl App {
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         };
+        // Starting the holder can insert the topic bar above the composer. That
+        // changes the button's auto ID and shifts it for a frame while the panel
+        // resizes. Keep the open menu and its click targets where they started.
+        let id = egui::Id::new(("chat_model_popup", place));
+        let opening = r.clicked() || r.ctx.read_response(id).is_none();
+        let anchor = r.ctx.data_mut(|data| {
+            if opening {
+                data.insert_temp(id, r.rect);
+            }
+            data.get_temp::<egui::Rect>(id).unwrap_or(r.rect)
+        });
         egui::Popup::from_response(&r)
+            .id(id)
+            .anchor(anchor)
             .width(340.)
             .open_bool(&mut open)
             .close_behavior(close)

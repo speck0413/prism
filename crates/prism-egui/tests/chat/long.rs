@@ -490,3 +490,32 @@ fn timed_out_pickers_offer_alternatives_and_ignore_late_choices() {
         }
     }
 }
+
+#[test]
+fn effort_click_survives_the_topic_bar_appearing() {
+    // The holder started by choosing a model can send the first topics update
+    // during either click, before the next frame handles the pointer events.
+    for during in ["This chat's effort", "High"] {
+        let (_dir, mut h) = chat(2);
+        h.state_mut().chat.model_override = Some("sonnet".into());
+        h.state_mut().chat.picker = Some("Model and effort");
+        h.run_ok();
+        for target in ["This chat's effort", "High"] {
+            h.get_by_label(target).click();
+            if target == during {
+                let app = h.state_mut();
+                let ws = app.ws().unwrap();
+                let cfg = prism_core::config::Config::load(ws).unwrap();
+                app.chat.topics = Some(
+                    prism_core::topics::Topics::open(ws, &cfg.topics, &cfg.backend, None).unwrap(),
+                );
+            }
+            h.run_ok();
+        }
+        assert_eq!(
+            h.state().chat.effort_override.as_deref(),
+            Some("high"),
+            "{during}"
+        );
+    }
+}
