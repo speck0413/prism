@@ -982,7 +982,7 @@ impl App {
     }
     fn chat_hint(&self) -> String {
         match self.chat.mode.mode {
-            modes::Mode::Ask => format!("Ask {} about this project", self.answering()),
+            modes::Mode::Ask => prism_core::templates::message(None, "chat_ask_hint", &[]),
             modes::Mode::Code => prism_core::templates::message(None, "chat_code_hint", &[]),
             modes::Mode::Plan => prism_core::templates::message(None, "chat_plan_hint", &[]),
         }
@@ -1350,7 +1350,7 @@ impl App {
     // ---- drawing ----
 
     pub(crate) fn chat_view(&mut self, ui: &mut Ui) {
-        let who = self.answering();
+        let who = prism_core::templates::message(None, "chat_author", &[]);
         self.ensure_chat();
         if self.chat.select.is_some()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1580,7 +1580,7 @@ impl App {
 
     /// The topic's messages with a checkbox each (Shift+click ticks a range).
     fn select_view(&mut self, ui: &mut Ui, t: &Tokens) {
-        let who = self.answering();
+        let who = prism_core::templates::message(None, "chat_author", &[]);
         use prism_core::topic_edit::Block;
         let (Some(tp), Some(sel)) = (&self.chat.topics, &self.chat.select) else {
             return;

@@ -306,6 +306,9 @@ mode_now_code: Code mode: it can edit files and run commands in the sandbox. You
 code_about: Edits files and runs commands in the sandbox. You can undo verified edits.
 chat_jump_latest: Jump to latest
 model_details_help: Show model versions, run costs by model and context details. The chat picker stays visible.
+chat_author: Assistant
+chat_ask_hint: Ask about this project
+chat_ask_project: Ask about
 chat_code_hint: Describe a change
 chat_plan_hint: What should we plan?
 plan_input_keys: Enter sends. Shift+Enter or Ctrl+J adds a line. Tab takes the marked suggestion.

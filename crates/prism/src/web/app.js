@@ -1386,7 +1386,7 @@ function modeSheet() {
 
 function hello() {
   if (chat.el && !chat.el.children.length) {
-    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `Ask Claude about ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
+    chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
   }
 }
 function add(el) {
@@ -1604,7 +1604,7 @@ function submit() {
   const files = chat.attach.filter((a) => a.state === 'done');
   if ((!text && !files.length) || !chat.path) return;
   if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
-  if (!text.startsWith('/') && chat.attach.some(a => a.state === 'error')) { toast(attachmentWords.fix); return; }
+  if (!text.startsWith('/') && chat.attach.some(a => a.state === 'error')) { toast(chatWords.fix); return; }
   chat.restored = false;
   box.value = '';
   box.style.height = 'auto';
@@ -1647,7 +1647,7 @@ function attachChip(a, remove) {
     image ? h('img', { class: 'app-thumb', src: a.url, alt: '', onload: sent, onerror: sent }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(a.name))),
     h('span', { class: 'app-chipname' }, a.name),
     h('span', { class: 'app-filesize' }, a.file.size < 1024 ? `${a.file.size} B` : a.file.size < 1048576 ? `${Math.ceil(a.file.size / 1024)} KB` : `${(a.file.size / 1048576).toFixed(1)} MB`),
-    a.state === 'error' && remove ? h('button', { class: 'ui-btn', type: 'button', onclick: () => uploadOne(a, chat.gen) }, attachmentWords.retry) : null,
+    a.state === 'error' && remove ? h('button', { class: 'ui-btn', type: 'button', onclick: () => uploadOne(a, chat.gen) }, chatWords.retry) : null,
     a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
     remove ? h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove ${a.name}`, onclick: remove }, '×') : null);
@@ -1675,7 +1675,7 @@ function attachSheet() {
     onclick: () => { $('#attach-sheet').close(); go(); } },
     h('span', { class: 'app-choice-main' }, h('span', {}, words), h('span', { class: 'app-choice-cap' }, about)));
   sheet('attach-sheet', 'Add to your message', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Add to your message' },
-    row('attach-files', 'Attach photos or files', attachmentWords.limits, () => $('#file-input').click()),
+    row('attach-files', 'Attach photos or files', chatWords.limits, () => $('#file-input').click()),
     row('attach-shot', 'Attach a screenshot', 'A picture of what you see.', () => $('#shot-input').click()),
     row('attach-point', 'Point at something', 'Tap the part of the screen you mean.', pickElement)));
 }

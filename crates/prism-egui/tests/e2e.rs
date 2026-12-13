@@ -1586,8 +1586,7 @@ const LOCAL: &str = "\n[models.qwen4]\nbackend = \"pi\"\nbase_url = \"http://127
 
 #[test]
 fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
-    // R3 and R4: signed out on Claude, the red banner shows; on a local model it does not, and the
-    // chat names the model that answers.
+    // The sign-in banner depends on the backend. The question stays neutral.
     let env = Env::new();
     env.init_workspace();
     let cfg = env.ws_root().join(".prism/prism.toml");
@@ -1597,7 +1596,7 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
     click(&mut h, "Not now");
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
     wait_until(&mut h, "banner", |h| has(h, "Claude needs you to sign in"));
-    assert!(has(&h, "Ask Claude about this project"));
+    assert!(has(&h, "Ask about this project"));
     drop(h);
     // The same folder with a local model answering: nothing to sign in to.
     let text = claude_toml
@@ -1609,7 +1608,7 @@ fn the_sign_in_banner_and_the_chat_labels_follow_the_backend_in_use() {
     user_settings(&env, LOCAL);
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main (local)", |h| h.state().stage_name() == "main");
-    wait_until(&mut h, "named", |h| has(h, "Ask Qwen about this project"));
+    wait_until(&mut h, "question", |h| has(h, "Ask about this project"));
     assert!(!has(&h, "Claude needs you to sign in"));
     assert!(!has(&h, "Ask Claude about this project"));
 }
@@ -3302,7 +3301,7 @@ fn keyboard_only_chat_workflow() {
     wait_until(&mut h, "code mode", |h| {
         h.query_by_label_contains("Code mode:").is_some()
     });
-    assert!(!has(&h, "Ask Claude about this project"));
+    assert!(!has(&h, "Ask about this project"));
     ctrl(&mut h, Key::M);
     assert!(has(&h, "This chat's model"));
     h.key_press(Key::ArrowDown);

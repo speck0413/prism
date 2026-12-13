@@ -146,7 +146,7 @@ let page;
     await demo.click();
     const box = page.getByRole('textbox', { name: 'Message' });
     await box.waitFor();
-    await page.getByText('Ask Claude about demo').waitFor();
+    await page.getByText('Ask about demo').waitFor();
     check((await crumbs.innerText()).includes('demo'), 'the top bar says where you are');
     await shot(page, 'chat-empty');
 
@@ -275,7 +275,7 @@ let page;
     });
     await uploading;
     await openProject('other');
-    await page.getByText('Ask Claude about other').waitFor();
+    await page.getByText('Ask about other').waitFor();
     releaseUpload();
     await page.evaluate(() => window.batch);
     await page.unroute('**/api/upload?*');
@@ -382,7 +382,7 @@ let page;
     // Chats: a new chat, the list, back to the first, and a delete that asks first.
     await openMenu();
     await menu.locator('.app-navnew', { hasText: 'New chat' }).first().click();
-    await page.getByText('Ask Claude about demo').waitFor();
+    await page.getByText('Ask about demo').waitFor();
     check((await crumbs.innerText()).includes('New chat'), 'a new chat is empty');
     const side = page.locator('#side');
     await page.locator('#side-open').click();
@@ -1068,7 +1068,7 @@ let page;
     check(earlier.some((r) => !r.stale && r.status !== 'stopped' && r.status !== 'error'), 'another session of the project is live');
     // New chat of this project (the menu's first New chat is the first project's).
     await page.evaluate(() => newChat());
-    await page.getByText('Ask Claude about other').waitFor();
+    await page.getByText('Ask about other').waitFor();
     const linkDown = () => page.evaluate(() => { window.__connect = rpc.connect; rpc.connect = () => {}; rpc.drop(rpc.ws, 'test'); });
     // Back the way a phone comes back (pageshow, online): the retry timer is replaced, not doubled.
     const linkUp = () => page.evaluate(() => { rpc.connect = window.__connect; rpc.wake('online'); });
@@ -1136,7 +1136,7 @@ let page;
     check(await page.evaluate(() => __sentPick.model === 'auto' && __sentPick.effort === 'low'), 'the message carries its own model and effort');
     // New chat of this project (the menu's first New chat is the first project's).
     await page.evaluate(() => newChat());
-    await page.getByText('Ask Claude about other').waitFor();
+    await page.getByText('Ask about other').waitFor();
     check(await page.evaluate(() => away.size) === 1, 'the left chat keeps its waiting message');
     await box.fill('in the second chat');
     await box.press('Enter');
@@ -1336,7 +1336,7 @@ let page;
     check(/\njump = 1/.test(fs.readFileSync(stuckToml, 'utf8')), 'one step is enough in this project');
     await openProject('stuck');
     await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
-    await page.getByText('Ask Claude about stuck').waitFor();
+    await page.getByText('Ask about stuck').waitFor();
     // The conversation carries 30k tokens from its first answer on (under the topic offer).
     fs.writeFileSync(`${D}/ctx`, '30000');
     fs.writeFileSync(`${D}/size`, 'SMALL');
@@ -1641,7 +1641,7 @@ let page;
     await openProject('other');
     await tab('Chat');
     await page.evaluate(() => newChat());
-    await page.getByText('Ask Claude about other').waitFor();
+    await page.getByText('Ask about other').waitFor();
     await chip.click();
     await msheet.waitFor();
     const own = msheet.getByRole('menuitemradio', { name: /qwen4/ });

@@ -377,8 +377,8 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     match FILES.iter().find(|(p, ..)| *p == req.path) {
         Some(("/app.js", ctype, body)) => {
             let words = prism_core::attachments::words;
-            let labels = json!({"retry":words("attach_retry"),"limits":words("attach_limits"),"fix":words("attach_fix")});
-            let mut js = format!("'use strict';\nconst attachmentWords = {labels};\n").into_bytes();
+            let labels = json!({"ask":words("chat_ask_project"),"retry":words("attach_retry"),"limits":words("attach_limits"),"fix":words("attach_fix")});
+            let mut js = format!("'use strict';\nconst chatWords = {labels};\n").into_bytes();
             js.extend_from_slice(body);
             respond(&mut sock, "200 OK", ctype, &js)
         }

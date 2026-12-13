@@ -378,3 +378,12 @@ fn only_a_handoff_keeps_the_header_working_between_turns() {
         assert!(has(&h, expected), "{status:?} should show {expected}");
     }
 }
+
+#[test]
+fn changing_models_does_not_relabel_past_answers() {
+    let (_dir, mut h) = chat(2);
+    h.state_mut().chat.model_override = Some("qwen4".into());
+    h.run_ok();
+    assert!(has(&h, "Assistant"));
+    assert_eq!(h.state().chat_hint(), "Ask about this project");
+}
