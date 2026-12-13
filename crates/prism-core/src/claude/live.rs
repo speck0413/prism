@@ -31,6 +31,7 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
         proc: None,
         one_turn: false,
         grants: None,
+        blocked: None,
     };
     // A sandbox that cannot start is not an error of starting the chat: it is the card that asks
     // "Run without it this once" (the next message starts the process again).
@@ -43,12 +44,13 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
     thread::spawn(move || {
         // A second message must wait for a one-turn process to finish. Keep
         // accepting interrupts while it runs, even with messages waiting.
-        let mut pending = std::collections::VecDeque::<String>::new();
+        let mut pending = std::collections::VecDeque::<(String, bool)>::new();
         let mut closing = false;
         loop {
             if !pending.is_empty() && !session.finishing() {
-                let text = pending.pop_front().unwrap();
-                session.send(&text);
+                let (text, card) = pending.pop_front().unwrap();
+                session.dismiss();
+                session.send(&text, card);
                 continue;
             }
             if closing {
@@ -71,8 +73,11 @@ pub(super) fn start(cli: &ClaudeCli, req: &SessionRequest) -> Result<SessionHand
                 }
             };
             match cmd {
-                Cmd::Send(text) | Cmd::SendRouted(text, _) => pending.push_back(text),
+                Cmd::Send(text) | Cmd::SendRouted(text, _) => pending.push_back((text, false)),
+                Cmd::HolderSend(text) => pending.push_back((text, true)),
+                Cmd::SandboxAnswer(id, run) => session.answer(&id, run),
                 Cmd::Interrupt => {
+                    session.dismiss();
                     pending.clear();
                     session.interrupt();
                 }
@@ -93,6 +98,7 @@ struct Session {
     proc: Option<(Proc, Arc<AtomicBool>)>,
     one_turn: bool,
     grants: Option<Vec<grants::Grant>>,
+    blocked: Option<(String, String)>,
 }
 
 impl Session {
@@ -200,7 +206,32 @@ impl Session {
         sent
     }
 
-    fn send(&mut self, text: &str) {
+    fn dismiss(&mut self) {
+        if let Some((id, _)) = self.blocked.take() {
+            let _ = self.events.send(Event::Answered {
+                id,
+                key: "cancel".into(),
+            });
+        }
+    }
+
+    fn answer(&mut self, id: &str, run: bool) {
+        if self.blocked.as_ref().is_none_or(|(active, _)| active != id) {
+            return;
+        }
+        if !run {
+            return self.dismiss();
+        }
+        let (id, text) = self.blocked.take().unwrap();
+        self.busy.store(true, Ordering::SeqCst);
+        let _ = self.events.send(Event::Answered {
+            id,
+            key: "bare-once".into(),
+        });
+        crate::sandbox::retry_once(|| self.send(&text, true));
+    }
+
+    fn send(&mut self, text: &str, card: bool) {
         let line = serde_json::json!({
             "type": "user",
             "message": {"role": "user", "content": text},
@@ -213,6 +244,28 @@ impl Session {
         self.stop();
         self.busy.store(true, Ordering::SeqCst);
         if let Err(e) = self.spawn() {
+            if card {
+                if let Some(why) = e.downcast_ref::<crate::sandbox::Unavailable>() {
+                    self.busy.store(false, Ordering::SeqCst);
+                    let id = format!("sandbox-{}", crate::remote::new_cid());
+                    self.blocked = Some((id.clone(), text.into()));
+                    let choice = |key: &str, label: &str, on| crate::stream::TopicChoice {
+                        key: key.into(),
+                        label: crate::templates::message(Some(&self.req.spec.ws), label, &[]),
+                        on,
+                    };
+                    let _ = self.events.send(Event::Ask {
+                        id,
+                        text: why.to_string(),
+                        option: None,
+                        choices: vec![
+                            choice("bare-once", "sandbox_retry_once", false),
+                            choice("cancel", "sandbox_cancel", true),
+                        ],
+                    });
+                    return;
+                }
+            }
             return self.fail_with(&e);
         }
         if !self.write(&line) {

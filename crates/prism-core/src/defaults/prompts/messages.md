@@ -347,6 +347,9 @@ push_chat_failed: {{chat}} stopped: {{error}}
 push_test_title: Prism
 push_test_body: Notifications work on this browser.
 probe_unreachable: {{model}} can't be reached ({{why}}). Nothing was sent.
+sandbox_retry_once: Run without it this once
+sandbox_cancel: Cancel
+sandbox_not_run: Your message was not run. Nothing runs without the sandbox unless you say so.
 interrupt_wait: The assistant is still finishing this turn.
 interrupt_done: Stopped. You can send a new message.
 session_pending: Your message is queued. Prism will try again.

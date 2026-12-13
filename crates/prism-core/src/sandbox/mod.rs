@@ -810,7 +810,23 @@ pub(crate) fn bare_once_pending(ws: &Workspace) -> bool {
         .contains(&ws.root)
 }
 
+// A holder can also be writing a handoff note or running a router. Only
+// the exact retry on the backend thread may consume this permission.
+thread_local! {
+    static RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn retry_once<T>(call: impl FnOnce() -> T) -> T {
+    RETRY.set(true);
+    let result = call();
+    RETRY.set(false);
+    result
+}
+
 fn take_bare_once(ws: &Workspace) -> bool {
+    if RETRY.replace(false) {
+        return true;
+    }
     let mut v = BARE_ONCE.lock().unwrap_or_else(|e| e.into_inner());
     match v.iter().position(|r| *r == ws.root) {
         Some(i) => {

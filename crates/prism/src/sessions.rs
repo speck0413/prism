@@ -2369,6 +2369,12 @@ impl Worker {
     /// The answer to the question `id`: `switch` moves the chat to the offered model, anything
     /// else keeps it; the held message goes on either way.
     fn choose(&mut self, id: &str, key: &str) {
+        if id.starts_with("sandbox-") {
+            if let Some(control) = &self.live.lock().unwrap().control {
+                control.answer_sandbox(id, key == "bare-once");
+            }
+            return;
+        }
         if self.gates_asked.as_ref().is_some_and(|(g, _)| g == id) {
             let Some((id, copy)) = self.gates_asked.take() else {
                 return;
@@ -3590,7 +3596,7 @@ impl Worker {
                 );
             }
         }
-        if let Err(e) = control.send(&text) {
+        if let Err(e) = control.send_for_holder(&text) {
             self.say_error(&format!("{e:#}"));
         }
     }

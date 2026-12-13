@@ -1304,9 +1304,24 @@ fn session_control(c: &Call) -> Res {
             // The keys of the holder's cards: Auto's switch, gate files, an Edit's later
             // messages (with `-undo` when the box was ticked), the replay, the handoff and the
             // fallback.
-            const KEYS: [&str; 14] = [
-                "switch", "keep", "restore", "delete", "replay", "cancel", "go", "stop", "compact",
-                "here", "new", "later", "use", "continue",
+            const KEYS: [&str; 17] = [
+                "switch",
+                "keep",
+                "restore",
+                "delete",
+                "replay",
+                "cancel",
+                "go",
+                "stop",
+                "compact",
+                "here",
+                "new",
+                "later",
+                "use",
+                "continue",
+                "no",
+                "retry",
+                "bare-once",
             ];
             let base = key.strip_suffix("-undo").unwrap_or(key);
             if !word(ask) || !KEYS.contains(&base) {

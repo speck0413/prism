@@ -991,6 +991,40 @@ done
 
     #[cfg(unix)]
     #[test]
+    fn a_holder_sandbox_answer_only_retries_its_own_failed_message() {
+        use crate::stream::Event;
+        live_permissions(true, |ws, handle| {
+            let control = handle.control();
+            handle.send("allowed").unwrap();
+            assert!(matches!(answer(handle), Event::Done(_)));
+            let ask = |text| {
+                control.send_for_holder(text).unwrap();
+                loop {
+                    if let Event::Ask { id, .. } = handle
+                        .events()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap()
+                    {
+                        break id;
+                    }
+                }
+            };
+            let old = ask("cancelled");
+            let id = ask("approved");
+            control.answer_sandbox(&old, true);
+            control.answer_sandbox(&id, true);
+            control.answer_sandbox(&id, true);
+            assert!(matches!(answer(handle), Event::Done(_)));
+            handle.send("later").unwrap();
+            assert!(matches!(answer(handle), Event::SandboxUnavailable { .. }));
+            let got = std::fs::read_to_string(ws.root.join("received")).unwrap();
+            assert_eq!(got.lines().count(), 2, "{got}");
+            assert!(got.contains("approved"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn one_permission_cannot_authorize_two_live_messages() {
         use crate::stream::Event;
         live_permissions(true, |ws, handle| {

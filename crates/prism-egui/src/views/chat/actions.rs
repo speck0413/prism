@@ -278,12 +278,21 @@ impl App {
         for ask in &mut self.chat.acts.asks {
             needs_you(ui, "Question", |ui, t| {
                 question(ui, t, &ask.text);
+                if ask.id.starts_with("sandbox-") {
+                    ui.label(
+                        RichText::new(prism_core::templates::message(None, "sandbox_not_run", &[]))
+                            .text_style(theme::dense())
+                            .color(t.text_secondary),
+                    );
+                }
                 if let Some(option) = &mut ask.option {
                     ui.checkbox(&mut option.on, &option.label);
                 }
                 ui.horizontal_wrapped(|ui| {
                     for choice in &ask.choices {
-                        let r = if choice.on {
+                        let r = if choice.key == "bare-once" {
+                            danger_button(ui, &choice.label)
+                        } else if choice.on {
                             primary_button(ui, &choice.label)
                         } else {
                             button(ui, &choice.label)

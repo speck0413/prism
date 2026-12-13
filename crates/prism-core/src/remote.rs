@@ -808,7 +808,8 @@ fn take_cmds(
 ) -> Gone {
     loop {
         match w.cmds.try_recv() {
-            Ok(Cmd::Send(text)) => {
+            Ok(Cmd::SandboxAnswer(..)) => {}
+            Ok(Cmd::Send(text) | Cmd::HolderSend(text)) => {
                 let cid = new_cid();
                 own.push(cid.clone());
                 outbox.push_back(Queued {
