@@ -236,7 +236,9 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
    small, one at a time, and taps go through it. */
 .ui-toasts { left: var(--ui-space-3); right: var(--ui-space-3); top: auto; justify-items: center; pointer-events: none; }
 .ui-toasts > .ui-toast { padding: 2px var(--ui-space-3); font: var(--ui-type-caption); max-width: 100%; }
-.app-size { display: grid; grid-template-columns: 5.5em 1fr 1fr; gap: var(--ui-space-2); align-items: center; margin-top: var(--ui-space-2); }
+.app-size { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--ui-space-2); align-items: center; margin-top: var(--ui-space-2); }
+.app-harness { display: flex; align-items: center; gap: var(--ui-space-1); }
+.app-harness select, .app-size select { min-width: 0; }
 .app-choice-cap .ui-status { margin-right: var(--ui-space-2); }
 .app-newchat { width: 100%; margin-bottom: var(--ui-space-2); }
 .app-refrow { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); }

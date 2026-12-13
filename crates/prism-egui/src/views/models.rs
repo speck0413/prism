@@ -20,25 +20,169 @@ pub(crate) fn effort_words(level: &str) -> String {
     prism_core::words::effort(level)
 }
 
-/// The models a person can pick: the families of the catalogue, then the models of their own.
-/// `now` is kept in the list when it is something else (an exact id).
-fn models_to_pick(d: &Settings, now: &str) -> Vec<Choice> {
-    let mut v: Vec<Choice> = d
-        .models
-        .iter()
-        .map(|m| (m.family.clone(), family_words(m)))
-        .collect();
-    if let Some(t) = d.config["models"].as_object() {
-        for (name, e) in t {
-            if e.is_object() {
-                v.push((name.clone(), name.clone()));
+use prism_core::{discovery, settings::ModelChoice};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+type Reply = Arc<Mutex<Option<Result<Vec<ModelChoice>, String>>>>;
+#[derive(Default)]
+pub(super) struct Lists(HashMap<String, (Instant, Reply)>);
+
+fn route(d: &Settings, key: &str) -> String {
+    if let Some(e) = discovery::entry(key) {
+        return e.backend;
+    }
+    d.config["models"][key]["backend"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if key == "agy" { "agy" } else { "claude" })
+        .into()
+}
+
+impl Lists {
+    fn find(&self, key: &str) -> Option<ModelChoice> {
+        let h = discovery::entry(key)?.backend;
+        let reply = self.0.get(&h)?.1.lock().ok()?;
+        reply
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|m| m.value == key)
+            .cloned()
+    }
+    fn levels(&self, cfg: &Value, model: &str) -> Vec<String> {
+        let auto;
+        let key = if matches!(model, "" | "auto") {
+            auto = prism_core::settings::auto_setting(cfg);
+            &auto
+        } else {
+            model
+        };
+        if discovery::entry(key).is_some() {
+            return self.find(key).map(|m| m.efforts).unwrap_or_default();
+        }
+        effort_levels(cfg, model)
+    }
+}
+
+impl App {
+    /// Keep the route being browsed separate from the model in use until a model is picked.
+    fn models_to_pick(&mut self, ui: &mut Ui, d: &Settings, field: &str, now: &str) -> Vec<Choice> {
+        let current = if now == "auto" {
+            route(d, &prism_core::settings::auto_setting(&d.config))
+        } else {
+            route(d, now)
+        };
+        let id = ui.make_persistent_id((field, self.api().map(|a| a.path()), now));
+        let mut h = ui
+            .data(|data| data.get_temp::<String>(id))
+            .unwrap_or(current.clone());
+        if !d.harnesses.contains(&h) {
+            h = d.harnesses.first().cloned().unwrap_or_default()
+        }
+        let harnesses = d
+            .harnesses
+            .iter()
+            .map(|v| (v.clone(), discovery::label(v).into()))
+            .collect::<Vec<_>>();
+        if harnesses.is_empty() {
+            ui.label("No harness installed");
+            return vec![];
+        }
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if let Some(next) = pick(ui, &format!("{field} harness"), &h, &harnesses) {
+                h = next;
+                ui.data_mut(|data| data.insert_temp(id, h.clone()));
+            }
+            refresh = quiet_button(ui, "Refresh").clicked();
+        });
+        let mut options = Vec::new();
+        let mut families = d
+            .models
+            .iter()
+            .map(|m| (m.family.clone(), family_words(m)))
+            .collect::<Vec<_>>();
+        let lists = &self.setup.lists.0;
+        if refresh
+            || (h != "claude"
+                && lists
+                    .get(&h)
+                    .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(300)))
+        {
+            if let Some(api) = self.api() {
+                let reply: Reply = Default::default();
+                self.setup
+                    .lists
+                    .0
+                    .insert(h.clone(), (Instant::now(), reply.clone()));
+                let (ctx, name) = (ui.ctx().clone(), h.clone());
+                std::thread::spawn(move || {
+                    let result = api
+                        .choices(&name, refresh)
+                        .map(|c| c.models)
+                        .map_err(|e| e.to_string());
+                    *reply.lock().unwrap() = Some(result);
+                    ctx.request_repaint();
+                });
             }
         }
+        if let Some((_, reply)) = self.setup.lists.0.get(&h) {
+            match reply.lock().unwrap().as_ref() {
+                Some(Ok(rows)) => {
+                    if h == "claude" {
+                        families.clear()
+                    }
+                    for m in rows.iter().filter(|m| {
+                        m.harness == h
+                            && m.value != "auto"
+                            && (!m.own || discovery::entry(&m.value).is_some())
+                    }) {
+                        if field == "This chat's" && !m.pick && m.value != now {
+                            continue;
+                        }
+                        let mut name = m.name.clone();
+                        if h == "pi" && rows.iter().any(|x| x.value != m.value && x.id == m.id) {
+                            name = m.label.clone()
+                        }
+                        options.push((m.value.clone(), name));
+                    }
+                }
+                Some(Err(message)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+                None => {
+                    ui.spinner();
+                }
+            }
+        }
+        if h == "claude" {
+            options.extend(families)
+        }
+        if let Some(t) = d.config["models"].as_object() {
+            for (name, e) in t {
+                if e.is_object() && route(d, name) == h {
+                    options.push((name.clone(), name.clone()))
+                }
+            }
+        }
+        if current == h && !matches!(now, "" | "auto") && !options.iter().any(|(v, _)| v == now) {
+            options.push((
+                now.into(),
+                discovery::entry(now)
+                    .map(|e| e.model)
+                    .unwrap_or_else(|| model_words(Some(d), now)),
+            ));
+        }
+        for (_, words) in &mut options {
+            *words = format!("{words} · {}", discovery::label(&h))
+        }
+        options
     }
-    if !now.is_empty() && !matches!(now, "auto") && !v.iter().any(|(k, _)| k == now) {
-        v.push((now.to_string(), model_words(Some(d), now)));
-    }
-    v
 }
 
 /// A family for people: the newest model's name ("Sonnet 5.5"), else the family word.
@@ -63,16 +207,34 @@ fn words_of(list: &[Choice], value: &str) -> String {
 }
 
 fn adjacent(list: &[Choice], now: &str, previous: bool) -> Option<String> {
-    let at = list.iter().position(|(value, _)| value == now)?;
+    if list.is_empty() {
+        return None;
+    }
+    let Some(at) = list.iter().position(|(value, _)| value == now) else {
+        return Some(list[0].0.clone());
+    };
     let delta = if previous { list.len() - 1 } else { 1 };
     Some(list[(at + delta) % list.len()].0.clone())
 }
 
 /// A drop-down named `name`; the picked value, when it changed.
 fn pick(ui: &mut Ui, name: &str, now: &str, list: &[Choice]) -> Option<String> {
+    if list.is_empty() {
+        ui.label("No models available");
+        return None;
+    }
     let mut next = None;
     ComboBox::from_label(name)
-        .selected_text(words_of(list, now))
+        .selected_text(if list.iter().any(|(k, _)| k == now) {
+            words_of(list, now)
+        } else {
+            if name.ends_with("effort") {
+                "Default"
+            } else {
+                "Choose a model"
+            }
+            .into()
+        })
         .show_ui(ui, |ui| {
             for (value, words) in list {
                 if ui.selectable_label(value == now, words).clicked() && value != now {
@@ -85,6 +247,7 @@ fn pick(ui: &mut Ui, name: &str, now: &str, list: &[Choice]) -> Option<String> {
 
 /// The effort drop-down of a model, or one plain line when the model keeps its own thinking.
 fn pick_effort(
+    lists: &Lists,
     ui: &mut Ui,
     name: &str,
     now: &str,
@@ -92,12 +255,9 @@ fn pick_effort(
     model: &str,
     empty: &str,
 ) -> Option<String> {
-    let levels = effort_levels(config, model);
+    let levels = lists.levels(config, model);
     if levels.is_empty() {
-        help(
-            ui,
-            "This model sets its own thinking, in its entry in prism.toml.",
-        );
+        help(ui, "This model sets its own thinking.");
         return None;
     }
     let mut list: Vec<Choice> = vec![(String::new(), empty.to_string())];
@@ -141,7 +301,48 @@ impl App {
     /// A model id for people: its catalogue name ("Sonnet 5.5"), else its family word; empty
     /// when there is no id yet.
     pub(crate) fn model_display(&self, id: &str) -> String {
-        model_words(self.setup.data.as_ref(), id)
+        if let Some(e) = discovery::entry(id) {
+            let name = self.setup.lists.find(id).map(|m| m.name).unwrap_or(e.model);
+            return format!("{name} · {}", discovery::label(&e.backend));
+        }
+        let Some(d) = self.setup.data.as_ref() else {
+            return model_words(None, id);
+        };
+        let name = model_words(Some(d), id);
+        if matches!(id, "" | "auto") {
+            return name;
+        }
+        let selected = self.chat_choice().0;
+        if let Some(e) = discovery::entry(selected).filter(|e| e.model == id) {
+            let label = self
+                .setup
+                .lists
+                .find(selected)
+                .map(|m| m.name)
+                .unwrap_or(e.model);
+            return format!("{label} · {}", discovery::label(&e.backend));
+        }
+        if let Some(key) = d.config["models"].as_object().and_then(|t| {
+            t.iter()
+                .find(|(k, v)| *k == id || v["model"].as_str() == Some(id))
+                .map(|(k, _)| k)
+        }) {
+            return format!("{name} · {}", discovery::label(&route(d, key)));
+        }
+        if id.starts_with("claude-") || d.models.iter().any(|r| r.family == id || r.id == id) {
+            return format!("{name} · Claude");
+        }
+        name
+    }
+
+    pub(crate) fn run_model_display(&self, key: &str, id: &str) -> String {
+        if discovery::entry(key).is_some() {
+            return self.model_display(key);
+        }
+        if matches!(key, "codex" | "opencode" | "pi" | "agy") {
+            return format!("{id} · {}", discovery::label(key));
+        }
+        self.model_display(id)
     }
 
     /// Write one setting of this page; the page reads it back at the next frame.
@@ -169,11 +370,12 @@ impl App {
 
         section(ui, "Chat", |ui| {
             let mut list = vec![auto_choice(&d)];
-            list.extend(models_to_pick(&d, chat_model));
+            list.extend(self.models_to_pick(ui, &d, "Chat", chat_model));
             set("model", pick(ui, "Chat model", chat_model, &list));
             set(
                 "chat.effort",
                 pick_effort(
+                    &self.setup.lists,
                     ui,
                     "Chat effort",
                     text(cfg, &["chat", "effort"]),
@@ -192,12 +394,10 @@ impl App {
             let small = text(cfg, &["route", "small"]);
             let medium = text(cfg, &["route", "medium"]);
             let large = text(cfg, &["route", "large"]);
-            let mut start = models_to_pick(&d, small);
-            let mut step = models_to_pick(&d, medium);
-            let mut more = vec![(String::new(), "Nothing more".to_string())];
-            more.extend(models_to_pick(&d, large));
+            let mut start = self.models_to_pick(ui, &d, "Small", small);
+
             start.retain(|(k, _)| k != "auto");
-            step.retain(|(k, _)| k != "auto");
+
             help(
                 ui,
                 "Auto and runs start on the smallest size that fits. A failed check moves a run up one size.",
@@ -206,6 +406,7 @@ impl App {
             set(
                 "route.effort_small",
                 pick_effort(
+                    &self.setup.lists,
                     ui,
                     "Small effort",
                     text(cfg, &["route", "effort_small"]),
@@ -214,10 +415,12 @@ impl App {
                     "Default",
                 ),
             );
+            let step = self.models_to_pick(ui, &d, "Medium", medium);
             set("route.medium", pick(ui, "Medium model", medium, &step));
             set(
                 "route.effort_medium",
                 pick_effort(
+                    &self.setup.lists,
                     ui,
                     "Medium effort",
                     text(cfg, &["route", "effort_medium"]),
@@ -226,11 +429,14 @@ impl App {
                     "Default",
                 ),
             );
+            let mut more = vec![(String::new(), "Nothing more".into())];
+            more.extend(self.models_to_pick(ui, &d, "Large", large));
             set("route.large", pick(ui, "Large model", large, &more));
             if !large.is_empty() {
                 set(
                     "route.effort_large",
                     pick_effort(
+                        &self.setup.lists,
                         ui,
                         "Large effort",
                         text(cfg, &["route", "effort_large"]),
@@ -262,12 +468,13 @@ impl App {
         section(ui, "Plan it with me", |ui| {
             let now = text(cfg, &["plan", "model"]);
             let mut list = vec![(String::new(), "Same as chat".to_string())];
-            list.extend(models_to_pick(&d, now));
+            list.extend(self.models_to_pick(ui, &d, "Interviewer", now));
             set("plan.model", pick(ui, "Interviewer model", now, &list));
             let eff_model = if now.is_empty() { chat_model } else { now };
             set(
                 "plan.effort",
                 pick_effort(
+                    &self.setup.lists,
                     ui,
                     "Interviewer effort",
                     text(cfg, &["plan", "effort"]),
@@ -286,7 +493,29 @@ impl App {
             "Changes are saved to prism.toml as soon as you pick them, with your comments kept.",
         );
         for (k, v) in changes.into_inner() {
-            self.put(k, v);
+            let effort = match k {
+                "model" => Some(("chat", "effort")),
+                "route.small" => Some(("route", "effort_small")),
+                "route.medium" => Some(("route", "effort_medium")),
+                "route.large" => Some(("route", "effort_large")),
+                "plan.model" => Some(("plan", "effort")),
+                _ => None,
+            };
+            let model = v.as_str().unwrap_or_default();
+            self.put(k, v.clone());
+            if let Some((table, key)) = effort {
+                let level = text(cfg, &[table, key]);
+                if !level.is_empty()
+                    && !self
+                        .setup
+                        .lists
+                        .levels(cfg, model)
+                        .iter()
+                        .any(|l| l == level)
+                {
+                    self.put(&format!("{table}.{key}"), Value::String(String::new()));
+                }
+            }
         }
     }
 
@@ -312,7 +541,8 @@ impl App {
 
     pub(crate) fn chat_label(&self) -> String {
         let (model, effort) = self.chat_choice();
-        format!("{} · {}", self.model_display(model), effort_words(effort))
+        let name = self.model_display(model);
+        format!("{name} · {}", effort_words(effort))
     }
 
     pub(crate) fn model_chip(&mut self, ui: &mut Ui, place: &'static str) {
@@ -367,13 +597,13 @@ impl App {
     }
 
     fn model_options(&mut self, ui: &mut Ui) {
-        let Some(d) = self.setup.data.as_ref() else {
+        let Some(d) = self.setup.data.clone() else {
             return;
         };
         let (model, effort) = self.chat_choice();
         let (model, effort) = (model.to_owned(), effort.to_owned());
-        let mut list = vec![auto_choice(d)];
-        list.extend(models_to_pick(d, &model));
+        let mut list = vec![auto_choice(&d)];
+        list.extend(self.models_to_pick(ui, &d, "This chat's", &model));
         let mut next_model = pick(ui, "This chat's model", &model, &list);
         let mut next_effort = None;
         let mut make_default = false;
@@ -392,7 +622,7 @@ impl App {
                 self.chat.focus_input = true;
             }
         }
-        let levels = effort_levels(&d.config, &model);
+        let levels = self.setup.lists.levels(&d.config, &model);
         if !levels.is_empty() {
             let mut l: Vec<Choice> = vec![(String::new(), "Default".to_string())];
             l.extend(levels.iter().map(|x| (x.to_string(), effort_words(x))));
@@ -415,7 +645,7 @@ impl App {
         let changed = next_model.is_some() || next_effort.is_some() || back;
         if let Some(m) = next_model {
             // A model with its own thinking settings has no effort of its own to carry over.
-            if effort_levels(&d.config, &m).is_empty() {
+            if !self.setup.lists.levels(&d.config, &m).contains(&effort) {
                 self.chat.effort_override = Some(String::new());
             }
             self.chat.model_override = Some(m);

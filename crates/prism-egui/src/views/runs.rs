@@ -902,7 +902,7 @@ impl App {
                     let mut cells: Vec<String> =
                         vec![when(&r.ts, &today), task, step_of(r), result];
                     if show_models {
-                        cells.push(self.model_display(&r.model));
+                        cells.push(self.run_model_display(&r.backend,&r.model));
                     }
                     cells.push(fmt::duration_ms(r.duration_ms));
                     cells.push(fmt::usd(r.cost_usd));
@@ -1027,7 +1027,7 @@ fn row_details(
                     ui,
                     format!(
                         "{} · {} in, {} out, {} read from cache",
-                        app.model_display(&r.model),
+                        app.run_model_display(&r.backend,&r.model),
                         fmt::thousands(r.input_tokens),
                         fmt::thousands(r.output_tokens),
                         fmt::thousands(r.cache_read_tokens),

@@ -41,6 +41,7 @@ chmod +x "$work/bin/claude"
 # its sandbox lets it write) and answers in one line.
 cat > "$work/bin/pi" <<'SH'
 #!/bin/sh
+if [ "$1" = "--list-models" ]; then printf "%s\n" "openai swift 128K 16K yes yes" "anthropic hidden 128K 16K yes yes"; exit 0; fi
 if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
 n=$(( $(cat .pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .pi-n
 printf '%s\0' "$@" > ".pi-argv.$n"

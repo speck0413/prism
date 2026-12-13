@@ -138,6 +138,7 @@ pub(crate) type SelfTest = std::sync::Arc<std::sync::Mutex<Option<Vec<prism_core
 
 #[derive(Default)]
 pub struct SetupState {
+    pub(super) lists: super::models::Lists,
     pub(crate) dirty: bool,
     pub(crate) section: Section,
     /// The Settings search box (UX-08).

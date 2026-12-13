@@ -1080,11 +1080,14 @@ const chat = {
 };
 const models = { path: null, choices: null, byPath: new Map() };
 // A model id of a record as people read it ("Haiku 5.5"), from the picker of that project.
-function modelName(path, id) {
+function modelName(path, id, backend) {
   const c = models.byPath.get(path);
-  const m = c && c.models.find((x) => x.value !== 'auto' && ((x.id && x.id === id) || x.value === id));
+  const key = backend || (path === chat.path && pick().model);
+  const selected = c?.models.find((x) => x.value === key && x.id === id);
+  if (!selected && backend && harnessNames[backend.split(':')[0]] && backend !== 'claude') return routed(id, backend.split(':')[0]);
+  const m = selected || c?.models.find((x) => x.value !== 'auto' && ((x.id && x.id === id) || x.value === id));
   // A model of your own reads as the model id it runs ("qwen4-35b-a3b"), so you see what runs.
-  return m ? (m.own ? m.id || m.label : m.name || m.label) : id;
+  return m ? routed(m.name || m.id || m.label, m.harness) : id;
 }
 async function choicesFor(path) {
   if (models.byPath.has(path) || !rpc.up) return;
@@ -1131,14 +1134,50 @@ async function loadChoices() {
     const c = await rpc.call('chat.choices', { path });
     if (path !== chat.path) return;
     models.path = path; models.choices = c; models.byPath.set(path, c);
+    const key = activeHarness(c, pick().model);
+    if (key && key !== 'claude') {
+      try { await queryHarness(c, path, key, false); } catch (e) { toast(e.message); }
+    }
   } catch (e) { return; }
   chip();
 }
-const EFFORT = { '': 'Default', off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+const harnessNames = { claude: 'Claude', opencode: 'OpenCode', codex: 'Codex', pi: 'pi', agy: 'agy' };
+const routed = (name, key) => harnessNames[key] ? `${name} · ${harnessNames[key]}` : name;
+const routeOf = (c, value) => c.models.find((m) => m.value === value)?.harness || value?.split(':')[0];
+function activeHarness(c, value) {
+  const key = routeOf(c, value);
+  return c.harnesses?.includes(key) ? key : c.harnesses?.[0] || '';
+}
+async function queryHarness(c, path, harness, refresh) {
+  const reply = await rpc.call('chat.choices', { path, harness, refresh });
+  c.models = c.models.filter((m) => m.value === 'auto' || m.harness !== harness)
+    .concat(reply.models.filter((m) => m.value !== 'auto' && m.harness === harness));
+}
+// Changing the harness browses its list. Only choosing a model changes the next message.
+function harnessPicker(c, path, current, label, draw) {
+  if (!c.harnesses) return null;
+  if (!current) return h('span', { class: 'ui-secondary' }, 'No harness installed');
+  const load = async (key, refresh) => {
+    draw(key);
+    if (!rpc.up) { toast('Reconnecting…'); return; }
+    try {
+      await queryHarness(c, path, key, refresh);
+      draw();
+    } catch (e) { toast(e.message); }
+  };
+  return h('div', { class: 'app-harness' },
+    h('select', { class: 'ui-input', 'aria-label': label, onchange: (e) => load(e.target.value, false) },
+      c.harnesses.map((key) => h('option', { value: key, selected: current === key }, harnessNames[key]))),
+    h('button', { type: 'button', class: 'ui-btn', onclick: () => load(current, true) }, 'Refresh'));
+}
+const EFFORT = { '': 'Default', off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum', ultra: 'Ultra', persistent: 'Persistent', none: 'None' };
 // A model's own words for a level: a model whose thinking is only on or off reads On for its level.
 const effortWord = (m, e) => (m && m.on_off && e && e !== 'off' ? 'On' : EFFORT[e] || e);
 // A model in a list: its name, and for a model of your own the model id it runs beside it.
-const pickWords = (x) => (x.own ? (x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.label) : x.name || x.label);
+const pickWords = (x) => {
+  if (x.value.startsWith(x.harness + ':')) return routed(x.name, x.harness);
+  return routed(x.own && x.id && x.id !== x.label ? `${x.label} · ${x.id}` : x.name || x.label, x.harness);
+};
 function choiceOf(value) {
   const c = models.choices;
   // A pick that is a backend model id (an older page or holder saved one) is the entry that runs it.
@@ -1147,16 +1186,20 @@ function choiceOf(value) {
 // Auto is the one meta choice; each answer carries the model that gave it.
 function modelWords(m) {
   if (!m || m.value === 'auto') return 'Auto';
-  return m.name || m.label;
+  return routed(m.name || m.label, m.harness);
 }
 function chipText() {
   const p = pick();
-  const m = choiceOf(p.model) || choiceOf('auto');
+  const m = choiceOf(p.model);
+  if (!m && p.model?.includes(':')) {
+    const key = p.model.split(':')[0];
+    return routed(p.model.slice(key.length + 1), key);
+  }
   const effort = p.effort !== null && p.effort !== undefined ? p.effort : (models.choices ? models.choices.effort : '');
   const words = modelWords(m || { value: p.model, label: p.model });
   if (m && !m.efforts.length) return words;
   // The default of a model pi runs is its entry's own thinking, not the Claude effort setting.
-  if (m && m.own && !p.effort) return `${words} · Default`;
+  if (m && m.own && !p.effort && m.value !== models.choices.model) return `${words} · Default`;
   return `${words} · ${effortWord(m, effort)}`;
 }
 // One round button in the box: Send (an arrow) when there is something to send, Stop (a square)
@@ -1221,6 +1264,7 @@ async function modelSheet() {
   if (!models.choices || models.path !== chat.path) await loadChoices();
   const c = models.choices;
   if (!c) { toast("The models couldn't be loaded. Try again in a moment."); return; }
+  let harness = activeHarness(c, pick().model);
   const draw = () => {
     const p = pick();
     const m = choiceOf(p.model) || choiceOf('auto');
@@ -1229,21 +1273,23 @@ async function modelSheet() {
     }, h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''),
     h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
     const one = (x) => item(x.value === (m ? m.value : 'auto'),
-      x.value === 'auto' ? 'Auto' : (x.own ? x.label : x.name || x.label),
-      x.own && x.id && x.id !== x.label ? x.id : null,
+      x.value === 'auto' ? 'Auto' : pickWords(x),
+      x.value.startsWith('pi:') ? x.value.slice(3).split('/')[0] : null,
       () => {
         const fit = nearestEffort(p.effort, x.efforts);
-        if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort]}; effort is now ${EFFORT[fit]}.` : `${x.name || x.label} sets its own thinking.`);
+        if (p.effort && fit !== p.effort) toast(fit ? `${x.name || x.label} doesn't take ${EFFORT[p.effort] || p.effort}; effort is now ${EFFORT[fit]}.` : `${x.name || x.label} sets its own thinking.`);
+        harness = activeHarness(c, x.value);
         setPick({ model: x.value, effort: fit }); draw();
       });
     const auto = c.models.filter((x) => x.value === 'auto').map(one);
     // The picker offers what Settings > Models shows; a model above it is reached only through
     // Auto's cost card (the one the chat is on stays listed).
-    const list = c.models.filter((x) => x.value !== 'auto' && (x.pick !== false || x.value === p.model)).map(one);
-    const efforts = m ? m.efforts : [];
+    const list = c.models.filter((x) => x.value !== 'auto' && (!c.harnesses || x.harness === harness) && (x.pick !== false || x.value === p.model)).map(one);
+    const efforts = m && (!harness || m.harness === harness) ? m.efforts : [];
     const effort = p.effort;
     body.replaceChildren(
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Auto' }, auto),
+      harnessPicker(c, chat.path, harness, 'Harness', (key) => { if (key) harness = key; draw(); }),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Model' }, list),
       efforts.length ? h('div', { class: 'ui-menu-heading' }, m && m.own ? 'Thinking' : 'Effort') : null,
@@ -2911,7 +2957,7 @@ function callRow(r) {
     h('p', {}, did.length ? `What it did: ${did.join(', ')}` : 'It answered without using a tool.'),
     r.num_turns > 1 ? h('p', {}, `${r.num_turns} steps`) : null,
     denied ? h('p', {}, denied === 1 ? '1 thing it was not allowed to do' : `${denied} things it was not allowed to do`) : null,
-    h('p', { class: 'ui-secondary' }, `${modelName(runs.path, r.model)} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
+    h('p', { class: 'ui-secondary' }, `${modelName(runs.path, r.model, r.backend)} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
   ];
   const raw = h('details', { class: 'app-raw' }, h('summary', {}, 'Details'));
   let loaded = false;
@@ -3120,12 +3166,16 @@ function nearestEffort(effort, levels) {
 // Model sizes: the models Auto and runs choose from, smallest first; a failed check moves up one.
 function sizesSection() {
   const route = (settings.data.config && settings.data.config.route) || {};
-  const models = ((settings.choices && settings.choices.models) || []).filter((m) => m.value !== 'auto');
+  const c = settings.choices || { models: [] };
+  const models = c.models.filter((m) => m.value !== 'auto');
+  c.browsing ||= {};
   const set = (key, value, ok) => change(() => rpc.call('settings.set', { path: settings.path, key, value }), ok, "That setting couldn't be saved.", 'sizes');
   const row = (size, word, optional) => {
     const now = route[size] || '';
     const m = models.find((x) => x.value === now);
-    const levels = m ? m.efforts : [];
+    const harness = c.browsing[size] || activeHarness(c, now);
+    const options = models.filter((x) => !c.harnesses || x.harness === harness);
+    const levels = m && (!harness || m.harness === harness) ? m.efforts : [];
     const effort = route[`effort_${size}`] || '';
     const pickModel = h('select', {
       class: 'ui-input', 'aria-label': `${word} model`,
@@ -3140,15 +3190,17 @@ function sizesSection() {
         }
       },
     }, optional ? h('option', { value: '', selected: !now }, 'Nothing more') : null,
-    models.map((x) => h('option', { value: x.value, selected: x.value === now }, pickWords(x))),
-    now && !m ? h('option', { value: now, selected: true }, now) : null);
+    options.map((x) => h('option', { value: x.value, selected: x.value === now }, pickWords(x))),
+    now && !options.includes(m) ? h('option', { value: now, selected: true, disabled: true }, 'Choose a model') : null);
     const pickEffort = levels.length ? h('select', {
       class: 'ui-input', 'aria-label': `${word} effort`,
-      onchange: (e) => set(`route.effort_${size}`, e.target.value, `${word} effort: ${EFFORT[e.target.value]}`),
+      onchange: (e) => set(`route.effort_${size}`, e.target.value, `${word} effort: ${EFFORT[e.target.value] || e.target.value}`),
     }, ['', ...levels].map((l) => h('option', { value: l, selected: l === effort }, effortWord(m, l)))) : null;
-    return h('div', { class: 'app-size' }, h('span', { class: 'ui-label' }, word), pickModel, pickEffort);
+    return h('div', { class: 'app-size' }, h('span', { class: 'ui-label' }, word),
+      harnessPicker(c, settings.path, harness, word + ' harness', (key) => { if (key) c.browsing[size] = key; renderSettings(true); }),
+      pickModel, pickEffort);
   };
-  const name = (size) => { const m = models.find((x) => x.value === route[size]); return m ? m.name || m.label : route[size] || ''; };
+  const name = (size) => { const m = models.find((x) => x.value === route[size]); return m ? pickWords(m) : route[size] || ''; };
   return section('sizes', 'Model sizes', [name('small'), name('medium'), name('large')].filter(Boolean).join(' · '), settings.open.sizes ?? false,
     [h('p', { class: 'ui-secondary' }, 'Auto and runs start on the smallest size that fits. A failed check moves a run up one size.'),
       settings.errors.sizes ? errorBox(settings.errors.sizes.text, settings.errors.sizes.details) : null,
@@ -4440,9 +4492,10 @@ function interviewerSheet() {
   const set = async (key, value) => {
     try { await rpc.call('settings.set', { path: plan.path, key, value }); } catch (e) { planFailed(e, "That setting couldn't be saved."); }
   };
+  let harness = activeHarness(c, plan.list.model || c.model);
   const draw = () => {
     const l = plan.list;
-    const list = c.models.filter((x) => x.value !== 'auto');
+    const list = c.models.filter((x) => x.value !== 'auto' && (!c.harnesses || x.harness === harness));
     const name = pickWords;
     const item = (on, label, caption, onclick) => h('button', { class: 'ui-menu-item app-choice', type: 'button', role: 'menuitemradio', 'aria-checked': String(on), onclick },
       h('span', { class: 'app-check-mark', 'aria-hidden': 'true' }, on ? '✓' : ''), h('span', { class: 'app-choice-main' }, h('span', {}, label), caption ? h('span', { class: 'app-choice-cap' }, caption) : null));
@@ -4462,6 +4515,7 @@ function interviewerSheet() {
     body.replaceChildren(
       h('p', { class: 'ui-secondary' }, 'The model that asks you questions and writes the plan. A stronger one asks better questions.'),
       h('div', { class: 'ui-menu-heading' }, 'Model'),
+      harnessPicker(c, plan.path, harness, 'Interviewer harness', (key) => { if (key) harness = key; draw(); }),
       h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Interviewer model' },
         item(!l.model, 'Same as chat', chatModel ? (chatModel.value === 'auto' ? 'Auto' : name(chatModel)) : null, () => pickModel('')),
         list.map((x) => item(l.model === x.value, name(x), null, () => pickModel(x.value)))),

@@ -128,7 +128,7 @@ fn the_context_panel_shows_the_session_numbers() {
     assert!(has(&h, "Free space"));
     // The model by its name, and no technical source in the panel itself.
     assert!(h.query_by_label_contains("default_window").is_none());
-    assert!(has(&h, "This chat (Haiku 9.1)"));
+    assert!(has(&h, "This chat (Haiku 9.1 · Claude)"));
     shot(&mut h, "50b-context-details");
 
     // Measure what the fixed part costs (one small call to the fake).
@@ -165,7 +165,7 @@ fn runs_lists_dispatches_and_totals() {
     wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 calls"));
     // Models show by default: totals by model too.
     wait_until(&mut h, "totals by model", |h| {
-        has(h, "Total for Sonnet 9.1: $0.20")
+        has(h, "Total for Sonnet 9.1 · Claude: $0.20")
     });
     shot_both(&mut h, "60-runs");
     click(&mut h, "Settings");
@@ -174,7 +174,7 @@ fn runs_lists_dispatches_and_totals() {
     click(&mut h, "Home");
     click(&mut h, "Runs");
     wait_until(&mut h, "totals only", |h| {
-        !has(h, "Total for Sonnet 9.1: $0.20")
+        !has(h, "Total for Sonnet 9.1 · Claude: $0.20")
     });
     shot(&mut h, "61-runs-without-models");
 }
@@ -2674,6 +2674,7 @@ fn open_with_local_model() -> (Env, egui_kittest::Harness<'static, prism_egui::A
     let env = Env::new();
     env.init_workspace();
     user_settings(&env, LOCAL);
+    std::env::set_var("PRISM_PI_BIN", "/bin/true");
     env.sign_in();
     let mut h = env.prism(env.config(true));
     wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
@@ -2699,7 +2700,7 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
     );
     shot_both(&mut h, "90-models-effort");
     click(&mut h, "Chat model");
-    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Sonnet 9.1 · Claude");
     wait_until(&mut h, "model saved", |_| {
         toml_of(&env).contains("model = \"sonnet\"")
     });
@@ -2712,12 +2713,12 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
             .is_some_and(|t| t.contains("effort = \"high\""))
     });
     click(&mut h, "Small model");
-    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Sonnet 9.1 · Claude");
     click(&mut h, "Medium model");
-    click(&mut h, "Haiku 9.1");
+    click(&mut h, "Haiku 9.1 · Claude");
     click(&mut h, "A failed check steps up by itself");
     click(&mut h, "Interviewer model");
-    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Sonnet 9.1 · Claude");
     wait_until(&mut h, "all saved", |_| {
         let t = toml_of(&env);
         t.contains("small = \"sonnet\"")
@@ -2760,9 +2761,11 @@ fn effort_options_follow_the_backend_of_the_chosen_model() {
         toml_of(&env).contains("effort = \"low\"")
     });
     // A model of your own (pi), shown by its chosen name: pi's thinking levels.
+    click(&mut h, "Chat harness");
+    click(&mut h, "pi");
     click(&mut h, "Chat model");
     assert!(h.query_all_by_label_contains("qwen4-35b").next().is_none());
-    click(&mut h, "qwen4");
+    click(&mut h, "qwen4 · pi");
     wait_until(&mut h, "own model", |h| has(h, "Chat effort"));
     click(&mut h, "Chat effort");
     for l in [
@@ -2777,6 +2780,7 @@ fn effort_options_follow_the_backend_of_the_chosen_model() {
         assert!(has(&h, l), "{l}");
     }
     shot(&mut h, "91-models-effort-own-model");
+    std::env::remove_var("PRISM_PI_BIN");
 }
 
 #[test]
@@ -2822,7 +2826,7 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
     shot_both(&mut h, "92-chat-chip");
     click(&mut h, "Model and effort: Auto · Default");
     click(&mut h, "This chat's model");
-    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Sonnet 9.1 · Claude");
     click(&mut h, "This chat's effort");
     click(&mut h, "High");
     shot_both(&mut h, "93-chat-chip-open");
@@ -2847,7 +2851,7 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
     );
     assert!(!toml_of(&env).contains("effort = \"high\""));
     // The popover closes on outside clicks. Reopen it after the answer.
-    click(&mut h, "Model and effort: Sonnet 9.1 · High");
+    click(&mut h, "Model and effort: Sonnet 9.1 · Claude · High");
     // Make this the default writes prism.toml.
     click(&mut h, "Make this the default");
     wait_until(&mut h, "saved", |_| {
@@ -3256,24 +3260,27 @@ fn composer_grows_in_one_row_and_all_three_pickers_agree() {
     assert!(has(&h, "This chat's model"));
     assert_eq!(rect_of(&h, "Message"), message);
     click(&mut h, "This chat's model");
-    click(&mut h, "Sonnet 9.1");
+    click(&mut h, "Sonnet 9.1 · Claude");
     h.key_press(egui::Key::Escape);
     h.run_ok();
-    click(&mut h, "Status model: Sonnet 9.1 · Default");
+    click(&mut h, "Status model: Sonnet 9.1 · Claude · Default");
     click(&mut h, "This chat's effort");
     click(&mut h, "High");
     type_into(&mut h, "Message", "first\nsecond\nthird");
     assert!(!has(&h, "This chat's effort"));
     assert!(rect_of(&h, "Message").height() > message.height() + 20.);
     for name in ["Header model", "Status model", "Model and effort"] {
-        assert!(has(&h, &format!("{name}: Sonnet 9.1 · High")), "{name}");
+        assert!(
+            has(&h, &format!("{name}: Sonnet 9.1 · Claude · High")),
+            "{name}"
+        );
     }
     click(&mut h, "Settings");
     click(&mut h, "Options section");
     click(&mut h, "Show model details");
     h.key_press(egui::Key::F2);
     h.run_ok();
-    assert!(has(&h, "Model and effort: Sonnet 9.1 · High"));
+    assert!(has(&h, "Model and effort: Sonnet 9.1 · Claude · High"));
 }
 
 #[test]
@@ -3306,7 +3313,7 @@ fn keyboard_only_chat_workflow() {
     h.run_ok();
     h.key_press(Key::Enter);
     h.run_ok();
-    assert!(has(&h, "Model and effort: Haiku 9.1 · Default"));
+    assert!(has(&h, "Model and effort: Haiku 9.1 · Claude · Default"));
     assert!(!has(&h, "This chat's model"));
     ctrl(&mut h, Key::L);
     type_into_focused(&mut h, "stream");
@@ -3466,4 +3473,34 @@ fn model_visibility_option_describes_what_it_hides() {
         .query_all_by_label_contains("The chat picker stays visible")
         .next()
         .is_some());
+}
+
+#[test]
+fn choose_harness_before_model_and_effort() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let bin = env.ws_root().join("fake-codex");
+    std::fs::write(&bin,r#"#!/bin/sh
+[ "$*" = "debug models" ] || exit 1
+echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_levels":["low","ultra"]}]}'
+"#).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PRISM_CODEX_BIN", &bin);
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    click(&mut h, "Models & effort section");
+    wait_until(&mut h, "page", |h| has(h, "Chat model"));
+    click(&mut h, "Chat harness");
+    click(&mut h, "Codex");
+    wait_until(&mut h, "list", |h| has(h, "Chat model"));
+    click(&mut h, "Chat model");
+    click(&mut h, "Swift · Codex");
+    wait_until(&mut h, "saved", |_| toml_of(&env).contains("codex:swift"));
+    click(&mut h, "Chat effort");
+    assert!(!has(&h, "Maximum"));
+    click(&mut h, "Ultra");
+    wait_until(&mut h, "saved", |_| {
+        toml_of(&env).contains("effort = \"ultra\"")
+    });
+    std::env::remove_var("PRISM_CODEX_BIN");
 }
