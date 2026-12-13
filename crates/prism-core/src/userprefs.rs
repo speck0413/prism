@@ -125,6 +125,13 @@ pub(crate) struct UserEdit {
     pub before: String,
 }
 
+impl Drop for UserEdit {
+    fn drop(&mut self) {
+        // A child between fork and exec may still have a copy of the file.
+        let _ = self._lock.unlock();
+    }
+}
+
 impl UserEdit {
     pub fn begin() -> Result<Self> {
         let dir = prefs_dir();
@@ -332,6 +339,7 @@ mod tests {
             other.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+        let _inherited = edit._lock.try_clone().unwrap();
         drop(edit);
         other.try_lock().unwrap();
     }

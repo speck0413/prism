@@ -398,12 +398,22 @@ pub fn lock(path: &Path, wait: std::time::Duration) -> Result<Option<fs::File>> 
         .truncate(false)
         .write(true)
         .open(path)?;
+    // A concurrent fork can keep even a dropped lock alive until exec.
+    // Give zero-wait probes a short grace period, never a blocking lock.
+    let wait = if wait.is_zero() {
+        std::time::Duration::from_millis(80)
+    } else {
+        wait
+    };
     let end = std::time::Instant::now() + wait;
     loop {
         match f.try_lock() {
             Ok(()) => return Ok(Some(f)),
             Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < end => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
+                std::thread::sleep(
+                    end.saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(10)),
+                )
             }
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
@@ -583,6 +593,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_wait_allows_a_fork_to_exec_but_refuses_a_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guard");
+        let take = || lock(&path, std::time::Duration::ZERO).unwrap();
+        let holder = take().unwrap();
+        assert!(take().is_none());
+        let inherited = holder.try_clone().unwrap();
+        drop(holder);
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(inherited);
+        });
+        assert!(take().is_some());
+        child.join().unwrap();
+    }
+
+    #[test]
     fn a_replaced_program_is_named_by_its_path_again() {
         assert_eq!(
             without_deleted(PathBuf::from("/opt/prism/bin/prism (deleted)")),
@@ -686,7 +713,10 @@ mod tests {
         // Ended and not reaped yet (as a holder its server started is): gone already.
         let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !s.is_gone(&cfg) && std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(
+                end.saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(10)),
+            );
         }
         assert!(s.is_gone(&cfg), "an ended, unreaped holder is gone");
         child.wait().unwrap();
