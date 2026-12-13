@@ -1279,8 +1279,8 @@ fn session_control(c: &Call) -> Res {
             Ok(json!({"ok":true}))
         }
         "interrupt" => {
-            let _holder = accepting(&ws, &paths)?;
-            if c.flag("ordered", false) {
+            let (_lock, state) = accepting(&ws, &paths)?;
+            if state.message_choices && c.flag("ordered", false) {
                 paths
                     .ordered_control("interrupt", Value::Null)
                     .map_err(internal)?;

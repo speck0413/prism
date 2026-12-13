@@ -225,3 +225,21 @@ fn a_retryable_inbox_failure_keeps_the_queue_on_the_same_attachment() {
     collect(&a.events, |s| has_text(s, "echo second"));
     assert_eq!(f.t.texts(&f.t.proj(), &a.id), ["echo first", "echo second"]);
 }
+
+#[test]
+fn a_remote_interrupt_confirms_the_turn_ended_and_the_chat_continues() {
+    let f = fixture();
+    let ws = f.open();
+    let a = ws.chat(None).unwrap();
+    a.control.send("slow").unwrap();
+    collect(&a.events, |s| {
+        s.iter().any(|e| matches!(e, Event::Routed { .. }))
+    });
+    a.control.interrupt();
+    collect(&a.events, |s| {
+        s.iter().any(|e| matches!(e, Event::Interrupted))
+    });
+    assert!(!a.control.is_busy());
+    a.control.send("again").unwrap();
+    collect(&a.events, |s| has_text(s, "echo again"));
+}

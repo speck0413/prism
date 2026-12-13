@@ -673,13 +673,6 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                 );
                 return;
             }
-            if std::mem::take(&mut interrupt) {
-                let _ = client.call_for(
-                    "session.control",
-                    json!({ "path": shared.path, "id": id, "cmd": "interrupt" }),
-                    CALL_LIMIT,
-                );
-            }
             // Hand the inbox what it has not accepted; a lost connection keeps it for later.
             let mut lost = false;
             while let Some(q) = outbox.front() {
@@ -730,6 +723,13 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                     }
                 }
             }
+            if outbox.is_empty() && std::mem::take(&mut interrupt) {
+                let _ = client.call_for(
+                    "session.control",
+                    json!({ "path": shared.path, "id": id, "cmd": "interrupt", "ordered": true }),
+                    CALL_LIMIT,
+                );
+            }
             if lost {
                 shared.lost(&client);
                 break;
@@ -755,7 +755,7 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                                     *cid = Some(OWN.to_string());
                                 }
                             }
-                            Event::Done(_) | Event::Error { .. } => {
+                            Event::Done(_) | Event::Interrupted | Event::Error { .. } => {
                                 w.busy.store(false, Ordering::SeqCst)
                             }
                             _ => {}
@@ -806,6 +806,9 @@ fn take_cmds(
     own: &mut Vec<String>,
     interrupt: &mut bool,
 ) -> Gone {
+    if *interrupt {
+        return Gone::No;
+    }
     loop {
         match w.cmds.try_recv() {
             Ok(Cmd::SandboxAnswer(..)) => {}
@@ -823,7 +826,10 @@ fn take_cmds(
                 own.push(cid.clone());
                 outbox.push_back(Queued { cid, text, opts });
             }
-            Ok(Cmd::Interrupt) => *interrupt = true,
+            Ok(Cmd::Interrupt) => {
+                *interrupt = true;
+                return Gone::No;
+            }
             Ok(Cmd::Close) => return Gone::Detach,
             Err(mpsc::TryRecvError::Empty) => return Gone::No,
             // The control was dropped: nobody is left to send; still hand over what was queued.

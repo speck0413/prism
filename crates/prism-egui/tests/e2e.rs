@@ -2970,3 +2970,28 @@ fn holder_shares_the_same_chat_with_a_second_window() {
     });
     assert_eq!(env.t("order.log"), "recv:first\nrecv:second\n");
 }
+
+#[test]
+fn a_queued_message_and_stop_are_separate_holder_actions() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    send_msg(&mut h, "stream");
+    wait_until(&mut h, "partial answer", |h| {
+        h.query_by_label_contains("Half an answer").is_some()
+    });
+    send_msg(&mut h, "more");
+    wait_until(&mut h, "queued", |h| {
+        has(h, "Queued – read at the next step")
+    });
+    click(&mut h, "Stop Claude");
+    wait_until(&mut h, "dialog", |h| has(h, "Stop Claude?"));
+    assert!(h.state().chat_busy());
+    h.query_all_by_label("Stop").last().unwrap().click();
+    h.run_ok();
+    wait_until(&mut h, "holder confirmation", |h| {
+        !h.state().chat_busy() && has(h, "Stopped. You can send a new message.")
+    });
+    assert!(!has(&h, "Queued – read at the next step"));
+    send_msg(&mut h, "again");
+    wait_until(&mut h, "next answer", |h| has(h, "echo again"));
+}
