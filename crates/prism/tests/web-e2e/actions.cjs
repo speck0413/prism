@@ -89,6 +89,23 @@ async function earlierTries(browser, url) {
   await home.close();
 }
 
+// A new browser joins the most recent live chat, including the branch above.
+// Each simulated holder needs its own first message and its own action menu.
+async function firstMessage(page, text) {
+  await page.getByRole('button', { name: /^Open project acts/ }).click();
+  const box = page.getByRole('textbox', { name: 'Message' });
+  await box.waitFor();
+  await page.evaluate(() => newChat());
+  await page.getByText('Ask about acts').waitFor();
+  await box.fill(text); await box.press('Enter');
+  const log = page.getByRole('log', { name: 'Conversation' });
+  await log.getByText('echo ' + text).waitFor({ timeout: 20000 });
+  await page.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+  const mine = log.locator('.app-msg.user:not(.command)');
+  check(await mine.count() === 1 && await mine.getAttribute('data-text') === text, `only ${text} is in the new chat`);
+  return mine;
+}
+
 (async () => {
   const browser = await chromium.launch();
   const port = await start();
@@ -232,10 +249,12 @@ async function earlierTries(browser, url) {
     const last = log.locator('.app-msg.assistant').last();
     await last.click({ button: 'right' });
     await acts.getByRole('menuitem', { name: /^Branch from here/ }).click();
-    await page.locator('.app-note', { hasText: /branch|Branch/ }).first().waitFor({ timeout: 20000 });
+    // Wait for the new chat's saved note, beyond the short notice on the source chat.
+    await log.locator('.app-note', { hasText: /Branched from/ }).waitFor({ timeout: 20000 });
+    const copied = await mine.evaluateAll((els) => els.map((e) => e.dataset.text));
+    check(copied.join('|') === 'one|four', `the branch opened with the chosen history (${copied})`);
     const branchFile = () => { topics.length = 0; walk(path.join(ROOT, 'acts', '.prism', 'chats')); return topics.map((f) => fs.readFileSync(f, 'utf8')); };
-    let found = false;
-    for (let i = 0; i < 40 && !found; i++) { found = branchFile().filter((t) => t.includes('four')).length >= 2; if (!found) await page.waitForTimeout(250); }
+    const found = branchFile().filter((t) => t.includes('four')).length >= 2;
     check(found, 'Branch from here on an older message makes a new chat with the conversation up to it');
     await shot(page, 'older-message-branched');
     // A chat whose holder sends no topics (an older Prism's): every row that is off says why, in
@@ -249,12 +268,8 @@ async function earlierTries(browser, url) {
     });
     const bp = await bare.newPage();
     await bp.goto(`http://127.0.0.1:${port}/`);
-    await bp.getByRole('button', { name: /^Open project acts/ }).click();
-    const bbox = bp.getByRole('textbox', { name: 'Message' });
-    await bbox.fill('plain'); await bbox.press('Enter');
-    await bp.getByRole('log', { name: 'Conversation' }).getByText('echo plain').waitFor({ timeout: 20000 });
-    await bp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
-    await bp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
+    const plain = await firstMessage(bp, 'plain');
+    await plain.click({ button: 'right' });
     const rows = await bp.getByRole('menuitem').evaluateAll((els) => els.map((e) => ({ off: e.disabled, name: e.querySelector('.app-choice-main > span').textContent.trim(), cap: (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent })));
     const off = rows.filter((r) => r.off);
     check(off.length >= 4 && off.every((r) => /updates itself when idle|another topic|Open this chat again/.test(r.cap)), `every row that is off says why (${rows.map((r) => (r.off ? '-' : '') + r.name + ' / ' + r.cap).join(' | ')})`);
@@ -279,12 +294,8 @@ async function earlierTries(browser, url) {
     });
     const sp = await short.newPage();
     await sp.goto(`http://127.0.0.1:${port}/`);
-    await sp.getByRole('button', { name: /^Open project acts/ }).click();
-    const sbox = sp.getByRole('textbox', { name: 'Message' });
-    await sbox.fill('shorty'); await sbox.press('Enter');
-    await sp.getByRole('log', { name: 'Conversation' }).getByText('echo shorty').waitFor({ timeout: 20000 });
-    await sp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
-    await sp.locator('#transcript .app-msg.user:not(.command)').first().click({ button: 'right' });
+    const shorty = await firstMessage(sp, 'shorty');
+    await shorty.click({ button: 'right' });
     const srows = await sp.getByRole('menuitem').evaluateAll((els) => els.map((e) => ({ off: e.disabled, name: e.querySelector('.app-choice-main > span').textContent.trim(), cap: (e.querySelector('.app-choice-cap') || { textContent: '' }).textContent })));
     const resend = srows.find((r) => r.name === 'Resend');
     check(resend && resend.off && /before this chat kept its messages/.test(resend.cap), `Resend of a message the record does not hold is off and says why (${srows.map((r) => (r.off ? '-' : '') + r.name).join(' | ')})`);
@@ -294,13 +305,9 @@ async function earlierTries(browser, url) {
     const half = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
     const hp = await half.newPage();
     await hp.goto(`http://127.0.0.1:${port}/`);
-    await hp.getByRole('button', { name: /^Open project acts/ }).click();
-    const hbox = hp.getByRole('textbox', { name: 'Message' });
-    await hbox.fill('gamma'); await hbox.press('Enter');
-    await hp.getByRole('log', { name: 'Conversation' }).getByText('echo gamma').waitFor({ timeout: 20000 });
-    await hp.getByText('Ready', { exact: true }).waitFor({ timeout: 20000 });
+    const gamma = await firstMessage(hp, 'gamma');
     await hp.evaluate(() => { window.__old = rpc.ws; rpc.ws.send = () => {}; });
-    await hp.locator('#transcript .app-msg.user:not(.command)').last().click({ button: 'right' });
+    await gamma.click({ button: 'right' });
     await hp.getByRole('menuitem', { name: /^Resend/ }).click();
     await hp.waitForFunction(() => /Sending/.test(document.querySelector('#link').textContent), null, { timeout: 1500 });
     check(true, 'a menu action on a dead socket shows "Sending…" at once');
