@@ -528,6 +528,17 @@ fn the_dashboard_filter_row_never_runs_under_the_connect_button() {
 
 // ---------------------------------------------------------------- chat modes
 
+fn wait_for_mode(h: &mut egui_kittest::Harness<'static, prism_egui::App>, mode: &str) {
+    use egui_kittest::kittest::NodeT;
+    wait_until(h, mode, |h| {
+        h.query_all_by_label(mode)
+            .any(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True))
+    });
+    assert!(h
+        .query_by_label_contains(&format!("{mode} mode:"))
+        .is_none());
+}
+
 fn prepare_edit(env: &Env, h: &mut egui_kittest::Harness<'static, prism_egui::App>) {
     let root = env.ws_root();
     let git = |args: &[&str]| {
@@ -549,10 +560,7 @@ fn prepare_edit(env: &Env, h: &mut egui_kittest::Harness<'static, prism_egui::Ap
     git(&["commit", "-q", "-m", "one"]);
     std::fs::write(env.path("t/run.edit"), "echo after > a.txt\n").unwrap();
     click(h, "Code");
-    wait_until(h, "Code mode", |h| {
-        h.query_by_label_contains("Code mode: it can edit files")
-            .is_some()
-    });
+    wait_for_mode(h, "Code");
 }
 
 #[test]
@@ -657,10 +665,7 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
     });
     // /ask goes back; the mode is kept for the chat.
     send_msg(&mut h, "/ask");
-    wait_until(&mut h, "Ask mode", |h| {
-        h.query_by_label_contains("Ask mode: answers only")
-            .is_some()
-    });
+    wait_for_mode(&mut h, "Ask");
     assert!(
         std::fs::read_to_string(root.join(".prism/runs/chat-mode.json"))
             .unwrap()
@@ -673,10 +678,7 @@ fn plan_mode_starts_the_interview_and_shows_the_numbered_draft() {
     let env = Env::new();
     let mut h = open_main(&env);
     send_msg(&mut h, "/plan");
-    wait_until(&mut h, "Plan mode", |h| {
-        h.query_by_label_contains("Plan mode: say what you want")
-            .is_some()
-    });
+    wait_for_mode(&mut h, "Plan");
     let next = env.t("n").trim().parse::<u32>().unwrap_or(0) + 1;
     std::fs::write(
         env.path(&format!("t/reply.{next}")),
@@ -2967,9 +2969,7 @@ fn holder_finishes_code_after_the_window_closes() {
     let env = Env::new();
     let mut h = open_main(&env);
     click(&mut h, "Code");
-    wait_until(&mut h, "Code mode", |h| {
-        h.query_by_label_contains("Code mode:").is_some()
-    });
+    wait_for_mode(&mut h, "Code");
     send_msg(&mut h, "stream");
     wait_until(&mut h, "partial answer", |h| {
         h.query_by_label_contains("Half an answer").is_some()
@@ -3298,9 +3298,7 @@ fn keyboard_only_chat_workflow() {
     ctrl(&mut h, Key::N);
     assert!(!has(&h, "Eight is plenty."));
     ctrl(&mut h, Key::Num2);
-    wait_until(&mut h, "code mode", |h| {
-        h.query_by_label_contains("Code mode:").is_some()
-    });
+    wait_for_mode(&mut h, "Code");
     assert!(!has(&h, "Ask about this project"));
     ctrl(&mut h, Key::M);
     assert!(has(&h, "This chat's model"));

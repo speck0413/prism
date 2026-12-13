@@ -852,11 +852,10 @@ let page;
     check(!fs.existsSync(made), 'Undo removes the file the turn made');
     await log.getByText(/back as they were before that turn/).waitFor();
     await shot(page, 'chat-code-undone');
-    // Slash commands switch the mode too, and say so.
+    // Slash commands switch the mode on the chip too.
     await box.fill('/plan');
     await box.press('Enter');
     await page.waitForFunction(() => document.querySelector('#mode-chip').dataset.mode === 'plan');
-    await log.getByText(/^Plan mode:/).waitFor();
     check(true, '/plan switches to Plan mode');
     // In Plan mode a message is the idea: the interview of Plan it with me answers with a
     // numbered draft and how to answer by line number.
@@ -866,6 +865,7 @@ let page;
     await box.press('Enter');
     const draft = log.locator('.app-msg.assistant').last();
     await draft.getByText('Area 1 of 1: Tags').waitFor({ timeout: 20000 });
+    check(await log.getByText(/^(Code|Plan) mode:/).count() === 0, 'mode changes leave no transcript notes');
     const draftText = await draft.innerText();
     check(/A tag is written #word\./.test(draftText) && /Tags list in the sidebar\. +\[assumed\]/.test(draftText), `the draft shows numbered lines (${draftText.slice(0, 160)})`);
     check(await draft.locator('ol li').count() === 2 && await draft.locator('ol').getAttribute('start') === null, 'the lines are numbered 1 and 2');

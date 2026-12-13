@@ -206,14 +206,14 @@ pub fn set_chat_mode(ws: &Workspace, chat: &str, mode: &ChatMode) {
 
 /// Switch the chat `key` to the mode `word` (`ask`, `code`, `plan`; a word after `plan` says
 /// what kind of plan the next one is: `new`, `feature`, `bug` or `import`) and keep it. Returns the key
-/// of the message that says so and whether the mode changed, or the key of the message that
+/// of the message that says so, or the key of the message that
 /// says the word was wrong.
 pub fn switch(
     ws: &Workspace,
     key: &str,
     mode: &mut ChatMode,
     word: &str,
-) -> std::result::Result<(&'static str, bool), &'static str> {
+) -> std::result::Result<&'static str, &'static str> {
     let word = word.trim();
     let (w, arg) = word.split_once(char::is_whitespace).unwrap_or((word, ""));
     let next = Mode::parse(w).ok_or("mode_unknown")?;
@@ -221,7 +221,6 @@ pub fn switch(
     if next == Mode::Plan && !arg.trim().is_empty() && kind.is_none() {
         return Err("mode_plan_kind");
     }
-    let changed = mode.mode != next;
     mode.mode = next;
     if let Some(k) = kind {
         mode.plan_kind = k.word().to_string();
@@ -235,7 +234,7 @@ pub fn switch(
         Mode::Plan if kind == Some(crate::plan::Mode::Import) => "mode_now_import",
         Mode::Plan => "mode_now_plan",
     };
-    Ok((note, changed))
+    Ok(note)
 }
 
 impl ChatMode {

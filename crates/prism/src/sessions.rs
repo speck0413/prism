@@ -1464,7 +1464,7 @@ impl Worker {
             Work::Line(text, cid, opts, choice) => self.handle(&text, cid, opts, choice),
             Work::Seen(e) => self.seen(e),
             Work::Choose(id, key) => self.choose(&id, &key),
-            Work::Mode(word) => self.set_mode(&word, true),
+            Work::Mode(word) => self.set_mode(&word),
             Work::Model(cmd) => set_model(&mut self.live.lock().unwrap(), &self.cx, &cmd),
             Work::Undo(id) => self.undo(Some(&id)),
             Work::Unavailable(u) => self.unavailable(u),
@@ -1692,12 +1692,12 @@ impl Worker {
     }
 
     /// Switch the chat to the mode `word` (an argument after `plan` says what kind of plan the
-    /// next one is); `quiet` when the picker did it (the chip shows it, no note).
-    fn set_mode(&mut self, word: &str, quiet: bool) {
+    /// next one is). The chip shows the mode, but not the kind of plan.
+    fn set_mode(&mut self, word: &str) {
         match modes::switch(&self.ws, &self.mode_key, &mut self.mode, word) {
-            Ok((note, changed)) => {
+            Ok(note) => {
                 self.mode_event();
-                if !quiet || changed {
+                if word.contains(char::is_whitespace) {
                     self.say(note, &[]);
                 }
             }
@@ -1917,7 +1917,7 @@ impl Worker {
         }
         if let Some((mode, arg)) = modes::mode_command(&line) {
             let word = format!("{} {arg}", mode.word());
-            return self.set_mode(word.trim(), false);
+            return self.set_mode(word.trim());
         }
         if let Some(turn) = modes::undo_command(&line) {
             return self.undo(turn);
@@ -4287,6 +4287,23 @@ mod tests {
         );
         assert!(worker.live.lock().unwrap().sid.is_empty());
         control.close();
+    }
+
+    #[test]
+    fn mode_switches_update_the_chat_without_transcript_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (holder, mut worker, _rx) = paused_chat(dir.path());
+        worker.handle("/code", None, SendOpts::default(), None);
+        worker.run(Work::Mode("plan".into()));
+        worker.handle("/ask", None, SendOpts::default(), None);
+        let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
+        let updates: Vec<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["event"].clone())
+            .collect();
+        assert!(!updates.iter().any(|e| e["type"] == "note"), "{events}");
+        let modes: Vec<_> = updates.iter().filter_map(|e| e["mode"].as_str()).collect();
+        assert!(modes.ends_with(&["code", "plan", "ask"]), "{events}");
     }
 
     #[test]

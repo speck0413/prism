@@ -1982,7 +1982,7 @@ impl App {
         self.chat_load_mode();
         let key = self.chat_mode_key();
         let msg = match modes::switch(&self.ws, &key, &mut self.chat.mode, word) {
-            Ok((note, _)) => note,
+            Ok(note) => note,
             Err(e) => e,
         };
         self.chat_note(prism_core::templates::message(Some(&self.ws), msg, &[]));

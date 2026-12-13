@@ -717,7 +717,7 @@ impl Chat {
         let before = self.mode.as_ref().map(|m| m.mode.kind());
         let mut mode = self.mode.clone().unwrap_or_default();
         match modes::switch(&self.ws, LINE_CHAT, &mut mode, word) {
-            Ok((note, _)) => {
+            Ok(note) => {
                 let after = Some(mode.mode.kind());
                 self.mode = Some(mode);
                 say(&self.ws, note, &[]);
