@@ -967,7 +967,7 @@ fn session_attach(c: &Call) -> Res {
             if let Some(ws) = &ws {
                 match observe(ws, &paths) {
                     Holder::Terminal => break "gone",
-                    Holder::Unknown => break "closed",
+                    Holder::Unknown(_) => {}
                     Holder::Starting | Holder::Live(..) => {}
                 }
             }
@@ -1053,41 +1053,58 @@ enum Holder<'a> {
     Starting,
     Live(detached::StateLock<'a>, detached::State),
     Terminal,
-    Unknown,
+    Unknown(anyhow::Error),
 }
 
-// Give a replacement time to publish its pid. Release the lock between polls,
-// then use one locked snapshot for both the decision and the write.
+// A process probe may itself start another program. Do it outside the
+// publication lock and validate the snapshot again before acting on it.
+fn inspect<'a>(
+    paths: &'a Paths,
+    cfg: &prism_core::config::DetachedConfig,
+    confirm: bool,
+) -> anyhow::Result<Holder<'a>> {
+    let first = paths.try_state()?.context("session state is busy")?;
+    let before = paths.load_state()?;
+    drop(first);
+    let dead = !before.status.is_over()
+        && before.pid != 0
+        && !prism_core::runstate::probe_pid(before.pid).context("checking holder process")?;
+    let lock = paths.try_state()?.context("session state is busy")?;
+    let mut s = paths.load_state()?;
+    if s.status.is_over() {
+        return Ok(Holder::Terminal);
+    }
+    if s.pid != before.pid {
+        return Ok(Holder::Starting);
+    }
+    if dead {
+        if !confirm {
+            return Ok(Holder::Starting);
+        }
+        s.status = detached::Status::Stopped;
+        s.updated = detached::now();
+        lock.write(&s)?;
+        return Ok(Holder::Terminal);
+    }
+    if s.is_stale(cfg) {
+        anyhow::bail!("stale heartbeat from process {}", s.pid);
+    }
+    if s.status == detached::Status::Starting {
+        return Ok(Holder::Starting);
+    }
+    anyhow::ensure!(s.pid != 0, "missing holder pid");
+    Ok(Holder::Live(lock, s))
+}
+
 fn observe<'a>(ws: &Workspace, paths: &'a Paths) -> Holder<'a> {
     let cfg = detached::settings(ws);
     let end = Instant::now() + Duration::from_secs(2);
     loop {
-        let Ok(lock) = paths.lock_state() else {
-            return Holder::Unknown;
-        };
-        let Some(mut s) = paths.read_state() else {
-            return Holder::Unknown;
-        };
-        if s.status.is_over() {
-            return Holder::Terminal;
+        let last = Instant::now() >= end;
+        let holder = inspect(paths, &cfg, last).unwrap_or_else(Holder::Unknown);
+        if last || matches!(holder, Holder::Live(..) | Holder::Terminal) {
+            return holder;
         }
-        if s.is_gone(&cfg) {
-            if Instant::now() >= end {
-                s.status = detached::Status::Stopped;
-                s.updated = detached::now();
-                let _ = lock.write(&s);
-                return Holder::Terminal;
-            }
-        } else if s.status == detached::Status::Starting {
-            if Instant::now() >= end {
-                return Holder::Starting;
-            }
-        } else if s.pid == 0 {
-            return Holder::Unknown;
-        } else {
-            return Holder::Live(lock, s);
-        }
-        drop(lock);
         std::thread::sleep(TICK);
     }
 }
@@ -1100,7 +1117,7 @@ fn accepting<'a>(
         Holder::Live(lock, state) => Ok((lock, state)),
         Holder::Terminal => Err(err(ErrorKind::SessionEnded, "This session has ended.")),
         Holder::Starting => Err(err(ErrorKind::Internal, "This session is still starting.")),
-        Holder::Unknown => Err(err(ErrorKind::Internal, "Prism cannot check this session.")),
+        Holder::Unknown(e) => Err(internal(e)),
     }
 }
 
@@ -1958,4 +1975,40 @@ fn projects_clone(c: &Call) -> Res {
 
 fn fs_dirs(c: &Call) -> Res {
     projrpc::dirs(c.opt_str("path")?, &c.shared.roots)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_state_write_is_not_a_dead_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (id, p) = detached::create(&ws).unwrap();
+        let mut s = detached::State::new(&id, "");
+        s.pid = 999_999_999;
+        s.status = detached::Status::Idle;
+        p.write_state(&s).unwrap();
+        std::fs::create_dir(p.dir.join("state.json.tmp")).unwrap();
+        let error = accepting(&ws, &p).err().unwrap();
+        assert_ne!(error.kind, ErrorKind::SessionEnded);
+        assert!(error.message.contains("state.json.tmp"), "{error}");
+    }
+
+    #[test]
+    fn observation_distinguishes_busy_invalid_and_missing_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (_, p) = detached::create(&ws).unwrap();
+        let reason = || accepting(&ws, &p).err().unwrap().message;
+        let missing = reason();
+        std::fs::write(p.state(), "{").unwrap();
+        let invalid = reason();
+        let _lock = p.lock_state().unwrap();
+        let busy = reason();
+        assert!(missing.contains("state.json"), "{missing}");
+        assert!(invalid.contains("line 1"), "{invalid}");
+        assert!(busy.contains("busy"), "{busy}");
+    }
 }

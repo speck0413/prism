@@ -185,8 +185,10 @@ pub struct StateLock<'a> {
 impl StateLock<'_> {
     pub fn write(&self, s: &State) -> Result<()> {
         let tmp = self.paths.dir.join("state.json.tmp");
-        fs::write(&tmp, serde_json::to_string(s)?)?;
-        fs::rename(&tmp, self.paths.state())?;
+        fs::write(&tmp, serde_json::to_string(s)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        fs::rename(&tmp, self.paths.state())
+            .with_context(|| format!("replacing {}", self.paths.state().display()))?;
         Ok(())
     }
 }
@@ -235,7 +237,27 @@ impl Paths {
     }
 
     pub fn read_state(&self) -> Option<State> {
-        serde_json::from_str(&fs::read_to_string(self.state()).ok()?).ok()
+        self.load_state().ok()
+    }
+
+    /// For decisions about ownership, never collapse a failed read into absence.
+    pub fn load_state(&self) -> Result<State> {
+        let path = self.state();
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn try_state(&self) -> Result<Option<StateLock<'_>>> {
+        let path = self.dir.join("state.lock");
+        let file = lock_file(&path).with_context(|| format!("opening {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(StateLock {
+                paths: self,
+                _file: file,
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     pub fn lock_state(&self) -> Result<StateLock<'_>> {
@@ -386,6 +408,14 @@ impl Drop for ViewerGuard {
     }
 }
 
+fn lock_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
 /// Hold the exclusive lock of `path` (made when missing) until the returned file is dropped, or
 /// its process ends however it ends. Waits at most `wait` for another holder of it; `None`: it
 /// was not free in time.
@@ -393,11 +423,7 @@ pub fn lock(path: &Path, wait: std::time::Duration) -> Result<Option<fs::File>> 
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+    let f = lock_file(path)?;
     // A concurrent fork can keep even a dropped lock alive until exec.
     // Give zero-wait probes a short grace period, never a blocking lock.
     let wait = if wait.is_zero() {

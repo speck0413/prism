@@ -9,30 +9,46 @@ use std::path::PathBuf;
 
 /// Whether a process with this id is running (an ended one not yet reaped is not).
 pub fn pid_alive(pid: u32) -> bool {
+    // An unavailable process table is not evidence of death.
+    probe_pid(pid).unwrap_or(true)
+}
+
+pub fn probe_pid(pid: u32) -> std::io::Result<bool> {
     if cfg!(windows) {
-        // No /proc and no `kill` here; `tasklist` prints the process's row when it exists.
-        return std::process::Command::new("tasklist")
+        let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .output()
-            .is_ok_and(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
-            });
+            .output()?;
+        if !out.status.success() {
+            return Err(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")));
     }
     if std::path::Path::new("/proc/self").exists() {
-        // A process that ended and that its parent has not reaped yet (a zombie) runs no more.
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
         };
-        let state = stat
+        let text = String::from_utf8_lossy(&stat);
+        let state = text
             .rsplit_once(')')
             .map_or("", |(_, rest)| rest.trim_start());
-        return !(state.starts_with('Z') || state.starts_with('X'));
+        return Ok(!(state.starts_with('Z') || state.starts_with('X')));
     }
-    std::process::Command::new("kill")
+    let out = std::process::Command::new("kill")
+        .env("LC_ALL", "C")
         .args(["-0", &pid.to_string()])
-        .output()
-        .is_ok_and(|o| o.status.success())
+        .output()?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let reason = String::from_utf8_lossy(&out.stderr);
+    if reason.contains("No such process") {
+        return Ok(false);
+    }
+    Err(std::io::Error::other(reason.into_owned()))
 }
 
 fn lock_path(ws: &Workspace) -> PathBuf {
