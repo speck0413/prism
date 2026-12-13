@@ -1282,7 +1282,7 @@ mod tests {
             !asked.contains("SMALL") && !asked.contains("MEDIUM"),
             "{asked}"
         );
-        c.chat.router = "echo whatever".into();
+        c.chat.router = "cat >/dev/null && echo whatever".into();
         assert_eq!(rate(&ws, &c, "x", &[], &f), None);
         c.chat.router = "off".into();
         assert_eq!(rate(&ws, &c, "x", &[], &f), None);
@@ -1294,8 +1294,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path().to_path_buf());
         let mut c = cfg("haiku", "sonnet", "");
-        c.chat.router = "echo 'TRAITS: design=yes'".into();
-        let d = route(&ws, &c, "x", &[], &facts("haiku", 0, None)).unwrap();
+        c.chat.router = "cat >/dev/null && echo 'TRAITS: design=yes'".into();
+        // The router must read its prompt before exiting, even when the
+        // prompt is too large to fit in the pipe.
+        let message = "x".repeat(256 * 1024);
+        let d = route(&ws, &c, &message, &[], &facts("haiku", 0, None)).unwrap();
         assert_eq!(d, Decision::Switch("sonnet".into()));
         let text = std::fs::read_to_string(log_path(&ws)).unwrap();
         let r: Record = serde_json::from_str(text.lines().next().unwrap()).unwrap();
