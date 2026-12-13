@@ -422,8 +422,7 @@ impl api::Workspace for RemoteWorkspace {
     }
 
     fn runs(&self, since: Option<&str>) -> Result<History> {
-        self.shared
-            .rpc_as("runs", json!({ "since": since }), "")
+        self.shared.rpc_as("runs", json!({ "since": since }), "")
     }
 
     fn context(&self, session: Option<&str>, probe: bool) -> Result<Breakdown> {

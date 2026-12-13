@@ -60,7 +60,7 @@ fn indexed(
         file.write_all(&buf)?;
         size = FIRST * WORD;
     }
-    anyhow::ensure!(size >= FIRST * WORD && (size - FIRST * WORD) % (NODE * WORD) == 0);
+    anyhow::ensure!(size >= FIRST * WORD && (size - FIRST * WORD).is_multiple_of(NODE * WORD));
     let mut next = size / WORD;
     let mut covered = read_word(file, 0)?;
     anyhow::ensure!(covered <= len);
@@ -234,7 +234,7 @@ mod tests {
         };
         let ids: Vec<_> = (0..)
             .map(|n| n.to_string())
-            .filter(|id| hash(id) % 8192 == 0)
+            .filter(|id| hash(id).is_multiple_of(8192))
             .take(40)
             .collect();
         for id in &ids {

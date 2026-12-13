@@ -1100,23 +1100,25 @@ mod tests {
         std::fs::create_dir_all(export.parent().unwrap()).unwrap();
         std::fs::write(&export, "another plan").unwrap();
         let root = ws.root.clone();
-        let mut r = ScriptRunner::default();
-        r.on_run = Some(Box::new(move |card| {
-            let snapshot = ".prism/runs/build-spec.md";
-            if card.id == TESTS_ID {
-                assert!(card.spec.contains(snapshot), "{}", card.spec);
-                assert!(!card.spec.contains("plan/spec.md"));
-            }
-            if card.id == "T01" {
-                std::fs::write(&export, "yet another plan").unwrap();
-            }
-            if card.id == TESTS_ID || card.id == FINAL_ID {
-                assert_eq!(
-                    std::fs::read_to_string(root.join(snapshot)).unwrap(),
-                    expected
-                );
-            }
-        }));
+        let mut r = ScriptRunner {
+            on_run: Some(Box::new(move |card| {
+                let snapshot = ".prism/runs/build-spec.md";
+                if card.id == TESTS_ID {
+                    assert!(card.spec.contains(snapshot), "{}", card.spec);
+                    assert!(!card.spec.contains("plan/spec.md"));
+                }
+                if card.id == "T01" {
+                    std::fs::write(&export, "yet another plan").unwrap();
+                }
+                if card.id == TESTS_ID || card.id == FINAL_ID {
+                    assert_eq!(
+                        std::fs::read_to_string(root.join(snapshot)).unwrap(),
+                        expected
+                    );
+                }
+            })),
+            ..ScriptRunner::default()
+        };
         assert_eq!(
             build(&ws, &id, &mut r, &Ctl::default(), 300).unwrap(),
             End::Finished

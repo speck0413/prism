@@ -236,10 +236,8 @@ impl App {
                     ));
                     self.toast("Restarting the assistant with the new settings. The next reply may be a little slower.");
                     // A chat on a host restarts there, at its next message.
-                    if !self.is_remote() {
-                        if self.chat.is_ready() {
-                            self.local_line("/reload");
-                        }
+                    if !self.is_remote() && self.chat.is_ready() {
+                        self.local_line("/reload");
                     }
                 }
                 self.setup.dirty = true;

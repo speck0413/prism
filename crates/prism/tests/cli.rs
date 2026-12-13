@@ -5384,7 +5384,7 @@ fn pi_searches_an_attachment_without_system_ripgrep() {
         ),
     );
     pi_model(&env);
-    let ws = prism_core::workspace::Workspace::at(&env.workspace());
+    let ws = prism_core::workspace::Workspace::at(env.workspace());
     let draft = prism_core::attachments::stage(
         &ws,
         "sheet.pdf",

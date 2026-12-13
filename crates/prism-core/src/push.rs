@@ -816,7 +816,7 @@ impl Endpoint {
             .any(|k| host == *k || host.ends_with(&format!(".{k}")));
         let loopback = std::env::var("PRISM_PUSH_LOOPBACK").is_ok_and(|v| v == "1")
             && matches!(host.as_str(), "127.0.0.1" | "localhost");
-        if !(tls && known) && !loopback {
+        if !(loopback || tls && known) {
             return Err(refuse());
         }
         Ok(Endpoint {

@@ -1176,7 +1176,7 @@ fn session_send(c: &Call) -> Res {
 
 enum Holder<'a> {
     Starting,
-    Live(detached::StateLock<'a>, detached::State),
+    Live(detached::StateLock<'a>, Box<detached::State>),
     Terminal,
     Unknown(anyhow::Error),
 }
@@ -1224,7 +1224,7 @@ fn inspect<'a>(
         return Ok(Holder::Starting);
     }
     anyhow::ensure!(s.pid != 0, "missing holder pid");
-    Ok(Holder::Live(lock, s))
+    Ok(Holder::Live(lock, Box::new(s)))
 }
 
 fn observe<'a>(ws: &Workspace, paths: &'a Paths) -> Holder<'a> {
@@ -1258,7 +1258,7 @@ fn accepting<'a>(
 
 fn admission(holder: Holder<'_>) -> Result<(detached::StateLock<'_>, detached::State), RpcError> {
     match holder {
-        Holder::Live(lock, state) => Ok((lock, state)),
+        Holder::Live(lock, state) => Ok((lock, *state)),
         Holder::Terminal => Err(ended()),
         Holder::Starting => Err(retry(starting())),
         Holder::Unknown(e) => Err(retry(e)),

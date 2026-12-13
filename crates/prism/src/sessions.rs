@@ -651,11 +651,11 @@ impl HandOver<'_> {
             args.push(sid.into());
         }
         for (flag, v) in [
-            ("--model", self.pin),
+            ("--model", self.pin.filter(|pin| *pin != "auto")),
             ("--effort", self.effort),
             ("--note", self.note),
         ] {
-            if let Some(v) = v.filter(|v| !v.is_empty() && !(flag == "--model" && *v == "auto")) {
+            if let Some(v) = v.filter(|v| !v.is_empty()) {
                 args.push(flag.into());
                 args.push(v.into());
             }
@@ -4131,8 +4131,10 @@ mod tests {
     fn a_twelve_second_handover_does_not_expire() {
         let mut s = State::new("s1", "");
         s.heartbeat -= 12;
-        let mut cfg = prism_core::config::DetachedConfig::default();
-        cfg.stale_secs = 1;
+        let cfg = prism_core::config::DetachedConfig {
+            stale_secs: 1,
+            ..Default::default()
+        };
         assert!(!s.is_stale(&cfg));
     }
 
@@ -4636,7 +4638,7 @@ mod tests {
         let pins = pins_with(&ws, &cfg_with_qwen());
         assert_eq!(pins.get("pinned").map(String::as_str), Some("qwen4"));
         assert_eq!(pins.get("older").map(String::as_str), Some(""));
-        assert!(pins.get("none").is_none());
+        assert!(!pins.contains_key("none"));
     }
 
     #[test]

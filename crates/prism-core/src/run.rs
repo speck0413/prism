@@ -567,10 +567,11 @@ fn run_locked(
     let mut resume = None;
     let mut fixing_review = false;
     // The review reads a passing change once; its findings go to the agent once.
-    let mut reviewed = !(cfg.review.enabled
+    let needs_review = cfg.review.enabled
         && matches!(opts.tests, Tests::Off | Tests::Final)
         && !opts.unfrozen
-        && !opts.blind);
+        && !opts.blind;
+    let mut reviewed = !needs_review;
     // An ordinary run may change an existing test when the request needs it: the review decides
     // from the diff (`TESTS:` line). Not for a build (its cards' tests are the spec), a blind
     // run, `--unfrozen` (nothing to judge) or with the review off (nobody to judge).
