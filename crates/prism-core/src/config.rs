@@ -768,7 +768,7 @@ impl ModelEntry {
 
     /// Run by a harness other than Claude Code (pi or agy).
     pub fn is_other_harness(&self) -> bool {
-        self.is_pi() || self.is_agy()
+        self.is_pi() || self.is_agy() || matches!(self.backend.as_str(), "codex" | "opencode")
     }
 }
 
@@ -1008,16 +1008,23 @@ impl Config {
     }
 
     /// The `[models.<name>]` entry a model setting names.
-    pub fn model_entry(&self, name: &str) -> Option<&ModelEntry> {
+    pub fn model_entry(&self, name: &str) -> Option<ModelEntry> {
         self.models
             .entries
             .get(name)
             .or_else(|| (name == crate::agy::NAME).then(builtin_agy))
+            .cloned()
+            .or_else(|| crate::discovery::entry(name))
     }
 
     /// Entries must say how to reach their model; the ladder may only name models that exist.
     fn check_models(&self) -> Result<()> {
         for (name, e) in &self.models.entries {
+            crate::discovery::check(
+                &e.backend,
+                &e.provider,
+                if e.model.is_empty() { name } else { &e.model },
+            )?;
             match e.backend.as_str() {
                 "claude" | "" if e.base_url.is_empty() && !e.env.is_empty() => {
                     anyhow::bail!("[models.{name}]: `env` needs a `base_url`")
@@ -1030,9 +1037,9 @@ impl Config {
                 "agy" if !e.base_url.is_empty() || !e.provider.is_empty() => anyhow::bail!(
                     "[models.{name}]: an agy model takes no `base_url` or `provider`; agy reaches its own models"
                 ),
-                "agy" => {}
+                "agy" | "codex" | "opencode" => {}
                 other => anyhow::bail!(
-                    "[models.{name}]: unknown backend {other:?}; use \"claude\", \"pi\" or \"agy\""
+                    "[models.{name}]: unknown backend {other:?}; use claude, codex, opencode, pi or agy"
                 ),
             }
         }

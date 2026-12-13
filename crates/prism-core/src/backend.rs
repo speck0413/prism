@@ -198,7 +198,7 @@ pub struct BackendConfig {
 /// Build the backend called `name` from the configuration. `claude` needs no entry.
 pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
     if let Some(model) = config.model_entry(name) {
-        return resolve_model(config, name, model);
+        return resolve_model(config, name, &model);
     }
     let Some(entry) = config.backends.get(name) else {
         if name == "claude" {
@@ -243,12 +243,16 @@ fn resolve_model(
     name: &str,
     model: &crate::config::ModelEntry,
 ) -> Result<Arc<dyn Backend>> {
+    crate::discovery::check(&model.backend, &model.provider, &model.model)?;
     if model.is_pi() {
         return Ok(Arc::new(crate::pi::PiCli::new(
             name,
             model,
             &config.sandbox,
         )));
+    }
+    if matches!(model.backend.as_str(), "codex" | "opencode") {
+        bail!("unknown backend {name}")
     }
     if model.is_agy() {
         return Ok(Arc::new(crate::agy::AgyCli::new(
@@ -353,14 +357,11 @@ pub fn capability_warnings(spec: &CallSpec, backend: &str, caps: &Capabilities) 
 /// Kind of the configured backend `name` (`claude-cli` for the built-in default).
 pub fn kind_of(config: &Config, name: &str) -> String {
     if let Some(m) = config.model_entry(name) {
-        return if m.is_pi() {
-            "pi"
-        } else if m.is_agy() {
-            "agy"
+        return if m.is_other_harness() {
+            m.backend
         } else {
-            "claude-cli"
-        }
-        .to_string();
+            "claude-cli".into()
+        };
     }
     match config.backends.get(name) {
         Some(b) if !(b.kind.is_empty() && name == "claude") => b.kind.clone(),

@@ -30,6 +30,7 @@ pub mod dashboard;
 pub mod design;
 pub mod detached;
 pub mod dispatch;
+pub mod discovery;
 pub mod edit;
 pub mod engine;
 pub mod events;

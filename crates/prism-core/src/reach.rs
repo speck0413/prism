@@ -60,7 +60,7 @@ pub(crate) fn connects(host: &str, port: u16) -> bool {
 /// Can the model setting `model` be reached right now? `Err` says why in a few plain words.
 pub fn check(cfg: &Config, model: &str) -> Result<(), String> {
     let entry = cfg.model_entry(model);
-    if let Some(e) = entry.filter(|e| !e.base_url.is_empty()) {
+    if let Some(e) = entry.as_ref().filter(|e| !e.base_url.is_empty()) {
         let Some((host, port)) = endpoint(&e.base_url) else {
             return Err(format!("{} is not a server address", e.base_url));
         };
@@ -69,6 +69,7 @@ pub fn check(cfg: &Config, model: &str) -> Result<(), String> {
         }
     }
     match entry {
+        Some(e) if matches!(e.backend.as_str(), "codex" | "opencode") => {}
         Some(e) if e.is_agy() => {
             if !crate::agy::installed() {
                 return Err("Antigravity (agy) is not installed".into());

@@ -416,7 +416,7 @@ pub fn describe(cfg: &Config, setting: &str) -> Described {
         tiers: Vec::new(),
     };
     if let Some(e) = cfg.model_entry(setting) {
-        return own(Some(e));
+        return own(Some(&e));
     }
     let Some(provider) = crate::backend::provider_of(cfg, &cfg.backend) else {
         return own(None);

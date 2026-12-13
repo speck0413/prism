@@ -54,8 +54,11 @@ pub fn models() -> Vec<String> {
     let Ok(out) = Command::new(binary()).arg("models").output() else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
+    parse_models(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn parse_models(text: &str) -> Vec<String> {
+    text.lines()
         .filter_map(|l| l.split('\t').next())
         .map(str::trim)
         .filter(|id| !id.is_empty() && !id.contains(' '))
@@ -152,6 +155,7 @@ impl Backend for AgyCli {
     }
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
+        crate::discovery::check(&self.entry.backend, &self.entry.provider, &req.spec.model)?;
         let spec = &req.spec;
         let shims = crate::shim::install(&spec.ws, &spec.deny);
         let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
