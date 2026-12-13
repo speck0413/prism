@@ -325,3 +325,24 @@ fn long_chat_in_both_themes() {
         img.save(dir.join(format!("long-chat-{tag}.png"))).unwrap();
     }
 }
+
+#[test]
+fn selection_refreshes_when_the_holder_updates_the_topic() {
+    let (_dir, mut h) = chat(2);
+    let app = h.state_mut();
+    let ws = app.ws().unwrap();
+    let cfg = prism_core::config::Config::load(ws).unwrap();
+    let mut topics = prism_core::topics::Topics::open(ws, &cfg.topics, &cfg.backend, None).unwrap();
+    topics.message("First bed", 1);
+    topics.turn_done("garden", 1, &[], "Start here", 2);
+    let id = topics.index.chat.clone();
+    app.chat.topics = prism_core::topics::Topics::open_chat(ws, &cfg.topics, &cfg.backend, &id);
+    app.chat.select = Some(Selection::default());
+    h.step();
+    assert!(has(&h, "Select message 1"));
+    topics.message("Second bed", 3);
+    topics.turn_done("garden", 1, &[], "Next row", 4);
+    h.state_mut().update_topics(&id, vec![]);
+    h.step();
+    assert!(has(&h, "Select message 2"));
+}

@@ -1287,6 +1287,10 @@ impl App {
             if !t.reload() {
                 return;
             }
+            // Another viewer can add messages while the picker is open.
+            if let Some(sel) = &mut self.chat.select {
+                sel.blocks.take();
+            }
             let pin = choices
                 .iter()
                 .find(|c| c.on)
