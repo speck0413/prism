@@ -1549,6 +1549,65 @@ fn provider(setup: &Setup) -> Result<&'static str> {
     })
 }
 
+pub fn harness_models(harness: &str, probe: bool) -> Result<()> {
+    let ws = workspace()?;
+    let choices = prism_core::settings::choices_for(&ws, Some(harness), false)?;
+    let rows: Vec<_> = choices
+        .models
+        .into_iter()
+        .filter(|m| {
+            m.harness == harness
+                && m.value != "auto"
+                && (!m.own || prism_core::discovery::entry(&m.value).is_some())
+        })
+        .collect();
+    for m in &rows {
+        println!(
+            "{}\t{} · {}\t{}",
+            m.value,
+            m.name,
+            prism_core::discovery::label(harness),
+            m.efforts.join(",")
+        );
+    }
+    if !probe {
+        return Ok(());
+    }
+    let row = rows
+        .iter()
+        .find(|m| {
+            ["free", "nano", "mini", "flash", "haiku", "small"]
+                .iter()
+                .any(|word| m.id.contains(word))
+        })
+        .or(rows.first())
+        .context("no models listed")?;
+    println!("{} · {}", row.name, prism_core::discovery::label(harness));
+    let setup = Setup::from_config(Config::load(&ws)?);
+    let spec = setup.spec(
+        &ws,
+        Overrides {
+            model: Some(&row.value),
+            tools: Some(&[]),
+            ..Default::default()
+        },
+    );
+    let backend = setup.backend(Some(&spec.backend))?;
+    let req = TurnRequest {
+        spec,
+        prompt: prism_core::templates::message(None, "backend_probe", &[]),
+    };
+    let result = prism_core::engine::run_turn(backend.as_ref(), &req, print_event)?;
+    if let Some(error) = result.error.or(result.guard_tripped) {
+        bail!("{error}")
+    }
+    let done = result.done.context("no result")?;
+    if done.is_error {
+        bail!("{}", done.result)
+    }
+    Ok(())
+}
+
 pub fn models_list() -> Result<()> {
     print_model_servers();
     let ws = workspace()?;

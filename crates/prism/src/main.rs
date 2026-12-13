@@ -537,6 +537,13 @@ enum SetupCommand {
 
 #[derive(Subcommand)]
 enum ModelsCommand {
+    /// List the models offered by one installed harness
+    List {
+        harness: String,
+        /// Also run one short turn on a listed model (may cost money)
+        #[arg(long)]
+        probe: bool,
+    },
     /// Write the currently resolved model of a family into prism.toml (or an agent's file)
     Pin {
         family: String,
@@ -828,6 +835,7 @@ fn main() -> Result<()> {
         },
         Some(Command::Models { command }) => match command {
             None => commands::models_list(),
+            Some(ModelsCommand::List { harness, probe }) => commands::harness_models(&harness, probe),
             Some(ModelsCommand::Pin { family, role }) => {
                 commands::models_pin(&family, role.as_deref())
             }

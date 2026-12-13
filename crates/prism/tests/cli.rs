@@ -5419,3 +5419,37 @@ rg --no-config --json --line-number --color=never --hidden --ignore-case -- 'dat
         .unwrap()
         .ends_with("sheet.pdf.md"));
 }
+
+#[test]
+fn list_one_harness_for_the_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.init_plain();
+    let bin = env.path("fake-pi");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    std::fs::write(
+        &cfg,
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .replacen("enabled = true", "enabled = false", 1),
+    )
+    .unwrap();
+    std::fs::write(&bin,r#"#!/bin/sh
+if [ "$1" = --list-models ]; then echo 'openai swift 128K 16K yes yes'; exit 0; fi
+echo "$*" >> calls
+cat >/dev/null
+echo '{"type":"session","id":"s1"}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#).unwrap();
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = env.prism(&["models", "list", "pi"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("pi:openai/swift"));
+    assert!(!env.workspace().join("calls").exists());
+    let out = env.prism(&["models", "list", "pi", "--probe"]);
+    assert!(out.status.success(), "{out:?}");
+    let calls = std::fs::read_to_string(env.workspace().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert!(calls.contains("--provider openai --model swift") && calls.contains("--no-tools"));
+}
