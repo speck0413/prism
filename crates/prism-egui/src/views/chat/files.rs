@@ -197,6 +197,13 @@ impl App {
         self.chat.focus_input = true;
     }
     pub(super) fn file_buttons(&mut self, ui: &mut Ui) {
+        if quiet_button(ui, &words("attach_paste")).clicked() {
+            let files = (self.cfg.paste_files)();
+            if files.is_empty() {
+                self.chat.notice(words("attach_clipboard"), true);
+            }
+            self.attach(ui.ctx(), files);
+        }
         if quiet_button(ui, &words("attach_button"))
             .on_hover_text(words("attach_limits"))
             .clicked()
@@ -211,13 +218,6 @@ impl App {
                     ..Default::default()
                 })
                 .collect();
-            self.attach(ui.ctx(), files);
-        }
-        if quiet_button(ui, &words("attach_paste")).clicked() {
-            let files = (self.cfg.paste_files)();
-            if files.is_empty() {
-                self.chat.notice(words("attach_clipboard"), true);
-            }
             self.attach(ui.ctx(), files);
         }
     }

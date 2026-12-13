@@ -126,8 +126,8 @@ pub struct ChatState {
     pub(crate) model_override: Option<String>,
     /// The chat's own effort (the chip); `Some("")` is Claude Code's default. `None`: `[chat] effort`.
     pub(crate) effort_override: Option<String>,
-    /// The model and effort chip is open.
-    pub(crate) chip_open: bool,
+    /// Which control anchors the shared model popover.
+    pub(crate) picker: Option<&'static str>,
     /// What the last message was treated as (the status words).
     pub(crate) last_route: Option<Kind>,
     /// Topics of this chat (`[topics]`): the router, the selector and the offer in front of it.
@@ -210,11 +210,6 @@ impl ChatState {
         matches!(self.conn, Conn::Ready(_) | Conn::Local(_))
     }
 
-    /// The model part of the status line: only while models are shown.
-    pub fn model_text(&self, show_models: bool) -> Option<String> {
-        show_models.then(|| format!("Model: {}", self.model_label()))
-    }
-
     /// Since when Claude has been working, while it is.
     pub(crate) fn busy_since(&self) -> Option<std::time::Instant> {
         self.busy_from.filter(|_| self.busy)
@@ -246,15 +241,6 @@ impl ChatState {
         match (self.context_tokens, self.limit) {
             (Some(t), Some(l)) if l > 0 => Some(t as f64 / l as f64 * 100.0),
             _ => None,
-        }
-    }
-
-    /// The model slot's words: its real family name.
-    pub fn model_label(&self) -> String {
-        if self.model.is_empty() {
-            String::new()
-        } else {
-            words::model_name(&self.model)
         }
     }
 
@@ -422,18 +408,6 @@ impl App {
         if matches!(self.chat.conn, Conn::None) && !self.chat.started_once && self.ws().is_some() {
             self.chat.started_once = true;
             self.preload_reloadable();
-            if let Some(cfg) = self
-                .ws()
-                .and_then(|ws| prism_core::config::Config::load(ws).ok())
-            {
-                let model = prism_core::autoroute::chat_setting(&cfg, None);
-                self.chat.model = if cfg.model_entry(&model).is_some() {
-                    model
-                } else {
-                    super::models::capital(&model)
-                };
-            }
-
             if let Some(chat) = self.ws().and_then(|ws| {
                 self.settings
                     .chats
@@ -1009,16 +983,20 @@ impl App {
             self.line(format!("/undo {}", turn.unwrap_or("")).trim());
         }
     }
+    fn chat_hint(&self) -> String {
+        match self.chat.mode.mode {
+            modes::Mode::Ask => format!("Ask {} about this project", self.answering()),
+            modes::Mode::Code => prism_core::templates::message(None, "chat_code_hint", &[]),
+            modes::Mode::Plan => prism_core::templates::message(None, "chat_plan_hint", &[]),
+        }
+    }
+
     fn mode_chip(&mut self, ui: &mut Ui) {
         let now = self.chat.mode.mode;
         let mut next = None;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Mode")
-                    .size(12.0)
-                    .color(theme::current(ui.ctx()).text_secondary),
-            );
-            for m in modes::Mode::ALL {
+            // The composer lays out its controls from Send back to the field.
+            for m in modes::Mode::ALL.into_iter().rev() {
                 let r = ui
                     .selectable_label(now == m, words::mode(m))
                     .on_hover_text(words::mode_about(m));
@@ -1128,11 +1106,7 @@ impl App {
                 self.undo_turn((!a.is_empty()).then_some(a));
             }
             "model" if arg.trim().is_empty() => {
-                let m = if self.show_models {
-                    self.chat.model_label()
-                } else {
-                    "Auto".to_string()
-                };
+                let m = self.chat_label();
                 self.chat.notice(format!("Model: {m}"), false);
             }
             "remember" => self.remember(arg),
@@ -1421,7 +1395,7 @@ impl App {
                             empty_state(
                                 ui,
                                 Icon::Chat,
-                                &format!("Ask {who} about this project"),
+                                &self.chat_hint(),
                                 "Type below and press Enter.",
                                 None,
                             );
@@ -2254,98 +2228,13 @@ impl App {
         }
     }
 
-    fn chat_input(&mut self, ui: &mut Ui) {
-        let who = self.answering();
-        let t = *theme::current(ui.ctx());
-
-        self.action_cards(ui);
-        self.topic_card(ui);
-        if self.chat.select.is_some() {
-            self.select_bar(ui, &t);
-        }
-        self.topic_bar(ui);
-        self.edit_bar(ui);
-        let id = ui.id().with("chat_input_field");
-        let ctx = ui.ctx().clone();
-        let focused = ctx.memory(|m| m.has_focus(id));
-        self.file_input(ui, focused);
-        let mut send = false;
-        let popup = self.slash_popup(ui, id, focused);
-        if focused {
-            // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
-            let plain_enter = ctx.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
-                        if !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
-                })
-            });
-            if plain_enter
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            {
-                send = true;
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::J)) {
-                insert_newline(&ctx, id, &mut self.chat.input);
-            }
-        }
-        let rows = self.chat.input.lines().count().clamp(2, 8);
-        let frame_h = (rows as f32) * 18.0 + 16.0;
-        let w = ui.available_width();
-        let r = ui
-            .allocate_ui_with_layout(egui::vec2(w, frame_h), Layout::top_down(Align::Min), |ui| {
-                ui.add_sized(
-                    [w, frame_h],
-                    egui::TextEdit::multiline(&mut self.chat.input)
-                        .id(id)
-                        // While the command popup is open, Tab completes instead of moving on.
-                        .lock_focus(popup)
-                        .hint_text(format!("Ask {who}, or type / for commands"))
-                        .font(theme::input())
-                        .margin(egui::Margin {
-                            left: 8,
-                            right: 48,
-                            top: 8,
-                            bottom: 8,
-                        })
-                        .desired_rows(2)
-                        .return_key(Some(egui::KeyboardShortcut::new(
-                            egui::Modifiers::SHIFT,
-                            egui::Key::Enter,
-                        ))),
-                )
-            })
-            .inner;
-        accessible_name(&ctx, &r, "Message");
-        if popup && r.has_focus() {
-            // Esc closes the popup and the box keeps the keyboard (egui would let go of it).
-            ctx.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    id,
-                    egui::EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                )
-            });
-        }
-        if self.chat.focus_input {
-            r.request_focus();
-            self.chat.focus_input = false;
-        }
-        // The Send button lives inside the field's right end.
-        let btn = Rect::from_min_size(
-            Pos2::new(r.rect.max.x - 40.0, r.rect.max.y - 40.0),
-            Vec2::splat(32.0),
-        );
-        // C-07: while Claude works and nothing is typed, the button is Stop (the same question
-        // as the status row's Stop); with text it sends, and the message is queued.
+    // While a turn runs, an empty draft offers Stop. A new message queues instead.
+    fn send_button(&mut self, ui: &mut Ui, t: &Tokens, who: &str) -> bool {
         let can = !self.chat.input.trim().is_empty() || !self.chat.files.is_empty();
         let stop = self.chat.busy && !can;
-        let br = ui.interact(
-            btn,
-            id.with("send"),
+        let side = if touch(ui) { 44. } else { 28. };
+        let (btn, br) = ui.allocate_exact_size(
+            Vec2::splat(side),
             if can || stop {
                 Sense::click()
             } else {
@@ -2402,8 +2291,104 @@ impl App {
             if stop {
                 self.chat.dialog = ChatDialog::Stop;
             } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn chat_input(&mut self, ui: &mut Ui) {
+        let who = self.answering();
+        let t = *theme::current(ui.ctx());
+
+        self.action_cards(ui);
+        self.topic_card(ui);
+        if self.chat.select.is_some() {
+            self.select_bar(ui, &t);
+        }
+        self.topic_bar(ui);
+        self.edit_bar(ui);
+        let id = ui.id().with("chat_input_field");
+        let ctx = ui.ctx().clone();
+        let focused = ctx.memory(|m| m.has_focus(id));
+        self.file_input(ui, focused);
+        let mut send = false;
+        let popup = self.slash_popup(ui, id, focused);
+        if focused {
+            // Enter sends; Shift+Enter (the field's own return key) and Ctrl+J add a line.
+            let plain_enter = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                })
+            });
+            if plain_enter
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
                 send = true;
             }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::J)) {
+                insert_newline(&ctx, id, &mut self.chat.input);
+            }
+        }
+        let hint = self.chat_hint();
+        let r = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let side = if touch(ui) { 44. } else { 28. };
+                    send |= self.send_button(ui, &t, &who);
+                    self.model_chip(ui, "Model and effort");
+                    self.mode_chip(ui);
+                    ui.horizontal(|ui| self.file_buttons(ui));
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), side),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(160.)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.chat.input)
+                                            .id(id)
+                                            .lock_focus(popup)
+                                            .hint_text(hint)
+                                            .font(theme::input())
+                                            .margin(egui::Margin::symmetric(8, 5))
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(1)
+                                            .return_key(Some(egui::KeyboardShortcut::new(
+                                                egui::Modifiers::SHIFT,
+                                                egui::Key::Enter,
+                                            ))),
+                                    )
+                                })
+                                .inner
+                        },
+                    )
+                    .inner
+                })
+                .inner
+            })
+            .inner;
+        accessible_name(&ctx, &r, "Message");
+        if popup && r.has_focus() {
+            // Esc closes the popup and the box keeps the keyboard (egui would let go of it).
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
+        if self.chat.focus_input {
+            r.request_focus();
+            self.chat.focus_input = false;
         }
         if send {
             self.submit_chat();
@@ -2424,13 +2409,8 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(1));
         } else {
-            help(ui, "Enter sends. Shift+Enter or Ctrl+J adds a line.");
+            r.on_hover_text("Enter sends. Shift+Enter or Ctrl+J adds a line.");
         }
-        ui.horizontal(|ui| {
-            self.file_buttons(ui);
-            self.mode_chip(ui);
-        });
-        self.model_chip(ui);
     }
 
     /// The command popup: while the message starts with `/` and has no space yet, the commands

@@ -301,7 +301,7 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     });
     assert!(has(&h, "Show models"));
     assert!(
-        h.state().status_text().contains("Model: Haiku"),
+        h.state().status_text().contains("Model: Auto · Default"),
         "{}",
         h.state().status_text()
     );
@@ -2830,6 +2830,8 @@ fn the_chat_chip_changes_one_chat_and_can_make_it_the_default() {
         "still untouched after the message"
     );
     assert!(!toml_of(&env).contains("effort = \"high\""));
+    // The popover closes on outside clicks. Reopen it after the answer.
+    click(&mut h, "Model and effort: Sonnet 9.1 · High");
     // Make this the default writes prism.toml.
     click(&mut h, "Make this the default");
     wait_until(&mut h, "saved", |_| {
@@ -3210,4 +3212,52 @@ fn internal_ids_never_label_chats_runs_or_details() {
     click(&mut h, "Chat answer");
     assert!(has(&h, "It answered without using a tool."));
     check(&h);
+}
+
+#[test]
+fn composer_grows_in_one_row_and_all_three_pickers_agree() {
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let mut h = env.sized(env.config(true), (1100., 800.));
+    wait_until(&mut h, "message", |h| has(h, "Message"));
+    h.run_ok();
+    let message = rect_of(&h, "Message");
+    assert!(rect_of(&h, "Ask").left() < rect_of(&h, "Plan").left());
+    for name in [
+        "Attach",
+        "Ask",
+        "Code",
+        "Plan",
+        "Model and effort: Auto · Default",
+        "Send",
+    ] {
+        let r = rect_of(&h, name);
+        assert!(
+            message.y_range().contains(r.center().y) && r.right() <= 1100.,
+            "{name}: {r:?}, field {message:?}"
+        );
+    }
+    click(&mut h, "Header model: Auto · Default");
+    assert!(has(&h, "This chat's model"));
+    assert_eq!(rect_of(&h, "Message"), message);
+    click(&mut h, "This chat's model");
+    click(&mut h, "Sonnet 9.1");
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click(&mut h, "Status model: Sonnet 9.1 · Default");
+    click(&mut h, "This chat's effort");
+    click(&mut h, "High");
+    type_into(&mut h, "Message", "first\nsecond\nthird");
+    assert!(!has(&h, "This chat's effort"));
+    assert!(rect_of(&h, "Message").height() > message.height() + 20.);
+    for name in ["Header model", "Status model", "Model and effort"] {
+        assert!(has(&h, &format!("{name}: Sonnet 9.1 · High")), "{name}");
+    }
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    click(&mut h, "Show models");
+    h.key_press(egui::Key::F2);
+    h.run_ok();
+    assert!(has(&h, "Model and effort: Sonnet 9.1 · High"));
 }

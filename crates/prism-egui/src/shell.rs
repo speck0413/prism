@@ -28,6 +28,12 @@ impl App {
         self.ensure_context();
         self.shortcuts(&ctx);
         let stage = self.stage();
+        if stage == Stage::Main
+            && self.ws.is_some()
+            && (self.setup.dirty || self.setup.data.is_none())
+        {
+            self.refresh_setup();
+        }
         self.toast_lift = 0.0;
         {
             Panel::top("tab_row")
@@ -590,6 +596,7 @@ impl App {
         } else {
             (t.waiting, Icon::Idle, "Idle", String::new())
         };
+        let pending = pending.map(|(page, _)| page);
         let mut sign_in = false;
         let mut choose = None;
         let mut stop = false;
@@ -629,7 +636,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if signed_out {
                     sign_in = primary_compact(ui, "Sign in", true).clicked();
-                } else if let Some((page, _)) = pending.filter(|(page, _)| *page != self.main) {
+                } else if let Some(page) = pending.filter(|page| *page != self.main) {
                     if primary_compact(ui, "Choose", true).clicked() {
                         choose = Some(page);
                     }
@@ -637,6 +644,7 @@ impl App {
                 if busy && button_compact(ui, "Stop", true).clicked() {
                     stop = true;
                 }
+                self.model_chip(ui, "Header model");
             });
         });
         if sign_in {
@@ -949,11 +957,10 @@ impl App {
                 {
                     run = Some(Cmd::Panel(Drawer::Context));
                 }
-                // The model slot only while models are shown: a chip icon and its real name.
-                if self.show_models {
-                    let name = self.chat.model_label();
-                    bar_item(ui, Icon::Memory, &name, t.text_secondary, t, false)
-                        .on_hover_text("Model");
+                if self.header_needed() {
+                    let label = self.chat_label();
+                    let r = bar_item(ui, Icon::Memory, &label, t.text_secondary, t, false);
+                    self.model_popup(r, "Status model", &label);
                 }
                 // What the last message was treated as: an icon and the word.
                 if let Some(k) = self.chat.last_route {

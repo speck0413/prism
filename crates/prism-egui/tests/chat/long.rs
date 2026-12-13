@@ -197,7 +197,7 @@ fn streaming_follows_the_end_until_scrolled_then_jump_pins_again() {
     for _ in 0..5 {
         h.step();
     }
-    assert!(h.get_by_label(tail).rect().bottom() <= 620.);
+    assert!(h.get_by_label(tail).rect().bottom() <= h.get_by_label("Message").rect().top());
     assert!(!has(&h, "Jump to latest"));
     wheel(&mut h, 1400.);
     assert!(has(&h, "Jump to latest"));
@@ -226,7 +226,7 @@ fn streaming_follows_the_end_until_scrolled_then_jump_pins_again() {
     for _ in 0..4 {
         h.step();
     }
-    assert!(h.get_by_label("All done").rect().bottom() <= 620.);
+    assert!(h.get_by_label("All done").rect().bottom() <= h.get_by_label("Message").rect().top());
 }
 
 #[test]

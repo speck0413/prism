@@ -1,7 +1,4 @@
-//! "Models & effort" in Settings (always shown) and the per-chat chip beside the answer box (shown
-//! unless Options -> "Show models" is turned off). Both write what they change through `settings_set`, so
-//! a folder on another computer works the same.
-
+//! Settings and the chat model picker share the same catalogue and effort choices.
 use crate::app::App;
 use crate::widgets::*;
 use egui::{ComboBox, Ui};
@@ -287,52 +284,88 @@ impl App {
         }
     }
 
-    /// The chip under the answer box: this chat's model and effort. Unless "Show models" is
-    /// off, and only for a project on this computer.
-    pub(crate) fn model_chip(&mut self, ui: &mut Ui) {
-        if !self.show_models || self.is_remote() {
-            return;
-        }
-        if self.setup.dirty || self.setup.data.is_none() {
-            self.refresh_setup();
-        }
-        let Some(d) = self.setup.data.clone() else {
-            return;
-        };
-        let model = self.chat.model_override.clone().unwrap_or_else(|| {
-            if d.model.is_empty() {
-                "auto".into()
-            } else {
-                d.model.clone()
-            }
-        });
+    // The selection applies to the next send. Init events describe past answers,
+    // including the particular model Auto chose, and must not replace this selection.
+    fn chat_choice(&self) -> (&str, &str) {
+        let data = self.setup.data.as_ref();
+        let model = self
+            .chat
+            .model_override
+            .as_deref()
+            .or_else(|| data.map(|d| d.model.as_str()))
+            .filter(|m| !m.is_empty())
+            .unwrap_or("auto");
         let effort = self
             .chat
             .effort_override
-            .clone()
-            .unwrap_or_else(|| text(&d.config, &["chat", "effort"]).to_string());
-        let mut list = vec![auto_choice(&d)];
-        list.extend(models_to_pick(&d, &model));
-        let chip = format!("{} · {}", words_of(&list, &model), effort_words(&effort));
-        if quiet_button(ui, &format!("Model and effort: {chip}")).clicked() {
-            self.chat.chip_open = !self.chat.chip_open;
+            .as_deref()
+            .or_else(|| data.map(|d| text(&d.config, &["chat", "effort"])))
+            .unwrap_or_default();
+        (model, effort)
+    }
+
+    pub(crate) fn chat_label(&self) -> String {
+        let (model, effort) = self.chat_choice();
+        format!("{} · {}", self.model_display(model), effort_words(effort))
+    }
+
+    pub(crate) fn model_chip(&mut self, ui: &mut Ui, place: &'static str) {
+        let label = self.chat_label();
+        let r = quiet_button(ui, &label);
+        self.model_popup(r, place, &label);
+    }
+
+    pub(crate) fn model_popup(&mut self, r: egui::Response, place: &'static str, label: &str) {
+        accessible_name(&r.ctx, &r, &format!("{place}: {label}"));
+        if r.clicked() {
+            if self.is_remote() || self.setup.data.is_none() {
+                self.run_cmd(crate::commands::Cmd::Go(
+                    super::setup::Section::ModelsEffort,
+                ));
+                return;
+            }
+            self.chat.picker = (self.chat.picker != Some(place)).then_some(place);
         }
-        if !self.chat.chip_open {
+        if self.chat.picker != Some(place) {
             return;
         }
-        let mut next_model = None;
+        let mut open = true;
+        // The drop-downs are separate popup layers. Choosing a value there
+        // shouldn't dismiss the parent before effort can be chosen.
+        let close = if egui::Popup::is_any_open(&r.ctx) {
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        };
+        egui::Popup::from_response(&r)
+            .width(340.)
+            .open_bool(&mut open)
+            .close_behavior(close)
+            .show(|ui| self.model_options(ui));
+        if !open {
+            self.chat.picker = None;
+        }
+    }
+
+    fn model_options(&mut self, ui: &mut Ui) {
+        let Some(d) = self.setup.data.as_ref() else {
+            return;
+        };
+        let (model, effort) = self.chat_choice();
+        let (model, effort) = (model.to_owned(), effort.to_owned());
+        let mut list = vec![auto_choice(d)];
+        list.extend(models_to_pick(d, &model));
+        let next_model = pick(ui, "This chat's model", &model, &list);
         let mut next_effort = None;
         let mut make_default = false;
         let mut back = false;
-        ui.horizontal_wrapped(|ui| {
-            next_model = pick(ui, "This chat's model", &model, &list);
-            let levels = effort_levels(&d.config, &model);
-            if !levels.is_empty() {
-                let mut l: Vec<Choice> = vec![(String::new(), "Default".to_string())];
-                l.extend(levels.iter().map(|x| (x.to_string(), effort_words(x))));
-                next_effort = pick(ui, "This chat's effort", &effort, &l);
-            }
-        });
+
+        let levels = effort_levels(&d.config, &model);
+        if !levels.is_empty() {
+            let mut l: Vec<Choice> = vec![(String::new(), "Default".to_string())];
+            l.extend(levels.iter().map(|x| (x.to_string(), effort_words(x))));
+            next_effort = pick(ui, "This chat's effort", &effort, &l);
+        }
         ui.horizontal(|ui| {
             make_default = quiet_button(ui, "Make this the default").clicked();
             back = quiet_button(ui, "Back to the defaults").clicked();
@@ -341,6 +374,7 @@ impl App {
             ui,
             "Applies from your next message. Your defaults in Settings stay as they are unless you choose \"Make this the default\".",
         );
+        let has_effort = !levels.is_empty();
         let changed = next_model.is_some() || next_effort.is_some() || back;
         if let Some(m) = next_model {
             // A model with its own thinking settings has no effort of its own to carry over.
@@ -361,7 +395,7 @@ impl App {
         }
         if make_default {
             self.put("model", Value::String(model.clone()));
-            if !effort_levels(&d.config, &model).is_empty() {
+            if has_effort {
                 self.put("chat.effort", Value::String(effort.clone()));
             }
         }

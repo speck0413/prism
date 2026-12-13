@@ -415,7 +415,9 @@ impl App {
         if let Some(n) = self.viewing() {
             parts.push(format!("{n} viewing"));
         }
-        parts.extend(self.chat.model_text(self.show_models));
+        if self.ws.is_some() {
+            parts.push(format!("Model: {}", self.chat_label()));
+        }
         // Sign-in is per computer: a remote workspace shows the host's.
         if let (Some(host), Some(ok)) = (
             self.api().and_then(|a| a.host()),
