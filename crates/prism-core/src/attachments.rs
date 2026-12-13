@@ -174,7 +174,7 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
             let Some(path) = line.strip_prefix(pre).and_then(|l| l.strip_suffix(post)) else {
                 return line.into();
             };
-            if !stored(path) {
+            if !stored(path) && !path.starts_with(".prism/uploads/") {
                 return line.into();
             }
             let Some(file) = crate::viewer::confined(&ws.root, path) else {
@@ -184,7 +184,19 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
             let copy = format!("{path}.md");
             let msg = |key, vars: &[(&str, &str)]| message(Some(ws), key, vars);
             let read = |p: &str| msg("attached_read", &[("file", p)]);
-            let how = match ext(path).as_str() {
+            let kind = ext(path);
+            let pages = if kind == "pdf" && stored(path) {
+                let count = file.with_file_name(".pages");
+                fs::symlink_metadata(&count)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() <= 8)
+                    .and_then(|_| fs::read_to_string(count).ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+            let how = match kind.as_str() {
                 "png" | "jpg" | "jpeg" | "webp" | "gif" => msg(
                     if claude {
                         "attached_image"
@@ -193,25 +205,25 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
                     },
                     &[],
                 ),
-                "pdf" if claude => {
-                    let n = file
-                        .parent()
-                        .and_then(|d| fs::read_to_string(d.join(".pages")).ok())
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or_default();
-                    match n {
-                        0 => msg("attached_unknown_pages", &[]),
-                        1 => msg("attached_single", &[]),
-                        _ => msg("attached_pdf", &[("pages", &n.to_string())]),
-                    }
-                }
-                "pdf" | "docx" | "pptx" | "xlsx" | "csv" if !claude || ext(path) != "csv" => {
-                    if crate::viewer::confined(&ws.root, &copy).is_some() {
-                        read(&copy)
-                    } else {
+                "pdf" if claude => match pages {
+                    0 => msg("attached_unknown_pages", &[]),
+                    1 => msg("attached_single", &[]),
+                    _ => msg("attached_pdf", &[("pages", &pages.to_string())]),
+                },
+                "csv" if claude => read(path),
+                "pdf" | "docx" | "pptx" | "xlsx" | "csv" => {
+                    if !stored(path) || crate::viewer::confined(&ws.root, &copy).is_none() {
                         msg("attached_missing", &[])
+                    } else if pages > 1 {
+                        msg(
+                            "attached_pdf_text",
+                            &[("pages", &pages.to_string()), ("how", &read(&copy))],
+                        )
+                    } else {
+                        read(&copy)
                     }
                 }
+                "doc" | "xls" | "ppt" | "zip" | "heic" => msg("attached_missing", &[]),
                 _ => read(path),
             };
             msg(

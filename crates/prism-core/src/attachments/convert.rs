@@ -304,8 +304,8 @@ fn sheets(parts: &Parts, md: &mut String, full: &mut String) -> Result<()> {
         let path = attr(sheet, "id")
             .and_then(|id| rel.get(id))
             .map(|t| {
-                if t.starts_with('/') {
-                    t[1..].into()
+                if let Some(absolute) = t.strip_prefix('/') {
+                    absolute.into()
                 } else {
                     format!("xl/{t}")
                 }

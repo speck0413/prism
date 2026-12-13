@@ -119,6 +119,7 @@ fn pdf_ranges_and_page_markers() {
         "{a}"
     );
     assert!(for_backend(&ws, &m, false).contains(".pdf.md"));
+    assert!(for_backend(&ws, &m, false).contains("300 pages"));
     let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
     assert!(md.contains("Page 300") && md.contains("no extractable text"));
 }
@@ -215,4 +216,15 @@ fn removing_a_chip_can_discard_only_a_staged_upload() {
     assert!(discard(&ws, &p).is_err());
     assert!(discard(&ws, ".prism/uploads/../prism.toml").is_err());
     assert!(ws.root.join(p).exists());
+}
+
+#[test]
+fn older_uploads_without_sidecars_do_not_claim_to_be_readable() {
+    let (_t, ws) = workspace();
+    let path = ".prism/uploads/2026-01-01/info.docx";
+    let file = ws.root.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "original").unwrap();
+    let m = modes::with_attachments(Some(&ws), &[path.into()], "summarise");
+    assert!(for_backend(&ws, &m, false).contains("cannot read"));
 }
