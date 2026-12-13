@@ -20,7 +20,8 @@ enum SortBy {
 
 #[derive(Default)]
 pub struct RunsState {
-    records: Vec<DispatchRecord>,
+    history: stats::History,
+    failure_count: String,
     by_model: Vec<Row>,
     total: Row,
     pub(crate) dirty: bool,
@@ -31,8 +32,8 @@ pub struct RunsState {
     pub(crate) pending: Option<prism_core::runstate::Recommendation>,
     /// What that run was asked to do, in the person's words.
     pending_request: String,
-    /// The row whose details are open (its time and session).
-    open_row: Option<(String, String)>,
+    /// Position in the append-only log, independent of how the rows are sorted.
+    open_row: Option<usize>,
     /// The option picked that needs a line of text, and that line.
     pub(crate) picked: Option<String>,
     pub(crate) answer_text: String,
@@ -140,15 +141,20 @@ fn run_error(e: &anyhow::Error) -> String {
 }
 
 impl RunsState {
-    fn sorted(&self) -> Vec<&DispatchRecord> {
-        let mut v: Vec<&DispatchRecord> = self.records.iter().collect();
+    fn sorted(&self) -> Vec<usize> {
+        let records = &self.history.records;
+        let resolved = self.history.resolved();
+        let mut v: Vec<_> = (0..records.len())
+            .filter(|i| !resolved.contains(i))
+            .collect();
         match self.sort {
-            SortBy::When => v.sort_by(|a, b| a.ts.cmp(&b.ts)),
-            SortBy::Model => v.sort_by(|a, b| a.model.cmp(&b.model)),
-            SortBy::Duration => v.sort_by_key(|r| r.duration_ms),
-            SortBy::Cost => v.sort_by(|a, b| {
-                a.cost_usd
-                    .partial_cmp(&b.cost_usd)
+            SortBy::When => v.sort_by_key(|&i| &records[i].ts),
+            SortBy::Model => v.sort_by_key(|&i| &records[i].model),
+            SortBy::Duration => v.sort_by_key(|&i| records[i].duration_ms),
+            SortBy::Cost => v.sort_by(|&a, &b| {
+                records[a]
+                    .cost_usd
+                    .partial_cmp(&records[b].cost_usd)
                     .unwrap_or(std::cmp::Ordering::Equal)
             }),
         }
@@ -232,8 +238,8 @@ impl App {
     fn refresh_runs_quietly(&mut self, complain: bool) {
         let Some(api) = self.api() else { return };
         match api.runs(None) {
-            Ok(records) => {
-                let (rows, total) = stats::aggregate(&records, GroupBy::Model);
+            Ok(history) => {
+                let (rows, total) = stats::aggregate(&history.records, GroupBy::Model);
                 self.runs.chat_topics = self
                     .ws()
                     .map(prism_core::topics::Index::all)
@@ -252,7 +258,18 @@ impl App {
                     })
                     .filter(|(s, l)| !s.is_empty() && !l.is_empty())
                     .collect();
-                self.runs.records = records;
+                let failed = history.failed();
+                self.runs.failure_count = if failed == 0 {
+                    String::new()
+                } else {
+                    let words = prism_core::templates::message(
+                        self.ws(),
+                        "run_failure_count",
+                        &[("n", &failed.to_string())],
+                    );
+                    format!(" · {words}")
+                };
+                self.runs.history = history;
                 self.runs.by_model = rows;
                 self.runs.total = total;
             }
@@ -759,7 +776,7 @@ impl App {
         // Needs you first, then the run box.
         self.needs_you_card(ui, &t);
         self.run_box(ui, &t);
-        if self.runs.records.is_empty() {
+        if self.runs.history.records.is_empty() {
             // No "nothing has run" under a run that waits (N-03).
             if self.runs.pending.is_some() {
                 return;
@@ -774,26 +791,32 @@ impl App {
             );
             return;
         }
-        let n = self.runs.records.len();
+        let n = self.runs.history.records.len();
         ui.label(
             RichText::new(format!(
-                "Total {} · {n} call{}",
+                "Total {} · {n} call{}{}",
                 fmt::usd(self.runs.total.cost_usd),
-                if n == 1 { "" } else { "s" }
+                if n == 1 { "" } else { "s" },
+                self.runs.failure_count
             ))
             .size(12.0)
             .family(crate::fonts::semibold()),
         );
         ui.add_space(4.0);
         let today = prism_core::text::local_iso(prism_core::detached::now())[..10].to_string();
-        let rows: Vec<DispatchRecord> = self.runs.sorted().into_iter().cloned().collect();
+        let rows = self.runs.sorted();
+        let result_width = if self.runs.history.earlier.is_empty() {
+            80.0
+        } else {
+            204.0
+        };
         let show_models = self.show_models;
         // Columns: (name, width or 0 = the rest, sort key, right aligned)
         let mut cols: Vec<(&str, f32, Option<SortBy>, bool)> = vec![
             ("When", 92.0, Some(SortBy::When), false),
             ("Task", 0.0, None, false),
             ("Step", 130.0, None, false),
-            ("Result", 80.0, None, false),
+            ("Result", result_width, None, false),
         ];
         if show_models {
             cols.push(("Model", 150.0, Some(SortBy::Model), false));
@@ -802,13 +825,13 @@ impl App {
         cols.push(("Cost", 80.0, Some(SortBy::Cost), true));
         let full = ui.available_width();
         let fixed: f32 = cols.iter().map(|c| c.1).sum();
-        let rest = (full - fixed).max(140.0);
+        let rest = (full - fixed).max(64.0);
         let widths: Vec<f32> = cols
             .iter()
             .map(|c| if c.1 == 0.0 { rest } else { c.1 })
             .collect();
         let mut sort = None;
-        let mut toggle: Option<(String, String)> = None;
+        let mut toggle = None;
         let mut open_record: Option<DispatchRecord> = None;
         // Header.
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(full, 30.0), Sense::hover());
@@ -863,11 +886,12 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for r in &rows {
+                for key in rows {
+                    let r = &self.runs.history.records[key];
+                    let earlier = self.runs.history.earlier.get(&key);
                     // R-03: a click opens the row's details under it.
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(full, 32.0), Sense::click());
-                    let key = (r.ts.clone(), r.session_id.clone());
                     let is_open = self.runs.open_row.as_ref() == Some(&key);
                     if resp.hovered() || is_open {
                         ui.painter().rect_filled(rect, 0, t.action_hover);
@@ -898,16 +922,19 @@ impl App {
                         0,
                         edge,
                     );
-                    let result = if failed { "Failed" } else { "Done" }.to_string();
+                    let mut result = if failed { "Failed" } else { "Done" }.to_string();
+                    if let Some(tries) = earlier {
+                        result.push_str(&format!(" · {}", tries.label));
+                    }
                     let mut cells: Vec<String> =
                         vec![when(&r.ts, &today), task, step_of(r), result];
                     if show_models {
-                        cells.push(self.run_model_display(&r.backend,&r.model));
+                        cells.push(self.run_model_display(&r.backend, &r.model));
                     }
                     cells.push(fmt::duration_ms(r.duration_ms));
                     cells.push(fmt::usd(r.cost_usd));
                     let mut x = rect.min.x;
-                    for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
+                    for ((text, (name, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
                         let cell =
                             Rect::from_min_size(Pos2::new(x, rect.min.y), egui::vec2(*w, 32.0))
                                 .shrink2(egui::vec2(10.0, 0.0));
@@ -918,6 +945,15 @@ impl App {
                         };
                         let mut child =
                             ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(layout));
+                        if *name == "Result" {
+                            use crate::icons::{icon_colored, Icon};
+                            let icon = if failed {
+                                Icon::Error
+                            } else {
+                                Icon::CheckCircle
+                            };
+                            icon_colored(&mut child, icon, 14.0, edge);
+                        }
                         // Not selectable: a selectable label takes the click, and a click on
                         // the row's text must open the row like a click on its empty parts.
                         child.add(
@@ -939,6 +975,24 @@ impl App {
                     if is_open {
                         if let Some(p) = row_details(self, ui, r, show_models, &t) {
                             open_record = Some(p);
+                        }
+                        for i in earlier.into_iter().flat_map(|e| &e.calls) {
+                            let Some(old) = self.runs.history.records.get(*i) else {
+                                continue;
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {}",
+                                    when(&old.ts, &today),
+                                    fmt::duration_ms(old.duration_ms),
+                                    fmt::usd(old.cost_usd)
+                                ))
+                                .size(12.0)
+                                .color(t.text_secondary),
+                            );
+                            if let Some(p) = row_details(self, ui, old, show_models, &t) {
+                                open_record = Some(p);
+                            }
                         }
                     }
                 }
@@ -1002,14 +1056,11 @@ fn row_details(
                 .iter()
                 .map(|(name, n)| format!("{} ({n})", crate::views::chat::tool_label(name)))
                 .collect();
-            line(
-                ui,
-                if did.is_empty() {
-                    "It answered without using a tool.".into()
-                } else {
-                    format!("What it did: {}", did.join(", "))
-                },
-            );
+            if !did.is_empty() {
+                line(ui, format!("What it did: {}", did.join(", ")));
+            } else if !r.is_error && r.guard_tripped.is_none() {
+                line(ui, "It answered without using a tool.".into());
+            }
             if r.num_turns > 1 {
                 line(ui, format!("{} steps", r.num_turns));
             }
@@ -1027,7 +1078,7 @@ fn row_details(
                     ui,
                     format!(
                         "{} · {} in, {} out, {} read from cache",
-                        app.run_model_display(&r.backend,&r.model),
+                        app.run_model_display(&r.backend, &r.model),
                         fmt::thousands(r.input_tokens),
                         fmt::thousands(r.output_tokens),
                         fmt::thousands(r.cache_read_tokens),

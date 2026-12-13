@@ -2740,7 +2740,7 @@ const DID = {
   WebSearch: 'Looked something up', WebFetch: 'Looked something up', Task: 'Asked a subagent', Agent: 'Asked a subagent',
 };
 const runs = {
-  path: null, records: [], state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
+  path: null, records: [], earlier: {}, state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
   result: null, spentBefore: 0, request: '', check: '', picked: null, text: '', error: null, timer: null, reload: null,
 };
 const watched = new Set();
@@ -2750,7 +2750,7 @@ function spentSoFar() { return runs.records.reduce((a, r) => a + (r.cost_usd || 
 function resetRuns(path) {
   clearTimeout(runs.timer); clearTimeout(runs.reload);
   Object.assign(runs, {
-    path, records: [], state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
+    path, records: [], earlier: {}, state: null, shown: 25, loaded: false, busy: false, logId: null, logText: '', progress: '',
     result: null, request: '', check: '', picked: null, text: '', error: null,
   });
 }
@@ -2773,6 +2773,7 @@ async function loadRuns() {
     const [r, st] = await Promise.all([rpc.call('runs', { path }), rpc.call('run.state', { path }), choicesFor(path)]);
     if (path !== runs.path) return;
     runs.records = r.records || [];
+    runs.earlier = r.earlier || {};
     runs.state = st;
     runs.loaded = true;
     runs.error = null;
@@ -2945,16 +2946,13 @@ function runBox() {
     result);
 }
 
-function callRow(r) {
-  const kind = runsKind(r);
-  const st = RUN_STATE[kind];
-  const task = r.label || (r.agent === 'run' ? 'Run' : r.agent ? r.agent : 'Chat answer');
+function callDetails(r) {
   const did = Object.entries(r.tool_counts || {}).map(([n, c]) => `${DID[n] || n} (${c})`);
   const denied = (r.permission_denials || []).length;
   const lines = [
     r.label ? h('p', {}, `Task: ${r.label}`) : null,
     r.guard_tripped ? h('p', {}, `A guard stopped it: ${r.guard_tripped}`) : r.is_error ? h('p', {}, 'It ended with an error.') : null,
-    h('p', {}, did.length ? `What it did: ${did.join(', ')}` : 'It answered without using a tool.'),
+    did.length ? h('p', {}, `What it did: ${did.join(', ')}`) : runsKind(r) === 'done' ? h('p', {}, 'It answered without using a tool.') : null,
     r.num_turns > 1 ? h('p', {}, `${r.num_turns} steps`) : null,
     denied ? h('p', {}, denied === 1 ? '1 thing it was not allowed to do' : `${denied} things it was not allowed to do`) : null,
     h('p', { class: 'ui-secondary' }, `${modelName(runs.path, r.model, r.backend)} · ${r.input_tokens} in, ${r.output_tokens} out, ${r.cache_read_tokens} read from cache`),
@@ -2974,13 +2972,29 @@ function callRow(r) {
       pre.textContent = e.type === 'not_found' ? 'The record of this call is gone.' : "The record couldn't be read.";
     }
   });
+  if (r.transcript) lines.push(raw);
+  return lines;
+}
+
+function callRow(i) {
+  const r = runs.records[i];
+  const earlier = runs.earlier[i];
+  const kind = runsKind(r);
+  const st = RUN_STATE[kind];
+  const task = r.label || (r.agent === 'run' ? 'Run' : r.agent ? r.agent : 'Chat answer');
+  const lines = callDetails(r);
+  if (earlier) for (const index of earlier.calls) {
+    const old = runs.records[index];
+    lines.push(h('p', { class: 'ui-secondary ui-num' }, `${whenText(old.ts)} · ${took(old.duration_ms)} · ${usd(old.cost_usd)}`), ...callDetails(old));
+  }
   const d = h('details', { class: 'app-run', 'data-status': st.status },
     h('summary', {},
       h('span', { class: 'ui-status' }, icon(st.icon), st.word),
       h('span', { class: 'app-run-main' }, h('span', { class: 'app-run-task' }, task),
-        h('span', { class: 'app-run-when ui-num' }, `${whenText(r.ts)} · ${took(r.duration_ms)}`)),
+        h('span', { class: 'app-run-when ui-num' }, `${whenText(r.ts)} · ${took(r.duration_ms)}`),
+        earlier ? h('span', { class: 'app-run-when' }, earlier.label) : null),
       h('span', { class: 'app-run-cost ui-num' }, usd(r.cost_usd))),
-    h('div', { class: 'app-run-body' }, lines, r.transcript ? raw : null));
+    h('div', { class: 'app-run-body' }, lines));
   d.open = kind === 'failed';
   return d;
 }
@@ -2989,8 +3003,12 @@ function renderRuns() {
   const view = $('#view-runs');
   if (!app.project) return noProject('runs', 'its runs');
   const hadFocus = $('#run-request') === document.activeElement;
-  const rows = runs.records.slice().sort((a, b) => (runsKind(a) === 'failed' ? 0 : 1) - (runsKind(b) === 'failed' ? 0 : 1) || b.ts.localeCompare(a.ts));
-  const failed = rows.filter((r) => runsKind(r) === 'failed').length;
+  const calls = runs.records.length;
+  const resolved = new Set(Object.values(runs.earlier).flatMap((e) => e.calls));
+  const failedCall = (i) => runsKind(runs.records[i]) === 'failed';
+  const rows = runs.records.map((_, i) => i).filter((i) => !resolved.has(i))
+    .sort((a, b) => failedCall(b) - failedCall(a) || runs.records[b].ts.localeCompare(runs.records[a].ts) || b - a);
+  const failed = rows.filter(failedCall).length;
   let list;
   if (!runs.loaded) list = h('div', {}, h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else if (runs.error) list = errorBox(runs.error);
@@ -3000,7 +3018,7 @@ function renderRuns() {
   } else {
     const more = rows.length - runs.shown;
     list = h('div', { class: 'app-runs' },
-      h('div', { class: 'app-total ui-num' }, `Total ${usd(spentSoFar())} · ${rows.length} call${rows.length === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''}`),
+      h('div', { class: 'app-total ui-num' }, `Total ${usd(spentSoFar())} · ${calls} call${calls === 1 ? '' : 's'}${failed ? ` · ${failed} failed` : ''}`),
       rows.slice(0, runs.shown).map(callRow),
       more > 0 ? h('button', { class: 'ui-btn', type: 'button', onclick: () => { runs.shown += 25; renderRuns(); } }, `Show older (${more} more)`) : null);
   }

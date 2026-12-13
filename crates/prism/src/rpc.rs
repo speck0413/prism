@@ -1548,8 +1548,8 @@ fn context_breakdown(c: &Call) -> Res {
 
 fn run_records(c: &Call) -> Res {
     let ws = c.ws()?;
-    let records = prism_core::stats::load(&ws, c.opt_str("since")?).map_err(internal)?;
-    Ok(json!({ "records": records }))
+    let history = prism_core::stats::history(&ws, c.opt_str("since")?).map_err(internal)?;
+    serde_json::to_value(history).map_err(internal)
 }
 
 /// Whether a run is going, what it was asked, and the choices of a run that stopped for the person.

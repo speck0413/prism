@@ -37,10 +37,61 @@ function check(cond, what) {
   console.log('ok', what);
 }
 
+// The same project on the phone and in a fresh browser. Both the older failures and
+// the answers are real calls, including the change of session on Resend and Edit.
+async function earlierTries(browser, url) {
+  const page = await browser.newPage({ ...devices['iPhone 13'] });
+  await page.goto(url);
+  await page.getByRole('button', { name: /^Open project garden/ }).click();
+  const box = page.getByRole('textbox', { name: 'Message' });
+  const log = page.getByRole('log', { name: 'Conversation' });
+  const send = async (s) => { await box.fill(s); await box.press('Enter'); };
+  const ready = () => page.getByText('Ready', { exact: true }).waitFor();
+  const fail = async (s) => {
+    fs.writeFileSync(path.join(process.env.PRISM_TEST_DIR, 'fail-next'), '');
+    await send(s);
+    await log.getByText(/That didn't work/).waitFor();
+    await ready();
+  };
+  const act = async (name) => {
+    await log.locator('.app-msg.user:not(.command)').last().click({ button: 'right' });
+    await page.getByRole('menuitem', { name }).click();
+  };
+  await fail('garden');
+  await act(/^Resend/);
+  await log.getByText('echo garden').waitFor();
+  await ready();
+  await fail('seeds');
+  await act(/^Edit/);
+  await send('flowers');
+  await log.locator('.app-msg.assistant').filter({ hasText: 'flowers' }).waitFor();
+  await ready();
+  await fail('still waiting');
+  await box.blur();
+  await page.locator('.ui-bottombar').getByRole('button', { name: 'Runs' }).click();
+  const list = page.locator('.app-runs');
+  await list.getByText(/5 calls/).waitFor();
+  check((await list.locator('.app-total').innerText()).includes('5 calls · 1 failed'), 'all calls count but only one still failed');
+  check(await list.locator('.app-run[data-status=error][open]').count() === 1, 'only the unanswered message is red and open');
+  const answers = list.locator('.app-run[data-status=ok]').filter({ hasText: '1 earlier try failed' });
+  check(await answers.count() === 2 && !(await answers.first().evaluate((d) => d.open)), 'the resend and edit start folded under their answers');
+  await answers.first().locator(':scope > summary').click();
+  await answers.first().getByText('It ended with an error.').waitFor();
+  await answers.first().getByText(/0 in, 0 out/).waitFor();
+  check(await answers.first().getByText('It answered without using a tool.').count() === 1, 'only the successful call answered');
+  await shot(page, 'runs-earlier-tries');
+  await page.close();
+  const home = await browser.newPage();
+  await home.goto(url);
+  await home.getByRole('button', { name: /^Open project garden, Failed/ }).waitFor();
+  await home.close();
+}
+
 (async () => {
   const browser = await chromium.launch();
   const port = await start();
   try {
+    await earlierTries(browser, `http://127.0.0.1:${port}/`);
     const ctx = await browser.newContext({ ...devices['iPhone 13'], colorScheme: 'light' });
     const page = await ctx.newPage();
     page.on('pageerror', (e) => { console.error('page error', e); process.exitCode = 1; });

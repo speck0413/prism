@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-thread_local! { static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! { pub(crate) static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 mod cids;
 pub use cids::PendingSend;

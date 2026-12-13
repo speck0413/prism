@@ -12,11 +12,11 @@ use crate::client::{
     self, CallError, Client, HelloOptions, Msg, OpenError, SshTransport, Transport,
 };
 use crate::dashboard::Summary;
-use crate::engine::DispatchRecord;
 use crate::events::WsEvent;
 use crate::rpc::{ErrorKind, Hello};
 use crate::session::{self, Cmd};
 use crate::settings::{ContextItem, ReloadReport, Settings};
+use crate::stats::History;
 use crate::stream::Event;
 use anyhow::{anyhow, Result};
 use serde::de::DeserializeOwned;
@@ -421,9 +421,9 @@ impl api::Workspace for RemoteWorkspace {
             .rpc_as("git.diff", json!({"chat":chat, "checkpoint":id}), "")
     }
 
-    fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>> {
+    fn runs(&self, since: Option<&str>) -> Result<History> {
         self.shared
-            .rpc_as("runs", json!({ "since": since }), "records")
+            .rpc_as("runs", json!({ "since": since }), "")
     }
 
     fn context(&self, session: Option<&str>, probe: bool) -> Result<Breakdown> {

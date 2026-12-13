@@ -5,6 +5,9 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
+mod history;
+pub use history::{history, History};
+
 /// What to group rows by.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GroupBy {
@@ -242,6 +245,110 @@ mod tests {
         assert_eq!(load(&ws, None).unwrap().len(), 3);
         assert_eq!(load(&ws, Some("2026-12-05")).unwrap().len(), 2);
         assert_eq!(load(&ws, Some("2027-01-01")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn earlier_tries_follow_the_chat_topic_and_turn_across_sessions() {
+        use crate::detached::{self, EventLog, State, Status};
+        use crate::stream::{Done, Event, Usage};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(d.path());
+        let holder = |chat: &str, start| {
+            let (id, paths) = detached::create(&ws).unwrap();
+            let mut state = State::new(&id, "m");
+            state.started = start;
+            state.chat = chat.into();
+            state.status = Status::Stopped;
+            paths.write_state(&state).unwrap();
+            EventLog::open(&paths)
+        };
+        let turn = |log: &mut EventLog, topic: &str, n, sid: &str, failed, rewind| {
+            if rewind {
+                log.append(&Event::Rewound {
+                    topic: topic.into(),
+                    n,
+                })
+                .unwrap();
+            }
+            log.append(&Event::Turn {
+                cid: None,
+                topic: topic.into(),
+                n,
+            })
+            .unwrap();
+            // Calls can share a timestamp and a session id. Only the holder knows their places.
+            let mut r = rec("2026-12-01T00:00:00Z", "m", None, 0.25, &[]);
+            r.session_id = sid.into();
+            r.is_error = failed;
+            r.state = None;
+            detached::append_line(&ws.dispatches_path(), &serde_json::to_string(&r).unwrap())
+                .unwrap();
+            log.append(&Event::Done(Done {
+                session_id: sid.into(),
+                is_error: failed,
+                cost_usd: r.cost_usd,
+                duration_ms: r.duration_ms,
+                num_turns: r.num_turns,
+                usage: Usage {
+                    input_tokens: r.input_tokens,
+                    output_tokens: r.output_tokens,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }))
+            .unwrap();
+        };
+        let mut first = holder("first", 1);
+        turn(&mut first, "t1", 0, "a", true, false);
+        first
+            .append(&Event::Text {
+                text: "x".repeat(256 * 1024),
+            })
+            .unwrap();
+        turn(&mut first, "t1", 1, "a", true, false);
+        turn(&mut first, "t1", 2, "a", false, false);
+        turn(&mut first, "t2", 0, "b", false, true);
+        turn(&mut holder("branch", 2), "t1", 0, "c", false, true);
+        // A reopened chat retries the first message, deleting the later ones.
+        let mut last = holder("first", 3);
+        turn(&mut last, "t1", 0, "d", true, true);
+        turn(&mut last, "t1", 0, "e", false, true);
+        turn(&mut last, "t1", 1, "e", false, false);
+
+        let api = crate::api::LocalWorkspace::shared(ws.clone());
+        let runs = api.runs(None).unwrap();
+        assert_eq!(runs.earlier[&6].calls, [0, 5]);
+        assert_eq!(runs.earlier.len(), 1);
+        assert_eq!(runs.failed(), 1);
+        let wire = serde_json::to_value(&runs).unwrap();
+        let remote: History = serde_json::from_value(wire).unwrap();
+        assert_eq!(remote.earlier[&6].calls, [0, 5]);
+        assert_eq!(remote.failed(), 1);
+        let raw = load(&ws, None).unwrap();
+        assert_eq!(raw.iter().filter(|r| r.is_error).count(), 3);
+        let total = aggregate(&raw, GroupBy::Model).1;
+        assert_eq!((total.calls, total.cost_usd), (8, 2.0));
+
+        // The same backend sent two identical results either side of midnight.
+        // Filtering first would assign the earlier failure to the wrong question.
+        let mut dates = std::fs::read_to_string(ws.dispatches_path()).unwrap();
+        dates = dates.replacen("2026-12-01", "2026-11-30", 1);
+        std::fs::write(ws.dispatches_path(), dates).unwrap();
+        let recent = api.runs(Some("2026-12-01")).unwrap();
+        assert_eq!(recent.records.len(), 7);
+        assert_eq!(recent.earlier[&5].calls, [4]);
+        assert_eq!(recent.failed(), 1);
+
+        // A dashboard refresh after a new message reads only the new events.
+        turn(&mut last, "t1", 2, "e", true, false);
+        detached::BYTES.set(0);
+        assert_eq!(api.runs(None).unwrap().failed(), 2);
+        assert!(
+            detached::BYTES.get() < 8192,
+            "read {} bytes",
+            detached::BYTES.get()
+        );
     }
 
     #[test]

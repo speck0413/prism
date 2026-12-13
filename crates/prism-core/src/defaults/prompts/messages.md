@@ -26,6 +26,10 @@ run_stopped: Stopped (signal {{signal}}): the session was ended and the run's st
 evidence_beginning: the beginning
 attempt_started: {{state}} attempt {{attempt}}
 stalled_blocked: The agent gave up: {{note}}.
+run_earlier_try: 1 earlier try failed
+run_earlier_tries: {{n}} earlier tries failed
+run_resolved: Resolved
+run_failure_count: {{n}} failed
 dash_run_now: Working on: {{request}}
 tool_Read: Read file contents
 tool_Bash: Execute bash commands (ls, grep, find, etc.)

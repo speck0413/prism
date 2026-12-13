@@ -18,6 +18,8 @@ use ratatui::Frame;
 #[derive(Default)]
 pub struct RunsState {
     records: Vec<DispatchRecord>,
+    resolved: std::collections::HashSet<usize>,
+    resolved_label: String,
     error: Option<String>,
     /// Rows scrolled down from the newest.
     scroll: usize,
@@ -47,7 +49,11 @@ impl RunsState {
     pub fn refresh(&mut self, api: &dyn api::Workspace) {
         match api.runs(None) {
             Ok(r) => {
-                self.records = r;
+                self.resolved = r.resolved();
+                if !self.resolved.is_empty() {
+                    self.resolved_label = prism_core::templates::message(None, "run_resolved", &[]);
+                }
+                self.records = r.records;
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -462,14 +468,22 @@ impl App {
         let body: Vec<Row> = r
             .records
             .iter()
+            .enumerate()
             .rev()
             .skip(r.scroll)
-            .map(|x| {
-                let failed = x.is_error || x.guard_tripped.is_some();
+            .map(|(i, x)| {
+                let resolved = r.resolved.contains(&i);
+                let failed = !resolved && (x.is_error || x.guard_tripped.is_some());
                 let style = if failed { th.fg(Tok::Error) } else { th.text() };
                 let mut cells = vec![
                     super::words::clock_iso(&x.ts),
-                    if failed { "Failed" } else { "Done" }.to_string(),
+                    if resolved {
+                        r.resolved_label.clone()
+                    } else if failed {
+                        "Failed".into()
+                    } else {
+                        "Done".into()
+                    },
                     super::words::took(x.duration_ms),
                     super::words::money(x.cost_usd),
                 ];

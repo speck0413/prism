@@ -153,6 +153,57 @@ fn the_menu_of_a_message_and_of_an_answer_offers_their_actions() {
 }
 
 #[test]
+fn runs_keeps_earlier_tries_under_the_answer_and_only_the_open_failure_red() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    let fail = |h: &mut Harness<'static, App>, text: &str| {
+        std::fs::write(env.path("t/fail-next"), "").unwrap();
+        line(h, text);
+        wait_until(h, "the failed turn", |h| {
+            contains(h, "That didn't work") && !h.state().chat_busy()
+        });
+    };
+    fail(&mut h, "garden");
+    click_secondary(&mut h, "Your message 1");
+    click(&mut h, "Resend");
+    wait_until(&mut h, "the resend", |h| {
+        contains(h, "echo garden") && !h.state().chat_busy()
+    });
+    fail(&mut h, "seeds");
+    line(&mut h, "/msg:edit 2 flowers");
+    wait_until(&mut h, "the edit", |h| {
+        // The fresh session also sees a pointer to the earlier conversation.
+        h.query_all_by_label_contains("flowers").count() >= 2 && !h.state().chat_busy()
+    });
+    fail(&mut h, "still waiting");
+    click(&mut h, "Runs");
+    wait_until(&mut h, "all five calls", |h| contains(h, "5 calls"));
+    assert_eq!(h.query_all_by_label("Failed").count(), 1);
+    assert!(contains(&h, "5 calls · 1 failed"));
+    assert_eq!(h.query_all_by_label("Chat answer").count(), 3);
+    assert_eq!(
+        h.query_all_by_label_contains("1 earlier try failed")
+            .count(),
+        2
+    );
+    assert!(!has(&h, "It ended with an error."));
+    h.query_all_by_label_contains("1 earlier try failed")
+        .next()
+        .unwrap()
+        .click();
+    h.run_ok();
+    assert!(has(&h, "It ended with an error."));
+    assert!(contains(&h, "0 in, 0 out"));
+    assert_eq!(
+        h.query_all_by_label("It answered without using a tool.")
+            .count(),
+        1,
+        "only the successful call answered"
+    );
+    shot_both(&mut h, "runs-earlier-tries");
+}
+
+#[test]
 fn edit_of_an_earlier_message_deletes_the_later_ones_from_the_file_and_the_view() {
     let env = Env::new();
     let mut h = open_main(&env);

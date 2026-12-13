@@ -256,7 +256,8 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
         s.detail = Some("this folder is not set up yet".into());
         return s;
     }
-    let records = crate::stats::load(&ws, None).unwrap_or_default();
+    let history = crate::stats::history(&ws, None).unwrap_or_default();
+    let records = &history.records;
     // "Today" on this machine's clock (F-03: it rolled over at UTC midnight).
     let today = crate::text::local_iso(cx.now)[..10].to_string();
     s.cost_today_usd = records
@@ -311,6 +312,8 @@ fn local_summary(entry: &Entry, cx: &Context) -> Summary {
             crate::templates::message(Some(&ws), "dash_run_now", &[("request", r.trim())])
         });
         s.set(State::Running, None);
+    } else if history.failed() > 0 {
+        s.set(State::Failed, None);
     } else {
         s.set(State::Idle, None);
     }

@@ -11,11 +11,11 @@
 use crate::breakdown::Breakdown;
 use crate::dashboard::Summary;
 use crate::detached;
-use crate::engine::DispatchRecord;
 use crate::events::WsEvent;
 use crate::reload::Reloadable;
 use crate::session::SessionControl;
 use crate::settings::{self, ContextItem, ReloadReport, Settings};
+use crate::stats::History;
 use crate::stream::Event;
 use crate::workspace::Workspace as Folder;
 use anyhow::{anyhow, bail, Result};
@@ -150,7 +150,7 @@ pub trait Workspace: Send + Sync {
     }
 
     /// The dispatch records, oldest first (`since`: `YYYY-MM-DD`).
-    fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>>;
+    fn runs(&self, since: Option<&str>) -> Result<History>;
     /// What fills the context window; `session` picks one (default: the latest).
     fn context(&self, session: Option<&str>, probe: bool) -> Result<Breakdown>;
     /// The workspace's own summary (what its dashboard card shows).
@@ -258,8 +258,8 @@ impl Workspace for LocalWorkspace {
         crate::checkpoint::review(&self.ws.root, chat, id)
     }
 
-    fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>> {
-        crate::stats::load(&self.ws, since)
+    fn runs(&self, since: Option<&str>) -> Result<History> {
+        crate::stats::history(&self.ws, since)
     }
 
     fn context(&self, session: Option<&str>, probe: bool) -> Result<Breakdown> {

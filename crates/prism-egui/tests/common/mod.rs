@@ -71,6 +71,11 @@ while IFS= read -r line; do
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"claude-haiku-9-1","tools":[],"mcp_servers":[]}'
     inited=1
   fi
+  if [ -f "$D/fail-next" ]; then
+    rm "$D/fail-next"
+    echo '{"type":"result","session_id":"'$sid'","is_error":true,"num_turns":1,"duration_ms":1,"usage":{},"result":"offline"}'
+    continue
+  fi
   if [ "$text" = stream ]; then
     # A piece of the answer first (asked for with --include-partial-messages), the rest once
     # the test has looked (it creates "$D/go-on").

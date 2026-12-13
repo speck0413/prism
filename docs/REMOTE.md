@@ -108,7 +108,7 @@ The workspace is the nearest directory at or above it that has `.prism/`.
 | `run` | `path`, `args`: [string] | `{log_id, log}`: a detached prism command |
 | `logs` | `path`, `log_id`? (default newest), `follow`? | streams `log` notifications; ends with `{log_id, exit_code}` |
 | `context` | `path`, `session`?, `probe`? (default true) | the context breakdown (what fills the window); `probe: false` never runs the small call to Claude |
-| `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records}`: the dispatch records, oldest first |
+| `runs` | `path`, `since`? (`YYYY-MM-DD`) | `{records, earlier?}` returns dispatches oldest first. For each successful retry, `earlier` maps its zero-based record index to `{calls, label}`. The indices in `calls` are earlier failures to fold under this answer. Include their cost, and exclude them from the failure count. |
 | `run.state` | `path` | `{running, request, needs_you, check}`: whether a run holds the folder, the words of a run that stopped, its choices (`why`, `tried`, `tail`, `options`, `default`; null when none waits) and the check command that judges runs |
 | `run.record` | `path`, `ts`, `session_id` (as in `runs`) | `{text, cut}`: the start of that call's record (up to 2 MB, whole lines) |
 | `files.list` | `path`, `dir`? (project-relative, default the top), `ignored`? | `{dir, entries:[{name,kind: dir/file/link,size,ignored}]}`, folders first; `.git` is never listed and git-ignored entries only with `ignored`. Read-only; a path that is absolute, climbs out with `..` or leads through a link out is `bad_path` |

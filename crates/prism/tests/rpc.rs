@@ -1082,6 +1082,50 @@ fn run_state_says_whether_a_run_waits_and_what_its_choices_are() {
 }
 
 #[test]
+fn runs_and_dashboard_distinguish_an_answered_retry_from_an_unrelated_success() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.send("session.attach", json!({"path":p, "id":id, "from_seq":0}));
+    let send = |r: &mut Rpc, text: &str, fail| {
+        if fail {
+            std::fs::write(t.p("t/fail-next"), "").unwrap();
+        }
+        r.call("session.send", json!({"path":p,"id":id,"text":text}));
+        loop {
+            let event = &r.note("session.event")["params"]["event"];
+            if event["type"] == "done" {
+                assert_eq!(event["is_error"], fail, "{event}");
+                break;
+            }
+        }
+        t.wait_status(&t.proj(), &id, "idle");
+    };
+    send(&mut r, "garden", true);
+    send(&mut r, "something else", false);
+    assert_eq!(r.call("status", json!({"path":p}))["state"], "failed");
+    send(&mut r, "/msg:resend 1 later=delete", true);
+    assert_eq!(r.call("status", json!({"path":p}))["state"], "failed");
+    send(&mut r, "/msg:edit 1 flowers", false);
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    t.wait_status(&t.proj(), &id, "stopped");
+    r.close();
+
+    // A fresh viewer must still see the history and the cost of every attempt.
+    let mut r = Rpc::open(&t);
+    let runs = r.call("runs", json!({"path":p}));
+    assert_eq!(runs["records"].as_array().unwrap().len(), 4);
+    assert_eq!(runs["earlier"]["3"]["calls"], json!([0, 2]), "{runs}");
+    assert_eq!(runs["earlier"]["3"]["label"], "2 earlier tries failed");
+    assert_eq!(r.call("status", json!({"path":p}))["state"], "idle");
+    r.close();
+}
+
+#[test]
 fn run_record_reads_a_call_by_its_time_and_session_never_by_a_path() {
     let t = T::new();
     let mut r = Rpc::open(&t);

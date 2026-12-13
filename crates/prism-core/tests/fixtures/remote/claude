@@ -54,6 +54,11 @@ while IFS= read -r line; do
     echo '{"type":"system","subtype":"init","session_id":"'$sid'","model":"'$model'","tools":[],"mcp_servers":[]}'
     inited=1
   fi
+  if [ -f "$D/fail-next" ]; then
+    rm "$D/fail-next"
+    echo '{"type":"result","session_id":"'$sid'","is_error":true,"num_turns":1,"duration_ms":1,"usage":{},"result":"offline"}'
+    continue
+  fi
   if [ "$text" = slow ]; then
     echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 1 && seq 1 200"}}],"usage":{}}}'
     if IFS= read -r -t 10 more; then
