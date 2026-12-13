@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    process::Command,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -117,7 +116,7 @@ pub fn list(h: &str, refresh: bool) -> Result<Vec<Model>> {
     } else {
         (b, vec![])
     };
-    let out = Command::new(program)
+    let out = crate::shell::background_command(program)
         .args(prefix)
         .args(args)
         .output()

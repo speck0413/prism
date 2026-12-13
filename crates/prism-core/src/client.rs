@@ -76,7 +76,7 @@ pub struct SshTransport;
 
 pub fn ssh_command(host: &str, remote_command: &str) -> Command {
     let bin = std::env::var_os("PRISM_SSH_BIN").unwrap_or_else(|| "ssh".into());
-    let mut c = Command::new(bin);
+    let mut c = crate::shell::background_command(bin);
     c.args([
         "-o",
         "BatchMode=yes",
@@ -344,12 +344,7 @@ pub const QUICK: HelloOptions<'static> = HelloOptions {
 impl Client {
     /// Talk directly to the packaged CLI without an SSH launch or a host record.
     pub fn local(exe: &std::path::Path) -> Result<Client> {
-        let mut cmd = Command::new(exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
+        let mut cmd = crate::shell::background_command(exe);
         let link = Link::spawn(cmd.arg("rpc"))?;
         Self::connect(link, "local", "prism rpc", &QUICK).map_err(|e| match e {
             Fail::Ssh(e) => e,

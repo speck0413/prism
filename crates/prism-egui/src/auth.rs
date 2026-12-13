@@ -4,7 +4,7 @@
 
 use prism_core::claude::cli;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -34,9 +34,8 @@ pub fn check() -> Status {
     let Some(bin) = binary() else {
         return Status::NotInstalled;
     };
-    let out = Command::new(&bin)
+    let out = prism_core::shell::background_command(&bin)
         .args(["auth", "status", "--json"])
-        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match out {
@@ -73,7 +72,7 @@ impl Login {
     /// itself. `wake` is called when something changed (a URL arrived, the process ended).
     pub fn start(wake: impl Fn() + Send + Clone + 'static) -> std::io::Result<Self> {
         let bin = binary().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        let mut child = Command::new(bin)
+        let mut child = prism_core::shell::background_command(bin)
             .args(["auth", "login"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

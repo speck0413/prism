@@ -158,7 +158,7 @@ fn raw_interfaces() -> Vec<Iface> {
 
 #[cfg(windows)]
 fn raw_interfaces() -> Vec<Iface> {
-    let out = Command::new("powershell")
+    let out = crate::shell::background_command("powershell")
         .args([
             "-NoProfile",
             "-Command",
@@ -249,7 +249,7 @@ pub struct Tailnet {
 
 /// Ask `tailscale status --json` who this computer is.
 pub fn tailnet() -> Result<Tailnet> {
-    let out = Command::new(tailscale_bin())
+    let out = crate::shell::background_command(tailscale_bin())
         .args(["status", "--json"])
         .output()
         .map_err(|_| anyhow!("Tailscale is not installed on this computer."))?;
@@ -298,7 +298,7 @@ fn needs_operator(text: &str) -> bool {
 }
 
 fn run_tailscale(args: &[&str]) -> Result<()> {
-    let out = Command::new(tailscale_bin())
+    let out = crate::shell::background_command(tailscale_bin())
         .args(args)
         .output()
         .map_err(|_| anyhow!("Tailscale is not installed on this computer."))?;

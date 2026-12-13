@@ -5,7 +5,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 /// Public catalogue of models, prices and limits.
@@ -183,7 +182,7 @@ pub fn fetch(url: &str) -> Result<String> {
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read_to_string(path).with_context(|| format!("reading {path}"));
     }
-    let out = Command::new("curl")
+    let out = crate::shell::background_command("curl")
         .args(["-fsSL", "--max-time", FETCH_TIMEOUT_SECS, url])
         .output()
         .context("running curl")?;

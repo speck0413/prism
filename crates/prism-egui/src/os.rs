@@ -7,7 +7,6 @@ use std::process::{Command, Stdio};
 
 fn spawn_quiet(mut cmd: Command) {
     let _ = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -23,19 +22,19 @@ fn spawn_quiet(mut cmd: Command) {
 pub fn open_with_default(target: &str) {
     #[cfg(target_os = "macos")]
     let cmd = {
-        let mut c = Command::new("open");
+        let mut c = prism_core::shell::background_command("open");
         c.arg(target);
         c
     };
     #[cfg(target_os = "windows")]
     let cmd = {
-        let mut c = Command::new("cmd");
+        let mut c = prism_core::shell::background_command("cmd");
         c.args(["/C", "start", "", target]);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = prism_core::shell::background_command("xdg-open");
         c.arg(target);
         c
     };

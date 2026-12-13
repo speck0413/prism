@@ -15,7 +15,7 @@ pub fn pid_alive(pid: u32) -> bool {
 
 pub fn probe_pid(pid: u32) -> std::io::Result<bool> {
     if cfg!(windows) {
-        let out = std::process::Command::new("tasklist")
+        let out = crate::shell::background_command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()?;
         if !out.status.success() {

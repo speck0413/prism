@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Why `agy` is not on the list of harnesses a server can be given to.
 pub const AGY_NOTE: &str =
@@ -104,7 +104,7 @@ pub struct Probe {
 /// One HTTP call through `curl` (the key goes in through stdin, never on a command line): the
 /// status and the body.
 fn http(url: &str, key: Option<&str>, body: Option<&str>, secs: u32) -> Result<(u16, String)> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::shell::background_command("curl");
     cmd.args([
         "-sS",
         "-m",

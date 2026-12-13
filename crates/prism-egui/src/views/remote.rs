@@ -19,7 +19,7 @@ use prism_core::access::{self, Overview, Recipe, RemoteSettings, Service, Servic
 use prism_core::push;
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,7 @@ impl Starter for Helpers {
         let sub = match svc {
             Service::Web => "web",
         };
-        let mut child = Command::new(exe)
+        let mut child = prism_core::shell::background_command(exe)
             .args([sub, "start", "--owner"])
             .env("PRISM_HOST_OWNER", std::process::id().to_string())
             .stdin(Stdio::piped())

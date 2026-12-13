@@ -5,6 +5,19 @@
 
 use std::path::{Path, PathBuf};
 
+/// A helper that communicates through pipes. Windows otherwise gives console
+/// programs started by the GUI a new window, even with redirected output.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    cmd
+}
+
 /// The program that runs a check: `sh` where it exists, else Git for Windows' `bash.exe`. None when
 /// this is Windows and neither is there.
 pub fn posix_shell() -> Option<String> {
@@ -75,10 +88,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn git_bash() -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("--exec-path")
-        .output()
-        .ok();
+    let out = background_command("git").arg("--exec-path").output().ok();
     if let Some(out) = out.filter(|o| o.status.success()) {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         if let Some(b) = bash_from_exec_path(&text, |p| p.is_file()) {
