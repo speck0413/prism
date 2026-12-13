@@ -46,8 +46,35 @@ pub fn open_path(path: &Path) {
     open_with_default(&path.to_string_lossy());
 }
 
+// rfd on Linux uses the session portal with zenity as its fallback.
+// Avoid waiting on D-Bus when neither can be reached.
+fn picker_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::env;
+        env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|s| !s.is_empty())
+            || env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| Path::new(&d).join("bus").exists())
+            || env::var_os("PATH")
+                .is_some_and(|p| env::split_paths(&p).any(|d| d.join("zenity").is_file()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+pub fn pick_files() -> Vec<PathBuf> {
+    if !picker_available() {
+        return vec![];
+    }
+    rfd::FileDialog::new().pick_files().unwrap_or_default()
+}
+
 /// The native "choose a folder" dialog (rfd: GTK or the desktop portal on Linux).
 pub fn pick_folder() -> Option<PathBuf> {
+    if !picker_available() {
+        return None;
+    }
     rfd::FileDialog::new()
         .set_title("Choose a folder to work in")
         .pick_folder()

@@ -3327,7 +3327,7 @@ fn keyboard_only_chat_workflow() {
     type_into_focused(&mut h, "next");
     assert_eq!(h.state().chat_input_text(), "next");
     ctrl(&mut h, Key::O);
-    assert!(has(&h, "Remove part.png"));
+    wait_until(&mut h, "file picked", |h| has(h, "Remove part.png"));
     assert_eq!(env.t("order.log"), "recv:stream\n");
 }
 

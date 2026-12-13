@@ -40,6 +40,8 @@ pub struct AppConfig {
     pub open_path: Opener<Path>,
     /// How often sign-in is checked while waiting.
     pub auth_poll: Duration,
+    /// How long to wait for a native chooser before offering alternatives.
+    pub picker_wait: Duration,
     /// How long to wait for the sign-in URL before offering to try again.
     pub url_wait: Duration,
     pub toast_time: Duration,
@@ -62,11 +64,12 @@ impl AppConfig {
             workspace: None,
             cli: prism_core::setup::cli_exe(),
             pick_folder: Arc::new(crate::os::pick_folder),
-            pick_files: Arc::new(|| rfd::FileDialog::new().pick_files().unwrap_or_default()),
+            pick_files: Arc::new(crate::os::pick_files),
             paste_files: Arc::new(crate::os::paste_files),
             open_url: Arc::new(|u: &str| crate::os::open_with_default(u)),
             open_path: Arc::new(|p: &Path| crate::os::open_path(p)),
             auth_poll: Duration::from_secs(2),
+            picker_wait: Duration::from_secs(90),
             url_wait: Duration::from_secs(10),
             toast_time: Duration::from_secs(3),
             registry: prism_core::registry::Registry::user(),
@@ -81,9 +84,7 @@ pub(crate) enum Msg {
     Auth(auth::Status),
     Wake,
     Picked(Option<PathBuf>),
-    /// The folder dialog came back at once with nothing: no dialog could be shown (no desktop
-    /// portal), so the person types the path instead.
-    PickerMissing,
+    FilesPicked(Vec<PathBuf>),
     Ws(WsEvent),
     ChatStarted(u64, Result<crate::views::chat::Started, String>),
     Chat(u64, prism_core::stream::Event),
@@ -242,6 +243,7 @@ pub struct App {
     pub(crate) fallback_step: Option<crate::views::first_run::FallbackStep>,
     pub(crate) log_times: Vec<String>,
     pub(crate) forget_confirm: Option<String>,
+    picker: Arc<std::sync::Mutex<()>>,
     /// The "Open a folder" path box: the typed path, and whether the folder dialog failed.
     pub(crate) path_dialog: Option<(String, bool)>,
     pub(crate) log: Vec<String>,
@@ -320,6 +322,7 @@ impl App {
             fallback_step: None,
             log_times: Vec::new(),
             forget_confirm: None,
+            picker: Default::default(),
             path_dialog: None,
             log: Vec::new(),
             show_models: true,
@@ -620,16 +623,25 @@ impl App {
 
     pub(crate) fn pick_folder(&mut self) {
         self.log("opening the folder dialog");
-        let (pick, bus) = (self.cfg.pick_folder.clone(), self.bus.clone());
+        self.run_picker(self.cfg.pick_folder.clone(), Msg::Picked);
+    }
+
+    // A portal may never reply. Only the waiter owns a bus, so a late
+    // choice cannot reach the UI. Bound stuck native threads to one.
+    pub(crate) fn run_picker<T: Default + Send + 'static>(
+        &self,
+        pick: Arc<dyn Fn() -> T + Send + Sync>,
+        reply: fn(T) -> Msg,
+    ) {
+        let (bus, wait, picker) = (self.bus.clone(), self.cfg.picker_wait, self.picker.clone());
+        let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let started = Instant::now();
-            let picked = pick();
-            // Nobody closes a real dialog this fast: it never showed (B-02).
-            if picked.is_none() && started.elapsed() < Duration::from_millis(700) {
-                bus.send(Msg::PickerMissing)
-            } else {
-                bus.send(Msg::Picked(picked))
+            if let Ok(_guard) = picker.try_lock() {
+                let _ = tx.send(pick());
             }
+        });
+        std::thread::spawn(move || {
+            bus.send(reply(rx.recv_timeout(wait).unwrap_or_default()));
         });
     }
 
@@ -648,9 +660,9 @@ impl App {
         let out = dialog_with(ctx, "path_dialog", 480.0, "Open a folder", |ui, part| {
             if part == Part::Body {
                 if *missing {
-                    help(
+                    error_text(
                         ui,
-                        "I could not open the folder picker. Type the folder's path instead.",
+                        &prism_core::templates::message(None, "folder_picker_missing", &[]),
                     );
                 }
                 let r = field(
@@ -847,7 +859,11 @@ impl App {
             if chat != self.bus.chat_gen
                 && matches!(
                     m,
-                    Msg::Holder(..) | Msg::Chat(..) | Msg::ChatEnded(_) | Msg::Hints(_)
+                    Msg::Holder(..)
+                        | Msg::Chat(..)
+                        | Msg::ChatEnded(_)
+                        | Msg::Hints(_)
+                        | Msg::FilesPicked(_)
                 )
             {
                 continue;
@@ -858,7 +874,6 @@ impl App {
                     Msg::Wake
                     | Msg::Auth(_)
                     | Msg::Picked(_)
-                    | Msg::PickerMissing
                     | Msg::Dashboard(_)
                     | Msg::Connected(_)
                     | Msg::ConnectProblem(_) => {}
@@ -873,8 +888,8 @@ impl App {
                 Msg::Wake => {}
                 Msg::Auth(s) => self.on_auth(s),
                 Msg::Picked(Some(p)) => self.open_workspace(&p),
-                Msg::Picked(None) => self.log("the folder dialog was closed without a choice"),
-                Msg::PickerMissing => {
+                Msg::FilesPicked(paths) => self.attach_selection(ctx, paths),
+                Msg::Picked(None) => {
                     self.log("no folder dialog could be shown; asking for the path");
                     self.path_dialog = Some((String::new(), true));
                 }

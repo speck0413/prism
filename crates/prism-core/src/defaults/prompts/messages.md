@@ -175,6 +175,8 @@ attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), s
 attach_failed: The file could not be saved.
 attach_retry: Retry
 attach_button: Attach
+attach_picker_missing: No files selected. Use Paste files or drag and drop files here.
+folder_picker_missing: I could not open the folder picker. Type the folder's path instead.
 attach_paste: Paste files
 attach_clipboard: Copy a picture or file first.
 attach_remote: Open this project in the phone app to attach files to a remote chat.

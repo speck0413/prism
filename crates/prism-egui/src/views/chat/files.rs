@@ -208,15 +208,22 @@ impl App {
             .on_hover_text(format!("{}  Ctrl+O", words("attach_limits")))
             .clicked()
         {
-            self.pick_attachments(ui.ctx());
+            self.pick_attachments();
         }
     }
 
-    pub(crate) fn pick_attachments(&mut self, ctx: &egui::Context) {
+    pub(crate) fn pick_attachments(&mut self) {
         if self.is_remote() {
             return self.chat.notice(words("attach_remote"), true);
         }
-        let files = (self.cfg.pick_files)()
+        self.run_picker(self.cfg.pick_files.clone(), Msg::FilesPicked);
+    }
+
+    pub(crate) fn attach_selection(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return self.chat.notice(words("attach_picker_missing"), true);
+        }
+        let files = paths
             .into_iter()
             .map(|path| DroppedFile {
                 path: Some(path),

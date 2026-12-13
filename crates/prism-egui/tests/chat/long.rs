@@ -431,3 +431,62 @@ fn paste_files_once_and_leave_text_paste_alone() {
     h.run_ok();
     assert_eq!(h.state().chat.input, "normal text");
 }
+
+#[test]
+fn unavailable_file_picker_leaves_the_window_usable() {
+    let (_dir, mut h) = chat(2);
+    let ui = std::thread::current().id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.state_mut().cfg.pick_files = std::sync::Arc::new(move || {
+        tx.send(std::thread::current().id()).unwrap();
+        vec![]
+    });
+    h.get_by_label("Attach").click();
+    h.run_ok();
+    assert_ne!(
+        ui,
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
+    );
+    for _ in 0..50 {
+        h.step();
+        if h.query_by_label_contains("drag and drop").is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("missing paste and drop guidance");
+}
+
+#[test]
+fn timed_out_pickers_offer_alternatives_and_ignore_late_choices() {
+    use std::{sync::Arc, thread, time::Duration};
+    for folder in [true, false] {
+        let (dir, mut h) = chat(2);
+        let late = dir.path().join("late.txt");
+        std::fs::write(&late, "late").unwrap();
+        h.state_mut().cfg.picker_wait = Duration::from_millis(20);
+        if folder {
+            let path = dir.path().to_owned();
+            h.state_mut().cfg.pick_folder = Arc::new(move || {
+                thread::sleep(Duration::from_millis(300));
+                Some(path.clone())
+            });
+            h.state_mut().pick_folder();
+        } else {
+            h.state_mut().cfg.pick_files = Arc::new(move || {
+                thread::sleep(Duration::from_millis(300));
+                vec![late.clone()]
+            });
+            h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::O);
+        }
+        h.run_ok();
+        thread::sleep(Duration::from_millis(350));
+        h.run_ok();
+        if folder {
+            assert!(has(&h, "Folder path"));
+        } else {
+            assert!(h.state().chat.files.is_empty());
+            assert!(h.query_by_label_contains("drag and drop").is_some());
+        }
+    }
+}
