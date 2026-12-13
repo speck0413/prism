@@ -2585,6 +2585,13 @@ function onEvent(e) {
       break;
     case 'guard_tripped':
       chat.busy = false;
+      chat.status = null;
+      dropPartial();
+      for (const [, tool] of chat.tools) if (!tool.done) setTool(tool, true, '');
+      finishTurn(true);
+      filesChanged();
+      // The holder follows a size stop with its Needs you card.
+      if (e.rule === 'max_prompt_tokens' || e.rule === 'max_turns') break;
       note(`Stopped to be safe: ${e.message}`, true);
       break;
     case 'sandbox_unavailable':

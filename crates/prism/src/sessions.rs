@@ -1107,6 +1107,8 @@ impl Routed {
             route_asked: None,
             after_note: None,
             probe_asked: None,
+            size_asked: None,
+            limits: Default::default(),
             room_retry: None,
             idle_done: false,
             handover_failed: false,
@@ -1350,6 +1352,9 @@ struct Worker {
     after_note: Option<Pending>,
     /// The question "can't reach the model: try again?", while it waits: id, message, kind.
     probe_asked: Option<(String, String, Kind)>,
+    /// The open size question and the limits already extended for this turn.
+    size_asked: Option<(String, String)>,
+    limits: prism_core::guard::TurnLimits,
     /// A handover to a newer program failed once: it is not tried again.
     handover_failed: bool,
     /// A pi turn ran out of room thinking and is tried once more with thinking off: the chat's
@@ -1504,6 +1509,7 @@ impl Worker {
             && self.route_asked.is_none()
             && self.after_note.is_none()
             && self.probe_asked.is_none()
+            && self.size_asked.is_none()
             && self.room_retry.is_none()
     }
 
@@ -1802,6 +1808,9 @@ impl Worker {
         // A new message while a question waits: the held message goes on as it is.
         if let Some(id) = self.pending.as_ref().map(|p| p.id.clone()) {
             self.choose(&id, "keep");
+        }
+        if let Some((id, _)) = self.size_asked.clone() {
+            self.choose(&id, "stop");
         }
         // ... so is the question about a model that could not be reached.
         if let Some((id, _, _)) = self.probe_asked.take() {
@@ -2366,6 +2375,27 @@ impl Worker {
             }
             return;
         }
+        if self.size_asked.as_ref().is_some_and(|(q, _)| q == id) {
+            let Some((id, rule)) = self.size_asked.take() else {
+                return;
+            };
+            let resume = key == "continue" && self.limits.extend(&rule);
+            self.cx.emit(&Event::Answered {
+                id,
+                key: if resume { "continue" } else { "stop" }.into(),
+            });
+            if !resume {
+                self.reset_limits();
+                return;
+            }
+            let kind = self.last_turn.as_ref().map_or(Kind::Ask, |(_, kind)| *kind);
+            let text = self.words("guard_resume", &[]);
+            if let Some(t) = self.chat.as_mut().and_then(|c| c.topics.as_mut()) {
+                t.message_here(&text);
+            }
+            self.cx.set_status(Status::Working);
+            return self.turn(&text, kind);
+        }
         if self.gates_asked.as_ref().is_some_and(|(g, _)| g == id) {
             let Some((id, copy)) = self.gates_asked.take() else {
                 return;
@@ -2730,6 +2760,36 @@ impl Worker {
         self.compact();
     }
 
+    fn reset_limits(&mut self) {
+        self.limits = Default::default();
+        self.live.lock().unwrap().stale = true;
+    }
+
+    fn size_card(&mut self, rule: String, message: String) {
+        let sid = {
+            let mut l = self.live.lock().unwrap();
+            l.stale = true;
+            l.succeeded = !l.sid.is_empty();
+            l.sid.clone()
+        };
+        // Keep what was done before the stop without broadcasting a successful result.
+        self.save_turn(&prism_core::stream::Done {
+            session_id: sid,
+            is_error: true,
+            ..Default::default()
+        });
+        if !self.replay.is_empty() {
+            self.pause_replay();
+        }
+        let mut choices = Vec::new();
+        if self.limits.can_extend(&rule) {
+            choices.push(("continue", self.words("guard_continue", &[])));
+        }
+        choices.push(("stop", self.words("probe_stop", &[])));
+        let id = self.ask_card("guard", message, &choices, None);
+        self.size_asked = Some((id, rule));
+    }
+
     fn seen(&mut self, e: Event) {
         if let Some(turn) = &mut self.code_turn {
             turn.observe(&e);
@@ -2741,6 +2801,9 @@ impl Worker {
         }
         let Some(c) = self.chat.as_mut() else { return };
         match e {
+            Event::GuardTripped { rule, message } if prism_core::guard::size_limit(&rule) => {
+                self.size_card(rule, message);
+            }
             Event::ToolResult { .. } => {}
             Event::Text { text } => {
                 c.turn_text.push_str(&text);
@@ -3694,6 +3757,7 @@ impl Worker {
         req.spec.effort = effort.clone();
         // The answer shows while it is written.
         req.spec.meta.partial_text = true;
+        req.spec.meta.limits = self.limits.clone();
         // The wall between chats: other chats' topic folders are hidden from the agent.
         for p in hide {
             let rel = p
@@ -3795,6 +3859,7 @@ impl Worker {
                             | Event::ToolUse { .. }
                             | Event::ToolResult { .. }
                             | Event::Usage(_)
+                            | Event::GuardTripped { .. }
                             | Event::Done(_)
                             | Event::Interrupted { .. }
                             | Event::MessageId { .. }

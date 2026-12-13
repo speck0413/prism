@@ -1591,3 +1591,24 @@ fn switching_chats_waits_for_auto_in_code_mode() {
 fn switching_chats_waits_for_the_planner() {
     try_switch_while_waiting("/plan");
 }
+
+#[test]
+fn size_limit_card_can_continue_once_or_stop() {
+    let mut t = T::new();
+    std::fs::write(t.path("t/tokens"), "100001").unwrap();
+    t.type_text("first");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Needs you");
+    t.assert_frame("grown very large");
+    t.assert_frame("Continue");
+    t.assert_frame("Stop here");
+    t.key(KeyCode::Char('c'));
+    t.wait_frame("echo Continue.");
+    t.wait_frame("Cost");
+    t.assert_not_frame("Needs you");
+    t.type_text("next");
+    t.key(KeyCode::Enter);
+    t.wait_frame("Needs you");
+    t.key(KeyCode::Char('s'));
+    t.assert_not_frame("Needs you");
+}

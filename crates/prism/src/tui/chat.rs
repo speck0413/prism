@@ -121,6 +121,8 @@ pub(super) struct Chat {
     last_prompt: String,
     /// Why the sandbox could not start: the red Needs-you card shows it until answered.
     pub(super) sandbox_card: Option<String>,
+    size_card: Option<(String, String)>,
+    limits: prism_core::guard::TurnLimits,
     retried: bool,
     selected_tool: Option<usize>,
     scroll: usize,
@@ -208,6 +210,8 @@ impl Chat {
             forced: Vec::new(),
             last_prompt: String::new(),
             sandbox_card: None,
+            size_card: None,
+            limits: Default::default(),
             retried: false,
             selected_tool: None,
             scroll: 0,
@@ -489,6 +493,7 @@ impl App {
         )?;
         // The thinking comes in pieces; the answer's pieces are dropped (the whole one follows).
         req.spec.meta.partial_text = true;
+        req.spec.meta.limits = self.chat.limits.clone();
         // After an Edit, a Resend or on a branch: fork the session it came from (its own backend
         // only; another starts fresh, told where the earlier messages are).
         if let Some(f) = self.chat.acts.start_from.take() {
@@ -817,6 +822,22 @@ impl App {
                 self.chat_log(format!("compacted {pre_tokens} -> {post_tokens} tokens"));
                 self.chat_note("Older messages were summarised to make room.".into());
             }
+            Event::GuardTripped { rule, message }
+                if !self.api.is_remote() && prism_core::guard::size_limit(&rule) =>
+            {
+                self.chat_close_tools(true);
+                self.chat.clear_queued();
+                self.chat.succeeded = !self.chat.sid.is_empty();
+                self.chat_save_answer(&prism_core::stream::Done {
+                    session_id: self.chat.sid.clone(),
+                    is_error: true,
+                    ..Default::default()
+                });
+                self.chat.size_card = Some((rule, message));
+                if let Some(c) = self.chat.live.take() {
+                    c.close();
+                }
+            }
             Event::GuardTripped { message, .. } => {
                 self.chat_close_tools(true);
                 self.chat_note(format!("Stopped by a safety limit: {message}"))
@@ -891,33 +912,7 @@ impl App {
         }
     }
 
-    fn chat_done(&mut self, d: prism_core::stream::Done) {
-        if self.api.is_remote() {
-            // The host owns the session: only what the person sees is kept here.
-            self.chat.cost += d.cost_usd;
-            self.chat.clear_queued();
-            self.chat_close_tools(d.is_error);
-            self.chat.fold_turn(None);
-            self.chat.items.push(Entry::Summary(format!(
-                "Cost {}",
-                super::words::money(d.cost_usd)
-            )));
-            return;
-        }
-        self.chat.cost += d.cost_usd;
-        if !d.session_id.is_empty() {
-            self.chat.sid = d.session_id.clone();
-        }
-        self.chat.clear_queued();
-        self.chat_close_tools(d.is_error);
-        if d.model_rejected {
-            self.chat_rejected();
-            return;
-        }
-        self.chat.succeeded = true;
-        if self.act_compact_done() {
-            return;
-        }
+    fn chat_save_answer(&mut self, d: &prism_core::stream::Done) {
         let checkpoint = self.chat_end_code_turn();
         self.chat.fold_turn(checkpoint.clone());
         let msg = std::mem::take(&mut self.chat.acts.msg);
@@ -949,6 +944,36 @@ impl App {
             t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
             t.record_turn(&d.session_id, &backend, &[]);
         }
+    }
+
+    fn chat_done(&mut self, d: prism_core::stream::Done) {
+        if self.api.is_remote() {
+            // The host owns the session: only what the person sees is kept here.
+            self.chat.cost += d.cost_usd;
+            self.chat.clear_queued();
+            self.chat_close_tools(d.is_error);
+            self.chat.fold_turn(None);
+            self.chat.items.push(Entry::Summary(format!(
+                "Cost {}",
+                super::words::money(d.cost_usd)
+            )));
+            return;
+        }
+        self.chat.cost += d.cost_usd;
+        if !d.session_id.is_empty() {
+            self.chat.sid = d.session_id.clone();
+        }
+        self.chat.clear_queued();
+        self.chat_close_tools(d.is_error);
+        if d.model_rejected {
+            self.chat_rejected();
+            return;
+        }
+        self.chat.succeeded = true;
+        if self.act_compact_done() {
+            return;
+        }
+        self.chat_save_answer(&d);
         let model = self.chat.model.clone();
         if catalogue::availability(&model) != Some(true) {
             catalogue::mark(&model, true);
@@ -1058,6 +1083,7 @@ impl App {
         }
         if self.slash_key(k)
             || self.switch_card_key(k)
+            || self.size_card_key(k)
             || self.sandbox_card_key(k)
             || self.topic_card_key(k)
             || self.act_key(k)
@@ -1336,9 +1362,33 @@ impl App {
         true
     }
 
-    /// The topic card, boxed, for the lines above the message line.
-    /// Keys of the sandbox card (W11): R runs the message without the sandbox this once, C or Esc
-    /// cancels. They are the card's only while the message line is empty.
+    /// Only an explicit choice can restart a paused turn.
+    fn size_card_key(&mut self, k: KeyEvent) -> bool {
+        let Some((rule, _)) = &self.chat.size_card else {
+            return false;
+        };
+        if !k.modifiers.is_empty() {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char('c' | 'C') if self.chat.limits.extend(rule) => {
+                self.chat.size_card = None;
+                let text = prism_core::templates::message(Some(&self.ws), "guard_resume", &[]);
+                if let Some(t) = &mut self.chat.topics {
+                    t.message_here(&text);
+                }
+                self.chat_deliver(&text, self.chat_kind());
+            }
+            KeyCode::Char('s' | 'S') | KeyCode::Esc => {
+                self.chat.size_card = None;
+                self.chat.limits = Default::default();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// R runs the message without the sandbox once, C or Esc cancels.
     fn sandbox_card_key(&mut self, k: KeyEvent) -> bool {
         if self.chat.sandbox_card.is_none() || !self.chat.input.is_empty() {
             return false;
@@ -1442,6 +1492,22 @@ impl App {
         let th = self.theme;
         if self.chat.switch_card.is_some() {
             return self.switch_card_lines(width);
+        }
+        if let Some((rule, reason)) = &self.chat.size_card {
+            let mut out = vec![Line::styled("┌ Needs you ──", th.fg(Tok::Error))];
+            for line in wrap(reason, width.saturating_sub(4).max(20)) {
+                out.push(Line::styled(format!("│ {line}"), th.fg(Tok::Error)));
+            }
+            let key = if self.chat.limits.can_extend(rule) {
+                "guard_keys"
+            } else {
+                "guard_stop_key"
+            };
+            out.push(Line::styled(
+                prism_core::templates::message(Some(&self.ws), key, &[]),
+                th.fg(Tok::Accent),
+            ));
+            return out;
         }
         if self.chat.sandbox_card.is_some() {
             return self.sandbox_card_lines(width);

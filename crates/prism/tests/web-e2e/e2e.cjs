@@ -1429,6 +1429,25 @@ let page;
     check(await log.locator('.app-msg.user', { hasText: 'The user attached' }).count() === 0, 'after a reload too: no line for the agent');
     check(await log.locator('.app-msg.user img.app-thumb').count() >= 1, 'after a reload the bubble shows the picture from the project');
     await shot(page, 'attach-only-reload');
+
+    // A big prompt waits for a decision. The same size fits only the continued turn.
+    const bigPrompt = JSON.stringify({ type: 'assistant', message: { content: [
+      { type: 'tool_use', id: 'read1', name: 'Read', input: { file_path: 'README.md' } },
+    ], usage: {
+      input_tokens: 1001, cache_read_input_tokens: 98000, cache_creation_input_tokens: 1000,
+    } } }) + '\n';
+    for (const word of ['large', 'Continue.']) fs.writeFileSync(`${D}/tools.${word}`, bigPrompt);
+    for (const action of ['Continue', 'Stop here']) {
+      await box.fill('large');
+      await box.press('Enter');
+      const guard = log.locator('.app-ask[data-status=needsYou]:not(.done)', { hasText: 'grown very large' });
+      await guard.waitFor({ timeout: 20000 });
+      check(await log.locator('.app-activity[data-status=running]').count() === 0, 'a stopped turn is no longer running');
+      await guard.getByRole('button', { name: action, exact: true }).click({ timeout: 20000 });
+      await guard.waitFor({ state: 'detached' });
+      if (action === 'Continue') await log.getByText('done Continue.').waitFor({ timeout: 20000 });
+    }
+    check(await log.getByText('done large').count() === 0, 'the size guard stopped both original calls');
     fs.unlinkSync(`${D}/ctx`);
     fs.unlinkSync(`${D}/size`);
 

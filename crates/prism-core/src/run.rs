@@ -634,7 +634,7 @@ fn run_locked(
     let start_tree = (opts.tests == Tests::Off && opts.choice.is_none() && !opts.cont)
         .then(|| crate::checkpoint::mark(&ws.root))
         .flatten();
-    let steps = crate::guard::Steps::default();
+    let steps = crate::guard::TurnLimits::default();
     let mut stepped = false;
     loop {
         if crate::stop::cancelled() {
@@ -684,7 +684,7 @@ fn run_locked(
                 .map(|c| format!("Bash({c}:*)"))
                 .collect(),
             meta: Meta {
-                steps: steps.clone(),
+                limits: steps.clone(),
                 agent: Some("run".into()),
                 label: Some(request.chars().take(120).collect()),
                 ..Meta::default()
@@ -1169,7 +1169,7 @@ fn review(
     opts: &Opts,
     request: &str,
     tests: &[String],
-    steps: &crate::guard::Steps,
+    steps: &crate::guard::TurnLimits,
     model: &str,
     max_budget_usd: Option<f64>,
     state: &mut RunState,
@@ -1220,7 +1220,7 @@ fn review(
         no_subagents: true,
         max_budget_usd,
         meta: Meta {
-            steps: steps.clone(),
+            limits: steps.clone(),
             agent: Some("review".into()),
             label: Some(request.chars().take(120).collect()),
             ..Meta::default()

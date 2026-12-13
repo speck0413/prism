@@ -112,7 +112,7 @@ pub(crate) fn own_group(_: &mut Command) {}
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
-    pub steps: crate::guard::Steps,
+    pub limits: crate::guard::TurnLimits,
     /// Workspace context to send with the first user message of a session.
     pub first_input: String,
     pub task: Option<String>,
@@ -601,7 +601,7 @@ fn pump(
     let ext = spec.ext.clone();
     let watch = end.watch;
     let tail_lines = spec.guard.stderr_tail_lines;
-    let mut tracker = Tracker::new(spec.guard.clone()).with_steps(spec.meta.steps.clone());
+    let mut tracker = Tracker::new(spec.guard.clone()).with_limits(spec.meta.limits.clone());
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {

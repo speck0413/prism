@@ -3703,3 +3703,118 @@ fn start_reports_progress_before_reusing_a_slow_chat() {
     );
     assert_eq!(done["result"]["id"], id);
 }
+
+#[test]
+fn size_limit_asks_and_continue_is_only_for_this_turn() {
+    let t = T::new();
+    let large = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":1001,"cache_read_input_tokens":98000,"cache_creation_input_tokens":1000}}}
+"#;
+    std::fs::write(t.p("t/tools.large"), large).unwrap();
+    std::fs::write(t.p("t/tools.Continue."), large).unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"sonnet"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut previous = Value::Null;
+    for key in ["continue", "stop"] {
+        r.call("session.send", json!({"path":p,"id":id,"text":"large"}));
+        let ask = wait_event(&t, &id, "size card", |e| {
+            e["type"] == "ask" && e["id"] != previous
+        });
+        assert!(
+            ask["text"].as_str().unwrap().contains("grown very large"),
+            "{ask}"
+        );
+        assert_eq!(ask["choices"][0]["label"], "Continue");
+        assert_eq!(ask["choices"][1]["label"], "Stop here");
+        previous = ask["id"].clone();
+        r.call(
+            "session.control",
+            json!({"path":p,"id":id,"cmd":"choose","ask":previous,"key":key}),
+        );
+        wait_event(&t, &id, "choice", |e| {
+            e["type"] == "answered" && e["id"] == previous
+        });
+        if key == "continue" {
+            t.wait_text(&t.proj(), &id, "done Continue.");
+        }
+    }
+    assert_eq!(
+        t.events(&t.proj(), &id)
+            .iter()
+            .filter(|e| e["event"]["type"] == "done")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn size_limit_asks_at_forty_steps_without_usage() {
+    let t = T::new();
+    let round = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e"}]}}
+"#;
+    std::fs::write(t.p("t/tools.long"), round.repeat(40)).unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"sonnet"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path":p,"id":id,"text":"long"}));
+    let ask = wait_event(&t, &id, "step card", |e| e["type"] == "ask");
+    assert!(ask["text"].as_str().unwrap().contains("40 steps"), "{ask}");
+}
+
+#[test]
+fn size_limit_keeps_a_code_checkpoint_for_undo() {
+    let t = T::new();
+    let proj = t.proj();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&proj)
+        .status()
+        .unwrap()
+        .success());
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"sonnet"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"mode","mode":"code"}),
+    );
+    std::fs::write(t.p("t/tools.write"),r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"Write","input":{"file_path":"added","content":"one"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e"}]}}
+"#).unwrap();
+    std::fs::write(t.p("t/run.write"),r#"printf one > added
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"partial answer"}],"usage":{"input_tokens":100001}}}'
+"#).unwrap();
+    r.call("session.send", json!({"path":p,"id":id,"text":"write"}));
+    let ask = wait_event(&t, &id, "size card", |e| e["type"] == "ask");
+    let cp = wait_event(&t, &id, "checkpoint", |e| e["type"] == "checkpoint");
+    assert_eq!(cp["files"], json!(["added"]), "{:?}", t.events(&proj, &id));
+    assert!(proj.join("added").exists());
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"choose","ask":ask["id"],"key":"stop"}),
+    );
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"undo","checkpoint":cp["id"]}),
+    );
+    poll("undo", || (!proj.join("added").exists()).then_some(()));
+}

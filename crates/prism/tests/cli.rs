@@ -5340,3 +5340,22 @@ fn size_limit_interrupts_the_backend_so_it_can_save_before_exit() {
     assert_eq!(records[0]["guard_tripped"], "max_turns");
     assert_eq!(records[0]["num_turns"], 40);
 }
+
+#[test]
+fn size_limit_in_line_chat_waits_for_a_choice() {
+    let env = Env::live();
+    for text in ["big", "Continue."] {
+        std::fs::write(env.path(&format!("t/run.{text}")),r#"echo '{"type":"assistant","message":{"content":[],"usage":{"input_tokens":100001}}}'"#).unwrap();
+    }
+    let mut chat = env.chat(&[]);
+    chat.send("big");
+    chat.wait_for("Needs you");
+    chat.send("continue");
+    chat.wait_for("echo Continue.");
+    chat.send("big");
+    chat.wait_for("Needs you");
+    chat.send("stop");
+    chat.send("fresh");
+    chat.wait_for("echo fresh");
+    chat.finish();
+}

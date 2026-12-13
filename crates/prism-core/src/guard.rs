@@ -4,8 +4,7 @@
 use crate::stream::Event;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Rule names are the config keys, so a trip points at the setting to change.
@@ -84,17 +83,44 @@ pub struct Trip {
     pub message: String,
 }
 
-/// Shared across the calls of one run or a turn resumed by the person.
+/// Shared by the calls of a run or a chat turn, including a resumed process.
+/// Clear grants at the result boundary, before the backend can start queued input.
 #[derive(Clone, Debug, Default)]
-pub struct Steps {
-    count: Arc<AtomicU64>,
+pub struct TurnLimits {
+    progress: Arc<Mutex<Progress>>,
     across_calls: bool,
 }
 
-impl Steps {
-    /// One-shot dispatches can resume for tools, retry or go on to review.
+#[derive(Debug, Default)]
+struct Progress {
+    steps: u64,
+    extra_prompt: bool,
+    extra_steps: bool,
+}
+
+impl TurnLimits {
+    /// A one-shot dispatch can resume for tools, retry or go on to review.
     pub(crate) fn across_calls(&mut self) {
         self.across_calls = true;
+    }
+
+    pub fn can_extend(&self, rule: &str) -> bool {
+        let p = self.progress.lock().unwrap();
+        match rule {
+            PROMPT => !p.extra_prompt,
+            STEPS => !p.extra_steps,
+            _ => false,
+        }
+    }
+
+    pub fn extend(&self, rule: &str) -> bool {
+        let mut p = self.progress.lock().unwrap();
+        let flag = match rule {
+            PROMPT => &mut p.extra_prompt,
+            STEPS => &mut p.extra_steps,
+            _ => return false,
+        };
+        !std::mem::replace(flag, true)
     }
 }
 
@@ -102,7 +128,7 @@ impl Steps {
 pub struct Tracker {
     cfg: GuardConfig,
     turns: u64,
-    steps: Steps,
+    limits: TurnLimits,
     /// No assistant block seen since the last tool result: the next one starts a new round trip.
     fresh: bool,
     last: Option<(String, Value)>,
@@ -116,7 +142,7 @@ impl Tracker {
         Self {
             cfg,
             turns: 0,
-            steps: Steps::default(),
+            limits: TurnLimits::default(),
             fresh: true,
             last: None,
             repeats: 0,
@@ -124,8 +150,8 @@ impl Tracker {
         }
     }
 
-    pub fn with_steps(mut self, steps: Steps) -> Self {
-        self.steps = steps;
+    pub fn with_limits(mut self, limits: TurnLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -136,10 +162,10 @@ impl Tracker {
 
     /// Start counting afresh (after a result of a live session).
     pub fn reset(&mut self) {
-        if !self.steps.across_calls {
-            self.steps.count.store(0, Ordering::Relaxed);
+        if !self.limits.across_calls {
+            *self.limits.progress.lock().unwrap() = Progress::default();
         }
-        *self = Self::new(self.cfg.clone()).with_steps(self.steps.clone());
+        *self = Self::new(self.cfg.clone()).with_limits(self.limits.clone());
     }
 
     /// Feed one event; `Some` when it trips a rule.
@@ -157,8 +183,13 @@ impl Tracker {
         {
             self.fresh = false;
             self.turns += 1;
-            let n = self.steps.count.fetch_add(1, Ordering::Relaxed) + 1;
-            if self.cfg.max_turns > 0 && n >= self.cfg.max_turns {
+            let (n, extra) = {
+                let mut p = self.limits.progress.lock().unwrap();
+                p.steps += 1;
+                (p.steps, p.extra_steps)
+            };
+            let max = self.cfg.max_turns.saturating_mul(if extra { 2 } else { 1 });
+            if max > 0 && n >= max {
                 return Some(Trip {
                     rule: STEPS,
                     message: crate::templates::message(
@@ -185,12 +216,15 @@ impl Tracker {
                     .input_tokens
                     .saturating_add(u.cache_read_tokens)
                     .saturating_add(u.cache_creation_tokens);
-                (self.cfg.max_prompt_tokens > 0 && tokens >= self.cfg.max_prompt_tokens).then(
-                    || Trip {
-                        rule: PROMPT,
-                        message: crate::templates::message(None, "guard_large", &[]),
-                    },
-                )
+                let extra = self.limits.progress.lock().unwrap().extra_prompt;
+                let max = self
+                    .cfg
+                    .max_prompt_tokens
+                    .saturating_mul(if extra { 2 } else { 1 });
+                (max > 0 && tokens >= max).then(|| Trip {
+                    rule: PROMPT,
+                    message: crate::templates::message(None, "guard_large", &[]),
+                })
             }
             Event::ToolResult { .. } => {
                 self.fresh = true;

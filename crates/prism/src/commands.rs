@@ -490,6 +490,7 @@ fn print_event(event: &Event) {
 /// What the chat's threads tell its main loop.
 enum Msg {
     Line(String),
+    SizeLimit(String, String),
     Eof,
     /// The agent asked for these MCP servers and ended its turn.
     Mcp(Vec<String>),
@@ -513,6 +514,7 @@ type SessionId = Arc<Mutex<String>>;
 
 /// The chat session and everything needed to restart it with new settings.
 struct Chat {
+    limits: prism_core::guard::TurnLimits,
     ws: Workspace,
     rl: Reloadable,
     tx: Sender<Msg>,
@@ -621,6 +623,7 @@ impl Chat {
         self.model = req.spec.model.clone();
         self.family = req.spec.family.clone();
         self.tools = req.spec.tools.clone();
+        req.spec.meta.limits = self.limits.clone();
         let (control, events) = session::start(&backend, &req)?.into_parts();
         let printer = Printer {
             ws: self.ws.clone(),
@@ -948,6 +951,21 @@ impl Printer {
             }
             match &event {
                 Event::Init { session_id, .. } => *self.sid.lock().unwrap() = session_id.clone(),
+                Event::GuardTripped { rule, message } if prism_core::guard::size_limit(rule) => {
+                    let sid = self.sid.lock().unwrap().clone();
+                    self.succeeded.store(!sid.is_empty(), Ordering::SeqCst);
+                    self.end_code_turn();
+                    if self.topics {
+                        let _ = self.tx.send(Msg::Turn(
+                            sid,
+                            context,
+                            std::mem::take(&mut files),
+                            std::mem::take(&mut said),
+                        ));
+                        context = 0;
+                    }
+                    let _ = self.tx.send(Msg::SizeLimit(rule.clone(), message.clone()));
+                }
                 Event::Done(d) if d.model_rejected => {
                     *self.sid.lock().unwrap() = d.session_id.clone();
                     let _ = self.tx.send(Msg::Rejected(self.model.clone()));
@@ -1004,6 +1022,7 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
     let rl = Reloadable::load(&ws)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut chat = Chat {
+        limits: Default::default(),
         ws: ws.clone(),
         rl,
         tx: tx.clone(),
@@ -1073,9 +1092,20 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
     }
     // Items the user forced with /skill:, /rules:, /design:, /memory, for the next message.
     let mut forced: Vec<String> = Vec::new();
+    let mut size_asked = None;
     for msg in rx {
         let line = match msg {
             Msg::Eof => break,
+            Msg::SizeLimit(rule, message) => {
+                let key = if chat.limits.can_extend(&rule) {
+                    "guard_line"
+                } else {
+                    "guard_line_stop"
+                };
+                size_asked = Some(rule);
+                say(&ws, key, &[("reason", &message)]);
+                continue;
+            }
             Msg::Mcp(names) => {
                 add_all(&mut chat.enabled, &names);
                 attach_notice(&chat.enabled);
@@ -1113,6 +1143,24 @@ pub fn chat(resume: Option<String>, model: Option<String>, watch: bool) -> Resul
             }
             say(&ws, "gates_put_back", &[]);
             if line == "restore" {
+                continue;
+            }
+        }
+        if let Some(rule) = size_asked.take() {
+            let resume = line.eq_ignore_ascii_case("continue") && chat.limits.extend(&rule);
+            if !resume {
+                chat.limits = Default::default();
+            }
+            chat.restart()?;
+            if resume {
+                let text = prism_core::templates::message(Some(&ws), "guard_resume", &[]);
+                if let Some(t) = chat.topics.as_mut() {
+                    t.message_here(&text);
+                }
+                chat.send_message(&text, &mut forced)?;
+                continue;
+            }
+            if line.eq_ignore_ascii_case("stop") || line.eq_ignore_ascii_case("continue") {
                 continue;
             }
         }
