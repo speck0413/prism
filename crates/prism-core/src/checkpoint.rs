@@ -339,6 +339,15 @@ pub fn review(root: &Path, chat: &str, id: &str) -> Result<TurnDiff> {
     })
 }
 
+/// Git can normalize line endings or run clean filters during a snapshot.
+/// Compare the exact bytes too, both before the swap and after the move.
+fn matches_blob(root: &Path, file: &Path, expected: &str) -> bool {
+    let Some(name) = file.to_str() else {
+        return false;
+    };
+    git(root, &["hash-object", "--no-filters", "--", name], None).is_ok_and(|hash| hash == expected)
+}
+
 /// Undo turn `id`: the files it changed are put back as they were before it, the files it made
 /// are removed. Returns those files.
 pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
@@ -351,8 +360,15 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
         .into_iter()
         .map(|(_, path)| path)
         .collect();
+    let mut expected = BTreeMap::new();
     for (st, path) in &files {
         let full = root.join(path);
+        if *st != 'D' {
+            expected.insert(
+                path,
+                git(root, &["rev-parse", &format!("{after}:./{path}")], None)?,
+            );
+        }
         if later.contains(path)
             || (*st != 'D' && (full.is_symlink() || !full.is_file()))
             || (*st == 'D'
@@ -362,6 +378,9 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
                 .skip(1)
                 .take_while(|p| *p != root)
                 .any(|p| p.is_symlink())
+            || expected
+                .get(path)
+                .is_some_and(|hash| !matches_blob(root, &full, hash))
         {
             bail!(
                 "{}",
@@ -409,18 +428,7 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
                 moved.push(path);
                 // Catch a save between preflight and rename, including ignored or
                 // normalized bytes. Never discard a different original.
-                let actual = git(
-                    root,
-                    &[
-                        "hash-object",
-                        "--no-filters",
-                        "--",
-                        backup.to_str().unwrap_or(""),
-                    ],
-                    None,
-                )?;
-                let expected = git(root, &["rev-parse", &format!("{after}:./{path}")], None)?;
-                if actual != expected {
+                if !matches_blob(root, &backup, &expected[path]) {
                     bail!("changed during undo");
                 }
             }
@@ -449,7 +457,13 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
                 .is_ok();
         }
         for path in moved {
-            complete &= std::fs::hard_link(originals.join(path), root.join(path)).is_ok();
+            // Keep the recovery file independent of future in-place editor saves.
+            // Install a copy without clobbering a concurrently recreated path.
+            let copy = recovery.join("rollback").join(path);
+            complete &= std::fs::create_dir_all(copy.parent().unwrap())
+                .and_then(|_| std::fs::copy(originals.join(path), &copy))
+                .and_then(|_| std::fs::hard_link(&copy, root.join(path)))
+                .is_ok();
         }
         let key = if complete {
             "undo_restored"
@@ -789,6 +803,8 @@ mod tests {
             .unwrap()
             .path();
         assert!(error.to_string().contains(&*recovery.to_string_lossy()));
+        // A later in-place save must not rewrite the recovery copy.
+        std::fs::write(root.join("edit"), "newer").unwrap();
         assert_eq!(
             std::fs::read(recovery.join("originals/added")).unwrap(),
             b"new"
@@ -875,6 +891,26 @@ mod tests {
         std::fs::write(root.join("f/new"), "turn").unwrap();
         let _ = finish_selected(root, "chat", &id, |_, path, _, _| path == "f/new");
         assert!(!can_undo(root, "chat", &id));
+    }
+
+    #[test]
+    fn a_save_hidden_by_git_normalization_is_a_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        std::fs::write(root.join(".gitattributes"), "edit text eol=lf\n").unwrap();
+        std::fs::write(root.join("edit"), "before\n").unwrap();
+        let id = begin(root, "chat", 1).unwrap();
+        std::fs::write(root.join("edit"), "after\n").unwrap();
+        finish(root, "chat", &id).unwrap();
+        std::fs::write(root.join("edit"), "after\r\n").unwrap();
+        let error = undo(root, "chat", &id).unwrap_err();
+        assert!(
+            error.to_string().contains("edit changed after this turn"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"after\r\n");
+        assert!(can_undo(root, "chat", &id));
     }
 
     #[test]
