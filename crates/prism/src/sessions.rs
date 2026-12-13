@@ -233,7 +233,8 @@ pub fn start_in(ws: &Workspace, rpc: Option<&dyn Clock>, o: &StartOpts) -> Resul
     // One holder per saved chat: whoever opens it while a holder runs it (or is being started
     // for it, by another device) gets that holder. The lock is held until the new holder's state
     // is written, so the next one to look finds it.
-    let _claim = match o.chat.filter(|c| *c != "new") {
+    let saved = o.chat.filter(|c| *c != "new");
+    let _claim = match saved {
         Some(chat) => {
             let path = detached::chat_lock(ws, chat);
             let lock = loop {
@@ -275,14 +276,21 @@ pub fn start_in(ws: &Workspace, rpc: Option<&dyn Clock>, o: &StartOpts) -> Resul
         &paths.log(),
         Some(&format!("prism-{id}")),
     )?;
-    wait_ready(ws, &paths, &id, clock, rpc.is_none())
+    wait_ready(ws, &paths, &id, saved, clock, rpc.is_none())
         .with_context(|| format!("starting {id}, see {}", paths.log().display()))?;
     Ok(id)
 }
 
 // Revalidate after the process probe. A pid change or an old Idle snapshot
 // is never proof the replacement is ready.
-fn wait_ready(ws: &Workspace, paths: &Paths, id: &str, clock: &dyn Clock, cli: bool) -> Result<()> {
+fn wait_ready(
+    ws: &Workspace,
+    paths: &Paths,
+    id: &str,
+    chat: Option<&str>,
+    clock: &dyn Clock,
+    cli: bool,
+) -> Result<()> {
     let cfg = detached::settings(ws);
     let mut reason = anyhow::anyhow!("startup timed out");
     while clock.elapsed() < START_LIMIT {
@@ -314,7 +322,10 @@ fn wait_ready(ws: &Workspace, paths: &Paths, id: &str, clock: &dyn Clock, cli: b
                 }
                 bail!("holder {}", s.status.name());
             }
-            Ok(Some(_)) if clock.elapsed() < START_LIMIT => return Ok(()),
+            Ok(Some(s)) if clock.elapsed() < START_LIMIT => {
+                anyhow::ensure!(chat.is_none_or(|id| id == s.chat), "holder changed chats");
+                return Ok(());
+            }
             Ok(_) => reason = anyhow::anyhow!("startup timed out"),
             Err(e) => reason = e,
         }
@@ -342,7 +353,7 @@ fn chat_holder(ws: &Workspace, chat: &str, clock: &dyn Clock) -> Result<Option<S
             clock.pause();
             continue;
         }
-        wait_ready(ws, &paths, &s.id, clock, false)
+        wait_ready(ws, &paths, &s.id, Some(chat), clock, false)
             .with_context(|| format!("opening {}, see {}", s.id, paths.log().display()))?;
         return Ok(Some(s.id));
     }
@@ -390,7 +401,7 @@ fn touch(state: &Mutex<State>, f: impl FnOnce(&mut State)) {
 struct Ctx {
     owner: Arc<Mutex<Option<Owner>>>,
     paths: Paths,
-    log: Arc<Mutex<EventLog>>,
+    log: Arc<std::sync::OnceLock<Mutex<EventLog>>>,
     state: Arc<Mutex<State>>,
     ended: Arc<AtomicBool>,
     /// The project's folder, for notifications.
@@ -483,11 +494,15 @@ impl Ctx {
 
     /// Log an event for every viewer.
     fn emit(&self, event: &Event) -> u64 {
+        // Reading a long history can take time. Leave heartbeats free to run.
+        let log = self
+            .log
+            .get_or_init(|| Mutex::new(EventLog::open(&self.paths)));
         let owner = self.owner.lock().unwrap();
         if owner.is_none() {
             return 0;
         }
-        let seq = self.log.lock().unwrap().append(event).unwrap_or_else(|e| {
+        let seq = log.lock().unwrap().append(event).unwrap_or_else(|e| {
             eprintln!("{e:#}");
             0
         });
@@ -788,7 +803,7 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
     let cx = Ctx {
         owner: Arc::new(Mutex::new(Some(owner))),
         paths: paths.clone(),
-        log: Arc::new(Mutex::new(EventLog::open(&paths))),
+        log: Arc::default(),
         state: Arc::new(Mutex::new(initial)),
         ended: Arc::new(AtomicBool::new(false)),
         root: ws.root.clone(),
@@ -816,7 +831,12 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
             }
         });
         let _ = done.send(detached::settings(&ws).heartbeat_secs);
-        let result = run_holder(&cx, ws, o);
+        let result = run_holder(&cx, ws, o).inspect_err(|e| {
+            cx.emit(&Event::Error {
+                message: format!("{e:#}"),
+            });
+            cx.set_status(Status::Error);
+        });
         drop(done);
         result
     })
@@ -824,48 +844,32 @@ pub fn serve(id: &str, mut o: Serve) -> Result<()> {
 
 fn run_holder(cx: &Ctx, ws: Workspace, o: Serve) -> Result<()> {
     if o.routed || o.chat.is_some() {
-        let start = context::expose_binary_on_path().and_then(|()| Setup::load(&ws).map(drop));
-        return match start {
-            Ok(_) => {
-                let start = o.takeover;
-                let (driver, worker) = Routed::new(cx.clone(), ws, o)?;
-                cx.ready()?;
-                hold(cx, driver, start)?;
-                // A deleted workspace can also end the poll loop, without a backend EOF.
-                if cx.ended.load(Ordering::SeqCst) {
-                    let _ = worker.join();
-                }
-                Ok(())
-            }
-            Err(e) => fail(cx, &e),
-        };
-    }
-    match open_session(&ws, o.model.as_deref()) {
-        Ok((control, events, model_name)) => {
-            touch(&cx.state, |s| s.model = model_name);
-            cx.ready()?;
-            let end = cx.clone();
-            cx.pump(control.clone(), events, |_| {}, move || end.session_ended());
-            hold(
-                cx,
-                Plain {
-                    cx: cx.clone(),
-                    control,
-                    stopping: false,
-                },
-                None,
-            )
+        context::expose_binary_on_path()?;
+        Setup::load(&ws)?;
+        let start = o.takeover;
+        let (driver, worker) = Routed::new(cx.clone(), ws, o)?;
+        cx.ready()?;
+        hold(cx, driver, start)?;
+        // A deleted workspace can also end the poll loop, without a backend EOF.
+        if cx.ended.load(Ordering::SeqCst) {
+            let _ = worker.join();
         }
-        Err(e) => fail(cx, &e),
+        return Ok(());
     }
-}
-
-fn fail(cx: &Ctx, e: &anyhow::Error) -> Result<()> {
-    cx.emit(&Event::Error {
-        message: format!("{e:#}"),
-    });
-    cx.set_status(Status::Error);
-    Ok(())
+    let (control, events, model_name) = open_session(&ws, o.model.as_deref())?;
+    touch(&cx.state, |s| s.model = model_name);
+    cx.ready()?;
+    let end = cx.clone();
+    cx.pump(control.clone(), events, |_| {}, move || end.session_ended());
+    hold(
+        cx,
+        Plain {
+            cx: cx.clone(),
+            control,
+            stopping: false,
+        },
+        None,
+    )
 }
 
 fn open_session(
@@ -1533,39 +1537,36 @@ impl Worker {
             reloadable: prism_core::reload::Reloadable::load(&self.ws).ok(),
             ..Chat::default()
         };
-        if let Ok(cfg) = prism_core::config::Config::load(&self.ws) {
-            if cfg.topics.enabled {
-                c.topics = if chat == "new" {
-                    prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, resume)
-                        .ok()
-                        .map(|mut t| {
-                            // A conversation carried over from a holder without a record: its
-                            // messages come from Claude's own transcript (a backend that keeps
-                            // none leaves the record empty).
-                            if let Some(sid) = resume.filter(|s| !s.is_empty()) {
-                                if prism_core::backend::kind_of(&cfg, &cfg.backend) == "claude-cli"
-                                {
-                                    let dirs = prism_core::claude::transcript::config_dirs();
-                                    let (turns, at) =
-                                        prism_core::claude::transcript::load(&dirs, sid);
-                                    let turns: Vec<_> = turns
-                                        .into_iter()
-                                        .map(|x| (x.user, x.answer, x.msg))
-                                        .collect();
-                                    t.seed(&turns, at);
-                                }
-                            }
-                            t
-                        })
-                } else {
-                    // A record its holder died before filling gets its messages back.
-                    prism_core::topics::Topics::seed_from_transcript(&self.ws, &cfg.topics, chat);
-                    prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
-                };
-            }
+        let cfg = prism_core::config::Config::load(&self.ws)?;
+        if cfg.topics.enabled {
+            c.topics = Some(if chat == "new" {
+                let mut t =
+                    prism_core::topics::Topics::open(&self.ws, &cfg.topics, &cfg.backend, resume)?;
+                // A conversation carried over from a holder without a record: its
+                // messages come from Claude's own transcript (a backend that keeps
+                // none leaves the record empty).
+                if let Some(sid) = resume.filter(|s| !s.is_empty()) {
+                    if prism_core::backend::kind_of(&cfg, &cfg.backend) == "claude-cli" {
+                        let dirs = prism_core::claude::transcript::config_dirs();
+                        let (turns, at) = prism_core::claude::transcript::load(&dirs, sid);
+                        let turns: Vec<_> = turns
+                            .into_iter()
+                            .map(|x| (x.user, x.answer, x.msg))
+                            .collect();
+                        t.seed(&turns, at);
+                    }
+                }
+                t
+            } else {
+                // A record its holder died before filling gets its messages back.
+                prism_core::topics::Topics::seed_from_transcript(&self.ws, &cfg.topics, chat);
+                prism_core::topics::Topics::open_chat(&self.ws, &cfg.topics, &cfg.backend, chat)
+                    .context("cannot open saved chat")?
+            });
         }
         if let Some(t) = &c.topics {
             let (id, session) = (t.index.chat.clone(), t.index.current().session.clone());
+            anyhow::ensure!(chat == "new" || id == chat, "wrong saved chat");
             self.cx
                 .owner
                 .lock()
@@ -4007,6 +4008,30 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_saved_chat_cannot_open_as_an_empty_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut worker, _) = paused_chat(dir.path());
+        assert!(worker.open_chat("gone", None, false).is_err());
+    }
+
+    #[test]
+    fn a_different_chat_cannot_signal_readiness_for_the_one_being_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (id, paths) = detached::create(&ws).unwrap();
+        let mut s = State::new(&id, "");
+        s.chat = "saved".into();
+        paths.write_state(&s).unwrap();
+        let clock = TestClock(Default::default(), |_| {
+            let mut other = s.clone();
+            other.chat = "different".into();
+            other.status = Status::Idle;
+            paths.write_state(&other).unwrap();
+        });
+        assert!(chat_holder(&ws, "saved", &clock).is_err());
+    }
+
+    #[test]
     fn reuse_waits_for_a_ready_owner() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path());
@@ -4028,7 +4053,7 @@ mod tests {
         // state cannot buy another budget or report the prior Idle as ready.
         let _lock = paths.lock_state().unwrap();
         let clock = TestClock(28.into(), |_| {});
-        let err = wait_ready(&ws, &paths, &id, &clock, false).unwrap_err();
+        let err = wait_ready(&ws, &paths, &id, Some("saved"), &clock, false).unwrap_err();
         assert!(err.to_string().contains("busy"));
         assert_eq!(clock.elapsed(), START_LIMIT);
     }
@@ -4046,7 +4071,7 @@ mod tests {
         let cx = Ctx {
             owner: Arc::new(Mutex::new(Some(Owner::claim(&paths).unwrap()))),
             paths: paths.clone(),
-            log: Arc::new(Mutex::new(EventLog::open(&paths))),
+            log: Arc::default(),
             state: Arc::new(Mutex::new(State::new(&id, ""))),
             ended: Arc::new(AtomicBool::new(false)),
             root: root.to_owned(),
@@ -4167,7 +4192,7 @@ mod tests {
         let cx = Ctx {
             owner: Arc::new(Mutex::new(Some(Owner::claim(&paths).unwrap()))),
             paths: paths.clone(),
-            log: Arc::new(Mutex::new(EventLog::open(&paths))),
+            log: Arc::default(),
             state: Arc::new(Mutex::new(State::new("x", ""))),
             ended: Arc::new(AtomicBool::new(false)),
             root: root.clone(),

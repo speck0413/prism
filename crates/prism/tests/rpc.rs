@@ -3592,21 +3592,23 @@ fn a_saved_server_key_cannot_follow_an_address_change_into_a_probe() {
 
 #[test]
 fn a_slow_start_keeps_the_viewer_and_admits_each_cid_in_order() {
-    use prism_core::detached::{Paths, State, Status};
+    use prism_core::detached::{Paths, Status};
     let t = T::new();
     let mut r = Rpc::open(&t);
     let p = path(&t);
-    let id = "s102";
+    let start = r.call("session.start", json!({"path": p, "chat": "new"}));
+    let id = start["id"].as_str().unwrap();
     let paths = Paths {
         dir: t.live_dir(&t.proj(), id),
     };
-    std::fs::create_dir_all(&paths.dir).unwrap();
-    let mut state = State::new(id, "");
-    state.build = "current".into();
-    paths.write_state(&state).unwrap();
     r.send("session.attach", json!({"path": p, "id": id}));
     r.note("session.viewers");
+    // Hold publication at Starting while the real poll loop and fake
+    // backend are available to catch any premature admission.
     let guard = paths.lock_state().unwrap();
+    let mut state = paths.load_state().unwrap();
+    state.status = Status::Starting;
+    guard.write(&state).unwrap();
     let sends = ["first", "second", "first"].map(|text| {
         r.send(
             "session.send",
@@ -3616,6 +3618,10 @@ fn a_slow_start_keeps_the_viewer_and_admits_each_cid_in_order() {
     std::thread::sleep(Duration::from_secs(3));
     assert!(!paths.inbox().exists());
     assert_eq!(paths.count_viewers(), 1);
+    assert!(
+        r.rx.try_iter().all(|msg| msg.get("id").is_none()),
+        "early response"
+    );
     state.status = Status::Idle;
     guard.write(&state).unwrap();
     drop(guard);
@@ -3631,7 +3637,12 @@ fn a_slow_start_keeps_the_viewer_and_admits_each_cid_in_order() {
             .collect::<Vec<_>>(),
         ["first", "second"]
     );
-    r.call("session.detach", json!({"id": id}));
+    t.wait_text(&t.proj(), id, "echo second");
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    assert_eq!(t.texts(&t.proj(), id), ["echo first", "echo second"]);
     r.close();
 }
 
