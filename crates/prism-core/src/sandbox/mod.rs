@@ -404,11 +404,16 @@ impl GateRules {
 /// the whole machine read-only, writes only in the writable folders (read-only folders on top of
 /// them again: deny beats allow), no network unless asked, gone with its parent. Pure.
 pub fn bwrap_args(r: &GateRules, cmd: &str) -> Vec<String> {
-    bwrap_wrap(r, &["sh".into(), "-c".into(), cmd.into()])
+    // gate_command starts the session before bwrap forks its child.
+    bwrap(r, &["sh".into(), "-c".into(), cmd.into()], false)
 }
 
-/// [`bwrap_args`] for any command line.
+/// Agents start their own session inside bubblewrap.
 pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
+    bwrap(r, argv, true)
+}
+
+fn bwrap(r: &GateRules, argv: &[String], new_session: bool) -> Vec<String> {
     let s = |p: &Path| p.display().to_string();
     let mut a: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         .map(String::from)
@@ -429,16 +434,11 @@ pub fn bwrap_wrap(r: &GateRules, argv: &[String]) -> Vec<String> {
             a.extend(["--ro-bind".into(), "/dev/null".into(), s(h)]);
         }
     }
-    a.extend(
-        [
-            "--unshare-user",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--new-session",
-            "--die-with-parent",
-        ]
-        .map(String::from),
-    );
+    a.extend(["--unshare-user", "--unshare-pid", "--unshare-ipc"].map(String::from));
+    if new_session {
+        a.push("--new-session".into());
+    }
+    a.push("--die-with-parent".into());
     if !r.network {
         a.push("--unshare-net".into());
     }
@@ -888,6 +888,23 @@ pub fn gate_command(
     c.envs(set);
     if *mode != GateMode::Bwrap {
         c.current_dir(&ws.root);
+    }
+    // Start the whole sandbox in a fresh session. Asking bwrap's inner
+    // process to do this instead splits the gate from Stop's tracked group.
+    #[cfg(unix)]
+    if *mode == GateMode::Bwrap {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and only changes this child.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        crate::engine::own_group(&mut c);
     }
     c
 }
@@ -1528,14 +1545,13 @@ mod tests {
             j.find("--bind /h/.cache").unwrap() < j.find("--ro-bind /h/.cargo/bin").unwrap(),
             "{j}"
         );
-        for f in [
-            "--unshare-net",
-            "--die-with-parent",
-            "--unshare-pid",
-            "--new-session",
-        ] {
+        for f in ["--unshare-net", "--die-with-parent", "--unshare-pid"] {
             assert!(a.iter().any(|x| x == f), "{f} in {j}");
         }
+        assert!(!a.iter().any(|x| x == "--new-session"));
+        assert!(bwrap_wrap(&rules(false), &["agent".into()])
+            .iter()
+            .any(|x| x == "--new-session"));
         assert!(j.ends_with("--chdir /w sh -c echo hi"), "{j}");
         assert_eq!(a.last().unwrap(), "echo hi");
         assert!(!bwrap_args(&rules(true), "x")
@@ -1722,19 +1738,24 @@ mod tests {
             eprintln!("skipped: bwrap cannot run on this machine");
             return;
         }
-        let marker = "sleep 987.654";
+        // Match the actual child, never the enclosing command line or a
+        // sleeper belonging to another test process.
+        let seconds = format!("90.{}", std::process::id());
+        let marker = format!("sleep {seconds}");
+        let sleeper = format!("sleep\0{seconds}\0");
         let alive = || {
             std::fs::read_dir("/proc")
                 .unwrap()
                 .flatten()
                 .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
-                .any(|c| String::from_utf8_lossy(&c).contains(marker))
+                .any(|c| c == sleeper.as_bytes())
         };
         let tmp = tempfile::tempdir().unwrap();
         let ws_dir = tmp.path().join("ws");
         std::fs::create_dir_all(&ws_dir).unwrap();
         let log = ws_dir.join("log.txt");
         let runner = {
+            let marker = marker.clone();
             let ws_dir = ws_dir.clone();
             let log = log.clone();
             std::thread::spawn(move || {
@@ -1763,7 +1784,7 @@ mod tests {
                 .into_iter()
                 .filter(|g| {
                     std::fs::read(format!("/proc/{g}/cmdline"))
-                        .map(|c| String::from_utf8_lossy(&c).contains(marker))
+                        .map(|c| String::from_utf8_lossy(&c).contains(&marker))
                         .unwrap_or(false)
                 })
                 .collect()

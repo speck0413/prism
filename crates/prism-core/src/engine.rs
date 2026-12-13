@@ -71,9 +71,9 @@ pub(crate) fn kill_group(pgid: u32) {
         if !may_signal_group(pgid, own_pgid()) {
             return;
         }
-        let _ = Command::new("sh")
-            .args(["-c", "kill -s KILL -- -$0 2>/dev/null", &pgid.to_string()])
-            .status();
+        // SAFETY: the guard above checks the signed range and excludes the
+        // special targets and our own group. A negative PID names the group.
+        unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
     }
     #[cfg(windows)]
     {
@@ -86,18 +86,15 @@ pub(crate) fn kill_group(pgid: u32) {
 /// The prism's own process group id.
 #[cfg(unix)]
 fn own_pgid() -> u32 {
-    extern "C" {
-        fn getpgrp() -> i32;
-    }
     // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
-    u32::try_from(unsafe { getpgrp() }).unwrap_or(0)
+    u32::try_from(unsafe { libc::getpgrp() }).unwrap_or(0)
 }
 
 /// A group may be signalled only when it is a real child group: never 0 or 1 (`-0`/`-1` would
 /// address the caller's group or every process) and never the prism's own group.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn may_signal_group(pgid: u32, own: u32) -> bool {
-    pgid > 1 && pgid != own
+    pgid > 1 && pgid != own && i32::try_from(pgid).is_ok()
 }
 
 #[cfg(unix)]
@@ -1282,6 +1279,7 @@ mod tests {
         assert!(!super::may_signal_group(1, 500));
         assert!(!super::may_signal_group(500, 500));
         assert!(super::may_signal_group(501, 500));
+        assert!(!super::may_signal_group(u32::MAX, 500));
     }
 
     #[cfg(unix)]

@@ -146,8 +146,6 @@ fn run_check_in(
     };
     let tmp = crate::tmp::CallTmp::new(ws);
     let mut command = crate::sandbox::gate_command(cfg, ws, tmp.env_path(), mode, cmd);
-    // Its own process group, so whatever the check started can be stopped with it.
-    crate::engine::own_group(&mut command);
     for (k, v) in env {
         // Git bash on Windows takes forward slashes in a path it is handed.
         let v = if cfg!(windows) {
