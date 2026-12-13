@@ -306,7 +306,7 @@ mod tests {
             "{\"mcpServers\":{}}"
         );
         let system = std::fs::read_to_string(h.join("prompts/system.md")).unwrap();
-        assert!(system.contains("{{context}}"));
+        assert!(!system.contains("{{context}}") && !system.contains("{{cwd}}"));
         assert!(std::fs::read_to_string(h.join("prism.toml"))
             .unwrap()
             .contains("permission_mode"));

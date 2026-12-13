@@ -514,6 +514,8 @@ impl Setup {
             let text = req.spec.meta.append_system.take().unwrap_or_default();
             req.spec.meta.append_system = Some(format!("{text}{notes}"));
             req.spec.meta.own_tools = true;
+        } else {
+            req.spec.meta.first_input = crate::prompt::workspace_context(ws, &self.config, true)?;
         }
         let prompt = format!("{}{notes}", crate::prompt::render_lean(ws, &tools)?);
         req.spec.system_prompt = prompt;

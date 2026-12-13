@@ -1677,11 +1677,14 @@ fn a_rule_kept_mid_chat_reaches_the_same_chats_next_turn() {
     assert_eq!(t.fake_calls(), 2);
     let b = argv(&t, 2);
     assert!(b.iter().any(|x| x == "--resume"), "{b:?}");
+    assert!(!b.join(" ").contains("<memory>"));
+    let input: Value = serde_json::from_str(&tfile(&t, "live-input")).unwrap();
+    let text = input["message"]["content"].as_str().unwrap();
     assert!(
-        b.iter()
-            .any(|x| x.contains("<memory>\n- totals show two decimals\n</memory>")),
-        "{b:?}"
+        text.contains("<memory>\n- totals show two decimals\n</memory>"),
+        "{text}"
     );
+    assert!(text.ends_with("</cwd>\n\nthree"));
     r.call(
         "session.control",
         json!({"path": p, "id": id, "cmd": "stop"}),

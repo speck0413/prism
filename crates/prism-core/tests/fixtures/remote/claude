@@ -45,8 +45,9 @@ model=fake
 prev=
 for a in "$@"; do [ "$prev" = --model ] && model=$a; prev=$a; done
 inited=0
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
+  printf '%s\n' "$line" > "$D/live-input"
   full=$(content "$line")
   # The device block of the web app (see `modes::with_device`) is kept apart: the commands of the
   # tests below key on the person's own words; the whole line is in "$D/live-last".

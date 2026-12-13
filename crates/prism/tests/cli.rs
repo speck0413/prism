@@ -127,7 +127,7 @@ turns=0
 model=""; prev=""
 for a in "$@"; do [ "$prev" = "--model" ] && model="$a"; prev="$a"; done
 echo "$model" >> "$D/models.log"
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "recv:$text" >> "$D/order.log"
@@ -377,7 +377,7 @@ printf '%s\0' "$@" > "$D/argv.$n"
 sid="live-$n"; prev=""
 for a in "$@"; do [ "$prev" = "--resume" ] && sid="$a"; prev="$a"; done
 inited=0
-content() { printf '%s' "$1" | sed 's/.*"content":"\([^"]*\)".*/\1/'; }
+content() { printf '%s' "$1" | sed 's|.*</cwd>\\n\\n|"content":"|;s/.*"content":"\([^"]*\)".*/\1/'; }
 while IFS= read -r line; do
   text=$(content "$line")
   echo "$line" >> "$D/raw.log"
@@ -1086,7 +1086,7 @@ fn ask_passes_the_isolating_flags() {
     assert!(argv.contains(&"--strict-mcp-config".to_string()));
     assert!(argv.contains(&"--disable-slash-commands".to_string()));
     assert!(!argv.contains(&"--mcp-config".to_string()));
-    assert!(argv[at("--system-prompt") + 1].contains("<cwd>"));
+    assert!(!argv[at("--system-prompt") + 1].contains("<cwd>"));
     assert_eq!(argv[at("--tools") + 1], "Read,Edit,Write,Bash");
     assert_eq!(argv[at("--model") + 1], "haiku");
     assert_eq!(argv[at("--resume") + 1], "abc");
@@ -1321,7 +1321,8 @@ fn memory_is_written_only_on_request_and_reaches_the_prompt() {
     );
     env.ok(&["ask", "hi"]);
     let argv = env.argv();
-    let sys = flag_of(&argv, "--system-prompt");
+    assert!(!flag_of(&argv, "--system-prompt").contains("<memory>"));
+    let sys = prompt_of(&argv);
     assert!(
         sys.contains("<memory>\n- use tabs\n- ship on fridays\n</memory>\n"),
         "{sys}"
@@ -1665,10 +1666,7 @@ fn before_turn_edits_prompt_model_and_tools_for_ask() {
     );
     env.ok(&["ask", "hello"]);
     let argv = env.argv();
-    assert_eq!(
-        argv[argv.iter().position(|a| a == "-p").unwrap() + 1],
-        "hello [extra]"
-    );
+    assert!(prompt_of(&argv).ends_with("</cwd>\n\nhello [extra]"));
     assert_eq!(arg_after(&argv, "--model"), "opus");
     assert_eq!(arg_after(&argv, "--tools"), "Read,Edit,Write");
 }
@@ -2421,12 +2419,12 @@ fn watch_reloads_when_files_change() {
     chat.wait_for("echo one");
     env.ok(&["remember", "watched fact"]);
     chat.wait_for("files changed: reloaded memory");
-    chat.wait_for("restarting the session (system prompt changed)");
+    chat.wait_for("restarting the session (context changed)");
     chat.send("two");
     chat.wait_for("echo two");
     chat.finish();
     assert_eq!(flag_of(&env.call_at("t/argv.2"), "--resume"), "live-1");
-    assert!(flag_of(&env.call_at("t/argv.2"), "--system-prompt").contains("watched fact"));
+    assert!(env.read("t/raw.log").contains("watched fact"));
 }
 
 // ---- advisor ----

@@ -40,6 +40,7 @@ fn cli_exe_for(me: &Path) -> Option<PathBuf> {
 pub struct Setup {
     pub config: Config,
     pub system_prompt: String,
+    pub first_input: String,
     pub agents: Vec<Agent>,
     pub ext: Extensions,
     pub models: Models,
@@ -81,6 +82,7 @@ impl Setup {
         }
         let models = Models::new(&config);
         Ok(Self {
+            first_input: prompt::workspace_context(ws, &config, false)?,
             config,
             system_prompt,
             agents,
@@ -97,6 +99,7 @@ impl Setup {
         Self {
             config,
             system_prompt: String::new(),
+            first_input: String::new(),
             agents: Vec::new(),
             ext: Extensions::none(),
             models,
@@ -373,6 +376,12 @@ impl Setup {
             spec.meta.compaction_source = Some(eff.source);
         }
         spec.tools = turn.tools;
+        if spec.resume.is_none()
+            && spec.meta.append_system.is_none()
+            && !self.first_input.is_empty()
+        {
+            turn.prompt = format!("{}\n\n{}", self.first_input, turn.prompt);
+        }
         TurnRequest {
             spec,
             prompt: turn.prompt,
@@ -382,6 +391,9 @@ impl Setup {
     pub fn session(&self, ws: &Workspace, o: Overrides) -> SessionRequest {
         let mut spec = self.spec(ws, o);
         self.claude_code_context(ws, &mut spec, false);
+        if spec.meta.append_system.is_none() {
+            spec.meta.first_input.clone_from(&self.first_input);
+        }
         SessionRequest { spec }
     }
 
@@ -395,7 +407,7 @@ impl Setup {
         {
             return;
         }
-        match prompt::claude_code_append(ws, &self.config, lean) {
+        match prompt::workspace_context(ws, &self.config, lean) {
             Ok(text) => spec.meta.append_system = Some(text),
             Err(e) => {
                 eprintln!("warning: context not sent in claude-code mode: {e:#}");

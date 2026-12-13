@@ -118,6 +118,7 @@ pub struct Reloadable {
 #[derive(PartialEq)]
 struct SpecKey {
     system_prompt: String,
+    first_input: String,
     tools: Vec<String>,
     agents: String,
     mcp: Snapshot,
@@ -137,6 +138,7 @@ impl Reloadable {
                 models: crate::models::Models::new(&config),
                 config,
                 system_prompt: String::new(),
+                first_input: String::new(),
                 agents: Vec::new(),
                 ext: crate::ext::Extensions::none(),
                 gates: crate::trust::Gates::take(ws),
@@ -203,6 +205,7 @@ impl Reloadable {
         let backend = &s.config.backend;
         SpecKey {
             system_prompt: s.system_prompt.clone(),
+            first_input: s.first_input.clone(),
             tools: s.config.effective_tools(!s.agents.is_empty()),
             agents: crate::agents::agents_json(&s.agents).to_string(),
             mcp: self.snapshot(Item::Mcp),
@@ -250,6 +253,10 @@ impl Reloadable {
                 }
                 Err(e) => report.warnings.push(format!("agents not reloaded: {e:#}")),
             }
+            match crate::prompt::workspace_context(&self.ws, &self.setup.config, false) {
+                Ok(text) => self.setup.first_input = text,
+                Err(e) => report.warnings.push(format!("context not reloaded: {e:#}")),
+            }
             match crate::prompt::render_workspace(
                 &self.ws,
                 &self.setup.config,
@@ -274,6 +281,7 @@ impl Reloadable {
         let after = self.spec_key();
         for (name, differs) in [
             ("system prompt", before.system_prompt != after.system_prompt),
+            ("context", before.first_input != after.first_input),
             ("tools", before.tools != after.tools),
             ("subagents", before.agents != after.agents),
             (

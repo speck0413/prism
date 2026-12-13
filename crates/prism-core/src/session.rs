@@ -184,12 +184,17 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
         });
         let can_resume = backend.capabilities().resume;
         let mut session_id = spec.resume.clone();
+        let mut first = true;
         let mut queue: Vec<String> = Vec::new();
         let (mut running, mut closing) = (false, false);
         loop {
             if !running && !queue.is_empty() {
                 let mut call = spec.clone();
                 call.resume = if can_resume { session_id.clone() } else { None };
+                if (first || call.resume.is_none()) && !call.meta.first_input.is_empty() {
+                    queue.insert(0, call.meta.first_input.clone());
+                }
+                first = false;
                 let turn = TurnRequest {
                     spec: call,
                     prompt: queue.join("\n\n"),

@@ -23,5 +23,3 @@ You are a coding agent in prism.
 - Trust a subagent's report only after verifying the key claims.
 {{/subagents}}
 </rules>
-{{context}}
-<cwd>{{cwd}}</cwd>

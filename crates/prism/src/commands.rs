@@ -1648,6 +1648,7 @@ pub fn canary(
     let models = models::Models::new(&config);
     let setup = Setup {
         system_prompt: protocol.system_prompt(),
+        first_input: String::new(),
         agents: vec![],
         ext: Extensions::none(),
         models,
@@ -1699,6 +1700,16 @@ pub fn canary(
     request.spec.allow.clear();
     if hard {
         request.spec.system_prompt = cn::hard_system_prompt(&scratch.root);
+        request.spec.meta.first_input = prism_core::templates::text(
+            None,
+            "claude-code-context",
+            &[
+                ("context", ""),
+                ("cwd", &scratch.root.display().to_string()),
+            ],
+        )
+        .trim()
+        .to_owned();
         request.spec.tools = cn::HARD_TOOLS.iter().map(|t| t.to_string()).collect();
         request.spec.allow = cn::HARD_ALLOW.iter().map(|t| t.to_string()).collect();
     }

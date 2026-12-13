@@ -50,14 +50,11 @@ pub fn render(template: &str, ctx: &PromptParts) -> String {
 /// Load the template and workspace state, then render.
 pub fn render_workspace(ws: &Workspace, config: &Config, has_agents: bool) -> Result<String> {
     let tools = config.effective_tools(has_agents);
-    let context = crate::context::section(ws, config)?;
-    render_with(ws, &tools, &context, has_agents)
+    render_with(ws, &tools, has_agents)
 }
 
-/// What claude-code mode adds to Claude Code's own prompt besides the role text: the same context
-/// section own mode renders into system.md (rules we keep, inline rules, the manifest) and the
-/// working folder, from the `claude-code-context` template. `lean` is a chat turn's section.
-pub fn claude_code_append(ws: &Workspace, config: &Config, lean: bool) -> Result<String> {
+/// Workspace-specific input. Own mode sends it on the first message, native mode appends it.
+pub fn workspace_context(ws: &Workspace, config: &Config, lean: bool) -> Result<String> {
     let context = if lean {
         crate::context::section_inlining(ws, 0)?
     } else {
@@ -75,16 +72,10 @@ pub fn claude_code_append(ws: &Workspace, config: &Config, lean: bool) -> Result
 /// The prompt of a chat turn with its own tools: no subagents, and rules and memory left in the
 /// manifest instead of inlined.
 pub fn render_lean(ws: &Workspace, tools: &[String]) -> Result<String> {
-    let context = crate::context::section_inlining(ws, 0)?;
-    render_with(ws, tools, &context, false)
+    render_with(ws, tools, false)
 }
 
-fn render_with(
-    ws: &Workspace,
-    tools: &[String],
-    context: &str,
-    has_agents: bool,
-) -> Result<String> {
+fn render_with(ws: &Workspace, tools: &[String], has_agents: bool) -> Result<String> {
     let path = ws.system_prompt_path();
     let template =
         crate::text::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -92,10 +83,14 @@ fn render_with(
     let ctx = PromptParts {
         tools,
         tool_notes: &notes,
-        context,
+        context: "",
         cwd: &ws.root,
         subagents: has_agents,
     };
+    // Projects keep their installed templates across upgrades.
+    let template = template
+        .replace("<cwd>{{cwd}}</cwd>", "")
+        .replace("{{cwd}}", "");
     Ok(render(&template, &ctx))
 }
 
@@ -186,7 +181,7 @@ mod tests {
         let t = tools(&["Read", "Bash"]);
         let out = render(TEMPLATE, &parts(&t, ""));
         assert!(out.contains("- Read: Read file contents\n- Bash: Execute bash commands"));
-        assert!(out.ends_with("</rules>\n<cwd>/w</cwd>"), "{out}");
+        assert!(out.ends_with("</rules>"), "{out}");
         assert!(!out.contains("{{"));
         assert!(!out.contains("\n\n\n"));
     }
@@ -261,13 +256,10 @@ mod tests {
     }
 
     #[test]
-    fn context_section_sits_between_rules_and_cwd() {
+    fn default_system_omits_workspace_context() {
         let t = tools(&["Read"]);
         let out = render(TEMPLATE, &parts(&t, "<memory>\nx\n</memory>"));
-        assert!(
-            out.contains("</rules>\n<memory>\nx\n</memory>\n<cwd>/w</cwd>"),
-            "{out}"
-        );
+        assert!(out.ends_with("</rules>"), "{out}");
     }
 
     #[test]
@@ -288,9 +280,10 @@ mod tests {
         std::fs::write(tmp.path().join("sub/AGENTS.md"), "nested").unwrap();
         let ws = Workspace::at(tmp.path());
         let out = render_workspace(&ws, &Config::default(), true).unwrap();
+        assert!(out.contains("- Agent: Delegate a task to a subagent"));
+        let out = workspace_context(&ws, &Config::default(), false).unwrap();
         assert!(out.contains("<file path=\"CLAUDE.md\">\nroot rules"));
         assert!(!out.contains("nested"));
-        assert!(out.contains("- Agent: Delegate a task to a subagent"));
         assert!(
             !out.contains("design:ui"),
             "the guides are the owner pack's"

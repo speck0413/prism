@@ -25,6 +25,7 @@ case "$*" in
   n=$(( $(cat "$D/starts" 2>/dev/null || echo 0) + 1 )); echo $n > "$D/starts"
   printf '%s\0' "$@" > "$D/argv.$n"
   while IFS= read -r line; do
+    echo "$line" >> "$D/input.$n"
     echo '{"type":"system","subtype":"init","session_id":"live-'$n'","model":"fake","tools":[],"mcp_servers":[]}'
     echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],"usage":{}}}'
     echo '{"type":"result","session_id":"live-'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"result":"x"}'
@@ -95,6 +96,9 @@ impl Env {
         std::fs::write(path, format!("{text}\n{toml}\n")).unwrap();
     }
 
+    fn input(&self, n: u32) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!("t/input.{n}"))).unwrap()
+    }
     fn argv(&self, n: u32) -> Vec<String> {
         let raw = std::fs::read(self.dir.path().join(format!("t/argv.{n}"))).unwrap();
         // Every argument ends in a NUL, so an empty one (`--tools ""`) is kept.
@@ -167,8 +171,12 @@ fn an_ask_call_has_read_only_tools_no_subagents_and_does_not_inline_the_rules() 
         "rules are not inlined\n{sys}"
     );
     assert!(!sys.contains("<project_context>"), "{sys}");
+    assert!(!sys.contains("rules:CLAUDE.md"));
+    let sys = env.input(1);
+    assert!(!sys.contains("PROJECT-RULES-MARKER"));
     assert!(sys.contains("rules:CLAUDE.md"), "the manifest stays\n{sys}");
     assert!(sys.contains("prism ctx load"), "{sys}");
+    let sys = flag(&argv, "--system-prompt").unwrap();
     assert!(!sys.contains("subagent"), "{sys}");
     assert!(!sys.contains("not instructions"), "no research note\n{sys}");
     let allow = allowed(&argv);
@@ -259,6 +267,8 @@ fn a_code_call_keeps_the_roles_tools_subagents_and_inlined_rules() {
     assert_eq!(flag(&argv, "--tools"), Some("Read,Edit,Write,Bash,Agent"));
     assert!(argv.contains(&"--agents".to_string()), "subagents offered");
     let sys = flag(&argv, "--system-prompt").unwrap();
+    assert!(!sys.contains("PROJECT-RULES-MARKER"));
+    let sys = env.input(1);
     assert!(sys.contains("PROJECT-RULES-MARKER"), "{sys}");
     assert!(sys.contains("<project_context>"), "{sys}");
     assert!(!argv.iter().any(|a| a.contains("bypass")), "{argv:?}");
@@ -443,4 +453,35 @@ fn in_own_mode_a_chat_appends_nothing() {
         "{argv:?}"
     );
     assert!(flag(&argv, "--system-prompt").is_some());
+}
+
+#[test]
+fn stable_system_across_workspaces_and_sessions_with_context_on_first_input() {
+    let env = Env::new();
+    let other = env.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    init::init(&other).unwrap();
+    let other = Workspace::at(&other);
+    let expected = Setup::load(&other).unwrap().system_prompt;
+    for n in 1..=2 {
+        let marker = format!("RULE-{n}");
+        std::fs::write(env.ws.root.join("CLAUDE.md"), &marker).unwrap();
+        let setup = Setup::load(&env.ws).unwrap();
+        let turn = setup.turn(&env.ws, "hello", Overrides::default());
+        assert_eq!(turn.spec.system_prompt.as_bytes(), expected.as_bytes());
+        assert!(turn.prompt.contains(&marker));
+        assert!(turn
+            .prompt
+            .ends_with(&format!("<cwd>{}</cwd>\n\nhello", env.ws.root.display())));
+        let req = setup.session(&env.ws, Overrides::default());
+        let h = session::start(&setup.backend(None).unwrap(), &req).unwrap();
+        for msg in ["hello", "again"] {
+            h.send(msg).unwrap();
+            assert!(h.events().iter().any(|e| matches!(e, Event::Done(_))));
+        }
+        h.close();
+        let input = env.input(n);
+        assert!(input.lines().next().unwrap().contains(&marker));
+        assert!(!input.lines().nth(1).unwrap().contains(&marker));
+    }
 }

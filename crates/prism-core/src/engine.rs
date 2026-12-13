@@ -112,6 +112,8 @@ pub(crate) fn own_group(_: &mut Command) {}
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    /// Workspace context to send with the first user message of a session.
+    pub first_input: String,
     pub task: Option<String>,
     /// What the call is for, in the person's words (a run's request), for the Runs list.
     pub label: Option<String>,

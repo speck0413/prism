@@ -232,12 +232,19 @@ impl Session {
     }
 
     fn send(&mut self, text: &str, card: bool) {
+        let prefix = &mut self.req.spec.meta.first_input;
+        let input = if prefix.is_empty() || text == "/compact" {
+            text.to_string()
+        } else {
+            format!("{prefix}\n\n{text}")
+        };
         let line = serde_json::json!({
             "type": "user",
-            "message": {"role": "user", "content": text},
+            "message": {"role": "user", "content": input},
         })
         .to_string();
         if self.write(&line) {
+            self.req.spec.meta.first_input.clear();
             return;
         }
         // The process died: start another, resuming the session, and try once more.
@@ -270,6 +277,8 @@ impl Session {
         }
         if !self.write(&line) {
             self.fail("could not write to the claude process".into());
+        } else {
+            self.req.spec.meta.first_input.clear();
         }
     }
 

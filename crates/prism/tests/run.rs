@@ -193,7 +193,12 @@ fn an_unattended_run_with_the_owner_pack_on_is_not_sent_the_video_rule_and_ends_
     let out = env.with(&["run", "--headless", "change the page title"], "");
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(
-        !env.stdin(1).to_lowercase().contains("video"),
+        !env.stdin(1)
+            .split_once("</cwd>")
+            .unwrap()
+            .1
+            .to_lowercase()
+            .contains("video"),
         "{}",
         env.stdin(1)
     );
@@ -1121,7 +1126,7 @@ fn without_git_a_run_is_judged_as_before() {
 }
 
 /// A project with a rule kept in `.prism/memory.md` and a mode setting; the run's first call argv.
-fn mode_run_argv(mode: &str) -> (Vec<String>, String) {
+fn mode_run_argv(mode: &str) -> (Vec<String>, String, String) {
     let env = Env::new(Some("test -f built"));
     env.write("CLAUDE.md", GOOD_RULES);
     env.write(
@@ -1138,12 +1143,16 @@ fn mode_run_argv(mode: &str) -> (Vec<String>, String) {
     )
     .unwrap();
     env.ok(&["run", "change the page title"]);
-    (env.call(1), env.workspace().display().to_string())
+    (
+        env.call(1),
+        env.workspace().display().to_string(),
+        env.stdin(1),
+    )
 }
 
 #[test]
 fn in_claude_code_mode_a_run_sends_the_rules_and_the_working_folder_in_the_appended_prompt() {
-    let (argv, cwd) = mode_run_argv("claude-code");
+    let (argv, cwd, _) = mode_run_argv("claude-code");
     assert!(!argv.contains(&"--system-prompt".to_string()), "{argv:?}");
     let sys = flag(&argv, "--append-system-prompt");
     assert!(sys.contains("PRISMRULE"), "{sys}");
@@ -1153,15 +1162,16 @@ fn in_claude_code_mode_a_run_sends_the_rules_and_the_working_folder_in_the_appen
 }
 
 #[test]
-fn in_own_mode_the_rules_stay_in_the_system_prompt_and_nothing_is_appended() {
-    let (argv, cwd) = mode_run_argv("own");
+fn in_own_mode_the_rules_start_the_first_message() {
+    let (argv, cwd, input) = mode_run_argv("own");
     assert!(
         !argv.contains(&"--append-system-prompt".to_string()),
         "{argv:?}"
     );
     let sys = flag(&argv, "--system-prompt");
-    assert!(sys.contains("PRISMRULE"), "{sys}");
-    assert!(sys.contains(&format!("<cwd>{cwd}</cwd>")), "{sys}");
+    assert!(!sys.contains("PRISMRULE") && !sys.contains(&cwd));
+    assert!(input.contains("PRISMRULE"));
+    assert!(input.contains(&format!("<cwd>{cwd}</cwd>")));
 }
 
 #[test]
