@@ -48,19 +48,31 @@ fn over_words(ws: &Workspace, n: usize, cap: usize) -> String {
 
 /// The rule an agent proposed: the final line of its reply, `SIGNAL: rule <one line>`.
 pub fn proposed(reply: &str) -> Option<String> {
+    let rule = rule_signal(reply)?;
+    let content = rule.trim_matches(['*', '`', '.', ' ', '"']);
+    if ["", "none", "n/a", "nothing"]
+        .iter()
+        .any(|s| content.eq_ignore_ascii_case(s))
+    {
+        return None;
+    }
+    Some(rule.to_string())
+}
+
+fn rule_signal(reply: &str) -> Option<&str> {
     let last = reply.lines().rev().find(|l| !l.trim().is_empty())?;
     let last = last.trim();
     let last = ["**", "*", "`"]
         .into_iter()
         .find_map(|mark| last.strip_prefix(mark)?.strip_suffix(mark))
         .unwrap_or(last);
-    let rule = last.trim().strip_prefix("SIGNAL: rule ")?.trim();
-    (!rule.is_empty()).then(|| rule.to_string())
+    let rest = last.trim().strip_prefix("SIGNAL: rule")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// The reply without its proposed-rule line (the card shows it); the text itself when it has none.
 pub fn without_proposal(reply: &str) -> String {
-    if proposed(reply).is_none() {
+    if rule_signal(reply).is_none() {
         return reply.to_string();
     }
     let mut lines: Vec<&str> = reply.lines().collect();
@@ -155,6 +167,11 @@ mod tests {
 
     #[test]
     fn a_proposed_rule_is_the_final_signal_line_only() {
+        for empty in ["none", "N/A", "Nothing.", "**None**", ""] {
+            let reply = format!("Done.\nSIGNAL: rule {empty}");
+            assert_eq!(proposed(&reply), None);
+            assert_eq!(without_proposal(&reply), "Done.");
+        }
         assert_eq!(
             proposed("Done.\n\nSIGNAL: rule totals show two decimals\n").as_deref(),
             Some("totals show two decimals")

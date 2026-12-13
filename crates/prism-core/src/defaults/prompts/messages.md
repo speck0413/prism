@@ -220,7 +220,7 @@ replay_stopped: Replay stopped: {{count}} {{what}} not sent.
 branch_name: {{name}} (branch)
 branch_note: Branched from {{place}} after message {{n}}.
 branched: Branched into a new chat: {{name}}
-chat_rule_note: If the person states something that should always hold in this project, end your reply with `SIGNAL: rule <the rule in one line>`; they choose whether to keep it.
+chat_rule_note: If the person states something that should always hold in this project, end your reply with `SIGNAL: rule <the rule in one line>`; they choose whether to keep it. If there is no rule to propose, omit the line entirely.
 rules_over: The rules are {{n}} characters, over the {{cap}} that are sent: the last ones are left out. Delete or shorten some.
 rules_full: The rules are full ({{n}} of {{cap}} characters). Delete or shorten one first.
 rule_card: Keep this as a rule for every later chat and run? "{{rule}}"
