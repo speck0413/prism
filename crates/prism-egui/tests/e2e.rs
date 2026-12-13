@@ -260,14 +260,22 @@ fn setup_adds_and_removes_things_and_extensions_need_a_trust_click() {
     wait_until(&mut h, "mcp gone", |h| !has(h, "Remove tool files"));
     click(&mut h, "Extensions section");
     // An extension is code: it loads only after the trust click, and the page warns about that.
-    prism_core::ext::new_extension(&env.ws(), "hello").unwrap();
-    click(&mut h, "Extensions section");
+    let file = prism_core::ext::new_extension(&env.ws(), "hello").unwrap();
+    let code = std::fs::read_to_string(file).unwrap();
     click(&mut h, "Reload everything");
-    wait_until(&mut h, "warning", |h| {
-        h.query_by_label_contains("runs with your rights").is_some()
+    // The list updates first. Reload then reports that it skipped the
+    // untrusted code. That banner moves the button under the pointer.
+    wait_until(&mut h, "the untrusted extension was skipped", |h| {
+        h.query_by_label_contains("Some settings couldn't be reloaded")
+            .is_some()
+            && h.query_by_label_contains("runs with your rights").is_some()
+            && has(h, "Not trusted yet")
     });
+    assert!(!prism_core::trust::is_trusted(&env.ws(), "hello.js", &code));
+    click(&mut h, "Dismiss");
     click(&mut h, "Trust extensions");
     wait_until(&mut h, "trusted", |h| has(h, "Extensions are trusted"));
+    assert!(prism_core::trust::is_trusted(&env.ws(), "hello.js", &code));
     shot(&mut h, "71-setup-extensions");
 }
 
@@ -998,24 +1006,43 @@ fn the_models_page_opens_after_model_choices_are_turned_on() {
 #[test]
 fn other_topic_on_the_card_sends_the_message_to_any_topic() {
     let (env, mut h) = card_env();
+    std::fs::write(env.path("t/hold.2"), "").unwrap();
     h.key_press(egui::Key::Num2);
     h.run_ok();
     h.key_press(egui::Key::Enter);
     h.run_ok();
     wait_until(&mut h, "second session", |_h| env.t("starts").trim() == "2");
+    // Starting a process and saving the answer are separate events. Switching
+    // topics between them would close the session we want to resume below.
+    let mixer = prism_core::topics::Index::all(&env.ws()).pop().unwrap();
+    assert!(mixer.current().session.is_empty());
+    std::fs::remove_file(env.path("t/hold.2")).unwrap();
+    let saved = |session: &str| {
+        prism_core::topics::Index::load(&env.ws(), &mixer.chat)
+            .is_some_and(|i| i.current().session == session)
+    };
+    wait_until(&mut h, "the mixer answer was saved", |h| {
+        saved("live-2") && !h.state().chat_busy()
+    });
     send_msg(&mut h, "/new-topic cooking");
+    wait_until(&mut h, "cooking topic", |h| {
+        h.query_by_label_contains("New topic \"cooking\"").is_some()
+    });
     send_msg(&mut h, "pasta recipe");
-    wait_until(&mut h, "third session", |_h| env.t("starts").trim() == "3");
-    wait_until(&mut h, "its turn's end", |h| !h.state().chat_busy());
+    wait_until(&mut h, "the recipe was saved", |h| {
+        saved("live-3") && !h.state().chat_busy()
+    });
     send_msg(&mut h, "I bought TV X");
     wait_until(&mut h, "move card", |h| has(h, "Other topic"));
     click(&mut h, "Other topic");
     click(&mut h, "Pick topic which audio mixer works with surround");
     shot(&mut h, "33-chat-topic-card-other");
     click(&mut h, "Go on");
-    wait_until(&mut h, "resumes the mixer topic", |_h| {
-        env.t("starts").trim() == "4" && env.t("argv.live.4").contains("--resume\0live-2")
+    wait_until(&mut h, "resumes the mixer topic", |h| {
+        saved("live-4") && !h.state().chat_busy()
     });
+    assert_eq!(env.t("starts").trim(), "4");
+    assert!(env.t("argv.live.4").contains("--resume\0live-2"));
 }
 
 #[test]
