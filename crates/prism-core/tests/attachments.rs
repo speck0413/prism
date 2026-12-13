@@ -149,5 +149,54 @@ fn a_text_page_is_available_without_vision() {
     );
     let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
     assert!(text.contains("Datasheet"), "{text}");
+    assert!(for_backend(&ws, &m, true).contains("1 page."));
     assert!(!for_backend(&ws, &m, true).contains("Datasheet"));
+}
+
+#[test]
+fn only_the_people_words_name_the_chat_and_deleting_it_removes_the_original_and_copy() {
+    use prism_core::{config::TopicsConfig, topic_edit::Editor, topics::Topics};
+    let (_t, ws) = workspace();
+    let cfg = TopicsConfig::default();
+    let mut t = Topics::open(&ws, &cfg, "claude", None).unwrap();
+    let f = stage(&ws, "notes.csv", b"a,b").unwrap();
+    let p = claim(&ws, &t.index.chat, &f).unwrap();
+    t.message_here(&modes::with_attachments(
+        Some(&ws),
+        std::slice::from_ref(&p),
+        "Compare parts",
+    ));
+    assert_eq!(t.index.name, "Compare parts");
+    Editor::new(&ws, &cfg).delete_chat(&t.index.chat).unwrap();
+    assert!(!ws.root.join(&p).exists() && !ws.root.join(format!("{p}.md")).exists());
+}
+
+#[test]
+fn slide_order_and_image_references_follow_office_relationships() {
+    let (_t, ws) = workspace();
+    let deck = archive(&[
+        (
+            "ppt/presentation.xml",
+            r#"<presentation xmlns:r="r"><sldId id="2" r:id="b"/><sldId id="1" r:id="a"/></presentation>"#,
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            r#"<rels><Relationship Id="a" Target="slides/slide1.xml"/><Relationship Id="b" Target="slides/slide2.xml"/></rels>"#,
+        ),
+        ("ppt/slides/slide1.xml", "<p><t>Last</t></p>"),
+        (
+            "ppt/slides/slide2.xml",
+            r#"<sp><p><t>Intro</t></p><blip embed="pic"/></sp>"#,
+        ),
+        (
+            "ppt/slides/_rels/slide2.xml.rels",
+            r#"<rels><Relationship Id="pic" Target="../media/diagram.png"/></rels>"#,
+        ),
+    ]);
+    let (p, _) = send(&ws, "ordered.pptx", &deck);
+    let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(
+        text.starts_with("# Intro") && text.contains("diagram.png"),
+        "{text}"
+    );
 }

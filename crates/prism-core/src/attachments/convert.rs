@@ -48,7 +48,12 @@ pub(super) fn write(dir: &Path, name: &str, kind: &str, data: &[u8]) -> Result<(
         _ => {
             let parts = parts(data)?;
             match kind {
-                "docx" => blocks(&mut md, xml(&parts, "word/document.xml")?.root(), false)?,
+                "docx" => blocks(
+                    &mut md,
+                    xml(&parts, "word/document.xml")?.root(),
+                    false,
+                    &relations(&parts, "word/_rels/document.xml.rels")?,
+                )?,
                 "pptx" => slides(&parts, &mut md)?,
                 _ => sheets(&parts, &mut md, &mut full)?,
             }
@@ -99,6 +104,9 @@ fn attr<'a>(n: Node<'a, '_>, name: &str) -> Option<&'a str> {
     n.attributes().find(|a| a.name() == name).map(|a| a.value())
 }
 fn runs(n: Node) -> String {
+    rich_text(n, None)
+}
+fn rich_text(n: Node, rel: Option<&Parts>) -> String {
     let mut s = String::new();
     for r in n.descendants().filter(Node::is_element) {
         match r.tag_name().name() {
@@ -106,7 +114,8 @@ fn runs(n: Node) -> String {
             "tab" | "br" => s.push(' '),
             "blip" | "imagedata" => {
                 if let Some(id) = attr(r, "embed").or_else(|| attr(r, "id")) {
-                    s.push_str(&format!(" ![]({id})"));
+                    let target = rel.and_then(|r| r.get(id)).map_or(id, String::as_str);
+                    s.push_str(&format!(" ![{id}]({target})"));
                 }
             }
             _ => {}
@@ -115,11 +124,11 @@ fn runs(n: Node) -> String {
     s
 }
 
-fn blocks(out: &mut String, root: Node, mut title: bool) -> Result<()> {
+fn blocks(out: &mut String, root: Node, mut title: bool, rel: &Parts) -> Result<()> {
     for n in root.descendants().filter(Node::is_element) {
         match n.tag_name().name() {
             "p" if !n.ancestors().any(|a| a.has_tag_name("tbl")) => {
-                let text = runs(n);
+                let text = rich_text(n, Some(rel));
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -151,12 +160,16 @@ fn blocks(out: &mut String, root: Node, mut title: bool) -> Result<()> {
                     table_row(
                         out,
                         i,
-                        tr.children().filter(|c| c.has_tag_name("tc")).map(runs),
+                        tr.children()
+                            .filter(|c| c.has_tag_name("tc"))
+                            .map(|n| rich_text(n, Some(rel))),
                     )?;
                 }
                 out.push('\n');
             }
-            "blip" if !n.ancestors().any(|a| a.has_tag_name("p")) => out.push_str(&runs(n)),
+            "blip" if !n.ancestors().any(|a| a.has_tag_name("p")) => {
+                out.push_str(&rich_text(n, Some(rel)))
+            }
             _ => {}
         }
         ensure!(out.len() <= LIMIT, "too large");
@@ -189,13 +202,38 @@ fn slides(parts: &Parts, md: &mut String) -> Result<()> {
         })
         .collect();
     ids.sort_unstable();
+    if parts.contains_key("ppt/presentation.xml") {
+        let targets = relations(parts, "ppt/_rels/presentation.xml.rels")?;
+        let order: Vec<u32> = xml(parts, "ppt/presentation.xml")?
+            .descendants()
+            .filter(|n| n.has_tag_name("sldId"))
+            .filter_map(|n| {
+                n.attributes()
+                    .find(|a| a.name() == "id" && a.namespace().is_some())
+            })
+            .filter_map(|a| targets.get(a.value()))
+            .filter_map(|target| {
+                target
+                    .rsplit('/')
+                    .next()?
+                    .strip_prefix("slide")?
+                    .strip_suffix(".xml")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        if !order.is_empty() {
+            ids = order;
+        }
+    }
     for i in ids {
+        let rel = relations(parts, &format!("ppt/slides/_rels/slide{i}.xml.rels"))?;
         blocks(
             md,
             xml(parts, &format!("ppt/slides/slide{i}.xml"))?.root(),
             true,
+            &rel,
         )?;
-        let rel = relations(parts, &format!("ppt/slides/_rels/slide{i}.xml.rels"))?;
         let notes = rel
             .values()
             .find(|t| t.contains("notesSlides/"))
@@ -203,7 +241,7 @@ fn slides(parts: &Parts, md: &mut String) -> Result<()> {
             .unwrap_or_else(|| format!("ppt/notesSlides/notesSlide{i}.xml"));
         if parts.contains_key(&notes) {
             md.push_str(&format!("## {}\n\n", words("attached_notes")));
-            blocks(md, xml(parts, &notes)?.root(), false)?;
+            blocks(md, xml(parts, &notes)?.root(), false, &Parts::new())?;
         }
     }
     Ok(())

@@ -1385,7 +1385,13 @@ impl Topics {
     /// too, and save.
     fn record(&mut self, text: &str) {
         let label = if self.index.current().label.is_empty() {
-            self.label_for(text)
+            let shown = crate::modes::split_device(text);
+            let (files, words) = crate::modes::split_attachments(Some(&self.ws), &shown);
+            if words.is_empty() && !files.is_empty() {
+                label_from(files[0].rsplit('/').next().unwrap_or_default())
+            } else {
+                self.label_for(&words)
+            }
         } else {
             String::new()
         };

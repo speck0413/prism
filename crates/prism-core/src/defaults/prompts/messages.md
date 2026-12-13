@@ -159,6 +159,8 @@ attached_file: The user attached the file {{path}}. Read it with your Read tool 
 attached_info: The user attached the file {{path}} ({{size}} bytes). {{how}}
 attached_read: Read {{file}} in slices with offset and limit, at most 100 lines at a time.
 attached_pdf: {{pages}} pages. Use Read with short page ranges (for example pages 1-10), at most 10 pages at a time.
+attached_single: 1 page. Use Read for page 1.
+attached_unknown_pages: Use Read with short page ranges, at most 10 pages at a time.
 attached_image: Use Read to see the image.
 attached_blind: This model cannot see images. Tell the user and ask for a description.
 attached_missing: This model cannot read this file. Tell the user and ask for a text copy.

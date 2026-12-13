@@ -397,7 +397,7 @@ pub fn split_attachments(ws: Option<&Workspace>, message: &str) -> (Vec<String>,
     if files.is_empty() {
         return (files, message.to_string());
     }
-    let text = if rest.trim() == only.trim() {
+    let text = if split_device(rest).trim() == only.trim() {
         String::new()
     } else {
         rest.to_string()
@@ -632,6 +632,10 @@ mod tests {
             split_attachments(None, &alone),
             (files[..1].to_vec(), String::new())
         );
+        let device = with_device(None, Some(&Device::default()), &alone);
+        let (back, shown) = split_attachments(None, &device);
+        assert_eq!(back, files[..1]);
+        assert_eq!(split_device(&shown), "");
         // A message without files is left as it is.
         assert_eq!(with_attachments(None, &[], "hi"), "hi");
         assert_eq!(

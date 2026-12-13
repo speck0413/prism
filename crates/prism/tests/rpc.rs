@@ -2614,6 +2614,42 @@ fn a_model_choice_for_a_holder_that_died_is_refused() {
 }
 
 #[test]
+fn a_text_model_gets_the_office_copy_and_a_picture_warning() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"qwen4"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws = prism_core::workspace::Workspace::at(t.proj());
+    let doc = prism_core::attachments::stage(
+        &ws,
+        "spec.docx",
+        include_bytes!("../../prism-core/tests/fixtures/attachments/spec.docx"),
+    )
+    .unwrap();
+    let pic = prism_core::attachments::stage(&ws, "pic.png", b"image").unwrap();
+    r.call(
+        "session.send",
+        json!({"path":p,"id":id,"files":[doc,pic],"text":"compare"}),
+    );
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    let prompt = tfile(&t, "pi-stdin.1");
+    assert!(
+        prompt.contains("spec.docx.md")
+            && prompt.contains("cannot see images")
+            && !prompt.contains("Example spec"),
+        "{prompt}"
+    );
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
 fn a_chat_holder_runs_a_picked_pi_model_on_pi() {
     let t = pi_project(false);
     let mut r = Rpc::open(&t);

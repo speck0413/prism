@@ -3148,7 +3148,7 @@ fn attach_documents_and_paste_a_picture() {
     for word in [
         "/uploads/",
         "sheet.pdf",
-        "page ranges",
+        "Use Read for page 1",
         "part.png",
         "see the image",
         "spec.docx.md",

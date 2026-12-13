@@ -182,7 +182,11 @@ pub fn for_backend(ws: &Workspace, prompt: &str, claude: bool) -> String {
                         .and_then(|d| fs::read_to_string(d.join(".pages")).ok())
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or_default();
-                    msg("attached_pdf", &[("pages", &n.to_string())])
+                    match n {
+                        0 => msg("attached_unknown_pages", &[]),
+                        1 => msg("attached_single", &[]),
+                        _ => msg("attached_pdf", &[("pages", &n.to_string())]),
+                    }
                 }
                 "pdf" | "docx" | "pptx" | "xlsx" | "csv" if !claude || ext(path) != "csv" => {
                     if crate::viewer::confined(&ws.root, &copy).is_some() {
