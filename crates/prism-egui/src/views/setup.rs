@@ -1261,17 +1261,13 @@ impl App {
         });
         section(ui, "What is shown", |ui| {
             let mut on = self.show_models;
-            if ui
-                .checkbox(&mut on, "Show models")
-                .on_hover_text("Prism picks models for you. Turn this on to see and change them.")
-                .changed()
-            {
+            if ui.checkbox(&mut on, "Show model details").changed() {
                 self.toggle_show_models(on);
                 self.setup.dirty = true;
             }
             help(
                 ui,
-                "Off by default: Prism picks the model for each step, and the app says Auto.",
+                &prism_core::templates::message(None, "model_details_help", &[]),
             );
         });
         let safety = self

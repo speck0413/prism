@@ -799,10 +799,6 @@ impl App {
             cols.push(("Model", 150.0, Some(SortBy::Model), false));
         }
         cols.push(("Took", 96.0, Some(SortBy::Duration), true));
-        if show_models {
-            // Token counts are machinery: only with model choices shown (HS-21).
-            cols.push(("Tokens in / out", 130.0, None, true));
-        }
         cols.push(("Cost", 80.0, Some(SortBy::Cost), true));
         let full = ui.available_width();
         let fixed: f32 = cols.iter().map(|c| c.1).sum();
@@ -909,13 +905,6 @@ impl App {
                         cells.push(self.model_display(&r.model));
                     }
                     cells.push(fmt::duration_ms(r.duration_ms));
-                    if show_models {
-                        cells.push(format!(
-                            "{} / {}",
-                            fmt::thousands(r.input_tokens),
-                            fmt::thousands(r.output_tokens)
-                        ));
-                    }
                     cells.push(fmt::usd(r.cost_usd));
                     let mut x = rect.min.x;
                     for ((text, (_, _, _, right)), w) in cells.iter().zip(&cols).zip(&widths) {
@@ -1056,12 +1045,17 @@ fn row_details(
     open
 }
 
-/// The step in plain words: a chat answer, a run, or the helper's name.
+/// The step in plain words. A custom helper can have a machine-generated name.
 fn step_of(r: &DispatchRecord) -> String {
     match r.agent.as_deref() {
         None => "Chat answer".into(),
         Some("run") => "Run".into(),
-        Some(a) => a.to_string(),
+        Some("tdd-red") => "Writing tests".into(),
+        Some("tdd-green") => "Making it pass".into(),
+        Some("redteam" | "review") => "Reviewing".into(),
+        Some("explorer") => "Exploring".into(),
+        Some("worker") => "Working".into(),
+        Some(_) => "Helper".into(),
     }
 }
 

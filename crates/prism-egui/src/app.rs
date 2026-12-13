@@ -1188,7 +1188,7 @@ impl App {
 }
 
 impl App {
-    /// Model choices are shown (Options, "Show models"); tests read it.
+    /// Model choices are shown (Options, "Show model details"); tests read it.
     pub fn models_shown(&self) -> bool {
         self.show_models
     }

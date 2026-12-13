@@ -170,7 +170,7 @@ fn runs_lists_dispatches_and_totals() {
     shot_both(&mut h, "60-runs");
     click(&mut h, "Settings");
     click(&mut h, "Options section");
-    click(&mut h, "Show models");
+    click(&mut h, "Show model details");
     click(&mut h, "Home");
     click(&mut h, "Runs");
     wait_until(&mut h, "totals only", |h| {
@@ -299,14 +299,14 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
     wait_until(&mut h, "models section by default", |h| {
         has(h, "Model versions section")
     });
-    assert!(has(&h, "Show models"));
+    assert!(has(&h, "Show model details"));
     assert!(
         h.state().status_text().contains("Model: Auto · Default"),
         "{}",
         h.state().status_text()
     );
     shot(&mut h, "73-setup-models-shown");
-    click(&mut h, "Show models");
+    click(&mut h, "Show model details");
     wait_until(&mut h, "hidden", |h| !has(h, "Model versions section"));
     let toml = std::fs::read_to_string(env.ws_root().join(".prism/prism.toml")).unwrap();
     assert!(
@@ -314,7 +314,7 @@ fn model_choices_are_hidden_by_default_and_appear_with_the_toggle() {
         "{toml}"
     );
     shot(&mut h, "72-setup-models-hidden");
-    click(&mut h, "Show models");
+    click(&mut h, "Show model details");
     wait_until(&mut h, "shown again", |h| has(h, "Model versions section"));
 }
 
@@ -1561,7 +1561,7 @@ fn the_ribbon_lists_only_what_can_run_and_ctrl_k_lists_everything() {
         "Context use",
         "Dark theme",
         "Larger text",
-        "Hide models",
+        "Hide model details",
         "Type a folder path…",
     ] {
         assert!(has(&h, &format!("Run command {all}")), "{all}");
@@ -2686,7 +2686,7 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
     click(&mut h, "Settings");
     // With model choices off, the page is there anyway.
     click(&mut h, "Options section");
-    click(&mut h, "Show models");
+    click(&mut h, "Show model details");
     wait_until(&mut h, "off", |h| !h.state().models_shown());
     click(&mut h, "Models & effort section");
     wait_until(&mut h, "page", |h| {
@@ -2694,7 +2694,7 @@ fn the_models_and_effort_page_is_always_there_and_saves_to_prism_toml() {
     });
     assert!(
         !has(&h, "Model versions section"),
-        "the pinning page stays behind Show models"
+        "the pinning page stays behind Show model details"
     );
     shot_both(&mut h, "90-models-effort");
     click(&mut h, "Chat model");
@@ -3271,7 +3271,7 @@ fn composer_grows_in_one_row_and_all_three_pickers_agree() {
     }
     click(&mut h, "Settings");
     click(&mut h, "Options section");
-    click(&mut h, "Show models");
+    click(&mut h, "Show model details");
     h.key_press(egui::Key::F2);
     h.run_ok();
     assert!(has(&h, "Model and effort: Sonnet 9.1 · High"));
@@ -3435,4 +3435,38 @@ fn house_style_at_1100_pixels() {
     wait_until(&mut h, "files", |h| has(h, "Remove spec.docx"));
     type_into(&mut h, "Message", "Compare the plans in these documents.");
     shot_both(&mut h, "house-attachments");
+}
+
+#[test]
+fn runs_keep_step_keys_and_token_counts_out_of_the_table() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    let runs = env.ws_root().join(".prism/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let line =
+        dispatch_line("private_model_418", 0.1, None).replacen('{', r#"{"agent":"tdd-red","#, 1);
+    std::fs::write(runs.join("dispatches.jsonl"), line).unwrap();
+    click(&mut h, "Runs");
+    wait_until(&mut h, "record", |h| has(h, "Total $0.10 · 1 call"));
+    for key in ["private_model_418", "tdd-red", "Tokens in / out"] {
+        assert!(h.query_all_by_label_contains(key).next().is_none(), "{key}");
+    }
+    click(&mut h, "Writing tests");
+    assert!(h
+        .query_all_by_label_contains("100 in, 50 out")
+        .next()
+        .is_some());
+}
+
+#[test]
+fn model_visibility_option_describes_what_it_hides() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    click(&mut h, "Settings");
+    click(&mut h, "Options section");
+    assert!(has(&h, "Show model details"));
+    assert!(h
+        .query_all_by_label_contains("The chat picker stays visible")
+        .next()
+        .is_some());
 }
