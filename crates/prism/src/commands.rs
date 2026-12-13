@@ -239,8 +239,16 @@ fn temp_warning(warn_mb: u64) -> Option<String> {
     }
 }
 
-/// `prism sandbox [--undo]`.
-pub fn sandbox(undo: bool) -> Result<()> {
+/// `prism sandbox [--undo [--all-workspaces]]`.
+pub fn sandbox(undo: bool, all_workspaces: bool) -> Result<()> {
+    if all_workspaces {
+        prism_core::sandbox::release_all().map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "{}",
+            prism_core::templates::message(None, "sandbox_undone_all", &[])
+        );
+        return Ok(());
+    }
     if undo {
         // Cleanup of a folder, often of one that is about to go: it never adds the folder to the
         // user's list of projects.

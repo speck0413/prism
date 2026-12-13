@@ -738,6 +738,13 @@ pub fn release(ws: &Workspace) -> Result<(), String> {
     }
 }
 
+/// Restore the current user's labels before removing Prism itself.
+pub fn release_all() -> Result<(), String> {
+    #[cfg(windows)]
+    labels::release_all(&prism_home().join(labels::MARKER), &mut labels::WinOs)?;
+    Ok(())
+}
+
 /// The sandbox could not start, and the call was not run without it. The front ends show it
 /// as a red Needs-you card ("Run without it this once" / "Cancel"); `why` is one plain reason.
 #[derive(Debug, Clone, PartialEq)]

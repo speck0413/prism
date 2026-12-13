@@ -123,6 +123,7 @@ check_folder_ok: This folder is set up for Prism.
 check_folder_missing: This folder is not set up yet.
 check_fix_set_up: Set up this folder
 check_sandbox_ok: Commands run in the sandbox: files stay in this folder.
+sandbox_undone_all: Restored the sandbox file labels for all projects in your account.
 check_sandbox_off: Commands run without a sandbox: they can change files outside this folder.
 check_fix_sandbox: Turn the sandbox on
 check_sandbox_unavailable: {{why}}.

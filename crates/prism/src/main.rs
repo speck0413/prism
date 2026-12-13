@@ -134,6 +134,9 @@ enum Command {
     Sandbox {
         #[arg(long)]
         undo: bool,
+        /// Restore labels for all your projects before uninstalling Prism
+        #[arg(long, requires = "undo")]
+        all_workspaces: bool,
     },
     /// Remove temp files that a stopped prism left behind (only what the prism made)
     Clean {
@@ -710,7 +713,7 @@ fn main() -> Result<()> {
             no_test,
             remove,
         }),
-        Some(Command::Sandbox { undo }) => commands::sandbox(undo),
+        Some(Command::Sandbox { undo, all_workspaces }) => commands::sandbox(undo, all_workspaces),
         Some(Command::Clean {
             dry_run,
             all_workspaces,

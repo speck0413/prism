@@ -66,11 +66,16 @@ pub trait Os {
     fn has(&self, path: &Path, kind: Kind) -> bool;
 }
 
-fn read(marker: &Path) -> Marker {
-    std::fs::read_to_string(marker)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+// Only an absent marker means there are no labels. Preserve an unreadable
+// one for recovery instead of overwriting or deleting the only record.
+fn read(marker: &Path) -> Result<Marker, String> {
+    match std::fs::read(marker) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", marker.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Marker::default()),
+        Err(e) => Err(format!("{}: {e}", marker.display())),
+    }
 }
 
 fn write(marker: &Path, m: &Marker) -> Result<(), String> {
@@ -83,7 +88,7 @@ fn write(marker: &Path, m: &Marker) -> Result<(), String> {
 
 /// The labelled paths a marker records (for Check setup and tests).
 pub fn recorded(marker: &Path) -> Vec<Entry> {
-    read(marker).entries
+    read(marker).unwrap_or_default().entries
 }
 
 fn depth(p: &Path) -> usize {
@@ -117,7 +122,7 @@ pub fn sync(
     optional: &[Entry],
     os: &mut dyn Os,
 ) -> Result<(), String> {
-    let mut m = read(marker);
+    let mut m = read(marker)?;
     let all: Vec<&Entry> = want.iter().chain(optional).collect();
     let mut stale: Vec<Entry> = m
         .entries
@@ -161,14 +166,14 @@ pub fn sync(
 
 /// Take every label the marker lists away (the deepest first) and remove the marker.
 pub fn release(marker: &Path, os: &mut dyn Os) -> Result<(), String> {
-    if !marker.exists() {
-        return Ok(());
-    }
-    let mut m = read(marker);
+    let mut m = read(marker)?;
     m.entries.sort_by_key(|e| std::cmp::Reverse(depth(&e.path)));
     let mut first_err = None;
     for e in &m.entries {
-        if e.path.exists() {
+        if e.path
+            .try_exists()
+            .map_err(|err| format!("{}: {err}", e.path.display()))?
+        {
             if let Err(err) = os.set(&e.path, None) {
                 first_err.get_or_insert(err);
             }
@@ -177,13 +182,29 @@ pub fn release(marker: &Path, os: &mut dyn Os) -> Result<(), String> {
     if let Some(e) = first_err {
         return Err(e);
     }
-    let _ = std::fs::remove_file(marker);
-    Ok(())
+    match std::fs::remove_file(marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", marker.display())),
+    }
+}
+
+/// Uninstall runs outside any project. The user-wide marker knows every
+/// workspace, including ones no longer in the dashboard. Keep it until all
+/// their labels are gone so that a failed uninstall can safely be retried.
+pub fn release_all(global: &Path, os: &mut dyn Os) -> Result<(), String> {
+    let mut roots = read(global)?.workspaces;
+    roots.sort_by_key(|p| std::cmp::Reverse(depth(p)));
+    for root in roots {
+        let ws = crate::workspace::Workspace::at(root);
+        release(&ws.dir().join(MARKER), os)?;
+    }
+    release(global, os)
 }
 
 /// Record that `ws` uses the user-wide labels of `marker`.
 pub fn add_workspace(marker: &Path, ws: &Path) -> Result<(), String> {
-    let mut m = read(marker);
+    let mut m = read(marker)?;
     // A workspace folder that is gone took its labels with it.
     m.workspaces.retain(|w| w.exists());
     if !m.workspaces.iter().any(|w| w == ws) {
@@ -196,7 +217,7 @@ pub fn add_workspace(marker: &Path, ws: &Path) -> Result<(), String> {
 /// `ws` no longer uses them; true when no workspace does any more (the caller then releases the
 /// user-wide labels).
 pub fn remove_workspace(marker: &Path, ws: &Path) -> Result<bool, String> {
-    let mut m = read(marker);
+    let mut m = read(marker)?;
     m.workspaces.retain(|w| w != ws && w.exists());
     let none = m.workspaces.is_empty();
     if marker.exists() {
@@ -381,7 +402,82 @@ mod tests {
         add_workspace(&marker, &a).unwrap();
         std::fs::remove_dir_all(&a).unwrap();
         assert!(remove_workspace(&marker, &a).unwrap());
-        assert!(read(&marker).workspaces.is_empty());
+        assert!(read(&marker).unwrap().workspaces.is_empty());
+    }
+
+    #[test]
+    fn uninstall_undoes_every_workspace_before_the_user_folder_and_keeps_project_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("local").join(MARKER);
+        let mut os = Fake::default();
+        sync(&global, &[Entry::new(dir.path(), Kind::Shut)], &[], &mut os).unwrap();
+        let roots = [dir.path().join("a"), dir.path().join("a/b")];
+        for root in &roots {
+            let prism = root.join(".prism");
+            std::fs::create_dir_all(&prism).unwrap();
+            std::fs::write(prism.join("prism.toml"), "my settings").unwrap();
+            std::fs::write(root.join("work"), "mine").unwrap();
+            add_workspace(&global, root).unwrap();
+            let labels = [
+                Entry::new(root, Kind::Writable),
+                Entry::new(&prism, Kind::ReadOnly),
+            ];
+            sync(&prism.join(MARKER), &labels, &[], &mut os).unwrap();
+        }
+        // The list of recently opened projects need not exist. A deleted
+        // workspace may still be in the sandbox's own list.
+        add_workspace(&global, &dir.path().join("gone")).unwrap();
+        os.calls.clear();
+        release_all(&global, &mut os).unwrap();
+        assert!(os.labels.is_empty(), "{:?}", os.labels);
+        assert_eq!(os.calls.first().unwrap().0, roots[1].join(".prism"));
+        assert_eq!(os.calls.last().unwrap().0, dir.path());
+        assert!(!global.exists());
+        for root in roots {
+            assert!(!root.join(".prism").join(MARKER).exists());
+            assert_eq!(std::fs::read_to_string(root.join("work")).unwrap(), "mine");
+            assert_eq!(
+                std::fs::read_to_string(root.join(".prism/prism.toml")).unwrap(),
+                "my settings"
+            );
+        }
+        os.calls.clear();
+        release_all(&global, &mut os).unwrap();
+        assert!(os.calls.is_empty());
+    }
+
+    #[test]
+    fn uninstall_keeps_the_markers_when_a_label_cannot_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        let global = dir.path().join(MARKER);
+        let project = root.join(".prism").join(MARKER);
+        let mut os = Fake::default();
+        sync(&global, &[Entry::new(dir.path(), Kind::Shut)], &[], &mut os).unwrap();
+        sync(&project, &[Entry::new(&root, Kind::Writable)], &[], &mut os).unwrap();
+        add_workspace(&global, &root).unwrap();
+        os.fail.push(root.clone());
+        assert!(release_all(&global, &mut os).is_err());
+        assert!(global.exists() && project.exists());
+        assert!(os.has(dir.path(), Kind::Shut));
+        os.fail.clear();
+        release_all(&global, &mut os).unwrap();
+        assert!(os.labels.is_empty());
+        assert!(!global.exists() && !project.exists());
+    }
+
+    #[test]
+    fn undo_does_not_discard_an_unreadable_or_invalid_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER);
+        let mut os = Fake::default();
+        std::fs::write(&marker, "{").unwrap();
+        assert!(release(&marker, &mut os).is_err());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "{");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(release_all(&marker, &mut os).is_err());
+        assert!(marker.is_dir());
     }
 
     #[test]
