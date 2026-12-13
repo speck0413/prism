@@ -685,6 +685,9 @@ impl App {
                 }
             }
             Event::Interrupted => {
+                c.fold_turn(None, None);
+                c.open_tools.clear();
+                c.acts.compacting = false;
                 c.busy = false;
                 c.running = false;
                 c.partial.clear();

@@ -222,7 +222,13 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 Ok(Msg::Cmd(Cmd::Send(t) | Cmd::HolderSend(t) | Cmd::SendRouted(t, _))) => {
                     queue.push(t)
                 }
-                Ok(Msg::Cmd(Cmd::Interrupt)) => queue.clear(),
+                Ok(Msg::Cmd(Cmd::Interrupt)) => {
+                    queue.clear();
+                    if running {
+                        let text = crate::templates::message(Some(&spec.ws), "interrupt_wait", &[]);
+                        let _ = wiring.events.send(Event::Note { text });
+                    }
+                }
                 Ok(Msg::Cmd(Cmd::Close)) => closing = true,
                 Ok(Msg::Event(e)) => {
                     match &e {

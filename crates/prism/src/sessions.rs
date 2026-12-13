@@ -573,6 +573,7 @@ impl Ctx {
                             s.status = Status::Idle;
                         }
                     }
+                    Event::Interrupted if !control.is_busy() => s.status = Status::Idle,
                     Event::Error { .. } if seq == 1 => s.status = Status::Error,
                     _ => {}
                 });
@@ -1434,18 +1435,11 @@ impl Worker {
                 let control = self.live.lock().unwrap().control.clone();
                 if let Some(c) = control.filter(|c| c.is_busy()) {
                     c.interrupt();
-                    // The backend handles this asynchronously. A queued backend may
-                    // only be able to cancel waiting messages, never claim it stopped.
-                    let until = Instant::now() + Duration::from_secs(2);
-                    while c.is_busy() && Instant::now() < until {
-                        std::thread::sleep(TICK);
-                    }
-                    if c.is_busy() {
-                        return self.say("interrupt_wait", &[]);
-                    }
+                    // The backend confirms on the same stream as its last tool results.
+                } else {
+                    self.cx.emit(&Event::Interrupted);
+                    self.idle_if_quiet();
                 }
-                self.cx.emit(&Event::Interrupted);
-                self.idle_if_quiet();
             }
             Work::Stop => {
                 let control = self.live.lock().unwrap().control.clone();
@@ -2073,12 +2067,7 @@ impl Worker {
         let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
         let arg = arg.trim();
         match name {
-            "interrupt" => {
-                if let Some(c) = &self.live.lock().unwrap().control {
-                    c.interrupt();
-                }
-                self.note("Stopped. You can send a new message.");
-            }
+            "interrupt" => self.run(Work::Interrupt),
             "model" if arg.is_empty() => {
                 let model = self
                     .cx
@@ -2777,45 +2766,28 @@ impl Worker {
                 }
             }
             Event::Error { .. } if !self.replay.is_empty() => self.pause_replay(),
-            Event::Done(_) if self.compacting => {
-                // The end of `/compact` is no turn of the topic.
+            Event::Interrupted | Event::Done(_) if self.compacting => {
                 self.compacting = false;
                 c.turn_text.clear();
                 c.turn_tools.clear();
                 c.turn_msg.clear();
                 c.turn_tokens = None;
             }
-            Event::Done(d) => {
-                let checkpoint = self.end_code_turn();
-                let Some(c) = self.chat.as_mut() else { return };
-                let msg = std::mem::take(&mut c.turn_msg);
-                let text = std::mem::take(&mut c.turn_text);
-                let files = std::mem::take(&mut c.turn_files);
-                let changed = std::mem::take(&mut c.turn_changed);
-                let tools = std::mem::take(&mut c.turn_tools);
-                let asked = std::mem::take(&mut c.turn_asked);
-                let tokens = c.turn_tokens.take();
-                if let Some(t) = c.topics.as_mut() {
-                    let u = &d.usage;
-                    let ctx = tokens
-                        .unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
-                    let at = prism_core::topics::now();
-                    let meta = prism_core::topic_edit::TurnMeta {
-                        asked: if asked > 0 { asked } else { at },
-                        at,
-                        cost_usd: d.cost_usd,
-                        input_tokens: d.usage.input_tokens,
-                        output_tokens: d.usage.output_tokens,
-                        tools,
-                        checkpoint,
-                        session: d.session_id.clone(),
-                        backend: self.live.lock().unwrap().backend.clone(),
-                        msg,
-                    };
-                    t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
-                    t.record_turn(&d.session_id, &meta.backend, &changed);
-                    self.topics_event();
+            Event::Interrupted => {
+                // A result that beat Stop already closed the turn.
+                if c.turn_asked == 0 && self.code_turn.is_none() {
+                    return;
                 }
+                self.stop_replay();
+                self.turn_errors = 0;
+                let session_id = self.live.lock().unwrap().sid.clone();
+                self.save_turn(&prism_core::stream::Done {
+                    session_id,
+                    ..Default::default()
+                });
+            }
+            Event::Done(d) => {
+                self.save_turn(&d);
                 if self.live.lock().unwrap().stopping {
                     return;
                 }
@@ -2830,6 +2802,39 @@ impl Worker {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn save_turn(&mut self, d: &prism_core::stream::Done) {
+        let checkpoint = self.end_code_turn();
+        let Some(c) = self.chat.as_mut() else { return };
+        let msg = std::mem::take(&mut c.turn_msg);
+        let text = std::mem::take(&mut c.turn_text);
+        let files = std::mem::take(&mut c.turn_files);
+        let changed = std::mem::take(&mut c.turn_changed);
+        let tools = std::mem::take(&mut c.turn_tools);
+        let asked = std::mem::take(&mut c.turn_asked);
+        let tokens = c.turn_tokens.take();
+        if let Some(t) = c.topics.as_mut() {
+            let u = &d.usage;
+            let ctx =
+                tokens.unwrap_or(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
+            let at = prism_core::topics::now();
+            let meta = prism_core::topic_edit::TurnMeta {
+                asked: if asked > 0 { asked } else { at },
+                at,
+                cost_usd: d.cost_usd,
+                input_tokens: d.usage.input_tokens,
+                output_tokens: d.usage.output_tokens,
+                tools,
+                checkpoint,
+                session: d.session_id.clone(),
+                backend: self.live.lock().unwrap().backend.clone(),
+                msg,
+            };
+            t.turn_done_with(&d.session_id, ctx, &files, &text, &meta);
+            t.record_turn(&d.session_id, &meta.backend, &changed);
+            self.topics_event();
         }
     }
 
@@ -3789,6 +3794,7 @@ impl Worker {
                             | Event::ToolResult { .. }
                             | Event::Usage(_)
                             | Event::Done(_)
+                            | Event::Interrupted
                             | Event::MessageId { .. }
                             | Event::Compacted { .. }
                             | Event::Error { .. }
@@ -4229,6 +4235,36 @@ mod tests {
         let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
         let last: serde_json::Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
         assert_eq!(last["event"]["card"]["current"], "let us research TVs");
+    }
+
+    #[test]
+    fn interrupt_keeps_the_next_code_turn_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (driver, mut worker, _rx) = paused_chat(dir.path());
+        let (handle, wire) = session::new_session();
+        driver.live.lock().unwrap().control = Some(handle.control());
+        worker
+            .chat
+            .as_mut()
+            .unwrap()
+            .topics
+            .as_mut()
+            .unwrap()
+            .message_here("begin");
+        worker.begin_code_turn();
+        worker.seen(Event::Text {
+            text: "before stop".into(),
+        });
+        wire.busy.store(true, Ordering::SeqCst);
+        let backend = std::thread::spawn(move || {
+            assert!(matches!(wire.cmds.recv(), Ok(session::Cmd::Interrupt)));
+            wire.busy.store(false, Ordering::SeqCst);
+        });
+        worker.run(Work::Interrupt);
+        backend.join().unwrap();
+        worker.run(Work::Seen(Event::Interrupted));
+        assert!(worker.code_turn.is_none());
+        assert!(worker.chat.unwrap().turn_text.is_empty());
     }
 
     #[test]
