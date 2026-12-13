@@ -133,7 +133,7 @@ const rpc = {
       this.pending.delete(msg.id);
       this.streams.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { type: msg.error.data?.type, summary: msg.error.data?.summary, action: msg.error.data?.action }));
+      if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { type: msg.error.data?.type, summary: msg.error.data?.summary, action: msg.error.data?.action, harness: msg.error.data?.harness }));
       else p.resolve(msg.result);
     };
     ws.onclose = () => this.lost(ws);
@@ -574,6 +574,7 @@ async function loadProjects() {
   try {
     const r = await (await fetch('/api/projects', { cache: 'no-store' })).json();
     app.projects = r.projects || [];
+    app.root = r.root;
     app.window = r.context_window || app.window;
   } catch (e) {
     return;
@@ -653,7 +654,8 @@ function renderHome() {
   else if (!all.length) {
     body = h('div', { class: 'ui-state' }, h('div', { class: 'ui-state-icon' }, icon('home')),
       h('h3', {}, 'No projects here yet'),
-      h('p', {}, 'Add a folder on this computer to plan it, build it and talk to Claude about it.'),
+      h('p', {}, chatWords.empty),
+      app.root ? h('details', { class: 'app-project-root' }, h('summary', {}, chatWords.where), h('code', {}, app.root)) : null,
       h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: addProjectSheet }, 'Add a project'));
   } else if (!shown.length) body = h('p', { class: 'app-empty' }, 'No projects match. Change the search or the filter.');
   else {
@@ -1102,6 +1104,7 @@ function pick(path) {
 }
 function setPick(p) {
   const prev = pick();
+  chat.el?.querySelector('.app-install')?.remove();
   chat.pick = p;
   localStorage.setItem(pickKey(), JSON.stringify(p));
   chat.modelError = null;
@@ -1134,6 +1137,7 @@ async function loadChoices() {
     const c = await rpc.call('chat.choices', { path });
     if (path !== chat.path) return;
     models.path = path; models.choices = c; models.byPath.set(path, c);
+    refreshInstallCard(c);
     const key = activeHarness(c, pick().model);
     if (key && key !== 'claude') {
       try { await queryHarness(c, path, key, false); } catch (e) { toast(e.message); }
@@ -1264,6 +1268,7 @@ async function modelSheet() {
   if (!models.choices || models.path !== chat.path) await loadChoices();
   const c = models.choices;
   if (!c) { toast("The models couldn't be loaded. Try again in a moment."); return; }
+  if (c.harnesses?.length === 0) return revealSetting('models');
   let harness = activeHarness(c, pick().model);
   const draw = () => {
     const p = pick();
@@ -1430,15 +1435,51 @@ function modeSheet() {
   sheet('mode-sheet', 'Mode', body, [h('button', { class: 'ui-btn ui-btn-primary', type: 'button', onclick: () => $('#mode-sheet').close() }, 'Done')]);
 }
 
-function hello() {
+// These URLs are embedded in the app by Prism. A project or an RPC error
+// can identify a tool, but cannot supply a link.
+function installLink(tool, label = tool.get) {
+  return h('a', { class: 'app-install-link', href: tool.url, target: '_blank', rel: 'noopener noreferrer' }, label);
+}
+function revealSetting(id) {
+  settings.reveal = id;
+  show('settings');
+}
+function checkSetupButton() {
+  return h('button', { type: 'button', class: 'ui-btn', onclick: () => revealSetting('checkup') }, chatWords.install.check);
+}
+function installCard(tool, choices) {
+  const guide = chatWords.install;
+  const all = !tool || !choices?.harnesses?.length;
+  return h('div', { class: 'app-install', role: 'status', 'data-missing': tool?.key },
+    h('strong', {}, tool ? tool.missing : guide.start),
+    h('span', { class: 'ui-secondary' }, all ? guide.choose : guide.other),
+    h('div', { class: 'app-install-links' }, (all ? guide.tools : [tool]).map(t => installLink(t)), checkSetupButton()));
+}
+function refreshInstallCard(c) {
+  if (!chat.el || !c.harnesses) return;
+  const card = $('.app-install', chat.el);
+  const tool = chatWords.install.tools.find(t => t.key === card?.dataset.missing);
+  if (tool && !c.harnesses.includes(tool.key)) {
+    card.replaceWith(installCard(tool, c));
+    return;
+  }
+  card?.remove();
+  if (!c.harnesses.length) $('.app-hello', chat.el)?.remove();
+  hello(c);
+}
+function hello(choices = chat.path === models.path ? models.choices : null) {
   if (chat.el && !chat.el.children.length) {
+    if (choices?.harnesses?.length === 0) {
+      chat.el.append(installCard(null, choices));
+      return;
+    }
     chat.el.append(h('div', { class: 'app-hello' }, h('strong', {}, `${chatWords.ask} ${projectName(chat.path)}`), 'Type below and press Enter. Type / for the commands.'));
   }
 }
 function add(el) {
   const t = chat.el;
   if (!t) return el;
-  const hi = $('.app-hello', t);
+  const hi = $('.app-hello, .app-install', t);
   if (hi) hi.remove();
   const stick = t.scrollHeight - t.scrollTop - t.clientHeight < 80;
   if (chat.partial && chat.partial.isConnected && el !== chat.partial) t.insertBefore(el, chat.partial); else t.append(el);
@@ -1597,8 +1638,13 @@ function attach(gen) {
 
 function failed(e) {
   if (e.link) return;
+  const tool = chatWords.install.tools.find(t => t.key === e.harness);
+  if (tool) {
+    add(installCard(tool, models.choices));
+    status();
+    return;
+  }
   const words = {
-    claude_missing: 'Claude is not installed on the computer that runs Prism.',
     not_signed_in: 'Claude is not signed in on the computer that runs Prism. Sign in there, then try again.',
     not_initialised: 'This folder is not set up for Prism yet.',
     bad_path: 'This project folder was not found.',
@@ -1910,7 +1956,7 @@ function showDraft() {
   chat.attach = draft.sent || [];
   attachDraw();
   chat.restored = true;
-  note('Not sent: ' + input.value, true);
+  if (!draft.harness) note('Not sent: ' + input.value, true);
   input.dispatchEvent(new Event('input'));
 }
 
@@ -1972,7 +2018,7 @@ async function deliver(box, open) {
         }
         // A choice the session refused: it is dropped and the person is told; the messages after
         // it still carry their own choices.
-        if (choice && !settingMode && !e.link && e.type !== 'session_retry') {
+        if (choice && !settingMode && !e.link && !e.harness && e.type !== 'session_retry') {
           const i = box.findIndex((x) => x.cid === m.cid);
           if (i >= 0) box.splice(i, 1);
           if (here()) modelFailed(m, e);
@@ -1996,6 +2042,7 @@ async function deliver(box, open) {
       const refused = box.shift();
       const owner = target(box);
       if (owner && (refused?.text || refused?.sent?.length)) {
+        refused.harness = e.harness;
         owner.drafts.push(refused);
         if (here()) {
           chat.own.delete(refused.cid);
@@ -3065,11 +3112,17 @@ async function loadSettings() {
     const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path }), rpc.call('chat.choices', { path })]);
     if (path !== app.project) return;
     settings.data = d; settings.checkup = c.lines; settings.choices = m; settings.failed = false;
-    } catch (e) {
+    // Settings has the short list. Don't replace the models chat has discovered.
+    if (path === chat.path && chat.el?.querySelector('.app-install')) {
+      models.path = null;
+      refreshInstallCard(m);
+    }
+  } catch (e) {
     if (e.link) return;
     settings.failed = e.type === 'not_initialised' ? 'This folder is not set up for Prism yet.' : "The settings couldn't be read.";
   }
   if (app.tab === 'settings') renderSettings();
+  if (!settings.failed) return settings.checkup;
 }
 // Make a change on the computer that holds the project, then read everything again.
 async function change(call, okText, failText, key) {
@@ -3118,6 +3171,8 @@ function checkupSection() {
   const run = (call, okText, failText) => change(call, okText, failText, 'checkup');
   const fix = (l) => {
     if (!l.fix) return null;
+    const tool = chatWords.install.tools.find(t => l.fix.id === 'install_' + t.key);
+    if (tool) return installLink(tool, l.fix.label);
     switch (l.fix.id) {
       case 'set_up_folder':
         return h('button', { class: 'ui-btn', type: 'button', onclick: () => run(() => rpc.call('init', { path: settings.path }), 'Folder set up', "The folder couldn't be set up.") }, l.fix.label);
@@ -3147,8 +3202,6 @@ function checkupSection() {
             renderSettings();
           },
         }, l.fix.label);
-      case 'install_claude':
-        return h('span', { class: 'ui-secondary' }, 'Install it on the computer that runs Prism, then check again.');
       case 'sign_in':
         return h('span', { class: 'ui-secondary' }, 'Sign in on the computer that runs Prism, then check again.');
       default:
@@ -3171,7 +3224,14 @@ function checkupSection() {
   return section('checkup', 'Check setup', bad ? `${bad} to look at` : 'All good', settings.open.checkup ?? bad > 0,
     [h('p', { class: 'ui-secondary' }, 'What works on this computer and in this folder, and the one thing to do about each problem.'),
       settings.errors.checkup ? errorBox(settings.errors.checkup.text, settings.errors.checkup.details) : null,
-      ...lines.map(row)]);
+      ...lines.map(row),
+      lines.some(l => l.fix?.id.startsWith('install_')) ? h('button', {
+        class: 'ui-btn', type: 'button', onclick: async () => {
+          const checked = await loadSettings();
+          const missing = checked?.find(l => l.fix?.id.startsWith('install_'));
+          if (missing && app.tab === 'settings') toast(missing.text);
+        },
+      }, chatWords.install.again) : null]);
 }
 
 // The effort a model takes nearest to `effort` (the same, or the closest level), or null when it
@@ -3185,6 +3245,7 @@ function nearestEffort(effort, levels) {
 
 // Model sizes: the models Auto and runs choose from, smallest first; a failed check moves up one.
 function sizesSection() {
+  if (settings.choices?.harnesses?.length === 0) return null;
   const route = (settings.data.config && settings.data.config.route) || {};
   const c = settings.choices || { models: [] };
   const models = c.models.filter((m) => m.value !== 'auto');
@@ -3231,6 +3292,14 @@ function sizesSection() {
 // what it may spend a day on models the picker leaves out. Your own settings, for every project.
 function modelsSection() {
   const c = settings.choices || {};
+  if (c.harnesses?.length === 0) {
+    const guide = chatWords.install;
+    return section('models', 'Models', '', settings.open.models ?? false, [
+      h('strong', {}, guide.start),
+      ...guide.tools.map(t => h('div', { class: 'app-install' }, installLink(t), h('span', { class: 'ui-secondary' }, t.about))),
+      checkSetupButton(),
+      ...modelServerBlock()]);
+  }
   const rowsOf = (c.models || []).filter((m) => m.value !== 'auto');
   const hidden = c.hidden || [];
   // The picker reads the lists again when it opens next (every project's: these are your own settings).
@@ -3964,6 +4033,14 @@ function renderSettings(force) {
   else if (!settings.data) kids.push(h('div', { class: 'ui-skeleton' }), h('div', { class: 'ui-skeleton' }));
   else kids.push(checkupSection(), sizesSection(), modelsSection(), ...Object.keys(LISTS).map(listSection), userLevelNote());
   view.replaceChildren(h('div', { class: 'app-page' }, kids));
+  if (settings.reveal && settings.path === app.project) {
+    const target = view.querySelector(`details[data-sec="${settings.reveal}"]`);
+    if (target) {
+      target.open = true;
+      target.scrollIntoView({ block: 'start' });
+      settings.reveal = null;
+    }
+  }
 }
 
 // ------------------------------------------------------------------ files and changes

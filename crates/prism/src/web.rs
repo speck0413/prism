@@ -376,8 +376,7 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
     }
     match FILES.iter().find(|(p, ..)| *p == req.path) {
         Some(("/app.js", ctype, body)) => {
-            let words = prism_core::attachments::words;
-            let labels = json!({"ask":words("chat_ask_project"),"retry":words("attach_retry"),"limits":words("attach_limits"),"fix":words("attach_fix")});
+            let labels = chat_words();
             let mut js = format!("'use strict';\nconst chatWords = {labels};\n").into_bytes();
             js.extend_from_slice(body);
             respond(&mut sock, "200 OK", ctype, &js)
@@ -390,6 +389,19 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
             b"not found",
         ),
     }
+}
+
+fn chat_words() -> Value {
+    let words = prism_core::attachments::words;
+    json!({
+        "ask": words("chat_ask_project"),
+        "retry": words("attach_retry"),
+        "limits": words("attach_limits"),
+        "fix": words("attach_fix"),
+        "install": &*prism_core::checkup::INSTALL_GUIDE,
+        "empty": words("web_projects_empty"),
+        "where": words("web_projects_where"),
+    })
 }
 
 /// Whether a WebSocket or upload request comes from this page (see `Origins::allows`).
@@ -1050,6 +1062,7 @@ fn projects(root: &Path) -> Value {
         .collect();
     json!({
         "projects": list,
+        "root": root.display().to_string(),
         "context_window": prism_core::compaction::DEFAULT_WINDOW,
     })
 }
@@ -1057,6 +1070,25 @@ fn projects(root: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_app_gets_the_builtin_install_links_and_the_servers_project_folder() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            projects(root.path())["root"],
+            root.path().display().to_string()
+        );
+        let words = chat_words();
+        assert!(words["empty"].as_str().unwrap().contains("subfolders"));
+        let tools = words["install"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        for i in prism_core::checkup::INSTALLERS {
+            let link = tools.iter().find(|t| t["key"] == i.key).unwrap();
+            assert_eq!(link["url"], i.url);
+            assert_eq!(link["get"], format!("Get {}", i.name));
+            assert_eq!(link["missing"], i.missing());
+        }
+    }
 
     #[test]
     fn removed_browser_cannot_send_on_an_open_connection() {

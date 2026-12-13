@@ -103,7 +103,7 @@ harness_missing: {{name}} is not installed on this computer.
 harness_install: {{missing}} Install {{name}} from {{url}}
 harness_start: Install a harness to chat and run tasks.
 harness_choose: Choose one of these tools for the computer running Prism, then check setup.
-harness_other: Install it or choose another harness in Models & effort.
+harness_other: Install it or choose another harness in the model picker.
 harness_get: Get {{name}}
 harness_claude: Use Claude with your Claude account.
 harness_pi: Use a provider account or connect your own model server.
@@ -112,6 +112,8 @@ harness_opencode: Choose a provider in OpenCode. Install the command line tool.
 harness_check: Check setup
 harness_again: Check again
 harness_sign_in: Install Claude Code, then come back and check again.
+web_projects_empty: The web app looks in the server's project folder and its subfolders. You can also add a project from another folder.
+web_projects_where: Where Prism looks
 setup_model_missing: {{missing}} Nothing was saved. Install {{name}} from {{url}}
 check_fix_install: How to install
 check_signed_in: You are signed in to Claude.

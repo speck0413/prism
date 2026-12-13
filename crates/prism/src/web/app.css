@@ -27,6 +27,8 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 }
 
 /* ---------------------------------------------------------------- home */
+.app-project-root { max-width: 100%; overflow-wrap: anywhere; color: var(--ui-text-secondary); }
+.app-project-root summary { cursor: pointer; min-height: var(--ui-target); }
 .app-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); margin-bottom: var(--ui-space-3); }
 .app-search { flex: 1 1 200px; max-width: 320px; border-color: var(--app-border-control); }
 .app-chips { flex: 1 1 auto; min-width: 0; max-width: 100%; display: flex; gap: var(--ui-space-1); overflow-x: auto; scrollbar-width: none; }
@@ -126,6 +128,13 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-model-tag { margin-right: var(--ui-space-2); padding: 0 var(--ui-space-1); border: 1px solid var(--ui-border-hairline); border-radius: 4px; }
 .app-hello { margin: auto; text-align: center; color: var(--ui-text-secondary); display: grid; gap: var(--ui-space-1); }
 .app-hello strong { color: var(--ui-text-primary); font: var(--ui-type-title); }
+.app-install {
+  display: grid; gap: var(--ui-space-1); justify-items: start; align-self: stretch; min-width: 0; overflow-wrap: anywhere;
+  padding: var(--ui-space-3); background: var(--ui-surface-paper); color: var(--ui-text-primary);
+  border: 1px solid var(--ui-border-hairline); border-radius: var(--app-r-card); font: var(--ui-type-dense);
+}
+.app-install-links { display: flex; align-items: center; flex-wrap: wrap; max-width: 100%; gap: var(--ui-space-1) var(--ui-space-3); }
+.app-install-link { display: inline-flex; align-items: center; min-height: var(--ui-target); font: var(--ui-type-label); }
 .app-composer { position: relative; display: grid; gap: var(--ui-space-1); padding: var(--ui-space-2) var(--ui-space-3); background: var(--ui-surface-paper); border-top: 1px solid var(--ui-border-hairline); }
 .app-composer-row { display: flex; align-items: center; gap: var(--ui-space-2); min-width: 0; }
 .app-slash { position: absolute; left: var(--ui-space-2); right: var(--ui-space-2); bottom: calc(100% + 4px); max-height: min(50dvh, 360px); overflow-y: auto; z-index: 5; background: var(--ui-surface-raised) !important; border: 1px solid var(--ui-border-hairline) !important; box-shadow: var(--ui-elevation-2) !important; }

@@ -11,7 +11,7 @@
 #   VIEWER_SHOTS=DIR   screenshots of the in-app viewer (default: $WEB_SHOTS/viewer)
 #   ACTS_SHOTS=DIR     screenshots of the message actions (default: $WEB_SHOTS/actions)
 #   MS_SHOTS=DIR       screenshots of Settings > Models > Model servers (default: $WEB_SHOTS/modelserver)
-#   WEB_E2E_ONLY=main|remote|push|viewer|actions|modelserver|actions-ios  run one of the scripts
+#   WEB_E2E_ONLY=clean-install|main|remote|push|viewer|actions|modelserver|actions-ios  run one of the scripts
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -122,6 +122,7 @@ export VIEWER_SHOTS="${VIEWER_SHOTS:-$WEB_SHOTS/viewer}" ACTS_SHOTS="${ACTS_SHOT
 export MS_SHOTS="${MS_SHOTS:-$WEB_SHOTS/modelserver}" MS_ROOT="$work/mroot" IOS_ROOT="$work/iroot"
 mkdir -p "$WEB_SHOTS" "$REMOTE_SHOTS" "$PUSH_SHOTS" "$VIEWER_SHOTS" "$ACTS_SHOTS" "$MS_SHOTS"
 only="${WEB_E2E_ONLY:-}"
+if [ -z "$only" ] || [ "$only" = clean-install ]; then node "$here/clean-install.cjs"; fi
 if [ -z "$only" ] || [ "$only" = main ]; then node "$here/e2e.cjs"; fi
 if [ -z "$only" ] || [ "$only" = remote ]; then HOME="$work/home" node "$here/remote.cjs"; fi
 if [ -z "$only" ] || [ "$only" = push ]; then node "$here/push.cjs"; fi
