@@ -1240,6 +1240,9 @@ impl App {
         if !t.reload() {
             return self.new_chat();
         }
+        if let Some(pin) = t.pinned() {
+            t.index.current = pin.to_string();
+        }
         self.read_blocks();
         self.control(json!({"cmd":"refresh_topics"}));
     }
