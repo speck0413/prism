@@ -131,6 +131,7 @@ pub struct Tracker {
     limits: TurnLimits,
     /// No assistant block seen since the last tool result: the next one starts a new round trip.
     fresh: bool,
+    message: Option<String>,
     last: Option<(String, Value)>,
     repeats: usize,
     /// Tool calls made so far; `None` once the call has edited a file.
@@ -144,6 +145,7 @@ impl Tracker {
             turns: 0,
             limits: TurnLimits::default(),
             fresh: true,
+            message: None,
             last: None,
             repeats: 0,
             before_edit: Some(0),
@@ -168,6 +170,38 @@ impl Tracker {
         *self = Self::new(self.cfg.clone()).with_limits(self.limits.clone());
     }
 
+    /// Some streams split a message into several blocks with the same id.
+    pub(crate) fn assistant(&mut self, id: Option<String>) {
+        self.fresh |= id.is_none() || self.message != id;
+        self.message = id;
+    }
+
+    /// A backend without intermediate steps can still give a final turn count.
+    pub(crate) fn reported(&mut self, total: u64) -> Option<Trip> {
+        // A live backend may report the whole session. Prefer the streamed steps.
+        if self.turns == 0 && total > 0 {
+            return self.count_steps(total);
+        }
+        None
+    }
+
+    fn count_steps(&mut self, added: u64) -> Option<Trip> {
+        self.turns += added;
+        let (n, extra) = {
+            let mut p = self.limits.progress.lock().unwrap();
+            p.steps = p.steps.saturating_add(added);
+            (p.steps, p.extra_steps)
+        };
+        let max = self.cfg.max_turns.saturating_mul(if extra { 2 } else { 1 });
+        if max > 0 && n >= max {
+            return Some(Trip {
+                rule: STEPS,
+                message: crate::templates::message(None, "guard_steps", &[("n", &n.to_string())]),
+            });
+        }
+        None
+    }
+
     /// Feed one event; `Some` when it trips a rule.
     pub fn observe(&mut self, event: &Event) -> Option<Trip> {
         // Count the first complete assistant block even on a backend without token usage.
@@ -182,22 +216,8 @@ impl Tracker {
             )
         {
             self.fresh = false;
-            self.turns += 1;
-            let (n, extra) = {
-                let mut p = self.limits.progress.lock().unwrap();
-                p.steps += 1;
-                (p.steps, p.extra_steps)
-            };
-            let max = self.cfg.max_turns.saturating_mul(if extra { 2 } else { 1 });
-            if max > 0 && n >= max {
-                return Some(Trip {
-                    rule: STEPS,
-                    message: crate::templates::message(
-                        None,
-                        "guard_steps",
-                        &[("n", &n.to_string())],
-                    ),
-                });
+            if let Some(trip) = self.count_steps(1) {
+                return Some(trip);
             }
             let max = self.cfg.max_turns_per_call;
             if max > 0 && self.turns > max {
@@ -337,6 +357,39 @@ mod tests {
             assert!(t.observe(&usage(6000)).is_none());
             t.observe(&result());
         }
+    }
+
+    #[test]
+    fn continuing_grants_one_more_block_and_expires_at_the_result() {
+        let limits = TurnLimits::default();
+        let tracker = || Tracker::new(GuardConfig::default()).with_limits(limits.clone());
+        let mut t = tracker();
+        for n in 1..=80 {
+            let trip = t.observe(&Event::Usage(Usage::default()));
+            assert_eq!(trip.is_some(), n == 40 || n == 80);
+            if let Some(trip) = trip {
+                assert_eq!(trip.rule, STEPS);
+                assert_eq!(limits.extend(STEPS), n == 40);
+                t = tracker();
+            }
+            t.observe(&result());
+        }
+        t.observe(&Event::Done(Default::default()));
+        let usage = |input_tokens| {
+            Event::Usage(Usage {
+                input_tokens,
+                ..Default::default()
+            })
+        };
+        assert!(t.observe(&usage(92_000)).is_none());
+        assert_eq!(t.observe(&usage(100_000)).unwrap().rule, PROMPT);
+        assert!(limits.extend(PROMPT));
+        let mut t = tracker();
+        assert!(t.observe(&usage(199_999)).is_none());
+        assert_eq!(t.observe(&usage(200_000)).unwrap().rule, PROMPT);
+        assert!(!limits.extend(PROMPT));
+        t.observe(&Event::Done(Default::default()));
+        assert!(t.observe(&usage(100_000)).is_some());
     }
 
     #[test]

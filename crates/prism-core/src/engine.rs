@@ -611,6 +611,43 @@ fn pump(
             }
         }
         let mut events = parse(&line);
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Text { .. }
+                    | Event::Thinking { .. }
+                    | Event::ToolUse { .. }
+                    | Event::Usage(_)
+            )
+        }) {
+            // Read only the envelope. Blocks of one assistant message share its id.
+            #[derive(Deserialize)]
+            struct Envelope {
+                message: Message,
+            }
+            #[derive(Deserialize)]
+            struct Message {
+                id: Option<String>,
+            }
+            if let Ok(row) = serde_json::from_str::<Envelope>(&line) {
+                tracker.assistant(row.message.id);
+            }
+        }
+        // The recorder needs the backend's totals even when the result itself is the
+        // first indication of the limit. Consumers must see only the stop.
+        let late_stop = events.iter_mut().find_map(|e| {
+            let Event::Done(d) = e else { return None };
+            let trip = tracker.reported(d.num_turns)?;
+            d.is_error = true;
+            Some(Event::GuardTripped {
+                rule: trip.rule.into(),
+                message: trip.message,
+            })
+        });
+        let stopped = late_stop.is_some();
+        if let Some(stop) = late_stop {
+            events.insert(0, stop);
+        }
         // A backend whose stream does not name the model (pi) answers on the one it was started
         // with: the windows tag each answer with it.
         for e in &mut events {
@@ -673,13 +710,16 @@ fn pump(
                 if let Ok(mut t) = result_at.lock() {
                     t.get_or_insert_with(Instant::now);
                 }
-            }
-            let trip = tracker.observe(&event);
-            if matches!(event, Event::Done(_)) && live.is_some() {
-                if let Ok(mut t) = watch.turn_start.lock() {
-                    *t = None;
+                if live.is_some() {
+                    if let Ok(mut t) = watch.turn_start.lock() {
+                        *t = None;
+                    }
+                }
+                if stopped {
+                    continue;
                 }
             }
+            let trip = tracker.observe(&event);
             ext.fire_event(&event);
             let _ = tx.send(event);
             if let Some(trip) = trip {
@@ -1328,6 +1368,46 @@ mod tests {
         let f = dir.join("fixture.jsonl");
         std::fs::write(&f, FIXTURE).unwrap();
         format!("cat {}\n", f.display())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_limit_counts_distinct_messages_without_tool_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"for id in a a b c; do
+echo '{"type":"assistant","message":{"id":"'$id'","content":[{"type":"text","text":"'$id'"}],"usage":{}}}'
+done
+echo '{"type":"result","session_id":"s","num_turns":3}'"#;
+        let mut spec = request(dir.path(), script, Meta::default());
+        spec.guard.max_turns = 2;
+        let events: Vec<_> = spawn_turn(spec).unwrap().events.into_iter().collect();
+        assert!(
+            matches!(events.last(),Some(Event::GuardTripped {rule,..}) if rule=="max_turns"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Text { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_limit_honours_a_backend_that_only_reports_the_final_turn_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = request(
+            dir.path(),
+            r#"echo '{"type":"result","session_id":"s","num_turns":40,"result":"ok"}'"#,
+            Meta::default(),
+        );
+        let events: Vec<_> = spawn_turn(spec).unwrap().events.into_iter().collect();
+        assert!(
+            matches!(events.as_slice(),[Event::GuardTripped {rule,..}] if rule=="max_turns"),
+            "{events:?}"
+        );
     }
 
     #[cfg(unix)]
