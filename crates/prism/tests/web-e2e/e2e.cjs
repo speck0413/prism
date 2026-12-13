@@ -1065,7 +1065,33 @@ let page;
     await box.fill('which chat am I in');
     await box.press('Enter');
     check(await page.evaluate(() => chat.outbox.length) === 1, 'the message waits while the link is down');
+    // Pause the reply at the same point as a slow holder, then retry
+    // admission with the original message and attachment.
+    await page.evaluate(() => {
+      const real = rpc.call.bind(rpc);
+      window.__startCall = rpc.call;
+      rpc.call = async (method, p, notify, ms) => {
+        if (method === 'session.start') {
+          notify?.('session.progress', { message: 'This session is still starting.' });
+          await new Promise((resume) => { window.__ready = resume; });
+        }
+        if (method === 'session.send' && !window.__retryCid) {
+          window.__retryCid = p.cid;
+          throw Object.assign(new Error('state.lock busy'), { type: 'session_retry', summary: 'Prism could not reach this chat. Try again.', action: 'Try again' });
+        }
+        return real(method, p, notify, ms);
+      };
+    });
     await linkUp();
+    await page.locator('#chat-status [data-status="running"]', { hasText: 'This session is still starting.' }).waitFor();
+    check(await page.evaluate(() => chat.starting && !chat.id && chat.outbox.length === 1), 'progress is not admission');
+    await page.evaluate(() => __ready());
+    const refusedSend = log.locator('.app-note.error', { hasText: 'Prism could not reach this chat' });
+    await refusedSend.waitFor();
+    check(await page.evaluate(() => chat.attached && chat.outbox[0]?.cid === __retryCid), 'retry preserves attachment and id');
+    check(!(await refusedSend.locator('details').evaluate((d) => d.open)), 'technical details start closed');
+    await refusedSend.getByRole('button', { name: 'Try again' }).click();
+    await page.evaluate(() => { rpc.call = window.__startCall; });
     await log.getByText('echo which chat am I in').waitFor({ timeout: 20000 });
     const fresh = await page.evaluate(() => chat.id);
     check(!earlier.some((r) => r.id === fresh), `the new chat got a session of its own (${fresh})`);

@@ -130,7 +130,7 @@ const rpc = {
       this.pending.delete(msg.id);
       this.streams.delete(msg.id);
       clearTimeout(p.timer);
-      if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { type: msg.error.data && msg.error.data.type }));
+      if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { type: msg.error.data?.type, summary: msg.error.data?.summary, action: msg.error.data?.action }));
       else p.resolve(msg.result);
     };
     ws.onclose = () => this.lost(ws);
@@ -1052,7 +1052,7 @@ function handoffCard(e) {
 // whole conversation shows; a new one starts with the first message.
 const chat = {
   path: null, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null,
-  drafts: [], outbox: [], attach: [], own: new Set(), attached: false, starting: false, ended: false, gen: 0,
+  drafts: [], outbox: [], attach: [], own: new Set(), attached: false, starting: false, progress: null, ended: false, gen: 0,
   tools: new Map(), partial: null, partialText: '', frame: 0, el: null, asks: new Map(), lastAnswer: null,
   // What the next session opens: `auto` (no preference: the project was opened, so a running
   // session of it is attached), `new` (a new chat was asked for: never an existing session), or
@@ -1394,7 +1394,7 @@ function add(el) {
   return el;
 }
 function note(text, error, details) {
-  add(h('div', { class: 'app-note' + (error ? ' error' : ''), role: error ? 'alert' : null }, text,
+  return add(h('div', { class: 'app-note' + (error ? ' error' : ''), role: error ? 'alert' : null }, text,
     details ? h('details', {}, h('summary', {}, 'Details'), h('pre', {}, details)) : null));
 }
 // The whole context window of the model the chat runs on now (the one that answered last, else
@@ -1415,7 +1415,7 @@ function status() {
   const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / win)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
-  else if (chat.starting) { word = 'Starting'; st = 'running'; }
+  else if (chat.starting) { word = chat.progress || 'Starting'; st = 'running'; }
   else if (chat.status === 'compacting') { word = 'Shortening the conversation'; st = 'running'; }
   else if (chat.status === 'writing') { word = 'Writing the handoff note'; st = 'running'; }
   // A local server with one slot is serving another chat: this one waits its turn.
@@ -1450,7 +1450,7 @@ function resetChat(path, want) {
   cancelAnimationFrame(chat.frame);
   Object.assign(chat, {
     path, id: null, seq: 0, busy: false, cost: 0, tokens: null, status: null, lastModel: null, refs: [], attach: [], attached: false,
-    starting: false, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
+    starting: false, progress: null, ended: false, tools: new Map(), partial: null, partialText: '', own: new Set(), outbox: [], drafts: [], restored: false, pick: null, modelError: null, reopened: false,
     want: want || 'auto', topics: null, pickedTopic: false, asks: new Map(), lastAnswer: null,
     changed: new Set(), shared: new Set(), mode: 'ask', modeWant: null,
     turn: null, turnTexts: [], lastGroup: null, checkpoints: new Map(),
@@ -1749,7 +1749,7 @@ function send(text, quiet) {
 // nothing for a while checks its link now instead of waiting for the call to time out.
 let sendNote = false;
 function watchSend(box, cid, quiet) {
-  const waiting = () => box.some((m) => m.cid === cid);
+  const waiting = () => !retryNotes.has(box) && !(rpc.up && box === chat.outbox && chat.progress) && box.some((m) => m.cid === cid);
   if (quiet) { sendNote = true; setLink('Sending…', 'running'); }
   if (rpc.up && Date.now() - rpc.heard > 10000) rpc.check('send');
   setTimeout(() => {
@@ -1779,8 +1779,15 @@ async function startSession(box) {
     const params = { path: t.path, routed: true, chat: t.want && t.want !== 'auto' ? t.want : 'new' };
     if (p.model && p.model !== 'auto') params.model = p.model;
     if (p.effort !== null && p.effort !== undefined) params.effort = p.effort;
-    id = (await rpc.call('session.start', params)).id;
-  } finally { if (box === chat.outbox) chat.starting = false; }
+    id = (await rpc.call('session.start', params, (method, p) => {
+      if (method === 'session.progress' && box === chat.outbox) {
+        chat.progress = p.message;
+        status();
+      }
+    })).id;
+  } finally {
+    if (box === chat.outbox) { chat.starting = false; chat.progress = null; }
+  }
   const now = target(box);
   if (!now) return false;
   now.id = id;
@@ -1802,6 +1809,7 @@ async function startSession(box) {
 // id, want, topics, modeWant), and the queues a flush is sending now.
 const away = new Map();
 const sending = new WeakSet();
+const retryNotes = new WeakMap();
 // A flush can outlive several visits. Keep its array, including any outstanding send.
 function target(box) { return box === chat.outbox ? chat : away.get(box) || null; }
 function reclaimQueue() {
@@ -1839,6 +1847,8 @@ function flush(open) { return deliver(chat.outbox, open); }
 async function deliver(box, open) {
   let t = target(box);
   if (!t || sending.has(box) || (!box.length && !open) || !rpc.up || !t.path) return;
+  retryNotes.get(box)?.remove();
+  retryNotes.delete(box);
   sending.add(box);
   const here = () => box === chat.outbox;
   if (here() && sendNote && box.length) setLink('Sending…', 'running');
@@ -1886,7 +1896,7 @@ async function deliver(box, open) {
         }
         // A choice the session refused: it is dropped and the person is told; the messages after
         // it still carry their own choices.
-        if (choice && !settingMode && !e.link) {
+        if (choice && !settingMode && !e.link && e.type !== 'session_retry') {
           const i = box.findIndex((x) => x.cid === m.cid);
           if (i >= 0) box.splice(i, 1);
           if (here()) modelFailed(m, e);
@@ -1897,7 +1907,15 @@ async function deliver(box, open) {
       }
     }
   } catch (e) {
-    if (!e.link) {
+    if (e.type === 'session_retry') {
+      // Keep picks, files and the original cid at the head of this chat.
+      if (here()) {
+        if (sendNote) { sendNote = false; setLink(null); }
+        const row = note(e.summary, true, e.message);
+        retryNotes.set(box, row);
+        row.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => deliver(box, open) }, e.action));
+      } else toast(e.summary);
+    } else if (!e.link) {
       // A refusal belongs only to the head, even after a chat switch.
       const refused = box.shift();
       const owner = target(box);
