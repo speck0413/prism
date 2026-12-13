@@ -112,6 +112,7 @@ pub(crate) fn own_group(_: &mut Command) {}
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    pub read_only: bool,
     pub limits: crate::guard::TurnLimits,
     /// Workspace context to send with the first user message of a session.
     pub first_input: String,
@@ -331,7 +332,10 @@ pub fn spawn_turn(spec: ProcessSpec) -> Result<TurnHandle> {
             let _ = stdin.write_all(text.as_bytes());
         });
     }
-    Ok(TurnHandle { events: rx })
+    Ok(TurnHandle {
+        child: Some(proc.child),
+        events: rx,
+    })
 }
 
 /// Start a long-lived process with stdin open; it may produce many results, one record each.

@@ -130,6 +130,7 @@ pub struct SessionRequest {
 
 /// A running turn. The channel closes after the dispatch record has been written.
 pub struct TurnHandle {
+    pub(crate) child: Option<Arc<std::sync::Mutex<std::process::Child>>>,
     pub events: Receiver<Event>,
 }
 
@@ -201,6 +202,16 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
         return resolve_model(config, name, &model);
     }
     let Some(entry) = config.backends.get(name) else {
+        if matches!(name, "codex" | "opencode") {
+            return resolve_model(
+                config,
+                name,
+                &crate::config::ModelEntry {
+                    backend: name.into(),
+                    ..Default::default()
+                },
+            );
+        }
         if name == "claude" {
             return Ok(Arc::new(
                 ClaudeCli::new(name).with_sandbox(&config.sandbox, ""),
@@ -252,7 +263,11 @@ fn resolve_model(
         )));
     }
     if matches!(model.backend.as_str(), "codex" | "opencode") {
-        bail!("unknown backend {name}")
+        return Ok(Arc::new(crate::exec_cli::Cli {
+            name: name.into(),
+            entry: model.clone(),
+            sandbox: config.sandbox.clone(),
+        }));
     }
     if model.is_agy() {
         return Ok(Arc::new(crate::agy::AgyCli::new(
@@ -364,6 +379,7 @@ pub fn kind_of(config: &Config, name: &str) -> String {
         };
     }
     match config.backends.get(name) {
+        None if matches!(name, "codex" | "opencode") => name.into(),
         Some(b) if !(b.kind.is_empty() && name == "claude") => b.kind.clone(),
         _ => "claude-cli".to_string(),
     }

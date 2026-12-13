@@ -483,6 +483,7 @@ impl Setup {
             },
         );
         req.spec.agents.clear();
+        req.spec.meta.read_only = kind != Kind::Code;
         if let Some(a) = &run_role {
             req.spec.allow = crate::profile::effective_allow(ws, &self.config, Some(a), &extra);
         }

@@ -172,7 +172,7 @@ enum Msg {
 
 /// Fallback for backends without live input: one turn per delivery, queued input joined into the
 /// next turn, `resume` set to the last session id when the backend supports it. `interrupt` drops
-/// queued input but cannot abort the running turn.
+/// queued input and stops the current process when available.
 pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> SessionHandle {
     let (handle, wiring) = new_session();
     let spec = req.spec.clone();
@@ -193,6 +193,8 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
         let mut first = true;
         let mut queue: Vec<String> = Vec::new();
         let (mut running, mut closing) = (false, false);
+        let mut child = None;
+        let mut interrupted = false;
         loop {
             if !running && !queue.is_empty() {
                 let mut call = spec.clone();
@@ -209,6 +211,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 match backend.start_turn(&turn) {
                     Ok(t) => {
                         running = true;
+                        child = t.child;
                         let tx = mtx.clone();
                         thread::spawn(move || {
                             for e in t.events {
@@ -235,13 +238,24 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                 }
                 Ok(Msg::Cmd(Cmd::Interrupt)) => {
                     queue.clear();
-                    if running {
+                    if let Some(c) = &child {
+                        if let Ok(mut c) = c.lock() {
+                            if matches!(c.try_wait(), Ok(None)) {
+                                interrupted = true;
+                                let _ = c.kill();
+                                crate::engine::kill_group(c.id());
+                            }
+                        }
+                    } else if running {
                         let text = crate::templates::message(Some(&spec.ws), "interrupt_wait", &[]);
                         let _ = wiring.events.send(Event::Note { text });
                     }
                 }
                 Ok(Msg::Cmd(Cmd::Close)) => closing = true,
                 Ok(Msg::Event(e)) => {
+                    if interrupted {
+                        continue;
+                    }
                     match &e {
                         Event::Init { session_id: id, .. } => session_id = Some(id.clone()),
                         Event::Done(d) => session_id = Some(d.session_id.clone()),
@@ -251,6 +265,14 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                     let _ = wiring.events.send(e);
                 }
                 Ok(Msg::TurnEnded) => {
+                    child = None;
+                    if interrupted {
+                        interrupted = false;
+                        wiring.busy.store(!queue.is_empty(), Ordering::SeqCst);
+                        let _ = wiring.events.send(Event::Interrupted {
+                            text: crate::templates::message(Some(&spec.ws), "interrupt_done", &[]),
+                        });
+                    }
                     running = false;
                     if queue.is_empty() {
                         wiring.busy.store(false, Ordering::SeqCst);
@@ -306,7 +328,10 @@ mod tests {
                     ..Done::default()
                 }));
             });
-            Ok(TurnHandle { events: rx })
+            Ok(TurnHandle {
+                child: None,
+                events: rx,
+            })
         }
     }
 

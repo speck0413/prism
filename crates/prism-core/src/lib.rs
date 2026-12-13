@@ -31,6 +31,7 @@ pub mod design;
 pub mod detached;
 pub mod dispatch;
 pub mod discovery;
+mod exec_cli;
 pub mod edit;
 pub mod engine;
 pub mod events;

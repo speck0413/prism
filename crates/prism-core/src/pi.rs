@@ -387,7 +387,10 @@ fn in_turn(key: &str, name: &str, process: ProcessSpec) -> Result<TurnHandle> {
         }
         drop(slot);
     });
-    Ok(TurnHandle { events: rx })
+    Ok(TurnHandle {
+        child: None,
+        events: rx,
+    })
 }
 
 /// The program and the arguments before an agent's own: `binary`, except that on Windows an npm
