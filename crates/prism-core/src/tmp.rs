@@ -79,6 +79,10 @@ impl CallTmp {
     /// Make the folder for one call. When it cannot be made the call uses the base folder as it
     /// is, and nothing is removed afterwards.
     pub fn new(ws: &Workspace) -> Self {
+        Self::with_short_root(ws, link_root().as_deref())
+    }
+
+    fn with_short_root(ws: &Workspace, links: Option<&Path>) -> Self {
         let base = crate::sandbox::ensure_tmp(ws);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let nanos = SystemTime::now()
@@ -89,7 +93,7 @@ impl CallTmp {
             fnv(&format!("{}-{n}-{nanos}", std::process::id())) as u32
         );
         let long = base.join(&id);
-        let dir = short_dirs(&long, &id)
+        let dir = short_dirs(&long, &id, links)
             .into_iter()
             .chain([long])
             .find(|d| make_dir(d));
@@ -168,12 +172,12 @@ fn fnv(s: &str) -> u64 {
 /// Folders for a call where the path is short enough for `TMPDIR`, best first; none when `long` is
 /// short enough already.
 #[cfg(unix)]
-fn short_dirs(long: &Path, id: &str) -> Vec<PathBuf> {
+fn short_dirs(long: &Path, id: &str, links: Option<&Path>) -> Vec<PathBuf> {
     if long.as_os_str().len() <= MAX_TMP_PATH {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some(r) = link_root() {
+    if let Some(r) = links {
         out.push(r.join(id));
     }
     if let Some(x) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
@@ -184,7 +188,7 @@ fn short_dirs(long: &Path, id: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn short_dirs(_long: &Path, _id: &str) -> Vec<PathBuf> {
+fn short_dirs(_long: &Path, _id: &str, _links: Option<&Path>) -> Vec<PathBuf> {
     Vec::new()
 }
 
@@ -345,9 +349,8 @@ pub fn sweep(ws: &Workspace) {
 
 /// Remove what is stale now (tests drive the sweep without its once-per-process guard).
 #[cfg(test)]
-fn sweep_now(ws: &Workspace, age: Duration) {
-    let links = link_root();
-    for s in find_stale(&[base_dir(ws)], links.as_deref(), age) {
+fn sweep_now(ws: &Workspace, links: &Path, age: Duration) {
+    for s in find_stale(&[base_dir(ws)], Some(links), age) {
         remove(&s);
     }
 }
@@ -412,8 +415,14 @@ pub fn size_text(b: u64) -> String {
 mod tests {
     use super::*;
 
-    /// Tests that point the short folders somewhere (they share the process's environment).
-    static ENV: Mutex<()> = Mutex::new(());
+    // The "short" side must fit even when the runner's TMPDIR alone exceeds MAX_TMP_PATH.
+    fn short_root() -> tempfile::TempDir {
+        if cfg!(unix) {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
 
     fn deep_ws(d: &Path) -> Workspace {
         let ws = Workspace::at(d.join("a-long-workspace-folder-name-for-a-long-path"));
@@ -423,25 +432,29 @@ mod tests {
 
     #[test]
     fn a_long_path_gets_a_short_real_call_folder_never_a_link() {
-        let _g = held(&ENV);
         let d = tempfile::tempdir().unwrap();
         let ws = deep_ws(d.path());
-        let short = d.path().join("s");
-        std::env::set_var(LINK_DIR_ENV, &short);
-        let t = CallTmp::new(&ws);
+        let short = short_root();
+        let t = CallTmp::with_short_root(&ws, Some(short.path()));
         let dir = t.dir().to_path_buf();
         assert_eq!(t.env_path(), dir);
-        assert!(dir.starts_with(&short) && dir.join(MARKER).exists());
+        #[cfg(unix)]
+        {
+            assert_eq!(dir.parent(), Some(short.path()));
+            assert!(dir.as_os_str().len() <= MAX_TMP_PATH);
+        }
+        #[cfg(not(unix))]
+        assert_eq!(dir.parent(), Some(base_dir(&ws).as_path()));
+        assert!(dir.join(MARKER).exists());
         let m = std::fs::symlink_metadata(&dir).unwrap();
         assert!(m.is_dir() && !m.file_type().is_symlink(), "{m:?}");
         drop(t);
         assert!(!dir.exists());
-        std::env::remove_var(LINK_DIR_ENV);
     }
 
     #[test]
     fn a_short_path_keeps_the_call_folder_in_the_workspace() {
-        let d = tempfile::tempdir().unwrap();
+        let d = short_root();
         let ws = Workspace::at(d.path());
         std::fs::create_dir_all(ws.dir()).unwrap();
         let t = CallTmp::new(&ws);
@@ -453,18 +466,18 @@ mod tests {
 
     #[test]
     fn many_calls_at_once_each_keep_a_working_folder_while_others_start_and_end() {
-        let _g = held(&ENV);
         let d = tempfile::tempdir().unwrap();
         let ws = std::sync::Arc::new(deep_ws(d.path()));
-        std::env::set_var(LINK_DIR_ENV, d.path().join("s"));
+        let short = short_root();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let ws = ws.clone();
+                let links = short.path().to_owned();
                 std::thread::spawn(move || {
                     for _ in 0..40 {
-                        let t = CallTmp::new(&ws);
+                        let t = CallTmp::with_short_root(&ws, Some(&links));
                         // A sweep by another start must never take a live call's folder.
-                        sweep_now(&ws, Duration::ZERO);
+                        sweep_now(&ws, &links, Duration::ZERO);
                         assert!(t.dir().join(MARKER).exists(), "{:?}", t.dir());
                         std::fs::write(t.env_path().join("f"), "x").unwrap();
                     }
@@ -474,7 +487,6 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        std::env::remove_var(LINK_DIR_ENV);
     }
 
     #[test]
@@ -490,13 +502,17 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(root.join("other")).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(d.path().join("gone"), root.join("old")).unwrap();
         let mut found: Vec<String> = find_stale(&[], Some(&root), Duration::ZERO)
             .iter()
             .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         found.sort();
+        #[cfg(unix)]
         assert_eq!(found, ["dead", "old"]);
+        #[cfg(not(unix))]
+        assert_eq!(found, ["dead"]);
     }
 
     #[test]

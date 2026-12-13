@@ -16,7 +16,8 @@ fn bwrap_can_mount_below_a_deep_workspaces_tmpdir() {
         eprintln!("bwrap cannot run here; nothing to check");
         return;
     }
-    let d = tempfile::tempdir().unwrap();
+    // The short root must fit the socket budget independently of the runner's TMPDIR.
+    let d = tempfile::tempdir_in("/tmp").unwrap();
     let root = d
         .path()
         .join("a-long-workspace-folder-name-for-a-long-path");
