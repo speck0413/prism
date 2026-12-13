@@ -901,7 +901,7 @@ impl App {
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => c.notice(text, false),
             Event::Topics { chat, .. } if !chat.is_empty() => c.remote_key = Some(chat),
-            Event::Topics { .. } | Event::Answered { .. } => {}
+            Event::Interrupted | Event::Topics { .. } | Event::Answered { .. } => {}
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
             Event::Mode { mode } => {
                 if let Some(m) = modes::Mode::parse(&mode) {

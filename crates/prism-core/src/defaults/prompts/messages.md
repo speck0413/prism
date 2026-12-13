@@ -347,6 +347,8 @@ push_chat_failed: {{chat}} stopped: {{error}}
 push_test_title: Prism
 push_test_body: Notifications work on this browser.
 probe_unreachable: {{model}} can't be reached ({{why}}). Nothing was sent.
+interrupt_wait: The assistant is still finishing this turn.
+interrupt_done: Stopped. You can send a new message.
 session_pending: Your message is queued. Prism will try again.
 session_starting: This session is still starting.
 session_retry: Prism could not reach this chat. Try again.

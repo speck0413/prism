@@ -341,6 +341,12 @@ impl Paths {
         self.lock_state()?.write(s)
     }
 
+    /// A control that must follow previously accepted messages, even in the same poll.
+    pub fn ordered_control(&self, control: &str, value: serde_json::Value) -> Result<()> {
+        let line = serde_json::json!({"text":"","control":control,"value":value});
+        append_line(&self.inbox(), &line.to_string())
+    }
+
     /// Append one user message to the inbox.
     pub fn send(&self, text: &str) -> Result<()> {
         self.send_as(text, None)

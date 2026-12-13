@@ -1255,7 +1255,13 @@ fn session_control(c: &Call) -> Res {
     match c.str("cmd")? {
         "interrupt" => {
             let _holder = accepting(&ws, &paths)?;
-            paths.command("interrupt").map_err(internal)?;
+            if c.flag("ordered", false) {
+                paths
+                    .ordered_control("interrupt", Value::Null)
+                    .map_err(internal)?;
+            } else {
+                paths.command("interrupt").map_err(internal)?;
+            }
             Ok(json!({ "ok": true }))
         }
         "stop" => {

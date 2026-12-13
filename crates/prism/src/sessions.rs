@@ -1032,6 +1032,7 @@ struct Live {
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
 /// chat's topics record each finished turn).
 enum Work {
+    Interrupt,
     Stop,
     /// Queued by the pump after the final event of this session generation.
     End(u64),
@@ -1165,6 +1166,10 @@ impl Driver for Routed {
         if text.trim().is_empty() && opts.files.is_empty() {
             if let Some(cmd) = choice {
                 let _ = self.work.send(Work::Model(cmd));
+            } else if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
+                if record["control"] == "interrupt" {
+                    let _ = self.work.send(Work::Interrupt);
+                }
             }
             return;
         }
@@ -1379,6 +1384,23 @@ impl Worker {
             return;
         }
         match item {
+            Work::Interrupt => {
+                let control = self.live.lock().unwrap().control.clone();
+                if let Some(c) = control.filter(|c| c.is_busy()) {
+                    c.interrupt();
+                    // The backend handles this asynchronously. A queued backend may
+                    // only be able to cancel waiting messages, never claim it stopped.
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while c.is_busy() && Instant::now() < until {
+                        std::thread::sleep(TICK);
+                    }
+                    if c.is_busy() {
+                        return self.say("interrupt_wait", &[]);
+                    }
+                }
+                self.cx.emit(&Event::Interrupted);
+                self.idle_if_quiet();
+            }
             Work::Stop => {
                 let control = self.live.lock().unwrap().control.clone();
                 match control {
@@ -4100,6 +4122,18 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ordered_interrupt_is_confirmed_by_the_worker_after_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut holder, mut worker, rx) = paused_chat(dir.path());
+        holder.line("hello");
+        holder.line(r#"{"text":"","control":"interrupt"}"#);
+        assert!(matches!(rx.try_recv(), Ok(Work::Line(..))));
+        worker.run(rx.try_recv().expect("interrupt queued after send"));
+        let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
+        assert!(events.contains("interrupted"), "{events}");
     }
 
     #[test]
