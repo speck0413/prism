@@ -1077,6 +1077,8 @@ let page;
         }
         if (method === 'session.send' && !window.__retryCid) {
           window.__retryCid = p.cid;
+          notify?.('session.progress', { message: 'This session is still starting.' });
+          await new Promise((resume) => { window.__admit = resume; });
           throw Object.assign(new Error('state.lock busy'), { type: 'session_retry', summary: 'Prism could not reach this chat. Try again.', action: 'Try again' });
         }
         return real(method, p, notify, ms);
@@ -1086,6 +1088,9 @@ let page;
     await page.locator('#chat-status [data-status="running"]', { hasText: 'This session is still starting.' }).waitFor();
     check(await page.evaluate(() => chat.starting && !chat.id && chat.outbox.length === 1), 'progress is not admission');
     await page.evaluate(() => __ready());
+    await page.waitForFunction(() => window.__admit && chat.attached && !chat.starting);
+    check((await page.locator('#chat-status').innerText()).includes('This session is still starting.'), 'an attached sender sees progress too');
+    await page.evaluate(() => __admit());
     const refusedSend = log.locator('.app-note.error', { hasText: 'Prism could not reach this chat' });
     await refusedSend.waitFor();
     check(await page.evaluate(() => chat.attached && chat.outbox[0]?.cid === __retryCid), 'retry preserves attachment and id');

@@ -3618,9 +3618,16 @@ fn a_slow_start_keeps_the_viewer_and_admits_each_cid_in_order() {
     std::thread::sleep(Duration::from_secs(3));
     assert!(!paths.inbox().exists());
     assert_eq!(paths.count_viewers(), 1);
+    let notes: Vec<_> = r.rx.try_iter().collect();
     assert!(
-        r.rx.try_iter().all(|msg| msg.get("id").is_none()),
+        notes.iter().all(|msg| msg.get("id").is_none()),
         "early response"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|msg| msg["method"] == "session.progress" && msg["params"]["stream"] == sends[0]),
+        "{notes:?}"
     );
     state.status = Status::Idle;
     guard.write(&state).unwrap();

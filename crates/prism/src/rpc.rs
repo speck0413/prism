@@ -94,6 +94,10 @@ struct Call {
 }
 
 impl Call {
+    fn starting(&self) {
+        self.notify("session.progress", json!({"message": starting()}));
+    }
+
     fn notify(&self, method: &str, mut params: Value) -> bool {
         params["stream"] = self.id.clone();
         self.shared.send(&rpc::notification(method, params))
@@ -592,7 +596,7 @@ fn session_start(c: &Call) -> Res {
         Ok(result) => return result,
         Err(mpsc::RecvTimeoutError::Disconnected) => return Err(retry("startup worker stopped")),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            c.notify("session.progress", json!({"message": starting()}));
+            c.starting();
         }
     }
     until(sessions::START_LIMIT).unwrap_or_else(|_| Err(retry("startup timed out, see holder.log")))
@@ -625,7 +629,7 @@ fn session_model(c: &Call) -> Res {
     sessions::update_old_holder(&ws, &paths);
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
-    let (_lock, state) = accepting_input(&ws, &paths, &c.received)?;
+    let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
     require_choices(&state)?;
@@ -1093,7 +1097,7 @@ fn session_send(c: &Call) -> Res {
     if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
-    let (_lock, state) = accepting_input(&ws, &paths, &c.received)?;
+    let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
     let choice = match (c.opt_str("model")?, effort_param(c)?) {
         (None, None) => None,
         // The browser repeats its picker on every send. Older holders can
@@ -1211,9 +1215,24 @@ fn accepting_input<'a>(
     ws: &Workspace,
     paths: &'a Paths,
     clock: &dyn sessions::Clock,
+    progress: impl FnOnce(),
 ) -> Result<(detached::StateLock<'a>, detached::State), RpcError> {
     let cfg = detached::settings(ws);
-    let holder = admission(observe_until(paths, &cfg, clock, SEND_LIMIT))?;
+    let first = observe_until(paths, &cfg, clock, PROGRESS);
+    let holder = match first {
+        Holder::Starting | Holder::Unknown(_) => {
+            // An atomic snapshot is enough for a progress hint. Only the
+            // locked observation below can admit input.
+            if paths
+                .read_state()
+                .is_some_and(|s| s.status == detached::Status::Starting)
+            {
+                progress();
+            }
+            admission(observe_until(paths, &cfg, clock, SEND_LIMIT))?
+        }
+        other => admission(other)?,
+    };
     if clock.elapsed() >= SEND_LIMIT {
         return Err(retry("input wait timed out"));
     }
@@ -2093,11 +2112,14 @@ mod admission_tests {
                 p.write_state(&ready).unwrap();
             }
         });
+        let mut progress = Vec::new();
         for cid in ["first", "second", "first"] {
-            let _admitted = accepting_input(&ws, &p, &clock).unwrap();
+            let _admitted =
+                accepting_input(&ws, &p, &clock, || progress.push(clock.elapsed())).unwrap();
             assert_eq!(clock.elapsed().as_secs(), 3);
             p.send_as(cid, Some(cid)).unwrap();
         }
+        assert_eq!(progress, [PROGRESS]);
         assert_eq!(p.count_viewers(), 1);
         let mut tail = detached::Tail::new();
         let lines = tail.read(&p.inbox());
@@ -2112,7 +2134,7 @@ mod admission_tests {
         s.status = detached::Status::Starting;
         p.write_state(&s).unwrap();
         let clock = TestClock(Default::default(), |_| {});
-        let err = accepting_input(&ws, &p, &clock).err().unwrap();
+        let err = accepting_input(&ws, &p, &clock, || {}).err().unwrap();
         assert_eq!(err.kind, ErrorKind::SessionRetry);
         assert_eq!(clock.elapsed(), SEND_LIMIT);
         assert_eq!(p.count_viewers(), 1);

@@ -1415,7 +1415,7 @@ function status() {
   const pct = chat.tokens !== null ? Math.min(100, Math.round(chat.tokens * 100 / win)) : null;
   let word; let st;
   if (!rpc.up) { word = 'Reconnecting'; st = 'needsYou'; }
-  else if (chat.starting) { word = chat.progress || 'Starting'; st = 'running'; }
+  else if (chat.starting || chat.progress) { word = chat.progress || 'Starting'; st = 'running'; }
   else if (chat.status === 'compacting') { word = 'Shortening the conversation'; st = 'running'; }
   else if (chat.status === 'writing') { word = 'Writing the handoff note'; st = 'running'; }
   // A local server with one slot is serving another chat: this one waits its turn.
@@ -1779,15 +1779,8 @@ async function startSession(box) {
     const params = { path: t.path, routed: true, chat: t.want && t.want !== 'auto' ? t.want : 'new' };
     if (p.model && p.model !== 'auto') params.model = p.model;
     if (p.effort !== null && p.effort !== undefined) params.effort = p.effort;
-    id = (await rpc.call('session.start', params, (method, p) => {
-      if (method === 'session.progress' && box === chat.outbox) {
-        chat.progress = p.message;
-        status();
-      }
-    })).id;
-  } finally {
-    if (box === chat.outbox) { chat.starting = false; chat.progress = null; }
-  }
+    id = (await sessionCall(box, 'session.start', params)).id;
+  } finally { if (box === chat.outbox) chat.starting = false; }
   const now = target(box);
   if (!now) return false;
   now.id = id;
@@ -1803,6 +1796,20 @@ async function startSession(box) {
   chat.seq = 0;
   attach(chat.gen);
   return true;
+}
+
+// An opener and an attached sender can both be waiting for readiness.
+async function sessionCall(box, method, params) {
+  try {
+    return await rpc.call(method, params, (name, p) => {
+      if (name === 'session.progress' && box === chat.outbox) {
+        chat.progress = p.message;
+        status();
+      }
+    });
+  } finally {
+    if (box === chat.outbox && chat.progress) { chat.progress = null; status(); }
+  }
 }
 
 // Queues of chats left before their messages were delivered (outbox -> what it goes to: path,
@@ -1875,8 +1882,8 @@ async function deliver(box, open) {
           if (t.modeWant === mode) t.modeWant = null;
         }
         settingMode = false;
-        if (choice) await rpc.call('session.model', { path: t.path, id, model: m.model, effort: m.effort });
-        else await rpc.call('session.send', { path: t.path, id, model: m.pick.model || 'auto', effort: m.pick.effort, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
+        if (choice) await sessionCall(box, 'session.model', { path: t.path, id, model: m.model, effort: m.effort });
+        else await sessionCall(box, 'session.send', { path: t.path, id, model: m.pick.model || 'auto', effort: m.pick.effort, text: m.text, cid: m.cid, refs: m.refs || [], files: m.files || [], ...(m.device ? { device: m.device } : {}) });
         const i = box.findIndex((x) => x.cid === m.cid);
         if (i >= 0) box.splice(i, 1);
       } catch (e) {
@@ -1913,7 +1920,7 @@ async function deliver(box, open) {
         if (sendNote) { sendNote = false; setLink(null); }
         const row = note(e.summary, true, e.message);
         retryNotes.set(box, row);
-        row.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => deliver(box, open) }, e.action));
+        row.append(h('button', { class: 'ui-btn', type: 'button', onclick: () => rpc.up ? deliver(box, open) : rpc.wake('send') }, e.action));
       } else toast(e.summary);
     } else if (!e.link) {
       // A refusal belongs only to the head, even after a chat switch.
