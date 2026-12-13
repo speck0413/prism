@@ -391,3 +391,18 @@ fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     assert!(has(&h, "Idle"));
     assert_eq!(received(&env), ["first", "Continue.", "next"]);
 }
+
+#[test]
+fn dots_open_the_same_actions_as_right_click() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    say(&mut h, "alpha");
+    for (label, mine) in [("Your message 1", true), ("Answer 1", false)] {
+        assert!(rect_of(&h, &format!("More actions for {label}")).left() > 1100.);
+        click(&mut h, &format!("More actions for {label}"));
+        assert!(has(&h, "Copy") && has(&h, "Branch from here"));
+        assert_eq!(has(&h, "Edit"), mine);
+        h.key_press(egui::Key::Escape);
+        h.run_ok();
+    }
+}

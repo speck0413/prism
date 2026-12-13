@@ -904,24 +904,21 @@ impl App {
         }
         self.chat.input.clear();
         self.chat.focus_input = true;
-        // `category:command` names run as the old lines; an old name says its new one.
-        let r = prism_core::slash::resolve(self.ws(), &text);
-        if let Some(h) = &r.hint {
-            self.chat.notice(h.clone(), false);
-        }
-        let mut text = r.line;
-        // Enter on an edited message runs it again from there: `/msg:edit N words`.
+        // An edit is a holder command, not a new user message.
         if let Some(n) = self.chat.acts.editing.take() {
             if !text.starts_with('/') {
-                text = format!("/msg:edit {} {text}", n + 1);
+                return self.line(&format!("/msg:edit {} {text}", n + 1));
             }
         }
+        let original = text;
+        let r = prism_core::slash::resolve(self.ws(), &original);
+        let text = r.line;
         if self.front_end_command(&text) {
             return;
         }
 
         if let Some(cmd) = text.strip_prefix('/') {
-            return self.slash(cmd);
+            return self.slash(cmd, &original, r.hint);
         }
         self.chat.jump_latest = true;
         let mut parts: Vec<_> = std::mem::take(&mut self.chat.forced)
@@ -1093,7 +1090,7 @@ impl App {
         true
     }
 
-    fn slash(&mut self, cmd: &str) {
+    fn slash(&mut self, cmd: &str, original: &str, hint: Option<String>) {
         let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
 
         match name {
@@ -1123,7 +1120,13 @@ impl App {
                 self.add_context(n)
             }
 
+            // The holder resolves commands and reports old spellings itself.
+            // Forward the original spelling so a modern command stays modern.
+            _ if !self.is_remote() => return self.line(original),
             _ => self.line(&format!("/{cmd}")),
+        }
+        if let Some(h) = hint {
+            self.chat.notice(h, false);
         }
     }
     pub(crate) fn remember(&mut self, fact: &str) {
@@ -1476,26 +1479,31 @@ impl App {
                             let body = !mine
                                 && ui.rect_contains_pointer(whole)
                                 && ui.input(|i| i.pointer.secondary_clicked());
-                            let open = if r.secondary_clicked() || body {
+                            let side = if touch(ui) { 44. } else { 28. };
+                            let dots = Rect::from_min_size(
+                                Pos2::new(ui.max_rect().right() - side, top + 2.),
+                                Vec2::splat(side),
+                            );
+                            let more = ui.interact(dots, r.id.with("more"), Sense::click());
+                            if more.hovered() {
+                                ui.painter().rect_filled(dots, 4, t.action_hover);
+                            }
+                            icons::paint(
+                                ui,
+                                Icon::MoreHoriz,
+                                Rect::from_center_size(dots.center(), Vec2::splat(16.)),
+                                t.text_secondary,
+                            );
+                            let more = named(more, &format!("More actions for {name}"));
+                            let open = if r.secondary_clicked() || body || more.secondary_clicked()
+                            {
                                 Some(egui::SetOpenCommand::Bool(true))
-                            } else if r.clicked() {
-                                Some(egui::SetOpenCommand::Bool(false))
                             } else {
-                                None
+                                more.clicked().then_some(egui::SetOpenCommand::Toggle)
                             };
-                            egui::Popup::menu(&r)
-                                .open_memory(open)
-                                .at_pointer_fixed()
-                                .show(|ui| {
-                                    actions::message_menu(
-                                        ui,
-                                        mine,
-                                        text,
-                                        turn.as_ref(),
-                                        &cx,
-                                        &mut menu,
-                                    )
-                                });
+                            egui::Popup::menu(&more).open_memory(open).show(|ui| {
+                                actions::message_menu(ui, mine, text, turn.as_ref(), &cx, &mut menu)
+                            });
                         });
                         if std::mem::take(&mut self.chat.jump_latest) {
                             ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -2417,7 +2425,7 @@ impl App {
     }
 
     /// The command popup: while the message starts with `/` and has no space yet, the commands
-    /// grouped by category and filtered by what is typed. Up and Down choose, Tab or Enter
+    /// filtered by what is typed. Up and Down choose, Tab or Enter
     /// completes (Enter sends a complete command that takes nothing), a click completes.
     /// The command popup over the box while a `/name` is typed. True when it shows.
     fn slash_popup(&mut self, ui: &mut Ui, id: egui::Id, focused: bool) -> bool {
@@ -2484,22 +2492,9 @@ impl App {
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        let mut last = String::new();
                         for (i, c) in list.iter().enumerate() {
-                            let cat = c.category().to_string();
-                            if cat != last && !cat.is_empty() {
-                                ui.label(RichText::new(&cat).size(12.0).color(t.text_secondary));
-                                last = cat;
-                            }
-                            let args = if c.args.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" {}", c.args)
-                            };
                             let on = i == self.chat.slash_sel;
-                            let r =
-                                ui.selectable_label(on, format!("/{}{args}   {}", c.name, c.about));
-                            accessible_name(ui.ctx(), &r, &format!("Command /{}", c.name));
+                            let r = ui.selectable_label(on, &c.about);
                             if on {
                                 r.scroll_to_me(None);
                             }
@@ -2700,7 +2695,7 @@ fn clock() -> String {
 }
 
 /// Insert a line break at the caret (Ctrl+J).
-fn insert_newline(ctx: &egui::Context, id: egui::Id, text: &mut String) {
+pub(super) fn insert_newline(ctx: &egui::Context, id: egui::Id, text: &mut String) {
     let chars = text.chars().count();
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let at = state

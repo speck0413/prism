@@ -108,7 +108,7 @@ impl ChatState {
 }
 
 /// The one menu of a message: Copy, then (your messages) Edit and Resend, Branch from here, and
-/// the chat's Summarize and fork, Summarize and clear and Hand off. Each says its command.
+/// the chat's Summarize and fork, Summarize and clear and Hand off.
 pub(crate) fn message_menu(
     ui: &mut Ui,
     mine: bool,
@@ -124,13 +124,9 @@ pub(crate) fn message_menu(
     } else {
         "This message is in another topic: choose that topic first"
     };
-    let item = |ui: &mut Ui, icon: Icon, label: &str, cmd: String, on: bool| {
+    let item = |ui: &mut Ui, icon: Icon, label: &str, on: bool| {
         let r = menu_item(ui, Some(icon), label, on);
-        let r = if on {
-            r.on_hover_text(cmd)
-        } else {
-            r.on_hover_text(why)
-        };
+        let r = if on { r } else { r.on_hover_text(why) };
         r.clicked()
     };
     if menu_item(ui, Some(Icon::NoteAdd), "Copy", true).clicked() {
@@ -139,39 +135,21 @@ pub(crate) fn message_menu(
     }
     let num = n.map_or(0, |n| n + 1);
     if mine {
-        if item(
-            ui,
-            Icon::Edit,
-            "Edit",
-            format!("/msg:edit {num} …"),
-            n.is_some(),
-        ) {
+        if item(ui, Icon::Edit, "Edit", n.is_some()) {
             *act = n.map(|n| MenuAct::Edit(n, text.to_string()));
             ui.close();
         }
-        if item(
-            ui,
-            Icon::Retry,
-            "Resend",
-            format!("/msg:resend {num}"),
-            n.is_some(),
-        ) {
+        if item(ui, Icon::Retry, "Resend", n.is_some()) {
             *act = Some(MenuAct::Line(format!("/msg:resend {num}")));
             ui.close();
         }
     }
-    if item(
-        ui,
-        Icon::Workflow,
-        "Branch from here",
-        format!("/msg:branch {num}"),
-        n.is_some(),
-    ) {
+    if item(ui, Icon::Workflow, "Branch from here", n.is_some()) {
         *act = Some(MenuAct::Line(format!("/msg:branch {num}")));
         ui.close();
     }
     let chat_item = |ui: &mut Ui, icon: Icon, label: &str, cmd: &str, act: &mut Option<MenuAct>| {
-        let r = menu_item(ui, Some(icon), label, cx.chat_wide).on_hover_text(cmd);
+        let r = menu_item(ui, Some(icon), label, cx.chat_wide);
         if r.clicked() {
             *act = Some(MenuAct::Line(cmd.to_string()));
             ui.close();

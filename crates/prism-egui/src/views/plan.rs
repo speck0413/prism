@@ -413,11 +413,9 @@ impl App {
             plan::Mode::Bug => "What goes wrong?",
             plan::Mode::Import => "A note for the agent (optional)",
         };
-        let id = ui.id().with("plan_idea");
         let r = text_field(ui, &mut self.plan.idea, hint);
         let r = r.interact(egui::Sense::click());
         accessible_name(ui.ctx(), &r, hint.trim_end_matches('?'));
-        let _ = id;
         if self.plan.focus {
             r.request_focus();
             self.plan.focus = false;
@@ -866,6 +864,7 @@ impl App {
 
     fn plan_input(&mut self, ui: &mut Ui, t: &Tokens) {
         let busy = self.plan.is_busy();
+        let popup_anchor = ui.max_rect().right_top();
         let unsent = self.plan.plan.as_ref().is_some_and(|p| p.has_unsent());
         let done = self
             .plan
@@ -1034,7 +1033,7 @@ impl App {
                 }
             });
         }
-        // The keys of the popup (drawn at the cursor, below the box).
+        // The keys of the popup above the input panel.
         let mut take: Option<usize> = self.plan.click_take.take();
         let mut send = false;
         if self.plan.had_focus
@@ -1110,26 +1109,13 @@ impl App {
             self.plan.caret_end = true;
             self.plan.focus = true;
         }
-        if focused {
-            // Ctrl+Enter is a new line, like Shift+Enter.
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
-                let at = egui::TextEdit::load_state(&ctx, id)
-                    .and_then(|s| s.cursor.char_range())
-                    .map_or(self.plan.input.chars().count(), |r| r.primary.index.into());
-                let byte = self
-                    .plan
-                    .input
-                    .char_indices()
-                    .nth(at)
-                    .map_or(self.plan.input.len(), |(b, _)| b);
-                self.plan.input.insert(byte, '\n');
-                if let Some(mut st) = egui::TextEdit::load_state(&ctx, id) {
-                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(at + 1),
-                    )));
-                    st.store(&ctx, id);
-                }
-            }
+        if focused
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::J)
+            })
+        {
+            super::chat::insert_newline(&ctx, id, &mut self.plan.input);
         }
         // The box has a most height; longer text scrolls inside it.
         let mut shown = match &self.plan.pending {
@@ -1184,13 +1170,6 @@ impl App {
             && (r.response.has_focus()
                 || ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()))
         {
-            let at = r
-                .cursor_range
-                .map_or(egui::text::CCursor::new(0), |c| c.primary);
-            let c = r
-                .galley
-                .pos_from_cursor(at)
-                .translate(r.galley_pos.to_vec2());
             let labels: Vec<String> = match (sugg, self.plan.popup.len()) {
                 (Some(Kind::Next(n)), _) => vec![format!("{n}.")],
                 _ => CHOICES.iter().map(|c| c.to_string()).collect(),
@@ -1200,7 +1179,7 @@ impl App {
             } else {
                 ""
             };
-            if let Some(i) = self.popup_list(&ctx, t, c, &labels, hint) {
+            if let Some(i) = self.popup_list(&ctx, popup_anchor, &labels, hint) {
                 self.plan.click_take = Some(i);
                 self.plan.focus = true;
                 ctx.request_repaint();
@@ -1217,11 +1196,9 @@ impl App {
                 send = true;
             }
             ui.label(
-                RichText::new(
-                    "Enter sends. Shift+Enter or Ctrl+Enter adds a line. Tab takes the marked suggestion.",
-                )
-                .text_style(theme::dense())
-                .color(t.text_secondary),
+                RichText::new(prism_core::templates::message(None, "plan_input_keys", &[]))
+                    .text_style(theme::dense())
+                    .color(t.text_secondary),
             );
         });
         if send && !busy {
@@ -1231,40 +1208,20 @@ impl App {
 }
 
 impl App {
-    /// The popup list at the text cursor: below its line, above it when there is no room below.
-    /// Returns the entry the mouse clicked.
+    /// Keep suggestions above the answer field, clear of Send and the text being edited.
     fn popup_list(
         &self,
         ctx: &egui::Context,
-        t: &Tokens,
-        cursor: egui::Rect,
+        anchor: egui::Pos2,
         labels: &[String],
         hint: &str,
     ) -> Option<usize> {
-        const ROW: f32 = 24.0;
-        // The height it had last frame (a guess for the first one).
-        let hid = egui::Id::new("plan_type_ahead_h");
-        let h = ctx
-            .data(|d| d.get_temp::<f32>(hid))
-            .unwrap_or(labels.len() as f32 * (ROW + 6.0) + 12.0);
-        let screen = ctx.content_rect();
-        let below = cursor.bottom() + 2.0 + h <= screen.bottom();
-        let (pos, pivot) = if below {
-            (
-                egui::pos2(cursor.left(), cursor.bottom() + 2.0),
-                egui::Align2::LEFT_TOP,
-            )
-        } else {
-            (
-                egui::pos2(cursor.left(), cursor.top() - 2.0),
-                egui::Align2::LEFT_BOTTOM,
-            )
-        };
+        const ROW: f32 = 24.;
         let mut clicked = None;
-        let shown = egui::Area::new(egui::Id::new("plan_type_ahead"))
+        egui::Area::new(egui::Id::new("plan_type_ahead"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .pivot(pivot)
+            .fixed_pos(anchor - egui::vec2(0., 4.))
+            .pivot(egui::Align2::RIGHT_BOTTOM)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .inner_margin(egui::Margin::same(4))
@@ -1287,8 +1244,6 @@ impl App {
                         }
                     });
             });
-        ctx.data_mut(|d| d.insert_temp(hid, shown.response.rect.height()));
-        let _ = t;
         clicked
     }
 }

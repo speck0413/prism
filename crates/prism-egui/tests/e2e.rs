@@ -1083,18 +1083,25 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     let env = Env::new();
     let mut h = open_main(&env);
     type_into(&mut h, "Message", "/");
-    wait_until(&mut h, "popup", |h| has(h, "Command /topic:new"));
-    assert!(has(&h, "Command /memory:add") && has(&h, "Command /help"));
+    wait_until(&mut h, "popup", |h| has(h, "Start a new topic"));
+    assert!(
+        has(&h, "Remember a one-line fact for every new conversation")
+            && has(&h, "List the commands")
+    );
+    assert!(h.query_all_by_label_contains("[name]").next().is_none());
     shot(&mut h, "26-slash-popup");
     // Esc closes the popup and the box keeps the keyboard (found by the demo video).
     h.key_press(egui::Key::Escape);
     h.run_ok();
-    assert!(!has(&h, "Command /topic:new"), "closed");
+    assert!(!has(&h, "Start a new topic"), "closed");
     type_into_focused(&mut h, "t");
     assert_eq!(h.state().chat_input_text(), "/t", "still typing in the box");
-    wait_until(&mut h, "popup again", |h| has(h, "Command /topic:new"));
+    wait_until(&mut h, "popup again", |h| has(h, "Start a new topic"));
     type_into_focused(&mut h, "new");
-    assert!(has(&h, "Command /topic:new") && !has(&h, "Command /memory:add"));
+    assert!(
+        has(&h, "Start a new topic")
+            && !has(&h, "Remember a one-line fact for every new conversation")
+    );
     h.key_press(egui::Key::Tab);
     h.run_ok();
     assert_eq!(h.state().chat_input_text(), "/topic:new ");
@@ -1105,12 +1112,20 @@ fn slash_opens_the_command_popup_which_filters_and_completes() {
     wait_until(&mut h, "new topic", |h| {
         h.query_by_label_contains("New topic \"gear\"").is_some()
     });
+    assert!(h
+        .query_all_by_label_contains("/new-topic is now called")
+        .next()
+        .is_none());
     // An old name still works and says the new one.
     send_msg(&mut h, "/back");
     wait_until(&mut h, "hint", |h| {
         h.query_by_label_contains("/back is now called /topic:back.")
             .is_some()
     });
+    assert_eq!(
+        h.query_all_by_label_contains("/back is now called").count(),
+        1
+    );
     send_msg(&mut h, "/help");
     wait_until(&mut h, "help", |h| {
         h.query_by_label_contains("/topic:new [name]").is_some()
@@ -3317,4 +3332,41 @@ fn keyboard_only_chat_workflow() {
     ctrl(&mut h, Key::O);
     assert!(has(&h, "Remove part.png"));
     assert_eq!(env.t("order.log"), "recv:stream\n");
+}
+
+#[test]
+fn view_tabs_stay_above_the_page_and_settings_fill_it() {
+    let env = Env::new();
+    let mut h = open_main(&env);
+    let ribbon = rect_of(&h, "New chat");
+    for tab in ["Chat", "Plan it with me", "Board", "Runs"] {
+        let r = rect_of(&h, tab);
+        assert!(
+            r.top() >= ribbon.bottom() && r.left() >= 240.,
+            "{tab}: {r:?}"
+        );
+    }
+    click(&mut h, "Settings");
+    click(&mut h, "Rules we keep section");
+    assert!(rect_of(&h, "New rule").right() > 1200.);
+    click(&mut h, "Plan it with me");
+    assert!(rect_of(&h, "What do you want to build").right() > 1200.);
+    click(&mut h, "Chat");
+    assert!(has(&h, "Message"));
+}
+
+#[test]
+fn suggestions_leave_the_plan_send_button_clear() {
+    let env = Env::new();
+    plan_reply(&env, 1, PLAN_DRAFT);
+    let mut h = open_main(&env);
+    start_plan(&mut h, "Confirm line 1");
+    click(&mut h, "Your answer");
+    assert!(rect_of(&h, "Suggestion 1.").bottom() < rect_of(&h, "Your answer").top());
+    assert!(!rect_of(&h, "Suggestion 1.").intersects(rect_of(&h, "Send")));
+    assert!(!rect_of(&h, "Suggestion 1.").intersects(rect_of(&h, "Confirm all open lines")));
+    type_into_focused(&mut h, "2. hello");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::J);
+    h.run_ok();
+    assert_eq!(input_text(&h), "2. hello\n");
 }

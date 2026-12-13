@@ -284,7 +284,7 @@ impl App {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.set_max_width(720.0);
+                        ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
                         ui.add(
                             egui::Label::new(

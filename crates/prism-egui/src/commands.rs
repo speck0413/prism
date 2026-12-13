@@ -83,6 +83,25 @@ impl App {
         self.ws.as_ref().is_some_and(|w| w.initialised)
     }
 
+    pub(crate) fn view_tabs(&self) -> Vec<Spec> {
+        let mut pages = vec![spec(Cmd::ShowDashboard, "Dashboard", Icon::Dashboard)
+            .pressed(self.main == Main::Dashboard)];
+        if self.folder_ready() {
+            pages.push(spec(Cmd::ShowChat, "Chat", Icon::Chat).pressed(self.main == Main::Chat));
+            pages.push(
+                spec(Cmd::ShowPlan, "Plan it with me", Icon::List).pressed(self.main == Main::Plan),
+            );
+            pages
+                .push(spec(Cmd::ShowBoard, "Board", Icon::Board).pressed(self.main == Main::Board));
+            pages.push(
+                spec(Cmd::ShowRuns, "Runs", Icon::Runs)
+                    .pressed(self.main == Main::Runs)
+                    .badge(u32::from(self.runs.pending.is_some())),
+            );
+        }
+        pages
+    }
+
     /// The ribbon of a tab, in groups. Only what can run now is listed (W-05): with no project
     /// open the row is short instead of grey.
     pub(crate) fn ribbon_groups(&self, tab: Ribbon) -> Vec<Vec<Spec>> {
@@ -91,8 +110,6 @@ impl App {
         let mut groups = match tab {
             Ribbon::Home => {
                 let mut first = vec![spec(Cmd::OpenFolder, "Open project…", Icon::FolderOpen)];
-                let mut pages = vec![spec(Cmd::ShowDashboard, "Dashboard", Icon::Dashboard)
-                    .pressed(self.main == Main::Dashboard)];
                 let mut chat = Vec::new();
                 if open {
                     first.push(reload);
@@ -101,24 +118,10 @@ impl App {
                         spec(Cmd::Remember, "Remember…", Icon::Lightbulb),
                         spec(Cmd::AddContext, "Add context…", Icon::NoteAdd),
                     ];
-                    pages.push(
-                        spec(Cmd::ShowChat, "Chat", Icon::Chat).pressed(self.main == Main::Chat),
-                    );
-                    pages.push(
-                        spec(Cmd::ShowPlan, "Plan it with me", Icon::List)
-                            .pressed(self.main == Main::Plan),
-                    );
-                    pages.push(
-                        spec(Cmd::ShowBoard, "Board", Icon::Board)
-                            .pressed(self.main == Main::Board),
-                    );
-                    pages.push(
-                        spec(Cmd::ShowRuns, "Runs", Icon::Runs)
-                            .pressed(self.main == Main::Runs)
-                            .badge(u32::from(self.runs.pending.is_some())),
-                    );
+                } else {
+                    first.extend(self.view_tabs());
                 }
-                vec![first, chat, pages]
+                vec![first, chat]
             }
             Ribbon::Settings => {
                 let mut v = vec![spec(
@@ -144,6 +147,9 @@ impl App {
             .into_iter()
             .flatten()
             .collect();
+        if self.folder_ready() {
+            out.extend(self.view_tabs());
+        }
         out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::Keyboard));
         out.push(spec(Cmd::Connect, "Connect to a computer…", Icon::Cloud));
         if self.claude_signed_out() {

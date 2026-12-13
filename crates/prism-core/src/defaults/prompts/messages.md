@@ -307,6 +307,7 @@ code_about: Edits files and runs commands in the sandbox. You can undo verified 
 chat_jump_latest: Jump to latest
 chat_code_hint: Describe a change
 chat_plan_hint: What should we plan?
+plan_input_keys: Enter sends. Shift+Enter or Ctrl+J adds a line. Tab takes the marked suggestion.
 review_show: Show changes
 review_hide: Hide changes
 review_menu: Review changes

@@ -108,6 +108,20 @@ impl App {
                 // F-02: one permanent 32 px status row over the main area only, so nothing
                 // jumps when a turn starts or ends.
                 if self.header_needed() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        let tabs = self.view_tabs();
+                        let labelled = tabs
+                            .iter()
+                            .map(|c| command_width(ui, c, true) + 4.)
+                            .sum::<f32>()
+                            <= ui.available_width();
+                        for tab in tabs {
+                            if let Some(cmd) = ribbon_command(ui, &tab, labelled, &t) {
+                                self.run_cmd(cmd);
+                            }
+                        }
+                    });
                     let fill = if self.claude_signed_out() || self.pending_choice_count() > 0 {
                         t.error.bg
                     } else {
@@ -1334,12 +1348,11 @@ fn ribbon_command(ui: &mut Ui, c: &Spec, labelled: bool, t: &Tokens) -> Option<C
     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
         if c.pressed {
-            ui.painter().rect(
-                rect,
-                4,
-                t.action_selected,
-                Stroke::new(1.0, t.border_strong),
-                egui::StrokeKind::Inside,
+            ui.painter().rect_filled(rect, 4, t.surface_paper);
+            ui.painter().hline(
+                rect.x_range().shrink(4.),
+                rect.bottom() - 1.,
+                Stroke::new(2., t.accent_fg),
             );
         } else if r.hovered() {
             ui.painter().rect_filled(rect, 4, t.action_hover);

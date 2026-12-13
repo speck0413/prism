@@ -691,8 +691,7 @@ pub(crate) struct RowLook<'a> {
 
 pub(crate) struct Row {
     pub(crate) r: egui::Response,
-    /// The row's "…" button: it shows in place of the right-hand text while the pointer is on
-    /// the row, and opens the row's menu.
+    /// The visible menu button on saved rows.
     pub(crate) more: egui::Response,
     arrow_clicked: bool,
 }
@@ -702,7 +701,7 @@ pub(crate) struct Row {
 pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
     let h = if look.indent > 0.0 { 24.0 } else { 28.0 };
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
-    // The "…" at the right end, 24 px wide; drawn only while the pointer is on the row.
+    // Leave room for the menu alongside the time.
     let more_rect = Rect::from_min_max(Pos2::new(rect.max.x - 24.0, rect.min.y), rect.max);
     let more = ui.interact(more_rect, r.id.with("more"), Sense::click());
     let hot = look.menu
@@ -759,8 +758,9 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
         FontId::new(12.0, egui::FontFamily::Proportional),
         t.text_secondary,
     );
-    let time_w = time.size().x.max(if hot { 18.0 } else { 0.0 });
-    if hot {
+    let menu_w = if look.menu { more_rect.width() } else { 0. };
+    let time_w = time.size().x + menu_w;
+    if look.menu {
         if more.hovered() {
             ui.painter()
                 .rect_filled(more_rect.shrink(2.0), 4, t.border_hairline);
@@ -771,16 +771,15 @@ pub(crate) fn tree_row(ui: &mut Ui, t: &Tokens, look: &RowLook) -> Row {
             Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)),
             t.text_secondary,
         );
-    } else {
-        ui.painter().galley(
-            Pos2::new(
-                rect.max.x - 6.0 - time.size().x,
-                rect.center().y - time.size().y / 2.0,
-            ),
-            time,
-            t.text_secondary,
-        );
     }
+    ui.painter().galley(
+        Pos2::new(
+            rect.max.x - menu_w - 6.0 - time.size().x,
+            rect.center().y - time.size().y / 2.0,
+        ),
+        time,
+        t.text_secondary,
+    );
     let text_x = icon_x + 14.0;
     let room = (rect.max.x - text_x - time_w - 14.0).max(20.0);
     let mut job = egui::text::LayoutJob::simple_singleline(
