@@ -647,6 +647,7 @@ enum By {
 fn main() -> Result<()> {
     // `__sandbox-run`: this process is the Windows sandbox launcher; it exits here.
     prism_core::sandbox::launch::run_if_asked();
+    prism_core::pi::search::run_if_asked();
     prism_core::compat::adopt_legacy_env();
     match Cli::parse().command {
         None => tui::run_or_help(|| Ok(Cli::command().print_help()?)),

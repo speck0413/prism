@@ -5370,3 +5370,52 @@ fn size_limit_continues_a_pi_chat_with_the_original_request() {
     chat.finish();
     assert!(env.read("t/pi-stdin.2").contains("change the page title"));
 }
+
+#[test]
+fn pi_searches_an_attachment_without_system_ripgrep() {
+    let env = Env::new();
+    env.init_plain();
+    set_toml(
+        &env,
+        &toml_text(&env).replacen(
+            r#"tools = ["Read", "Edit", "Write", "Bash"]"#,
+            r#"tools = ["Read", "Grep"]"#,
+            1,
+        ),
+    );
+    pi_model(&env);
+    let ws = prism_core::workspace::Workspace::at(&env.workspace());
+    let draft = prism_core::attachments::stage(
+        &ws,
+        "sheet.pdf",
+        include_bytes!("../../prism-core/tests/fixtures/attachments/sheet.pdf"),
+    )
+    .unwrap();
+    let saved = prism_core::attachments::claim(&ws, "chat1", &draft).unwrap();
+    env.file("pihook.1", &format!(r#"
+D="$PRISM_TEST_DIR"
+# Keep only Prism's fallback on PATH, even on hosts with rg.
+PATH=${{PATH##*:}}
+rg --version > "$D/version" || exit 1
+rg --no-config --json --line-number --color=never --hidden --ignore-case -- 'data[s]heet' "$PWD/{saved}.md" > "$D/hits"
+"#));
+    env.ok(&["ask", "--model", "qwen4", "search"]);
+    assert!(
+        flag_of(&pi_argv(&env, 1), "--tools").contains("grep"),
+        "{:?}",
+        pi_argv(&env, 1)
+    );
+    assert!(env.read("t/version").contains("Prism"));
+    let hits = env.read("t/hits");
+    let hit: serde_json::Value = serde_json::from_str(hits.lines().next().unwrap()).unwrap();
+    assert_eq!(hit["type"], "match");
+    assert!(hit["data"]["lines"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Datasheet"));
+    assert!(hit["data"]["line_number"].as_u64().unwrap() > 0);
+    assert!(hit["data"]["path"]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with("sheet.pdf.md"));
+}

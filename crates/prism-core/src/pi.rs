@@ -4,6 +4,8 @@
 //! the same normalized [`Event`]s the Claude backend produces, so the flow does not care which one
 //! ran.
 
+pub mod search;
+
 use crate::backend::{Backend, Capabilities, Probe, Runtime, TurnHandle, TurnRequest};
 use crate::config::{ModelEntry, SandboxConfig};
 use crate::engine::{self, Price, ProcessSpec};
@@ -256,8 +258,15 @@ impl Backend for PiCli {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
         env.push(("TMPDIR".into(), tmp));
-        if let Some(dir) = shims {
-            env.push(("PATH".into(), crate::shim::path_with(&dir)));
+        let mut path = shims.as_deref().map(crate::shim::path_with);
+        if spec.tools.iter().any(|tool| tool == "Grep") {
+            let old = path.unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+            let fallback = search::install(call_tmp.dir())?;
+            let dirs = std::env::split_paths(&old).chain([fallback]);
+            path = Some(std::env::join_paths(dirs)?.to_string_lossy().into_owned());
+        }
+        if let Some(path) = path {
+            env.push(("PATH".into(), path));
         }
         if let Some(key) = self.entry.api_key() {
             env.push((KEY_ENV.into(), key));

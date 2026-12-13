@@ -3386,6 +3386,8 @@ dependencies = [
  "ignore",
  "libc",
  "lopdf",
+ "regex-automata",
+ "regex-syntax",
  "ring",
  "roxmltree",
  "rquickjs",

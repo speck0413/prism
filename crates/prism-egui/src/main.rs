@@ -24,6 +24,7 @@ fn run(renderer: eframe::Renderer) -> eframe::Result {
 fn main() -> eframe::Result {
     // `__sandbox-run`: this process is the Windows sandbox launcher; it exits here.
     prism_core::sandbox::launch::run_if_asked();
+    prism_core::pi::search::run_if_asked();
     prism_core::compat::adopt_legacy_env();
     // Both renderers are built in and eframe's own default would pick wgpu: name glow first.
     let first = run(eframe::Renderer::Glow);

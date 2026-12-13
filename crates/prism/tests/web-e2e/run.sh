@@ -45,6 +45,10 @@ if [ "$1" = "--version" ]; then echo "0.0.0-fake"; exit 0; fi
 n=$(( $(cat .pi-n 2>/dev/null || echo 0) + 1 )); echo $n > .pi-n
 printf '%s\0' "$@" > ".pi-argv.$n"
 cat > /dev/null
+for file in .prism/chats/*/uploads/*/sheet.pdf.md; do
+  [ -f "$file" ] || continue
+  PATH="${PATH##*:}" rg --no-config --json --line-number --color=never --hidden -- Datasheet "$PWD/$file" > ".pi-search.$n"
+done
 echo '{"type":"session","version":3,"id":"pi-'$n'","cwd":"."}'
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi says hi"}],"usage":{"input":120,"output":10},"stopReason":"stop"}}'
 echo '{"type":"agent_settled","aborted":false}'
