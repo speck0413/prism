@@ -1946,6 +1946,9 @@ fn git_status(c: &Call) -> Res {
 }
 
 fn git_diff(c: &Call) -> Res {
+    if let Some(id) = c.opt_str("checkpoint")? {
+        return filesrpc::turn_diff(&c.ws()?.root, c.str("chat")?, id);
+    }
     filesrpc::git_diff(&c.ws()?.root, c.opt_str("file")?, c.flag("full", false))
 }
 

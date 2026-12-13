@@ -3022,9 +3022,22 @@ fn a_code_turn_that_changed_no_file_says_so_and_offers_no_undo() {
         "session.send",
         json!({"path": p, "id": id, "text": "edit it"}),
     );
-    wait_event(&t, &id, "checkpoint", |e| {
+    let cp = wait_event(&t, &id, "checkpoint", |e| {
         e["type"] == "checkpoint" && e["files"].as_array().is_some_and(|f| !f.is_empty())
     });
+    let chat = t.state(&proj, &id)["chat"].clone();
+    std::fs::write(proj.join("a.txt"), "later").unwrap();
+    let result = r.call(
+        "git.diff",
+        json!({"path":p,"chat":chat,"checkpoint":cp["id"]}),
+    );
+    let diff = result["diff"].as_str().unwrap();
+    assert!(diff.contains("+two") && !diff.contains("later"), "{diff}");
+    assert_eq!(result["files"], json!(["a.txt"]));
+    r.fail(
+        "git.diff",
+        json!({"path":p,"chat":chat,"checkpoint":"../1"}),
+    );
 }
 
 /// Put a copy of the program where the pretend host runs it from, so a test can replace it the

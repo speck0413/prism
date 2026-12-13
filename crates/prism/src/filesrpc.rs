@@ -450,6 +450,14 @@ fn cut_diff(bytes: Vec<u8>) -> (String, bool) {
     (text, true)
 }
 
+/// A saved turn has the same wire format and size limit as the working diff.
+pub fn turn_diff(root: &Path, chat: &str, id: &str) -> Res {
+    let view = prism_core::checkpoint::review(root, chat, id)
+        .map_err(|e| err(ErrorKind::NotFound, e.to_string()))?;
+    let (diff, cut) = cut_diff(view.diff.into_bytes());
+    Ok(json!({"diff":diff,"cut":cut,"files":view.files}))
+}
+
 /// `git.diff`: the unified diff of the working tree against the last commit (HEAD), of one
 /// file or of everything, untracked files included (a new file reads as all added lines).
 /// `full`: the whole file as context, so a viewer can fold the unchanged lines and open them.

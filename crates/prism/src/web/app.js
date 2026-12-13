@@ -2335,7 +2335,14 @@ function undoBtn(cp, words) {
 function drawUndo(cp) {
   const slot = $('.app-actundo', cp.group.el);
   if (!slot) return;
-  slot.replaceChildren(cp.undone ? h('span', { class: 'app-undone' }, 'Undone') : undoBtn(cp, 'Undo'));
+  if (cp.undone) { slot.replaceChildren(h('span', { class: 'app-undone' }, 'Undone')); return; }
+  const review = h('button', { class: 'ui-btn ui-btn-quiet', type: 'button', 'aria-label': 'Show changes',
+    onclick: (ev) => {
+      ev.preventDefault(); ev.stopPropagation();
+      show('files');
+      openDiff(null, 'Changes this turn', cp);
+    } }, 'Changes');
+  slot.replaceChildren(review, undoBtn(cp, 'Undo'));
 }
 async function undoTurn(cp) {
   if (cp.undone || !chat.id) return;
@@ -4109,17 +4116,21 @@ async function openFileText(rel) {
   }
   renderFiles();
 }
-async function openDiff(rel, label) {
-  files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : 'Everything that changed since the last commit', loading: true, kind: 'diff' };
-  renderFiles();
+async function openDiff(rel, label, cp) {
   const path = files.path;
+  const title = label || rel;
+  const sub = cp ? 'Saved at the end of the turn' : rel ? 'Changes since the last commit' : 'Everything that changed since the last commit';
+  const pending = { title, sub, loading: true, kind: 'diff' };
+  files.view = pending;
+  renderFiles();
   try {
-    const r = await rpc.call('git.diff', rel ? { path, file: rel, full: true } : { path });
-    if (path !== files.path || !files.view) return;
-    files.view = { title: label || rel, sub: rel ? 'Changes since the last commit' : 'Everything that changed since the last commit', kind: 'diff', diff: r.diff, cut: r.cut };
+    const params = cp ? { path, chat: chat.topics?.chat || chat.id, checkpoint: cp.id } : rel ? { path, file: rel, full: true } : { path };
+    const r = await rpc.call('git.diff', params);
+    if (path !== files.path || files.view !== pending) return;
+    files.view = { title, sub, kind: 'diff', diff: r.diff, cut: r.cut };
   } catch (e) {
-    if (e.link || !files.view) return;
-    files.view = { title: label || rel, sub: '', kind: 'diff', failed: "The changes couldn't be read." };
+    if (e.link || files.view !== pending) return;
+    files.view = { title, sub: '', kind: 'diff', failed: "The changes couldn't be read." };
   }
   renderFiles();
 }

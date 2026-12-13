@@ -291,15 +291,59 @@ pub fn last_undoable(root: &Path, chat: &str) -> Option<String> {
         .map(|n| n.to_string())
 }
 
-/// Undo turn `id`: the files it changed are put back as they were before it, the files it made
-/// are removed. Returns those files.
-pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+/// The same saved pair drives review and Undo. Never compare with HEAD or
+/// the live checkout, which can both change after the answer.
+fn pair(root: &Path, chat: &str, id: &str) -> Result<(String, String)> {
     check_id(id)?;
     let after = resolve(root, &ref_name(chat, id, true))
         .ok_or_else(|| anyhow!("this turn was undone already, or changed nothing"))?;
     let before = git(root, &["rev-parse", &format!("{after}^")], None)?;
-    let before = before.trim();
-    let files = changed_between(root, before, &after)?;
+    Ok((before.trim().to_owned(), after))
+}
+
+#[derive(serde::Deserialize)]
+pub struct TurnDiff {
+    pub files: Vec<String>,
+    pub diff: String,
+    pub cut: bool,
+}
+
+pub fn review(root: &Path, chat: &str, id: &str) -> Result<TurnDiff> {
+    let (before, after) = pair(root, chat, id)?;
+    let files = changed_between(root, &before, &after)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let diff = git(
+        root,
+        &[
+            "diff",
+            "--relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &before,
+            &after,
+            "--",
+            ".",
+        ],
+        None,
+    )?;
+    Ok(TurnDiff {
+        files,
+        diff,
+        cut: false,
+    })
+}
+
+/// Undo turn `id`: the files it changed are put back as they were before it, the files it made
+/// are removed. Returns those files.
+pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+    let (before, after) = pair(root, chat, id)?;
+    let files = changed_between(root, &before, &after)?;
     // Check the whole turn before removing anything. A deleted file may have been
     // recreated under an ignore rule, so check the filesystem for it too.
     let now = snapshot(root)?;
@@ -336,7 +380,7 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
         let prefix = git(root, &["rev-parse", "--show-prefix"], None)?;
         let ready = tmp.path().join("ready");
         let output = format!("--prefix={}/", ready.display());
-        git(root, &["read-tree", before], Some(&index))?;
+        git(root, &["read-tree", &before], Some(&index))?;
         let mut args = vec!["checkout-index", &output, "--"];
         args.extend(
             files
@@ -847,7 +891,13 @@ mod tests {
         std::fs::write(tmp.path().join("outside"), "staged").unwrap();
         sh(tmp.path(), &["add", "outside"]);
         let files = finish(&root, "chat", &id).unwrap();
+        let view = review(&root, "chat", &id).unwrap();
+        assert_eq!(view.files, ["edit", "new"]);
+        assert!(view.diff.contains("diff --git a/edit b/edit"));
+        assert!(view.diff.contains("-before") && view.diff.contains("+after"));
+        assert!(!view.diff.contains("outside"));
         assert_eq!(undo(&root, "chat", &id).unwrap(), ["edit", "new"]);
+        assert!(review(&root, "chat", &id).is_err());
         assert_eq!(files, ["edit", "new"]);
         assert_eq!(std::fs::read(root.join("app/new")).unwrap(), b"mine");
         assert_eq!(std::fs::read(root.join("edit")).unwrap(), b"before");
