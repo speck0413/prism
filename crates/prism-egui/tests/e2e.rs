@@ -3394,3 +3394,45 @@ fn cards_and_the_board_use_titles_even_in_action_menus() {
     assert!(has(&h, "Edit in the plan"));
     check(&h);
 }
+
+/// The desktop review set. These are real holder states, including the size guard.
+#[test]
+fn house_style_at_1100_pixels() {
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let mut cfg = env.config(true);
+    cfg.pick_files = std::sync::Arc::new(|| {
+        ["sheet.pdf", "part.png", "spec.docx"]
+            .map(|name| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../prism-core/tests/fixtures/attachments")
+                    .join(name)
+            })
+            .to_vec()
+    });
+    let mut h = env.sized(cfg, (1100., 800.));
+    wait_until(&mut h, "message", |h| has(h, "Message"));
+    send_msg(&mut h, "Check the garden planner");
+    wait_until(&mut h, "idle", |h| {
+        has(h, "echo Check the garden planner") && !h.state().chat_busy()
+    });
+    shot_both(&mut h, "house-idle");
+    send_msg(&mut h, "stream");
+    wait_until(&mut h, "writing", |h| has(h, "Half an answer"));
+    shot_both(&mut h, "house-running");
+    std::fs::write(env.path("t/tokens"), "100001").unwrap();
+    std::fs::write(env.path("t/go-on"), "").unwrap();
+    wait_until(&mut h, "size guard", |h| has(h, "Stop here"));
+    assert!(has(&h, "Size limit"));
+    shot_both(&mut h, "house-needs-you");
+    click(&mut h, "Stop here");
+    click(&mut h, "Settings");
+    click(&mut h, "Models & effort section");
+    shot_both(&mut h, "house-settings");
+    click(&mut h, "Chat");
+    click(&mut h, "Attach");
+    wait_until(&mut h, "files", |h| has(h, "Remove spec.docx"));
+    type_into(&mut h, "Message", "Compare the plans in these documents.");
+    shot_both(&mut h, "house-attachments");
+}

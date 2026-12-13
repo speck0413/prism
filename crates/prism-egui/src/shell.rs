@@ -665,6 +665,11 @@ impl App {
         } else {
             (t.waiting, Icon::Idle, "Idle", String::new())
         };
+        let edge = Rect::from_min_size(
+            ui.max_rect().left_top() - egui::vec2(16., 0.),
+            egui::vec2(3., theme::STATUS_HEADER),
+        );
+        ui.painter().rect_filled(edge, 0, sc.solid);
         let pending = pending.map(|(page, _)| page);
         let mut sign_in = false;
         let mut choose = None;

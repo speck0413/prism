@@ -201,10 +201,15 @@ fn needs_you(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui, &theme::Tokens)
     accessible_name(ui.ctx(), &r.response, name);
 }
 
-fn question(ui: &mut Ui, t: &theme::Tokens, text: &str) {
+fn question(ui: &mut Ui, t: &theme::Tokens, ask: &Ask) {
     ui.horizontal(|ui| {
-        badge(ui, Icon::Error, "Needs you", &t.needs_you);
-        ui.add(egui::Label::new(RichText::new(text).color(t.text_primary)).wrap());
+        let reason = if ask.id.starts_with("guard-") {
+            "Size limit"
+        } else {
+            "Needs you"
+        };
+        badge(ui, Icon::Error, reason, &t.needs_you);
+        ui.add(egui::Label::new(RichText::new(&ask.text).color(t.text_primary)).wrap());
     });
 }
 
@@ -261,7 +266,7 @@ impl App {
         let mut answer = None;
         for ask in &mut self.chat.acts.asks {
             needs_you(ui, "Question", |ui, t| {
-                question(ui, t, &ask.text);
+                question(ui, t, ask);
                 if ask.id.starts_with("sandbox-") {
                     ui.label(
                         RichText::new(prism_core::templates::message(None, "sandbox_not_run", &[]))
