@@ -1336,3 +1336,43 @@ echo '{"type":"agent_settled","aborted":false}'
         text(&out)
     );
 }
+
+#[test]
+fn size_limit_overrides_a_green_check_and_done_even_during_review() {
+    for call in [1, 2] {
+        let env = Env::new(Some("test -f built"));
+        env.write("CLAUDE.md", GOOD_RULES);
+        env.hook(1, "touch built");
+        let cfg = env.workspace().join(".prism/prism.toml");
+        let s = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, set_toml(&s, "review", "enabled", "true")).unwrap();
+        std::fs::write(env.path(&format!("t/pre.{call}")),r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":1000,"cache_read_input_tokens":98000,"cache_creation_input_tokens":1001}}}
+"#).unwrap();
+        let out = env.with(&["run", "--headless", "change the page title"], "");
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        assert!(
+            text(&out).contains("stopped by the size limit"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(env.calls(), call);
+    }
+}
+
+#[test]
+fn size_limit_counts_steps_across_retries() {
+    let env = Env::new(Some("test -f built"));
+    env.write("CLAUDE.md", GOOD_RULES);
+    env.hook(2, "touch built");
+    let cfg = env.workspace().join(".prism/prism.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, s.replace("max_turns = 40", "max_turns = 2")).unwrap();
+    let out = env.with(&["run", "--headless", "change the page title"], "");
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("stopped by the size limit"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(env.calls(), 2);
+}

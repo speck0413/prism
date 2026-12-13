@@ -211,6 +211,7 @@ tool() {
 }
 case $mode in
   same) for i in $(seq 1 40); do tool $i same; done ;;
+  graceful) trap 'echo saved > "$D/saved"; exit 0' INT; for i in $(seq 1 40); do tool $i f$i; done ;;
   distinct) for i in $(seq 1 40); do tool $i f$i; done ;;
   budget)
     echo '{"type":"result","subtype":"error_max_budget_usd","session_id":"g1","is_error":true,"num_turns":3,"duration_ms":1,"total_cost_usd":0.3,"usage":{"input_tokens":5,"output_tokens":5},"result":""}'
@@ -5305,4 +5306,37 @@ fn no_test_skips_discovery_when_the_context_window_is_missing() {
     assert!(env
         .read("state/prefs/prism.toml")
         .contains("context_window = 131072"));
+}
+
+#[test]
+fn size_limit_checks_pi_cache_writes_and_can_be_disabled() {
+    let env = Env::new();
+    env.init_plain();
+    pi_model(&env);
+    let line = r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":1000,"cacheRead":98000,"cacheWrite":1001}}}
+"#;
+    for n in [1, 2] {
+        std::fs::write(env.path(&format!("t/pipre.{n}")), line).unwrap();
+    }
+    let args = ["ask", "--model", "qwen4", "hi"];
+    assert!(!env.prism(&args).status.success());
+    assert_eq!(
+        dispatch_records(&env)[0]["guard_tripped"],
+        "max_prompt_tokens"
+    );
+    assert!(!flag_of(&pi_argv(&env, 1), "--system-prompt").contains("<cwd>"));
+    assert!(env.read("t/pi-stdin.1").ends_with("</cwd>\n\nhi"));
+    append_config(&env, "[guard]\nmax_prompt_tokens = 0\nmax_turns = 0");
+    env.ok(&args);
+}
+
+#[test]
+fn size_limit_interrupts_the_backend_so_it_can_save_before_exit() {
+    let env = guard_env("graceful", "kill_grace_secs = 1");
+    let out = env.prism(&["ask", "go"]);
+    assert!(!out.status.success());
+    assert_eq!(env.read("t/saved").trim(), "saved");
+    let records = dispatch_records(&env);
+    assert_eq!(records[0]["guard_tripped"], "max_turns");
+    assert_eq!(records[0]["num_turns"], 40);
 }

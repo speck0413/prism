@@ -239,6 +239,7 @@ pub fn queued_session(backend: Arc<dyn Backend>, req: &SessionRequest) -> Sessio
                     match &e {
                         Event::Init { session_id: id, .. } => session_id = Some(id.clone()),
                         Event::Done(d) => session_id = Some(d.session_id.clone()),
+                        Event::GuardTripped { .. } => queue.clear(),
                         _ => {}
                     }
                     let _ = wiring.events.send(e);

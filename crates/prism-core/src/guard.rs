@@ -1,12 +1,21 @@
 //! The runaway guard: generous per-call limits that catch loops, not work. Backend-agnostic; the
-//! engine feeds every event through a [`Tracker`] and kills the call when a rule trips.
+//! engine feeds every event through a [`Tracker`] and stops the call when a rule trips.
 
 use crate::stream::Event;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Rule names are the config keys, so a trip points at the setting to change.
+pub const PROMPT: &str = "max_prompt_tokens";
+pub const STEPS: &str = "max_turns";
+
+pub fn size_limit(rule: &str) -> bool {
+    matches!(rule, PROMPT | STEPS)
+}
+
 pub const MAX_BUDGET: &str = "max_budget_usd_per_call";
 pub const MAX_TURNS: &str = "max_turns_per_call";
 pub const MAX_WALL: &str = "max_wall_minutes_per_call";
@@ -17,6 +26,8 @@ pub const FIRST_EDIT: &str = "first_edit_tool_calls";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct GuardConfig {
+    pub max_prompt_tokens: u64,
+    pub max_turns: u64,
     /// Passed to the backend as its own spend limit (`--max-budget-usd` on claude).
     pub max_budget_usd_per_call: f64,
     /// Round trips (an assistant message and its tool results) in one call.
@@ -38,6 +49,8 @@ pub struct GuardConfig {
 impl Default for GuardConfig {
     fn default() -> Self {
         Self {
+            max_prompt_tokens: 100_000,
+            max_turns: 40,
             max_budget_usd_per_call: 5.0,
             max_turns_per_call: 200,
             max_wall_minutes_per_call: 60.0,
@@ -71,11 +84,26 @@ pub struct Trip {
     pub message: String,
 }
 
+/// Shared across the calls of one run or a turn resumed by the person.
+#[derive(Clone, Debug, Default)]
+pub struct Steps {
+    count: Arc<AtomicU64>,
+    across_calls: bool,
+}
+
+impl Steps {
+    /// One-shot dispatches can resume for tools, retry or go on to review.
+    pub(crate) fn across_calls(&mut self) {
+        self.across_calls = true;
+    }
+}
+
 /// Counts round trips and repeated tool calls of the call in progress.
 pub struct Tracker {
     cfg: GuardConfig,
     turns: u64,
-    /// No assistant usage seen since the last tool result: the next one starts a new round trip.
+    steps: Steps,
+    /// No assistant block seen since the last tool result: the next one starts a new round trip.
     fresh: bool,
     last: Option<(String, Value)>,
     repeats: usize,
@@ -88,11 +116,17 @@ impl Tracker {
         Self {
             cfg,
             turns: 0,
+            steps: Steps::default(),
             fresh: true,
             last: None,
             repeats: 0,
             before_edit: Some(0),
         }
+    }
+
+    pub fn with_steps(mut self, steps: Steps) -> Self {
+        self.steps = steps;
+        self
     }
 
     /// Round trips so far.
@@ -102,23 +136,61 @@ impl Tracker {
 
     /// Start counting afresh (after a result of a live session).
     pub fn reset(&mut self) {
-        *self = Self::new(self.cfg.clone());
+        if !self.steps.across_calls {
+            self.steps.count.store(0, Ordering::Relaxed);
+        }
+        *self = Self::new(self.cfg.clone()).with_steps(self.steps.clone());
     }
 
     /// Feed one event; `Some` when it trips a rule.
     pub fn observe(&mut self, event: &Event) -> Option<Trip> {
-        match event {
-            Event::Usage(_) if self.fresh => {
-                self.fresh = false;
-                self.turns += 1;
-                let max = self.cfg.max_turns_per_call;
-                (max > 0 && self.turns > max).then(|| Trip {
+        // Count the first complete assistant block even on a backend without token usage.
+        // Multiple parallel tool calls and usage updates can belong to that same step.
+        if self.fresh
+            && matches!(
+                event,
+                Event::Usage(_)
+                    | Event::ToolUse { .. }
+                    | Event::Text { .. }
+                    | Event::Thinking { .. }
+            )
+        {
+            self.fresh = false;
+            self.turns += 1;
+            let n = self.steps.count.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.cfg.max_turns > 0 && n >= self.cfg.max_turns {
+                return Some(Trip {
+                    rule: STEPS,
+                    message: crate::templates::message(
+                        None,
+                        "guard_steps",
+                        &[("n", &n.to_string())],
+                    ),
+                });
+            }
+            let max = self.cfg.max_turns_per_call;
+            if max > 0 && self.turns > max {
+                return Some(Trip {
                     rule: MAX_TURNS,
                     message: format!(
                         "{MAX_TURNS}: {} turns exceeded the limit of {max}",
                         self.turns
                     ),
-                })
+                });
+            }
+        }
+        match event {
+            Event::Usage(u) => {
+                let tokens = u
+                    .input_tokens
+                    .saturating_add(u.cache_read_tokens)
+                    .saturating_add(u.cache_creation_tokens);
+                (self.cfg.max_prompt_tokens > 0 && tokens >= self.cfg.max_prompt_tokens).then(
+                    || Trip {
+                        rule: PROMPT,
+                        message: crate::templates::message(None, "guard_large", &[]),
+                    },
+                )
             }
             Event::ToolResult { .. } => {
                 self.fresh = true;
@@ -211,6 +283,29 @@ mod tests {
     }
 
     #[test]
+    fn size_limits_use_each_prompt_and_can_be_disabled() {
+        let usage = |n| {
+            Event::Usage(Usage {
+                input_tokens: n,
+                cache_read_tokens: 90000,
+                cache_creation_tokens: 5000,
+                output_tokens: 6000,
+                ..Default::default()
+            })
+        };
+        let mut t = Tracker::new(GuardConfig::default());
+        assert!(t.observe(&usage(4000)).is_none());
+        assert_eq!(t.observe(&usage(5001)).unwrap().rule, "max_prompt_tokens");
+        let c =
+            crate::config::Config::parse("[guard]\nmax_turns = 0\nmax_prompt_tokens = 0").unwrap();
+        let mut t = Tracker::new(c.guard);
+        for _ in 0..50 {
+            assert!(t.observe(&usage(6000)).is_none());
+            t.observe(&result());
+        }
+    }
+
+    #[test]
     fn defaults_are_generous() {
         let c = GuardConfig::default();
         assert_eq!(
@@ -273,6 +368,7 @@ mod tests {
     #[test]
     fn zero_turns_a_rule_off_and_a_result_resets() {
         let mut t = Tracker::new(GuardConfig {
+            max_turns: 0,
             max_turns_per_call: 0,
             repeat_tool_limit: 0,
             ..GuardConfig::default()

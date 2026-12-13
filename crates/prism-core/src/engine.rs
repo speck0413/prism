@@ -112,6 +112,7 @@ pub(crate) fn own_group(_: &mut Command) {}
 /// Optional labels the caller attaches to a dispatch record.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    pub steps: crate::guard::Steps,
     /// Workspace context to send with the first user message of a session.
     pub first_input: String,
     pub task: Option<String>,
@@ -535,6 +536,36 @@ impl Watch {
     }
 }
 
+/// Give the backend a chance to save the conversation before reaping a stuck process.
+fn interrupt(child: &Mutex<Child>, grace: Duration) {
+    if let Ok(mut c) = child.lock() {
+        if !matches!(c.try_wait(), Ok(None)) {
+            return;
+        }
+        #[cfg(unix)]
+        if may_signal_group(c.id(), own_pgid()) {
+            let _ = Command::new("kill")
+                .args(["-INT", "--", &format!("-{}", c.id())])
+                .status();
+        }
+        #[cfg(windows)]
+        let _ = Command::new("taskkill")
+            .args(["/PID", &c.id().to_string(), "/T"])
+            .output();
+    }
+    let start = Instant::now();
+    while start.elapsed() < grace {
+        if child
+            .lock()
+            .is_ok_and(|mut c| matches!(c.try_wait(), Ok(Some(_))))
+        {
+            return;
+        }
+        thread::sleep(WAIT_POLL);
+    }
+    kill_now(child);
+}
+
 /// Kill the backend and everything it started, now.
 fn kill_now(child: &Mutex<Child>) {
     if let Ok(mut c) = child.lock() {
@@ -570,7 +601,7 @@ fn pump(
     let ext = spec.ext.clone();
     let watch = end.watch;
     let tail_lines = spec.guard.stderr_tail_lines;
-    let mut tracker = Tracker::new(spec.guard.clone());
+    let mut tracker = Tracker::new(spec.guard.clone()).with_steps(spec.meta.steps.clone());
     let mut rec = Recorder::new(spec, live.is_none());
     let mut got_result = false;
     'lines: for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
@@ -654,7 +685,11 @@ fn pump(
             if let Some(trip) = trip {
                 // The call is cut off here; whatever the process still prints is not recorded.
                 if watch.trip(trip.rule, &trip.message) {
-                    kill_now(child);
+                    if crate::guard::size_limit(trip.rule) {
+                        interrupt(child, watch.grace);
+                    } else {
+                        kill_now(child);
+                    }
                 }
                 break 'lines;
             }

@@ -634,6 +634,7 @@ fn run_locked(
     let start_tree = (opts.tests == Tests::Off && opts.choice.is_none() && !opts.cont)
         .then(|| crate::checkpoint::mark(&ws.root))
         .flatten();
+    let steps = crate::guard::Steps::default();
     let mut stepped = false;
     loop {
         if crate::stop::cancelled() {
@@ -683,6 +684,7 @@ fn run_locked(
                 .map(|c| format!("Bash({c}:*)"))
                 .collect(),
             meta: Meta {
+                steps: steps.clone(),
                 agent: Some("run".into()),
                 label: Some(request.chars().take(120).collect()),
                 ..Meta::default()
@@ -770,6 +772,9 @@ fn run_locked(
             ))
         };
         if let Some(rule) = &out.guard_tripped {
+            if crate::guard::size_limit(rule) {
+                return held(say("guard_run", &[]), "");
+            }
             if rule == crate::guard::MAX_BUDGET {
                 return held(say("run_call_budget", &[]), "");
             }
@@ -938,6 +943,7 @@ fn run_locked(
                         opts,
                         &request,
                         &pending_tests,
+                        &steps,
                         model,
                         limit,
                         &mut state,
@@ -945,6 +951,17 @@ fn run_locked(
                     );
                     if crate::stop::cancelled() {
                         return Ok(stopped_by_person(ws));
+                    }
+                    if seen.size_limit {
+                        return Ok(hold(
+                            ws,
+                            setup,
+                            &mut state,
+                            (ri, &rungs),
+                            cmd,
+                            say("guard_run", &[]),
+                            "",
+                        ));
                     }
                     if !pending_tests.is_empty() {
                         // Only an explicit `TESTS: expected` lets the changed tests through.
@@ -1117,6 +1134,7 @@ fn hold(
 /// the review itself could not run: it only ever adds, it never blocks), and, when changed tests
 /// were put to it, its `TESTS:` verdict (`Some(true)` only for an explicit `expected`).
 struct Seen {
+    size_limit: bool,
     findings: Option<String>,
     tests: Option<bool>,
 }
@@ -1151,12 +1169,14 @@ fn review(
     opts: &Opts,
     request: &str,
     tests: &[String],
+    steps: &crate::guard::Steps,
     model: &str,
     max_budget_usd: Option<f64>,
     state: &mut RunState,
     log: &mut dyn FnMut(&str),
 ) -> Seen {
     let none = Seen {
+        size_limit: false,
         findings: None,
         tests: None,
     };
@@ -1200,6 +1220,7 @@ fn review(
         no_subagents: true,
         max_budget_usd,
         meta: Meta {
+            steps: steps.clone(),
             agent: Some("review".into()),
             label: Some(request.chars().take(120).collect()),
             ..Meta::default()
@@ -1215,6 +1236,16 @@ fn review(
         crate::autoroute::spend_above_pick(model, cost);
     }
     state.save(ws);
+    if out
+        .guard_tripped
+        .as_deref()
+        .is_some_and(crate::guard::size_limit)
+    {
+        return Seen {
+            size_limit: true,
+            ..none
+        };
+    }
     // Partial text can include a verdict even when the reviewer failed to finish.
     if out.done.as_ref().is_none_or(|d| d.is_error)
         || out.error.is_some()
@@ -1229,6 +1260,7 @@ fn review(
     let (signal, note) = parse_signal(&out.last_text);
     if signal != Signal::ChangesNeeded || tests == Some(false) {
         return Seen {
+            size_limit: false,
             findings: None,
             tests,
         };
@@ -1239,6 +1271,7 @@ fn review(
         &[("lines", &note)],
     ));
     Seen {
+        size_limit: false,
         findings: Some(out.last_text.trim().to_string()),
         tests,
     }

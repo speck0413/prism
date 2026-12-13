@@ -137,6 +137,8 @@ warn_mb = 5120                   # `prism doctor` warns when the system temp is 
 default = "off"                  # off (the CLI's own window, like stock) | a token count
 
 [guard]                          # stops a runaway call; 0 turns a rule off
+max_prompt_tokens = 100000       # pause at this prompt size, including cached input (0 = off)
+max_turns = 40                   # pause after this many assistant steps in a turn or run (0 = off)
 max_budget_usd_per_call = 5.0    # passed to the backend as its own spend limit
 max_turns_per_call = 200         # round trips (an assistant message and its tool results) in one call
 max_wall_minutes_per_call = 60.0 # wall-clock minutes of one call

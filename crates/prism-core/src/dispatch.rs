@@ -176,6 +176,9 @@ fn run_budgeted(
     mut on_event: impl FnMut(&Event),
 ) -> Result<TurnOutcome> {
     let (req, mut first) = run_learning(setup, backend, req, &mut on_event)?;
+    if first.guard_tripped.is_some() {
+        return Ok(first);
+    }
     let Some(mut next) = setup.mcp_resume(ws, &req, &first.session_id) else {
         return Ok(first);
     };

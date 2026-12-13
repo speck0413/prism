@@ -362,6 +362,7 @@ impl Setup {
     pub fn turn(&self, ws: &Workspace, prompt: &str, o: Overrides) -> TurnRequest {
         let mut spec = self.spec(ws, o);
         self.claude_code_context(ws, &mut spec, false);
+        spec.meta.steps.across_calls();
         let mut turn = Turn {
             prompt: prompt.to_string(),
             model: spec.model.clone(),
