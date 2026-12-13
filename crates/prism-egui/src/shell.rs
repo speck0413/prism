@@ -102,7 +102,7 @@ impl App {
                 // F-02: one permanent 32 px status row over the main area only, so nothing
                 // jumps when a turn starts or ends.
                 if self.header_needed() {
-                    let fill = if self.needs_you_count() > 0 {
+                    let fill = if self.claude_signed_out() || self.pending_choice_count() > 0 {
                         t.error.bg
                     } else {
                         t.surface_paper
@@ -521,12 +521,20 @@ impl App {
         self.ws.is_some() && self.stage() == Stage::Main
     }
 
+    fn pending_choice(&self) -> Option<(Main, &str)> {
+        if self.runs.pending.is_some() {
+            Some((Main::Runs, "A run stopped and waits for your choice"))
+        } else {
+            self.chat.guard_reason().map(|reason| (Main::Chat, reason))
+        }
+    }
+
     /// The status row: Needs you (red, the reason and its one action), Working (yellow, Stop), or
     /// Idle (grey). The money shows only while a turn runs.
     fn status_header(&mut self, ui: &mut Ui, t: &Tokens) {
         let signed_out = self.claude_signed_out();
         let who = self.answering();
-        let waiting_run = self.runs.pending.is_some();
+        let pending = self.pending_choice();
         let busy = self.chat.is_busy();
         let run_busy = self.runs.started.is_some() || self.runs.answering;
         let (sc, icon, word, sub) = if signed_out {
@@ -536,13 +544,14 @@ impl App {
                 "Needs you",
                 "Claude needs you to sign in".to_string(),
             )
-        } else if waiting_run {
-            (
-                t.error,
-                Icon::Person,
-                "Needs you",
-                "A run stopped and waits for your choice".to_string(),
-            )
+        } else if let Some((page, reason)) = pending {
+            // The chat card already shows the reason on its own page.
+            let sub = if page == Main::Chat && self.main == page {
+                String::new()
+            } else {
+                reason.to_string()
+            };
+            (t.error, Icon::Person, "Needs you", sub)
         } else if busy && self.chat.compacting() {
             (
                 t.running,
@@ -582,11 +591,11 @@ impl App {
             (t.waiting, Icon::Idle, "Idle", String::new())
         };
         let mut sign_in = false;
-        let mut choose = false;
+        let mut choose = None;
         let mut stop = false;
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if signed_out || waiting_run {
+            if signed_out || pending.is_some() {
                 badge(ui, icon, word, &sc);
             } else {
                 icons::icon_colored(ui, icon, 16.0, sc.fg);
@@ -607,7 +616,7 @@ impl App {
                 .busy_since()
                 .or(self.runs.started)
                 .or(self.plan.busy_since)
-                .filter(|_| !signed_out && !waiting_run)
+                .filter(|_| !signed_out && pending.is_none())
             {
                 ui.label(
                     RichText::new(crate::fmt::elapsed(since.elapsed().as_secs()))
@@ -620,9 +629,10 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if signed_out {
                     sign_in = primary_compact(ui, "Sign in", true).clicked();
-                } else if waiting_run && self.main != Main::Runs {
-                    // On Runs the card with the choices is right below.
-                    choose = primary_compact(ui, "Choose", true).clicked();
+                } else if let Some((page, _)) = pending.filter(|(page, _)| *page != self.main) {
+                    if primary_compact(ui, "Choose", true).clicked() {
+                        choose = Some(page);
+                    }
                 }
                 if busy && button_compact(ui, "Stop", true).clicked() {
                     stop = true;
@@ -632,8 +642,8 @@ impl App {
         if sign_in {
             self.sign_in_open = true;
         }
-        if choose {
-            self.show_main(Main::Runs);
+        if let Some(page) = choose {
+            self.show_main(page);
         }
         if stop {
             self.chat.dialog = crate::views::chat::ChatDialog::Stop;
@@ -862,12 +872,13 @@ impl App {
                 let _ = r.on_hover_text(txt);
             }
             // Needs you or working, from every page.
-            if self.runs.pending.is_some() {
-                let r = bar_item(ui, Icon::Person, "Needs you 1", t.error.fg, t, false);
-                if r.clicked() {
-                    self.show_main(Main::Runs);
+            if let Some((page, reason)) = self.pending_choice() {
+                let label = format!("Needs you {}", self.pending_choice_count());
+                let r = bar_item(ui, Icon::Person, &label, t.error.fg, t, false);
+                accessible_name(ui.ctx(), &r, &label);
+                if r.on_hover_text(reason).clicked() {
+                    self.show_main(page);
                 }
-                let _ = r.on_hover_text("A run stopped and waits for your choice");
             } else if self.chat.is_busy() {
                 bar_item(ui, Icon::Running, "Working", t.running.fg, t, false);
             }

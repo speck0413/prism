@@ -74,9 +74,9 @@ pub(crate) fn shortcut(cmd: Cmd) -> Option<&'static str> {
 }
 
 impl App {
-    /// What needs the person: a missing sign-in, a run that waits for a choice (N-01).
-    pub(crate) fn needs_you_count(&self) -> usize {
-        usize::from(self.claude_signed_out()) + usize::from(self.runs.pending.is_some())
+    /// A run or chat waiting for a choice (N-01).
+    pub(crate) fn pending_choice_count(&self) -> usize {
+        usize::from(self.runs.pending.is_some()) + usize::from(self.chat.guard_reason().is_some())
     }
 
     fn folder_ready(&self) -> bool {

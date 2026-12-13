@@ -373,6 +373,12 @@ fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     assert!(has(&h, "Needs you"));
     assert!(has(&h, "Continue"));
     assert_eq!(h.query_all_by_label_contains("grown very large").count(), 1);
+    assert!(!has(&h, "Idle"));
+    click(&mut h, "Runs");
+    wait_until(&mut h, "choice from another page", |h| has(h, "Choose"));
+    assert!(has(&h, "Needs you 1"));
+    click(&mut h, "Choose");
+    wait_until(&mut h, "back at the guard", |h| has(h, "Stop here"));
     click(&mut h, "Continue");
     wait_until(&mut h, "continued", |h| {
         contains(h, "echo Continue.") && !h.state().chat_busy()
@@ -382,5 +388,6 @@ fn size_limit_offers_one_decision_and_stops_without_sending_more() {
     wait_until(&mut h, "new allowance", |h| has(h, "Continue"));
     click(&mut h, "Stop here");
     wait_until(&mut h, "dismissed", |h| !has(h, "Stop here"));
+    assert!(has(&h, "Idle"));
     assert_eq!(received(&env), ["first", "Continue.", "next"]);
 }

@@ -248,6 +248,14 @@ impl ChatState {
         format!("{what}-{}", self.next_row)
     }
 
+    pub(crate) fn guard_reason(&self) -> Option<&str> {
+        self.acts
+            .asks
+            .iter()
+            .find(|ask| ask.id.starts_with("guard-"))
+            .map(|ask| ask.text.as_str())
+    }
+
     /// The live thinking gets `piece` (or is replaced by `whole`, which ends it).
     fn thinking(&mut self, piece: &str, whole: Option<String>) {
         if !matches!(self.items.last(), Some(Item::Thinking { done: false, .. })) {
