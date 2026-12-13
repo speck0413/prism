@@ -492,7 +492,7 @@ impl App {
             .map(|s| (s.name.clone(), s.detail.clone()))
             .collect();
         let exts = d.extensions.clone();
-        let default_model = d.model.clone();
+        let default_model = self.model_display(&d.model);
         // The search box filters categories and rows live (UX-08).
         let q = self.setup.query.trim().to_lowercase();
         let has = |s: &str| s.to_lowercase().contains(&q);
@@ -926,7 +926,7 @@ impl App {
                 let current = if self.setup.agent_model.is_empty() {
                     "Same as the default".to_string()
                 } else {
-                    self.setup.agent_model.clone()
+                    self.model_display(&self.setup.agent_model)
                 };
                 egui::ComboBox::from_id_salt("agent_model")
                     .selected_text(current)
@@ -1145,6 +1145,7 @@ impl App {
             for (role, setting) in roles {
                 let pinned = rows.iter().any(|r| r.id == setting)
                     || setting.chars().any(|c| c.is_ascii_digit());
+                let setting = self.model_display(&setting);
                 let detail = if pinned {
                     format!("pinned: {setting}")
                 } else {
@@ -1174,7 +1175,7 @@ impl App {
                     let l = format!("Pin {}", r.family);
                     if list_row(ui, &r.family, &detail, &l, &l) {
                         self.models_change(
-                            format!("{} is pinned to {}", r.family, r.id),
+                            format!("{} is pinned to {}", r.family, r.name),
                             r.family.clone(),
                             true,
                         );

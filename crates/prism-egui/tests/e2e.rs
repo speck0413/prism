@@ -165,7 +165,7 @@ fn runs_lists_dispatches_and_totals() {
     wait_until(&mut h, "total", |h| has(h, "Total $0.30 · 2 calls"));
     // Models show by default: totals by model too.
     wait_until(&mut h, "totals by model", |h| {
-        has(h, "Total for claude-sonnet-9-1: $0.20")
+        has(h, "Total for Sonnet 9.1: $0.20")
     });
     shot_both(&mut h, "60-runs");
     click(&mut h, "Settings");
@@ -174,7 +174,7 @@ fn runs_lists_dispatches_and_totals() {
     click(&mut h, "Home");
     click(&mut h, "Runs");
     wait_until(&mut h, "totals only", |h| {
-        !has(h, "Total for claude-sonnet-9-1: $0.20")
+        !has(h, "Total for Sonnet 9.1: $0.20")
     });
     shot(&mut h, "61-runs-without-models");
 }
@@ -2743,9 +2743,10 @@ fn effort_options_follow_the_backend_of_the_chosen_model() {
     wait_until(&mut h, "saved", |_| {
         toml_of(&env).contains("effort = \"low\"")
     });
-    // A model of your own (pi), named with the model id it runs: pi's thinking levels.
+    // A model of your own (pi), shown by its chosen name: pi's thinking levels.
     click(&mut h, "Chat model");
-    click(&mut h, "qwen4 · qwen4-35b");
+    assert!(h.query_all_by_label_contains("qwen4-35b").next().is_none());
+    click(&mut h, "qwen4");
     wait_until(&mut h, "own model", |h| has(h, "Chat effort"));
     click(&mut h, "Chat effort");
     for l in [
@@ -3170,4 +3171,43 @@ fn attach_documents_and_paste_a_picture() {
         .iter()
         .any(|p| p.ends_with("sheet.pdf") && p.is_file()));
     shot(&mut h, "chat-sent-files");
+}
+
+#[test]
+fn internal_ids_never_label_chats_runs_or_details() {
+    let env = Env::new();
+    let chat = two_topic_chat(&env);
+    let mut index = index_of(&env, &chat);
+    index.name.clear();
+    for topic in &mut index.threads {
+        topic.label.clear();
+    }
+    index.save(&env.ws()).unwrap();
+    let runs = env.ws_root().join(".prism/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("dispatches.jsonl"),
+        dispatch_line("claude-sonnet-9-1", 0.2, None)
+            .replace("s-claude-sonnet-9-1", "private-session-871"),
+    )
+    .unwrap();
+    env.sign_in();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    let check = |h: &egui_kittest::Harness<'_, prism_egui::App>| {
+        for id in [&*chat, "private-session-871", "claude-sonnet-9-1"] {
+            assert!(
+                h.query_all_by_label_contains(id).next().is_none(),
+                "visible id {id}"
+            );
+        }
+    };
+    check(&h);
+    assert!(has(&h, "Open chat Untitled chat"));
+    click(&mut h, "Runs");
+    wait_until(&mut h, "row", |h| has(h, "Chat answer"));
+    check(&h);
+    click(&mut h, "Chat answer");
+    assert!(has(&h, "It answered without using a tool."));
+    check(&h);
 }

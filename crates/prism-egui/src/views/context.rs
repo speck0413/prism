@@ -151,13 +151,7 @@ impl App {
             let pct = b.total.percent;
             let limit = b.limit.map_or("an unknown size".to_string(), fmt::thousands);
             let who = if self.show_models {
-                let name = self
-                    .setup
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.models.iter().find(|r| r.id == b.model && !r.name.is_empty()))
-                    .map(|r| r.name.clone())
-                    .unwrap_or_else(|| prism_core::words::model_name(&b.model));
+                let name = self.model_display(&b.model);
                 format!("This chat ({name})")
             } else {
                 "This chat".to_string()
@@ -219,7 +213,7 @@ impl App {
                 let r = quiet_button(ui, "Change…");
                 let r = named(r, "Change auto-compact");
                 egui::Popup::menu(&r).show(|ui| {
-                    ui.label(RichText::new(format!("For {}", if self.show_models { model.clone() } else { "this chat".into() })).size(12.0).color(t.text_secondary));
+                    ui.label(RichText::new(format!("For {}", if self.show_models { self.model_display(&model) } else { "this chat".into() })).size(12.0).color(t.text_secondary));
                     for p in PRESETS {
                         if menu_item(ui, None, &fmt::thousands(p), true).clicked() {
                             chosen = Some(p);

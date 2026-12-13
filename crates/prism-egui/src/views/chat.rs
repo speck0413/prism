@@ -818,7 +818,7 @@ impl App {
                     c.acts.note = Some(actions::Note {
                         id,
                         action,
-                        model,
+                        model: super::models::model_words(self.setup.data.as_ref(), &model),
                         text: note,
                     });
                 }
@@ -1737,12 +1737,12 @@ impl App {
             .ws()
             .map(prism_core::topics::Index::all)
             .unwrap_or_default();
-        let chat_names: Vec<String> = all.iter().map(|i| i.name()).collect();
+        let chat_names: Vec<String> = all.iter().map(crate::tree::chat_name).collect();
         let topic_names: Vec<String> = tp.index.threads.iter().map(|th| th.label.clone()).collect();
         let chats: Vec<(String, String)> = all
             .into_iter()
             .filter(|i| i.chat != chat && i.threads.iter().any(|th| !th.messages.is_empty()))
-            .map(|i| (i.chat.clone(), i.name()))
+            .map(|i| (i.chat.clone(), crate::tree::chat_name(&i)))
             .collect();
         // A name for a new topic or chat: the first ticked message's first words, unless a
         // chat or topic has that name already (the demo video showed two chats called "Let us

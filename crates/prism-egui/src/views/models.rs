@@ -34,19 +34,12 @@ fn models_to_pick(d: &Settings, now: &str) -> Vec<Choice> {
     if let Some(t) = d.config["models"].as_object() {
         for (name, e) in t {
             if e.is_object() {
-                // The real model id beside its name, so you see exactly what runs.
-                let id = e["model"].as_str().unwrap_or("");
-                let words = if id.is_empty() || id == name {
-                    name.clone()
-                } else {
-                    format!("{name} · {id}")
-                };
-                v.push((name.clone(), words));
+                v.push((name.clone(), name.clone()));
             }
         }
     }
     if !now.is_empty() && !matches!(now, "auto") && !v.iter().any(|(k, _)| k == now) {
-        v.push((now.to_string(), now.to_string()));
+        v.push((now.to_string(), model_words(Some(d), now)));
     }
     v
 }
@@ -117,19 +110,35 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     v.as_str().unwrap_or("")
 }
 
+pub(super) fn model_words(data: Option<&Settings>, id: &str) -> String {
+    match id {
+        "" => return String::new(),
+        "auto" => return "Auto".into(),
+        _ => {}
+    }
+    if let Some(d) = data {
+        if let Some(row) = d.models.iter().find(|m| m.id == id || m.family == id) {
+            return family_words(row);
+        }
+        if let Some(models) = d.config["models"].as_object() {
+            if let Some((alias, _)) = models
+                .iter()
+                .find(|(name, entry)| *name == id || entry["model"].as_str() == Some(id))
+            {
+                return alias.clone();
+            }
+        }
+    }
+    prism_core::catalogue::family_of(id)
+        .map(|family| capital(&family))
+        .unwrap_or_else(|| "Other model".into())
+}
+
 impl App {
     /// A model id for people: its catalogue name ("Sonnet 5.5"), else its family word; empty
     /// when there is no id yet.
     pub(crate) fn model_display(&self, id: &str) -> String {
-        if id.is_empty() {
-            return String::new();
-        }
-        self.setup
-            .data
-            .as_ref()
-            .and_then(|d| d.models.iter().find(|r| r.id == id && !r.name.is_empty()))
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| prism_core::words::model_name(id))
+        model_words(self.setup.data.as_ref(), id)
     }
 
     /// Write one setting of this page; the page reads it back at the next frame.

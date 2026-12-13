@@ -99,6 +99,15 @@ fn shown_topics(i: &Index) -> Vec<&Thread> {
         .collect()
 }
 
+pub(crate) fn chat_name(index: &Index) -> String {
+    let name = index.name();
+    if name == index.chat {
+        "Untitled chat".into()
+    } else {
+        name
+    }
+}
+
 fn topic_name(t: &Thread) -> String {
     if t.label.is_empty() {
         "Untitled topic".into()
@@ -179,7 +188,7 @@ impl App {
         let open = self.tree_open(&i.chat, on_screen);
         let topics = shown_topics(i);
         let several = topics.len() > 1;
-        let name = i.name();
+        let name = chat_name(i);
         let renaming = matches!(&self.tree.inline,
             Some(Inline::Rename { chat, topic: None, .. }) if *chat == i.chat);
         if renaming {
@@ -398,7 +407,7 @@ impl App {
                     t,
                     &format!(
                         "Delete \"{}\" and its {}?",
-                        i.name(),
+                        chat_name(i),
                         prism_core::text::plural(n, "topic", "topics")
                     ),
                     |ui, acts| {
@@ -417,7 +426,7 @@ impl App {
                     |ui, acts| {
                         for o in all.iter().filter(|o| o.chat != c) {
                             for th in shown_topics(o) {
-                                let what = format!("{} / {}", o.name(), topic_name(th));
+                                let what = format!("{} / {}", chat_name(o), topic_name(th));
                                 if quiet_button(ui, &format!("Import {what}")).clicked() {
                                     acts.push(Act::Edit(Edit::Import {
                                         into: c.clone(),
@@ -491,7 +500,7 @@ impl App {
                     &format!("Move \"{}\" to the chat:", topic_name(th)),
                     |ui, acts| {
                         for o in all.iter().filter(|o| o.chat != c) {
-                            if quiet_button(ui, &format!("Move to {}", o.name())).clicked() {
+                            if quiet_button(ui, &format!("Move to {}", chat_name(o))).clicked() {
                                 acts.push(Act::Edit(Edit::MoveTopic {
                                     chat: c.clone(),
                                     topic: tp.clone(),
@@ -559,7 +568,11 @@ impl App {
             return;
         };
         let ed = Editor::new(&ws, &cfg.topics);
-        let name_of = |chat: &str| Index::load(&ws, chat).map(|i| i.name()).unwrap_or_default();
+        let name_of = |chat: &str| {
+            Index::load(&ws, chat)
+                .map(|i| chat_name(&i))
+                .unwrap_or_default()
+        };
         let label_of = |chat: &str, topic: &str| {
             Index::load(&ws, chat)
                 .and_then(|i| i.thread(topic).map(topic_name))

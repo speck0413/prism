@@ -240,7 +240,7 @@ impl App {
                     .unwrap_or_default()
                     .into_iter()
                     .flat_map(|i| {
-                        let name = i.name();
+                        let name = crate::tree::chat_name(&i);
                         i.threads.into_iter().map(move |t| {
                             let label = if t.label.is_empty() {
                                 name.clone()
@@ -906,7 +906,7 @@ impl App {
                     let mut cells: Vec<String> =
                         vec![when(&r.ts, &today), task, step_of(r), result];
                     if show_models {
-                        cells.push(r.model.clone());
+                        cells.push(self.model_display(&r.model));
                     }
                     cells.push(fmt::duration_ms(r.duration_ms));
                     if show_models {
@@ -948,7 +948,7 @@ impl App {
                         )
                     });
                     if is_open {
-                        if let Some(p) = row_details(ui, r, show_models, &t) {
+                        if let Some(p) = row_details(self, ui, r, show_models, &t) {
                             open_record = Some(p);
                         }
                     }
@@ -957,7 +957,7 @@ impl App {
                     ui.add_space(16.0);
                     ui.label(RichText::new("Totals by model").text_style(theme::label()));
                     ui.add_space(4.0);
-                    totals_table(ui, &self.runs.by_model, &t, full);
+                    totals_table(self, ui, &self.runs.by_model, &t, full);
                 }
             });
         if let Some(key) = toggle {
@@ -982,6 +982,7 @@ impl App {
 /// it took, and a way to its full record. Machine numbers only with model choices shown.
 /// Returns the call when "Show the full record" was clicked.
 fn row_details(
+    app: &App,
     ui: &mut Ui,
     r: &DispatchRecord,
     show_models: bool,
@@ -1036,12 +1037,11 @@ fn row_details(
                 line(
                     ui,
                     format!(
-                        "{} · {} in, {} out, {} read from cache · session {}",
-                        r.model,
+                        "{} · {} in, {} out, {} read from cache",
+                        app.model_display(&r.model),
                         fmt::thousands(r.input_tokens),
                         fmt::thousands(r.output_tokens),
                         fmt::thousands(r.cache_read_tokens),
-                        r.session_id
                     ),
                 );
             }
@@ -1065,7 +1065,7 @@ fn step_of(r: &DispatchRecord) -> String {
     }
 }
 
-fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
+fn totals_table(app: &App, ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
     for r in rows {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(full, 34.0), Sense::hover());
         ui.painter().hline(
@@ -1079,12 +1079,15 @@ fn totals_table(ui: &mut Ui, rows: &[Row], t: &Tokens, full: f32) {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         child.label(
-            RichText::new(format!("Total for {}: {}", r.key, fmt::usd(r.cost_usd)))
-                .text_style(theme::dense()),
+            RichText::new(format!(
+                "Total for {}: {}",
+                app.model_display(&r.key),
+                fmt::usd(r.cost_usd)
+            ))
+            .text_style(theme::dense()),
         );
     }
 }
-
 #[cfg(test)]
 mod record_tests {
     use super::*;
