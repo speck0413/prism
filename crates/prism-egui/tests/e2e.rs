@@ -3487,6 +3487,16 @@ echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_lev
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PRISM_CODEX_BIN", &bin);
     let mut h = open_main(&env);
+    click(&mut h, "Model and effort: Auto · Default");
+    click(&mut h, "This chat's harness");
+    click(&mut h, "Codex");
+    click(&mut h, "This chat's model");
+    wait_until(&mut h, "discovered chat model", |h| has(h, "Swift · Codex"));
+    click(&mut h, "Swift · Codex");
+    h.key_press(egui::Key::Enter);
+    h.run_ok();
+    assert!(has(&h, "Model and effort: Swift · Codex · Default"));
+    shot(&mut h, "94-discovered-chat");
     click(&mut h, "Settings");
     click(&mut h, "Models & effort section");
     wait_until(&mut h, "page", |h| has(h, "Chat model"));

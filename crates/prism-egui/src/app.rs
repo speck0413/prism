@@ -1150,6 +1150,23 @@ impl App {
 
     /// Who answers the chat, for labels: the model of your own, another backend, or Claude.
     pub(crate) fn answering(&self) -> String {
+        if let Some(d) = self.setup.data.as_ref() {
+            let selected = self.chat.model_override.as_deref().unwrap_or(&d.model);
+            let key = if matches!(selected, "auto" | "") {
+                prism_core::settings::auto_setting(&d.config)
+            } else {
+                selected.into()
+            };
+            if let Some(e) = prism_core::discovery::entry(&key) {
+                return prism_core::discovery::label(&e.backend).into();
+            }
+            if self.chat.model_override.is_some() {
+                let h = d.config["models"][&key]["backend"]
+                    .as_str()
+                    .unwrap_or("claude");
+                return prism_core::discovery::label(h).into();
+            }
+        }
         self.setup
             .data
             .as_ref()
