@@ -1,0 +1,1 @@
+Use Read exactly once on fixture.txt in the current directory. Return the absolute path in the notice about the saved full output in the middle of the result. If there is no notice, return an empty path. Do not open any other files.
