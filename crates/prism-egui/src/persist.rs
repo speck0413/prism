@@ -14,9 +14,9 @@ pub struct Settings {
     pub theme: String,
     pub reduced_motion: bool,
     pub zoom: f32,
-    /// The sidebar's open and closed chats, per project folder: folder -> chat id -> open.
     /// Last desktop conversation in each workspace.
     pub chats: BTreeMap<String, String>,
+    /// The sidebar's open and closed chats, per project folder: folder -> chat id -> open.
     pub expanded: BTreeMap<String, BTreeMap<String, bool>>,
 }
 

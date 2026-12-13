@@ -10,7 +10,7 @@ use std::time::Duration;
 pub(crate) struct Request(pub &'static str, pub Value);
 
 pub(crate) enum Update {
-    Ready(Sender<Request>, bool, Vec<Event>),
+    Ready(Sender<Request>, String, bool, Vec<Event>),
     Viewers(u32),
     Model(String),
     Failure(String),
@@ -18,9 +18,13 @@ pub(crate) enum Update {
 
 impl App {
     pub(super) fn start_local(&mut self) {
+        let chat = self.current_chat_id().unwrap_or_else(|| "new".into());
+        self.start_viewer(chat);
+    }
+
+    pub(super) fn start_viewer(&mut self, chat: String) {
         let Some(ws) = self.ws() else { return };
         let path = ws.root.clone();
-        let chat = self.current_chat_id().unwrap_or_else(|| "new".into());
         self.chat.started_once = true;
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
@@ -50,13 +54,17 @@ impl App {
             return;
         }
         match update {
-            Update::Ready(tx, busy, history) => {
+            Update::Ready(tx, id, busy, history) => {
+                self.chat.remote_key = Some(id.clone());
                 // Replay as one UI update so a partial history cannot be acted on.
                 self.chat.items.clear();
                 self.chat.acts = Default::default();
                 self.chat.running = false;
                 for event in history {
                     self.on_chat_event(gen, event);
+                }
+                if self.chat.topics.is_none() {
+                    self.remember_chat(&format!("live:{id}"));
                 }
                 self.chat.conn = Conn::Local(tx);
                 self.chat.busy = busy;
@@ -149,11 +157,17 @@ impl App {
 }
 
 fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result<()> {
-    let result = client.call(
-        "session.start",
-        json!({"path":path,"chat":chat,"routed":true}),
-    )?;
-    let id = result["id"].as_str().context("missing session id")?;
+    // As in chats.list, a live conversation without a saved index attaches by session id.
+    let result;
+    let id = if let Some(id) = chat.strip_prefix("live:") {
+        id
+    } else {
+        result = client.call(
+            "session.start",
+            json!({"path":path,"chat":chat,"routed":true}),
+        )?;
+        result["id"].as_str().context("missing session id")?
+    };
     let stream = client
         .start(
             "session.attach",
@@ -185,6 +199,7 @@ fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result
                     if let Some(tx) = tx.take() {
                         update(Update::Ready(
                             tx,
+                            id.into(),
                             params["busy"] == true,
                             std::mem::take(&mut history),
                         ));

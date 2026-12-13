@@ -3033,3 +3033,32 @@ fn holder_admits_typing_once_while_a_saved_chat_is_starting() {
     assert!(detached::inbox_cid(inbox.trim()).is_some());
     assert_eq!(env.t("order.log"), "recv:early\n");
 }
+
+#[test]
+fn holder_reopens_a_live_chat_with_topics_disabled() {
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let path = env.ws().config_path();
+    let config = std::fs::read_to_string(&path).unwrap();
+    let (before, topics) = config.split_once("[topics]").unwrap();
+    std::fs::write(
+        path,
+        format!(
+            "{before}[topics]{}",
+            topics.replacen("enabled = true", "enabled = false", 1)
+        ),
+    )
+    .unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    send_msg(&mut h, "first");
+    wait_until(&mut h, "answer", |h| has(h, "echo first"));
+    assert!(prism_core::detached::list(&env.ws())[0].chat.is_empty());
+    drop(h);
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "previous answer", |h| has(h, "echo first"));
+    send_msg(&mut h, "second");
+    wait_until(&mut h, "next answer", |h| has(h, "echo second"));
+    assert_eq!(prism_core::detached::list(&env.ws()).len(), 1);
+}

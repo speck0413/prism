@@ -387,7 +387,23 @@ impl App {
                     .get(&ws.root.display().to_string())
                     .cloned()
             }) {
-                self.open_saved_chat(&chat);
+                if let Some(id) = chat.strip_prefix("live:") {
+                    use prism_core::detached;
+                    let ws = self.ws().unwrap();
+                    if detached::Paths::new(ws, id)
+                        .ok()
+                        .and_then(|p| p.read_state())
+                        .is_some_and(|s| {
+                            s.chat.is_empty()
+                                && !s.status.is_over()
+                                && !s.is_gone(&detached::settings(ws))
+                        })
+                    {
+                        self.start_viewer(chat);
+                    }
+                } else {
+                    self.open_saved_chat(&chat);
+                }
             }
         }
     }
@@ -1191,13 +1207,18 @@ impl App {
         self.show_main(crate::app::Main::Chat);
     }
 
-    fn update_topics(&mut self, chat: &str, choices: Vec<prism_core::stream::TopicChoice>) {
-        let Some(ws) = self.ws().cloned() else { return };
+    fn remember_chat(&mut self, chat: &str) {
+        let Some(ws) = self.ws() else { return };
         let key = ws.root.display().to_string();
         if self.settings.chats.get(&key).map(String::as_str) != Some(chat) {
             self.settings.chats.insert(key, chat.to_string());
             self.settings.save(&self.cfg.config_dir);
         }
+    }
+
+    fn update_topics(&mut self, chat: &str, choices: Vec<prism_core::stream::TopicChoice>) {
+        self.remember_chat(chat);
+        let Some(ws) = self.ws().cloned() else { return };
         if self.chat.topics.is_none() {
             let Ok(cfg) = prism_core::config::Config::load(&ws) else {
                 return;
