@@ -3589,3 +3589,81 @@ fn a_saved_server_key_cannot_follow_an_address_change_into_a_probe() {
     r.fail("modelserver.save", server);
     r.close();
 }
+
+#[test]
+fn a_slow_start_keeps_the_viewer_and_admits_each_cid_in_order() {
+    use prism_core::detached::{Paths, State, Status};
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = "s102";
+    let paths = Paths {
+        dir: t.live_dir(&t.proj(), id),
+    };
+    std::fs::create_dir_all(&paths.dir).unwrap();
+    let mut state = State::new(id, "");
+    state.build = "current".into();
+    paths.write_state(&state).unwrap();
+    r.send("session.attach", json!({"path": p, "id": id}));
+    r.note("session.viewers");
+    let guard = paths.lock_state().unwrap();
+    let sends = ["first", "second", "first"].map(|text| {
+        r.send(
+            "session.send",
+            json!({"path": p, "id": id, "text": text, "cid": text}),
+        )
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!paths.inbox().exists());
+    assert_eq!(paths.count_viewers(), 1);
+    state.status = Status::Idle;
+    guard.write(&state).unwrap();
+    drop(guard);
+    for send in sends {
+        let reply = r.response(send);
+        assert_eq!(reply["result"]["ok"], true, "{reply}");
+    }
+    let inbox = std::fs::read_to_string(paths.inbox()).unwrap();
+    assert_eq!(
+        inbox
+            .lines()
+            .map(prism_core::detached::inbox_text)
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    r.call("session.detach", json!({"id": id}));
+    r.close();
+}
+
+#[test]
+fn start_reports_progress_before_reusing_a_slow_chat() {
+    let t = T::new();
+    let p = path(&t);
+    let mut r = Rpc::open(&t);
+    let id = r.call("session.start", json!({"path": p, "chat": "new"}))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let paths = prism_core::detached::Paths {
+        dir: t.live_dir(&t.proj(), &id),
+    };
+    let state = paths.load_state().unwrap();
+    let lock = paths.lock_state().unwrap();
+    let request = r.send("session.start", json!({"path": p, "chat": state.chat}));
+    let progress = r.rx.recv_timeout(Duration::from_secs(5));
+    drop(lock);
+    let done = r.response(request);
+    r.call(
+        "session.control",
+        json!({"path": p, "id": id, "cmd": "stop"}),
+    );
+    r.close();
+    let progress = progress.unwrap();
+    assert_eq!(progress["method"], "session.progress");
+    assert_eq!(progress["params"]["stream"], request);
+    assert_eq!(
+        progress["params"]["message"],
+        "This session is still starting."
+    );
+    assert_eq!(done["result"]["id"], id);
+}

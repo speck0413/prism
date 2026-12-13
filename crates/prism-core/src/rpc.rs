@@ -90,6 +90,8 @@ pub enum ErrorKind {
     BadParams,
     /// The session already stopped or failed; nothing can be sent to it.
     SessionEnded,
+    /// No input was admitted. Keep the queue and retry with the same cid.
+    SessionRetry,
     /// The client speaks a protocol this host does not.
     Version,
     /// The method does not exist.
@@ -108,6 +110,7 @@ impl ErrorKind {
             Self::NotFound => "not_found",
             Self::BadParams => "bad_params",
             Self::SessionEnded => "session_ended",
+            Self::SessionRetry => "session_retry",
             Self::Version => "version",
             Self::UnknownMethod => "unknown_method",
             Self::Internal => "internal",
@@ -123,6 +126,7 @@ impl ErrorKind {
             Self::NotFound,
             Self::BadParams,
             Self::SessionEnded,
+            Self::SessionRetry,
             Self::Version,
             Self::UnknownMethod,
             Self::Internal,
@@ -178,10 +182,15 @@ pub fn response_ok(id: &Value, result: Value) -> Value {
 }
 
 pub fn response_err(id: &Value, e: &RpcError) -> Value {
+    let mut data = json!({ "type": e.kind.name() });
+    if e.kind == ErrorKind::SessionRetry {
+        data["summary"] = crate::templates::message(None, "session_retry", &[]).into();
+        data["action"] = crate::templates::message(None, "probe_retry", &[]).into();
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": e.kind.code(), "message": e.message, "data": { "type": e.kind.name() } }
+        "error": { "code": e.kind.code(), "message": e.message, "data": data }
     })
 }
 
@@ -429,6 +438,7 @@ mod tests {
             ErrorKind::NotFound,
             ErrorKind::BadParams,
             ErrorKind::SessionEnded,
+            ErrorKind::SessionRetry,
             ErrorKind::Version,
             ErrorKind::UnknownMethod,
             ErrorKind::Internal,

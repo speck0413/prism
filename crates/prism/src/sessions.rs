@@ -3963,7 +3963,7 @@ mod tests {
     #[test]
     fn a_retired_holder_cannot_publish_or_deliver() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut a, _, rx) = paused_chat(dir.path());
+        let (mut a, _worker, rx) = paused_chat(dir.path());
         let paths = &a.cx.paths.clone();
         let mut b = paths.read_state().unwrap();
         let joining = paths.dir.join("joining-1");
@@ -3996,6 +3996,14 @@ mod tests {
         assert_eq!(paths.read_state().unwrap(), b);
         assert_eq!(std::fs::read(paths.events()).unwrap_or_default(), before);
         assert!(rx.try_recv().is_err());
+        let (session, wire) = session::new_session();
+        let mut plain = Plain {
+            cx: a.cx,
+            control: session.control(),
+            stopping: false,
+        };
+        plain.line("late");
+        assert!(wire.cmds.try_recv().is_err());
     }
 
     #[test]
@@ -4369,8 +4377,8 @@ mod tests {
 /// One takeover at a time (the session's takeover lock; the chat's lock too, so nobody starts
 /// another holder for the chat meanwhile). The old holder must be gone before the new one starts
 /// (one that is still there after being asked to stop is left as it is), the new one reads on
-/// from the first message the old one did not take, and this returns once the new holder's state
-/// is written. A new holder that does not come up leaves the session stopped, so it opens again.
+/// from the first message the old one did not take. Admission waits for
+/// readiness under its own deadline, just as for a normal handover.
 pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
     #[cfg(target_os = "linux")]
     {
@@ -4383,8 +4391,7 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
         if !paths.read_state().is_some_and(|s| old(&s)) {
             return;
         }
-        let Ok(Some(_lock)) = detached::lock(&paths.takeover_lock(), Duration::from_secs(30))
-        else {
+        let Ok(Some(_lock)) = detached::lock(&paths.takeover_lock(), Duration::ZERO) else {
             return;
         };
         // Another caller may have done it while this one waited for the lock.
@@ -4394,7 +4401,7 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
         let _chat_lock = if s.chat.is_empty() {
             None
         } else {
-            match detached::lock(&detached::chat_lock(ws, &s.chat), Duration::from_secs(30)) {
+            match detached::lock(&detached::chat_lock(ws, &s.chat), Duration::ZERO) {
                 Ok(Some(l)) => Some(l),
                 _ => return,
             }
@@ -4412,7 +4419,18 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
         if !path.is_file() {
             return;
         }
-        // Idle, so nothing is lost but the process: its conversation resumes by id.
+        // Close admission across the last idle check and process exit. A
+        // second caller may have lost the takeover lock and be sending.
+        let Ok(Some(guard)) = paths.try_state() else {
+            return;
+        };
+        if !paths
+            .read_state()
+            .is_some_and(|current| current.same_owner(&s) && old(&current))
+            || stop_requested(paths).unwrap_or(true)
+        {
+            return;
+        }
         let _ = Command::new("kill")
             .args(["-TERM", &s.pid.to_string()])
             .status();
@@ -4424,10 +4442,17 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             // Still there: two holders must never read the same inbox. It keeps the session.
             return;
         }
-        let (inbox, ctl) = (
-            unread_from(paths),
-            Tail::from_end(&paths.control()).offset(),
-        );
+        let mut s = s;
+        s.pid = 0;
+        s.status = Status::Starting;
+        s.heartbeat = detached::now();
+        if let Err(e) = guard.write(&s) {
+            eprintln!("{e:#}");
+            return;
+        }
+        let ctl = Tail::from_end(&paths.control()).offset();
+        drop(guard);
+        let inbox = unread_from(paths);
         let (pin, note) = prism_core::config::Config::load(ws)
             .map(|c| recovered_pin(&c, &s))
             .unwrap_or((None, None));
@@ -4445,16 +4470,10 @@ pub fn update_old_holder(ws: &Workspace, paths: &Paths) {
             note: note.as_deref(),
         }
         .args();
-        let started = spawn_detached(&path, &args, &ws.root, &paths.log(), None).is_ok();
-        let end = Instant::now() + Duration::from_secs(15);
-        let up = |n: &State| n.pid != s.pid && prism_core::runstate::pid_alive(n.pid);
-        while started && !paths.read_state().is_some_and(|n| up(&n)) && Instant::now() < end {
-            std::thread::sleep(TICK);
-        }
-        if !paths.read_state().is_some_and(|n| up(&n)) {
+        if let Err(error) = spawn_detached(&path, &args, &ws.root, &paths.log(), None) {
+            eprintln!("{error:#}");
             // No holder runs the session now: it is stopped, so every viewer and list sees it
             // ended and the chat is opened again (its conversation resumes by id).
-            let mut s = s;
             s.status = Status::Stopped;
             s.updated = detached::now();
             if let Ok(lock) = paths.lock_state() {

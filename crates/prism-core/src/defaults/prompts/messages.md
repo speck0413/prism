@@ -335,6 +335,10 @@ push_chat_failed: {{chat}} stopped: {{error}}
 push_test_title: Prism
 push_test_body: Notifications work on this browser.
 probe_unreachable: {{model}} can't be reached ({{why}}). Nothing was sent.
+session_pending: Your message is queued. Prism will try again.
+session_starting: This session is still starting.
+session_retry: Prism could not reach this chat. Try again.
+session_ended: This session has ended.
 probe_retry: Try again
 probe_stop: Stop here
 probe_stopped: Not sent. Send the message again when {{model}} is back.

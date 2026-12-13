@@ -233,7 +233,13 @@ impl Shared {
     fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let c = self.live().ok_or_else(|| self.down())?;
         let params = client::with_path(&self.path, params);
-        match c.call_for(method, params, CALL_LIMIT) {
+        // A cold start has a 30 second server-side deadline.
+        let limit = if method == "session.start" {
+            Duration::from_secs(45)
+        } else {
+            CALL_LIMIT
+        };
+        match c.call_for(method, params, limit) {
             Ok(v) => Ok(v),
             Err(CallError::Rpc(e)) => Err(anyhow!("{}", client::clean(&e.message))),
             Err(CallError::Lost) => {
@@ -624,6 +630,7 @@ enum Gone {
 fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiring) {
     let mut last = from_seq;
     let mut outbox: VecDeque<Queued> = VecDeque::new();
+    let mut retry_at = None;
     // Own messages by cid, so the holder's record of them is not shown a second time.
     let mut own: Vec<String> = Vec::new();
     let mut interrupt = false;
@@ -670,6 +677,9 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
             // Hand the inbox what it has not accepted; a lost connection keeps it for later.
             let mut lost = false;
             while let Some(q) = outbox.front() {
+                if retry_at.is_some_and(|at| Instant::now() < at) {
+                    break;
+                }
                 let mut params =
                     json!({ "path": shared.path, "id": id, "text": q.text, "cid": q.cid });
                 if let (Value::Object(m), Ok(Value::Object(o))) =
@@ -680,13 +690,27 @@ fn attach_loop(shared: &Shared, id: &str, from_seq: u64, w: session::SessionWiri
                 let r = client.call_for("session.send", params, CALL_LIMIT);
                 match r {
                     Ok(_) => {
+                        retry_at = None;
                         outbox.pop_front();
                     }
                     Err(CallError::Lost) => {
                         lost = true;
                         break;
                     }
+                    Err(CallError::Rpc(e)) if e.kind == ErrorKind::SessionRetry => {
+                        // Leave the head and its cid in place. Poll the stream
+                        // between attempts and report the delay only once.
+                        if retry_at.is_none() {
+                            let text = crate::templates::message(None, "session_pending", &[]);
+                            if w.events.send(Event::Note { text }).is_err() {
+                                return;
+                            }
+                        }
+                        retry_at = Some(Instant::now() + Duration::from_secs(2));
+                        break;
+                    }
                     Err(CallError::Rpc(e)) => {
+                        retry_at = None;
                         outbox.pop_front();
                         w.busy.store(false, Ordering::SeqCst);
                         let message = if e.kind == ErrorKind::SessionEnded {

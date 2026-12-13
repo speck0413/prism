@@ -206,3 +206,22 @@ impl FakeRoot {
         }
     }
 }
+
+#[test]
+fn a_retryable_inbox_failure_keeps_the_queue_on_the_same_attachment() {
+    let f = fixture();
+    let ws = f.open();
+    let a = ws.chat(None).unwrap();
+    let inbox = f.t.live_dir(&f.t.proj(), &a.id).join("inbox.jsonl");
+    std::fs::create_dir(&inbox).unwrap();
+    a.control.send("first").unwrap();
+    a.control.send("second").unwrap();
+    let seen = collect(&a.events, |s| {
+        s.iter()
+            .any(|e| matches!(e, Event::Note { text } if text.contains("queued")))
+    });
+    assert!(!has_text(&seen, "echo first"));
+    std::fs::remove_dir(&inbox).unwrap();
+    collect(&a.events, |s| has_text(s, "echo second"));
+    assert_eq!(f.t.texts(&f.t.proj(), &a.id), ["echo first", "echo second"]);
+}

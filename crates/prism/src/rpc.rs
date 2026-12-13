@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(50);
@@ -85,7 +85,9 @@ impl Shared {
 }
 
 /// A request in flight: where to send its notifications.
+#[derive(Clone)]
 struct Call {
+    received: Instant,
     shared: Arc<Shared>,
     id: Value,
     params: Value,
@@ -209,6 +211,9 @@ pub fn serve_io_in(
         note_at: Mutex::new(None),
     });
     let mut workers = Vec::new();
+    // Chain inbox writers in wire order, before scheduling their threads.
+    // Independent sessions and streams must never wait on this queue.
+    let mut tails: HashMap<(String, String), mpsc::Receiver<bool>> = HashMap::new();
     for line in input.lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
@@ -231,14 +236,37 @@ pub fn serve_io_in(
             continue;
         };
         let call = Call {
+            received: Instant::now(),
             shared: shared.clone(),
             id,
             params: msg.get("params").cloned().unwrap_or_else(|| json!({})),
         };
+        let turn = if matches!(method.as_str(), "session.send" | "session.model") {
+            tails.retain(|_, rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let key = (
+                call.str("path").unwrap_or_default().to_owned(),
+                call.str("id").unwrap_or_default().to_owned(),
+            );
+            let (tx, rx) = mpsc::channel();
+            Some((tails.insert(key, rx), tx))
+        } else {
+            None
+        };
         let wants_reply = msg.get("id").is_some();
         workers.retain(|w: &std::thread::JoinHandle<()>| !w.is_finished());
         workers.push(std::thread::spawn(move || {
-            let result = dispatch(&method, &call);
+            let result = if let Some((previous, done)) = turn {
+                let left = SEND_LIMIT.saturating_sub(call.received.elapsed());
+                let result = if previous.is_some_and(|rx| rx.recv_timeout(left) != Ok(true)) {
+                    Err(retry("waiting for earlier input"))
+                } else {
+                    dispatch(&method, &call)
+                };
+                let _ = done.send(!matches!(&result, Err(e) if e.kind == ErrorKind::SessionRetry));
+                result
+            } else {
+                dispatch(&method, &call)
+            };
             if wants_reply {
                 let reply = match result {
                     Ok(v) => rpc::response_ok(&call.id, v),
@@ -533,8 +561,44 @@ fn chat_param<'a>(c: &'a Call, ws: &Workspace) -> Result<Option<&'a str>, RpcErr
     Ok(Some(chat))
 }
 
+const SEND_LIMIT: Duration = Duration::from_secs(12);
+const PROGRESS: Duration = Duration::from_secs(2);
+
+fn retry(reason: impl std::fmt::Display) -> RpcError {
+    err(ErrorKind::SessionRetry, format!("{reason:#}"))
+}
+
+fn starting() -> String {
+    prism_core::templates::message(None, "session_starting", &[])
+}
+
+fn ended() -> RpcError {
+    err(
+        ErrorKind::SessionEnded,
+        prism_core::templates::message(None, "session_ended", &[]),
+    )
+}
+
 fn session_start(c: &Call) -> Res {
-    let clock = Instant::now();
+    // Preflight and spawning can themselves block. Charge them to the same
+    // clock as the opener, even if an external program stops responding.
+    let (tx, rx) = mpsc::channel();
+    let request = c.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_session(&request));
+    });
+    let until = |limit: Duration| rx.recv_timeout(limit.saturating_sub(c.received.elapsed()));
+    match until(PROGRESS) {
+        Ok(result) => return result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(retry("startup worker stopped")),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            c.notify("session.progress", json!({"message": starting()}));
+        }
+    }
+    until(sessions::START_LIMIT).unwrap_or_else(|_| Err(retry("startup timed out, see holder.log")))
+}
+
+fn open_session(c: &Call) -> Res {
     let ws = c.ws()?;
     let model = c.opt_str("model")?;
     let effort = effort_param(c)?;
@@ -542,7 +606,7 @@ fn session_start(c: &Call) -> Res {
     check_claude(c, &ws)?;
     let id = sessions::start_in(
         &ws,
-        Some(&clock),
+        Some(&c.received),
         &sessions::StartOpts {
             model,
             effort,
@@ -550,7 +614,7 @@ fn session_start(c: &Call) -> Res {
             chat,
         },
     )
-    .map_err(internal)?;
+    .map_err(retry)?;
     Ok(json!({ "id": id }))
 }
 
@@ -561,11 +625,11 @@ fn session_model(c: &Call) -> Res {
     sessions::update_old_holder(&ws, &paths);
     let model = c.opt_str("model")?.unwrap_or("auto");
     let effort = effort_param(c)?;
-    let (_lock, state) = accepting_input(&ws, &paths)?;
+    let (_lock, state) = accepting_input(&ws, &paths, &c.received)?;
     // In the inbox, in order with the messages: a choice sent before a message applies to it,
     // one sent after it applies from the next one.
     require_choices(&state)?;
-    paths.set_model(model, effort).map_err(internal)?;
+    paths.set_model(model, effort).map_err(retry)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1029,7 +1093,7 @@ fn session_send(c: &Call) -> Res {
     if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
-    let (_lock, state) = accepting_input(&ws, &paths)?;
+    let (_lock, state) = accepting_input(&ws, &paths, &c.received)?;
     let choice = match (c.opt_str("model")?, effort_param(c)?) {
         (None, None) => None,
         // The browser repeats its picker on every send. Older holders can
@@ -1047,7 +1111,7 @@ fn session_send(c: &Call) -> Res {
     };
     paths
         .send_routed(text, c.opt_str("cid")?, &opts, choice)
-        .map_err(internal)?;
+        .map_err(retry)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1067,6 +1131,10 @@ fn inspect<'a>(
 ) -> anyhow::Result<Holder<'a>> {
     let first = paths.try_state()?.context("session state is busy")?;
     let before = paths.load_state()?;
+    anyhow::ensure!(
+        paths.dir.file_name() == Some(before.id.as_ref()),
+        "wrong session id"
+    );
     drop(first);
     let dead = !before.status.is_over()
         && before.pid != 0
@@ -1079,7 +1147,9 @@ fn inspect<'a>(
     if !s.same_owner(&before) {
         return Ok(Holder::Starting);
     }
-    if dead {
+    // A zero pid is a handover reservation, never a live owner. Only an
+    // expired reservation can be closed after the observation grace period.
+    if dead || (s.pid == 0 && s.status == detached::Status::Starting && s.is_stale(cfg)) {
         if !confirm {
             return Ok(Holder::Starting);
         }
@@ -1100,14 +1170,23 @@ fn inspect<'a>(
 
 fn observe<'a>(ws: &Workspace, paths: &'a Paths) -> Holder<'a> {
     let cfg = detached::settings(ws);
-    let end = Instant::now() + Duration::from_secs(2);
+    observe_until(paths, &cfg, &Instant::now(), PROGRESS)
+}
+
+fn observe_until<'a>(
+    paths: &'a Paths,
+    cfg: &prism_core::config::DetachedConfig,
+    clock: &dyn sessions::Clock,
+    limit: Duration,
+) -> Holder<'a> {
     loop {
-        let last = Instant::now() >= end;
-        let holder = inspect(paths, &cfg, last).unwrap_or_else(Holder::Unknown);
+        let last = clock.elapsed() >= limit;
+        let holder =
+            inspect(paths, cfg, clock.elapsed() >= PROGRESS).unwrap_or_else(Holder::Unknown);
         if last || matches!(holder, Holder::Live(..) | Holder::Terminal) {
             return holder;
         }
-        std::thread::sleep(TICK);
+        clock.pause();
     }
 }
 
@@ -1115,11 +1194,15 @@ fn accepting<'a>(
     ws: &Workspace,
     paths: &'a Paths,
 ) -> Result<(detached::StateLock<'a>, detached::State), RpcError> {
-    match observe(ws, paths) {
+    admission(observe(ws, paths))
+}
+
+fn admission(holder: Holder<'_>) -> Result<(detached::StateLock<'_>, detached::State), RpcError> {
+    match holder {
         Holder::Live(lock, state) => Ok((lock, state)),
-        Holder::Terminal => Err(err(ErrorKind::SessionEnded, "This session has ended.")),
-        Holder::Starting => Err(err(ErrorKind::Internal, "This session is still starting.")),
-        Holder::Unknown(e) => Err(internal(e)),
+        Holder::Terminal => Err(ended()),
+        Holder::Starting => Err(retry(starting())),
+        Holder::Unknown(e) => Err(retry(e)),
     }
 }
 
@@ -1127,10 +1210,15 @@ fn accepting<'a>(
 fn accepting_input<'a>(
     ws: &Workspace,
     paths: &'a Paths,
+    clock: &dyn sessions::Clock,
 ) -> Result<(detached::StateLock<'a>, detached::State), RpcError> {
-    let holder = accepting(ws, paths)?;
-    if sessions::stop_requested(paths).map_err(internal)? {
-        return Err(err(ErrorKind::SessionEnded, "This session has ended."));
+    let cfg = detached::settings(ws);
+    let holder = admission(observe_until(paths, &cfg, clock, SEND_LIMIT))?;
+    if clock.elapsed() >= SEND_LIMIT {
+        return Err(retry("input wait timed out"));
+    }
+    if sessions::stop_requested(paths).map_err(retry)? {
+        return Err(ended());
     }
     Ok(holder)
 }
@@ -1984,6 +2072,54 @@ mod admission_tests {
     use super::*;
 
     #[test]
+    fn three_seconds_of_startup_keeps_cids_until_admission() {
+        use sessions::{Clock, TestClock};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(dir.path());
+        let (id, p) = detached::create(&ws).unwrap();
+        let mut s = detached::State::new(&id, "");
+        p.write_state(&s).unwrap();
+        let viewer = p.watch();
+        let lock = std::cell::RefCell::new(Some(p.lock_state().unwrap()));
+        let clock = TestClock(Default::default(), |second| {
+            assert!(!p.inbox().exists());
+            viewer.beat();
+            if second == 2 {
+                lock.borrow_mut().take();
+            }
+            if second == 3 {
+                let mut ready = s.clone();
+                ready.status = detached::Status::Idle;
+                p.write_state(&ready).unwrap();
+            }
+        });
+        for cid in ["first", "second", "first"] {
+            let _admitted = accepting_input(&ws, &p, &clock).unwrap();
+            assert_eq!(clock.elapsed().as_secs(), 3);
+            p.send_as(cid, Some(cid)).unwrap();
+        }
+        assert_eq!(p.count_viewers(), 1);
+        let mut tail = detached::Tail::new();
+        let lines = tail.read(&p.inbox());
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| detached::inbox_text(l))
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(tail.read(&p.inbox()).is_empty());
+        s.status = detached::Status::Starting;
+        p.write_state(&s).unwrap();
+        let clock = TestClock(Default::default(), |_| {});
+        let err = accepting_input(&ws, &p, &clock).err().unwrap();
+        assert_eq!(err.kind, ErrorKind::SessionRetry);
+        assert_eq!(clock.elapsed(), SEND_LIMIT);
+        assert_eq!(p.count_viewers(), 1);
+        assert!(tail.read(&p.inbox()).is_empty());
+    }
+
+    #[test]
     fn a_failed_state_write_is_not_a_dead_process() {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path());
@@ -1993,7 +2129,14 @@ mod admission_tests {
         s.status = detached::Status::Idle;
         p.write_state(&s).unwrap();
         std::fs::create_dir(p.dir.join("state.json.tmp")).unwrap();
-        let error = accepting(&ws, &p).err().unwrap();
+        let error = admission(observe_until(
+            &p,
+            &Default::default(),
+            &sessions::TestClock(Default::default(), |_| {}),
+            PROGRESS,
+        ))
+        .err()
+        .unwrap();
         assert_ne!(error.kind, ErrorKind::SessionEnded);
         assert!(error.message.contains("state.json.tmp"), "{error}");
     }
@@ -2003,7 +2146,17 @@ mod admission_tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = Workspace::at(dir.path());
         let (_, p) = detached::create(&ws).unwrap();
-        let reason = || accepting(&ws, &p).err().unwrap().message;
+        let reason = || {
+            admission(observe_until(
+                &p,
+                &Default::default(),
+                &sessions::TestClock(Default::default(), |_| {}),
+                PROGRESS,
+            ))
+            .err()
+            .unwrap()
+            .message
+        };
         let missing = reason();
         std::fs::write(p.state(), "{").unwrap();
         let invalid = reason();

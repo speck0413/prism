@@ -187,7 +187,14 @@ pub struct Paths {
 /// Serializes publication with the final liveness check and inbox append.
 pub struct StateLock<'a> {
     paths: &'a Paths,
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for StateLock<'_> {
+    fn drop(&mut self) {
+        // Do not wait for concurrent forks to close their inherited copies.
+        let _ = self.file.unlock();
+    }
 }
 
 impl StateLock<'_> {
@@ -259,10 +266,7 @@ impl Paths {
         let path = self.dir.join("state.lock");
         let file = lock_file(&path).with_context(|| format!("opening {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(StateLock {
-                paths: self,
-                _file: file,
-            })),
+            Ok(()) => Ok(Some(StateLock { paths: self, file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -274,15 +278,23 @@ impl Paths {
             std::time::Duration::from_secs(2),
         )?
         .context("session state is busy")?;
-        Ok(StateLock {
-            paths: self,
-            _file: file,
-        })
+        Ok(StateLock { paths: self, file })
     }
 
     /// Write the state atomically (temp file, then rename).
     pub fn write_state(&self, s: &State) -> Result<()> {
         self.lock_state()?.write(s)
+    }
+
+    fn already_sent(&self, cid: Option<&str>) -> Result<bool> {
+        let Some(cid) = cid else { return Ok(false) };
+        match fs::read_to_string(self.inbox()) {
+            Ok(text) => Ok(text
+                .lines()
+                .any(|line| inbox_cid(line).as_deref() == Some(cid))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.inbox().display())),
+        }
     }
 
     /// Append one user message to the inbox.
@@ -307,12 +319,8 @@ impl Paths {
         {
             return self.send_as(text, cid);
         }
-        if let Some(cid) = cid {
-            let seen = fs::read_to_string(self.inbox())
-                .is_ok_and(|t| t.lines().any(|l| inbox_cid(l).is_some_and(|c| c == cid)));
-            if seen {
-                return Ok(());
-            }
+        if self.already_sent(cid)? {
+            return Ok(());
         }
         let mut line = serde_json::to_value(opts)?;
         line["text"] = text.into();
@@ -334,9 +342,7 @@ impl Paths {
                 &serde_json::json!({ "text": text }).to_string(),
             );
         };
-        let seen = fs::read_to_string(self.inbox())
-            .is_ok_and(|t| t.lines().any(|l| inbox_cid(l).is_some_and(|c| c == cid)));
-        if seen {
+        if self.already_sent(Some(cid))? {
             return Ok(());
         }
         append_line(
@@ -627,6 +633,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_can_be_checked_after_the_writer_drops_even_during_fork() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: d.path().to_owned(),
+        };
+        let lock = paths.lock_state().unwrap();
+        let _child = lock.file.try_clone().unwrap();
+        assert!(paths.try_state().unwrap().is_none());
+        drop(lock);
+        assert!(paths.try_state().unwrap().is_some());
+    }
+
+    #[test]
     fn zero_wait_allows_a_fork_to_exec_but_refuses_a_holder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("guard");
@@ -672,6 +691,20 @@ mod tests {
     fn inbox_lines_are_json_or_bare() {
         assert_eq!(inbox_text("{\"text\":\"hi\\nthere\"}"), "hi\nthere");
         assert_eq!(inbox_text("plain words"), "plain words");
+    }
+
+    #[test]
+    fn a_failed_cid_lookup_never_appends_a_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().to_owned(),
+        };
+        paths.send_as("one", Some("id")).unwrap();
+        let mut bytes = fs::read(paths.inbox()).unwrap();
+        bytes.push(0xff);
+        fs::write(paths.inbox(), &bytes).unwrap();
+        assert!(paths.send_as("one", Some("id")).is_err());
+        assert_eq!(fs::read(paths.inbox()).unwrap(), bytes);
     }
 
     #[test]
