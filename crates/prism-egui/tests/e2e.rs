@@ -3146,7 +3146,7 @@ fn attach_documents_and_paste_a_picture() {
     });
     let log = env.t("order.log");
     for word in [
-        "/uploads/",
+        "/uploads/1/",
         "sheet.pdf",
         "Use Read for page 1",
         "part.png",
@@ -3156,6 +3156,7 @@ fn attach_documents_and_paste_a_picture() {
     ] {
         assert!(log.contains(word), "{log}");
     }
+    assert!(!log.contains("/uploads/draft-"), "{log}");
     assert!(!log.contains("Clipboard.png"));
     wait_until(&mut h, "sent chip", |h| has(h, "Open sheet.pdf"));
     click(&mut h, "Open sheet.pdf");

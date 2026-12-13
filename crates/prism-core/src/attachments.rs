@@ -3,7 +3,10 @@
 mod convert;
 use crate::{templates::message, workspace::Workspace};
 use anyhow::{ensure, Result};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub const MAX: usize = 20 * 1024 * 1024;
 pub fn failure(error: &anyhow::Error) -> String {
@@ -112,9 +115,13 @@ fn token(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn number(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn stored(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
-    matches!(parts.as_slice(), [".prism","chats",_,"uploads",id,_] if token(id))
+    matches!(parts.as_slice(), [".prism","chats",_,"uploads",id,_] if token(id) || number(id))
 }
 
 /// Remove a cancelled draft. Never follow links or accept a saved path here.
@@ -133,25 +140,62 @@ pub fn discard(ws: &Workspace, path: &str) -> Result<()> {
     Ok(())
 }
 
+// Move a hidden receipt with the file in one rename. A retry can find
+// the original token only in the chat that won the rename.
+fn save(from: &Path, uploads: &Path, id: &str, name: &str) -> Result<String> {
+    let receipt = format!(".{id}");
+    if !from.try_exists()? {
+        for entry in fs::read_dir(uploads)? {
+            let entry = entry?;
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            if number(&folder)
+                && entry.file_type()?.is_dir()
+                && entry.path().join(&receipt).is_dir()
+            {
+                return Ok(folder);
+            }
+        }
+        anyhow::bail!("missing attachment");
+    }
+    ensure!(
+        from.canonicalize()? == from && from.join(name).is_file(),
+        "missing attachment"
+    );
+    fs::create_dir_all(from.join(receipt))?;
+    let mut next = 1;
+    loop {
+        let to = uploads.join(next.to_string());
+        if !to.try_exists()? {
+            match fs::rename(from, &to) {
+                Ok(()) => return Ok(next.to_string()),
+                Err(_) if to.exists() => (), // Another upload took this number.
+                Err(e) => return Err(e.into()),
+            }
+        }
+        next += 1;
+    }
+}
+
 /// Retrying the same draft after a lost acknowledgement must find the same file.
 pub fn claim(ws: &Workspace, chat: &str, path: &str) -> Result<String> {
     let parts: Vec<_> = path.split('/').collect();
-    let (id, name) = match parts.as_slice() {
-        [".prism", "uploads", id, name] if id.starts_with("draft-") => (*id, *name),
-        [".prism", "chats", owner, "uploads", id, name] if *owner == chat => (*id, *name),
+    let (id, name, draft) = match parts.as_slice() {
+        [".prism", "uploads", id, name] if token(id) => (*id, *name, true),
+        [".prism", "chats", owner, "uploads", id, name] if *owner == chat && stored(path) => {
+            (*id, *name, false)
+        }
         _ => anyhow::bail!("invalid attachment"),
     };
-    ensure!(token(id) && safe_name(name) == name, "invalid attachment");
-    let from = directory(ws, &[".prism", "uploads"])?.join(id);
-    let to = directory(ws, &[".prism", "chats", chat, "uploads"])?.join(id);
-    if !to.exists() {
-        ensure!(
-            from.canonicalize()? == from && from.join(name).is_file(),
-            "missing attachment"
-        );
-        fs::rename(from, &to)?;
-    }
-    let file = to.join(name);
+    ensure!(safe_name(name) == name, "invalid attachment");
+    let uploads = directory(ws, &[".prism", "chats", chat, "uploads"])?;
+    // Older chats kept the draft name. A saved path can only reopen an existing file.
+    let id = if draft && !uploads.join(id).exists() {
+        let from = directory(ws, &[".prism", "uploads"])?.join(id);
+        save(&from, &uploads, id, name)?
+    } else {
+        id.to_string()
+    };
+    let file = uploads.join(&id).join(name);
     ensure!(
         file.canonicalize()? == file && file.is_file(),
         "invalid attachment"

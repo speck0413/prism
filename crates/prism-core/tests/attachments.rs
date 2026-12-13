@@ -244,3 +244,29 @@ fn source_opens_as_text_and_upload_links_cannot_expose_chat_files() {
         assert!(prism_core::viewer::confined(&ws.root, &link).is_none());
     }
 }
+
+#[test]
+fn saved_uploads_have_unique_numbers_and_old_paths_still_replay() {
+    use prism_core::attachments::stored;
+    let (_t, ws) = workspace();
+    let draft = stage(&ws, "notes.txt", b"older").unwrap();
+    let old = draft.replace(".prism/uploads/", ".prism/chats/chat1/uploads/");
+    let legacy = ws.root.join(&old);
+    std::fs::create_dir_all(legacy.parent().unwrap().parent().unwrap()).unwrap();
+    std::fs::rename(
+        ws.root.join(&draft).parent().unwrap(),
+        legacy.parent().unwrap(),
+    )
+    .unwrap();
+    assert!(stored(&old));
+    assert_eq!(claim(&ws, "chat1", &draft).unwrap(), old);
+    assert_eq!(claim(&ws, "chat1", &old).unwrap(), old);
+
+    let (first, _) = send(&ws, "notes.txt", b"first");
+    let (second, _) = send(&ws, "notes.txt", b"second");
+    assert_eq!(first, ".prism/chats/chat1/uploads/1/notes.txt");
+    assert_eq!(second, ".prism/chats/chat1/uploads/2/notes.txt");
+    assert_eq!(claim(&ws, "chat1", &first).unwrap(), first);
+    assert_eq!(std::fs::read(ws.root.join(first)).unwrap(), b"first");
+    assert!(!stored(".prism/chats/chat1/uploads/../notes.txt"));
+}
