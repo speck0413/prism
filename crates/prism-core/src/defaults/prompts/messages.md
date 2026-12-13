@@ -156,6 +156,21 @@ topic_searchable: {{topics}} from other chats can now be searched here.
 topic_pick_unknown: Not a pick: {{word}}. Pick numbers (1,3), all or none.
 topic_import_none: Nothing to bring.
 attached_file: The user attached the file {{path}}. Read it with your Read tool if it matters.
+attached_info: The user attached the file {{path}} ({{size}} bytes). {{how}}
+attached_read: Read {{file}} in slices with offset and limit, at most 100 lines at a time.
+attached_pdf: {{pages}} pages. Use Read with short page ranges (for example pages 1-10), at most 10 pages at a time.
+attached_image: Use Read to see the image.
+attached_blind: This model cannot see images. Tell the user and ask for a description.
+attached_missing: This model cannot read this file. Tell the user and ask for a text copy.
+attached_scanned: This page has no extractable text. It may be scanned.
+attached_page: Page {{n}}
+attached_notes: Speaker notes
+attached_rows: Preview only. Read the full table in small slices from {{file}}.
+attach_large: Choose a file up to 20 MB.
+attach_empty: This file is empty.
+attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), slide deck (.pptx), PNG, JPEG, GIF, WebP or text file.
+attach_failed: The file could not be saved.
+attach_invalid: This file could not be read. Check that it opens and has no password.
 attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
 auto_switch: It appears needs have changed and {{to}} is the ideal model. Loading this conversation costs about ${{extra}} extra now (the cache is warm on {{from}}); later turns about {{ratio}}x.
 auto_switch_cold: It appears needs have changed and {{to}} is the ideal model. The cache has expired, so the conversation is re-read either way: {{to}} ${{switch}} vs {{from}} ${{stay}}; later turns about {{ratio}}x.

@@ -234,10 +234,11 @@ impl Session {
 
     fn send(&mut self, text: &str, card: bool) {
         let prefix = &self.req.spec.meta.first_input;
+        let body = crate::attachments::for_backend(&self.req.spec.ws, text, true);
         let input = if prefix.is_empty() || text == "/compact" {
-            text.to_string()
+            body
         } else {
-            format!("{prefix}\n\n{text}")
+            format!("{prefix}\n\n{body}")
         };
         let line = serde_json::json!({
             "type": "user",

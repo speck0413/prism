@@ -420,7 +420,7 @@ impl Backend for ClaudeCli {
         let mut process = self.process(&spec, argv)?;
         // On stdin, so a prompt that starts with `--` is never read as a flag and its size is
         // not limited by the argument list.
-        process.stdin = Some(req.prompt.clone());
+        process.stdin = Some(crate::attachments::for_backend(&spec.ws, &req.prompt, true));
         engine::spawn_turn(process)
     }
 

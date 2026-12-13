@@ -7,6 +7,7 @@ pub mod advisor;
 pub mod agents;
 pub mod agy;
 pub mod api;
+pub mod attachments;
 pub mod autoroute;
 pub mod backend;
 pub mod board;

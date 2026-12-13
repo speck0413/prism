@@ -1,0 +1,153 @@
+use prism_core::{
+    attachments::{claim, for_backend, stage},
+    modes,
+    workspace::Workspace,
+};
+use std::io::Write;
+
+fn workspace() -> (tempfile::TempDir, Workspace) {
+    let t = tempfile::tempdir().unwrap();
+    let ws = Workspace::at(t.path());
+    std::fs::create_dir(ws.dir()).unwrap();
+    (t, ws)
+}
+fn archive(parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in parts {
+        z.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(data.as_bytes()).unwrap();
+    }
+    z.finish().unwrap().into_inner()
+}
+fn send(ws: &Workspace, name: &str, data: &[u8]) -> (String, String) {
+    let f = stage(ws, name, data).unwrap();
+    let p = claim(ws, "chat1", &f).unwrap();
+    assert_eq!(claim(ws, "chat1", &f).unwrap(), p);
+    assert!(claim(ws, "chat2", &f).is_err());
+    assert!(claim(ws, "chat2", &p).is_err());
+    assert_eq!(std::fs::read(ws.root.join(&p)).unwrap(), data);
+    let m = modes::with_attachments(Some(ws), std::slice::from_ref(&p), "ask");
+    (p, m)
+}
+#[test]
+fn office_files_keep_original_and_have_a_readable_copy() {
+    let (_t, ws) = workspace();
+    let doc = archive(&[(
+        "word/document.xml",
+        r#"<doc><p><pStyle val="Heading2"/><t>Spec</t></p><p><numPr/><t>First</t><blip embed="rId2"/></p><tbl><tr><tc><p><t>Cell</t></p></tc></tr></tbl></doc>"#,
+    )]);
+    let (p, m) = send(&ws, "a.docx", &doc);
+    let copy = format!("{p}.md");
+    for claude in [true, false] {
+        let a = for_backend(&ws, &m, claude);
+        assert!(a.contains(&copy) && !a.contains("First"), "{a}");
+    }
+    let file = ws.root.join(copy);
+    let md = std::fs::read_to_string(&file).unwrap();
+    for s in ["## Spec", "- First", "rId2", "| Cell |", "| --- |"] {
+        assert!(md.contains(s), "{md}");
+    }
+    std::fs::remove_file(file).unwrap();
+    assert!(for_backend(&ws, &m, false).contains("cannot read"));
+    let (p, _) = send(
+        &ws,
+        "deck.pptx",
+        &archive(&[
+            ("ppt/slides/slide1.xml", "<sp><p><t>Intro</t></p></sp>"),
+            ("ppt/notesSlides/notesSlide1.xml", "<p><t>Speaker</t></p>"),
+        ]),
+    );
+    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(md.contains("Intro") && md.contains("Speaker"));
+}
+#[test]
+fn large_sheets_have_short_previews_and_complete_rows() {
+    let (_t, ws) = workspace();
+    let (p, m) = send(
+        &ws,
+        "a.csv",
+        format!("a,b\n{}last,\"a,b\"\n", "1,2\n".repeat(500)).as_bytes(),
+    );
+    let read =
+        |suffix: &str| std::fs::read_to_string(ws.root.join(format!("{p}{suffix}"))).unwrap();
+    assert!(!read(".md").contains("last") && read(".md").contains("rows.md"));
+    assert!(read(".rows.md").contains("| last | a,b |"));
+    assert!(for_backend(&ws, &m, false).contains(".md"));
+    let (p, _) = send(
+        &ws,
+        "book.xlsx",
+        &archive(&[
+            ("xl/workbook.xml", r#"<book><sheet name="Parts"/></book>"#),
+            ("xl/sharedStrings.xml", "<sst><si><t>Switch</t></si></sst>"),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<data><row><c t="s"><v>0</v></c><c r="C1"><v>3</v></c></row></data>"#,
+            ),
+        ]),
+    );
+    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(
+        md.contains("Parts") && md.contains("| Switch |  | 3 |"),
+        "{md}"
+    );
+}
+#[test]
+fn pdf_ranges_and_page_markers() {
+    use lopdf::{dictionary, Document, Object};
+    let (_t, ws) = workspace();
+    let mut d = Document::with_version("1.5");
+    let pages = d.new_object_id();
+    let kids: Vec<Object> = (0..300)
+        .map(|_| {
+            d.add_object(dictionary! {"Type"=>"Page","Parent"=>pages})
+                .into()
+        })
+        .collect();
+    d.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>kids,"Count"=>300}.into(),
+    );
+    let root = d.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    d.trailer.set("Root", root);
+    let mut bytes = vec![];
+    d.save_to(&mut bytes).unwrap();
+    let (p, m) = send(&ws, "large.pdf", &bytes);
+    let a = for_backend(&ws, &m, true);
+    assert!(
+        a.contains("300 pages") && a.contains("1-10") && !a.contains(".md") && a.len() < 500,
+        "{a}"
+    );
+    assert!(for_backend(&ws, &m, false).contains(".pdf.md"));
+    let md = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(md.contains("Page 300") && md.contains("no extractable text"));
+}
+#[test]
+fn pictures_and_source() {
+    let (_t, ws) = workspace();
+    let (_, m) = send(&ws, "shot.png", b"image");
+    assert!(for_backend(&ws, &m, false).contains("cannot see"));
+    assert!(for_backend(&ws, &m, true).contains("Read"));
+    let (_, m) = send(&ws, "lib.rs", b"secret contents");
+    for c in [true, false] {
+        let a = for_backend(&ws, &m, c);
+        assert!(
+            a.contains("15 bytes") && a.contains("limit") && !a.contains("secret contents"),
+            "{a}"
+        );
+    }
+    assert!(stage(&ws, "bad.exe", b"\0").is_err());
+    assert!(stage(&ws, "big.txt", &vec![1; 21 * 1024 * 1024]).is_err());
+}
+#[test]
+fn a_text_page_is_available_without_vision() {
+    let (_t, ws) = workspace();
+    let (p, m) = send(
+        &ws,
+        "sheet.pdf",
+        include_bytes!("fixtures/attachments/sheet.pdf"),
+    );
+    let text = std::fs::read_to_string(ws.root.join(format!("{p}.md"))).unwrap();
+    assert!(text.contains("Datasheet"), "{text}");
+    assert!(!for_backend(&ws, &m, true).contains("Datasheet"));
+}

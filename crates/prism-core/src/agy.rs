@@ -173,7 +173,10 @@ impl Backend for AgyCli {
             env.push(("PATH".into(), crate::shim::path_with(&dir)));
         }
         engine::spawn_turn(ProcessSpec {
-            stdin: Some(Self::input(spec, &req.prompt)),
+            stdin: Some(Self::input(
+                spec,
+                &crate::attachments::for_backend(&spec.ws, &req.prompt, false),
+            )),
             ws: spec.ws.clone(),
             backend: self.name.clone(),
             binary,

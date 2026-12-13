@@ -62,7 +62,7 @@ pub fn resolve(root: &Path, text: &str) -> Result<Target> {
 pub fn confined(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.trim_start_matches('/');
     let parts: Vec<&str> = rel.split('/').collect();
-    let uploads = rel.starts_with(".prism/uploads/");
+    let uploads = rel.starts_with(".prism/uploads/") || crate::attachments::stored(rel);
     let bad = parts.iter().enumerate().any(|(i, p)| {
         p.is_empty()
             || *p == ".."

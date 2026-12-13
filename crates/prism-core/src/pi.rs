@@ -271,7 +271,11 @@ impl Backend for PiCli {
             env.push(("PI_CODING_AGENT_DIR".into(), self.entry.profile.clone()));
         }
         let process = ProcessSpec {
-            stdin: Some(req.prompt.clone()),
+            stdin: Some(crate::attachments::for_backend(
+                &spec.ws,
+                &req.prompt,
+                false,
+            )),
             ws: spec.ws.clone(),
             backend: self.name.clone(),
             binary,

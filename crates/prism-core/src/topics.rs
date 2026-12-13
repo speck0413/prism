@@ -1803,11 +1803,8 @@ impl Topics {
 
     /// What the agent's sandbox must not let it read: every other chat's folder, except the topic
     /// files imported here (then the folder's other files are hidden one by one). Nothing with
-    /// `search = "all"`. Absolute paths.
+    /// `search = "all"` except attachments, which stay private. Absolute paths.
     pub fn hide_paths(&self) -> Vec<std::path::PathBuf> {
-        if self.cfg.search == "all" {
-            return Vec::new();
-        }
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(chats_dir(&self.ws)) else {
             return out;
@@ -1825,6 +1822,15 @@ impl Topics {
                 .filter(|(c, _)| *c == name)
                 .map(|(_, t)| t)
                 .collect();
+            if self.cfg.search == "all" || !keep.is_empty() {
+                let files = e.path().join("uploads");
+                if files.exists() {
+                    out.push(files);
+                }
+                if self.cfg.search == "all" {
+                    continue;
+                }
+            }
             if keep.is_empty() {
                 out.push(e.path());
                 continue;
@@ -3069,14 +3075,18 @@ mod tests {
                 .collect()
         };
         assert_eq!(names(&t), ["old", "older"]);
+        std::fs::create_dir_all(ws.dir().join("chats/old/uploads")).unwrap();
         t.index.imported.push("old/t2".into());
-        assert_eq!(names(&t), ["old/index.json", "old/topics/t1.md", "older"]);
+        assert_eq!(
+            names(&t),
+            ["old/index.json", "old/topics/t1.md", "old/uploads", "older"]
+        );
         let all = TopicsConfig {
             search: "all".into(),
             ..TopicsConfig::default()
         };
         let t = Topics::open(&ws, &all, "claude", None).unwrap();
-        assert!(t.hide_paths().is_empty());
+        assert_eq!(names(&t), ["old/uploads"]);
     }
 
     #[test]
