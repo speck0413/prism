@@ -1,7 +1,7 @@
 //! One local viewer. Dropping its command sender closes the RPC pipe, never the holder.
 use super::*;
 use anyhow::{Context, Result};
-use prism_core::client::{Client, Msg as Reply};
+use prism_core::client::{CallError, Client, Msg as Reply};
 use prism_core::rpc::ErrorKind;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Sender};
@@ -13,8 +13,8 @@ pub(crate) enum Update {
     Ready(Sender<Request>, String, bool, Vec<Event>),
     Viewers(u32),
     Model(String),
-    Refused(Request, String),
-    Failure(String),
+    Refused(Request, anyhow::Error),
+    Failure(anyhow::Error),
 }
 
 impl App {
@@ -29,6 +29,7 @@ impl App {
         self.chat.started_once = true;
         self.chat.gen += 1;
         self.chat.conn = Conn::Starting;
+        let model = self.chat.model_override.clone();
         let (bus, gen, cli) = (self.bus.clone(), self.chat.gen, self.cfg.cli.clone());
         std::thread::spawn(move || {
             let run = || -> Result<()> {
@@ -37,6 +38,7 @@ impl App {
                     &client,
                     path.to_str().context("invalid path")?,
                     &chat,
+                    model.as_deref(),
                     &bus,
                     gen,
                 );
@@ -44,7 +46,7 @@ impl App {
                 result
             };
             if let Err(e) = run() {
-                bus.send(Msg::Holder(gen, Update::Failure(format!("{e:#}"))));
+                bus.send(Msg::Holder(gen, Update::Failure(e)));
             }
             bus.send(Msg::ChatEnded(gen));
         });
@@ -56,6 +58,7 @@ impl App {
         }
         match update {
             Update::Ready(tx, id, busy, history) => {
+                self.chat.missing = None;
                 self.chat.remote_key = Some(id.clone());
                 // Replay as one UI update so a partial history cannot be acted on.
                 self.chat.items.clear();
@@ -91,7 +94,7 @@ impl App {
                 self.on_holder(gen, Update::Failure(why));
             }
             Update::Failure(why) => {
-                self.log(why);
+                self.log(format!("{why:#}"));
                 // These messages never reached the RPC client. Leave them editable,
                 // ahead of anything typed since, without resubmitting on reconnect.
                 for request in std::mem::take(&mut self.chat.waiting).into_iter().rev() {
@@ -116,8 +119,16 @@ impl App {
                     }
                 }
                 self.chat.busy = false;
-                let text = prism_core::templates::message(self.ws(), "session_retry", &[]);
-                self.chat.notice(text, true);
+                self.chat.missing = match why.downcast_ref::<CallError>() {
+                    Some(CallError::Rpc(e)) => e.kind.missing_harness(),
+                    _ => None,
+                };
+                if self.chat.missing.is_some() {
+                    self.setup.dirty = true;
+                } else {
+                    let text = prism_core::templates::message(self.ws(), "session_retry", &[]);
+                    self.chat.notice(text, true);
+                }
             }
         }
     }
@@ -134,7 +145,10 @@ impl App {
             Conn::Local(tx) => {
                 if let Err(error) = tx.send(request) {
                     self.chat.waiting.push(error.0);
-                    self.on_holder(self.chat.gen, Update::Failure("chat pipe closed".into()));
+                    self.on_holder(
+                        self.chat.gen,
+                        Update::Failure(anyhow::anyhow!("chat pipe closed")),
+                    );
                 }
             }
             Conn::Starting => self.chat.waiting.push(request),
@@ -154,6 +168,7 @@ impl App {
         if self.is_remote() {
             return;
         }
+        self.chat.missing = None;
         let model = self.chat.model_override.as_deref().unwrap_or("auto");
         self.request(Request(
             "session.model",
@@ -183,7 +198,14 @@ impl App {
     }
 }
 
-fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result<()> {
+fn watch(
+    client: &Client,
+    path: &str,
+    chat: &str,
+    model: Option<&str>,
+    bus: &Bus,
+    gen: u64,
+) -> Result<()> {
     // As in chats.list, a live conversation without a saved index attaches by session id.
     let result;
     let id = if let Some(id) = chat.strip_prefix("live:") {
@@ -191,7 +213,7 @@ fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result
     } else {
         result = client.call(
             "session.start",
-            json!({"path":path,"chat":chat,"routed":true}),
+            json!({"path":path,"chat":chat,"routed":true,"model":model}),
         )?;
         result["id"].as_str().context("missing session id")?
     };
@@ -252,15 +274,14 @@ fn watch(client: &Client, path: &str, chat: &str, bus: &Bus, gen: u64) -> Result
                 params["id"] = json!(id);
                 // Keep the same CID and FIFO position across transient lock contention.
                 let mut result = client.call(method, params.clone());
-                if matches!(&result,Err(prism_core::client::CallError::Rpc(e)) if e.kind==ErrorKind::SessionRetry)
-                {
+                if matches!(&result,Err(CallError::Rpc(e)) if e.kind==ErrorKind::SessionRetry) {
                     let text = prism_core::templates::message(None, "session_pending", &[]);
                     bus.send(Msg::Chat(gen, Event::Note { text }));
                     std::thread::sleep(Duration::from_millis(200));
                     result = client.call(method, params.clone());
                 }
                 if let Err(e) = result {
-                    update(Update::Refused(Request(method, params), e.to_string()));
+                    update(Update::Refused(Request(method, params), e.into()));
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),

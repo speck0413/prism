@@ -48,6 +48,11 @@ fn spec(cmd: Cmd, label: &str, icon: Icon) -> Spec {
 }
 
 impl Spec {
+    pub(crate) fn matches(&self, query: &str) -> bool {
+        self.label.to_lowercase().contains(query)
+            || (self.cmd == Cmd::Go(Section::ModelsEffort) && "harness".contains(query))
+    }
+
     fn badge(mut self, n: u32) -> Self {
         self.badge = n;
         self
@@ -152,7 +157,9 @@ impl App {
         }
         out.push(spec(Cmd::TypePath, "Type a folder path…", Icon::Keyboard));
         out.push(spec(Cmd::Connect, "Connect to a computer…", Icon::Cloud));
-        if self.claude_signed_out() {
+        if self.claude_signed_out()
+            || (!self.is_remote() && matches!(self.auth, Some(crate::auth::Status::NotInstalled)))
+        {
             out.push(spec(Cmd::SignIn, "Sign in", Icon::Person));
         }
         if self.ws.is_some() {
@@ -235,6 +242,9 @@ impl App {
                 self.setup.dirty = true;
             }
             Cmd::Go(s) => {
+                if s == Section::Checkup && !self.is_remote() {
+                    self.check_auth();
+                }
                 self.setup.section = s;
                 self.setup.query.clear();
                 self.show_main(Main::Settings);

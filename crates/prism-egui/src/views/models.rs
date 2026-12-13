@@ -89,10 +89,6 @@ impl App {
             .iter()
             .map(|v| (v.clone(), discovery::label(v).into()))
             .collect::<Vec<_>>();
-        if harnesses.is_empty() {
-            ui.label("No harness installed");
-            return vec![];
-        }
         let mut refresh = false;
         ui.horizontal(|ui| {
             if let Some(next) = pick(ui, &format!("{field} harness"), &h, &harnesses) {
@@ -359,6 +355,9 @@ impl App {
         let Some(d) = self.setup.data.clone() else {
             return;
         };
+        if d.harnesses.is_empty() {
+            return self.harness_choices(ui);
+        }
         let cfg = &d.config;
         let chat_model = if d.model.is_empty() { "auto" } else { &d.model };
         let changes: std::cell::RefCell<Vec<(&str, Value)>> = Default::default();
@@ -554,7 +553,7 @@ impl App {
     pub(crate) fn model_popup(&mut self, r: egui::Response, place: &'static str, label: &str) {
         accessible_name(&r.ctx, &r, &format!("{place}: {label}"));
         if r.clicked() {
-            if self.is_remote() || self.setup.data.is_none() {
+            if self.is_remote() || self.setup.data.is_none() || self.no_harness() {
                 self.run_cmd(crate::commands::Cmd::Go(
                     super::setup::Section::ModelsEffort,
                 ));

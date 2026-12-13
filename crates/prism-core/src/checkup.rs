@@ -103,6 +103,48 @@ impl Installer {
     }
 }
 
+/// The same built-in instructions and official links in both windows.
+#[derive(serde::Serialize)]
+pub struct InstallGuide {
+    pub start: String,
+    pub choose: String,
+    pub other: String,
+    pub check: String,
+    pub again: String,
+    pub tools: [Download; 4],
+}
+
+#[derive(serde::Serialize)]
+pub struct Download {
+    #[serde(flatten)]
+    pub tool: Installer,
+    pub about: String,
+    pub get: String,
+    pub missing: String,
+}
+
+pub static INSTALL_GUIDE: std::sync::LazyLock<InstallGuide> = std::sync::LazyLock::new(|| {
+    let say = |key| templates::message(None, key, &[]);
+    InstallGuide {
+        start: say("harness_start"),
+        choose: say("harness_choose"),
+        other: say("harness_other"),
+        check: say("harness_check"),
+        again: say("harness_again"),
+        tools: INSTALLERS.map(|tool| Download {
+            tool,
+            get: templates::message(None, "harness_get", &[("name", tool.name)]),
+            missing: tool.missing(),
+            about: say(match tool.key {
+                "pi" => "harness_pi",
+                "codex" => "harness_codex",
+                "opencode" => "harness_opencode",
+                _ => "harness_claude",
+            }),
+        }),
+    }
+});
+
 /// The lines for `ws`. `installed` and `signed_in` come from the caller (the window already asks
 /// `claude auth status`; `None` = not known yet).
 pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line> {

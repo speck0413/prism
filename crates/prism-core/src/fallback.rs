@@ -297,7 +297,7 @@ pub fn harnesses(setup: &Setup) -> Vec<Harness> {
             let t = target(setup, &k)?;
             let installed = match config.model_entry(&k) {
                 Some(e) if e.is_other_harness() => crate::discovery::installed(&e.backend),
-                _ => crate::claude::cli::resolve("latest").is_ok(),
+                _ => crate::discovery::installed_for(config, "claude"),
             };
             Some(Harness {
                 key: k,

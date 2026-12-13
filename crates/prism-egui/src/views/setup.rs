@@ -177,6 +177,13 @@ impl App {
         self.setup.dirty = false;
         match api.settings() {
             Ok(st) => {
+                if self
+                    .chat
+                    .missing
+                    .is_some_and(|key| st.harnesses.iter().any(|h| h == key))
+                {
+                    self.chat.missing = None;
+                }
                 self.show_models = st.show_models;
                 self.setup.data = Some(st);
             }
@@ -536,7 +543,11 @@ impl App {
                         Section::Skills => !skill_list.is_empty(),
                         Section::Extensions => !exts.is_empty(),
                         Section::ModelsEffort => {
-                            has("model") || has("effort") || has("escalate") || has("plan")
+                            has("harness")
+                                || has("model")
+                                || has("effort")
+                                || has("escalate")
+                                || has("plan")
                         }
                         Section::Models => {
                             has("model") || has("haiku") || has("sonnet") || has("opus")
@@ -586,15 +597,17 @@ impl App {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
                         self.banner_ui(ui);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(cur.about())
-                                    .text_style(theme::dense())
-                                    .color(t.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0);
+                        if cur != Section::ModelsEffort || !self.no_harness() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(cur.about())
+                                        .text_style(theme::dense())
+                                        .color(t.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                        }
                         match cur {
                             Section::Checkup => self.checkup_section(ui, &t),
                             Section::Memory => self.memory_section(ui, &memory),

@@ -228,7 +228,7 @@ pub struct App {
     pub(crate) last_class: Option<Width>,
     pub(crate) ws: Option<WsState>,
     pub(crate) auth: Option<auth::Status>,
-    auth_inflight: bool,
+    pub(crate) auth_inflight: bool,
     pub(crate) sign_in: SignIn,
     pub(crate) skipped_sign_in: bool,
     pub(crate) main: Main,
@@ -371,12 +371,10 @@ impl App {
         if matches!(self.sign_in, SignIn::Done) {
             return Stage::SignIn;
         }
-        // Another backend (a local model) has nothing to sign in to.
-        let signed_in = matches!(self.auth, Some(auth::Status::SignedIn)) || !self.claude_active();
         if self.auth.is_none() {
             return Stage::Checking;
         }
-        if !signed_in && !self.skipped_sign_in {
+        if self.claude_signed_out() && !self.skipped_sign_in {
             return Stage::SignIn;
         }
         if self.ws.as_ref().is_some_and(|w| !w.initialised) {
@@ -843,6 +841,7 @@ impl App {
                     w.initialised = true;
                 }
                 self.toast("This folder is ready");
+                self.refresh_setup();
                 self.offer_fallback_step(&root);
             }
             Err(e) => self.problem(Problem::new(
@@ -923,9 +922,15 @@ impl App {
                 self.log("signed in");
                 self.sign_in = SignIn::Done;
             }
+        } else if self.sign_in_open && status == auth::Status::SignedIn {
+            // Check again can find an installation already signed in elsewhere.
+            self.sign_in = SignIn::Done;
         }
         if let auth::Status::Unknown(d) = &status {
             self.log(format!("sign-in check was unclear: {d}"));
+        }
+        if self.auth.as_ref() != Some(&status) {
+            self.dash.dirty = true;
         }
         self.auth = Some(status);
     }
@@ -1188,14 +1193,16 @@ impl App {
 
     /// Claude is the active backend and it is signed out.
     pub(crate) fn claude_signed_out(&self) -> bool {
-        self.claude_active() && self.signed_in() == Some(false)
+        !self.is_remote() && self.claude_active() && self.signed_in() == Some(false)
     }
 
     /// Whether Claude is signed in, once that is known.
     pub(crate) fn signed_in(&self) -> Option<bool> {
-        self.auth
-            .as_ref()
-            .map(|a| matches!(a, auth::Status::SignedIn))
+        match self.auth {
+            Some(auth::Status::SignedIn) => Some(true),
+            Some(auth::Status::SignedOut) => Some(false),
+            _ => None,
+        }
     }
 }
 

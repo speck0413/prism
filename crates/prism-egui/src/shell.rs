@@ -1221,10 +1221,7 @@ impl App {
             return;
         };
         let q = p.query.to_lowercase();
-        let rows: Vec<Spec> = all
-            .into_iter()
-            .filter(|c| q.is_empty() || c.label.to_lowercase().contains(&q))
-            .collect();
+        let rows: Vec<Spec> = all.into_iter().filter(|c| c.matches(&q)).collect();
         let (down, up, enter) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowDown),

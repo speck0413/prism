@@ -124,6 +124,8 @@ pub struct ChatState {
     open_tools: HashSet<String>,
     started_once: bool,
     pub(crate) model_override: Option<String>,
+    /// A typed refusal, separate from the transcript and any unsent text.
+    pub(crate) missing: Option<&'static str>,
     /// The chat's own effort (the chip); `Some("")` is Claude Code's default. `None`: `[chat] effort`.
     pub(crate) effort_override: Option<String>,
     /// Which control anchors the shared model popover.
@@ -1393,7 +1395,10 @@ impl App {
                         // C-06: the conversation spans the view; only running text wraps at
                         // the reading width (in `chat_item` and `markdown`).
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        if self.chat.items.is_empty() {
+                        let needs_tool = !self.is_remote()
+                            && (self.chat.missing.is_some()
+                                || (self.chat.items.is_empty() && self.no_harness()));
+                        if self.chat.items.is_empty() && !needs_tool {
                             ui.add_space(ui.available_height() * 0.25);
                             empty_state(
                                 ui,
@@ -1505,6 +1510,9 @@ impl App {
                                 actions::message_menu(ui, mine, text, turn.as_ref(), &cx, &mut menu)
                             });
                         });
+                        if needs_tool {
+                            self.harness_card(ui);
+                        }
                         if std::mem::take(&mut self.chat.jump_latest) {
                             ui.scroll_to_cursor(Some(Align::BOTTOM));
                         }
@@ -3317,7 +3325,10 @@ mod tests {
         );
         app.local_line("second");
         app.chat.input = "draft".into();
-        app.on_holder(0, holder::Update::Failure("failed to start".into()));
+        app.on_holder(
+            0,
+            holder::Update::Failure(anyhow::anyhow!("failed to start")),
+        );
         app.on_chat_ended(0);
         assert_eq!(app.chat.files[0].path(), Some("x.png"));
         assert_eq!(app.chat.input, "first\n\nsecond\n\ndraft");

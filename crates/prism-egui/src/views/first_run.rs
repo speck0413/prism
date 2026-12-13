@@ -7,6 +7,7 @@ use crate::icons::Icon;
 use crate::theme;
 use crate::widgets::*;
 use egui::{RichText, Ui};
+use prism_core::checkup::{Download, INSTALL_GUIDE, INSTALL_URL};
 
 /// The first-run step "Fallback order": the harnesses found on this computer and the order the
 /// person builds from them (empty: no fallback, the default). Saved in the user's settings.
@@ -25,6 +26,67 @@ fn fallback_name(h: &prism_core::fallback::Harness) -> &str {
 }
 
 impl App {
+    pub(crate) fn no_harness(&self) -> bool {
+        self.setup
+            .data
+            .as_ref()
+            .is_some_and(|s| s.harnesses.is_empty())
+    }
+
+    fn install_link(&self, ui: &mut Ui, label: &str, url: &str) {
+        let link = egui::Link::new(RichText::new(label).text_style(theme::dense()));
+        if ui.add(link).on_hover_text(url).clicked() {
+            (self.cfg.open_url)(url);
+        }
+    }
+
+    fn check_setup_button(&mut self, ui: &mut Ui) {
+        if button_compact(ui, &INSTALL_GUIDE.check, true).clicked() {
+            self.run_cmd(crate::commands::Cmd::Go(super::setup::Section::Checkup));
+        }
+    }
+
+    /// A rejected send replaces the first-run heading in the same quiet card.
+    pub(crate) fn harness_card(&mut self, ui: &mut Ui) {
+        let guide = &*INSTALL_GUIDE;
+        let missing = guide
+            .tools
+            .iter()
+            .find(|d| Some(d.tool.key) == self.chat.missing);
+        let all = self.no_harness() || missing.is_none();
+        let title = missing.map_or(&guide.start, |d| &d.missing);
+        section(ui, title, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            help(ui, if all { &guide.choose } else { &guide.other });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for d in &guide.tools {
+                    if all || Some(d.tool.key) == self.chat.missing {
+                        self.install_link(ui, &d.get, d.tool.url);
+                    }
+                }
+                self.check_setup_button(ui);
+            });
+        });
+    }
+
+    pub(crate) fn harness_choices(&mut self, ui: &mut Ui) {
+        label_text(ui, &INSTALL_GUIDE.start);
+        for Download {
+            tool, get, about, ..
+        } in &INSTALL_GUIDE.tools
+        {
+            card_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    self.install_link(ui, get, tool.url);
+                    help(ui, about);
+                });
+            });
+        }
+        self.check_setup_button(ui);
+    }
+
     /// After a folder is set up: offer the fallback step, unless the person already has a list.
     pub(crate) fn offer_fallback_step(&mut self, root: &std::path::Path) {
         let ws = prism_core::workspace::Workspace::at(root);
@@ -35,8 +97,12 @@ impl App {
             return;
         }
         let setup = prism_core::setup::Setup::from_config(config);
+        let harnesses = prism_core::fallback::harnesses(&setup);
+        if !harnesses.iter().any(|h| h.installed) {
+            return;
+        }
         self.fallback_step = Some(FallbackStep {
-            harnesses: prism_core::fallback::harnesses(&setup),
+            harnesses,
             order: Vec::new(),
             error: None,
         });
@@ -206,11 +272,12 @@ impl App {
             "Sign in to Claude",
             |ui| {
                 if not_installed && idle {
-                    error_text(ui, "Claude Code isn't installed on this computer yet.");
+                    label_text(ui, &INSTALL_GUIDE.tools[0].missing);
                     help(
                         ui,
-                        "Install it from claude.com/claude-code, then come back and check again.",
+                        &prism_core::templates::message(None, "harness_sign_in", &[]),
                     );
+                    self.install_link(ui, INSTALL_URL.trim_start_matches("https://"), INSTALL_URL);
                 } else if done {
                     ui.horizontal(|ui| {
                         crate::icons::icon_colored(
@@ -321,7 +388,9 @@ impl App {
             },
             |ui| {
                 if not_installed && idle {
-                    if primary_button(ui, "Check again").clicked() {
+                    if primary_button_enabled(ui, &INSTALL_GUIDE.again, !self.auth_inflight)
+                        .clicked()
+                    {
                         check_again = true;
                     }
                     if quiet_button(ui, "Not now").clicked() {
@@ -356,6 +425,7 @@ impl App {
         }
         if check_again {
             self.check_auth();
+            self.refresh_setup();
         }
         if not_now {
             self.log("skipped signing in for now");
