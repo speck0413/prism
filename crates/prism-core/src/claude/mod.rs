@@ -289,11 +289,16 @@ impl ClaudeCli {
         argv: Vec<String>,
         live: bool,
     ) -> Result<(ProcessSpec, bool)> {
-        let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
+        let mut tmp = crate::tmp::CallTmp::new(&spec.ws);
         if spec.sandbox.is_some() {
             crate::sandbox::hide_placeholders(&spec.ws);
         }
         let mut env = self.call_env(spec, tmp.env_path(), live);
+        if spec.repin_exe.is_some() && spec.claude.offload_chars > 0 {
+            if let Some(dir) = tmp.spool_dir(&spec.ws).and_then(|p| p.to_str()) {
+                env.push(("PRISM_OFFLOAD_DIR".into(), dir.into()));
+            }
+        }
         if !self.profile.trim().is_empty() {
             env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
         }
@@ -319,7 +324,7 @@ impl ClaudeCli {
             env,
             model: spec.model.clone(),
             price: self.endpoint.as_ref().map(|e| e.price),
-            tmp: Some(tmp),
+            tmp: Some(std::sync::Arc::new(tmp)),
             meta: Meta {
                 compaction_source: if live {
                     spec.meta.compaction_source.clone()
@@ -690,6 +695,10 @@ fn settings_json(
         }]});
     }
     if let Some(exe) = repin {
+        v["hooks"]["PostToolUse"] = serde_json::json!([{
+            "matcher": "Bash|Read|Grep",
+            "hooks": [{"type": "command", "command": format!("{} hook post_tool", quote(exe))}],
+        }]);
         v["hooks"]["PreCompact"] = serde_json::json!([{
             "hooks": [{"type": "command", "command": format!("{} hook pre_compact", quote(exe))}],
         }]);
@@ -938,6 +947,42 @@ mod tests {
             "'/opt/my dir/prism' hook pre_tool"
         );
         assert!(!super::argv(&spec(), false).contains(&"--settings".to_string()));
+    }
+
+    #[test]
+    fn output_spools_follow_the_process_even_with_a_short_tmpdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = ClaudeCli::new("claude");
+        let mut s = spec();
+        s.ws = Workspace::at(
+            dir.path()
+                .join("long workspace directory for a chat or a run"),
+        );
+        s.repin_exe = Some(PathBuf::from("/some dir/prism"));
+        for live in [true, false] {
+            let (p, _) = cli
+                .process_with_lifetime(&s, cli.argv(&s, live), live)
+                .unwrap();
+            let v: serde_json::Value =
+                serde_json::from_str(&p.argv[pos(&p.argv, "--settings") + 1]).unwrap();
+            let hook = &v["hooks"]["PostToolUse"][0];
+            assert_eq!(hook["matcher"], "Bash|Read|Grep");
+            assert_eq!(
+                hook["hooks"][0]["command"],
+                "'/some dir/prism' hook post_tool"
+            );
+            let spool = PathBuf::from(
+                &p.env
+                    .iter()
+                    .find(|(k, _)| k == "PRISM_OFFLOAD_DIR")
+                    .unwrap()
+                    .1,
+            );
+            assert_eq!(spool.parent().unwrap(), s.ws.dir().join("tmp"));
+            std::fs::write(spool.join("test"), "test").unwrap();
+            drop(p);
+            assert!(!spool.exists());
+        }
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub struct CallSpec {
     /// Set when extensions have `pre_tool` handlers and the backend supports pre-tool hooks:
     /// the backend arranges for `<this binary> hook pre_tool` to be run before each tool call.
     pub hook_exe: Option<PathBuf>,
-    /// This binary, for the SessionStart hook that re-pins the brief after compaction.
+    /// The Prism CLI for output offload, summary instructions and re-pinning the brief.
     pub repin_exe: Option<PathBuf>,
     pub claude: crate::config::ClaudeConfig,
     /// Set when the call's commands run in the backend's sandbox.

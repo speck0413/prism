@@ -772,6 +772,13 @@ subagents and the `Agent` tool line. An existing `.prism/prompts/system.md` is n
 Prism sets `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS=1` by default so only workspace agents
 are available through `--agents`.
 
+**Large tool results.** PostToolUse runs `prism hook post_tool` for Bash, Read and Grep.
+Above `[claude] offload_chars`, the hook writes the returned text to a private file under
+`.prism/tmp/<call-id>/` and returns `updatedToolOutput` with `preview_chars` from each end
+and the file path. Bash counts both streams and preserves short diagnostics. The file contains
+what the CLI returned, including any truncation it already applied. Unknown formats and errors
+leave the result alone. Spools share the Claude process lifetime, even when its TMPDIR is elsewhere.
+
 ## Telemetry and monitoring
 `runs/dispatches.jsonl` record: `ts, session_id, agent?, model, duration_ms,
 num_turns, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd,

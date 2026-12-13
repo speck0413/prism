@@ -72,6 +72,7 @@ pub fn link_root() -> Option<PathBuf> {
 pub struct CallTmp {
     dir: PathBuf,
     owned: bool,
+    spool: Option<PathBuf>,
 }
 
 impl CallTmp {
@@ -96,10 +97,33 @@ impl CallTmp {
             return Self {
                 dir: base,
                 owned: false,
+                spool: None,
             };
         };
         held(&LIVE).push(dir.clone());
-        Self { dir, owned: true }
+        Self {
+            dir,
+            owned: true,
+            spool: None,
+        }
+    }
+
+    /// Tool results must be readable inside the workspace even when TMPDIR was shortened.
+    pub(crate) fn spool_dir(&mut self, ws: &Workspace) -> Option<&Path> {
+        let base = ws.dir().join("tmp");
+        if !self.owned || base.is_symlink() || ws.dir().is_symlink() {
+            return None;
+        }
+        if self.dir.parent() == Some(&base) {
+            return Some(&self.dir);
+        }
+        let dir = base.join(self.dir.file_name()?);
+        if !make_dir(&dir) {
+            return None;
+        }
+        held(&LIVE).push(dir.clone());
+        self.spool = Some(dir);
+        self.spool.as_deref()
     }
 
     /// What `TMPDIR` is set to.
@@ -118,8 +142,10 @@ impl Drop for CallTmp {
         if !self.owned {
             return;
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
-        held(&LIVE).retain(|d| d != &self.dir);
+        for dir in std::iter::once(&self.dir).chain(&self.spool) {
+            let _ = std::fs::remove_dir_all(dir);
+            held(&LIVE).retain(|d| d != dir);
+        }
     }
 }
 
@@ -306,7 +332,12 @@ pub fn sweep(ws: &Workspace) {
     ONCE.call_once(|| {
         let age = Duration::from_secs(conf().max_age_hours.saturating_mul(3600));
         let links = link_root();
-        for s in find_stale(&[base_dir(ws)], links.as_deref(), age) {
+        let mut bases = vec![base_dir(ws)];
+        let local = ws.dir().join("tmp");
+        if bases[0] != local {
+            bases.push(local);
+        }
+        for s in find_stale(&bases, links.as_deref(), age) {
             remove(&s);
         }
     });

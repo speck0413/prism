@@ -910,6 +910,8 @@ pub struct ClaudeConfig {
     pub max_turns: u64,
     pub disable_auto_compact: bool,
     pub disable_builtin_agents: bool,
+    pub offload_chars: usize,
+    pub preview_chars: usize,
 }
 
 impl Default for ClaudeConfig {
@@ -922,6 +924,8 @@ impl Default for ClaudeConfig {
             max_turns: 60,
             disable_auto_compact: true,
             disable_builtin_agents: true,
+            offload_chars: 8000,
+            preview_chars: 1000,
         }
     }
 }

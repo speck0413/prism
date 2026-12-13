@@ -145,6 +145,9 @@ max_turns = 60                   # headless backstop, raised above guard.max_tur
 disable_auto_compact = true      # headless calls hand off through the guard
 disable_builtin_agents = true    # keep only workspace subagents, including in live sessions
 
+offload_chars = 8000             # spool larger tool results in chats and runs (0 = off)
+preview_chars = 1000             # characters to keep at each end
+
 [guard]                          # stops a runaway call; 0 turns a rule off
 max_prompt_tokens = 100000       # pause at this prompt size, including cached input (0 = off)
 max_turns = 40                   # pause after this many assistant steps in a turn or run (0 = off)

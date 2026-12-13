@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+tempfile = "3"
 clap = { version = "4", features = ["derive"] }
 prism-core = { path = "../prism-core", features = ["web"] }
 crossterm = "0.28"
@@ -25,7 +26,6 @@ web = ["dep:tungstenite"]
 [dev-dependencies]
 # The push test checks the VAPID signature (ring is already in the tree through prism-core).
 ring = "=0.17.14"
-tempfile = "3"
 toml = "0.8"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 

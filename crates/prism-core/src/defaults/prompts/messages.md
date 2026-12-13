@@ -1,4 +1,5 @@
 ---
+tool_spool: [… Full output saved in {{path}}. Use Grep or read a slice. …]
 ctx_preface: Load an item with `prism ctx load <name>` when the task needs it.
 ctx_rules_desc: project rules, {{chars}} chars
 ctx_memory_desc: the rules we keep, {{lines}} lines

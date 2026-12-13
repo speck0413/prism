@@ -6,6 +6,7 @@ mod commands;
 mod filesrpc;
 mod flowcmds;
 mod hosting;
+mod offload;
 mod plancmd;
 mod planrpc;
 mod projrpc;
@@ -581,6 +582,8 @@ enum HookCommand {
     PreTool,
     #[command(name = "pre_compact", hide = true)]
     PreCompact,
+    #[command(name = "post_tool", hide = true)]
+    PostTool,
     /// SessionStart hook (after compaction): adds the brief's path to the context
     Repin,
 }
@@ -871,6 +874,10 @@ fn main() -> Result<()> {
         },
         Some(Command::McpServe) => commands::mcp_serve(),
         Some(Command::Hook(HookCommand::PreTool)) => commands::hook_pre_tool(),
+        Some(Command::Hook(HookCommand::PostTool)) => {
+            offload::run();
+            Ok(())
+        }
         Some(Command::Hook(HookCommand::PreCompact)) => {
             let ws = std::env::current_dir().ok().and_then(|d| prism_core::workspace::Workspace::find(&d).ok());
             print!("{}", prism_core::templates::text(ws.as_ref(), "pre-compact", &[]));
