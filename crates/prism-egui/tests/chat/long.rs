@@ -4,6 +4,10 @@ use crate::markdown::PARSES;
 use egui_kittest::{kittest::Queryable, Harness};
 
 fn chat(count: usize) -> (tempfile::TempDir, Harness<'static, App>) {
+    build_chat(count, false)
+}
+
+fn build_chat(count: usize, render: bool) -> (tempfile::TempDir, Harness<'static, App>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Garden");
     std::fs::create_dir(&root).unwrap();
@@ -14,7 +18,8 @@ fn chat(count: usize) -> (tempfile::TempDir, Harness<'static, App>) {
     cfg.registry = prism_core::registry::Registry::at(dir.path());
     cfg.host_remote = false;
     cfg.cli = None;
-    let builder = Harness::builder().with_size(egui::vec2(1100., 800.)).wgpu();
+    let builder = Harness::builder().with_size(egui::vec2(1100., 800.));
+    let builder = if render { builder.wgpu() } else { builder };
     let mut h = builder.build_eframe(|cc| {
         let mut app = App::new(&cc.egui_ctx, cfg);
         app.skipped_sign_in = true;
@@ -82,6 +87,8 @@ fn budget(count: usize) {
     }
     PARSES.set(0);
     let mut frames = Vec::new();
+    // Wall time for a full kittest step, including layout and accessibility.
+    // Allow one scheduling outlier in 30 frames (nearest-rank p95).
     for _ in 0..30 {
         h.state_mut().chat.partial.push_str(" growing");
         let start = Instant::now();
@@ -235,4 +242,86 @@ fn sending_from_history_returns_to_latest() {
     }
     assert!(has(&h, "What should I plant in bed 50?"));
     assert!(!has(&h, "Jump to latest"));
+}
+
+fn copied<'a>(h: &'a Harness<'_, App>) -> Option<&'a str> {
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+}
+
+#[test]
+fn drag_and_copy_questions_answers_and_code() {
+    let (_dir, mut h) = chat(2);
+    // Chat text must remain selectable even if ordinary UI captions aren't.
+    h.ctx
+        .global_style_mut(|style| style.interaction.selectable_labels = false);
+    h.state_mut().chat.partial = "Water twice a week\n\n```rust\nlet water = 2;\n```".into();
+    for _ in 0..4 {
+        h.step();
+    }
+    for label in [
+        "What should I plant in bed 1?",
+        "Water twice a week",
+        "let water = 2;",
+    ] {
+        let rect = h.get_by_label(label).rect();
+        let start = rect.left_center() + egui::vec2(1., 0.);
+        let end = rect.right_center() - egui::vec2(1., 0.);
+        h.event(egui::Event::PointerMoved(start));
+        h.drag_at(start);
+        h.event(egui::Event::PointerMoved(rect.center()));
+        h.event(egui::Event::PointerMoved(end));
+        h.drop_at(end);
+        h.step();
+        // What eframe sends for Ctrl/Cmd+C.
+        h.event(egui::Event::Copy);
+        h.step();
+        assert_eq!(copied(&h), Some(label));
+    }
+    h.get_by_label("Copy code").click();
+    h.step();
+    assert_eq!(copied(&h), Some("let water = 2;"));
+}
+
+#[test]
+fn long_chat_in_both_themes() {
+    let (_dir, mut h) = build_chat(2000, true);
+    let c = &mut h.state_mut().chat;
+    c.model = "Sonnet".into();
+    let turns = [
+        (998, "How much sun do tomatoes need?", "Give them **six to eight hours** of direct sunlight each day."),
+        (999, "Can I grow herbs in the same bed?", "Yes. Plant basil along the sunny edge and leave space around each tomato stem."),
+        (1000, "Show me the planting plan as a list.", "Here’s the plan for the south bed.\n\n```json\n[\"tomatoes\", \"basil\", \"marigolds\"]\n```")
+    ];
+    for (n, question, reply) in turns {
+        if let Item::User { text, .. } = &mut c.items[3 * (n - 1)] {
+            *text = question.into();
+        }
+        if let Item::Assistant { text, .. } = &mut c.items[3 * n - 1] {
+            *text = reply.into();
+        }
+    }
+    let dir = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join("egui-shots");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, tag) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+        h.ctx.set_theme(theme);
+        for _ in 0..8 {
+            h.step();
+        }
+        assert!(has(&h, "Copy code"));
+        let img = h.render().unwrap();
+        assert_eq!(img.width(), 1100);
+        img.save(dir.join(format!("long-chat-{tag}.png"))).unwrap();
+    }
 }

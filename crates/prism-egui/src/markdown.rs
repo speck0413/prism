@@ -475,7 +475,7 @@ fn inline(
         for s in spans {
             job.append(&s.text, 0.0, format_for(s, t, size, heading));
         }
-        ui.add(egui::Label::new(job));
+        ui.add(egui::Label::new(job).selectable(true));
         return;
     }
     ui.horizontal_wrapped(|ui| {
@@ -489,7 +489,11 @@ fn inline(
             match &s.link {
                 Some(url) => {
                     let r = ui
-                        .add(egui::Label::new(job).sense(egui::Sense::click()))
+                        .add(
+                            egui::Label::new(job)
+                                .selectable(true)
+                                .sense(egui::Sense::click()),
+                        )
                         .on_hover_text(url.as_str());
                     let name = format!("Link {}", s.text);
                     r.widget_info(move || {
@@ -500,7 +504,7 @@ fn inline(
                     }
                 }
                 None => {
-                    ui.add(egui::Label::new(job));
+                    ui.add(egui::Label::new(job).selectable(true));
                 }
             }
         }
@@ -606,7 +610,7 @@ fn code_block(ui: &mut Ui, lang: &str, text: &str, t: &Tokens) {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(job).extend());
+                            ui.add(egui::Label::new(job).selectable(true).extend());
                         });
                 });
         });

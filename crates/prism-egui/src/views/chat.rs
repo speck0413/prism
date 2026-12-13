@@ -2930,6 +2930,7 @@ fn chat_item(
                     ui.set_max_width(theme::READING_WIDTH);
                     ui.add(
                         egui::Label::new(RichText::new(text.as_str()).text_style(theme::dense()))
+                            .selectable(true)
                             .wrap(),
                     );
                 });
