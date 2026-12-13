@@ -163,7 +163,7 @@ impl App {
         self.board_details(ui, &b);
     }
 
-    /// One card: a coloured left edge, its id and title, its area. True when clicked.
+    /// One card: a coloured left edge, its title, its area. True when clicked.
     fn board_card(&self, ui: &mut Ui, t: &Tokens, c: Column, k: &board::Card, w: f32) -> bool {
         let col = colours(t, c);
         let open = self.board.open.as_ref() == Some(&(k.plan.clone(), k.id.clone()));
@@ -177,17 +177,13 @@ impl App {
             .corner_radius(6)
             .inner_margin(egui::Margin {
                 left: 10,
-                right: 6,
+                right: 34,
                 top: 6,
                 bottom: 6,
             })
             .show(ui, |ui| {
-                ui.set_width(w - 18.0);
-                ui.label(
-                    RichText::new(format!("{}  {}", k.id, k.title))
-                        .size(13.0)
-                        .color(t.text_primary),
-                );
+                ui.set_width(w - 46.0);
+                ui.label(RichText::new(&k.title).size(13.0).color(t.text_primary));
                 let mut cap = k.area.clone();
                 if k.held {
                     cap.push_str(" · On hold");
@@ -218,8 +214,18 @@ impl App {
             ui.id().with(("board_card", &k.plan, &k.id)),
             egui::Sense::click(),
         );
-        accessible_name(ui.ctx(), &resp, &format!("Card {} {}", k.id, k.title));
-        resp.clicked()
+        accessible_name(ui.ctx(), &resp, &format!("Card {}", k.title));
+        let dots =
+            egui::Rect::from_min_size(rect.right_top() - egui::vec2(28., 0.), egui::vec2(28., 28.));
+        let more = ui.interact(dots, resp.id.with("more"), egui::Sense::click());
+        crate::icons::paint(
+            ui,
+            crate::icons::Icon::MoreHoriz,
+            egui::Rect::from_center_size(dots.center(), egui::Vec2::splat(16.)),
+            t.text_secondary,
+        );
+        let more = named(more, &format!("More actions for {}", k.title));
+        resp.clicked() || resp.secondary_clicked() || more.clicked()
     }
 
     /// The open card's details and actions.
@@ -242,7 +248,7 @@ impl App {
             .map(|g| g.label.clone())
             .unwrap_or_default();
         ui.add_space(8.0);
-        section(ui, &format!("{} {}", tk.id, tk.title), |ui| {
+        section(ui, &tk.title, |ui| {
             help(ui, &format!("{group} · {}", card.status.label()));
             if !tk.acceptance.is_empty() {
                 help(ui, &format!("A tester: {}", tk.acceptance));
@@ -266,7 +272,7 @@ impl App {
                 )
                 .clicked()
                 {
-                    self.board_build(&plan_id, &id);
+                    self.board_build(&plan_id, &id, &tk.title);
                 }
                 if button_enabled(ui, "Move up", not_started && p.can_move(&id, -1)).clicked() {
                     self.board_move(&plan_id, &id, -1);
@@ -294,7 +300,7 @@ impl App {
     }
 
     /// Build: this card next, and its plan's build starts.
-    fn board_build(&mut self, plan_id: &str, id: &str) {
+    fn board_build(&mut self, plan_id: &str, id: &str, title: &str) {
         let Some(ws) = self.ws().cloned() else { return };
         if let Err(e) = prism_core::build::edit(&ws, plan_id, |p| p.do_next(id)) {
             self.board.notice = Some(format!("{e:#}"));
@@ -302,7 +308,7 @@ impl App {
         }
         self.plan.plan = prism_core::plan::Plan::load(&ws, plan_id);
         self.build_start();
-        self.board.notice = Some(format!("{id} is built next."));
+        self.board.notice = Some(format!("{title} is built next."));
         self.board.read_at = None;
     }
 }

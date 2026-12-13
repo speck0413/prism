@@ -263,7 +263,7 @@ impl App {
                 }
                 let title = p.ticket(&id).map(|x| x.title.clone()).unwrap_or_default();
                 let g = painter.layout_no_wrap(
-                    format!("{id}  {title}"),
+                    title,
                     egui::FontId::new(13.0, egui::FontFamily::Proportional),
                     t.text_primary,
                 );
@@ -506,7 +506,7 @@ impl App {
                 },
             );
             grip.widget_info({
-                let n = format!("Drag {id}");
+                let n = format!("Drag {}", tk.title);
                 move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
             });
             if grip.hovered() {
@@ -561,17 +561,7 @@ impl App {
         if !card.fix_of.is_empty() {
             right = paint_chip(ui, right, rect.center().y, "Fix", &t.needs_you);
         }
-        let idg = ui.painter().layout_no_wrap(
-            id.to_string(),
-            egui::FontId::monospace(12.0),
-            t.text_secondary,
-        );
-        ui.painter().galley(
-            Pos2::new(rect.min.x + 56.0, rect.center().y - idg.size().y / 2.0),
-            idg.clone(),
-            t.text_secondary,
-        );
-        let tx = rect.min.x + 56.0 + 36.0;
+        let tx = rect.min.x + 56.;
         let mut job = egui::text::LayoutJob::simple_singleline(
             tk.title.clone(),
             egui::FontId::new(13.0, egui::FontFamily::Proportional),
@@ -588,20 +578,18 @@ impl App {
             g,
             t.text_primary,
         );
-        if r.hovered() || more.hovered() {
-            icons::paint(
-                ui,
-                Icon::MoreHoriz,
-                Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)),
-                t.text_secondary,
-            );
-        }
+        icons::paint(
+            ui,
+            Icon::MoreHoriz,
+            Rect::from_center_size(more_rect.center(), Vec2::splat(16.0)),
+            t.text_secondary,
+        );
         more.widget_info({
-            let n = format!("Card actions {id}");
+            let n = format!("Card actions {}", tk.title);
             move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
         });
         r.widget_info({
-            let n = format!("Card {id} {}", tk.title);
+            let n = format!("Card {}", tk.title);
             move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, n.clone())
         });
         slots.push(Slot {
@@ -808,7 +796,7 @@ impl App {
                 Act::Dialog(_) => {}
                 Act::DoNext(id) => {
                     p.do_next(&id);
-                    say = Some(format!("{id} will be done next."));
+                    say = Some(format!("{} will be done next.", card_title(p, &id)));
                 }
                 Act::Move(id, step) => {
                     p.move_card(&id, step);
@@ -823,9 +811,9 @@ impl App {
                         return;
                     }
                     say = Some(if on {
-                        format!("{id} is on hold; the build skips it.")
+                        format!("{} is on hold; the build skips it.", card_title(p, &id))
                     } else {
-                        format!("{id} is back in the build.")
+                        format!("{} is back in the build.", card_title(p, &id))
                     });
                 }
                 Act::Drop(id) => {
@@ -837,18 +825,24 @@ impl App {
                         ));
                         return;
                     }
-                    say = Some(format!("{id} is dropped; the build skips it."));
+                    say = Some(format!(
+                        "{} is dropped; the build skips it.",
+                        card_title(p, &id)
+                    ));
                 }
                 Act::MarkDone(id) => {
                     p.mark_done(&id);
-                    say = Some(format!("{id} is marked done."));
+                    say = Some(format!("{} is marked done.", card_title(p, &id)));
                 }
                 Act::Archive(id, on) => {
                     p.archive(&id, on);
                     say = Some(if on {
-                        format!("{id} is archived. Show archived brings it back.")
+                        format!(
+                            "{} is archived. Show archived brings it back.",
+                            card_title(p, &id)
+                        )
                     } else {
-                        format!("{id} is back in the list.")
+                        format!("{} is back in the list.", card_title(p, &id))
                     });
                 }
                 Act::ArchiveArea(n) => {
@@ -860,7 +854,7 @@ impl App {
                 }
                 Act::DragTo(id, area, before) => {
                     if p.move_to(&id, area, before.as_deref()) {
-                        say = Some(format!("{id} moved."));
+                        say = Some(format!("{} moved.", card_title(p, &id)));
                     }
                 }
                 Act::ToggleCard(id) => {
@@ -876,11 +870,11 @@ impl App {
                 Act::Retry(id) => {
                     p.stop_card(&id);
                     start = true;
-                    say = Some(format!("{id} will be tried again."));
+                    say = Some(format!("{} will be tried again.", card_title(p, &id)));
                 }
                 Act::StopCard(id) => {
                     p.stop_card(&id);
-                    say = Some(format!("{id} is back to waiting."));
+                    say = Some(format!("{} is back to waiting.", card_title(p, &id)));
                 }
                 Act::StopNow => {
                     changed = false;
@@ -999,12 +993,16 @@ impl App {
                 acceptance,
                 spec,
             } => {
-                let id = id.clone();
+                let name = self
+                    .plan
+                    .plan
+                    .as_ref()
+                    .map_or("card", |p| card_title(p, id));
                 dialog_with(
                     ctx,
                     "card_edit",
                     520.0,
-                    &format!("Edit {id}"),
+                    &format!("Edit {name}"),
                     |ui, part| {
                         if part == Part::Body {
                             help(
@@ -1070,12 +1068,16 @@ impl App {
                 )
             }
             Dlg::Reopen { id, text } => {
-                let id = id.clone();
+                let name = self
+                    .plan
+                    .plan
+                    .as_ref()
+                    .map_or("card", |p| card_title(p, id));
                 dialog_with(
                     ctx,
                     "card_reopen",
                     480.0,
-                    &format!("Reopen {id}"),
+                    &format!("Reopen {name}"),
                     |ui, part| {
                         if part == Part::Body {
                             help(ui, "Say what is wrong. The card goes back to not started as a fix, and the fix gets its own check when it is built.");
@@ -1217,14 +1219,18 @@ impl App {
                 )
             }
             Dlg::Split { id, proposal, busy } => {
-                let id = id.clone();
+                let name = self
+                    .plan
+                    .plan
+                    .as_ref()
+                    .map_or("card", |p| card_title(p, id));
                 let b = *busy;
                 let can = matches!(proposal, Some(Ok(p)) if p.cards.len() >= 2);
                 dialog_with(
                     ctx,
                     "card_split",
                     560.0,
-                    &format!("Split {id}"),
+                    &format!("Split {name}"),
                     |ui, part| {
                         if part == Part::Body {
                             help(ui, "The card is too big to review in one go. Prism asks for smaller pieces and splits it only when you agree.");
@@ -1292,7 +1298,7 @@ impl App {
                 acceptance,
                 spec,
             } => match p.edit_card(&id, &title, &acceptance, &spec) {
-                Ok(()) => say = Some(format!("{id} changed.")),
+                Ok(()) => say = Some(format!("{title} changed.")),
                 Err(e) => say = Some(e.to_string()),
             },
             Dlg::Comment {
@@ -1308,12 +1314,13 @@ impl App {
             Dlg::Reopen { id, text } => {
                 // A red card carries on like Retry; a done one waits for the next build.
                 let was_red = p.card(&id).status == Status::NeedsAttention;
+                let name = card_title(p, &id).to_owned();
                 if p.reopen(&id, &text) {
                     start = was_red;
                     say = Some(if was_red {
-                        format!("{id} is reopened as a fix and will be tried again.")
+                        format!("{name} is reopened as a fix and will be tried again.")
                     } else {
-                        format!("{id} is reopened as a fix.")
+                        format!("{name} is reopened as a fix.")
                     });
                 }
             }
@@ -1323,15 +1330,28 @@ impl App {
                 ..
             } => {
                 let ids = p.add_cards(area, pr.cards);
-                say = Some(format!("Added {}.", ids.join(", ")));
+                say = Some(format!(
+                    "Added {}.",
+                    ids.iter()
+                        .map(|id| card_title(p, id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             Dlg::Split {
                 id,
                 proposal: Some(Ok(pr)),
                 ..
             } => {
+                let name = card_title(p, &id).to_owned();
                 let ids = p.split(&id, pr.cards);
-                say = Some(format!("{id} is now {}.", ids.join(", ")));
+                say = Some(format!(
+                    "{name} is now {}.",
+                    ids.iter()
+                        .map(|id| card_title(p, id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             _ => {}
         }
@@ -1433,6 +1453,10 @@ fn paint_grip(ui: &Ui, rect: Rect, colour: egui::Color32) {
                 .circle_filled(c + Vec2::new(dx, dy), 1.5, colour);
         }
     }
+}
+
+fn card_title<'a>(p: &'a prism_core::plan::Plan, id: &str) -> &'a str {
+    p.ticket(id).map_or("This card", |ticket| &ticket.title)
 }
 
 /// What a card holds, under its row.
@@ -1541,7 +1565,7 @@ fn card_menu(
     let c = p.card(id);
     let s = c.status;
     let not_started = s == Status::NotStarted;
-    let title = format!("{id} {}", tk.title);
+    let title = tk.title.clone();
     if item(ui, Icon::NoteAdd, "Comment", true, "") {
         acts.push(Act::Dialog(Dlg::Comment {
             target: id.to_string(),

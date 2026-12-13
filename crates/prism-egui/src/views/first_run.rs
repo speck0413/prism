@@ -16,6 +16,14 @@ pub(crate) struct FallbackStep {
     pub error: Option<String>,
 }
 
+fn fallback_name(h: &prism_core::fallback::Harness) -> &str {
+    if matches!(h.key.as_str(), "claude" | "agy") {
+        &h.harness
+    } else {
+        &h.key
+    }
+}
+
 impl App {
     /// After a folder is set up: offer the fallback step, unless the person already has a list.
     pub(crate) fn offer_fallback_step(&mut self, root: &std::path::Path) {
@@ -64,14 +72,13 @@ impl App {
                         .harnesses
                         .iter()
                         .find(|h| &h.key == key)
-                        .map(|h| format!("{} via {}", h.model, h.harness))
+                        .map(fallback_name)
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{}. {key}  {words}", i + 1))
-                                .text_style(theme::dense()),
+                            RichText::new(format!("{}. {words}", i + 1)).text_style(theme::dense()),
                         );
-                        if button_compact(ui, &format!("Remove {key}"), true).clicked() {
+                        if button_compact(ui, &format!("Remove {words}"), true).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -87,14 +94,18 @@ impl App {
                     .filter(|h| !step.order.contains(&h.key))
                 {
                     ui.horizontal(|ui| {
-                        if button_compact(ui, &format!("Add {}", h.key), true).clicked() {
+                        if button_compact(ui, &format!("Add {}", fallback_name(h)), true).clicked()
+                        {
                             add = Some(h.key.clone());
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{} via {}{}",
-                                h.model,
-                                h.harness,
+                                "{}{}",
+                                if fallback_name(h) == h.harness {
+                                    ""
+                                } else {
+                                    &h.harness
+                                },
                                 if h.installed { "" } else { " (not installed)" }
                             ))
                             .text_style(theme::dense()),
