@@ -42,7 +42,42 @@ pub(super) fn controls(
     egui::Popup::menu(&more).show(&mut menu);
 }
 
-pub(crate) struct Review(Arc<OnceLock<Option<prism_core::checkpoint::TurnDiff>>>);
+pub(crate) struct Review(Arc<OnceLock<Option<Patch>>>);
+
+struct Patch {
+    files: Vec<FilePatch>,
+    cut: bool,
+}
+
+struct FilePatch {
+    path: String,
+    title: String,
+    lines: Vec<String>,
+}
+
+impl From<prism_core::checkpoint::TurnDiff> for Patch {
+    fn from(view: prism_core::checkpoint::TurnDiff) -> Self {
+        let files = view
+            .files
+            .into_iter()
+            .zip(view.diff.split("\ndiff --git "))
+            .map(|(path, patch)| {
+                let lines = patch.lines().skip_while(|line| !line.starts_with("@@ "));
+                let count = |sign| lines.clone().filter(|l| l.starts_with(sign)).count();
+                let title = format!("{path}  +{}  −{}", count('+'), count('-'));
+                FilePatch {
+                    path,
+                    title,
+                    lines: lines.skip(1).map(str::to_owned).collect(),
+                }
+            })
+            .collect();
+        Self {
+            files,
+            cut: view.cut,
+        }
+    }
+}
 
 impl App {
     pub(super) fn toggle_review(&mut self, ctx: &egui::Context, cp: &str) {
@@ -74,7 +109,7 @@ impl App {
             let ctx = ctx.clone();
             let id = id.clone();
             std::thread::spawn(move || {
-                let _ = result.set(api.turn_diff(&key, &id).ok());
+                let _ = result.set(api.turn_diff(&key, &id).ok().map(Patch::from));
                 ctx.request_repaint();
             });
             return;
@@ -98,18 +133,17 @@ impl Review {
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
-                for (path, patch) in view.files.iter().zip(view.diff.split("\ndiff --git ")) {
-                    let lines = patch.lines().skip_while(|line| !line.starts_with("@@ "));
-                    let count = |sign| lines.clone().filter(|l| l.starts_with(sign)).count();
-                    let title = format!("{path}  +{}  −{}", count('+'), count('-'));
+                rows::show(ui, "files", view.files.len(), 48., |ui, n| {
+                    let FilePatch { path, title, lines } = &view.files[n];
                     egui::CollapsingHeader::new(title)
                         .id_salt(path)
                         .default_open(true)
                         .show(ui, |ui| {
-                            for line in lines.skip(1) {
+                            rows::show(ui, path, lines.len(), 16., |ui, n| {
+                                let line = &lines[n];
                                 if line.starts_with("@@ ") {
                                     ui.separator();
-                                    continue;
+                                    return;
                                 }
                                 let color = match line.as_bytes().first() {
                                     Some(b'+') => t.ok.fg,
@@ -122,12 +156,47 @@ impl Review {
                                     )
                                     .wrap(),
                                 );
-                            }
+                            });
                         });
-                }
+                });
                 if view.cut {
                     ui.label(WORDS.setting("review_cut"));
                 }
             });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn long_patch_only_draws_visible_lines() {
+    use egui_kittest::{kittest::Queryable, Harness};
+    let view = prism_core::checkpoint::TurnDiff {
+        files: vec!["example.txt".into()],
+        diff: format!(
+            "@@ changes @@\n{}",
+            (0..500).map(|i| format!("+line {i}\n")).collect::<String>()
+        ),
+        cut: false,
+    };
+    let review = Review(Arc::new(OnceLock::from(Some(view.into()))));
+    let mut h = Harness::new_ui(|ui| review.show(ui, theme::current(ui.ctx())));
+    h.run_ok();
+    assert!(h.query_all_by_label("+line 0").next().is_some());
+    assert!(h.query_all_by_label("+line 499").next().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn long_review_only_builds_visible_files() {
+    use egui_kittest::{kittest::Queryable, Harness};
+    let view = prism_core::checkpoint::TurnDiff {
+        files: (0..100).map(|n| format!("example{n}.txt")).collect(),
+        diff: "@@ changes @@\n+line\ndiff --git ".repeat(100),
+        cut: false,
+    };
+    let review = Review(Arc::new(OnceLock::from(Some(view.into()))));
+    let mut h = Harness::new_ui(|ui| review.show(ui, theme::current(ui.ctx())));
+    h.run_ok();
+    assert!(h.query_by_label_contains("example0.txt").is_some());
+    assert!(h.query_by_label_contains("example99.txt").is_none());
 }

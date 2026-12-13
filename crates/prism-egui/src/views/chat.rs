@@ -20,6 +20,7 @@ mod files;
 pub(crate) mod holder;
 use serde_json::json;
 mod review;
+mod rows;
 
 pub(crate) enum Item {
     User {
@@ -170,10 +171,33 @@ pub struct ChatState {
 #[derive(Default)]
 pub(crate) struct Selection {
     pub(crate) picked: std::collections::BTreeSet<usize>,
+    /// The selection uses the topic file's turn numbers, including turns
+    /// with no question. Keep notes in the list without numbering them.
+    blocks: std::cell::OnceCell<Vec<(usize, prism_core::topic_edit::Block)>>,
     /// Where the last plain click was (Shift+click selects up to here).
     anchor: Option<usize>,
     /// Delete was pressed once: the bar asks before it deletes.
     confirm_delete: bool,
+}
+
+impl Selection {
+    fn blocks(
+        &self,
+        topics: &prism_core::topics::Topics,
+    ) -> &[(usize, prism_core::topic_edit::Block)] {
+        self.blocks.get_or_init(|| {
+            let mut n = 0;
+            topics
+                .blocks()
+                .into_iter()
+                .map(|block| {
+                    let index = n;
+                    n += usize::from(matches!(block, prism_core::topic_edit::Block::Turn { .. }));
+                    (index, block)
+                })
+                .collect()
+        })
+    }
 }
 
 /// A turn with nothing back for this long says so in one plain sentence (B-03: a turn sat in
@@ -1400,9 +1424,20 @@ impl App {
                         let mut link: Option<String> = None;
                         let mut menu: Option<actions::MenuAct> = None;
                         let cx = self.chat.menu_ctx(self.is_remote());
-                        // The message the answers that follow belong to.
-                        let mut cur: Option<(String, usize)> = None;
-                        for (n, item) in self.chat.items.iter().enumerate() {
+                        let items = &self.chat.items;
+                        let count = items.len() + usize::from(!self.chat.partial.is_empty());
+                        rows::show(ui, ("messages", self.chat.gen), count, 56., |ui, n| {
+                            let Some(item) = items.get(n) else {
+                                answer(
+                                    ui,
+                                    self.chat.markdown.streaming(&self.chat.partial),
+                                    &clock(),
+                                    &t,
+                                    &mut link,
+                                    &who,
+                                );
+                                return;
+                            };
                             let top = ui.cursor().min.y;
                             if let Some(id) = chat_item(
                                 &mut self.chat.markdown,
@@ -1420,12 +1455,20 @@ impl App {
                             // answer's header line; a right-click anywhere on an answer opens the
                             // same menu, without taking its links' clicks.
                             let (mine, text, turn) = match item {
-                                Item::User { text, turn, .. } => {
-                                    cur = turn.clone();
-                                    (true, text, turn.clone())
-                                }
-                                Item::Assistant { text, .. } => (false, text, cur.clone()),
-                                _ => continue,
+                                Item::User { text, turn, .. } => (true, text, turn.clone()),
+                                Item::Assistant { text, .. } => (
+                                    false,
+                                    text,
+                                    items[..n]
+                                        .iter()
+                                        .rev()
+                                        .find_map(|row| match row {
+                                            Item::User { turn, .. } => Some(turn.clone()),
+                                            _ => None,
+                                        })
+                                        .flatten(),
+                                ),
+                                _ => return,
                             };
                             let x = ui.min_rect().x_range();
                             let whole = Rect::from_x_y_ranges(x, top..=ui.cursor().min.y);
@@ -1469,17 +1512,7 @@ impl App {
                                         &mut menu,
                                     )
                                 });
-                        }
-                        if !self.chat.partial.is_empty() {
-                            answer(
-                                ui,
-                                self.chat.markdown.streaming(&self.chat.partial),
-                                &clock(),
-                                &t,
-                                &mut link,
-                                &who,
-                            );
-                        }
+                        });
                         if let Some(a) = menu {
                             self.menu_act(a);
                         }
@@ -1534,93 +1567,98 @@ impl App {
     fn select_view(&mut self, ui: &mut Ui, t: &Tokens) {
         let who = self.answering();
         use prism_core::topic_edit::Block;
-        let Some(blocks) = self.chat.topics.as_ref().map(|tp| tp.blocks()) else {
+        let (Some(tp), Some(sel)) = (&self.chat.topics, &self.chat.select) else {
             return;
         };
         let shift = ui.input(|i| i.modifiers.shift);
         let mut clicked: Option<usize> = None;
         let mut link: Option<String> = None;
         let none = HashSet::new();
-        let mut n = 0;
-        for b in blocks {
-            match b {
-                Block::Turn { user, answer, .. } => {
-                    let on = self
-                        .chat
-                        .select
-                        .as_ref()
-                        .is_some_and(|s| s.picked.contains(&n));
-                    let frame = egui::Frame::new()
-                        .fill(if on {
-                            t.action_selected
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(4, 2));
-                    frame.show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_top(|ui| {
-                            let mut v = on;
-                            let r = ui.checkbox(&mut v, "");
-                            accessible_name(ui.ctx(), &r, &format!("Select message {}", n + 1));
-                            if r.clicked() {
-                                clicked = Some(n);
-                            }
-                            ui.vertical(|ui| {
-                                if !user.is_empty() {
-                                    let (files, user) = modes::split_attachments(None, &user);
-                                    let item = Item::User {
-                                        files,
-                                        text: modes::split_device(&user),
-                                        cid: None,
-                                        queued: false,
-                                        when: String::new(),
-                                        turn: None,
-                                    };
-                                    chat_item(
-                                        &mut self.chat.markdown,
-                                        ui,
-                                        &item,
-                                        t,
-                                        &none,
-                                        &mut link,
-                                        &who,
-                                    );
+        let blocks = sel.blocks(tp);
+        rows::show(
+            ui,
+            ("selection", self.chat.gen),
+            blocks.len(),
+            112.,
+            |ui, index| {
+                let (n, ref b) = blocks[index];
+                match b {
+                    Block::Turn { user, answer, .. } => {
+                        let on = sel.picked.contains(&n);
+                        let frame = egui::Frame::new()
+                            .fill(if on {
+                                t.action_selected
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(4, 2));
+                        frame.show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                let mut v = on;
+                                let r = ui.checkbox(&mut v, "");
+                                accessible_name(ui.ctx(), &r, &format!("Select message {}", n + 1));
+                                if r.clicked() {
+                                    clicked = Some(n);
                                 }
-                                if !answer.is_empty() {
-                                    let item = Item::Assistant {
-                                        text: answer,
-                                        when: String::new(),
-                                    };
-                                    chat_item(
-                                        &mut self.chat.markdown,
-                                        ui,
-                                        &item,
-                                        t,
-                                        &none,
-                                        &mut link,
-                                        &who,
-                                    );
-                                }
+                                ui.vertical(|ui| {
+                                    if !user.is_empty() {
+                                        let (files, user) = modes::split_attachments(None, user);
+                                        let item = Item::User {
+                                            files,
+                                            text: modes::split_device(&user),
+                                            cid: None,
+                                            queued: false,
+                                            when: String::new(),
+                                            turn: None,
+                                        };
+                                        chat_item(
+                                            &mut self.chat.markdown,
+                                            ui,
+                                            &item,
+                                            t,
+                                            &none,
+                                            &mut link,
+                                            &who,
+                                        );
+                                    }
+                                    if !answer.is_empty() {
+                                        let item = Item::Assistant {
+                                            text: answer.clone(),
+                                            when: String::new(),
+                                        };
+                                        chat_item(
+                                            &mut self.chat.markdown,
+                                            ui,
+                                            &item,
+                                            t,
+                                            &none,
+                                            &mut link,
+                                            &who,
+                                        );
+                                    }
+                                });
                             });
                         });
-                    });
-                    n += 1;
+                    }
+                    Block::Note(text) => {
+                        chat_item(
+                            &mut self.chat.markdown,
+                            ui,
+                            &Item::Notice {
+                                text: text.clone(),
+                                error: false,
+                            },
+                            t,
+                            &none,
+                            &mut link,
+                            &who,
+                        );
+                    }
                 }
-                Block::Note(text) => {
-                    chat_item(
-                        &mut self.chat.markdown,
-                        ui,
-                        &Item::Notice { text, error: false },
-                        t,
-                        &none,
-                        &mut link,
-                        &who,
-                    );
-                }
-            }
-        }
+            },
+        );
         if let Some(url) = link {
             self.open_target(&url, prism_core::attachments::stored(&url));
         }
@@ -1679,10 +1717,10 @@ impl App {
         // A name for a new topic or chat: the first ticked message's first words, unless a
         // chat or topic has that name already (the demo video showed two chats called "Let us
         // research TVs"); then the next ticked message's, else the name with a number.
-        let users: Vec<String> = tp
-            .blocks()
-            .into_iter()
-            .filter_map(|b| match b {
+        let users: Vec<_> = sel
+            .blocks(tp)
+            .iter()
+            .filter_map(|(_, b)| match b {
                 Block::Turn { user, .. } => Some(user),
                 Block::Note(_) => None,
             })
@@ -2135,10 +2173,7 @@ impl App {
                 line = Some("/topic auto".to_string());
             }
             let selecting = self.chat.select.is_some();
-            let can = !self.chat.busy
-                && t.blocks()
-                    .iter()
-                    .any(|b| matches!(b, prism_core::topic_edit::Block::Turn { .. }));
+            let can = !self.chat.busy && !t.index.current().messages.is_empty();
             let label = if selecting {
                 "Done selecting"
             } else {
@@ -3125,11 +3160,13 @@ fn chat_item(
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
                     ui.vertical(|ui| {
-                        for i in items {
-                            if let Some(t_id) = chat_item(markdown, ui, i, t, open, link, who) {
+                        rows::show(ui, id, items.len(), 24., |ui, n| {
+                            if let Some(t_id) =
+                                chat_item(markdown, ui, &items[n], t, open, link, who)
+                            {
                                 out = Some(t_id);
                             }
-                        }
+                        });
                     });
                 });
             }
