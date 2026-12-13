@@ -3155,7 +3155,10 @@ mod tests {
         app.chat.conn = Conn::Starting;
         app.local_line("first");
         app.local_line("second");
+        app.chat.input = "draft".into();
+        app.on_holder(0, holder::Update::Failure("failed to start".into()));
         app.on_chat_ended(0);
+        assert_eq!(app.chat.input, "first\n\nsecond\n\ndraft");
         app.chat.conn = Conn::Starting;
         app.local_line("first");
         assert_eq!(app.chat.waiting.len(), 1);

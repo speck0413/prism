@@ -79,6 +79,18 @@ impl App {
             }
             Update::Failure(why) => {
                 self.log(why);
+                // These messages never reached the RPC client. Leave them editable,
+                // ahead of anything typed since, without resubmitting on reconnect.
+                for request in std::mem::take(&mut self.chat.waiting).into_iter().rev() {
+                    if request.0 == "session.send" {
+                        if let Some(text) = request.1["text"].as_str() {
+                            if !self.chat.input.is_empty() {
+                                self.chat.input.insert_str(0, "\n\n");
+                            }
+                            self.chat.input.insert_str(0, &visible_prompt(text));
+                        }
+                    }
+                }
                 self.chat.busy = false;
                 let text = prism_core::templates::message(self.ws(), "session_retry", &[]);
                 self.chat.notice(text, true);

@@ -2995,3 +2995,41 @@ fn a_queued_message_and_stop_are_separate_holder_actions() {
     send_msg(&mut h, "again");
     wait_until(&mut h, "next answer", |h| has(h, "echo again"));
 }
+
+#[test]
+fn holder_admits_typing_once_while_a_saved_chat_is_starting() {
+    use prism_core::detached;
+    let env = Env::new();
+    env.init_workspace();
+    env.sign_in();
+    let ws = env.ws();
+    let cfg = prism_core::config::Config::load(&ws).unwrap();
+    let chat = prism_core::topics::Topics::open(&ws, &cfg.topics, &cfg.backend, None)
+        .unwrap()
+        .index
+        .chat;
+    let lock = detached::lock(&detached::chat_lock(&ws, &chat), std::time::Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let settings =
+        serde_json::json!({"reduced_motion":true,"chats":{(ws.root.display().to_string()):chat}});
+    std::fs::write(env.path("config/settings.json"), settings.to_string()).unwrap();
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    send_msg(&mut h, "early");
+    assert!(!h.state().chat_ready());
+    assert!(detached::list(&ws).is_empty());
+    drop(lock);
+    wait_until(&mut h, "early answer", |h| {
+        has(h, "echo early") && !h.state().chat_busy()
+    });
+    let sessions = detached::list(&ws);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].chat, chat);
+    let inbox =
+        std::fs::read_to_string(detached::Paths::new(&ws, &sessions[0].id).unwrap().inbox())
+            .unwrap();
+    assert_eq!(inbox.lines().count(), 1);
+    assert!(detached::inbox_cid(inbox.trim()).is_some());
+    assert_eq!(env.t("order.log"), "recv:early\n");
+}
