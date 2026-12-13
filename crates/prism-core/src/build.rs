@@ -247,6 +247,12 @@ fn plan_lock(ws: &Workspace, id: &str) -> std::path::PathBuf {
     Plan::path(ws, id).with_file_name("build.lock")
 }
 
+fn take_plan_lock(ws: &Workspace, plan_id: &str) -> Result<crate::detached::ScopedLock> {
+    crate::detached::lock(&plan_lock(ws, plan_id), std::time::Duration::ZERO)?
+        .map(crate::detached::ScopedLock)
+        .ok_or_else(|| anyhow!(crate::templates::message(Some(ws), "run_busy", &[])))
+}
+
 pub fn running(ws: &Workspace, id: &str) -> bool {
     std::fs::File::open(plan_lock(ws, id)).is_ok_and(|file| {
         matches!(
@@ -269,8 +275,7 @@ fn build_cards(
 ) -> Result<End> {
     // Checkout, staging and discard all use this worktree, including between cards.
     let run_lock = RunLock::take(ws)?;
-    let _plan_lock = crate::detached::lock(&plan_lock(ws, plan_id), std::time::Duration::ZERO)?
-        .ok_or_else(|| anyhow!(crate::templates::message(Some(ws), "run_busy", &[])))?;
+    let _plan_lock = take_plan_lock(ws, plan_id)?;
     crate::runstate::clear_step(ws);
     let (spec, branch) = {
         let _g = lock();
@@ -1044,6 +1049,17 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(r.join("a.py")).unwrap(), "1");
         assert!(!r.join("new.py").exists());
+    }
+
+    #[test]
+    fn a_fork_cannot_keep_the_board_showing_a_finished_build() {
+        let (_d, ws, id) = setup(vec![tk("T01", &[])]);
+        let guard = take_plan_lock(&ws, &id).unwrap();
+        let _child = guard.0.try_clone().unwrap();
+        assert!(running(&ws, &id));
+        drop(guard);
+        assert!(!running(&ws, &id));
+        take_plan_lock(&ws, &id).unwrap();
     }
 
     #[test]

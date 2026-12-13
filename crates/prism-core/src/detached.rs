@@ -187,13 +187,15 @@ pub struct Paths {
 /// Serializes publication with the final liveness check and inbox append.
 pub struct StateLock<'a> {
     paths: &'a Paths,
-    file: fs::File,
+    _lock: ScopedLock,
 }
 
-impl Drop for StateLock<'_> {
+/// Explicit unlock also releases copies held by children between fork and exec.
+pub(crate) struct ScopedLock(pub fs::File);
+
+impl Drop for ScopedLock {
     fn drop(&mut self) {
-        // Do not wait for concurrent forks to close their inherited copies.
-        let _ = self.file.unlock();
+        let _ = self.0.unlock();
     }
 }
 
@@ -266,7 +268,10 @@ impl Paths {
         let path = self.dir.join("state.lock");
         let file = lock_file(&path).with_context(|| format!("opening {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(StateLock { paths: self, file })),
+            Ok(()) => Ok(Some(StateLock {
+                paths: self,
+                _lock: ScopedLock(file),
+            })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -278,7 +283,10 @@ impl Paths {
             std::time::Duration::from_secs(2),
         )?
         .context("session state is busy")?;
-        Ok(StateLock { paths: self, file })
+        Ok(StateLock {
+            paths: self,
+            _lock: ScopedLock(file),
+        })
     }
 
     /// Write the state atomically (temp file, then rename).
@@ -639,7 +647,7 @@ mod tests {
             dir: d.path().to_owned(),
         };
         let lock = paths.lock_state().unwrap();
-        let _child = lock.file.try_clone().unwrap();
+        let _child = lock._lock.0.try_clone().unwrap();
         assert!(paths.try_state().unwrap().is_none());
         drop(lock);
         assert!(paths.try_state().unwrap().is_some());

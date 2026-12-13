@@ -121,15 +121,8 @@ pub(crate) fn read_user() -> Result<String> {
 
 /// Lock a stable sibling: replacing prism.toml changes the file behind its name.
 pub(crate) struct UserEdit {
-    _lock: std::fs::File,
+    _lock: crate::detached::ScopedLock,
     pub before: String,
-}
-
-impl Drop for UserEdit {
-    fn drop(&mut self) {
-        // A child between fork and exec may still have a copy of the file.
-        let _ = self._lock.unlock();
-    }
 }
 
 impl UserEdit {
@@ -143,10 +136,9 @@ impl UserEdit {
             .write(true)
             .open(dir.join("prism.toml.lock"))?;
         lock.lock()?;
-        let before = read_user()?;
         Ok(Self {
-            _lock: lock,
-            before,
+            _lock: crate::detached::ScopedLock(lock),
+            before: read_user()?,
         })
     }
 
@@ -339,7 +331,7 @@ mod tests {
             other.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
-        let _inherited = edit._lock.try_clone().unwrap();
+        let _inherited = edit._lock.0.try_clone().unwrap();
         drop(edit);
         other.try_lock().unwrap();
     }
