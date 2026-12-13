@@ -104,6 +104,12 @@ impl TurnLimits {
         self.across_calls = true;
     }
 
+    pub(crate) fn finish_turn(&self) {
+        if !self.across_calls {
+            *self.progress.lock().unwrap() = Progress::default();
+        }
+    }
+
     pub fn can_extend(&self, rule: &str) -> bool {
         let p = self.progress.lock().unwrap();
         match rule {
@@ -164,9 +170,7 @@ impl Tracker {
 
     /// Start counting afresh (after a result of a live session).
     pub fn reset(&mut self) {
-        if !self.limits.across_calls {
-            *self.limits.progress.lock().unwrap() = Progress::default();
-        }
+        self.limits.finish_turn();
         *self = Self::new(self.cfg.clone()).with_limits(self.limits.clone());
     }
 

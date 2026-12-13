@@ -287,6 +287,9 @@ impl Session {
 
     fn interrupt(&mut self) {
         self.stop();
+        // No Done on an interrupted turn. Its reader has drained, so it
+        // cannot charge another step against the next message.
+        self.req.spec.meta.limits.finish_turn();
         self.busy.store(false, Ordering::SeqCst);
         let _ = self.events.send(Event::Interrupted {
             text: crate::templates::message(Some(&self.req.spec.ws), "interrupt_done", &[]),

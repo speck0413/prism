@@ -3818,3 +3818,44 @@ echo '{"type":"assistant","message":{"content":[{"type":"text","text":"partial a
     );
     poll("undo", || (!proj.join("added").exists()).then_some(()));
 }
+
+#[test]
+fn interrupting_a_continuation_restores_the_size_limit() {
+    let t = T::new();
+    let large = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":100001}}}
+"#;
+    std::fs::write(t.p("t/tools.large"), large).unwrap();
+    std::fs::write(
+        t.p("t/tools.Continue."),
+        large.replace("partial", "resuming"),
+    )
+    .unwrap();
+    std::fs::write(t.p("t/pause.Continue."), "20").unwrap();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":"sonnet","routed":true}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.call("session.send", json!({"path":p,"id":id,"text":"large"}));
+    let ask = wait_event(&t, &id, "size card", |e| e["type"] == "ask");
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"choose","ask":ask["id"],"key":"continue"}),
+    );
+    t.wait_text(&t.proj(), &id, "resuming");
+    r.call(
+        "session.control",
+        json!({"path":p,"id":id,"cmd":"interrupt","ordered":true}),
+    );
+    wait_event(&t, &id, "confirmed stop", |e| e["type"] == "interrupted");
+    r.call("session.send", json!({"path":p,"id":id,"text":"large"}));
+    let next = wait_event(&t, &id, "next turn", |e| {
+        e["type"] == "done" || (e["type"] == "ask" && e["id"] != ask["id"])
+    });
+    assert_eq!(next["type"], "ask", "{next}");
+    assert_eq!(next["choices"][0]["key"], "continue");
+}
