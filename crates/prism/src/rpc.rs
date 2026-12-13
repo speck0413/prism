@@ -1253,6 +1253,20 @@ fn accepting_input<'a>(
 fn session_control(c: &Call) -> Res {
     let (ws, paths) = c.session()?;
     match c.str("cmd")? {
+        "topic" | "refresh_topics" => {
+            let cmd = c.str("cmd")?;
+            let value = if cmd == "topic" {
+                let choice: prism_core::topics::CardChoice =
+                    serde_json::from_value(c.params["choice"].clone())
+                        .map_err(|e| err(ErrorKind::BadParams, e.to_string()))?;
+                json!({"choice":choice, "message":c.str("message")?})
+            } else {
+                Value::Null
+            };
+            let _holder = accepting_input(&ws, &paths, &c.received, || c.starting())?;
+            paths.ordered_control(cmd, value).map_err(internal)?;
+            Ok(json!({"ok":true}))
+        }
         "interrupt" => {
             let _holder = accepting(&ws, &paths)?;
             if c.flag("ordered", false) {

@@ -842,7 +842,7 @@ pub struct Reply {
 }
 
 /// The offer as a small multiple-choice card: what the windows show while a message waits.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     /// One plain line of why ("This looks like a different subject from ...").
     pub why: String,
@@ -863,7 +863,7 @@ pub struct Card {
     pub default_move: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardTopic {
     pub id: String,
     pub label: String,
@@ -872,7 +872,7 @@ pub struct CardTopic {
 }
 
 /// What the person picked on the card.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CardChoice {
     /// Keep the message in the current topic.
     Keep,

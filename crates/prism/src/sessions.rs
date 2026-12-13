@@ -1032,6 +1032,8 @@ struct Live {
 /// What the holder's worker gets: a line from the inbox, or an event of the live session (a
 /// chat's topics record each finished turn).
 enum Work {
+    RefreshTopics,
+    Topic(prism_core::topics::CardChoice, String),
     Interrupt,
     Stop,
     /// Queued by the pump after the final event of this session generation.
@@ -1167,8 +1169,23 @@ impl Driver for Routed {
             if let Some(cmd) = choice {
                 let _ = self.work.send(Work::Model(cmd));
             } else if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
-                if record["control"] == "interrupt" {
-                    let _ = self.work.send(Work::Interrupt);
+                match record["control"].as_str() {
+                    Some("interrupt") => {
+                        let _ = self.work.send(Work::Interrupt);
+                    }
+                    Some("refresh_topics") => {
+                        let _ = self.work.send(Work::RefreshTopics);
+                    }
+                    Some("topic") => {
+                        let value = &record["value"];
+                        if let (Ok(choice), Some(message)) = (
+                            serde_json::from_value(value["choice"].clone()),
+                            value["message"].as_str(),
+                        ) {
+                            let _ = self.work.send(Work::Topic(choice, message.into()));
+                        }
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -1384,6 +1401,24 @@ impl Worker {
             return;
         }
         match item {
+            Work::RefreshTopics => {
+                self.after_edit();
+                self.topics_event();
+            }
+            Work::Topic(choice, message) => {
+                // A second viewer may already have answered this card.
+                let reply = self
+                    .chat
+                    .as_mut()
+                    .and_then(|c| c.topics.as_mut())
+                    .filter(|t| t.card().is_some_and(|card| card.message == message))
+                    .and_then(|t| t.choose(choice));
+                if let Some(reply) = reply {
+                    self.topics_apply(reply);
+                }
+                self.topics_event();
+                self.idle_if_quiet();
+            }
             Work::Interrupt => {
                 let control = self.live.lock().unwrap().control.clone();
                 if let Some(c) = control.filter(|c| c.is_busy()) {
@@ -1736,6 +1771,8 @@ impl Worker {
                 .into_iter()
                 .map(|(key, label, _, on)| prism_core::stream::TopicChoice { key, label, on })
                 .collect(),
+            card: t.card().map(Box::new),
+            offer: t.offer_choices(),
             count: Some(t.index.current().messages.len()),
         });
     }
@@ -4122,6 +4159,21 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn holder_shares_the_pending_topic_card_with_viewers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (holder, mut worker, _) = paused_chat(dir.path());
+        let t = worker.chat.as_mut().unwrap().topics.as_mut().unwrap();
+        t.message("let us research TVs", 1);
+        t.turn_done("one", 50000, &[], "answer", 2);
+        t.message("which audio mixer works with surround sound", 3);
+        assert!(t.card().is_some());
+        worker.topics_event();
+        let events = std::fs::read_to_string(holder.cx.paths.events()).unwrap();
+        let last: serde_json::Value = serde_json::from_str(events.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"]["card"]["current"], "let us research TVs");
     }
 
     #[test]
