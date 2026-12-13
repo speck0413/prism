@@ -5347,7 +5347,9 @@ fn size_limit_in_line_chat_waits_for_a_choice() {
     for text in ["big", "Continue."] {
         std::fs::write(env.path(&format!("t/run.{text}")),r#"echo '{"type":"assistant","message":{"content":[],"usage":{"input_tokens":100001}}}'"#).unwrap();
     }
-    let mut chat = env.chat(&[]);
+    // The shell may still be waiting for the helper when interrupted.
+    // Keep its cleanup grace below the ten-second wait for the question.
+    let mut chat = env.chat_with(&[], &[("PRISM_KILL_GRACE_MS", "1000")]);
     chat.send("big");
     chat.wait_for("Needs you");
     chat.send("continue");
