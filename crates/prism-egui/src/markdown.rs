@@ -57,8 +57,13 @@ pub(crate) fn safe_link(url: &str) -> bool {
     u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Markdown text to blocks.
 pub(crate) fn parse(text: &str) -> Vec<Block> {
+    #[cfg(test)]
+    PARSES.set(PARSES.get() + 1);
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let events: Vec<Event> = Parser::new_ext(text, opts).collect();
     let mut p = events.into_iter().peekable();
@@ -312,9 +317,37 @@ fn spans_until(p: &mut Parse, end: TagEnd) -> Vec<Span> {
 
 // ---- drawing ----
 
+/// Shared by the conversation and the message picker. Keep only the latest
+/// revision of a streaming answer. Finished answers survive folding and resize.
+#[derive(Default)]
+pub(crate) struct Cache {
+    answers: std::collections::HashMap<String, Vec<Block>>,
+    partial: (String, Vec<Block>),
+}
+
+impl Cache {
+    pub fn answer(&mut self, text: &str) -> &[Block] {
+        if !self.answers.contains_key(text) {
+            let blocks = if self.partial.0 == text {
+                std::mem::take(&mut self.partial).1
+            } else {
+                parse(text)
+            };
+            self.answers.insert(text.to_owned(), blocks);
+        }
+        &self.answers[text]
+    }
+
+    pub fn streaming(&mut self, text: &str) -> &[Block] {
+        if self.partial.0 != text {
+            self.partial = (text.to_owned(), parse(text));
+        }
+        &self.partial.1
+    }
+}
+
 /// Draw markdown. Returns the address of a link clicked this frame, when it is a safe one.
-pub(crate) fn show(ui: &mut Ui, text: &str, t: &Tokens) -> Option<String> {
-    let blocks = parse(text);
+pub(crate) fn show(ui: &mut Ui, blocks: &[Block], t: &Tokens) -> Option<String> {
     let mut clicked = None;
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {

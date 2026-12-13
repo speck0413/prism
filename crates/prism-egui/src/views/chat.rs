@@ -101,6 +101,7 @@ pub(crate) enum ChatDialog {
 #[derive(Default)]
 pub struct ChatState {
     items: Vec<Item>,
+    markdown: crate::markdown::Cache,
     files: Vec<files::Draft>,
     pasted: bool,
     input: String,
@@ -1403,9 +1404,15 @@ impl App {
                         let mut cur: Option<(String, usize)> = None;
                         for (n, item) in self.chat.items.iter().enumerate() {
                             let top = ui.cursor().min.y;
-                            if let Some(id) =
-                                chat_item(ui, item, &t, &self.chat.open_tools, &mut link, &who)
-                            {
+                            if let Some(id) = chat_item(
+                                &mut self.chat.markdown,
+                                ui,
+                                item,
+                                &t,
+                                &self.chat.open_tools,
+                                &mut link,
+                                &who,
+                            ) {
                                 toggle = Some(id);
                             }
                             // Right-click (a long press on touch) on a message: its actions. The
@@ -1464,11 +1471,14 @@ impl App {
                                 });
                         }
                         if !self.chat.partial.is_empty() {
-                            let item = Item::Assistant {
-                                text: self.chat.partial.clone(),
-                                when: clock(),
-                            };
-                            chat_item(ui, &item, &t, &self.chat.open_tools, &mut link, &who);
+                            answer(
+                                ui,
+                                self.chat.markdown.streaming(&self.chat.partial),
+                                &clock(),
+                                &t,
+                                &mut link,
+                                &who,
+                            );
                         }
                         if let Some(a) = menu {
                             self.menu_act(a);
@@ -1568,14 +1578,30 @@ impl App {
                                         when: String::new(),
                                         turn: None,
                                     };
-                                    chat_item(ui, &item, t, &none, &mut link, &who);
+                                    chat_item(
+                                        &mut self.chat.markdown,
+                                        ui,
+                                        &item,
+                                        t,
+                                        &none,
+                                        &mut link,
+                                        &who,
+                                    );
                                 }
                                 if !answer.is_empty() {
                                     let item = Item::Assistant {
                                         text: answer,
                                         when: String::new(),
                                     };
-                                    chat_item(ui, &item, t, &none, &mut link, &who);
+                                    chat_item(
+                                        &mut self.chat.markdown,
+                                        ui,
+                                        &item,
+                                        t,
+                                        &none,
+                                        &mut link,
+                                        &who,
+                                    );
                                 }
                             });
                         });
@@ -1584,6 +1610,7 @@ impl App {
                 }
                 Block::Note(text) => {
                     chat_item(
+                        &mut self.chat.markdown,
                         ui,
                         &Item::Notice { text, error: false },
                         t,
@@ -2772,7 +2799,40 @@ fn items_from_blocks(
     out
 }
 
+fn answer(
+    ui: &mut Ui,
+    blocks: &[crate::markdown::Block],
+    when: &str,
+    t: &Tokens,
+    link: &mut Option<String>,
+    who: &str,
+) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_space(8.0);
+        icons::icon_colored(ui, Icon::Robot, 14.0, t.text_secondary);
+        ui.label(
+            RichText::new(who)
+                .size(12.0)
+                .family(crate::fonts::semibold())
+                .color(t.text_secondary),
+        );
+        ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
+    });
+    ui.horizontal_top(|ui| {
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            if let Some(url) = crate::markdown::show(ui, blocks, t) {
+                *link = Some(url);
+            }
+        });
+    });
+    ui.add_space(6.0);
+}
+
 fn chat_item(
+    markdown: &mut crate::markdown::Cache,
     ui: &mut Ui,
     item: &Item,
     t: &Tokens,
@@ -2848,28 +2908,7 @@ fn chat_item(
             None
         }
         Item::Assistant { text, when } => {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_space(8.0);
-                icons::icon_colored(ui, Icon::Robot, 14.0, t.text_secondary);
-                ui.label(
-                    RichText::new(who)
-                        .size(12.0)
-                        .family(crate::fonts::semibold())
-                        .color(t.text_secondary),
-                );
-                ui.label(RichText::new(when).size(12.0).color(t.text_secondary));
-            });
-            ui.horizontal_top(|ui| {
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    if let Some(url) = crate::markdown::show(ui, text, t) {
-                        *link = Some(url);
-                    }
-                });
-            });
-            ui.add_space(6.0);
+            answer(ui, markdown.answer(text), when, t, link, who);
             None
         }
         Item::Cost {
@@ -3087,7 +3126,7 @@ fn chat_item(
                     ui.add_space(16.0);
                     ui.vertical(|ui| {
                         for i in items {
-                            if let Some(t_id) = chat_item(ui, i, t, open, link, who) {
+                            if let Some(t_id) = chat_item(markdown, ui, i, t, open, link, who) {
                                 out = Some(t_id);
                             }
                         }
@@ -3276,3 +3315,7 @@ mod tests {
         assert!(app.chat.waiting.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/chat/long.rs"]
+mod long_chat;
