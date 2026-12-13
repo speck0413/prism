@@ -1089,20 +1089,32 @@ fn require_choices(state: &detached::State) -> Result<(), RpcError> {
 }
 
 fn session_send(c: &Call) -> Res {
-    let opts: prism_core::modes::SendOpts =
+    let mut opts: prism_core::modes::SendOpts =
         serde_json::from_value(c.params.clone()).map_err(|e| {
             err(
                 ErrorKind::BadParams,
                 format!("profile, web, mcp, refs or files: {e}"),
             )
         })?;
-    // Attached files must be files of this project.
+    // A staged upload needs the admitted holder's chat id. Keep the ordinary
+    // fast path (including large messages) outside the publication lock.
+    let managed =
+        |f: &str| f.starts_with(".prism/uploads/draft-") || prism_core::attachments::stored(f);
     let root = c.ws()?.root;
-    for f in &opts.files {
-        if !filesrpc::confine(&root, f)?.is_file() {
+    for f in opts.files.iter().filter(|f| !managed(f)) {
+        let path = filesrpc::confine(&root, f)?;
+        let base = root.canonicalize().map_err(retry)?;
+        if !path.is_file()
+            || path.starts_with(base.join(".prism/chats"))
+            || path
+                .strip_prefix(base.join(".prism/uploads"))
+                .ok()
+                .and_then(|p| p.iter().next())
+                .is_some_and(|id| id.to_string_lossy().starts_with("draft-"))
+        {
             return Err(err(
                 ErrorKind::BadPath,
-                format!("{f:?} is not a file in the project"),
+                prism_core::attachments::words("attach_failed"),
             ));
         }
     }
@@ -1114,9 +1126,12 @@ fn session_send(c: &Call) -> Res {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
     let requested = (c.opt_str("model")?, effort_param(c)?);
-    let pending = paths
-        .prepare_send(text, c.opt_str("cid")?, &opts)
-        .map_err(retry)?;
+    let cid = c.opt_str("cid")?;
+    let pending = if opts.files.iter().any(|f| managed(f)) {
+        None
+    } else {
+        Some(paths.prepare_send(text, cid, &opts).map_err(retry)?)
+    };
     let (lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
     let choice = match requested {
         (None, None) => None,
@@ -1131,6 +1146,25 @@ fn session_send(c: &Call) -> Res {
         (model, effort) => {
             require_choices(&state)?;
             Some((model.unwrap_or("auto"), effort))
+        }
+    };
+    let pending = match pending {
+        Some(p) => p,
+        None => {
+            let owner = if state.chat.is_empty() {
+                &state.id
+            } else {
+                &state.chat
+            };
+            for f in opts.files.iter_mut().filter(|f| managed(f)) {
+                *f = prism_core::attachments::claim(&ws, owner, f).map_err(|_| {
+                    err(
+                        ErrorKind::BadPath,
+                        prism_core::attachments::words("attach_failed"),
+                    )
+                })?;
+            }
+            paths.prepare_send(text, cid, &opts).map_err(retry)?
         }
     };
     pending.append(choice).map_err(retry)?;

@@ -200,6 +200,33 @@ function outside() {
     await shot(page, 'viewer-attachment');
     await page.getByRole('button', { name: 'Close' }).click();
 
+    const docs = ['sheet.pdf', 'part.png', 'spec.docx'].map(name => path.resolve(__dirname, '../../../prism-core/tests/fixtures/attachments', name));
+    await page.route('**/api/upload?*', route => route.abort(), { times: 1 });
+    await page.locator('#file-input').setInputFiles(docs);
+    await page.locator('#attached').getByRole('button', { name: 'Retry' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('#attached .app-chip').length === 3 && !document.querySelector('#attached .up, #attached .failed'));
+    check(await page.locator('#attached .app-filesize').count() === 3, 'each attachment has a size');
+    await page.evaluate(() => {
+      const call = rpc.call.bind(rpc);
+      rpc.call = (method, ...args) => {
+        if (method !== 'session.send') return call(method, ...args);
+        rpc.call = call;
+        return Promise.reject(new Error('refused'));
+      };
+    });
+    await msg.fill('compare documents');
+    await msg.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#message').value === 'compare documents' && document.querySelectorAll('#attached .app-chip').length === 3);
+    await msg.press('Enter');
+    await page.locator('.app-msg.assistant').filter({ hasText: 'spec.docx.md' }).last().waitFor({ timeout: 20000 });
+    await page.reload();
+    const docsRow = page.locator('.app-msg.user').filter({ hasText: 'compare documents' }).last();
+    await docsRow.getByRole('button', { name: 'Open sheet.pdf' }).click();
+    await page.getByRole('dialog', { name: 'Viewing sheet.pdf' }).waitFor();
+    check(await docsRow.locator('.app-chip').count() === 3, 'all documents survive retry and reload');
+    await shot(page, 'viewer-pdf');
+    await page.getByRole('button', { name: 'Close' }).click();
+
     // Outside sites: one that refuses framing gets the plain message; one that allows it shows.
     for (const p of ['deny', 'csp']) {
       await msg.fill(`/open http://localhost:${sitePort}/${p}`);

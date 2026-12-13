@@ -837,15 +837,12 @@ const fileIcon = (name) => (PICTURE.test(name) || /\.(svg|bmp|avif|heic)$/i.test
 function sentFile(path) {
   const name = path.split('/').pop();
   const pic = PICTURE.test(path);
-  if (/\.html?$/i.test(name)) {
-    const project = chat.path;
-    return h('button', { class: 'app-chip app-chip-open', type: 'button', title: name, 'aria-label': `Open ${name}`, onclick: () => openViewer({ path: project, file: path }) },
-      h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')), h('span', { class: 'app-chipname' }, name));
-  }
-  return h('span', { class: 'app-chip' + (pic ? ' pic' : ''), title: name },
-    pic ? h('img', { class: 'app-thumb', alt: name, src: `/api/file?path=${encodeURIComponent(chat.path)}&file=${encodeURIComponent(path)}` })
+  const project = chat.path;
+  const file = /\.(docx|xlsx|pptx)$/i.test(name) ? path + '.md' : path;
+  return h('button', { class: 'app-chip app-chip-open', type: 'button', title: name, 'aria-label': `Open ${name}`, onclick: () => openViewer({ path: project, file }) },
+    pic ? h('img', { class: 'app-thumb', alt: '', src: `/api/file?path=${encodeURIComponent(project)}&file=${encodeURIComponent(path)}` })
       : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(name))),
-    pic ? null : h('span', { class: 'app-chipname' }, name));
+    h('span', { class: 'app-chipname' }, name));
 }
 // The person's answer to a question the session asked (Auto wants another model).
 async function choose(ask, key) {
@@ -1437,7 +1434,7 @@ function resetChat(path, want) {
   // Messages of the old chat not delivered yet stay with that chat: they go on to its session
   // (a flush running for them carries on; a dropped link sends them when it is back).
   const input = $('#message');
-  if (chat.restored && input?.value && !chat.editing) chat.drafts.unshift(input.value);
+  if (chat.restored && (input?.value || chat.attach.length) && !chat.editing) chat.drafts.unshift({ text: input?.value || '', sent: chat.attach });
   const left = chat.outbox.length || chat.drafts.length ? chat.outbox : null;
   if (left) {
     away.set(left, {
@@ -1598,6 +1595,7 @@ function submit() {
   const files = chat.attach.filter((a) => a.state === 'done');
   if ((!text && !files.length) || !chat.path) return;
   if (!text.startsWith('/') && chat.attach.some((a) => a.state === 'uploading')) { toast('Wait for the upload to finish.'); return; }
+  if (!text.startsWith('/') && chat.attach.some(a => a.state === 'error')) { toast(attachmentWords.fix); return; }
   chat.restored = false;
   box.value = '';
   box.style.height = 'auto';
@@ -1632,8 +1630,10 @@ function attachChip(a, remove) {
   if (image && !a.url) a.url = URL.createObjectURL(a.file);
   const sent = remove ? null : () => dropPreview(a);
   return h('span', { class: 'app-chip' + (image ? ' pic' : '') + (a.state === 'error' ? ' failed' : '') + (a.state === 'uploading' ? ' up' : ''), title: a.name },
-    image ? h('img', { class: 'app-thumb', src: a.url, alt: '', onload: sent, onerror: sent }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon('file')),
+    image ? h('img', { class: 'app-thumb', src: a.url, alt: '', onload: sent, onerror: sent }) : h('span', { class: 'app-fileicon', 'aria-hidden': 'true' }, icon(fileIcon(a.name))),
     h('span', { class: 'app-chipname' }, a.name),
+    h('span', { class: 'app-filesize' }, a.file.size < 1024 ? `${a.file.size} B` : a.file.size < 1048576 ? `${Math.ceil(a.file.size / 1024)} KB` : `${(a.file.size / 1048576).toFixed(1)} MB`),
+    a.state === 'error' && remove ? h('button', { class: 'ui-btn', type: 'button', onclick: () => uploadOne(a, chat.gen) }, attachmentWords.retry) : null,
     a.state === 'uploading' ? h('span', { class: 'app-chipstate' }, 'Uploading…') : null,
     a.state === 'error' ? h('span', { class: 'app-chipstate' }, a.error || 'Failed') : null,
     remove ? h('button', { class: 'ui-btn ui-btn-quiet app-ref-x', type: 'button', 'aria-label': `Remove ${a.name}`, onclick: remove }, '×') : null);
@@ -1661,7 +1661,7 @@ function attachSheet() {
     onclick: () => { $('#attach-sheet').close(); go(); } },
     h('span', { class: 'app-choice-main' }, h('span', {}, words), h('span', { class: 'app-choice-cap' }, about)));
   sheet('attach-sheet', 'Add to your message', h('div', { class: 'ui-menu', role: 'menu', 'aria-label': 'Add to your message' },
-    row('attach-files', 'Attach photos or files', 'Anything on this device.', () => $('#file-input').click()),
+    row('attach-files', 'Attach photos or files', attachmentWords.limits, () => $('#file-input').click()),
     row('attach-shot', 'Attach a screenshot', 'A picture of what you see.', () => $('#shot-input').click()),
     row('attach-point', 'Point at something', 'Tap the part of the screen you mean.', pickElement)));
 }
@@ -1701,20 +1701,25 @@ async function attachFiles(list) {
     if (!file.size) { toast(`${name} is empty.`); continue; }
     const a = { name, file, state: 'uploading', path: null, error: '' };
     chat.attach.push(a);
-    attachDraw();
-    try {
-      const r = await fetch(`/api/upload?path=${encodeURIComponent(chat.path)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: file });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || "It couldn't be uploaded.");
-      a.path = j.path; a.state = 'done';
-    } catch (e) {
-      if (gen !== chat.gen) return;
-      a.state = 'error'; a.error = "Couldn't upload";
-      toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${name} couldn't be uploaded.`);
-    }
-    // Still in the box (a chip removed meanwhile makes a new list, so look for this one).
-    if (chat.attach.includes(a)) attachDraw();
+    await uploadOne(a, gen);
   }
+}
+async function uploadOne(a, gen) {
+  a.state = 'uploading';
+  attachDraw();
+  try {
+    const r = await fetch(`/api/upload?path=${encodeURIComponent(chat.path)}&name=${encodeURIComponent(a.name)}`, { method: 'POST', body: a.file });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.path) throw new Error(j.error || "It couldn't be uploaded.");
+    a.path = j.path;
+    a.state = 'done';
+  } catch (e) {
+    if (gen !== chat.gen) return;
+    a.state = 'error';
+    a.error = 'Failed';
+    toast(e.message && e.message !== 'Failed to fetch' ? e.message : `${a.name} couldn't be uploaded.`);
+  }
+  if (chat.attach.includes(a)) attachDraw();
 }
 // Queue a line for the session; a `quiet` one (a choice made in a sheet) shows no bubble.
 function send(text, quiet) {
@@ -1732,15 +1737,14 @@ function send(text, quiet) {
     const queued = chat.busy && !command ? h('span', { class: 'app-queued' }, 'Queued – read at the next step') : null;
     add(h('div', { class: 'app-msg user' + (command ? ' command' : ''), 'data-cid': cid, 'data-text': text },
       refs.length ? h('span', { class: 'app-refs' }, refs.map((r) => h('span', { class: 'app-ref' }, `@${r.label}`))) : null,
-      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => (/\.html?$/i.test(a.path) ? sentFile(a.path) : attachChip(a, null)))) : null, text || null, queued));
+      sent.length ? h('span', { class: 'app-sentfiles' }, sent.map((a) => attachChip(a, null))) : null, text || null, queued));
   }
-  for (const a of sent) { const r = relPath(a.path); if (r) chat.shared.add(r); }
   const device = command || quiet ? null : deviceNow();
   if (device) { pickedEl = ''; attachDraw(); }
   // Typed in a chat with no session yet: it belongs to this (new) chat, never to a session
   // that is found running later (on a reconnect).
   if (!chat.id && chat.want === 'auto') chat.want = 'new';
-  chat.outbox.push({ cid, text, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device, pick: pick() });
+  chat.outbox.push({ cid, text, sent, refs: refs.map((r) => r.ref), files: sent.map((a) => a.path), device, pick: pick() });
   watchSend(chat.outbox, cid, quiet);
   flush();
 }
@@ -1839,7 +1843,11 @@ function reclaimQueue() {
 function showDraft() {
   const input = $('#message');
   if (!chat.drafts.length || !input || input.value || chat.editing) return;
-  input.value = chat.drafts.shift();
+  if (chat.attach.length) return;
+  const draft = chat.drafts.shift();
+  input.value = draft.text;
+  chat.attach = draft.sent || [];
+  attachDraw();
   chat.restored = true;
   note('Not sent: ' + input.value, true);
   input.dispatchEvent(new Event('input'));
@@ -1926,7 +1934,13 @@ async function deliver(box, open) {
       // A refusal belongs only to the head, even after a chat switch.
       const refused = box.shift();
       const owner = target(box);
-      if (owner && refused?.text) owner.drafts.push(refused.text);
+      if (owner && (refused?.text || refused?.sent?.length)) {
+        owner.drafts.push(refused);
+        if (here()) {
+          chat.own.delete(refused.cid);
+          $(`.app-msg.user[data-cid="${CSS.escape(refused.cid)}"]`)?.remove();
+        }
+      }
       if (here()) {
         failed(e);
         showDraft();
@@ -2377,6 +2391,10 @@ function onEvent(e) {
       const mine = e.cid && chat.own.has(e.cid);
       const files = e.files || [];
       for (const f of files) { const r = relPath(f); if (r) chat.shared.add(r); }
+      if (mine && files.length) {
+        const chips = $(`.app-msg.user[data-cid="${CSS.escape(e.cid)}"] .app-sentfiles`);
+        if (chips) chips.replaceChildren(...files.map(sentFile));
+      }
       if (!mine) {
         add(h('div', { class: 'app-msg user' + (e.text.startsWith('/') ? ' command' : '') + (e.text ? '' : ' files-only'), 'data-text': e.text, 'data-cid': e.cid || null },
           files.length ? h('span', { class: 'app-sentfiles' }, files.map(sentFile)) : null, e.text));

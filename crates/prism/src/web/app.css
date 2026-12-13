@@ -396,12 +396,12 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 /* Attachments sit inside the box above the text: rounded thumbnails with a round x. */
 .app-attrow { padding: var(--ui-space-1) var(--ui-space-1) 0; gap: var(--ui-space-2); }
 .app-chip { position: relative; border-radius: 14px; }
-.app-chip.pic { padding: 0; width: 64px; height: 64px; min-height: 64px; max-width: none; border: 0; overflow: visible; }
-.app-chip.pic .app-thumb { width: 64px; height: 64px; border-radius: 14px; }
-.app-chip.pic .app-chipname, .app-chip.pic .app-chipstate { display: none; }
-.app-chip.pic.failed .app-thumb { opacity: 0.4; }
-.app-chip.pic .app-ref-x { position: absolute; top: -6px; right: -6px; margin: 0; width: 24px; min-width: 24px; min-height: 24px !important; height: 24px; border-radius: 50%; background: var(--ui-text-primary); color: var(--ui-surface-paper); font-size: 14px; line-height: 1; }
-.app-chip.pic.up::after { content: ''; position: absolute; inset: 0; border-radius: 14px; background: rgba(0, 0, 0, 0.35); }
+.app-filesize { white-space: nowrap; color: var(--ui-text-secondary); }
+.app-chip.up { border-left: 3px solid var(--ui-status-running-fg); }
+.app-chip.failed { border-left-width: 3px; max-width: 100%; }
+@media (pointer: coarse) {
+  .app-chip .app-ref-x, .app-chip-open, .app-chip .ui-btn { min-height: 44px !important; min-width: 44px; }
+}
 /* Transcript: user messages in rounded bubbles on the right, answers full width without one. */
 .app-msg.user { border-radius: 20px; background: var(--app-bubble); padding: var(--ui-space-2) var(--ui-space-4); max-width: 88%; }
 .app-msg.assistant { align-self: stretch; max-width: 100%; }

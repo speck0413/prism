@@ -170,6 +170,9 @@ attach_large: Choose a file up to 20 MB.
 attach_empty: This file is empty.
 attach_type: Choose a PDF, Word document (.docx), spreadsheet (.xlsx or .csv), slide deck (.pptx), PNG, JPEG, GIF, WebP or text file.
 attach_failed: The file could not be saved.
+attach_retry: Retry
+attach_limits: PDF, Office, pictures or text, up to 20 MB each.
+attach_fix: Retry or remove the failed file before sending.
 attach_invalid: This file could not be read. Check that it opens and has no password.
 attached_only: The user sent the attached files without a message. Read them and say briefly what they are; ask what to do with them if it is not clear.
 auto_switch: It appears needs have changed and {{to}} is the ideal model. Loading this conversation costs about ${{extra}} extra now (the cache is warm on {{from}}); later turns about {{ratio}}x.

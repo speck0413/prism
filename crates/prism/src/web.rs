@@ -30,7 +30,7 @@ const POLL: Duration = Duration::from_millis(20);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER: usize = 16 * 1024;
 /// The biggest file one upload takes.
-const MAX_UPLOAD: usize = 20 * 1024 * 1024;
+const MAX_UPLOAD: usize = prism_core::attachments::MAX;
 /// How long an upload may take to arrive in full.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// The biggest pairing request.
@@ -375,6 +375,13 @@ fn handle(mut sock: TcpStream, ctx: &Ctx) -> Result<()> {
         return respond(&mut sock, "200 OK", "application/json", body.as_bytes());
     }
     match FILES.iter().find(|(p, ..)| *p == req.path) {
+        Some(("/app.js", ctype, body)) => {
+            let words = prism_core::attachments::words;
+            let labels = json!({"retry":words("attach_retry"),"limits":words("attach_limits"),"fix":words("attach_fix")});
+            let mut js = format!("'use strict';\nconst attachmentWords = {labels};\n").into_bytes();
+            js.extend_from_slice(body);
+            respond(&mut sock, "200 OK", ctype, &js)
+        }
         Some((_, ctype, body)) => respond(&mut sock, "200 OK", ctype, body),
         None => respond(
             &mut sock,
@@ -547,28 +554,6 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     })
 }
 
-/// A file name that is safe to create: no folders, no odd characters, never hidden, never empty.
-fn safe_name(raw: &str) -> String {
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = leaf
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.');
-    let cleaned: String = cleaned.chars().take(100).collect();
-    if cleaned.trim().is_empty() {
-        "file".to_string()
-    } else {
-        cleaned
-    }
-}
-
 /// The project of a request's `path`, when it is one under `root`.
 fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspace> {
     let project = query_value(&req.query, "path").unwrap_or_default();
@@ -581,7 +566,7 @@ fn project(req: &Request, root: &Path) -> Option<prism_core::workspace::Workspac
 }
 
 /// An uploaded picture, for the thumbnails of a sent message: `file` is its project path, which
-/// must be under `.prism/uploads/` and end in a picture's extension. A request another site
+/// must be a draft or a saved attachment and end in a picture's extension. A request another site
 /// makes (`Sec-Fetch-Site`) is refused.
 fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
     let no = |sock: &mut TcpStream| {
@@ -609,12 +594,11 @@ fn uploaded(sock: &mut TcpStream, req: &Request, root: &Path) -> Result<()> {
         Some("webp") => "image/webp",
         _ => return no(sock),
     };
-    let uploads = ws.dir().join("uploads");
-    let path = file
-        .strip_prefix(".prism/uploads/")
-        .filter(|rest| !rest.split('/').any(|c| c == ".." || c.is_empty()))
-        .and_then(|rest| uploads.join(rest).canonicalize().ok())
-        .filter(|p| uploads.canonicalize().is_ok_and(|u| p.starts_with(u)));
+    if !file.starts_with(".prism/uploads/") && !prism_core::attachments::stored(&file) {
+        return no(sock);
+    }
+    let path = prism_core::viewer::confined(&ws.root, &file)
+        .filter(|p| ws.root.canonicalize().is_ok_and(|r| r.join(&file) == *p));
     match path.and_then(|p| std::fs::read(p).ok()) {
         Some(body) if body.len() <= MAX_UPLOAD => respond(sock, "200 OK", ctype, &body),
         _ => no(sock),
@@ -741,7 +725,7 @@ fn view_file(sock: &mut TcpStream, req: &Request, rest: &str) -> Result<()> {
     )
 }
 
-/// Save an upload under the project's `.prism/uploads/<date>/` (git-ignored) and answer with its
+/// Stage an upload for session.send and answer with its
 /// project-relative path. Same origin check as the WebSocket; one file per request.
 fn upload(
     sock: &mut TcpStream,
@@ -788,37 +772,18 @@ fn upload(
     reader
         .read_exact(&mut body)
         .context("the upload broke off")?;
-    let name = safe_name(&query_value(&req.query, "name").unwrap_or_default());
-    let date = prism_core::text::local_iso(prism_core::detached::now());
-    let date = date.get(..10).unwrap_or("today").to_string();
-    prism_core::init::ensure_ignored(&ws, "uploads/")?;
-    let dir = ws.dir().join("uploads").join(&date);
-    std::fs::create_dir_all(&dir)?;
-    // The first free name: `a.png`, then `a-2.png`, `a-3.png`.
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (name.clone(), String::new()),
-    };
-    let mut n = 1;
-    let (file, saved) = loop {
-        let leaf = if n == 1 {
-            name.clone()
-        } else {
-            format!("{stem}-{n}{ext}")
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(&leaf))
-        {
-            Ok(f) => break (f, leaf),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
-            Err(e) => return say(sock, "500 Internal Server Error", &e.to_string()),
+    let name = query_value(&req.query, "name").unwrap_or_default();
+    let rel = match prism_core::attachments::stage(&ws, &name, &body) {
+        Ok(rel) => rel,
+        Err(e) => {
+            return say(
+                sock,
+                "400 Bad Request",
+                &prism_core::attachments::failure(&e),
+            )
         }
     };
-    let mut file = file;
-    file.write_all(&body)?;
-    let rel = format!(".prism/uploads/{date}/{saved}");
+    let saved = rel.rsplit('/').next().unwrap_or_default();
     respond(
         sock,
         "200 OK",

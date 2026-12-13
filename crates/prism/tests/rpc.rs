@@ -2007,6 +2007,45 @@ fn a_model_that_cannot_be_reached_asks_before_anything_is_sent() {
 }
 
 #[test]
+fn a_draft_is_claimed_once_and_only_by_its_chat() {
+    let t = T::new();
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let ws = prism_core::workspace::Workspace::at(t.proj());
+    let file = prism_core::attachments::stage(&ws, "part.png", b"image").unwrap();
+    let mut sent = None;
+    for _ in 0..2 {
+        let id = r.call("session.start", json!({"path":p,"chat":"new"}))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let params = json!({"path":p,"id":id,"files":[file],"cid":"file-test"});
+        if let Some(ref original) = sent {
+            assert_eq!(r.fail("session.send", params).0, "bad_path");
+            assert_eq!(
+                r.fail("session.send", json!({"path":p,"id":id,"files":[original]}))
+                    .0,
+                "bad_path"
+            );
+        } else {
+            r.call("session.send", params.clone());
+            r.call("session.send", params);
+            let user = wait_event(&t, &id, "user", |e| e["type"] == "user");
+            let path = user["files"][0].as_str().unwrap();
+            assert!(path.starts_with(".prism/chats/") && t.proj().join(path).is_file());
+            poll("attachment instruction", || {
+                t.texts(&t.proj(), &id)
+                    .into_iter()
+                    .find(|x| x.contains("see the image") && x.contains(path))
+            });
+            sent = Some(path.to_string());
+        }
+        r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    }
+    r.close();
+}
+
+#[test]
 fn attached_files_reach_the_agent_by_path_and_show_as_files_again() {
     let t = T::new();
     let mut r = Rpc::open(&t);

@@ -35,6 +35,8 @@ function closeViewer() {
   clearTimeout(viewer.timer);
   if (viewer.probe) viewer.probe.remove();
   viewer.probe = null;
+  if (viewer.pdf) URL.revokeObjectURL(viewer.pdf);
+  viewer.pdf = null;
   viewer.el.remove();
   viewer.el = null;
   document.body.classList.remove('app-viewing');
@@ -103,7 +105,20 @@ function openViewer(t, source) {
   viewer.timer = setTimeout(() => {
     if (viewer.el === el && !loaded) viewRefused(body, src, "This page didn't load here. Open it in your browser instead.");
   }, VIEW_WAIT_MS);
-  frame.src = src;
+  // Browser PDF readers cannot run as plug-ins in a sandboxed HTML frame.
+  // Keep HTML confined. Only hand a PDF blob to the browser's own reader.
+  if (!t.url && /\.pdf$/i.test(t.file)) {
+    fetch(src).then(async response => {
+      if (!response.ok || response.headers.get('content-type') !== 'application/pdf') throw new Error();
+      const blob = await response.blob();
+      if (viewer.el !== el) return;
+      viewer.pdf = URL.createObjectURL(blob);
+      frame.removeAttribute('sandbox');
+      frame.src = viewer.pdf;
+    }).catch(() => {
+      if (viewer.el === el) viewRefused(body, src, "This page didn't load here. Open it in your browser instead.");
+    });
+  } else frame.src = src;
   close.focus();
 }
 
