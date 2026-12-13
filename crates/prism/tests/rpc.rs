@@ -3934,3 +3934,87 @@ fn interrupting_a_continuation_restores_the_size_limit() {
     assert_eq!(next["type"], "ask", "{next}");
     assert_eq!(next["choices"][0]["key"], "continue");
 }
+
+#[test]
+fn a_discovered_chat_choice_reaches_the_holder_and_resumes() {
+    let mut t = pi_project(false);
+    let bin = t.p("bin/codex");
+    std::fs::write(
+        &bin,
+        r#"#!/bin/sh
+if [ "$*" = "debug models" ]; then
+  echo '{"models":[{"slug":"swift","display_name":"Swift","supported_reasoning_levels":["ultra"]}]}'
+  exit
+fi
+echo "$*" >> .calls
+cat >/dev/null
+case "$*" in *resume*) reply=second;; *) reply=first;; esac
+echo '{"type":"thread.started","thread_id":"s1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"fake '$reply' reply"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}'
+"#,
+    )
+    .unwrap();
+    make_executable(&bin);
+    t.extra_env
+        .push(("PRISM_CODEX_BIN".into(), bin.display().to_string()));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let c = r.call("chat.choices", json!({"path":p,"harness":"codex"}));
+    let row = c["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["value"] == "codex:swift")
+        .unwrap();
+    assert_eq!(row["efforts"], json!(["ultra"]));
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":row["value"],"effort":"ultra"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for turn in ["first", "second"] {
+        r.call("session.send", json!({"path":p,"id":id,"text":turn}));
+        t.wait_text(&t.proj(), &id, &format!("fake {turn} reply"));
+    }
+    let calls = std::fs::read_to_string(t.proj().join(".calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert!(
+        calls
+            .lines()
+            .all(|s| s.contains("read-only") && s.contains("ultra") && s.contains("-m swift")),
+        "{calls}"
+    );
+    assert!(calls.contains("resume s1"));
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+}
+
+#[test]
+fn saved_discovered_pi_choice_uses_its_saved_effort() {
+    let t = pi_project(false);
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    let model = "pi:openai/swift";
+    for (key, value) in [("model", model), ("chat.effort", "high")] {
+        r.call("settings.set", json!({"path":p,"key":key,"value":value}));
+    }
+    let id = r.call(
+        "session.start",
+        json!({"path":p,"chat":"new","model":model}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    r.call("session.send", json!({"path":p,"id":id,"text":"one"}));
+    t.wait_text(&t.proj(), &id, "pi says hi");
+    r.call("session.control", json!({"path":p,"id":id,"cmd":"stop"}));
+    r.close();
+    let args = pi_argv(&t, 1);
+    assert!(
+        args.windows(2).any(|w| w == ["--thinking", "high"]),
+        "{args:?}"
+    );
+}

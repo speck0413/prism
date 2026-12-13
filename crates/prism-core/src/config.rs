@@ -706,7 +706,7 @@ pub struct ModelsConfig {
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct ModelEntry {
-    /// `claude` (default), `pi` or `agy` (Google Antigravity's CLI).
+    /// `claude` (default), `opencode`, `codex`, `pi` or `agy` (Google Antigravity's CLI).
     pub backend: String,
     /// The model name on the wire; the entry's own name when empty.
     pub model: String,
@@ -766,7 +766,7 @@ impl ModelEntry {
         self.backend == "agy"
     }
 
-    /// Run by a harness other than Claude Code (pi or agy).
+    /// Run by a harness other than Claude Code.
     pub fn is_other_harness(&self) -> bool {
         self.is_pi() || self.is_agy() || matches!(self.backend.as_str(), "codex" | "opencode")
     }

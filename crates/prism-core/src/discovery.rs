@@ -174,6 +174,7 @@ fn codex(text: &str) -> Result<Vec<Model>> {
                 return None;
             }
             let id = r["slug"].as_str()?;
+            check("codex", r["provider"].as_str().unwrap_or_default(), id).ok()?;
             let mut m = model("codex", id);
             m.name = r["display_name"].as_str().unwrap_or(id).into();
             m.efforts = r["supported_reasoning_levels"]
@@ -224,4 +225,19 @@ fn pi(line: &str) -> Option<Model> {
         m.efforts = crate::settings::PI_THINKING.map(String::from).to_vec()
     }
     Some(m)
+}
+
+pub fn installed_names(config: &crate::config::Config) -> Vec<String> {
+    ["claude", "opencode", "codex", "pi", "agy"]
+        .into_iter()
+        .filter(|h| {
+            if *h == "claude" {
+                if let Some(cli) = config.backends.get("claude").and_then(|b| b.cli.as_deref()) {
+                    return crate::claude::cli::resolve(cli).is_ok();
+                }
+            }
+            installed(h)
+        })
+        .map(String::from)
+        .collect()
 }

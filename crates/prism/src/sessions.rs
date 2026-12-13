@@ -3702,12 +3702,18 @@ impl Worker {
             l.model_override.clone().or_else(|| l.auto_model.clone()),
             l.enabled.clone(),
         );
-        // The chat's chosen level; else `[chat] effort`, which is Claude Code's: a model pi runs
-        // starts on its entry's own `thinking`.
-        let pi_model = |m: &str| setup.config.model_entry(m).is_some_and(|e| e.is_pi());
+        // A saved discovered choice has no entry of its own to hold its default.
+        // A different harness must not inherit the previous model's level.
         let chat_model = prism_core::autoroute::chat_setting(&setup.config, override_.as_deref());
         let effort = l.effort_override.clone().unwrap_or_else(|| {
-            if pi_model(&chat_model) {
+            let discovered = prism_core::discovery::entry(&chat_model).is_some();
+            if discovered && chat_model != prism_core::autoroute::chat_setting(&setup.config, None)
+                || !discovered
+                    && setup
+                        .config
+                        .model_entry(&chat_model)
+                        .is_some_and(|e| e.is_other_harness())
+            {
                 String::new()
             } else {
                 setup.config.chat.effort.clone()

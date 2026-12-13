@@ -247,8 +247,7 @@ pub fn resolve(config: &Config, name: &str) -> Result<Arc<dyn Backend>> {
     }
 }
 
-/// The backend of a `[models.<name>]` entry: `pi`, or Claude Code (against its own server when
-/// the entry has a `base_url`).
+/// Resolve a saved or discovered entry on its own harness.
 fn resolve_model(
     config: &Config,
     name: &str,

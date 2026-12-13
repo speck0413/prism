@@ -232,7 +232,7 @@ impl Backend for PiCli {
     }
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
-        crate::discovery::check(&self.entry.backend, &self.entry.provider, &req.spec.model)?;
+        crate::discovery::check("pi", &self.entry.provider, &req.spec.model)?;
         let spec = &req.spec;
         // The deny list of [permissions] reaches pi as commands that refuse (see `shim`), written
         // before the sandbox is made so that the sandbox keeps them read-only.

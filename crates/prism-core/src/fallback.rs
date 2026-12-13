@@ -101,7 +101,7 @@ pub fn display_name(config: &Config, key: &str) -> String {
 fn harness_label(config: &Config, key: &str) -> String {
     match config.model_entry(key) {
         Some(e) if e.is_agy() => crate::agy::LABEL.into(),
-        Some(e) if e.is_pi() => "pi".into(),
+        Some(e) if e.is_other_harness() => crate::discovery::label(&e.backend).into(),
         _ => "Claude Code".into(),
     }
 }
@@ -292,18 +292,11 @@ pub fn harnesses(setup: &Setup) -> Vec<Harness> {
             keys.push(name.clone());
         }
     }
-    let pi = crate::shell::find_on_path(
-        &crate::pi::binary(),
-        if cfg!(windows) { &["cmd", "exe"] } else { &[] },
-    )
-    .is_some()
-        || std::path::Path::new(&crate::pi::binary()).is_file();
     keys.into_iter()
         .filter_map(|k| {
             let t = target(setup, &k)?;
             let installed = match config.model_entry(&k) {
-                Some(e) if e.is_agy() => crate::agy::installed(),
-                Some(e) if e.is_pi() => pi,
+                Some(e) if e.is_other_harness() => crate::discovery::installed(&e.backend),
                 _ => crate::claude::cli::resolve("latest").is_ok(),
             };
             Some(Harness {

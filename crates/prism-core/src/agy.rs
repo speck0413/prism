@@ -155,7 +155,7 @@ impl Backend for AgyCli {
     }
 
     fn start_turn(&self, req: &TurnRequest) -> Result<TurnHandle> {
-        crate::discovery::check(&self.entry.backend, &self.entry.provider, &req.spec.model)?;
+        crate::discovery::check("agy", &self.entry.provider, &req.spec.model)?;
         let spec = &req.spec;
         let shims = crate::shim::install(&spec.ws, &spec.deny);
         let call_tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));

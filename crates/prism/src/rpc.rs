@@ -932,7 +932,9 @@ fn chat_info(c: &Call) -> Res {
 /// What a chat's Model and effort picker offers.
 fn chat_choices(c: &Call) -> Res {
     let ws = c.ws()?;
-    let choices = prism_core::settings::chat_choices(&ws).map_err(internal)?;
+    let choices =
+        prism_core::settings::choices_for(&ws, c.opt_str("harness")?, c.flag("refresh", false))
+            .map_err(internal)?;
     serde_json::to_value(choices).map_err(internal)
 }
 

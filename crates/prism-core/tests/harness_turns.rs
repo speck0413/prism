@@ -39,6 +39,17 @@ fn chat_and_run_through_discovered_routes() {
         ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("HOME", tmp.path());
+        for key in [
+            "CODEX_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "PI_CODING_AGENT_DIR",
+        ] {
+            std::env::remove_var(key)
+        }
         let ws = Workspace::at(tmp.path());
         prism_core::init::init(tmp.path()).unwrap();
         let bin = tmp.path().join(h);

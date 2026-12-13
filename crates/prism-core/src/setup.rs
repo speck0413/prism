@@ -118,6 +118,12 @@ impl Setup {
     pub fn model_words(&self, setting: &str) -> String {
         let choice = crate::autoroute::chat_setting(&self.config, Some(setting));
         let setting = choice.as_str();
+        if let Some(entry) = crate::discovery::entry(setting) {
+            let name = crate::discovery::cached(setting)
+                .map(|m| m.name)
+                .unwrap_or(entry.model);
+            return format!("{name} · {}", crate::discovery::label(&entry.backend));
+        }
         if self.config.model_entry(setting).is_some() {
             return setting.to_string();
         }

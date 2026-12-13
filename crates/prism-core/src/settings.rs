@@ -63,6 +63,8 @@ pub struct ModelRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     /// `prism.toml` as it is, as structured data.
     pub config: Value,
     pub show_models: bool,
@@ -136,6 +138,7 @@ pub fn read(ws: &Workspace) -> Result<Settings> {
         .unwrap_or(Value::Null);
     let answering = crate::words::answering(&config);
     let mut s = Settings {
+        harnesses: crate::discovery::installed_names(&config),
         config: structured,
         show_models: config.show_models(),
         model: config.model.clone(),
@@ -337,7 +340,7 @@ pub fn set_route(key: &str, value: &Value) -> Result<String> {
             let mut names: Vec<toml::Value> = Vec::new();
             for n in list {
                 let n = n.as_str().unwrap_or("").trim();
-                if !name_ok(n) {
+                if !name_ok(n) && crate::discovery::entry(n).is_none() {
                     bail!("{n:?} is not a model name");
                 }
                 if !names.iter().any(|x| x.as_str() == Some(n)) {
@@ -368,7 +371,9 @@ pub const ON_OFF_THINKING: [&str; 2] = ["off", "high"];
 
 /// An effort or thinking level some model takes.
 pub fn is_level(level: &str) -> bool {
-    EFFORTS.contains(&level) || PI_THINKING.contains(&level)
+    EFFORTS.contains(&level)
+        || PI_THINKING.contains(&level)
+        || matches!(level, "ultra" | "persistent" | "none")
 }
 
 /// Whether a model entry of your own (`[models.<name>]`) only turns thinking on or off.
@@ -407,38 +412,47 @@ pub fn auto_setting(config: &Value) -> String {
 /// pi runs (only off and on when its server takes no level); none for a Claude Code entry on
 /// another server (it fixes its own `effort`) and for a backend that is not Claude Code. `auto`
 /// and an empty setting use the first visible Auto entry.
-pub fn effort_levels(config: &Value, model: &str) -> &'static [&'static str] {
+pub fn effort_levels(config: &Value, model: &str) -> Vec<String> {
     let auto;
     let model = if matches!(model, "" | "auto") {
         auto = auto_setting(config);
         if auto.is_empty() {
-            return &[];
+            return vec![];
         }
         &auto
     } else {
         model
     };
+    if crate::discovery::entry(model).is_some() {
+        return crate::discovery::cached(model)
+            .map(|m| m.efforts)
+            .unwrap_or_default();
+    }
     let entry = &config["models"][model];
     if entry.is_object() {
         if thinking_on_off(entry) {
-            return &ON_OFF_THINKING;
+            return ON_OFF_THINKING.map(String::from).to_vec();
         }
         if entry["backend"].as_str() == Some("pi") {
-            return &PI_THINKING;
+            return PI_THINKING.map(String::from).to_vec();
         }
-        return &[];
+        return vec![];
     }
     let backend = config["backend"].as_str().unwrap_or("claude");
     let kind = config["backends"][backend]["kind"].as_str().unwrap_or("");
     if backend != "claude" && !kind.is_empty() && kind != "claude-cli" {
-        return &[];
+        return vec![];
     }
-    &EFFORTS
+    EFFORTS.map(String::from).to_vec()
 }
 
 /// One row of a chat's model picker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelChoice {
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub images: Option<bool>,
     /// What the chat is set to: `auto`, a family, or a model of your own.
     pub value: String,
     /// Its words: "Auto", "Sonnet", or the name of a model of your own.
@@ -488,12 +502,15 @@ pub fn model_window(config: &Config, setting: &str) -> u64 {
     } else {
         setting
     };
+    if let Some(m) = crate::discovery::cached(setting).filter(|m| m.context > 0) {
+        return m.context;
+    }
     let mut id = setting.to_string();
     if let Some(e) = config.model_entry(setting) {
         if e.context_window > 0 {
             return e.context_window;
         }
-        if e.is_pi() || !e.base_url.is_empty() {
+        if e.is_other_harness() || !e.base_url.is_empty() {
             return crate::compaction::DEFAULT_WINDOW;
         }
         if !e.model.is_empty() {
@@ -509,9 +526,19 @@ pub fn model_window(config: &Config, setting: &str) -> u64 {
         .unwrap_or(crate::compaction::DEFAULT_WINDOW)
 }
 
+fn route(config: &Config, key: &str) -> String {
+    config
+        .model_entry(key)
+        .map(|e| e.backend)
+        .filter(|x| !x.is_empty())
+        .unwrap_or_else(|| "claude".into())
+}
+
 /// What a chat's Model and effort picker offers, and the defaults a chat starts on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatChoices {
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     /// `[ui] show_models`: whether the picker shows.
     pub show: bool,
     /// The chat's model setting (`model` at the top of prism.toml).
@@ -538,13 +565,52 @@ pub struct ChatChoices {
 /// The picker of a chat: Auto (named by its initial model), the families of the catalogue, and the models
 /// of your own from the effective settings, each with the effort levels it takes.
 pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
+    choices_for(ws, None, false)
+}
+
+/// Only query a list after a harness is selected or saved.
+pub fn choices_for(ws: &Workspace, harness: Option<&str>, refresh: bool) -> Result<ChatChoices> {
     let config = Config::load(ws)?;
     let toml_text = crate::userprefs::layered(ws)?.0;
     let structured = toml::from_str::<toml::Value>(&toml_text)
         .ok()
         .and_then(|v| serde_json::to_value(v).ok())
         .unwrap_or(Value::Null);
-    let rows = model_rows(ws, &config).unwrap_or_default();
+    let harnesses = crate::discovery::installed_names(&config);
+    let mut extra = Vec::new();
+    if let Some(h) = harness {
+        if !harnesses.iter().any(|x| x == h) {
+            bail!("unknown harness {h}")
+        }
+        if h != "claude" {
+            extra = crate::discovery::list(h, refresh)?
+        } else if refresh {
+            models::Models::refreshed(&config);
+        }
+    } else {
+        for setting in [
+            &config.model,
+            &config.route.small,
+            &config.route.medium,
+            &config.route.large,
+            &config.plan.model,
+        ] {
+            if let Some(e) = crate::discovery::entry(setting) {
+                if !extra
+                    .iter()
+                    .any(|m| m.value.starts_with(&format!("{}:", e.backend)))
+                {
+                    extra.extend(crate::discovery::list(&e.backend, false).unwrap_or_default());
+                }
+            }
+        }
+    }
+    let catalogue = harness.is_none_or(|h| h == "claude");
+    let rows = if catalogue {
+        model_rows(ws, &config).unwrap_or_default()
+    } else {
+        vec![]
+    };
     let named = |family: &str| {
         rows.iter()
             .find(|r| r.family == family)
@@ -557,12 +623,7 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             .map(|x| x.to_uppercase().collect::<String>() + c.as_str())
             .unwrap_or_default()
     };
-    let efforts = |m: &str| -> Vec<String> {
-        effort_levels(&structured, m)
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    };
+    let efforts = |m: &str| effort_levels(&structured, m);
     let initial = crate::autoroute::current(&config, None);
     // A model of your own is named by the model id its entry runs.
     let own_id = |name: &str| -> Option<String> {
@@ -577,6 +638,8 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
     };
     let initial_own = own_id(&initial);
     let mut models = vec![ModelChoice {
+        harness: route(&config, &initial),
+        images: None,
         value: "auto".into(),
         label: "Auto".into(),
         id: initial_own.clone().unwrap_or_else(|| {
@@ -599,12 +662,18 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
         own: false,
         efforts: efforts(&initial),
         on_off: thinking_on_off(&structured["models"][&initial]),
-        window: model_window(&config, &initial),
+        window: if catalogue {
+            model_window(&config, &initial)
+        } else {
+            0
+        },
         pick: true,
         auto: None,
     }];
     for r in &rows {
         models.push(ModelChoice {
+            harness: "claude".into(),
+            images: None,
             value: r.family.clone(),
             label: capital(&r.family),
             id: r.id.clone(),
@@ -619,9 +688,11 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
     }
     if let Some(own) = structured["models"].as_object() {
         for (name, e) in own {
-            if e.is_object() {
+            if e.is_object() && harness.is_none_or(|h| route(&config, name) == h) {
                 let id = own_id(name).unwrap_or_else(|| name.clone());
                 models.push(ModelChoice {
+                    harness: route(&config, name),
+                    images: None,
                     value: name.clone(),
                     label: name.clone(),
                     id: id.clone(),
@@ -640,6 +711,8 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
     // no entry names it.
     if !models.iter().any(|m| m.value == crate::agy::NAME) && crate::agy::installed() {
         models.push(ModelChoice {
+            harness: "agy".into(),
+            images: None,
             value: crate::agy::NAME.into(),
             label: crate::agy::NAME.into(),
             id: crate::agy::DEFAULT_MODEL.into(),
@@ -652,12 +725,50 @@ pub fn chat_choices(ws: &Workspace) -> Result<ChatChoices> {
             auto: None,
         });
     }
+    for m in extra {
+        if config.models.entries.contains_key(&m.value) {
+            continue;
+        }
+        let h = route(&config, &m.value);
+        let label = if h == "pi" {
+            format!(
+                "{} · {}",
+                m.name,
+                m.value[3..].split('/').next().unwrap_or_default()
+            )
+        } else {
+            m.name.clone()
+        };
+        if m.value == initial {
+            models[0].name = m.name.clone();
+            models[0].id = m.id.clone();
+        }
+        models.push(ModelChoice {
+            harness: h,
+            images: m.images,
+            value: m.value,
+            id: m.id,
+            name: m.name,
+            label,
+            own: true,
+            efforts: m.efforts,
+            on_off: false,
+            window: if m.context == 0 {
+                crate::compaction::DEFAULT_WINDOW
+            } else {
+                m.context
+            },
+            pick: true,
+            auto: None,
+        });
+    }
     let auto = crate::autoroute::auto_list(&config);
     for m in models.iter_mut().filter(|m| m.value != "auto") {
         m.pick = !crate::autoroute::above_pick(&config, &m.value);
         m.auto = auto.iter().position(|a| a == &m.value);
     }
     Ok(ChatChoices {
+        harnesses,
         show: config.show_models(),
         model: config.model.clone(),
         effort: config.chat.effort.clone(),

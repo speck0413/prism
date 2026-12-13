@@ -100,6 +100,9 @@ pub fn effort(level: &str) -> String {
         "high" => "High".into(),
         "xhigh" => "Extra high".into(),
         "max" => "Maximum".into(),
+        "ultra" => "Ultra".into(),
+        "persistent" => "Persistent".into(),
+        "none" => "None".into(),
         other => other.to_string(),
     }
 }

@@ -449,6 +449,13 @@ impl api::Workspace for RemoteWorkspace {
         self.shared.rpc_as("sessions", json!({}), "sessions")
     }
 
+    fn choices(&self, harness: &str, refresh: bool) -> Result<crate::settings::ChatChoices> {
+        self.shared.rpc_as(
+            "chat.choices",
+            json!({"harness":harness,"refresh":refresh}),
+            "",
+        )
+    }
     fn settings(&self) -> Result<Settings> {
         self.shared.rpc_as("settings.get", json!({}), "")
     }

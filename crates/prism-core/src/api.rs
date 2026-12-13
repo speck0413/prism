@@ -163,6 +163,7 @@ pub trait Workspace: Send + Sync {
 
     /// The settings views' data and the changes they make; the same on both kinds of workspace.
     fn settings(&self) -> Result<Settings>;
+    fn choices(&self, harness: &str, refresh: bool) -> Result<crate::settings::ChatChoices>;
     fn settings_set(&self, key: &str, value: &Value) -> Result<String>;
     fn settings_add(&self, section: &str, text: &str) -> Result<String>;
     fn settings_remove(&self, section: &str, key: &str) -> Result<String>;
@@ -279,6 +280,9 @@ impl Workspace for LocalWorkspace {
         Ok(session_rows(&self.ws))
     }
 
+    fn choices(&self, harness: &str, refresh: bool) -> Result<crate::settings::ChatChoices> {
+        settings::choices_for(&self.ws, Some(harness), refresh)
+    }
     fn settings(&self) -> Result<Settings> {
         settings::read(&self.ws)
     }
