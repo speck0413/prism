@@ -8,7 +8,9 @@
   !define OUTFILE "prism-all-users-setup.exe"
 !endif
 
-RequestExecutionLevel admin
+; Keep the wizard in the account that started it. Elevate the machine
+; changes only, even when a different account supplies the UAC password.
+RequestExecutionLevel user
 InstallDir "$PROGRAMFILES64\prism"
 
 !include "common.nsh"
@@ -19,6 +21,6 @@ Function .onInit
 FunctionEnd
 
 Function un.onInit
-  SetShellVarContext all
+  SetShellVarContext current
   SetRegView 64
 FunctionEnd

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 require() {
-    grep -Fq "$1" "${2:-common.nsh}" || {
+    grep -Fq -- "$1" "${2:-common.nsh}" || {
         echo "Missing in ${2:-common.nsh}: $1" >&2
         exit 1
     }
@@ -18,6 +18,29 @@ require 'run_prism: Run Prism' messages.md
 require '"run_prism: " MUI_FINISHPAGE_RUN_TEXT'
 require '!define MUI_FINISHPAGE_RUN_FUNCTION RunPrism'
 require 'CreateShortCut "$SMPROGRAMS\prism\prism.lnk" "$INSTDIR\prism-gui.exe" "" "$INSTDIR\prism-gui.exe" 0'
+# Both modes must stop before removing the tool that can restore the labels.
+require 'MB_RETRYCANCEL|MB_ICONEXCLAMATION'
+require '/SD IDCANCEL IDRETRY'
+require 'sandbox --undo --all-workspaces'
+require 'MB_YESNO|MB_DEFBUTTON2'
+require '/SD IDNO IDNO'
+require '-Action data -Local "$LOCALAPPDATA" -Roaming "$APPDATA"'
+require 'SetErrorLevel'
+require 'Abort'
+require 'IfErrors failed'
+require 'IfErrors install_failed'
+require 'StrCmp $0 0 0 install_failed'
+require 'ReadRegStr $0 ${UNINST_ROOT} "${UNINST_KEY}" "InstallLocation"'
+require 'RequestExecutionLevel user' prism-all.nsi
+require 'SetRegView 64' prism-all.nsi
+require '-Verb RunAs' manage.ps1
+require "'prism', 'prism-gui'" manage.ps1
+require 'sandbox-labels.json' manage.ps1
+require 'ReparsePoint' manage.ps1
+if grep -iE 'RMDir[[:space:]]+/r' common.nsh; then
+    echo "Never recursively remove an arbitrary install or project folder." >&2
+    exit 1
+fi
 if ! command -v makensis >/dev/null; then
     echo "NSIS not installed. Skipped compilation." >&2
     exit 0
@@ -27,6 +50,27 @@ trap 'rm -rf "$stage"' EXIT
 cp path.ps1 ../LICENSE "$stage/"
 touch "$stage"/prism{,-gui}.exe
 for mode in user all; do
-    makensis -V2 "-DSTAGE=$stage" "-DOUTFILE=$stage/$mode.exe" "prism-$mode.nsi"
+    log="$stage/$mode.log"
+    makensis -V4 "-DSTAGE=$stage" "-DOUTFILE=$stage/$mode.exe" "prism-$mode.nsi" >"$log" || { cat "$log"; exit 1; }
     test -s "$stage/$mode.exe"
+    # Check what NSIS actually emitted, after expanding macros for this mode.
+    awk -v mode="$mode" '
+        /^Call "un.RequireClosed"/ { check = NR }
+        /ExecToLog .*sandbox --undo --all-workspaces/ { undo = NR }
+        /ExecToLog .* -Action elevate-remove/ { elevate = NR }
+        /ExecToLog .* -Action profiles/ { profiles = NR }
+        /ExecToLog .* -Action remove/ { path = NR }
+        /^Delete: .*prism-gui.exe"/ { gui = NR }
+        /^Delete: .*prism.exe"/ { cli = NR }
+        /^Delete:/ { deletes++ }
+        /^IfErrors \?failed:/ { checked++ }
+        /^DeleteRegKey:/ { reg = NR }
+        /ExecToLog .* -Action data/ { data = NR }
+        END {
+            if (mode == "all" && !(undo < elevate && elevate < profiles && profiles < path)) exit 1
+            if (mode == "user" && (elevate || profiles)) exit 1
+            exit !(check && check < undo && undo < path && path < gui && gui < cli &&
+                   cli < reg && reg < data && deletes >= 7 && checked > deletes)
+        }
+    ' "$log" || { echo "Unsafe uninstall sequence in $mode" >&2; exit 1; }
 done
