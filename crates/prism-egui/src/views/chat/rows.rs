@@ -2,6 +2,12 @@
 //! or a patch, where only part of the enclosing scroll area may be visible.
 use egui::Ui;
 
+// Count work in this frame, including any extra layout passes egui asks for.
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Default)]
 struct Heights {
     // Start of each row, followed by the total height.
@@ -37,6 +43,8 @@ pub(super) fn show(
     let mut end = first;
     let mut delta = 0.;
     while end < count && ui.cursor().top() < clip.bottom() {
+        #[cfg(test)]
+        ROWS_DRAWN.set(ROWS_DRAWN.get() + 1);
         ui.push_id((id, end), |ui| draw(ui, end));
         end += 1;
         let measured = ui.cursor().top() - top;

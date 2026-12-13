@@ -77,7 +77,6 @@ fn only_changed_markdown_is_parsed() {
 }
 
 fn budget(count: usize) {
-    use std::time::{Duration, Instant};
     PARSES.set(0);
     let (_dir, mut h) = chat(count);
     let initial = PARSES.get();
@@ -86,21 +85,23 @@ fn budget(count: usize) {
         h.step();
     }
     PARSES.set(0);
-    let mut frames = Vec::new();
-    // Wall time for a full kittest step, including layout and accessibility.
-    // Allow one scheduling outlier in 30 frames (nearest-rank p95).
+    // A full 800 px window holds at most 34 of these rows at 24 px each.
+    // Allow a partial row at each edge and a second layout pass. The same
+    // budget applies to either history, even on a busy test machine.
+    const MAX_ROWS: usize = (34 + 2) * 2;
+    let mut peak = 0;
     for _ in 0..30 {
         h.state_mut().chat.partial.push_str(" growing");
-        let start = Instant::now();
+        rows::ROWS_DRAWN.set(0);
         h.step();
-        frames.push(start.elapsed());
+        let drawn = rows::ROWS_DRAWN.get();
+        assert!(
+            (1..=MAX_ROWS).contains(&drawn),
+            "{count} messages: drew {drawn} rows"
+        );
+        peak = peak.max(drawn);
     }
-    frames.sort();
-    eprintln!(
-        "{count} messages, initial parses {initial}, median {:?}, p95 {:?}, max {:?}",
-        frames[15], frames[28], frames[29]
-    );
-    assert!(frames[28] < Duration::from_millis(16));
+    eprintln!("{count} messages, initial parses {initial}, up to {peak} rows per frame");
     assert!(initial < 20);
     assert_eq!(PARSES.get(), 30);
     assert!(h
