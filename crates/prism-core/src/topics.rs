@@ -523,11 +523,12 @@ fn kill_pid(pid: u32) {
         .output();
 }
 
-/// One small-model call with the fewest flags that work (measured: about $0.0002 cold, $0.00003
-/// cached, 1-2 s; plain `claude -p` costs 23 times as much): no tools, no settings, no slash
-/// commands, no MCP, nothing saved. `None` when there is no Claude, no login or no network.
-fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<String> {
-    let bin = crate::claude::cli::resolve("latest").ok()?;
+fn helper_command(
+    bin: &str,
+    system: &str,
+    dir: &std::path::Path,
+    format: &str,
+) -> std::process::Command {
     let mut c = std::process::Command::new(bin);
     c.args([
         "-p",
@@ -540,8 +541,17 @@ fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<St
     ])
     .args(["--setting-sources", "", "--disable-slash-commands"])
     .args(["--strict-mcp-config", "--no-session-persistence"])
-    .args(["--output-format", "text"])
-    .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    .args(["--output-format", format])
+    .envs(crate::claude::helper_env(dir));
+    c
+}
+
+/// One small-model call with the fewest flags that work (measured: about $0.0002 cold, $0.00003
+/// cached, 1-2 s; plain `claude -p` costs 23 times as much): no tools, no settings, no slash
+/// commands, no MCP, nothing saved. `None` when there is no Claude, no login or no network.
+fn claude_oneshot(system: &str, input: &str, dir: &std::path::Path) -> Option<String> {
+    let bin = crate::claude::cli::resolve("latest").ok()?;
+    let c = helper_command(&bin, system, dir, "text");
     run_with_input(c, input, dir)
 }
 
@@ -553,20 +563,7 @@ fn claude_oneshot_priced(
     dir: &std::path::Path,
 ) -> Option<(String, f64)> {
     let bin = crate::claude::cli::resolve("latest").ok()?;
-    let mut c = std::process::Command::new(bin);
-    c.args([
-        "-p",
-        "--model",
-        "haiku",
-        "--tools",
-        "",
-        "--system-prompt",
-        system,
-    ])
-    .args(["--setting-sources", "", "--disable-slash-commands"])
-    .args(["--strict-mcp-config", "--no-session-persistence"])
-    .args(["--output-format", "json"])
-    .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    let c = helper_command(&bin, system, dir, "json");
     let out = run_with_input(c, input, dir)?;
     match serde_json::from_str::<serde_json::Value>(&out) {
         Ok(v) if v["result"].is_string() => Some((
@@ -2671,6 +2668,29 @@ fn parse_pick(word: &str, count: usize) -> Option<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_topic_helpers_use_the_workspace_headless_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".prism")).unwrap();
+        std::fs::write(
+            dir.path().join(".prism/prism.toml"),
+            "[claude]\nmax_turns = 345\nbash_max_output_length = 1234",
+        )
+        .unwrap();
+        for format in ["text", "json"] {
+            let cmd = helper_command("fake", "sys", dir.path(), format);
+            assert_eq!(cmd.get_args().last().unwrap(), format);
+            let env: std::collections::HashMap<_, _> = cmd
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap()))
+                .collect();
+            assert_eq!(env["CLAUDE_CODE_MAX_TURNS"], "345");
+            assert_eq!(env["BASH_MAX_OUTPUT_LENGTH"], "1234");
+            assert_eq!(env["DISABLE_AUTO_COMPACT"], "1");
+            assert_eq!(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "5m");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

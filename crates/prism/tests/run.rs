@@ -8,10 +8,6 @@ use std::process::{Command, Output, Stdio};
 const FAKE: &str = r#"#!/bin/sh
 D="$PRISM_TEST_DIR"
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-if [ -n "$PRISM_PROBE" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose","Plan","statusline-setup"],"mcp_servers":[]}'
-  exit 0
-fi
 n=$(( $(cat "$D/n" 2>/dev/null || echo 0) + 1 ))
 echo $n > "$D/n"
 prompt=$(cat); printf '%s' "$prompt" > "$D/stdin.$n"

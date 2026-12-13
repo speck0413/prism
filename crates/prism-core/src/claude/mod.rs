@@ -1,7 +1,6 @@
 //! The Claude Code CLI backend: builds the `claude` command line, parses its stream-json output
 //! and runs live sessions. The only module that knows Claude's flags and wire format.
 
-mod builtin;
 pub mod cli;
 mod live;
 pub mod parse;
@@ -79,10 +78,50 @@ pub fn deny_edit(ws: &crate::workspace::Workspace) -> Vec<String> {
 
 const ELIDED: &str = "<elided>";
 
+fn cli_env(c: &crate::config::ClaudeConfig, steps: u64, live: bool) -> Vec<(String, String)> {
+    let ttl = if live { &c.chat_ttl } else { &c.headless_ttl };
+    let mut env = vec![
+        (NO_AUTO_MEMORY.0.into(), NO_AUTO_MEMORY.1.into()),
+        ("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), ttl.clone()),
+    ];
+    if c.disable_builtin_agents {
+        env.push(("CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS".into(), "1".into()));
+    }
+    if !live {
+        env.extend([
+            (
+                "BASH_MAX_OUTPUT_LENGTH".into(),
+                c.bash_max_output_length.to_string(),
+            ),
+            (
+                "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS".into(),
+                c.file_read_max_output_tokens.to_string(),
+            ),
+            (
+                "CLAUDE_CODE_MAX_TURNS".into(),
+                c.max_turns.max(steps.saturating_add(1)).to_string(),
+            ),
+        ]);
+        if c.disable_auto_compact {
+            env.push((COMPACT_OFF_ENV.into(), "1".into()));
+        }
+    }
+    env
+}
+
+/// The topic helpers and fingerprint probe have no CallSpec.
+pub(crate) fn helper_env(dir: &std::path::Path) -> Vec<(String, String)> {
+    let cfg = crate::workspace::Workspace::find(dir)
+        .ok()
+        .and_then(|ws| crate::config::Config::load(&ws).ok())
+        .unwrap_or_default();
+    cli_env(&cfg.claude, cfg.guard.max_turns, false)
+}
+
 /// Environment for the process: no auto memory, and the session id when the call resumes one, so
 /// `prism ctx load` can tell which session asked.
-fn process_env(spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
-    let mut env = vec![(NO_AUTO_MEMORY.0.to_string(), NO_AUTO_MEMORY.1.to_string())];
+fn process_env(spec: &CallSpec, tmp: &std::path::Path, live: bool) -> Vec<(String, String)> {
+    let mut env = cli_env(&spec.claude, spec.guard.max_turns, live);
     // Scratch files go inside the workspace, where the sandbox and the write guard allow them.
     let tmp = tmp.display().to_string();
     let names: &[&str] = if cfg!(windows) {
@@ -113,6 +152,9 @@ fn process_env(spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> 
                 .collect();
             env.push((crate::context::LISTED_ENV.to_string(), listed.join(",")));
         }
+    }
+    if !live {
+        return env;
     }
     match spec.compaction {
         Compaction::Default => {}
@@ -208,8 +250,13 @@ impl ClaudeCli {
     }
 
     /// The environment of one call: the prism's variables, then the endpoint's.
-    fn call_env(&self, spec: &CallSpec, tmp: &std::path::Path) -> Vec<(String, String)> {
-        let mut env = process_env(spec, tmp);
+    fn call_env(
+        &self,
+        spec: &CallSpec,
+        tmp: &std::path::Path,
+        live: bool,
+    ) -> Vec<(String, String)> {
+        let mut env = process_env(spec, tmp, live);
         if let Some(e) = &self.endpoint {
             env.extend(e.env());
         }
@@ -228,19 +275,20 @@ impl ClaudeCli {
     }
 
     pub(crate) fn process(&self, spec: &CallSpec, argv: Vec<String>) -> Result<ProcessSpec> {
-        Ok(self.process_with_lifetime(spec, argv)?.0)
+        Ok(self.process_with_lifetime(spec, argv, false)?.0)
     }
 
     fn process_with_lifetime(
         &self,
         spec: &CallSpec,
         argv: Vec<String>,
+        live: bool,
     ) -> Result<(ProcessSpec, bool)> {
         let tmp = std::sync::Arc::new(crate::tmp::CallTmp::new(&spec.ws));
         if spec.sandbox.is_some() {
             crate::sandbox::hide_placeholders(&spec.ws);
         }
-        let mut env = self.call_env(spec, tmp.env_path());
+        let mut env = self.call_env(spec, tmp.env_path(), live);
         if !self.profile.trim().is_empty() {
             env.push(("CLAUDE_CONFIG_DIR".into(), self.profile.trim().to_string()));
         }
@@ -268,6 +316,13 @@ impl ClaudeCli {
             price: self.endpoint.as_ref().map(|e| e.price),
             tmp: Some(tmp),
             meta: Meta {
+                compaction_source: if live {
+                    spec.meta.compaction_source.clone()
+                } else if spec.claude.disable_auto_compact {
+                    Some("headless: off".into())
+                } else {
+                    None
+                },
                 effort: self
                     .endpoint
                     .as_ref()
@@ -281,7 +336,7 @@ impl ClaudeCli {
             stderr_events: None,
             guard: spec.guard.clone(),
             window: match spec.compaction {
-                Compaction::Window(n) => Some(n),
+                Compaction::Window(n) if live => Some(n),
                 _ => None,
             },
         };
@@ -363,23 +418,8 @@ impl ClaudeCli {
         }
     }
 
-    /// The argument list for `spec`, with the built-in subagent types denied when the workspace
-    /// offers subagents (the types come from a probe per CLI version, see `builtin`).
     pub(crate) fn argv(&self, spec: &CallSpec, live: bool) -> Vec<String> {
-        let mut deny = Vec::new();
-        if !spec.agents.is_empty() {
-            let defined: Vec<String> = spec.agents.iter().map(|a| a.name.clone()).collect();
-            let found = self
-                .version_number()
-                .and_then(|v| builtin::builtins(&self.binary, &v, &spec.model));
-            match found {
-                Some(b) => deny = builtin::deny_rules(&b, &defined),
-                None => eprintln!(
-                    "warning: could not list Claude Code's built-in subagent types; they stay available"
-                ),
-            }
-        }
-        argv_with(spec, live, &deny, self.endpoint.as_ref())
+        argv_with(spec, live, self.endpoint.as_ref())
     }
 
     /// `2.1.333` from `2.1.333 (Claude Code)`; `None` when the binary does not answer.
@@ -469,7 +509,7 @@ impl Backend for ClaudeCli {
         probe::run_argv(
             &self.binary,
             &argv,
-            &self.call_env(&spec, tmp.env_path()),
+            &self.call_env(&spec, tmp.env_path(), false),
             &prompt,
             &spec.ws.root,
         )
@@ -517,16 +557,11 @@ pub(crate) fn with_session_id(spec: &CallSpec) -> CallSpec {
 /// Arguments for `claude` (without the binary itself); the prompt is never among them.
 #[cfg(test)]
 fn argv(spec: &CallSpec, live: bool) -> Vec<String> {
-    argv_with(spec, live, &[], None)
+    argv_with(spec, live, None)
 }
 
-/// `argv` with extra `--disallowedTools` rules.
-fn argv_with(
-    spec: &CallSpec,
-    live: bool,
-    deny: &[String],
-    endpoint: Option<&Endpoint>,
-) -> Vec<String> {
+/// Arguments for the selected endpoint.
+fn argv_with(spec: &CallSpec, live: bool, endpoint: Option<&Endpoint>) -> Vec<String> {
     let s = |v: &str| v.to_string();
     // `-p` alone: a one-shot call's prompt is sent on stdin (see `start_turn`), a live
     // session's messages follow on stdin too.
@@ -573,7 +608,6 @@ fn argv_with(
     a.push(s("--disallowedTools"));
     a.extend(deny_edit(&spec.ws));
     a.extend(spec.deny.iter().cloned());
-    a.extend(deny.iter().cloned());
     // A chat that shows the answer while it is written shows the thinking too: Claude Code's
     // summarized thinking (without it, thinking blocks reach the stream empty).
     let thinking = live && spec.meta.partial_text;
@@ -718,6 +752,7 @@ mod tests {
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
             repin_exe: None,
+            claude: Default::default(),
             sandbox: None,
             compaction: Default::default(),
             compaction_over: None,
@@ -825,7 +860,7 @@ mod tests {
             price: Default::default(),
             env: vec![],
         };
-        let a = argv_with(&sp, false, &[], Some(&ep));
+        let a = argv_with(&sp, false, Some(&ep));
         assert_eq!(a[pos(&a, "--effort") + 1], "low");
     }
 
@@ -1251,7 +1286,7 @@ done
     #[test]
     fn scratch_files_go_to_a_folder_in_the_workspace() {
         let tmp = std::path::Path::new("/w/.prism/tmp/abc");
-        let env = process_env(&spec(), tmp);
+        let env = process_env(&spec(), tmp, false);
         let want = tmp.display().to_string();
         assert!(env.contains(&("TMPDIR".into(), want)), "{env:?}");
     }
@@ -1260,6 +1295,44 @@ done
     fn binary_defaults_to_claude() {
         if std::env::var(BIN_ENV).is_err() {
             assert_eq!(binary(), "claude");
+        }
+    }
+
+    #[test]
+    fn print_calls_have_a_backstop_but_chats_keep_the_long_cache() {
+        let cli = ClaudeCli::new("claude");
+        let mut s = spec();
+        s.guard.max_turns = 250;
+        s.compaction = Compaction::Window(60000);
+        for live in [false, true] {
+            let (p, _) = cli
+                .process_with_lifetime(&s, cli.argv(&s, live), live)
+                .unwrap();
+            let env: std::collections::HashMap<_, _> = p.env.into_iter().collect();
+            assert_eq!(
+                env.get("CLAUDE_CODE_PROMPT_CACHE_TTL").map(String::as_str),
+                Some(if live { "1h" } else { "5m" })
+            );
+            for key in [
+                "BASH_MAX_OUTPUT_LENGTH",
+                "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
+                "CLAUDE_CODE_MAX_TURNS",
+                COMPACT_OFF_ENV,
+            ] {
+                assert_eq!(env.contains_key(key), !live, "{key}");
+            }
+            assert_eq!(env["CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS"], "1");
+            assert_eq!(env.contains_key(COMPACT_WINDOW_ENV), live);
+            if !live {
+                assert!(env["CLAUDE_CODE_MAX_TURNS"].parse::<u64>().unwrap() > s.guard.max_turns);
+                assert!(env["BASH_MAX_OUTPUT_LENGTH"].parse::<usize>().unwrap() < 30000);
+                assert!(
+                    env["CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS"]
+                        .parse::<usize>()
+                        .unwrap()
+                        < 25000
+                );
+            }
         }
     }
 
@@ -1278,16 +1351,16 @@ done
     fn compaction_is_applied_by_environment_variable_only() {
         let mut s = spec();
         let has = |s: &CallSpec, k: &str| {
-            process_env(s, std::path::Path::new("/t"))
+            process_env(s, std::path::Path::new("/t"), true)
                 .iter()
                 .any(|(n, _)| n == k)
         };
         assert!(!has(&s, COMPACT_WINDOW_ENV) && !has(&s, COMPACT_OFF_ENV));
         s.compaction = Compaction::Window(90_000);
-        assert!(process_env(&s, std::path::Path::new("/t"))
+        assert!(process_env(&s, std::path::Path::new("/t"), true)
             .contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
         s.compaction = Compaction::Off;
-        assert!(process_env(&s, std::path::Path::new("/t"))
+        assert!(process_env(&s, std::path::Path::new("/t"), true)
             .contains(&(COMPACT_OFF_ENV.into(), "1".into())));
         assert!(!has(&s, COMPACT_WINDOW_ENV));
         assert!(!argv(&s, false).iter().any(|a| a.contains("autoCompact")));

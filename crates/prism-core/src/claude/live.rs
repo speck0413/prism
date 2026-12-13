@@ -138,9 +138,9 @@ impl Session {
                 .collect();
             self.grants = Some(current);
         }
-        let (process, one_turn) = self
-            .cli
-            .process_with_lifetime(&spec, self.cli.argv(&spec, true))?;
+        let (process, one_turn) =
+            self.cli
+                .process_with_lifetime(&spec, self.cli.argv(&spec, true), true)?;
         let live = Live {
             one_turn,
             busy: self.busy.clone(),

@@ -643,6 +643,7 @@ mod tests {
             ext: crate::ext::Extensions::none(),
             hook_exe: None,
             repin_exe: None,
+            claude: Default::default(),
             sandbox: None,
             compaction: Default::default(),
             compaction_over: None,

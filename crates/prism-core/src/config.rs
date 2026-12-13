@@ -25,6 +25,7 @@ pub struct Config {
     pub models: ModelsConfig,
     pub advisor: AdvisorConfig,
     pub compaction: crate::compaction::CompactionConfig,
+    pub claude: ClaudeConfig,
     pub guard: crate::guard::GuardConfig,
     pub run: RunConfig,
     pub modes: ModesConfig,
@@ -899,6 +900,32 @@ pub struct Member {
     pub agent: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    pub headless_ttl: String,
+    pub chat_ttl: String,
+    pub bash_max_output_length: u64,
+    pub file_read_max_output_tokens: u64,
+    pub max_turns: u64,
+    pub disable_auto_compact: bool,
+    pub disable_builtin_agents: bool,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            headless_ttl: "5m".into(),
+            chat_ttl: "1h".into(),
+            bash_max_output_length: 20000,
+            file_read_max_output_tokens: 12000,
+            max_turns: 60,
+            disable_auto_compact: true,
+            disable_builtin_agents: true,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
@@ -939,6 +966,7 @@ impl Default for Config {
             models: ModelsConfig::default(),
             advisor: AdvisorConfig::default(),
             compaction: Default::default(),
+            claude: Default::default(),
             guard: Default::default(),
             run: RunConfig::default(),
             modes: ModesConfig::default(),
@@ -1098,6 +1126,7 @@ mod tests {
             ("context", format!("{:?}", d.context)),
             ("advisor", format!("{:?}", d.advisor)),
             ("compaction", format!("{:?}", d.compaction)),
+            ("claude", format!("{:?}", d.claude)),
             ("guard", format!("{:?}", d.guard)),
             ("run", format!("{:?}", d.run)),
             ("modes", format!("{:?}", d.modes)),

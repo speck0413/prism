@@ -136,6 +136,15 @@ warn_mb = 5120                   # `prism doctor` warns when the system temp is 
 [compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
 default = "off"                  # off (the CLI's own window, like stock) | a token count
 
+[claude]
+headless_ttl = "5m"              # prompt cache lifetime for one-shot calls
+chat_ttl = "1h"                  # live sessions keep the longer cache
+bash_max_output_length = 20000   # characters, headless
+file_read_max_output_tokens = 12000 # tokens, headless
+max_turns = 60                   # headless backstop, raised above guard.max_turns if necessary
+disable_auto_compact = true      # headless calls hand off through the guard
+disable_builtin_agents = true    # keep only workspace subagents, including in live sessions
+
 [guard]                          # stops a runaway call; 0 turns a rule off
 max_prompt_tokens = 100000       # pause at this prompt size, including cached input (0 = off)
 max_turns = 40                   # pause after this many assistant steps in a turn or run (0 = off)

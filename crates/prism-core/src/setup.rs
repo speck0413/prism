@@ -242,6 +242,7 @@ impl Setup {
             ext: self.ext.clone(),
             hook_exe: None,
             repin_exe: None,
+            claude: self.config.claude.clone(),
             sandbox: None,
             compaction: Default::default(),
             compaction_over: o.compaction,

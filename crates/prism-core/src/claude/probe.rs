@@ -37,10 +37,7 @@ pub(super) fn run(binary: &str, model: &str, tools: &[String], cwd: &std::path::
     ]
     .map(String::from)
     .to_vec();
-    let env = [(
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_string(),
-        "1".to_string(),
-    )];
+    let env = super::helper_env(&std::env::current_dir().unwrap_or_default());
     run_argv(binary, &argv, &env, &prompt, cwd)
 }
 
@@ -109,7 +106,7 @@ pub(crate) mod golden_tests {
         let script = dir.join("fake");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.argv\"\ncat > \"$0.stdin\"\n",
+            "#!/bin/sh\necho \"$CLAUDE_CODE_PROMPT_CACHE_TTL $DISABLE_AUTO_COMPACT\" > \"$0.env\"\nprintf '%s\\n' \"$@\" > \"$0.argv\"\ncat > \"$0.stdin\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -128,6 +125,12 @@ pub(crate) mod golden_tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        assert_eq!(
+            std::fs::read_to_string(format!("{bin}.env"))
+                .unwrap()
+                .trim(),
+            "5m 1"
+        );
         let argv = std::fs::read_to_string(format!("{bin}.argv")).unwrap();
         let stdin = std::fs::read_to_string(format!("{bin}.stdin")).unwrap();
         crate::golden::check("probe", &format!("{argv}=== stdin ===\n{stdin}\n"));

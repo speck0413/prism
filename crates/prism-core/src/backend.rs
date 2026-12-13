@@ -100,6 +100,7 @@ pub struct CallSpec {
     pub hook_exe: Option<PathBuf>,
     /// This binary, for the SessionStart hook that re-pins the brief after compaction.
     pub repin_exe: Option<PathBuf>,
+    pub claude: crate::config::ClaudeConfig,
     /// Set when the call's commands run in the backend's sandbox.
     pub sandbox: Option<crate::sandbox::Plan>,
     /// Auto-compaction asked of the backend (only set when it has `compaction_window`).

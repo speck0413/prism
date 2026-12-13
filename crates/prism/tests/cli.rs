@@ -422,14 +422,6 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","session_id":"route'$n'","is_error":false,"num_turns":1,"duration_ms":1,"total_cost_usd":0.001,"usage":{"input_tokens":5,"output_tokens":2},"result":"'"$text"'"}'
 "#;
 
-/// Every fake answers prism's built-in-agents probe (`$PRISM_PROBE`) with a fixed init event,
-/// without touching its own logs or counters, and notes the probe in `t/probes.log`.
-const PROBE_SNIPPET: &str = r#"if [ -n "$PRISM_PROBE" ]; then
-  echo "$PRISM_PROBE" >> "${PRISM_TEST_DIR:-/dev/null}/probes.log"
-  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":["Explore","general-purpose","Plan","statusline-setup"],"mcp_servers":[]}'
-  exit 0
-fi"#;
-
 struct Env {
     dir: tempfile::TempDir,
     bin: &'static str,
@@ -460,7 +452,6 @@ impl Env {
             ("fake-canary.hard", CANARY_HARD_FAKE),
         ] {
             let script = env.path(name);
-            let text = text.replacen('\n', &format!("\n{PROBE_SNIPPET}\n"), 1);
             std::fs::write(&script, text).unwrap();
             make_executable(&script);
         }
@@ -2761,10 +2752,6 @@ fn without_subagents_the_prompt_has_no_delegation_rules_and_no_agent_tool() {
     );
     let tools = argv.iter().position(|a| a == "--tools").unwrap();
     assert_eq!(argv[tools + 1], "Read,Edit,Write,Bash");
-    assert!(
-        !env.read("t/probes.log").contains("builtin"),
-        "no probe without subagents"
-    );
 }
 
 fn disallowed(argv: &[String]) -> Vec<String> {
@@ -2777,14 +2764,11 @@ fn disallowed(argv: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn a_failed_probe_excludes_nothing_and_does_not_block_the_call() {
+fn workspace_agents_need_no_per_type_denies() {
     let env = Env::new();
     env.ok(&["init"]);
-    let fake = env.path("fake-claude");
-    let text = std::fs::read_to_string(&fake).unwrap();
-    std::fs::write(&fake, text.replace("\"agents\":[", "\"nope\":[")).unwrap();
-    let out = env.ok(&["ask", "hi"]);
-    assert!(out.contains("hello") || !out.is_empty());
+    env.ok(&["ask", "hi"]);
+    assert!(env.argv().contains(&"--agents".to_string()));
     let deny = disallowed(&env.argv());
     assert!(!deny.iter().any(|a| a.starts_with("Agent(")), "{deny:?}");
 }
@@ -3011,27 +2995,27 @@ fn the_removed_auto_mode_reads_as_off() {
     let env = compact_env();
     append_config(&env, "[compaction]\ndefault = \"auto\"");
     env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window= off=");
+    assert_eq!(compaction_env_of(&env), "window= off=1");
     assert!(!env.ok(&["doctor"]).contains("stale"));
 }
 
 #[test]
-fn compaction_window_from_config_is_set_on_claude_by_env() {
+fn headless_calls_disable_compaction_even_with_a_model_window() {
     let env = compact_env();
     append_config(&env, "[compaction.haiku]\nwindow = 90000");
     env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=90000 off=");
+    assert_eq!(compaction_env_of(&env), "window= off=1");
     // The settings key is clamped by Claude, so the prism never sends it.
     assert!(!env.read("argv").contains("autoCompactWindow"));
 }
 
 #[test]
-fn the_default_sets_no_compaction_environment_and_is_recorded_as_off() {
+fn headless_compaction_is_recorded_as_off() {
     let env = compact_env();
     env.ok(&["ask", "--model", "haiku", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window= off=");
+    assert_eq!(compaction_env_of(&env), "window= off=1");
     env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window= off=");
+    assert_eq!(compaction_env_of(&env), "window= off=1");
     let log = env.ws_file(".prism/runs/dispatches.jsonl");
     let rec: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert!(
@@ -3042,11 +3026,11 @@ fn the_default_sets_no_compaction_environment_and_is_recorded_as_off() {
 }
 
 #[test]
-fn an_explicit_default_window_is_passed_through() {
+fn headless_calls_ignore_the_default_chat_window() {
     let env = compact_env();
     append_config(&env, "[compaction]\ndefault = 150000");
     env.ok(&["ask", "--model", "sonnet", "hi"]);
-    assert_eq!(compaction_env_of(&env), "window=150000 off=");
+    assert_eq!(compaction_env_of(&env), "window= off=1");
 }
 
 #[test]

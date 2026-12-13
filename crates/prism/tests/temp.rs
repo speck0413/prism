@@ -11,10 +11,6 @@ use std::time::Duration;
 
 const FAKE: &str = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "9.9.9 (fake)"; exit 0; fi
-if [ -n "$PRISM_PROBE" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"probe","model":"m","tools":["Task"],"agents":[],"mcp_servers":[]}'
-  exit 0
-fi
 cat >/dev/null
 echo "$TMPDIR" > "$PRISM_TEST_DIR/tmpdir"
 echo "$TMP.$TEMP" > "$PRISM_TEST_DIR/others"
