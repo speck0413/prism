@@ -100,6 +100,8 @@ cli_claude_local: claude is not on PATH; using {{bin}}
 slash_renamed: {{old}} is now called {{new}}.
 harness_installed: {{name}} is installed.
 harness_missing: {{name}} is not installed on this computer.
+harness_unavailable: Prism could not start {{name}}.
+harness_restart: If you just installed it, restart Prism and check again.
 harness_install: {{missing}} Install {{name}} from {{url}}
 harness_start: Install a harness to chat and run tasks.
 harness_choose: Choose one of these tools for the computer running Prism, then check setup.

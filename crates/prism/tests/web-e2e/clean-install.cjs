@@ -92,6 +92,17 @@ async function checkLinks(scope) {
 
     await setup.getByRole('button', { name: 'Check again' }).click();
     await page.locator('#toasts').getByText('Claude Code is not installed on this computer.').waitFor();
+    await page.locator('#toasts').getByText(/restart Prism and check again/).waitFor();
+    fs.writeFileSync(env.PRISM_CLAUDE_BIN, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await setup.getByRole('button', { name: 'Check again' }).click();
+    await setup.getByText('Prism could not start Claude Code.').waitFor();
+    await page.locator('.ui-bottombar').getByRole('button', { name: 'Chat' }).click();
+    await box.press('Enter');
+    await chat.getByText('Prism could not start Claude Code.').waitFor();
+    await checkLinks(chat);
+    assert.equal(await box.inputValue(), 'please keep my draft');
+    await chat.getByRole('button', { name: 'Check setup' }).click();
+    await install.waitFor();
     fs.copyFileSync(process.env.PRISM_CLAUDE_BIN, env.PRISM_CLAUDE_BIN);
     fs.chmodSync(env.PRISM_CLAUDE_BIN, 0o755);
     await setup.getByRole('button', { name: 'Check again' }).click();

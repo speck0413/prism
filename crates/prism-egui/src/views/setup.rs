@@ -8,6 +8,7 @@ use crate::theme::{self, Tokens};
 use crate::widgets::*;
 use egui::{RichText, Ui};
 use prism_core::api;
+use prism_core::checkup::INSTALL_GUIDE;
 use prism_core::settings::{ExtRow, ModelRow, ReloadReport, Settings};
 
 /// The sections of Settings, in the nav.
@@ -147,6 +148,8 @@ pub struct SetupState {
     pub(crate) shown: Vec<Section>,
     /// The check command typed on Check setup.
     pub(crate) check_new: String,
+    /// Give the restart hint only after an explicit recheck.
+    pub(crate) rechecked: bool,
     /// "Turn the sandbox off?" is asked.
     pub(crate) confirm_sandbox_off: bool,
     /// "Try the sandbox": `None` inside while it runs, then its lines.
@@ -172,16 +175,23 @@ pub struct SetupState {
 }
 
 impl App {
+    pub(crate) fn recheck_install(&mut self) {
+        self.setup.rechecked = true;
+        self.check_auth();
+        self.refresh_setup();
+    }
+
     pub(crate) fn refresh_setup(&mut self) {
         let Some(api) = self.api() else { return };
         self.setup.dirty = false;
         match api.settings() {
             Ok(st) => {
-                if self
-                    .chat
-                    .missing
-                    .is_some_and(|key| st.harnesses.iter().any(|h| h == key))
-                {
+                // A program that was present but failed to start can still
+                // appear in the list. Only a new installation resolves that
+                // refusal automatically.
+                if self.chat.missing.is_some_and(|key| {
+                    st.harnesses.iter().any(|h| h == key) && !self.has_harness(key)
+                }) {
                     self.chat.missing = None;
                 }
                 self.show_models = st.show_models;
@@ -296,7 +306,8 @@ impl App {
             help(ui, "Check setup looks at a folder on this computer.");
             return;
         };
-        let installed = !matches!(self.auth, Some(crate::auth::Status::NotInstalled));
+        let installed = !matches!(self.auth, Some(crate::auth::Status::NotInstalled))
+            && self.chat.missing != Some("claude");
         let mut lines = prism_core::checkup::run(
             &ws,
             installed,
@@ -309,7 +320,14 @@ impl App {
         });
         let mut fix: Option<Fix> = None;
         section(ui, "Check setup", |ui| {
-            for l in &lines {
+            let mut needs_install = false;
+            for l in &mut lines {
+                if let Some((Fix::Install(tool), _)) = l.fix.as_ref() {
+                    needs_install = true;
+                    if self.has_harness(tool.key) {
+                        l.text = tool.unavailable();
+                    }
+                }
                 if let Some(f) = check_row(ui, t, l) {
                     fix = Some(f);
                 }
@@ -362,6 +380,14 @@ impl App {
                             fix = Some(Fix::SetCheck);
                         }
                     });
+                }
+            }
+            if needs_install {
+                if button_compact(ui, &INSTALL_GUIDE.again, !self.auth_inflight).clicked() {
+                    self.recheck_install();
+                }
+                if self.setup.rechecked && !self.auth_inflight {
+                    help(ui, &INSTALL_GUIDE.restart);
                 }
             }
         });

@@ -916,6 +916,12 @@ impl App {
 
     fn on_auth(&mut self, status: auth::Status) {
         self.auth_inflight = false;
+        if matches!(status, auth::Status::SignedIn | auth::Status::SignedOut)
+            && self.chat.missing == Some("claude")
+            && self.has_harness("claude")
+        {
+            self.chat.missing = None;
+        }
         if let SignIn::Waiting(w) = &mut self.sign_in {
             w.inflight = false;
             if status == auth::Status::SignedIn {

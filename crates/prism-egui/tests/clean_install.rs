@@ -7,6 +7,7 @@ use egui_kittest::{kittest::Queryable, Harness};
 use prism_egui::App;
 
 const START: &str = "Install a harness to chat and run tasks.";
+const RESTART: &str = "If you just installed it, restart Prism and check again.";
 const LINKS: [(&str, &str); 4] = [
     ("Claude Code", "https://claude.com/claude-code"),
     ("pi", "https://pi.dev/"),
@@ -14,14 +15,18 @@ const LINKS: [(&str, &str); 4] = [
     ("OpenCode", "https://opencode.ai/download"),
 ];
 
+fn hide_harnesses(env: &Env) {
+    for key in ["CLAUDE", "PI", "CODEX", "OPENCODE", "AGY"] {
+        std::env::set_var(format!("PRISM_{key}_BIN"), env.path("missing"));
+    }
+}
+
 fn clean(env: &Env, initialised: bool) -> Harness<'static, App> {
     if initialised {
         env.init_workspace();
     }
     let cfg = env.config(true);
-    for key in ["CLAUDE", "PI", "CODEX", "OPENCODE", "AGY"] {
-        std::env::set_var(format!("PRISM_{key}_BIN"), env.path("missing"));
-    }
+    hide_harnesses(env);
     let mut h = env.prism(cfg);
     wait_until(&mut h, "sign-in check", |h| {
         h.state().stage_name() != "checking"
@@ -124,6 +129,28 @@ fn harness_search_opens_four_short_install_cards() {
 }
 
 #[test]
+fn after_following_the_download_link_check_again_works_in_place() {
+    let env = Env::new();
+    let mut h = clean(&env, true);
+    click(&mut h, "Check setup");
+    click(&mut h, "How to install");
+    assert_eq!(*env.seen.urls.lock().unwrap(), [LINKS[0].1]);
+    assert!(!has(&h, RESTART));
+    click(&mut h, "Check again");
+    wait_until(&mut h, "still missing", |h| has(h, RESTART));
+    env.sign_in();
+    std::env::set_var("PRISM_CLAUDE_BIN", env.path("fake-claude"));
+    click(&mut h, "Check again");
+    wait_until(&mut h, "installed", |h| {
+        has(h, "You are signed in to Claude.")
+    });
+    assert!(!has(&h, RESTART));
+    assert!(!has(&h, "How to install"));
+    click(&mut h, "Chat");
+    assert!(!has(&h, START));
+}
+
+#[test]
 fn an_explicit_sign_in_offers_a_real_install_link() {
     let env = Env::new();
     let mut h = clean(&env, true);
@@ -134,6 +161,8 @@ fn an_explicit_sign_in_offers_a_real_install_link() {
     assert!(has(&h, "Check again"));
     assert!(!has(&h, "Sign in with your Claude account"));
     shot_both(&mut h, "clean-sign-in");
+    click(&mut h, "Check again");
+    wait_until(&mut h, "still missing", |h| has(h, RESTART));
     env.sign_in();
     std::env::set_var("PRISM_CLAUDE_BIN", env.path("fake-claude"));
     click(&mut h, "Check again");
@@ -141,6 +170,34 @@ fn an_explicit_sign_in_offers_a_real_install_link() {
         has(h, "Signed in") || has(h, "Sign in with your Claude account") || has(h, "Continue")
     });
     assert!(!has(&h, "Sign in with your Claude account"));
+}
+
+#[test]
+fn a_broken_program_does_not_turn_a_refusal_into_a_silent_failure() {
+    let env = Env::new();
+    env.init_workspace();
+    hide_harnesses(&env);
+    std::env::set_var("PRISM_CLAUDE_BIN", "/bin/false");
+    let mut h = env.prism(env.config(true));
+    wait_until(&mut h, "main", |h| h.state().stage_name() == "main");
+    type_into(&mut h, "Message", "a draft");
+    click(&mut h, "Send");
+    wait_until(&mut h, "refused", |h| {
+        h.state().chat_input_text() == "a draft"
+    });
+    h.run_ok();
+    assert!(has(&h, "Prism could not start Claude Code."));
+    open_links(&mut h, &env);
+    assert!(!has(&h, "Claude Code is not installed on this computer."));
+    assert!(!has(&h, "Claude needs you to sign in"));
+    click(&mut h, "Check setup");
+    assert!(has(&h, "Prism could not start Claude Code."));
+    std::env::set_var("PRISM_CLAUDE_BIN", env.path("fake-claude"));
+    click(&mut h, "Check again");
+    wait_until(&mut h, "working program", |h| has(h, "Not now"));
+    click(&mut h, "Not now");
+    assert!(has(&h, "You are not signed in to Claude."));
+    assert!(!has(&h, "Prism could not start Claude Code."));
 }
 
 #[test]

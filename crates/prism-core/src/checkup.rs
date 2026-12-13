@@ -90,6 +90,10 @@ impl Installer {
         templates::message(None, "harness_missing", &[("name", self.name)])
     }
 
+    pub fn unavailable(self) -> String {
+        templates::message(None, "harness_unavailable", &[("name", self.name)])
+    }
+
     pub fn instructions(self) -> String {
         templates::message(
             None,
@@ -111,6 +115,7 @@ pub struct InstallGuide {
     pub other: String,
     pub check: String,
     pub again: String,
+    pub restart: String,
     pub tools: [Download; 4],
 }
 
@@ -121,6 +126,7 @@ pub struct Download {
     pub about: String,
     pub get: String,
     pub missing: String,
+    pub unavailable: String,
 }
 
 pub static INSTALL_GUIDE: std::sync::LazyLock<InstallGuide> = std::sync::LazyLock::new(|| {
@@ -131,10 +137,12 @@ pub static INSTALL_GUIDE: std::sync::LazyLock<InstallGuide> = std::sync::LazyLoc
         other: say("harness_other"),
         check: say("harness_check"),
         again: say("harness_again"),
+        restart: say("harness_restart"),
         tools: INSTALLERS.map(|tool| Download {
             tool,
             get: templates::message(None, "harness_get", &[("name", tool.name)]),
             missing: tool.missing(),
+            unavailable: tool.unavailable(),
             about: say(match tool.key {
                 "pi" => "harness_pi",
                 "codex" => "harness_codex",

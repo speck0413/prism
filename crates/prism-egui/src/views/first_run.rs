@@ -26,6 +26,13 @@ fn fallback_name(h: &prism_core::fallback::Harness) -> &str {
 }
 
 impl App {
+    pub(crate) fn has_harness(&self, key: &str) -> bool {
+        self.setup
+            .data
+            .as_ref()
+            .is_some_and(|s| s.harnesses.iter().any(|h| h == key))
+    }
+
     pub(crate) fn no_harness(&self) -> bool {
         self.setup
             .data
@@ -53,8 +60,17 @@ impl App {
             .tools
             .iter()
             .find(|d| Some(d.tool.key) == self.chat.missing);
-        let all = self.no_harness() || missing.is_none();
-        let title = missing.map_or(&guide.start, |d| &d.missing);
+        let all = missing.is_none()
+            || self.setup.data.as_ref().is_none_or(|s| {
+                s.harnesses
+                    .iter()
+                    .all(|key| Some(key.as_str()) == self.chat.missing)
+            });
+        let title = match missing {
+            Some(d) if self.has_harness(d.tool.key) => &d.unavailable,
+            Some(d) => &d.missing,
+            None => &guide.start,
+        };
         section(ui, title, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             help(ui, if all { &guide.choose } else { &guide.other });
@@ -278,6 +294,9 @@ impl App {
                         &prism_core::templates::message(None, "harness_sign_in", &[]),
                     );
                     self.install_link(ui, INSTALL_URL.trim_start_matches("https://"), INSTALL_URL);
+                    if self.setup.rechecked && !self.auth_inflight {
+                        help(ui, &INSTALL_GUIDE.restart);
+                    }
                 } else if done {
                     ui.horizontal(|ui| {
                         crate::icons::icon_colored(
@@ -424,8 +443,7 @@ impl App {
             self.start_sign_in();
         }
         if check_again {
-            self.check_auth();
-            self.refresh_setup();
+            self.recheck_install();
         }
         if not_now {
             self.log("skipped signing in for now");

@@ -1447,11 +1447,14 @@ function revealSetting(id) {
 function checkSetupButton() {
   return h('button', { type: 'button', class: 'ui-btn', onclick: () => revealSetting('checkup') }, chatWords.install.check);
 }
+function installIssue(tool, choices) {
+  return choices?.harnesses?.includes(tool.key) ? tool.unavailable : tool.missing;
+}
 function installCard(tool, choices) {
   const guide = chatWords.install;
-  const all = !tool || !choices?.harnesses?.length;
+  const all = !tool || !choices?.harnesses?.some(key => key !== tool.key);
   return h('div', { class: 'app-install', role: 'status', 'data-missing': tool?.key },
-    h('strong', {}, tool ? tool.missing : guide.start),
+    h('strong', {}, tool ? installIssue(tool, choices) : guide.start),
     h('span', { class: 'ui-secondary' }, all ? guide.choose : guide.other),
     h('div', { class: 'app-install-links' }, (all ? guide.tools : [tool]).map(t => installLink(t)), checkSetupButton()));
 }
@@ -3111,10 +3114,15 @@ async function loadSettings() {
   try {
     const [d, c, m] = await Promise.all([rpc.call('settings.get', { path }), rpc.call('checkup', { path }), rpc.call('chat.choices', { path })]);
     if (path !== app.project) return;
+    for (const line of c.lines) {
+      const tool = chatWords.install.tools.find(t => line.fix?.id === 'install_' + t.key);
+      if (tool) line.text = installIssue(tool, m);
+    }
     settings.data = d; settings.checkup = c.lines; settings.choices = m; settings.failed = false;
     // Settings has the short list. Don't replace the models chat has discovered.
     if (path === chat.path && chat.el?.querySelector('.app-install')) {
       models.path = null;
+      models.choices = m;
       refreshInstallCard(m);
     }
   } catch (e) {
@@ -3229,7 +3237,7 @@ function checkupSection() {
         class: 'ui-btn', type: 'button', onclick: async () => {
           const checked = await loadSettings();
           const missing = checked?.find(l => l.fix?.id.startsWith('install_'));
-          if (missing && app.tab === 'settings') toast(missing.text);
+          if (missing && app.tab === 'settings') toast(missing.text + ' ' + chatWords.install.restart);
         },
       }, chatWords.install.again) : null]);
 }
