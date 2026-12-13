@@ -119,6 +119,7 @@ pub struct ChatState {
     pub(crate) reload_hint: Option<Vec<String>>,
     hints_seen: HashSet<String>,
     focus_input: bool,
+    jump_latest: bool,
     /// Tool calls shown open (by tool id).
     open_tools: HashSet<String>,
     started_once: bool,
@@ -948,6 +949,7 @@ impl App {
         if let Some(cmd) = text.strip_prefix('/') {
             return self.slash(cmd);
         }
+        self.chat.jump_latest = true;
         let mut parts: Vec<_> = std::mem::take(&mut self.chat.forced)
             .into_iter()
             .map(|(_, w)| w)
@@ -1399,7 +1401,11 @@ impl App {
                         }
                     });
                 }
-                egui::ScrollArea::vertical()
+                // egui follows growth only while the handle is at the end.
+                // A new chat gets its own handle even when we left the old one scrolled up.
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(("chat", self.chat.gen))
+                    .animated(false)
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1513,6 +1519,9 @@ impl App {
                                     )
                                 });
                         });
+                        if std::mem::take(&mut self.chat.jump_latest) {
+                            ui.scroll_to_cursor(Some(Align::BOTTOM));
+                        }
                         if let Some(a) = menu {
                             self.menu_act(a);
                         }
@@ -1530,6 +1539,23 @@ impl App {
                             }
                         }
                     });
+                if self.chat.select.is_none()
+                    && scroll.state.offset.y + scroll.inner_rect.height()
+                        < scroll.content_size.y - 0.5
+                {
+                    let mut corner = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(scroll.inner_rect.shrink(8.))
+                            .layout(Layout::bottom_up(Align::RIGHT)),
+                    );
+                    static JUMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                        prism_core::templates::message(None, "chat_jump_latest", &[])
+                    });
+                    if button_compact(&mut corner, &JUMP, true).clicked() {
+                        self.chat.jump_latest = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
     }
 

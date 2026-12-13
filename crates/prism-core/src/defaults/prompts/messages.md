@@ -304,6 +304,7 @@ mode_plan_kind: After /plan you can say new, feature, bug or import, or nothing.
 mode_now_ask: Ask mode: answers only. It can read the project but never changes it.
 mode_now_code: Code mode: it can edit files and run commands in the sandbox. You can undo verified edits.
 code_about: Edits files and runs commands in the sandbox. You can undo verified edits.
+chat_jump_latest: Jump to latest
 review_show: Show changes
 review_hide: Hide changes
 review_menu: Review changes

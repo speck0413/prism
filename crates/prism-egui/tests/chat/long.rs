@@ -163,3 +163,76 @@ fn selecting_only_lays_out_visible_turns() {
     assert!(h.query_all_by_label("Select message 100").next().is_some());
     assert!(h.query_all_by_label("Select message 1").next().is_none());
 }
+
+fn wheel(h: &mut Harness<'_, App>, delta: f32) {
+    h.event(egui::Event::PointerMoved(egui::pos2(770., 390.)));
+    h.step();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0., delta),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    });
+    for _ in 0..30 {
+        h.step();
+    }
+}
+
+fn has(h: &Harness<'_, App>, label: &str) -> bool {
+    h.query_all_by_label(label).next().is_some()
+}
+
+#[test]
+fn streaming_follows_the_end_until_scrolled_then_jump_pins_again() {
+    let (_dir, mut h) = chat(100);
+    let tail = "The last line";
+    h.state_mut().chat.partial = format!("{}\n\n{tail}", "Basil\n\n".repeat(24));
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(h.get_by_label(tail).rect().bottom() <= 620.);
+    assert!(!has(&h, "Jump to latest"));
+    wheel(&mut h, 1400.);
+    assert!(has(&h, "Jump to latest"));
+    let anchor = h
+        .query_all_by_label("Keep the soil moist and leave room for airflow.")
+        .next()
+        .unwrap()
+        .rect();
+    h.state_mut().chat.partial.push_str(&"\n\nMint".repeat(20));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(
+        anchor,
+        h.query_all_by_label("Keep the soil moist and leave room for airflow.")
+            .next()
+            .unwrap()
+            .rect()
+    );
+    h.get_by_label("Jump to latest").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(!has(&h, "Jump to latest"));
+    h.state_mut().chat.partial.push_str("\n\nAll done");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.get_by_label("All done").rect().bottom() <= 620.);
+}
+
+#[test]
+fn sending_from_history_returns_to_latest() {
+    let (_dir, mut h) = chat(100);
+    wheel(&mut h, 900.);
+    assert!(!has(&h, "What should I plant in bed 50?"));
+    h.state_mut().chat.input = "More ideas".into();
+    h.state_mut().submit_chat();
+    assert_eq!(h.state().chat.waiting.len(), 1);
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(has(&h, "What should I plant in bed 50?"));
+    assert!(!has(&h, "Jump to latest"));
+}
