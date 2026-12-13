@@ -469,7 +469,8 @@ impl App {
 
     // ---- helpers for the views ----
 
-    pub(crate) fn log(&mut self, line: impl Into<String>) {
+    /// Record a diagnostic in the window's Logs panel.
+    pub fn log(&mut self, line: impl Into<String>) {
         self.log.push(line.into());
         self.log_times.push(
             prism_core::text::local_iso(prism_core::detached::now())

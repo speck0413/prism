@@ -89,6 +89,7 @@ run_tests_changed: The agent changed tests that existed before the run ({{files}
 route_start: Starting on {{model}} (the small size), low effort. A failed check goes up one size, in a new session.
 route_start_ask: Starting on {{model}} (the small size), low effort. A check that fails twice stops the run and asks you what next.
 topic_offer: {{tokens}}k carried, {{cache}}: about ${{carry}} to carry on, ${{fresh}} for a new topic. Enter = carry on | n = new topic | p = bring topics of other chats
+renderer_fallback: OpenGL did not start. Trying wgpu.
 init_created: created {{path}}
 init_ready: Set up {{dir}}
 init_already: This folder is already set up.

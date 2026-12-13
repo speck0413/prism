@@ -1,5 +1,21 @@
-//! `prism-gui`: the desktop app. No flags: it opens, asks for a folder and walks you through
-//! signing in.
+//! `prism-gui`: the desktop app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+fn desktop(
+    ctx: &egui::Context,
+    config: prism_egui::AppConfig,
+    renderer: eframe::Renderer,
+) -> prism_egui::App {
+    let mut app = prism_egui::App::new(ctx, config);
+    if renderer == eframe::Renderer::Wgpu {
+        app.log(prism_core::templates::message(
+            None,
+            "renderer_fallback",
+            &[],
+        ));
+    }
+    app
+}
 
 fn run(renderer: eframe::Renderer) -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -13,10 +29,12 @@ fn run(renderer: eframe::Renderer) -> eframe::Result {
     eframe::run_native(
         "Prism",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(prism_egui::window::Fitted::new(
-                prism_egui::App::new(&cc.egui_ctx, prism_egui::AppConfig::production()),
-            )))
+        Box::new(move |cc| {
+            Ok(Box::new(prism_egui::window::Fitted::new(desktop(
+                &cc.egui_ctx,
+                prism_egui::AppConfig::production(),
+                renderer,
+            ))))
         }),
     )
 }
@@ -30,8 +48,27 @@ fn main() -> eframe::Result {
     let first = run(eframe::Renderer::Glow);
     // No OpenGL 2 (a VM, a remote desktop): try the other renderer.
     if first.is_err() {
-        eprintln!("prism-gui: OpenGL did not start; trying wgpu");
         return run(eframe::Renderer::Wgpu);
     }
     first
+}
+
+#[test]
+fn the_renderer_fallback_appears_in_the_apps_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = prism_egui::AppConfig::production();
+    config.host_remote = false;
+    config.config_dir = dir.path().to_path_buf();
+    config.registry = prism_core::registry::Registry::at(dir.path());
+    for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
+        let h =
+            egui_kittest::Harness::new_eframe(|cc| desktop(&cc.egui_ctx, config.clone(), renderer));
+        assert_eq!(
+            h.state()
+                .log_lines()
+                .iter()
+                .any(|line| line.contains("OpenGL did not start")),
+            renderer == eframe::Renderer::Wgpu
+        );
+    }
 }
