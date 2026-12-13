@@ -225,6 +225,10 @@ mod tests {
         assert_eq!(completion(new), "/topic:new ");
         let help = help_lines(None);
         assert_eq!(help[0], "Topic");
+        for name in ["code", "undo"] {
+            let command = cmds.iter().find(|c| c.name == name).unwrap();
+            assert!(command.about.contains("verified edits"), "{command:?}");
+        }
         assert!(help.iter().any(|l| l.starts_with("  /topic:new [name]")));
     }
 }

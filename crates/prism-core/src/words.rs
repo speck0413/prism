@@ -34,6 +34,15 @@ pub fn mode_about(m: crate::modes::Mode) -> String {
 
 /// One line for what a turn did, from its tool names: "Thought, read 2 files, ran 1 command".
 pub fn activity<'a>(tools: impl IntoIterator<Item = &'a str>, thought: bool) -> String {
+    activity_with_edits(tools, thought, None)
+}
+
+/// A saved checkpoint counts files, whereas a tool may edit one file repeatedly.
+pub fn activity_with_edits<'a>(
+    tools: impl IntoIterator<Item = &'a str>,
+    thought: bool,
+    edited: Option<usize>,
+) -> String {
     const KINDS: [(&[&str], &str, &str, &str); 5] = [
         (&["read"], "read", "file", "files"),
         (&["grep", "glob", "ls", "find"], "searched", "time", "times"),
@@ -58,6 +67,11 @@ pub fn activity<'a>(tools: impl IntoIterator<Item = &'a str>, thought: bool) -> 
         match counts.iter_mut().find(|(c, _)| c.0 == k.0) {
             Some((_, n)) => *n += 1,
             None => counts.push((k, 1)),
+        }
+    }
+    if let Some(files) = edited {
+        if let Some((_, n)) = counts.iter_mut().find(|(c, _)| c.0 == "edited") {
+            *n = files;
         }
     }
     let mut parts: Vec<String> = counts

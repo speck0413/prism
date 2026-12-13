@@ -805,8 +805,10 @@ let page;
     // A Code turn makes a file: its row offers Undo, Changes shows the file, Undo removes it.
     const made = path.join(demoDir, 'code.txt');
     fs.writeFileSync(`${D}/tools.codeedit`, lines([
-      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: made, content: 'made by code\n' } }], usage: {} } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: made, content: 'draft\n' } }], usage: {} } },
       { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w1', is_error: false, content: 'written' }] } },
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w2', name: 'Edit', input: { file_path: made, old_string: 'draft', new_string: 'made by code' } }], usage: {} } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w2', is_error: false, content: 'edited' }] } },
     ]));
     fs.writeFileSync(`${D}/run.codeedit`, `printf 'made by code\\n' > '${made}'`);
     const startCount = () => Number(fs.readFileSync(`${D}/starts`, "utf8"));
@@ -822,6 +824,7 @@ let page;
     const undo = cg.getByRole('button', { name: 'Undo this turn' });
     await undo.waitFor({ timeout: 10000 });
     check(!(await cg.evaluate((d) => d.open)), 'the Undo sits on the one-line row');
+    check(await cg.locator('.app-actwords').innerText() === 'Edited 1 file', 'two writes to one file count once');
     await shot(page, 'chat-code-turn');
     fs.writeFileSync(made, 'later save\n');
     await cg.getByRole('button', { name: 'Show changes' }).click();

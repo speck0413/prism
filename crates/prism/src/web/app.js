@@ -1338,7 +1338,7 @@ function chatView() {
   modeChip();
 }
 
-// ---- the chat's mode: Ask (answers, read-only), Code (edits and runs; each turn can be undone),
+// ---- the chat's mode: Ask (answers, read-only), Code (edits and runs),
 // Plan (Plan it with me in the chat). Shown as a chip beside the model; /ask, /code and /plan too.
 const MODES = [
   ['ask', 'Ask', 'Answers questions. It can read the project but never changes it.'],
@@ -2258,7 +2258,7 @@ const ACT_KINDS = [
   [/^(websearch|webfetch)$/i, 'looked up', 'page', 'pages'],
 ];
 // One line for what a turn did: "Thought, read 2 files, ran 1 command".
-function actWords(names, thought) {
+function actWords(names, thought, edited) {
   const counts = new Map();
   for (const n of names) {
     const k = ACT_KINDS.find(([re]) => re.test(n || '')) || [null, 'used', 'tool', 'tools'];
@@ -2266,6 +2266,7 @@ function actWords(names, thought) {
     const c = counts.get(key) || { n: 0, k };
     c.n++; counts.set(key, c);
   }
+  if (edited && counts.has('edited')) counts.get('edited').n = edited;
   const parts = [...counts.values()].map(({ n, k }) => `${k[1]} ${n} ${n === 1 ? k[2] : k[3]}`);
   if (thought) parts.unshift('thought');
   const line = parts.join(', ');
@@ -2324,6 +2325,10 @@ function checkpointed(e, group, replayed) {
   if (!replayed) for (const f of files) { const r = relPath(f); if (r) chat.changed.add(r); }
   let g = group || chat.lastGroup;
   if (!g || !g.el.isConnected) { g = groupEl(false); g.words.textContent = 'Changed files'; add(g.el); chat.lastGroup = g; }
+  if (!replayed && g.kinds.length) {
+    g.words.textContent = actWords(g.kinds, g.thought, files.length);
+    g.el.setAttribute('aria-label', `What it did: ${g.words.textContent}`);
+  }
   const cp = { id: e.id, files: replayed ? [] : files, undone: false, group: g };
   chat.checkpoints.set(e.id, cp);
   drawUndo(cp);

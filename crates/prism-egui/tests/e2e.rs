@@ -558,8 +558,9 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
     });
     send_msg(&mut h, "edit");
     wait_until(&mut h, "the turn's row", |h| {
-        has(h, "Edited 1 file") && has(h, "Undo this turn") && !h.state().chat_busy()
+        has(h, "Undo this turn") && !h.state().chat_busy()
     });
+    assert!(has(&h, "Edited 1 file"), "two edits to one file count once");
     assert!(h.query_by_label_contains("edited it").is_some());
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),

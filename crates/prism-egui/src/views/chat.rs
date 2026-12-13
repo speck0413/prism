@@ -319,8 +319,17 @@ impl ChatState {
         }
     }
 
+    fn activity_summary(inner: &[Item], edited: Option<usize>) -> String {
+        let thought = inner.iter().any(|i| matches!(i, Item::Thinking { .. }));
+        let names = inner.iter().filter_map(|i| match i {
+            Item::Tool { name, .. } => Some(name.as_str()),
+            _ => None,
+        });
+        words::activity_with_edits(names, thought, edited)
+    }
+
     /// The turn is done: its thinking, tool calls and in-between text fold into one row.
-    fn fold_turn(&mut self, checkpoint: Option<String>) {
+    fn fold_turn(&mut self, checkpoint: Option<String>, edited: Option<usize>) {
         let start = self
             .items
             .iter()
@@ -349,15 +358,7 @@ impl ChatState {
                 _ => rest.push(i),
             }
         }
-        let thought = inner.iter().any(|i| matches!(i, Item::Thinking { .. }));
-        let names: Vec<&str> = inner
-            .iter()
-            .filter_map(|i| match i {
-                Item::Tool { name, .. } => Some(name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let summary = words::activity(names, thought);
+        let summary = Self::activity_summary(&inner, edited);
         let id = self.row_id("turn");
         self.items.push(Item::Activity {
             id,
@@ -370,13 +371,19 @@ impl ChatState {
     }
 
     /// The last turn's row gets its checkpoint (a host says it after the turn is done).
-    fn mark_checkpoint(&mut self, id: String) {
-        if let Some(Item::Activity { checkpoint, .. }) = self
+    fn mark_checkpoint(&mut self, id: String, edited: usize) {
+        if let Some(Item::Activity {
+            checkpoint,
+            summary,
+            items,
+            ..
+        }) = self
             .items
             .iter_mut()
             .rev()
             .find(|i| matches!(i, Item::Activity { .. }))
         {
+            *summary = Self::activity_summary(items, Some(edited));
             *checkpoint = Some(id);
         }
     }
@@ -743,6 +750,7 @@ impl App {
             Event::Done(d) => {
                 // A Code turn's end: what it changed (Undo on its row) and a card when it changed
                 // gate files.
+                let mut edited = None;
                 let checkpoint = match (
                     c.code_turn.take(),
                     self.ws.as_ref().and_then(|w| w.ws.as_ref()),
@@ -751,6 +759,11 @@ impl App {
                         let key = mode_key(c);
                         let end = turn.end(ws, &key);
                         let kept = end.undoable();
+                        edited = end
+                            .checkpoint
+                            .as_ref()
+                            .map(|(_, files)| files.len())
+                            .filter(|n| *n > 0);
                         if let Some(warning) = end.warning {
                             c.notice(warning, true);
                         }
@@ -828,7 +841,7 @@ impl App {
                         &std::mem::take(&mut c.turn_changed),
                     );
                 }
-                c.fold_turn(checkpoint);
+                c.fold_turn(checkpoint, edited);
                 if d.model_rejected {
                     c.notice("Your account can't use this model. Pick another one in Settings under Models.", true);
                 } else if d.is_error {
@@ -897,7 +910,7 @@ impl App {
             }
             Event::Checkpoint { id, files } => {
                 if !files.is_empty() {
-                    c.mark_checkpoint(id);
+                    c.mark_checkpoint(id, files.len());
                 }
             }
             Event::Undone { id, .. } => c.undone(&id),

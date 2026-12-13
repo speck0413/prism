@@ -94,10 +94,10 @@ while IFS= read -r line; do
     echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Weighing the two options."}],"usage":{}}}'
     reply="thought it over"
   elif [ -f "$D/run.$text" ]; then
-    # A Code turn's edit: an Edit call, and the script makes the change.
-    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt","old_string":"before","new_string":"after"}}],"usage":{}}}'
+    # Two edits to one file. The script writes the final bytes.
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt","old_string":"before","new_string":"middle"}},{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"a.txt","old_string":"middle","new_string":"after"}}],"usage":{}}}'
     bash "$D/run.$text"
-    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"},{"type":"tool_result","tool_use_id":"e2","content":"ok"}]}}'
     reply="edited it"
   else
     reply="echo $text"
