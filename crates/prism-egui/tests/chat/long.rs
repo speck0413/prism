@@ -359,3 +359,22 @@ fn keyboard_jump_returns_to_the_latest_answer() {
     assert!(has(&h, "What should I plant in bed 50?"));
     assert!(!has(&h, "Jump to latest"));
 }
+
+#[test]
+fn only_a_handoff_keeps_the_header_working_between_turns() {
+    let (_dir, mut h) = chat(2);
+    for (status, expected) in [
+        (Some("compacting"), "Idle"),
+        (Some("writing"), "Working"),
+        (None, "Idle"),
+    ] {
+        h.state_mut().on_chat_event(
+            0,
+            Event::Status {
+                status: status.map(String::from),
+            },
+        );
+        h.run_ok();
+        assert!(has(&h, expected), "{status:?} should show {expected}");
+    }
+}

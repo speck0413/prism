@@ -779,7 +779,7 @@ impl App {
                 }
             }
             Event::MessageId { .. } => {}
-            Event::Status { status } => c.acts.writing = status.is_some(),
+            Event::Status { status } => c.acts.writing = status.as_deref() == Some("writing"),
             Event::Handoff {
                 id,
                 action,
