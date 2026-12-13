@@ -4234,3 +4234,35 @@ fn a_missing_harness_for_other_models_does_not_block_a_working_choice() {
     }
     r.close();
 }
+
+#[test]
+fn checkup_uses_the_chat_harness_and_does_not_ask_for_an_unrelated_login() {
+    let mut t = pi_project(false);
+    std::fs::write(t.p("t/loggedout"), "").unwrap();
+    t.extra_env
+        .push(("PRISM_PI_BIN".into(), t.p("no-pi").display().to_string()));
+    let mut r = Rpc::open(&t);
+    let p = path(&t);
+    r.call(
+        "settings.set",
+        json!({"path":p,"key":"model","value":"qwen4"}),
+    );
+    let check = r.call("checkup", json!({"path":p}));
+    let lines = check["lines"].as_array().unwrap();
+    let missing = lines
+        .iter()
+        .find(|row| row["fix"]["id"] == "install_pi")
+        .expect("install pi");
+    assert_eq!(missing["text"], "pi is not installed on this computer.");
+    assert!(!lines.iter().any(|row| row["fix"]["id"] == "sign_in"));
+    r.close();
+    t.extra_env.pop();
+    let mut r = Rpc::open(&t);
+    let check = r.call("checkup", json!({"path":p}));
+    assert!(check["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["level"] == "ok" && row["text"] == "pi is installed."));
+    r.close();
+}

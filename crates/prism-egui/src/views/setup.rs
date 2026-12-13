@@ -359,7 +359,7 @@ impl App {
             }
         });
         match fix {
-            Some(Fix::InstallClaude) => (self.cfg.open_url)(prism_core::checkup::INSTALL_URL),
+            Some(Fix::Install(tool)) => (self.cfg.open_url)(tool.url),
             Some(Fix::SignIn) => self.sign_in_open = true,
             Some(Fix::SetUpFolder) => self.set_up_folder(),
             Some(Fix::TurnSandboxOn) => {

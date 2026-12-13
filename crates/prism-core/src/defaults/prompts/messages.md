@@ -98,11 +98,10 @@ init_check_none: No project check found. Choose one in Check setup or edit [chec
 cli_claude_missing: claude is not on PATH and was not found at {{bin}} or in {{versions}}. Install Claude Code from {{url}} or set $PRISM_CLAUDE_BIN or [backends.claude] cli.
 cli_claude_local: claude is not on PATH; using {{bin}}
 slash_renamed: {{old}} is now called {{new}}.
-check_claude_ok: Claude Code is installed.
+harness_installed: {{name}} is installed.
 harness_missing: {{name}} is not installed on this computer.
 harness_install: {{missing}} Install {{name}} from {{url}}
 setup_model_missing: {{missing}} Nothing was saved. Install {{name}} from {{url}}
-check_claude_missing: Claude Code is not installed on this computer, so nothing can run yet.
 check_fix_install: How to install
 check_signed_in: You are signed in to Claude.
 check_signed_out: You are not signed in to Claude.

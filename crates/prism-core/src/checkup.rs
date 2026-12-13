@@ -19,7 +19,7 @@ pub enum Level {
 /// The one action a line offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fix {
-    InstallClaude,
+    Install(Installer),
     SignIn,
     SetUpFolder,
     TurnSandboxOn,
@@ -40,7 +40,7 @@ pub struct Line {
 pub const INSTALL_URL: &str = "https://claude.com/claude-code";
 
 /// Links come from Prism, never from a project file or an agent's reply.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Installer {
     pub key: &'static str,
     pub name: &'static str,
@@ -89,6 +89,18 @@ impl Installer {
     pub fn missing(self) -> String {
         templates::message(None, "harness_missing", &[("name", self.name)])
     }
+
+    pub fn instructions(self) -> String {
+        templates::message(
+            None,
+            "harness_install",
+            &[
+                ("missing", &self.missing()),
+                ("name", self.name),
+                ("url", self.url),
+            ],
+        )
+    }
 }
 
 /// The lines for `ws`. `installed` and `signed_in` come from the caller (the window already asks
@@ -101,16 +113,29 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
         fix: fix.map(|(f, k)| (f, say(k, &[]))),
     };
     let mut out = Vec::new();
-    if installed {
-        out.push(line(Level::Ok, say("check_claude_ok", &[]), None));
-    } else {
-        out.push(line(
-            Level::Problem,
-            say("check_claude_missing", &[]),
-            Some((Fix::InstallClaude, "check_fix_install")),
-        ));
+    let cfg = Config::load(ws).unwrap_or_default();
+    let tool = chat_tool(&cfg, None);
+    if let Some(tool) = tool {
+        let found = if tool.key == "claude" {
+            installed
+        } else {
+            crate::discovery::installed(tool.key)
+        };
+        if found {
+            out.push(line(
+                Level::Ok,
+                say("harness_installed", &[("name", tool.name)]),
+                None,
+            ));
+        } else {
+            out.push(line(
+                Level::Problem,
+                tool.missing(),
+                Some((Fix::Install(tool), "check_fix_install")),
+            ));
+        }
     }
-    match signed_in {
+    match signed_in.filter(|_| installed && tool.is_some_and(|i| i.key == "claude")) {
         Some(true) => out.push(line(Level::Ok, say("check_signed_in", &[]), None)),
         Some(false) => out.push(line(
             Level::Problem,
@@ -128,7 +153,6 @@ pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line
         return out;
     }
     out.push(line(Level::Ok, say("check_folder_ok", &[]), None));
-    let cfg = Config::load(ws).unwrap_or_default();
     if let Ok((_, warnings)) = crate::userprefs::layered(ws) {
         out.extend(warnings.into_iter().map(|w| line(Level::Warn, w, None)));
     }
@@ -310,8 +334,15 @@ mod tests {
             .iter()
             .filter_map(|l| l.fix.as_ref().map(|f| f.0))
             .collect();
-        assert_eq!(fixes, [Fix::InstallClaude, Fix::SignIn, Fix::SetUpFolder]);
+        assert_eq!(
+            fixes,
+            [Fix::Install(installer("claude").unwrap()), Fix::SetUpFolder]
+        );
         assert!(lines.iter().all(|l| l.level == Level::Problem));
+        let signed_out = run(&ws, true, Some(false));
+        assert!(signed_out
+            .iter()
+            .any(|l| matches!(l.fix, Some((Fix::SignIn, _)))));
     }
 
     #[test]

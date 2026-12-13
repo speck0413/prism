@@ -489,18 +489,7 @@ fn check_chat(
             "opencode" => ErrorKind::OpenCodeMissing,
             _ => ErrorKind::ClaudeMissing,
         };
-        return Err(err(
-            kind,
-            prism_core::templates::message(
-                None,
-                "harness_install",
-                &[
-                    ("missing", &tool.missing()),
-                    ("name", tool.name),
-                    ("url", tool.url),
-                ],
-            ),
-        ));
+        return Err(err(kind, tool.instructions()));
     }
     if opening && tool.key == "claude" {
         check_sign_in(c, ws)?;
@@ -1668,12 +1657,12 @@ fn checkup_lines(lines: Vec<prism_core::checkup::Line>) -> Value {
                 "text": l.text,
                 "fix": l.fix.map(|(f, label)| json!({
                     "id": match f {
-                        Fix::InstallClaude => "install_claude",
-                        Fix::SignIn => "sign_in",
-                        Fix::SetUpFolder => "set_up_folder",
-                        Fix::TurnSandboxOn => "sandbox_on",
-                        Fix::SetCheck => "set_check",
-                        Fix::SandboxSelfTest => "sandbox_test",
+                        Fix::Install(tool) => format!("install_{}", tool.key),
+                        Fix::SignIn => "sign_in".to_string(),
+                        Fix::SetUpFolder => "set_up_folder".to_string(),
+                        Fix::TurnSandboxOn => "sandbox_on".to_string(),
+                        Fix::SetCheck => "set_check".to_string(),
+                        Fix::SandboxSelfTest => "sandbox_test".to_string(),
                     },
                     "label": label,
                 })),
@@ -1685,7 +1674,11 @@ fn checkup_lines(lines: Vec<prism_core::checkup::Line>) -> Value {
 
 fn checkup(c: &Call) -> Res {
     let ws = c.ws()?;
-    let claude = needs_claude(&ws).then(|| claude_info(Some(&ws)));
+    let claude = Config::load(&ws)
+        .ok()
+        .and_then(|cfg| prism_core::checkup::chat_tool(&cfg, None))
+        .filter(|tool| tool.key == "claude")
+        .map(|_| claude_info(Some(&ws)));
     let installed = claude.as_ref().is_none_or(|i| i.version.is_some());
     let signed_in = claude
         .as_ref()

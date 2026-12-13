@@ -790,7 +790,7 @@ impl App {
             self.setup.checkup.clear();
             return;
         }
-        let installed = prism_core::claude::cli::resolve("latest").is_ok();
+        let installed = prism_core::discovery::installed("claude");
         let mut lines = prism_core::checkup::run(&self.ws, installed, self.signed_in);
         lines.sort_by_key(|l| match l.level {
             Level::Problem => 0,
@@ -809,10 +809,7 @@ impl App {
             .get(self.setup.sel)
             .and_then(|l| l.fix.as_ref().map(|f| f.0));
         match fix {
-            Some(Fix::InstallClaude) => self.set_flash(
-                format!("Install Claude Code: {}", prism_core::checkup::INSTALL_URL),
-                false,
-            ),
+            Some(Fix::Install(tool)) => self.set_flash(tool.instructions(), false),
             Some(Fix::SignIn) => self.effect = Some(super::app::Effect::SignIn),
             Some(Fix::SetUpFolder) => match prism_core::init::init(&self.ws.root) {
                 Ok(_) => self.set_flash("This folder is ready", false),
