@@ -118,8 +118,8 @@ pub struct ChatState {
     pub(crate) dialog: ChatDialog,
     pub(crate) reload_hint: Option<Vec<String>>,
     hints_seen: HashSet<String>,
-    focus_input: bool,
-    jump_latest: bool,
+    pub(super) focus_input: bool,
+    pub(crate) jump_latest: bool,
     /// Tool calls shown open (by tool id).
     open_tools: HashSet<String>,
     started_once: bool,
@@ -996,10 +996,10 @@ impl App {
         let mut next = None;
         ui.horizontal(|ui| {
             // The composer lays out its controls from Send back to the field.
-            for m in modes::Mode::ALL.into_iter().rev() {
+            for (index, m) in modes::Mode::ALL.into_iter().enumerate().rev() {
                 let r = ui
                     .selectable_label(now == m, words::mode(m))
-                    .on_hover_text(words::mode_about(m));
+                    .on_hover_text(format!("{}  Ctrl+{}", words::mode_about(m), index + 1));
                 if r.clicked() && now != m {
                     next = Some(m);
                 }
@@ -1529,7 +1529,10 @@ impl App {
                     static JUMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                         prism_core::templates::message(None, "chat_jump_latest", &[])
                     });
-                    if button_compact(&mut corner, &JUMP, true).clicked() {
+                    if button_compact(&mut corner, &JUMP, true)
+                        .on_hover_text("Ctrl+End")
+                        .clicked()
+                    {
                         self.chat.jump_latest = true;
                         ui.ctx().request_repaint();
                     }
@@ -2283,7 +2286,7 @@ impl App {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, can || stop, name.clone())
         });
         let br = br.on_hover_text(if stop {
-            format!("Stop {who}…")
+            format!("Stop {who}… (Ctrl+.)")
         } else {
             "Send (Enter)".to_string()
         });

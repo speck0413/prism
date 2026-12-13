@@ -132,6 +132,9 @@ impl App {
     /// Dashboard, F2 Chat, F3 Runs, F4 Settings, F6 Context use, F7 Logs, F12 the bottom panel,
     /// Ctrl+N new chat, Ctrl+L the message box.
     fn shortcuts(&mut self, ctx: &Context) {
+        if ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return;
+        }
         let open = ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
                 || i.consume_key(egui::Modifiers::CTRL, egui::Key::K)
@@ -149,6 +152,36 @@ impl App {
                     || i.consume_key(egui::Modifiers::CTRL, k)
             })
         };
+        if self.stage() == Stage::Main && self.main == Main::Chat {
+            use egui::Key;
+            if ctrl(Key::PageDown) {
+                self.switch_chat(false);
+            } else if ctrl(Key::PageUp) {
+                self.switch_chat(true);
+            } else if ctrl(Key::End) {
+                self.chat.jump_latest = true;
+                self.chat_focus();
+            } else if ctrl(Key::O) {
+                self.pick_attachments(ctx);
+            } else if ctrl(Key::Period) && self.chat.is_busy() {
+                self.chat.dialog = crate::views::chat::ChatDialog::Stop;
+            } else if ctrl(Key::M) {
+                if self.is_remote() {
+                    self.run_cmd(Cmd::Go(crate::views::setup::Section::ModelsEffort));
+                } else {
+                    self.chat.picker = Some("Header model");
+                }
+            } else {
+                for (key, mode) in [Key::Num1, Key::Num2, Key::Num3]
+                    .into_iter()
+                    .zip(prism_core::modes::Mode::ALL)
+                {
+                    if ctrl(key) && self.chat.mode.mode != mode {
+                        self.set_mode(mode.word());
+                    }
+                }
+            }
+        }
         let run = if key(egui::Key::F1) {
             Some(Cmd::ShowDashboard)
         } else if key(egui::Key::F2) {
@@ -478,18 +511,40 @@ impl App {
             });
     }
 
+    fn saved_chats(&self) -> Vec<prism_core::topics::Index> {
+        self.ws()
+            .map(prism_core::topics::Index::all)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
+            .collect()
+    }
+
+    fn switch_chat(&mut self, backwards: bool) {
+        let saved = self.saved_chats();
+        let n = saved.len();
+        if n == 0 {
+            return;
+        }
+        let current = self.current_chat_id();
+        let at = saved.iter().position(|i| Some(&i.chat) == current.as_ref());
+        let next = if backwards {
+            (at.unwrap_or(0) + n - 1) % n
+        } else {
+            (at.unwrap_or(n - 1) + 1) % n
+        };
+        if at != Some(next) {
+            self.open_saved_chat(&saved[next].chat);
+            self.chat_focus();
+        }
+    }
+
     /// The chats of this project, newest first (C-01): the one on screen, then every saved chat
     /// as a tree with its topics (`tree.rs`); chats older than a week sit under a closed
     /// "Earlier". A click reopens a chat, a topic opens the chat on that topic.
     fn sidebar_chats_list(&mut self, ui: &mut Ui, t: &Tokens) {
         let current = self.current_chat_id();
-        let saved: Vec<prism_core::topics::Index> = self
-            .ws()
-            .map(prism_core::topics::Index::all)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|i| i.threads.iter().any(|t| !t.messages.is_empty()))
-            .collect();
+        let saved = self.saved_chats();
         // The chat on screen first when it is not saved yet (a new chat).
         if current
             .as_ref()

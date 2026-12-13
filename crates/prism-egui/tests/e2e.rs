@@ -3261,3 +3261,60 @@ fn composer_grows_in_one_row_and_all_three_pickers_agree() {
     h.run_ok();
     assert!(has(&h, "Model and effort: Sonnet 9.1 · High"));
 }
+
+#[test]
+fn keyboard_only_chat_workflow() {
+    use egui::{Key, Modifiers};
+    let env = Env::new();
+    two_topic_chat(&env);
+    env.sign_in();
+    let mut cfg = env.config(true);
+    cfg.pick_files = std::sync::Arc::new(|| {
+        vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../prism-core/tests/fixtures/attachments/part.png")]
+    });
+    let mut h = env.sized(cfg, (1100., 800.));
+    wait_until(&mut h, "message", |h| has(h, "Message"));
+    let ctrl = |h: &mut egui_kittest::Harness<'_, prism_egui::App>, key| {
+        h.key_press_modifiers(Modifiers::CTRL, key);
+        h.run_ok();
+    };
+    ctrl(&mut h, Key::PageDown);
+    wait_until(&mut h, "saved conversation", |h| has(h, "Eight is plenty."));
+    ctrl(&mut h, Key::N);
+    assert!(!has(&h, "Eight is plenty."));
+    ctrl(&mut h, Key::Num2);
+    wait_until(&mut h, "code mode", |h| {
+        h.query_by_label_contains("Code mode:").is_some()
+    });
+    assert!(!has(&h, "Ask Claude about this project"));
+    ctrl(&mut h, Key::M);
+    assert!(has(&h, "This chat's model"));
+    h.key_press(Key::ArrowDown);
+    h.run_ok();
+    h.key_press(Key::Enter);
+    h.run_ok();
+    assert!(has(&h, "Model and effort: Haiku 9.1 · Default"));
+    assert!(!has(&h, "This chat's model"));
+    ctrl(&mut h, Key::L);
+    type_into_focused(&mut h, "stream");
+    h.key_press(Key::Enter);
+    wait_until(&mut h, "streaming", |h| has(h, "Half an answer"));
+    h.key_press(Key::Escape);
+    h.run_ok();
+    assert!(h.state().chat_busy());
+    ctrl(&mut h, Key::Period);
+    assert!(has(&h, "Stop Claude?") && h.state().chat_busy());
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    h.run_ok();
+    h.key_press(Key::Enter);
+    wait_until(&mut h, "stopped", |h| {
+        has(h, "Stopped. You can send a new message.")
+    });
+    ctrl(&mut h, Key::End);
+    type_into_focused(&mut h, "next");
+    assert_eq!(h.state().chat_input_text(), "next");
+    ctrl(&mut h, Key::O);
+    assert!(has(&h, "Remove part.png"));
+    assert_eq!(env.t("order.log"), "recv:stream\n");
+}

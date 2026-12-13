@@ -62,6 +62,12 @@ fn words_of(list: &[Choice], value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+fn adjacent(list: &[Choice], now: &str, previous: bool) -> Option<String> {
+    let at = list.iter().position(|(value, _)| value == now)?;
+    let delta = if previous { list.len() - 1 } else { 1 };
+    Some(list[(at + delta) % list.len()].0.clone())
+}
+
 /// A drop-down named `name`; the picked value, when it changed.
 fn pick(ui: &mut Ui, name: &str, now: &str, list: &[Choice]) -> Option<String> {
     let mut next = None;
@@ -311,7 +317,7 @@ impl App {
 
     pub(crate) fn model_chip(&mut self, ui: &mut Ui, place: &'static str) {
         let label = self.chat_label();
-        let r = quiet_button(ui, &label);
+        let r = quiet_button(ui, &label).on_hover_text("Ctrl+M");
         self.model_popup(r, place, &label);
     }
 
@@ -355,16 +361,34 @@ impl App {
         let (model, effort) = (model.to_owned(), effort.to_owned());
         let mut list = vec![auto_choice(d)];
         list.extend(models_to_pick(d, &model));
-        let next_model = pick(ui, "This chat's model", &model, &list);
+        let mut next_model = pick(ui, "This chat's model", &model, &list);
         let mut next_effort = None;
         let mut make_default = false;
         let mut back = false;
 
+        let arrows = !egui::Popup::is_any_open(ui.ctx());
+        let ctx = ui.ctx().clone();
+        let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if arrows {
+            if key(egui::Key::ArrowDown) {
+                next_model = adjacent(&list, &model, false);
+            } else if key(egui::Key::ArrowUp) {
+                next_model = adjacent(&list, &model, true);
+            } else if key(egui::Key::Enter) {
+                ui.close();
+                self.chat.focus_input = true;
+            }
+        }
         let levels = effort_levels(&d.config, &model);
         if !levels.is_empty() {
             let mut l: Vec<Choice> = vec![(String::new(), "Default".to_string())];
             l.extend(levels.iter().map(|x| (x.to_string(), effort_words(x))));
             next_effort = pick(ui, "This chat's effort", &effort, &l);
+            if arrows && key(egui::Key::ArrowRight) {
+                next_effort = adjacent(&l, &effort, false);
+            } else if arrows && key(egui::Key::ArrowLeft) {
+                next_effort = adjacent(&l, &effort, true);
+            }
         }
         ui.horizontal(|ui| {
             make_default = quiet_button(ui, "Make this the default").clicked();

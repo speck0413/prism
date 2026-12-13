@@ -346,3 +346,16 @@ fn selection_refreshes_when_the_holder_updates_the_topic() {
     h.step();
     assert!(has(&h, "Select message 2"));
 }
+
+#[test]
+fn keyboard_jump_returns_to_the_latest_answer() {
+    let (_dir, mut h) = chat(100);
+    wheel(&mut h, 900.);
+    assert!(has(&h, "Jump to latest"));
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::End);
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(has(&h, "What should I plant in bed 50?"));
+    assert!(!has(&h, "Jump to latest"));
+}

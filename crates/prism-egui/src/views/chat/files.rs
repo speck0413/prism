@@ -205,21 +205,25 @@ impl App {
             self.attach(ui.ctx(), files);
         }
         if quiet_button(ui, &words("attach_button"))
-            .on_hover_text(words("attach_limits"))
+            .on_hover_text(format!("{}  Ctrl+O", words("attach_limits")))
             .clicked()
         {
-            if self.is_remote() {
-                return self.chat.notice(words("attach_remote"), true);
-            }
-            let files = (self.cfg.pick_files)()
-                .into_iter()
-                .map(|path| DroppedFile {
-                    path: Some(path),
-                    ..Default::default()
-                })
-                .collect();
-            self.attach(ui.ctx(), files);
+            self.pick_attachments(ui.ctx());
         }
+    }
+
+    pub(crate) fn pick_attachments(&mut self, ctx: &egui::Context) {
+        if self.is_remote() {
+            return self.chat.notice(words("attach_remote"), true);
+        }
+        let files = (self.cfg.pick_files)()
+            .into_iter()
+            .map(|path| DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            })
+            .collect();
+        self.attach(ctx, files);
     }
     pub(super) fn file_input(&mut self, ui: &mut Ui, focused: bool) {
         let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
