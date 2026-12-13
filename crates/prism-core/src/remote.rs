@@ -416,6 +416,11 @@ impl api::Workspace for RemoteWorkspace {
         self.shared.path.clone()
     }
 
+    fn turn_diff(&self, chat: &str, id: &str) -> Result<crate::checkpoint::TurnDiff> {
+        self.shared
+            .rpc_as("git.diff", json!({"chat":chat, "checkpoint":id}), "")
+    }
+
     fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>> {
         self.shared
             .rpc_as("runs", json!({ "since": since }), "records")

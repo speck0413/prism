@@ -16,6 +16,7 @@ use prism_core::workspace::Workspace;
 use std::collections::HashSet;
 
 mod actions;
+mod review;
 
 pub(crate) enum Item {
     User {
@@ -63,11 +64,13 @@ pub(crate) enum Item {
         items: Vec<Item>,
         /// The Code turn's checkpoint while it can be undone.
         checkpoint: Option<String>,
+        review: Option<review::Review>,
     },
 }
 
 pub(crate) struct Started {
     pub(crate) control: SessionControl,
+    remote_key: Option<String>,
     model: String,
     limits: std::collections::BTreeMap<String, u64>,
     /// The whole context window of the model the chat was opened on (its own entry's
@@ -179,6 +182,7 @@ pub struct ChatState {
     mode_loaded: bool,
     /// The Code turn running now.
     code_turn: Option<prism_core::checkpoint::CodeTurn>,
+    remote_key: Option<String>,
     /// Gate files a Code turn changed: the files and the copy that puts them back, until the
     /// person answers on the card.
     gates: Option<(Vec<String>, prism_core::checkpoint::GateCopy)>,
@@ -359,6 +363,7 @@ impl ChatState {
             id,
             summary,
             items: inner,
+            review: None,
             checkpoint,
         });
         self.items.extend(rest);
@@ -379,9 +384,13 @@ impl ChatState {
     /// The row of the turn with checkpoint `id` can't be undone any more.
     fn undone(&mut self, id: &str) {
         for i in &mut self.items {
-            if let Item::Activity { checkpoint, .. } = i {
+            if let Item::Activity {
+                checkpoint, review, ..
+            } = i
+            {
                 if checkpoint.as_deref() == Some(id) {
                     *checkpoint = None;
+                    *review = None;
                 }
             }
         }
@@ -434,6 +443,7 @@ impl App {
                         gen,
                         Ok(Started {
                             control: a.control,
+                            remote_key: Some(a.id),
                             model: a.model,
                             limits: Default::default(),
                             window: 0,
@@ -574,6 +584,7 @@ impl App {
                     .then_some(s.window)
                     .or_else(|| s.limits.get(&s.model).copied());
                 self.chat.model = s.model;
+                self.chat.remote_key = s.remote_key;
                 self.chat.limits = s.limits;
                 if !s.backend.is_empty() {
                     self.chat.backend = s.backend;
@@ -876,6 +887,7 @@ impl App {
             }
             // What a host's chat holder says (topics, help); its topic list is the host's.
             Event::Note { text } => c.notice(text, false),
+            Event::Topics { chat, .. } if !chat.is_empty() => c.remote_key = Some(chat),
             Event::Topics { .. } | Event::Answered { .. } => {}
             // A host's chat: its mode, its checkpoints, and its past turns as rows.
             Event::Mode { mode } => {
@@ -1438,11 +1450,12 @@ impl App {
         }
         let key = mode_key(&self.chat);
         let (text, undone) = modes::undo_turn(&ws, &key, turn);
+        let failed = undone.is_none();
         if let Some((id, _)) = undone {
             self.chat.undone(&id);
             self.context.dirty = true;
         }
-        self.chat.notice(text, false);
+        self.chat.notice(text, failed);
     }
 
     /// A Plan-mode message: the planner answers it off the drawing thread.
@@ -2066,6 +2079,8 @@ impl App {
                             if let Some(cp) = id.strip_prefix("undo:") {
                                 let cp = cp.to_string();
                                 self.undo_turn(Some(&cp));
+                            } else if let Some(cp) = id.strip_prefix("review:") {
+                                self.toggle_review(ui.ctx(), cp);
                             } else if !self.chat.open_tools.remove(&id) {
                                 self.chat.open_tools.insert(id);
                             }
@@ -3337,6 +3352,7 @@ fn saved_row(id: &str, tools: &[(String, String)], checkpoint: Option<String>) -
         id: id.to_string(),
         summary: words::activity(tools.iter().map(|(n, _)| n.as_str()), false),
         items,
+        review: None,
         checkpoint,
     }
 }
@@ -3679,13 +3695,16 @@ fn chat_item(
             summary,
             items,
             checkpoint,
+            review,
         } => {
             let is_open = open.contains(id);
             let mut out = None;
-            ui.horizontal(|ui| {
-                let w = ui.available_width() - if checkpoint.is_some() { 130.0 } else { 0.0 };
+            ui.horizontal_wrapped(|ui| {
+                let reserve = if checkpoint.is_some() { 280.0 } else { 0.0 };
+                let w = ui.available_width() - reserve;
                 let r = ui
-                    .allocate_ui(egui::vec2(w.max(120.0), 28.0), |ui| {
+                    .allocate_ui(egui::vec2(w.max(152.0), 28.0), |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                         fold_row(ui, t, is_open, Icon::CheckCircle, summary, false)
                     })
                     .inner;
@@ -3693,11 +3712,12 @@ fn chat_item(
                     out = Some(id.clone());
                 }
                 if let Some(cp) = checkpoint {
-                    if button_compact(ui, "Undo this turn", true).clicked() {
-                        out = Some(format!("undo:{cp}"));
-                    }
+                    review::controls(ui, &r, cp, review.is_some(), &mut out);
                 }
             });
+            if let Some(view) = review {
+                ui.push_id(id, |ui| view.show(ui, t));
+            }
             if is_open {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
@@ -3892,6 +3912,7 @@ fn open(
     Ok((
         Started {
             control,
+            remote_key: None,
             model,
             limits,
             window,

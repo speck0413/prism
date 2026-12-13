@@ -572,6 +572,30 @@ fn code_mode_folds_the_turn_into_a_row_and_undo_puts_the_file_back() {
         env.t("argv.live.1")
     );
     shot(&mut h, "60-chat-code-turn-row");
+    assert!(!has(&h, "+after"));
+    std::fs::write(root.join("a.txt"), "editor save\n").unwrap();
+    click(&mut h, "Show changes");
+    wait_until(&mut h, "the saved diff", |h| {
+        has(h, "-before") && has(h, "+after") && has(h, "a.txt  +1  −1")
+    });
+    assert!(!has(&h, "+editor save"));
+    assert!(!has(&h, "@@ -1 +1 @@"));
+    shot_both(&mut h, "60-chat-code-turn-diff");
+    click(&mut h, "Undo this turn");
+    assert!(h
+        .query_by_label_contains("a.txt changed after this turn")
+        .is_some());
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"editor save\n");
+    std::fs::write(root.join("a.txt"), "after\n").unwrap();
+    click(&mut h, "Hide changes");
+    assert!(!has(&h, "+after"));
+    click(&mut h, "…");
+    assert!(has(&h, "Review changes"));
+    h.key_press(egui::Key::Escape);
+    h.run_ok();
+    click_secondary(&mut h, "Edited 1 file");
+    click(&mut h, "Review changes");
+    wait_until(&mut h, "diff from menu", |h| has(h, "+after"));
     click(&mut h, "Undo this turn");
     wait_until(&mut h, "undone", |h| {
         h.query_by_label_contains("Undone: 1 file(s)").is_some()

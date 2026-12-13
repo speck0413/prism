@@ -159,6 +159,7 @@ pub trait Workspace: Send + Sync {
     fn watch(&self) -> Receiver<WsEvent>;
 
     fn sessions(&self) -> Result<Vec<SessionRow>>;
+    fn turn_diff(&self, chat: &str, id: &str) -> Result<crate::checkpoint::TurnDiff>;
 
     /// The settings views' data and the changes they make; the same on both kinds of workspace.
     fn settings(&self) -> Result<Settings>;
@@ -250,6 +251,10 @@ impl Workspace for LocalWorkspace {
 
     fn path(&self) -> String {
         self.ws.root.display().to_string()
+    }
+
+    fn turn_diff(&self, chat: &str, id: &str) -> Result<crate::checkpoint::TurnDiff> {
+        crate::checkpoint::review(&self.ws.root, chat, id)
     }
 
     fn runs(&self, since: Option<&str>) -> Result<Vec<DispatchRecord>> {

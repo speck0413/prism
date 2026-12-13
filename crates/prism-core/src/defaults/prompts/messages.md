@@ -265,6 +265,13 @@ mode_plan_kind: After /plan you can say new, feature, bug or import, or nothing.
 mode_now_ask: Ask mode: answers only. It can read the project but never changes it.
 mode_now_code: Code mode: it can edit files and run commands in the sandbox. You can undo verified edits.
 code_about: Edits files and runs commands in the sandbox. You can undo verified edits.
+review_show: Show changes
+review_hide: Hide changes
+review_menu: Review changes
+review_loading: Reading changes…
+review_failed: Close and reopen the changes to try again.
+review_cut: Only the start of this long change is shown.
+review_undo: Undo this turn
 mode_now_plan: Plan mode: say what you want to build, change or fix. Prism plans it with you, then makes the spec and the cards.
 mode_now_import: Plan mode: your next message starts an import. The agent reads this project and drafts its plan (what is built, what is to do) for you to check. Write a note for it, or just "go".
 undo_wait: Wait until the answer is finished, then undo.
@@ -276,7 +283,7 @@ plan_wait: Wait until the planner has answered, then write again.
 undo_none: Nothing to undo: no Code turn of this chat that changed files is left.
 checkpoint_failed: Prism couldn't save a checkpoint, so this turn can't be undone: {{why}}
 checkpoint_no_git: This folder doesn't use git, so Code turns can't be undone here.
-checkpoint_conflict: Cannot undo because {{file}} changed after this turn.
+checkpoint_conflict: {{file}} changed after this turn.
 undo_unverified: Undo will leave these files alone because Prism could not verify who changed them: {{files}}.
 undo_stage: No files changed because Prism could not prepare all the originals.
 undo_restored: Prism put your files back and kept a recovery copy in {{folder}}.
