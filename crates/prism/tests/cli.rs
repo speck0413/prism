@@ -1209,7 +1209,10 @@ fn chat_code_mode_turns_edit_and_undo_puts_the_files_back() {
     std::fs::write(ws.join("a.txt"), "before\n").unwrap();
     git(&["add", "a.txt"]);
     git(&["commit", "-q", "-m", "one"]);
-    env.file("run.edit", "echo after > a.txt; echo new > made.txt");
+    env.file("run.edit", r#"echo after > a.txt; echo new > made.txt
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"a.txt","old_string":"before","new_string":"after"}},{"type":"tool_use","id":"w","name":"Write","input":{"file_path":"made.txt","content":"new\n"}}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e"},{"type":"tool_result","tool_use_id":"w"}]}}'
+"#);
     let mut chat = env.chat(&[]);
     chat.send("/code");
     chat.wait_for("Code mode:");

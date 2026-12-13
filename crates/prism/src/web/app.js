@@ -1342,7 +1342,7 @@ function chatView() {
 // Plan (Plan it with me in the chat). Shown as a chip beside the model; /ask, /code and /plan too.
 const MODES = [
   ['ask', 'Ask', 'Answers questions. It can read the project but never changes it.'],
-  ['code', 'Code', 'Edits files and runs commands in the sandbox. You can undo each turn.'],
+  ['code', 'Code', 'Edits files and runs commands in the sandbox. You can undo verified edits.'],
   ['plan', 'Plan', 'Plans a change with you, then makes the spec and the cards.'],
 ];
 const modeNow = () => chat.modeWant || chat.mode || 'ask';

@@ -890,6 +890,9 @@ impl Printer {
             return;
         };
         let end = turn.end(&self.ws, LINE_CHAT);
+        if let Some(warning) = end.warning {
+            println!("{warning}");
+        }
         if let Some((_, files)) = end.checkpoint.as_ref().filter(|(_, f)| !f.is_empty()) {
             let n = files.len().to_string();
             say(
@@ -912,6 +915,9 @@ impl Printer {
         let mut context = 0;
         let mut said = String::new();
         for event in events {
+            if let Some(turn) = self.code.lock().unwrap().as_mut() {
+                turn.observe(&event);
+            }
             if self.topics {
                 match &event {
                     Event::ToolUse { input, .. } => files.extend(

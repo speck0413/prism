@@ -634,6 +634,9 @@ impl App {
         let answered_by = self.model_display(&self.chat.model);
         let c = &mut self.chat;
         c.last_event = Some(std::time::Instant::now());
+        if let Some(turn) = &mut c.code_turn {
+            turn.observe(&e);
+        }
         match e {
             Event::Init {
                 session_id, model, ..
@@ -737,6 +740,9 @@ impl App {
                         let key = mode_key(c);
                         let end = turn.end(ws, &key);
                         let kept = end.undoable();
+                        if let Some(warning) = end.warning {
+                            c.notice(warning, true);
+                        }
                         if !end.gates_changed.is_empty() {
                             c.gates = Some((end.gates_changed, end.gates));
                         }

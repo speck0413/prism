@@ -3014,7 +3014,9 @@ fn a_code_turn_that_changed_no_file_says_so_and_offers_no_undo() {
     wait_event(&t, &id, "no change", |e| note_has(e, "No file changed"));
     t.wait_status(&proj, &id, "idle");
     // A turn that did change a file says nothing of the kind and offers its undo.
-    std::fs::write(t.p("t/tools.edit it"), "").unwrap();
+    std::fs::write(t.p("t/tools.edit it"), r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"a.txt","old_string":"one","new_string":"one\ntwo"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e"}]}}
+"#).unwrap();
     std::fs::write(t.p("t/run.edit it"), "echo two >> a.txt").unwrap();
     r.call(
         "session.send",

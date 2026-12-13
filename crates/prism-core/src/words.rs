@@ -23,12 +23,12 @@ pub fn mode(m: crate::modes::Mode) -> &'static str {
 }
 
 /// One line under each mode in the picker: what the agent may do in it.
-pub fn mode_about(m: crate::modes::Mode) -> &'static str {
+pub fn mode_about(m: crate::modes::Mode) -> String {
     use crate::modes::Mode;
     match m {
-        Mode::Ask => "Answers questions. It can read the project but never changes it.",
-        Mode::Code => "Edits files and runs commands in the sandbox. You can undo each turn.",
-        Mode::Plan => "Plans a change with you, then makes the spec and the cards.",
+        Mode::Ask => "Answers questions. It can read the project but never changes it.".into(),
+        Mode::Code => crate::templates::message(None, "code_about", &[]),
+        Mode::Plan => "Plans a change with you, then makes the spec and the cards.".into(),
     }
 }
 

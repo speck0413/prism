@@ -65,7 +65,6 @@ crates/prism/src/web.rs :: That code is not right
 crates/prism/src/web.rs :: No code is showing on the computer
 # The chat modes' one-line descriptions in the mode pickers (a person reads them).
 crates/prism-core/src/words.rs :: Answers questions. It can read the project but never changes it.
-crates/prism-core/src/words.rs :: Edits files and runs commands in the sandbox. You can undo each turn.
 crates/prism-core/src/words.rs :: Plans a change with you, then makes the spec and the cards.
 
 # The in-app viewer (`/open`, links, HTML files): why something cannot be opened, read by a person.

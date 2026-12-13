@@ -744,6 +744,9 @@ impl App {
         }
         self.chat.last_event = Some(std::time::Instant::now());
         self.act_seen(&event);
+        if let Some(turn) = &mut self.chat.code_turn {
+            turn.observe(&event);
+        }
         match event {
             // The TUI shows whole answers; the pieces are only asked for the thinking.
             Event::TextDelta { .. } => {}
@@ -1907,7 +1910,9 @@ impl App {
                 &[("n", &n), ("files", &files.join(", "))],
             ));
         }
-        if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
+        if let Some(warning) = end.warning {
+            notes.push(warning);
+        } else if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
             notes.push(msg("code_turn_nothing", &[]));
         }
         if !end.gates_changed.is_empty() {

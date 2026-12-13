@@ -2463,7 +2463,9 @@ impl Worker {
             });
         }
         // A Code turn that left every file as it was says so (git's account, not the reply's).
-        if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
+        if let Some(warning) = end.warning {
+            self.note(warning);
+        } else if end.checkpoint.as_ref().is_some_and(|(_, f)| f.is_empty()) {
             self.say("code_turn_nothing", &[]);
         }
         if !end.gates_changed.is_empty() {
@@ -2655,6 +2657,9 @@ impl Worker {
     }
 
     fn seen(&mut self, e: Event) {
+        if let Some(turn) = &mut self.code_turn {
+            turn.observe(&e);
+        }
         match &e {
             Event::ToolResult { is_error: true, .. } => self.turn_errors += 1,
             Event::Done(d) if !self.compacting && self.after_turn(d) => return,
@@ -4105,6 +4110,17 @@ mod tests {
         topics.message_here("make a file");
         let topic = topics.index.current.clone();
         worker.begin_code_turn();
+        worker.seen(Event::ToolUse {
+            id: "w".into(),
+            name: "Write".into(),
+            input: serde_json::json!({"file_path":"added","content":"new"}),
+        });
+        worker.seen(Event::ToolResult {
+            id: "w".into(),
+            is_error: false,
+            preview: String::new(),
+            chars: 0,
+        });
         std::fs::write(root.join("added"), "new").unwrap();
 
         let (handle, wire) = session::new_session();

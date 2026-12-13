@@ -95,7 +95,7 @@ while IFS= read -r line; do
     reply="thought it over"
   elif [ -f "$D/run.$text" ]; then
     # A Code turn's edit: an Edit call, and the script makes the change.
-    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt"}}],"usage":{}}}'
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt","old_string":"before","new_string":"after"}}],"usage":{}}}'
     bash "$D/run.$text"
     echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}'
     reply="edited it"

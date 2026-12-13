@@ -2,10 +2,10 @@
 //!
 //! Before a Code turn, the project's working tree (tracked and untracked files, what `.gitignore`
 //! leaves out stays out) is written as a commit under `refs/prism/checkpoints/<chat>/<n>`; when
-//! the turn ends, again under `<n>-done`. The commits are made with a private index file: the
+//! the turn ends, only verified writes go under `<n>-verified`. A private index means the
 //! person's branch, index and stash are never touched. Undo puts back the files that differ
 //! between the two (as they were before the turn) and removes the files the turn created; it
-//! deletes `<n>-done`, so a turn is undone once.
+//! deletes `<n>-verified`, so a turn is undone once.
 //!
 //! The gate files under `.prism/` are not in git (Prism keeps that folder out of it): a Code turn
 //! keeps their bytes in memory instead ([`GateCopy`]), so a change to them can be put back.
@@ -70,7 +70,7 @@ fn ref_name(chat: &str, id: &str, done: bool) -> String {
     format!(
         "{REF_ROOT}/{}/{id}{}",
         chat_part(chat),
-        if done { "-done" } else { "" }
+        if done { "-verified" } else { "" }
     )
 }
 
@@ -211,25 +211,63 @@ fn resolve(root: &Path, r: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// After turn `id`: record the tree it left, and the files it changed. No change: nothing to
-/// undo (no end is kept).
-pub fn finish(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+/// Only publish a tree built from verified paths. The parent pins the exact
+/// starting point even if the chat counter is later reset.
+fn finish_selected(
+    root: &Path,
+    chat: &str,
+    id: &str,
+    mut owns: impl FnMut(char, &str, &str, &str) -> bool,
+) -> Result<(Vec<String>, Vec<String>)> {
     check_id(id)?;
     let before =
         resolve(root, &ref_name(chat, id, false)).ok_or_else(|| anyhow!("no such checkpoint"))?;
     let after = snapshot(root)?;
-    let files: Vec<String> = changed_between(root, &before, &after)?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    for (status, path) in changed_between(root, &before, &after)? {
+        if owns(status, &path, &before, &after) {
+            files.push(path);
+        } else {
+            skipped.push(path);
+        }
+    }
     if !files.is_empty() {
+        let dir = git(root, &["rev-parse", "--absolute-git-dir"], None)?;
+        let tmp = tempfile::tempdir_in(dir.trim_end())?;
+        let index = tmp.path().join("index");
+        git(root, &["read-tree", &before], Some(&index))?;
+        let paths: Vec<_> = files.iter().map(|p| format!(":(literal){p}")).collect();
+        let mut args = vec!["restore", "--staged", "--source", &after, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        git(root, &args, Some(&index))?;
+        let tree = git(root, &["write-tree"], Some(&index))?;
+        let commit = git(
+            root,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &before,
+                "-m",
+                "Prism edits",
+            ],
+            None,
+        )?;
+        // Git can evict a file to make room for a directory (or vice versa).
+        // Never publish an implicit deletion alongside a verified write.
+        let selected = changed_between(root, &before, commit.trim())?;
+        if !selected.iter().map(|(_, p)| p).eq(files.iter()) {
+            skipped.extend(files);
+            return Ok((Vec::new(), skipped));
+        }
         git(
             root,
-            &["update-ref", &ref_name(chat, id, true), &after],
+            &["update-ref", &ref_name(chat, id, true), commit.trim(), ""],
             None,
         )?;
     }
-    Ok(files)
+    Ok((files, skipped))
 }
 
 /// Whether turn `id` of the chat can still be undone.
@@ -247,7 +285,7 @@ pub fn last_undoable(root: &Path, chat: &str) -> Option<String> {
     )
     .ok()?;
     refs.lines()
-        .filter_map(|r| r.strip_prefix(&prefix)?.strip_suffix("-done"))
+        .filter_map(|r| r.strip_prefix(&prefix)?.strip_suffix("-verified"))
         .filter_map(|n| n.parse::<u64>().ok())
         .max()
         .map(|n| n.to_string())
@@ -257,11 +295,11 @@ pub fn last_undoable(root: &Path, chat: &str) -> Option<String> {
 /// are removed. Returns those files.
 pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
     check_id(id)?;
-    let before =
-        resolve(root, &ref_name(chat, id, false)).ok_or_else(|| anyhow!("no such checkpoint"))?;
     let after = resolve(root, &ref_name(chat, id, true))
         .ok_or_else(|| anyhow!("this turn was undone already, or changed nothing"))?;
-    let files = changed_between(root, &before, &after)?;
+    let before = git(root, &["rev-parse", &format!("{after}^")], None)?;
+    let before = before.trim();
+    let files = changed_between(root, before, &after)?;
     // Check the whole turn before removing anything. A deleted file may have been
     // recreated under an ignore rule, so check the filesystem for it too.
     let now = snapshot(root)?;
@@ -298,7 +336,7 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
         let prefix = git(root, &["rev-parse", "--show-prefix"], None)?;
         let ready = tmp.path().join("ready");
         let output = format!("--prefix={}/", ready.display());
-        git(root, &["read-tree", &before], Some(&index))?;
+        git(root, &["read-tree", before], Some(&index))?;
         let mut args = vec!["checkout-index", &output, "--"];
         args.extend(
             files
@@ -390,14 +428,101 @@ pub fn undo(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
     Ok(files.into_iter().map(|(_, p)| p).collect())
 }
 
+type Edit = (String, String, serde_json::Value);
+
+fn replace(text: &str, input: &serde_json::Value) -> Option<String> {
+    let old = input
+        .get("old_string")
+        .or_else(|| input.get("oldText"))?
+        .as_str()?;
+    let new = input
+        .get("new_string")
+        .or_else(|| input.get("newText"))?
+        .as_str()?;
+    if old.is_empty() {
+        return text.is_empty().then(|| new.to_owned());
+    }
+    if !text.contains(old) || (input["replace_all"] != true && text.matches(old).count() != 1) {
+        return None;
+    }
+    Some(text.replace(old, new))
+}
+
+/// Replay the successful calls against the starting blob, never against live
+/// bytes. A shell command, failed call or unexplained extra hunk grants no Undo.
+fn verified(
+    root: &Path,
+    edits: &[Edit],
+    status: char,
+    path: &str,
+    before: &str,
+    after: &str,
+) -> Option<bool> {
+    if !matches!(status, 'A' | 'M') {
+        return None;
+    }
+    let mut calls = edits
+        .iter()
+        .filter(|(file, _, _)| root.join(file) == root.join(path))
+        .peekable();
+    calls.peek()?;
+    let mode = |tree| {
+        git(
+            root,
+            &["ls-tree", tree, "--", &format!(":(literal){path}")],
+            None,
+        )
+        .ok()
+    };
+    let current = mode(after)?;
+    if !current.starts_with("100") {
+        return None;
+    }
+    let blob = |tree: &str| {
+        git(
+            root,
+            &["cat-file", "blob", &format!("{tree}:./{path}")],
+            None,
+        )
+        .ok()
+    };
+    let mut text = if status == 'A' {
+        String::new()
+    } else {
+        if mode(before)?.get(..6)? != current.get(..6)? {
+            return None;
+        }
+        blob(before)?
+    };
+    for (_, name, input) in calls {
+        match name.as_str() {
+            "write" => text = input["content"].as_str()?.to_owned(),
+            "edit" | "multiedit" => {
+                if let Some(list) = input["edits"].as_array() {
+                    for edit in list {
+                        text = replace(&text, edit)?;
+                    }
+                } else {
+                    text = replace(&text, input)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(text == blob(after)?)
+}
+
 /// A Code turn while it runs: its checkpoint (none outside git) and the gate files before it.
 pub struct CodeTurn {
+    pending: BTreeMap<String, Edit>,
+    edits: Vec<Edit>,
     pub checkpoint: Option<String>,
     pub gates: GateCopy,
 }
 
 /// What a Code turn did.
 pub struct TurnEnd {
+    pub warning: Option<String>,
     /// The checkpoint and the files the turn changed.
     pub checkpoint: Option<(String, Vec<String>)>,
     /// The gate files the turn changed (`.prism/...`), and the copy that puts them back.
@@ -451,20 +576,66 @@ impl CodeTurn {
             None
         };
         let turn = CodeTurn {
+            pending: BTreeMap::new(),
+            edits: Vec::new(),
             checkpoint,
             gates: GateCopy::take(ws),
         };
         (turn, note)
     }
 
+    /// A tool name or a path alone cannot establish authorship. Keep the
+    /// structured inputs only for writes with a matching successful result.
+    pub fn observe(&mut self, event: &crate::stream::Event) {
+        use crate::stream::Event;
+        match event {
+            Event::ToolUse { id, name, input } if !id.is_empty() => {
+                if let Some(path) = crate::topics::changed_path(name, input) {
+                    self.pending
+                        .insert(id.clone(), (path, name.to_ascii_lowercase(), input.clone()));
+                }
+            }
+            Event::ToolResult { id, is_error, .. } => {
+                if let Some(edit) = self.pending.remove(id) {
+                    if !is_error {
+                        self.edits.push(edit);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// After the turn: the files it changed and the gate files it changed.
     pub fn end(self, ws: &Workspace, key: &str) -> TurnEnd {
-        let checkpoint = self.checkpoint.map(|id| {
-            let files = finish(&ws.root, key, &id).unwrap_or_default();
-            (id, files)
+        let mut warning = None;
+        let checkpoint = self.checkpoint.and_then(|id| {
+            match finish_selected(&ws.root, key, &id, |st, path, before, after| {
+                verified(&ws.root, &self.edits, st, path, before, after) == Some(true)
+            }) {
+                Ok((files, skipped)) => {
+                    if !skipped.is_empty() {
+                        warning = Some(crate::templates::message(
+                            Some(ws),
+                            "undo_unverified",
+                            &[("files", &skipped.join(", "))],
+                        ));
+                    }
+                    Some((id, files))
+                }
+                Err(e) => {
+                    warning = Some(crate::templates::message(
+                        Some(ws),
+                        "checkpoint_failed",
+                        &[("why", &e.to_string())],
+                    ));
+                    None
+                }
+            }
         });
         TurnEnd {
             checkpoint,
+            warning,
             gates_changed: self.gates.changed(ws),
             gates: self.gates,
         }
@@ -518,6 +689,11 @@ impl GateCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Low-level restore fixtures explicitly claim every change they make.
+    fn finish(root: &Path, chat: &str, id: &str) -> Result<Vec<String>> {
+        Ok(finish_selected(root, chat, id, |_, _, _, _| true)?.0)
+    }
 
     #[test]
     fn missing_restore_blob_keeps_every_original_and_reports_failure() {
@@ -578,6 +754,83 @@ mod tests {
             b"after"
         );
         assert!(can_undo(root, "chat", &id));
+    }
+
+    #[test]
+    fn editor_saves_during_code_survive_undo_even_on_an_edited_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        let ws = Workspace::at(root);
+        std::fs::write(root.join(".git/info/exclude"), ".prism/\n").unwrap();
+        std::fs::write(root.join("shared"), "before").unwrap();
+        let (mut turn, _) = CodeTurn::begin(&ws, "chat", &mut Default::default());
+        use crate::stream::Event;
+        for (name, input) in [
+            (
+                "Write",
+                serde_json::json!({"file_path": root.join("own"), "content":"written"}),
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path":"shared", "old_string":"before", "new_string":"after"}),
+            ),
+            (
+                "Write",
+                serde_json::json!({"file_path":"mine", "content":"editor"}),
+            ),
+        ] {
+            turn.observe(&Event::ToolUse {
+                id: "tool".into(),
+                name: name.into(),
+                input: input.clone(),
+            });
+            turn.observe(&Event::ToolResult {
+                id: "tool".into(),
+                is_error: input["file_path"] == "mine",
+                preview: String::new(),
+                chars: 0,
+            });
+        }
+        std::fs::write(root.join("own"), "written").unwrap();
+        std::fs::write(root.join("shared"), "after + editor").unwrap();
+        std::fs::write(root.join("mine"), "editor").unwrap();
+        let end = turn.end(&ws, "chat");
+        assert!(end.warning.as_ref().unwrap().contains("shared"));
+        let files = undo(root, "chat", &end.undoable().unwrap()).unwrap();
+        assert_eq!(files, ["own"]);
+        assert_eq!(std::fs::read(root.join("mine")).unwrap(), b"editor");
+        assert_eq!(
+            std::fs::read(root.join("shared")).unwrap(),
+            b"after + editor"
+        );
+        assert!(!root.join("own").exists());
+    }
+
+    #[test]
+    fn unreported_changes_are_never_undoable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        let ws = Workspace::at(root);
+        let (turn, _) = CodeTurn::begin(&ws, "chat", &mut Default::default());
+        std::fs::write(root.join("mine"), "editor").unwrap();
+        assert!(turn.end(&ws, "chat").undoable().is_none());
+        assert!(last_undoable(root, "chat").is_none());
+    }
+
+    #[test]
+    fn writing_inside_a_replaced_file_does_not_claim_its_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sh(root, &["init", "-q"]);
+        std::fs::write(root.join("f"), "mine").unwrap();
+        let id = begin(root, "chat", 1).unwrap();
+        std::fs::remove_file(root.join("f")).unwrap();
+        std::fs::create_dir(root.join("f")).unwrap();
+        std::fs::write(root.join("f/new"), "turn").unwrap();
+        let _ = finish_selected(root, "chat", &id, |_, path, _, _| path == "f/new");
+        assert!(!can_undo(root, "chat", &id));
     }
 
     #[test]
