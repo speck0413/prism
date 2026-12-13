@@ -290,14 +290,7 @@ impl Setup {
                 trigger: None,
             };
         }
-        compaction::effective(
-            &self.config.compaction,
-            model,
-            &compaction::Inputs {
-                points: &compaction::points(model),
-                over,
-            },
-        )
+        compaction::effective(&self.config.compaction, model, over)
     }
 
     /// Attach the `mcp.json` servers in `names` (and the extension tools server, when extensions

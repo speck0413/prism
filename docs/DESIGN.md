@@ -226,7 +226,7 @@ One process per turn: `claude -p <prompt>` with:
 --permission-mode <permission_mode>
 --allowedTools <allow...>                (config allow + `Bash(prism ctx load:*)`)
 --agents <json>                          (when subagents exist)
---disallowedTools Edit/Write(.prism/<entry>[/**]) for every entry but .prism/tmp [Agent(<built-in type>) ...]   (the Agent(...) rules only with subagents)
+--disallowedTools Edit/Write(.prism/<entry>[/**]) for every entry but .prism/tmp
 --resume <session_id>                    (follow-up turns in a chat)
 ```
 This is the `claude-cli` backend; env `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` is set on every process.
@@ -267,34 +267,23 @@ dispatch when the workspace uses something the backend lacks. `jsonl-adapter` is
 ("not implemented yet"). Details: `docs/BACKENDS.md`.
 
 ## Compaction
-Claude auto-compacts when the context nears its window. `[compaction]` sets that per model: by
-default nothing (the CLI's own window), or an explicit token count.
+Live chats use a 100000-token window and set `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` from the
+requested trigger, rounded down to a whole percentage from 1 to 99. Claude can compact earlier
+to reserve space, and a large message can cross the target in a single step. PreCompact prints
+`prompts/pre-compact.md` and SessionStart re-pins the brief after compaction.
+
 ```toml
 [compaction]
-default = "off"         # "off" (the CLI's own window, like stock) | <tokens>
-
-[compaction.haiku]      # a family word or a pinned model id
-window = 90000          # <tokens> | "off"
+default = 60000
+[compaction.haiku]
+window = 50000
 ```
-- **off** (the default): the prism sets no window variable, so the CLI uses its own default,
-  exactly like stock Claude Code. An explicit `<tokens>` window, per model or per task, still applies.
-- The removed `auto` mode (a target from the model's context price tier, `default_window` and the
-  canary, then calibrated) is gone; an old `"auto"` value reads as `off`, and the old `tier_margin` and
-  `default_window` keys are ignored.
-- **Overrides**, highest precedence first: the agent's frontmatter `compaction:` (roles and the
-  council), then `[compaction.<family-or-id>]` (`window = ...`), then `[compaction] default`. An
-  invalid value is an error before the call
-  (never a guess). Interactive `ask` and `chat` have no agent, so only the config applies.
-- **Applying it** lives in `claude/` behind the backend capability `compaction_window`: the
-  environment variable `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (verified, claude 2.1.333). The
-  `autoCompactWindow` settings key is clamped to at least 100000 and is never used. `off` sets
-  nothing. Only the canary's clean run asks for `DISABLE_AUTO_COMPACT=1` (**that variable is in the
-  binary but unverified** against a real run).
-- **Calibration.** The real trigger is higher than the setting (a window of 40000 compacted at
-  65000 tokens). Every `compact_boundary` event with trigger `auto` appends `{model, setting,
-  observed_pre_tokens, ts}` to `<cache>/compaction-calibration.jsonl`. The expected trigger of an
-  explicit window is its observed point, else the window scaled by the best observed ratio (setting /
-  trigger), else by 65000/40000; `prism context` shows it.
+
+An agent override takes precedence over an exact model, then its family, then the default.
+Old default values `off` and `auto` use 60000. A model-specific `off` leaves the choice to the CLI.
+One-shot calls disable automatic compaction by default so the guard can hand off. The
+`[claude]` section controls the headless caps, turn backstop and cache lifetimes.
+
 - **Events.** `system/status` becomes `Event::Status { status }` (`compacting`, then cleared) and
   `system/compact_boundary` becomes `Event::Compacted { pre_tokens, post_tokens, duration_ms,
   trigger }`. Dispatch records carry `compactions` (omitted when 0); `prism stats` has a
@@ -322,8 +311,8 @@ transcript). `--json` prints `Breakdown` serialized; the keys below are stable a
 {
  "session_id": "...", "model": "claude-haiku-9-1", "limit": 200000,
  "total":   {"tokens": 6000, "limit": 200000, "percent": 3.0, "exact": true},
- "auto_compact": {"setting": "40000" | "off" | "default", "window": 40000, "trigger": 65000,
-                  "buffer": 135000, "source": "config [compaction.haiku]"},
+ "auto_compact": {"setting": "40000" | "off" | "default", "window": 40000, "trigger": 40000,
+                  "buffer": 160000, "source": "config [compaction.haiku]"},
  "categories": [{"key": "messages", "label": "Messages", "tokens": 2001, "percent": 1.0, "exact": false}, ...],
  "overhead": {"tokens": 3999, "measured": true, "cached": true, "cli_version": "2.1.333", "probe_model": "..."},
  "last_compaction": {"ts": "...", "pre_tokens": 150000, "post_tokens": 9000, "trigger": "auto"} | null,
@@ -342,8 +331,7 @@ as `≈N`. Category order is fixed: `messages`, `system_tools`, `mcp_tools`, `sy
   the session's init event; `free_space = limit - total`; `percent` is of the limit, one decimal.
 - **Auto-compact:** `setting`/`source` are the effective compaction (config level: an
   agent's own override is not known to a panel). `trigger` is the context size it is meant to fire at
-  (auto: the target; an explicit window: the observed trigger of that setting from calibration, else
-  scaled by the best ratio or 65000/40000), `buffer = limit - trigger`. With `off` or the CLI's own
+  after rounding, `buffer = limit - trigger`. With `off` or the CLI's own
   default there is no trigger and no buffer (the CLI's built-in buffer is not known to the prism).
 - **Measured overhead:** system prompt + tool definitions + MCP schemas are fixed per configuration.
   A probe measures them once: a call to the cheapest family (`haiku`) with the prompt `ok` and the
@@ -781,18 +769,8 @@ claims. Cost: 318 chars (about 80 tokens) of system prompt, 1048 -> 1405 chars w
 subagents and the `Agent` tool line. An existing `.prism/prompts/system.md` is never rewritten by
 `init`; copy the block in to get the rules.
 
-**Built-in types are excluded.** Claude Code offers its own subagent types (claude 2.1.333:
-`claude`, `Explore`, `general-purpose`, `Plan`, `statusline-setup`, `web-fetch`) next to `--agents`.
-The prism offers only the workspace's, so it adds `--disallowedTools "Agent(<type>)"` for every
-built-in type it did not define. Verified on 2.1.333: with those six denied, a model asked to list
-its subagent types answered only `worker` (the stream-json `init` event still lists all of them, so
-it reports what exists, not what is allowed). The list is not hardcoded: once per CLI version the
-prism starts `claude -p` with no `--agents` (env `PRISM_PROBE=builtin-agents`), reads the `agents`
-array of the `init` event, which is sent before any model request, and stops the process (no cost).
-The result is cached in `<cache>/prism/builtin-agents.json` by version, next to the fingerprints.
-A workspace agent with a built-in's name replaces it and is not denied. If the probe fails, nothing is
-excluded and a warning is printed; the call goes ahead. Dependence on Claude Code: the `Agent(<type>)`
-rule syntax and the `agents` field of the init event.
+Prism sets `CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS=1` by default so only workspace agents
+are available through `--agents`.
 
 ## Telemetry and monitoring
 `runs/dispatches.jsonl` record: `ts, session_id, agent?, model, duration_ms,

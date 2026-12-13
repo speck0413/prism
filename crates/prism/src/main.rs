@@ -579,6 +579,8 @@ enum HookCommand {
     /// PreToolUse hook: reads Claude's hook JSON on stdin, answers allow or deny
     #[command(name = "pre_tool")]
     PreTool,
+    #[command(name = "pre_compact", hide = true)]
+    PreCompact,
     /// SessionStart hook (after compaction): adds the brief's path to the context
     Repin,
 }
@@ -869,6 +871,11 @@ fn main() -> Result<()> {
         },
         Some(Command::McpServe) => commands::mcp_serve(),
         Some(Command::Hook(HookCommand::PreTool)) => commands::hook_pre_tool(),
+        Some(Command::Hook(HookCommand::PreCompact)) => {
+            let ws = std::env::current_dir().ok().and_then(|d| prism_core::workspace::Workspace::find(&d).ok());
+            print!("{}", prism_core::templates::text(ws.as_ref(), "pre-compact", &[]));
+            Ok(())
+        }
         Some(Command::Hook(HookCommand::Repin)) => commands::hook_repin(),
         Some(Command::Agent(c)) => match c {
             AgentCommand::New {

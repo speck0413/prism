@@ -177,7 +177,7 @@ pub struct ProcessSpec {
     pub stderr_events: Option<fn(&str) -> Vec<Event>>,
     /// Runaway-guard limits for the call.
     pub guard: GuardConfig,
-    /// The auto-compaction window the process was started with, for calibration.
+    /// The configured chat trigger, in tokens.
     pub window: Option<u64>,
     /// Set for a model that is not Anthropic's: the cost of a call is worked out from this, never
     /// taken from what the process reports.
@@ -984,17 +984,7 @@ impl Recorder {
                         .max(u.input_tokens + u.cache_read_tokens + u.cache_creation_tokens);
                 }
                 Event::GuardTripped { rule, .. } => self.guard = Some(rule.clone()),
-                Event::Compacted {
-                    pre_tokens,
-                    trigger,
-                    ..
-                } => {
-                    self.compactions += 1;
-                    if let (Some(window), "auto") = (self.spec.window, trigger.as_str()) {
-                        let model = self.model.as_deref().unwrap_or(&self.spec.model);
-                        crate::compaction::record(model, window, *pre_tokens);
-                    }
-                }
+                Event::Compacted { .. } => self.compactions += 1,
                 Event::Done(d) => {
                     self.session_id.get_or_insert_with(|| d.session_id.clone());
                     done = Some(d);

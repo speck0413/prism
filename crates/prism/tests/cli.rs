@@ -3034,18 +3034,25 @@ fn headless_calls_ignore_the_default_chat_window() {
 }
 
 #[test]
-fn a_compact_boundary_is_recorded_counted_and_calibrates() {
+fn pre_compact_prints_the_workspace_summary_instructions() {
+    let env = Env::new();
+    env.ok(&["init"]);
+    let path = env.workspace().join(".prism/prompts/pre-compact.md");
+    std::fs::write(path, "test instructions").unwrap();
+    assert_eq!(env.ok(&["hook", "pre_compact"]).trim(), "test instructions");
+}
+
+#[test]
+fn a_compact_boundary_is_counted_without_calibration() {
     let env = compact_env();
     append_config(&env, "[compaction.haiku]\nwindow = 40000");
     std::fs::write(env.path("t/pre"), "65000").unwrap();
     env.ok(&["ask", "--model", "haiku", "hi"]);
     let recs = dispatch_records(&env);
     assert_eq!(recs[0]["compactions"], 1);
-    let cal = env.read("cache/prism/compaction-calibration.jsonl");
-    let point: serde_json::Value = serde_json::from_str(cal.lines().next().unwrap()).unwrap();
-    assert_eq!(point["model"], "claude-haiku-9-1");
-    assert_eq!(point["setting"], 40000);
-    assert_eq!(point["observed_pre_tokens"], 65000);
+    assert!(!env
+        .path("cache/prism/compaction-calibration.jsonl")
+        .exists());
     let stats = env.ok(&["stats"]);
     assert!(stats.contains("compactions"), "{stats}");
     let row = stats
@@ -3141,10 +3148,10 @@ fn context_breakdown_arithmetic_uses_exact_usage_and_a_measured_overhead() {
     assert!(part("system_prompt") > 0);
     // The server in the stream is not in mcp.json, so its tools cannot be listed.
     assert!(category(&v, "mcp_tools")["tokens"].is_null());
-    // An explicit window of 40000 is expected to fire at 65000, 135000 below the limit.
+    // The requested trigger is 40% of the CLI minimum.
     assert_eq!(v["auto_compact"]["setting"], "40000");
-    assert_eq!(v["auto_compact"]["trigger"], 65000);
-    assert_eq!(v["auto_compact"]["buffer"], 135000);
+    assert_eq!(v["auto_compact"]["trigger"], 40000);
+    assert_eq!(v["auto_compact"]["buffer"], 160000);
     assert!(v["auto_compact"]["source"]
         .as_str()
         .unwrap()

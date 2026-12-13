@@ -134,7 +134,7 @@ max_age_hours = 24               # leftovers of a stopped prism are cleared at s
 warn_mb = 5120                   # `prism doctor` warns when the system temp is in memory and holds more
 
 [compaction]                     # when a long conversation is shortened (per model: [compaction.<model>] window = ...)
-default = "off"                  # off (the CLI's own window, like stock) | a token count
+default = 60000                  # chat trigger in tokens, rounded down to 1–99% of 100000
 
 [claude]
 headless_ttl = "5m"              # prompt cache lifetime for one-shot calls

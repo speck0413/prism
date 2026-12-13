@@ -1,0 +1,1 @@
+Summarize the user's current goal, constraints, and decisions. Keep file paths, changes made, test results, unresolved failures, and the next concrete step. Preserve any outstanding user requests and permission limits. Omit repeated logs and superseded plans.

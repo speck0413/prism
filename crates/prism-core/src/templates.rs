@@ -34,6 +34,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "claude-code-context",
         include_str!("defaults/prompts/claude-code-context.md"),
     ),
+    (
+        "pre-compact",
+        include_str!("defaults/prompts/pre-compact.md"),
+    ),
     ("repin", include_str!("defaults/prompts/repin.md")),
     (
         "run-handoff",

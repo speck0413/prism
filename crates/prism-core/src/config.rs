@@ -1292,7 +1292,10 @@ mod tests {
     #[test]
     fn compaction_and_guard_defaults_and_overrides() {
         let d = Config::default();
-        assert_eq!(d.compaction.default, crate::compaction::Window::Off);
+        assert_eq!(
+            d.compaction.default,
+            crate::compaction::Window::Tokens(60000)
+        );
         assert_eq!(d.guard.max_turns_per_call, 200);
         let c = Config::parse("[compaction.haiku]\nwindow = 90000\n[guard]\nrepeat_tool_limit = 3")
             .unwrap();

@@ -27,10 +27,7 @@ pub const PROVIDER: &str = "anthropic";
 /// Nothing is remembered unless the user asks (`prism remember`).
 const NO_AUTO_MEMORY: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
-/// Verified (claude 2.1.333): sets the context size at which auto-compaction fires, roughly. The
-/// `autoCompactWindow` settings key is clamped to at least 100000, so it is never used.
 const COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-/// Unverified: found in the binary, not yet seen to work.
 const COMPACT_OFF_ENV: &str = "DISABLE_AUTO_COMPACT";
 
 /// What the prism keeps in `.prism/` besides the scratch folder `tmp`: the files that judge
@@ -158,8 +155,16 @@ fn process_env(spec: &CallSpec, tmp: &std::path::Path, live: bool) -> Vec<(Strin
     }
     match spec.compaction {
         Compaction::Default => {}
-        Compaction::Window(n) => env.push((COMPACT_WINDOW_ENV.to_string(), n.to_string())),
-        // Present in the claude binary but not verified against a real run (see DESIGN.md).
+        Compaction::Window(n) => env.extend([
+            (
+                COMPACT_WINDOW_ENV.into(),
+                crate::compaction::CLI_WINDOW.to_string(),
+            ),
+            (
+                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(),
+                crate::compaction::percent(n).to_string(),
+            ),
+        ]),
         Compaction::Off => env.push((COMPACT_OFF_ENV.to_string(), "1".to_string())),
     }
     env
@@ -499,7 +504,6 @@ impl Backend for ClaudeCli {
     fn overhead_probe(&self, spec: &CallSpec) -> Probe {
         let mut spec = with_session_id(spec);
         spec.resume = None;
-        spec.compaction = Compaction::Default;
         // One call, so the budget flag stays; the prompt is the probe's one word and nothing else.
         let argv = self.argv(&spec, false);
         let prompt = crate::templates::load(Some(&spec.ws), "probe")
@@ -686,6 +690,9 @@ fn settings_json(
         }]});
     }
     if let Some(exe) = repin {
+        v["hooks"]["PreCompact"] = serde_json::json!([{
+            "hooks": [{"type": "command", "command": format!("{} hook pre_compact", quote(exe))}],
+        }]);
         v["hooks"]["SessionStart"] = serde_json::json!([{
             "matcher": "compact",
             "hooks": [{"type": "command", "command": format!("{} hook repin", quote(exe))}],
@@ -937,9 +944,13 @@ mod tests {
     fn the_repin_hook_runs_after_compaction() {
         let mut s = spec();
         s.repin_exe = Some(PathBuf::from("/opt/my dir/prism"));
-        let argv = argv(&s, false);
+        let argv = argv(&s, true);
         let v: serde_json::Value =
             serde_json::from_str(&argv[pos(&argv, "--settings") + 1]).unwrap();
+        assert_eq!(
+            v["hooks"]["PreCompact"][0]["hooks"][0]["command"],
+            "'/opt/my dir/prism' hook pre_compact"
+        );
         let hook = &v["hooks"]["SessionStart"][0];
         assert_eq!(hook["matcher"], "compact");
         assert_eq!(hook["hooks"][0]["type"], "command");
@@ -1358,7 +1369,9 @@ done
         assert!(!has(&s, COMPACT_WINDOW_ENV) && !has(&s, COMPACT_OFF_ENV));
         s.compaction = Compaction::Window(90_000);
         assert!(process_env(&s, std::path::Path::new("/t"), true)
-            .contains(&(COMPACT_WINDOW_ENV.into(), "90000".into())));
+            .contains(&(COMPACT_WINDOW_ENV.into(), "100000".into())));
+        assert!(process_env(&s, std::path::Path::new("/t"), true)
+            .contains(&("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "90".into())));
         s.compaction = Compaction::Off;
         assert!(process_env(&s, std::path::Path::new("/t"), true)
             .contains(&(COMPACT_OFF_ENV.into(), "1".into())));
