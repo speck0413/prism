@@ -136,6 +136,8 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; backgrou
 .app-slashabout { font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 .app-composer textarea { width: 100%; min-height: var(--ui-control-default); max-height: 40dvh; resize: none; padding: var(--ui-space-1) var(--ui-space-2); line-height: 22px; border-color: var(--app-border-control); }
 .app-composer .ui-btn { flex: none; }
+/* Let the model label shorten before it pushes Send out of the box. */
+.app-composer #model-chip { flex-shrink: 1; }
 .app-hint { padding: 0 var(--ui-space-3) var(--ui-space-1); background: var(--ui-surface-paper); font: var(--ui-type-caption); color: var(--ui-text-secondary); }
 @media (max-width: 599px), (pointer: coarse) { .app-hint { display: none; } }
 

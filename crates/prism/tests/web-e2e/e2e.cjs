@@ -47,6 +47,22 @@ function check(cond, what) {
   console.log('ok', what);
 }
 
+async function composerBounds(page) {
+  return page.locator('.app-composer > .app-box').evaluate((box) => {
+    const b = box.getBoundingClientRect();
+    const inside = (s) => {
+      const r = box.querySelector(s).getBoundingClientRect();
+      return r.width > 0 && r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1;
+    };
+    const mode = box.querySelector('#mode-chip .lbl');
+    return {
+      send: inside('#send'), plus: inside('#attach-btn'), chip: inside('#model-chip'), mode: inside('#mode-chip'),
+      visible: b.left >= 0 && b.right <= innerWidth, size: box.querySelector('#send').getBoundingClientRect().width,
+      modelWidth: box.querySelector('#model-chip .lbl').clientWidth, modeFits: mode.scrollWidth <= mode.clientWidth + 1,
+    };
+  });
+}
+
 let page;
 (async () => {
   const kind = process.env.WEB_BROWSER === 'webkit' ? webkit : chromium;
@@ -334,7 +350,15 @@ let page;
     await msheet.getByRole('button', { name: 'Done' }).click();
     check(/^Sonnet 5\.5\s+Claude · High/.test((await chip.innerText()).trim()), 'the chip shows the new choice by its real name');
     await shot(page, 'model-chip-changed');
+    // The model, harness and effort together can be longer than the available space.
+    const phone = page.viewportSize();
+    await page.setViewportSize({ width: 320, height: phone.height });
+    const narrow = await composerBounds(page);
+    check(narrow.visible && narrow.plus && narrow.chip && narrow.mode && narrow.send && narrow.size >= 32
+      && narrow.modeFits && narrow.modelWidth > 0, `all four controls fit a narrow phone (${JSON.stringify(narrow)})`);
     await box.fill('after');
+    await page.locator('#send').click({ trial: true });
+    await page.setViewportSize(phone);
     await box.press('Enter');
     await log.getByText('echo after').waitFor({ timeout: 20000 });
     const starts = Number(fs.readFileSync(`${D}/starts`, 'utf8'));
@@ -596,13 +620,8 @@ let page;
     await box.waitFor();
 
     // The composer is one rounded box: the + , the model pill and the round send are inside it.
-    const inBox = await page.evaluate(() => {
-      const b = document.querySelector('.app-box').getBoundingClientRect();
-      const inside = (s) => { const r = document.querySelector(s).getBoundingClientRect(); return r.width > 0 && r.left >= b.left - 1 && r.right <= b.right + 1 && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; };
-      const sb = document.querySelector('#send').getBoundingClientRect();
-      return { send: inside('#send'), plus: inside('#attach-btn'), chip: inside('#model-chip'), size: sb.width, radius: getComputedStyle(document.querySelector('.app-box')).borderRadius };
-    });
-    check(inBox.send && inBox.plus && inBox.chip, `send, + and the model pill are inside the box (${JSON.stringify(inBox)})`);
+    const inBox = await composerBounds(page);
+    check(inBox.visible && inBox.send && inBox.plus && inBox.chip && inBox.mode, `send, +, model and mode are inside the box (${JSON.stringify(inBox)})`);
     check(inBox.size >= 32 && inBox.size <= 40, `the send button is small and round (${inBox.size})`);
     check(await page.locator('#model-chip').isVisible(), 'the model pill always shows');
     check(await page.locator('#send').isDisabled(), 'send looks disabled when the box is empty');
