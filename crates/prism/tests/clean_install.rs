@@ -81,3 +81,36 @@ fn missing_program_names_the_two_places_prism_looked() {
     }
     assert!(err.contains("https://claude.com/claude-code"), "{err}");
 }
+
+#[test]
+fn setup_model_names_the_missing_tool_and_its_download_page_before_testing_a_server() {
+    for (harness, name, url) in [
+        ("pi", "pi", "https://pi.dev/"),
+        ("claude", "Claude Code", "https://claude.com/claude-code"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = prism(
+            dir.path(),
+            &[
+                "setup",
+                "model",
+                "local",
+                "--harness",
+                harness,
+                "--address",
+                "http://127.0.0.1:1",
+                "--model",
+                "sample",
+            ],
+        );
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("{name} is not installed")) && err.contains(url),
+            "{err}"
+        );
+        assert!(err.contains("Nothing was saved"), "{err}");
+        assert!(!dir.path().join("prefs/prism.toml").exists());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("127.0.0.1"));
+    }
+}

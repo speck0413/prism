@@ -2070,6 +2070,19 @@ pub fn setup_model(a: ModelArgs) -> Result<()> {
             )?
         }
     };
+    if !a.no_test && harnesses.iter().any(|h| h.key == harness && !h.installed) {
+        if let Some(tool) = prism_core::checkup::installer(&harness) {
+            bail!(prism_core::templates::message(
+                None,
+                "setup_model_missing",
+                &[
+                    ("missing", &tool.missing()),
+                    ("name", tool.name),
+                    ("url", tool.url)
+                ]
+            ));
+        }
+    }
     let address = match a.address {
         Some(x) => x,
         None => ask(

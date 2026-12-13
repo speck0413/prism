@@ -39,6 +39,47 @@ pub struct Line {
 /// Where to read how to install Claude Code.
 pub const INSTALL_URL: &str = "https://claude.com/claude-code";
 
+/// Links come from Prism, never from a project file or an agent's reply.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct Installer {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub url: &'static str,
+}
+
+pub const INSTALLERS: [Installer; 4] = [
+    Installer {
+        key: "claude",
+        name: "Claude Code",
+        url: INSTALL_URL,
+    },
+    Installer {
+        key: "pi",
+        name: "pi",
+        url: "https://pi.dev/",
+    },
+    Installer {
+        key: "codex",
+        name: "Codex",
+        url: "https://developers.openai.com/codex/cli/",
+    },
+    Installer {
+        key: "opencode",
+        name: "OpenCode",
+        url: "https://opencode.ai/download",
+    },
+];
+
+pub fn installer(key: &str) -> Option<Installer> {
+    INSTALLERS.into_iter().find(|i| i.key == key)
+}
+
+impl Installer {
+    pub fn missing(self) -> String {
+        templates::message(None, "harness_missing", &[("name", self.name)])
+    }
+}
+
 /// The lines for `ws`. `installed` and `signed_in` come from the caller (the window already asks
 /// `claude auth status`; `None` = not known yet).
 pub fn run(ws: &Workspace, installed: bool, signed_in: Option<bool>) -> Vec<Line> {
