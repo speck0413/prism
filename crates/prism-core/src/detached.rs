@@ -17,6 +17,53 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
+thread_local! { static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+mod cids;
+pub use cids::PendingSend;
+
+// A fixed-width little-endian value and a position-dependent checksum.
+// Detect torn, zeroed or misplaced entries before trusting a cache hit or miss.
+const WORD: u64 = 16;
+
+fn checked_word(slot: u64, value: u64) -> [u8; 16] {
+    let check = (!slot ^ value.rotate_left(23)).wrapping_mul(0x9e3779b97f4a7c15);
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&value.to_le_bytes());
+    bytes[8..].copy_from_slice(&check.to_le_bytes());
+    bytes
+}
+
+fn read_word(file: &mut fs::File, slot: u64) -> Result<u64> {
+    file.seek(SeekFrom::Start(
+        slot.checked_mul(WORD).context("invalid index slot")?,
+    ))?;
+    let mut buf = [0; 16];
+    measured(file).read_exact(&mut buf)?;
+    let value = u64::from_le_bytes(buf[..8].try_into()?);
+    anyhow::ensure!(buf == checked_word(slot, value), "invalid index entry");
+    Ok(value)
+}
+
+#[cfg(not(test))]
+fn measured(file: &mut fs::File) -> impl Read + '_ {
+    file
+}
+
+#[cfg(test)]
+fn measured(file: &mut fs::File) -> impl Read + '_ {
+    struct Counter<'a>(&'a mut fs::File);
+    impl Read for Counter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            BYTES.set(BYTES.get() + n);
+            Ok(n)
+        }
+    }
+    Counter(file)
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -294,17 +341,6 @@ impl Paths {
         self.lock_state()?.write(s)
     }
 
-    fn already_sent(&self, cid: Option<&str>) -> Result<bool> {
-        let Some(cid) = cid else { return Ok(false) };
-        match fs::read_to_string(self.inbox()) {
-            Ok(text) => Ok(text
-                .lines()
-                .any(|line| inbox_cid(line).as_deref() == Some(cid))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("reading {}", self.inbox().display())),
-        }
-    }
-
     /// Append one user message to the inbox.
     pub fn send(&self, text: &str) -> Result<()> {
         self.send_as(text, None)
@@ -318,45 +354,13 @@ impl Paths {
         opts: &crate::modes::SendOpts,
         choice: Option<(&str, Option<&str>)>,
     ) -> Result<()> {
-        if choice.is_none()
-            && !opts.routed()
-            && opts.mcp.is_empty()
-            && opts.refs.is_empty()
-            && opts.files.is_empty()
-            && opts.device.is_none()
-        {
-            return self.send_as(text, cid);
-        }
-        if self.already_sent(cid)? {
-            return Ok(());
-        }
-        let mut line = serde_json::to_value(opts)?;
-        line["text"] = text.into();
-        if let Some((model, effort)) = choice {
-            line["set_model"] = serde_json::json!({ "model": model, "effort": effort });
-        }
-        if let Some(cid) = cid {
-            line["cid"] = cid.into();
-        }
-        append_line(&self.inbox(), &line.to_string())
+        self.prepare_send(text, cid, opts)?.append(choice)
     }
 
     /// Append a user message with the sender's own id (`cid`). A message whose `cid` is already
     /// in the inbox is not added again, so a client may safely resend after a dropped connection.
     pub fn send_as(&self, text: &str, cid: Option<&str>) -> Result<()> {
-        let Some(cid) = cid else {
-            return append_line(
-                &self.inbox(),
-                &serde_json::json!({ "text": text }).to_string(),
-            );
-        };
-        if self.already_sent(Some(cid))? {
-            return Ok(());
-        }
-        append_line(
-            &self.inbox(),
-            &serde_json::json!({ "text": text, "cid": cid }).to_string(),
-        )
+        self.send_routed(text, cid, &Default::default(), None)
     }
 
     /// The chat's model and effort from the next message on, queued in the inbox with the
@@ -699,6 +703,84 @@ mod tests {
     fn inbox_lines_are_json_or_bare() {
         assert_eq!(inbox_text("{\"text\":\"hi\\nthere\"}"), "hi\nthere");
         assert_eq!(inbox_text("plain words"), "plain words");
+    }
+
+    #[test]
+    fn long_chat_sends_read_bounded_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths {
+            dir: d.path().to_owned(),
+        };
+        let history: String = (0..5000)
+            .map(|i| format!("{{\"cid\":\"c{i}\",\"text\":\"hello\"}}\n"))
+            .collect();
+        fs::write(p.inbox(), &history).unwrap();
+        p.send_as("retry", Some("c4999")).unwrap(); // migrate an older inbox
+        let mut holds = Vec::new();
+        let mut reads = Vec::new();
+        for i in 4999..5100 {
+            let cid = format!("c{i}");
+            BYTES.set(0);
+            let pending = p
+                .prepare_send("retry", Some(&cid), &Default::default())
+                .unwrap();
+            let lock = p.lock_state().unwrap();
+            let start = std::time::Instant::now();
+            let before = BYTES.get();
+            pending.append(None).unwrap();
+            assert_eq!(BYTES.get(), before);
+            drop(lock);
+            holds.push(start.elapsed());
+            reads.push(BYTES.get());
+        }
+        holds.sort();
+        eprintln!(
+            "state lock p50 {:?}, p99 {:?}, max {:?}; duplicate {} bytes, sends max {}",
+            holds[50],
+            holds[99],
+            holds[100],
+            reads[0],
+            reads[1..].iter().max().unwrap()
+        );
+        assert_eq!(fs::read_to_string(p.inbox()).unwrap().lines().count(), 5100);
+        assert!(reads.iter().all(|&n| n < 4096));
+    }
+
+    #[test]
+    fn a_cid_accepted_during_admission_is_not_sent_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths {
+            dir: d.path().to_owned(),
+        };
+        p.send_as("first", Some("first")).unwrap();
+        let pending = p
+            .prepare_send("retry", Some("race"), &Default::default())
+            .unwrap();
+        append_line(&p.inbox(), r#"{"cid":"race","text":"other device"}"#).unwrap();
+        let _lock = p.lock_state().unwrap();
+        pending.append(Some(("auto", None))).unwrap();
+        assert_eq!(Tail::new().read(&p.inbox()).len(), 2);
+    }
+
+    #[test]
+    fn cid_index_recovers_after_handover_and_damage() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths {
+            dir: d.path().to_owned(),
+        };
+        p.send_as("one", Some("first")).unwrap();
+        p.send_as("two", Some("second")).unwrap();
+        let index = d.path().join("cids.v1");
+        append_line(&p.inbox(), r#"{"cid":"old","text":"older writer"}"#).unwrap();
+        for cid in ["old", "first", "second"] {
+            p.send_as("retry", Some(cid)).unwrap();
+            let mut bytes = fs::read(&index).unwrap();
+            bytes.fill(0);
+            fs::write(&index, bytes).unwrap();
+        }
+        fs::remove_file(index).unwrap();
+        p.send_as("retry", Some("first")).unwrap();
+        assert_eq!(fs::read_to_string(p.inbox()).unwrap().lines().count(), 3);
     }
 
     #[test]

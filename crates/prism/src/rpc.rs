@@ -1097,8 +1097,12 @@ fn session_send(c: &Call) -> Res {
     if text.trim().is_empty() && opts.files.is_empty() {
         return Err(err(ErrorKind::BadParams, "`text` is empty"));
     }
-    let (_lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
-    let choice = match (c.opt_str("model")?, effort_param(c)?) {
+    let requested = (c.opt_str("model")?, effort_param(c)?);
+    let pending = paths
+        .prepare_send(text, c.opt_str("cid")?, &opts)
+        .map_err(retry)?;
+    let (lock, state) = accepting_input(&ws, &paths, &c.received, || c.starting())?;
+    let choice = match requested {
         (None, None) => None,
         // The browser repeats its picker on every send. Older holders can
         // keep their current choice, but cannot apply a different one.
@@ -1113,9 +1117,8 @@ fn session_send(c: &Call) -> Res {
             Some((model.unwrap_or("auto"), effort))
         }
     };
-    paths
-        .send_routed(text, c.opt_str("cid")?, &opts, choice)
-        .map_err(retry)?;
+    pending.append(choice).map_err(retry)?;
+    drop(lock);
     Ok(json!({ "ok": true }))
 }
 
